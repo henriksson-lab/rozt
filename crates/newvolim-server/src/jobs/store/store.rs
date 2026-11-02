@@ -19,21 +19,22 @@ use super::{
     FailureCleanupIntent, File, HashMap, HashSet, InspectDatasetJobPayload, JobArtifact,
     JobAvailability, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
     JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
-    JobDefinitionDescriptor, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion,
-    JobDetail, JobEvent, JobEventPage, JobExecutionBackend, JobExecutionClass, JobId,
-    JobImplementationPolicy, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
-    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRoot, JobOutputRootSummary,
-    JobOutputTarget, JobPhaseProgress, JobPreviewPolicy, JobProgress, JobProgressTile,
-    JobProjectionEvent, JobResourcePolicy, JobResources, JobRetryPolicy, JobRunProgress,
-    JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend, ModelJobConfig,
-    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, Ordering, OsString,
-    OutputReservationGuard, OwnedArtifact, OwnedArtifactInventory, OwnedSemaphorePermit,
-    PatchJobLaunchDraftRequest, Path, PathBuf, PersistedJobBatch, PersistedLaunchDraft,
-    PinnedDatasetInput, PinnedDatasetLocator, ResolvedJobInput, ResolvedSeparateOutput,
-    SamJobReview, SamWholeImageJobPayload, Semaphore, SeparateOutputStaging,
-    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, StoredJob, TypedJobDefinition,
-    Uuid, Value, DEFINITION_REGISTRY, LAUNCH_DRAFT_LIFETIME_MS, MANIFEST_SCHEMA_VERSION,
-    OUTPUT_OWNER_FILE, OUTPUT_RESERVATION_ORPHAN_GRACE_MS, SAM_REVIEW_SCHEMA_VERSION,
+    JobCoordinator, JobDefinitionDescriptor, JobDefinitionId, JobDefinitionSummary,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionBackend,
+    JobExecutionClass, JobId, JobImplementationPolicy, JobLaunchDraft, JobLaunchDraftId,
+    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
+    JobOutputRoot, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobPreviewPolicy,
+    JobProgress, JobProgressTile, JobProjectionEvent, JobResourcePolicy, JobResources,
+    JobRetryPolicy, JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState,
+    LocalProcessBackend, ModelJobConfig, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
+    Ordering, OsString, OutputReservationGuard, OwnedArtifact, OwnedArtifactInventory,
+    OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PersistedJobBatch,
+    PersistedLaunchDraft, PinnedDatasetInput, PinnedDatasetLocator, ResolvedJobInput,
+    ResolvedSeparateOutput, SamJobReview, SamWholeImageJobPayload, Semaphore,
+    SeparateOutputStaging, SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, StoredJob,
+    TypedJobDefinition, Uuid, Value, DEFINITION_REGISTRY, LAUNCH_DRAFT_LIFETIME_MS,
+    MANIFEST_SCHEMA_VERSION, OUTPUT_OWNER_FILE, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    SAM_REVIEW_SCHEMA_VERSION,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
@@ -128,10 +129,6 @@ impl JobStore {
 
     pub(super) fn root(&self) -> &Path {
         self.repository.root()
-    }
-
-    fn launch_state_lock(&self) -> &Mutex<()> {
-        self.repository.launch_state_lock()
     }
 
     pub(in super::super) async fn run_job(&self, id: String, input: ResolvedJobInput) {
@@ -1311,7 +1308,10 @@ impl JobStore {
         JobOutputPublication::new(self).release_batch_output_reservations(ids)
     }
 
-    pub(in crate::jobs::store) fn release_output_reservation(&self, id: &str) -> Result<(), String> {
+    pub(in crate::jobs::store) fn release_output_reservation(
+        &self,
+        id: &str,
+    ) -> Result<(), String> {
         JobOutputPublication::new(self).release_output_reservation(id)
     }
 
@@ -1341,5 +1341,181 @@ impl JobStore {
         output: &ResolvedSeparateOutput,
     ) -> Result<(), String> {
         JobOutputPublication::new(self).rollback_installed_publication(id, output)
+    }
+
+    pub fn coordinator(&self) -> JobCoordinator {
+        JobCoordinator::new(self.clone())
+    }
+    pub fn create_launch_draft(
+        &self,
+        owner: &str,
+        request: CreateJobLaunchDraftRequest,
+        compatibility: JobCompatibilityResult,
+    ) -> Result<JobLaunchDraft, String> {
+        self.repository
+            .create_launch_draft(owner, request, compatibility)
+    }
+    pub fn launch_draft(&self, owner: &str, id: &str) -> Result<JobLaunchDraft, String> {
+        self.repository.launch_draft(owner, id)
+    }
+    pub fn patch_launch_draft(
+        &self,
+        owner: &str,
+        id: &str,
+        patch: PatchJobLaunchDraftRequest,
+        compatibility: JobCompatibilityResult,
+    ) -> Result<JobLaunchDraft, String> {
+        self.repository
+            .patch_launch_draft(owner, id, patch, compatibility)
+    }
+    pub fn delete_launch_draft(&self, owner: &str, id: &str) -> Result<(), String> {
+        self.repository.delete_launch_draft(owner, id)
+    }
+    pub fn mark_launch_draft_submitted(
+        &self,
+        owner: &str,
+        id: &str,
+        revision: u64,
+        batch_id: JobBatchId,
+    ) -> Result<(), String> {
+        self.repository
+            .mark_launch_draft_submitted(owner, id, revision, batch_id)
+    }
+    #[cfg(test)]
+    pub fn save_batch(
+        &self,
+        owner: &str,
+        definition_id: &str,
+        definition_version: u32,
+        mode: JobBatchMode,
+        children: Vec<(String, Option<String>)>,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        self.repository
+            .save_batch(owner, definition_id, definition_version, mode, children)
+    }
+    pub fn begin_batch_admission(
+        &self,
+        owner: &str,
+        definition_id: &str,
+        definition_version: u32,
+        mode: JobBatchMode,
+        children: Vec<(String, Option<String>)>,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        self.repository.begin_batch_admission(
+            owner,
+            definition_id,
+            definition_version,
+            mode,
+            children,
+        )
+    }
+    pub fn commit_batch_admission(
+        &self,
+        owner: &str,
+        batch_id: &str,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        self.repository.commit_batch_admission(owner, batch_id)
+    }
+    #[cfg(test)]
+    pub fn batch(&self, owner: &str, id: &str) -> Result<JobBatchSubmissionResult, String> {
+        self.repository.batch(owner, id)
+    }
+    pub(in super::super) fn prepare_batch_cancellation(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Vec<String>, String> {
+        self.repository.prepare_batch_cancellation(owner, id)
+    }
+    pub(in super::super) fn record_batch_cancellation_dispatched(
+        &self,
+        id: &str,
+        child_id: &str,
+    ) -> Result<(), String> {
+        self.repository
+            .record_batch_cancellation_dispatched(id, child_id)
+    }
+    pub fn discard_batch(&self, owner: &str, id: &str) -> Result<(), String> {
+        self.repository.discard_batch(owner, id)
+    }
+    #[cfg(test)]
+    pub fn batch_record(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<(String, u32, JobBatchSubmissionResult), String> {
+        self.repository.batch_record(owner, id)
+    }
+    pub fn batch_summary(&self, owner: &str, id: &str) -> Result<JobBatchSummary, String> {
+        self.repository.batch_summary(owner, id)
+    }
+    pub fn list(&self) -> Result<Vec<JobSummary>, String> {
+        self.repository.list()
+    }
+    pub fn active_job_ids(&self) -> Result<HashSet<String>, String> {
+        self.repository.active_job_ids()
+    }
+    pub(in crate::jobs::store) fn lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {
+        self.repository.lock()
+    }
+    pub fn detail(&self, id: &str) -> Result<JobDetail, String> {
+        self.repository.detail(id)
+    }
+    pub fn progress(&self, id: &str) -> Result<Option<JobRunProgress>, String> {
+        self.repository.progress(id)
+    }
+    pub fn events(&self, id: &str, since: u64, limit: usize) -> Result<JobEventPage, String> {
+        self.repository.events(id, since, limit)
+    }
+    pub fn log(
+        &self,
+        id: &str,
+        stream: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<JobLogSlice, String> {
+        self.repository.log(id, stream, offset, limit)
+    }
+    pub fn artifact_path(&self, id: &str, name: &str) -> Result<PathBuf, String> {
+        self.repository.artifact_path(id, name)
+    }
+    pub(super) fn claim_execution_start(&self, id: &str, message: &str) -> Result<(), String> {
+        self.repository.claim_execution_start(id, message)
+    }
+    pub(super) fn commit_summary_change<R>(
+        &self,
+        id: &str,
+        phase: Option<&str>,
+        message: Option<&str>,
+        actor: Option<&str>,
+        mutate: impl FnOnce(&StoredJob, &mut JobSummary) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.repository
+            .commit_summary_change(id, phase, message, actor, mutate)
+    }
+    pub(in super::super) fn update(
+        &self,
+        id: &str,
+        event: JobEvent,
+        phase: &str,
+        completed: u64,
+        total: u64,
+        message: &str,
+    ) -> Result<(), String> {
+        self.repository
+            .update(id, event, phase, completed, total, message)
+    }
+    pub(in super::super) fn update_progress(
+        &self,
+        id: &str,
+        phase: &str,
+        completed: u64,
+        total: u64,
+        message: &str,
+    ) -> Result<(), String> {
+        self.repository
+            .update_progress(id, phase, completed, total, message)
     }
 }

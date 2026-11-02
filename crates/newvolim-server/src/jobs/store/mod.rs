@@ -847,12 +847,6 @@ pub(crate) enum DatasetLeaseGuard {
 mod store;
 pub use store::JobStore;
 
-impl JobStore {
-    pub fn coordinator(&self) -> JobCoordinator {
-        JobCoordinator::new(self.clone())
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetPublication {

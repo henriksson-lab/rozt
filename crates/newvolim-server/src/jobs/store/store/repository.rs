@@ -1,19 +1,20 @@
+use super::repository_owner::JobRepository;
 use super::{
     commit_projection_transition, decode_legacy_result, fs, now_ms, read_json, read_log_slice,
     remove_file_durable, validate_store_id, viewer_links, write_json_atomic, BatchAdmissionState,
-    BatchCancellationIntent, CreateJobLaunchDraftRequest, DatasetId, File, HashMap, HashSet,
-    JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
-    JobBatchSummary, JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail,
-    JobEvent, JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState,
-    JobLogSlice, JobPhaseProgress, JobProgress, JobProgressTile, JobRunProgress, JobStateMachine,
-    JobStore, JobSummary, JobTileState, OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path,
-    PathBuf, PersistedJobBatch, PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid,
+    BatchCancellationIntent, CreateJobLaunchDraftRequest, DatasetId, File, HashSet, JobBatchChild,
+    JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary,
+    JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail, JobEvent,
+    JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
+    JobPhaseProgress, JobProgress, JobProgressTile, JobRunProgress, JobStateMachine, JobSummary,
+    JobTileState, OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path, PathBuf,
+    PersistedJobBatch, PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid,
     LAUNCH_DRAFT_LIFETIME_MS,
 };
 use fs2::FileExt;
 use std::path::Component;
 
-impl JobStore {
+impl JobRepository {
     /// Hold this guard across every launch-draft or batch read/modify/write transaction. The
     /// in-process mutex provides cheap thread exclusion; the file lock extends the same critical
     /// section to other ROZT processes sharing this job-state root.
@@ -31,10 +32,6 @@ impl JobStore {
         Ok(file)
     }
 
-    pub(in super::super) fn projected_summary(&self, summary: JobSummary) -> JobSummary {
-        self.repository.projected_summary(summary)
-    }
-
     /// Persist a principal-scoped launch draft next to durable job state. Drafts deliberately
     /// live outside job directories so recovery never mistakes them for executable work.
     pub fn create_launch_draft(
@@ -44,7 +41,6 @@ impl JobStore {
         compatibility: JobCompatibilityResult,
     ) -> Result<JobLaunchDraft, String> {
         let _guard = self
-            .repository
             .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
@@ -775,11 +771,5 @@ impl JobStore {
             };
             Ok(())
         })
-    }
-
-    pub(in super::super) fn lock(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {
-        self.repository.lock()
     }
 }
