@@ -7,8 +7,10 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import socket
+import statistics
 import struct
 import time
 import urllib.parse
@@ -86,6 +88,56 @@ def connect(url: str, timeout: float) -> socket.socket:
 
 VOLUME_HEADER = struct.Struct("<QQQII4BII24f4QIHHQQ")
 RENDER_VOLUME_HEADER = struct.Struct("<QQQIIf3f4fBBB5x")
+
+
+def percentile(values: list[float], quantile: float) -> float:
+    """Nearest-rank percentile, defined for every non-empty sample."""
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, math.ceil(len(ordered) * quantile) - 1))
+    return ordered[index]
+
+
+def numeric_stats(values: list[float]) -> dict[str, float]:
+    return {
+        "min": min(values),
+        "median": statistics.median(values),
+        "p95": percentile(values, 0.95),
+        "max": max(values),
+    }
+
+
+def summarize_frames(report: list[dict[str, object]]) -> dict[str, object]:
+    frames = [entry for entry in report if entry.get("type") == "frame"]
+    errors = [entry for entry in report if entry.get("type") == "error"]
+    warm = frames[1:]
+    phase_names = sorted({
+        name
+        for entry in frames
+        for name, value in entry.items()
+        if name.endswith("Ms") and isinstance(value, (int, float))
+    })
+
+    def phase_summary(entries: list[dict[str, object]]) -> dict[str, object]:
+        return {
+            name: numeric_stats([
+                float(entry[name])
+                for entry in entries
+                if isinstance(entry.get(name), (int, float))
+            ])
+            for name in phase_names
+            if any(isinstance(entry.get(name), (int, float)) for entry in entries)
+        }
+
+    return {
+        "presentedFrames": len(frames),
+        "errors": len(errors),
+        "renderers": sorted({str(entry.get("renderer")) for entry in frames}),
+        "progressStates": sorted({str(entry.get("progress")) for entry in frames}),
+        "firstFrame": frames[0] if frames else None,
+        "allFrames": phase_summary(frames),
+        "warmFrames": phase_summary(warm) if warm else {},
+        "warmFrameCount": len(warm),
+    }
 
 
 def decode_binary_volume(payload: bytes) -> tuple[dict[str, object], bytes]:
@@ -290,12 +342,27 @@ def main() -> int:
     parser.add_argument("--single-channel", action="store_true")
     parser.add_argument("--timeout-seconds", type=float, default=120.0)
     parser.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="print cold/warm phase percentiles instead of every frame",
+    )
+    parser.add_argument(
+        "--require-renderer",
+        help="fail unless every visible frame uses this renderer",
+    )
+    parser.add_argument("--max-warm-median-wall-ms", type=float)
+    parser.add_argument("--max-warm-median-render-ms", type=float)
+    parser.add_argument(
         "--output-image",
         "--output-png",
         dest="output_image",
         help="write the last received encoded colour frame for codec measurements",
     )
     args = parser.parse_args()
+    for name in ("max_warm_median_wall_ms", "max_warm_median_render_ms"):
+        value = getattr(args, name)
+        if value is not None and (not math.isfinite(value) or value <= 0.0):
+            parser.error(f"--{name.replace('_', '-')} must be a positive finite number")
     stream = connect(args.url, args.timeout_seconds)
     if args.isosurface_value is not None:
         raise ValueError("the dependency-free benchmark supports the default typed scene only")
@@ -379,12 +446,42 @@ def main() -> int:
             if image is None:
                 raise RuntimeError("last reply did not contain an image")
             output.write(image)
-    print(json.dumps(report, indent=2, sort_keys=True))
     visible = [entry for entry in report if entry.get("type") == "frame"]
     if not visible or visible[0].get("progress") not in {"preview", "final"}:
         raise RuntimeError("interactive request did not produce one visible frame")
     if not args.preview_only and visible[-1].get("progress") != "final":
         raise RuntimeError("final request did not converge to one final frame")
+    summary = summarize_frames(report)
+    if args.summary_only:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    if args.require_renderer is not None and summary["renderers"] != [args.require_renderer]:
+        raise RuntimeError(
+            f"visible renderers {summary['renderers']!r} do not equal required "
+            f"renderer {args.require_renderer!r}"
+        )
+    warm = visible[1:]
+    if args.max_warm_median_wall_ms is not None:
+        values = [float(entry["wallMs"]) for entry in warm if "wallMs" in entry]
+        if not values:
+            raise RuntimeError("warm wall threshold needs at least two sequential visible frames")
+        median = statistics.median(values)
+        if median > args.max_warm_median_wall_ms:
+            raise RuntimeError(
+                f"warm median wall time {median:.3f} ms exceeds "
+                f"{args.max_warm_median_wall_ms:.3f} ms"
+            )
+    if args.max_warm_median_render_ms is not None:
+        values = [float(entry["renderMs"]) for entry in warm if "renderMs" in entry]
+        if not values:
+            raise RuntimeError("warm render threshold needs at least two visible frames")
+        median = statistics.median(values)
+        if median > args.max_warm_median_render_ms:
+            raise RuntimeError(
+                f"warm median render time {median:.3f} ms exceeds "
+                f"{args.max_warm_median_render_ms:.3f} ms"
+            )
     return 0
 
 

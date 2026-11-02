@@ -478,6 +478,9 @@ be redesigned when their ownership shape prevents a zero-copy persistent path.
 
 ### Establish the regression, not an anecdote
 
+- [ ] Embed an exact build revision/profile identifier in the benchmark/server report. Binary
+      timestamps and the nearest Git commit are useful context but are not sufficient provenance
+      for a durable regression gate.
 - [ ] Run the same release binaries, server configuration, viewport sizes and camera traces on a
       pre-refactor checkpoint and current `main`. Record cold open, first useful preview, warm
       repeated camera, camera burst, settled final and tab-away/tab-back separately.
@@ -493,6 +496,17 @@ be redesigned when their ownership shape prevents a zero-copy persistent path.
       uploads by semantic revision.
 - [ ] Use profiling/flamegraphs on the confirmed slow cases. Do not attribute the regression to an
       abstraction or GPU stage without phase evidence.
+
+Measurement in progress, 2026-11-02: the retained release binary was built on 2026-10-31, nearest
+to source checkpoint `2c4551e`, but does not embed a commit identity and is therefore recorded as a
+candidate pre-refactor baseline rather than a proven commit build. On
+`ahlgren_5a_flat_down_weighted.ome.zarr`, one scalar channel, 500x350 lossless interactive frames
+and a five-unit orbit step, its first cold frame was 481 ms wall / 420 ms render. After scene and
+source residency, six warm frames had 18.79 ms median wall (21.11 ms p95) and 17.55 ms median
+render (19.75 ms p95). Median warm phases were 0.03 ms scene lookup, 0.41 ms session, 0.11 ms
+annotation projection, 0.84 ms overlay preparation, 12.08 ms Palace worker / 9.50 ms resolve, and
+3.37 ms lossless WebP. The current-build half of the matched comparison remains required before
+claiming either a regression or an improvement.
 
 ### Hot-path ownership/API target
 

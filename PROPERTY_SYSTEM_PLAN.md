@@ -231,7 +231,7 @@ exist, otherwise users could corrupt operational attributes.
 
 - [ ] Inventory persisted keys/schemas and commit legacy wire fixtures for lineage, metadata,
       annotations and graphs.
-- [ ] Add canonical key, finite value, definition, provenance, subject/scope, patch and predicate
+- [x] Add canonical key, finite value, definition, provenance, subject/scope, patch and predicate
       types with validation and serde tests.
 - [ ] Add compatibility projections for existing representations; remove duplicated formatting and
       conversion code without changing storage.

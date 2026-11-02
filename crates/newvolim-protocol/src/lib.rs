@@ -10,6 +10,7 @@ mod coordinates;
 mod jobs;
 mod labels;
 mod objects;
+pub mod properties;
 mod render;
 mod sam;
 mod sources;
@@ -105,6 +106,12 @@ pub use objects::gating::{
 pub use objects::query::{
     ObjectMarkersQuery, ObjectOverlayRequest, ObjectsQuery, SelectedLabel3dRequest,
     SelectedLabel3dSelection, TrailOverlay, DEFAULT_3D_OBJECT_BUDGET, DEFAULT_OBJECT_LIMIT,
+};
+pub use properties::{
+    FinitePropertyNumber, PropertyAssignment, PropertyDefinition, PropertyKey, PropertyPatch,
+    PropertyPatchOperation, PropertyPredicate, PropertyProvenance, PropertyProvenanceSource,
+    PropertyQueryRequest, PropertyReadRequest, PropertyRow, PropertyScope, PropertySelection,
+    PropertySourceId, PropertySubject, PropertySubjectKind, PropertyValue, PropertyValueKind,
 };
 pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, SceneChunksRequest,
