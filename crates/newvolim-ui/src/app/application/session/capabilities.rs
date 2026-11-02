@@ -10,7 +10,6 @@ use crate::app::application::session::shell_controller::SessionShellController;
 use crate::app::core::route_store::{RouteCommand, RouteStore};
 use crate::app::services::analysis_store::AnalysisDomainStore;
 use crate::app::services::plate_store::PlateDomainStore;
-use crate::catalog::CatalogStore;
 use crate::segmentation_state::PromptEdit as SamPromptEdit;
 use crate::tracking_state::{SeriesMode, TrackScope};
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
@@ -38,7 +37,7 @@ pub(in crate::app) struct PlateController {
     store: PlateDomainStore,
     origin: ReadSignal<String>,
     requests: SessionRequestAuthority,
-    catalog: ReadSignal<CatalogStore>,
+    install_plates: leptos::prelude::Callback<Vec<newvolim_protocol::PlateListEntry>>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +76,7 @@ impl PlateActions {
         store: PlateDomainStore,
         origin: ReadSignal<String>,
         requests: SessionRequestAuthority,
-        catalog: ReadSignal<CatalogStore>,
+        install_plates: leptos::prelude::Callback<Vec<newvolim_protocol::PlateListEntry>>,
     ) -> Self {
         Self {
             plates: PlateController {
@@ -85,7 +84,7 @@ impl PlateActions {
                 store,
                 origin,
                 requests,
-                catalog,
+                install_plates,
             },
         }
     }

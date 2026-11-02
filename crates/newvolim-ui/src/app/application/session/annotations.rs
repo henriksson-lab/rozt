@@ -436,41 +436,43 @@ impl Session {
         annotations.change_landmark_pick_state(true);
         self.annotation_mutations.pick_landmark_surface(
             request,
-            UnsyncCallback::new(move |result| {
-                if !self.workspace_requests.accepts(&request_identity)
-                    || annotations.landmark_pick_generation() != generation
-                {
-                    return;
-                }
-                annotations.change_landmark_pick_state(false);
-                if annotations.instance.get_untracked() != owner_instance
-                    || self.identity.dataset().get_untracked().as_ref() != Some(&dataset)
-                    || self
-                        .render_lifecycle
-                        .presentation_key(self.current_scientific_scene())
-                        != pose_key
-                {
-                    return;
-                }
-                match result {
-                    Ok(hit) if hit.request_id == request_id => {
-                        if relocate {
-                            self.relocate_selected_landmark_xyz(hit.voxel_xyz);
-                        } else {
-                            self.add_landmark_xyz(hit.voxel_xyz);
-                        }
-                        annotations.dispatch(AnnotationCommand::SelectTool(
-                            AnnotationTool::LandmarkSelect,
-                        ));
-                        self.set_ui_status(format!(
-                            "Landmark placed at x {:.2}, y {:.2}, z {:.2}",
-                            hit.voxel_xyz[0], hit.voxel_xyz[1], hit.voxel_xyz[2]
-                        ));
+            UnsyncCallback::new(
+                move |result: Result<newvolim_protocol::LandmarkSurfacePickResponse, String>| {
+                    if !self.workspace_requests.accepts(&request_identity)
+                        || annotations.landmark_pick_generation() != generation
+                    {
+                        return;
                     }
-                    Ok(_) => self.fail("Ignored a landmark pick reply for another request"),
-                    Err(message) => self.fail(format!("Landmark surface pick: {message}")),
-                }
-            }),
+                    annotations.change_landmark_pick_state(false);
+                    if annotations.instance.get_untracked() != owner_instance
+                        || self.identity.dataset().get_untracked().as_ref() != Some(&dataset)
+                        || self
+                            .render_lifecycle
+                            .presentation_key(self.current_scientific_scene())
+                            != pose_key
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(hit) if hit.request_id == request_id => {
+                            if relocate {
+                                self.relocate_selected_landmark_xyz(hit.voxel_xyz);
+                            } else {
+                                self.add_landmark_xyz(hit.voxel_xyz);
+                            }
+                            annotations.dispatch(AnnotationCommand::SelectTool(
+                                AnnotationTool::LandmarkSelect,
+                            ));
+                            self.set_ui_status(format!(
+                                "Landmark placed at x {:.2}, y {:.2}, z {:.2}",
+                                hit.voxel_xyz[0], hit.voxel_xyz[1], hit.voxel_xyz[2]
+                            ));
+                        }
+                        Ok(_) => self.fail("Ignored a landmark pick reply for another request"),
+                        Err(message) => self.fail(format!("Landmark surface pick: {message}")),
+                    }
+                },
+            ),
         );
     }
 

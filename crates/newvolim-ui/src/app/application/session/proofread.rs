@@ -500,50 +500,58 @@ impl Session {
         self.proofread.paint(
             name.clone(),
             request,
-            UnsyncCallback::new(move |result| match result {
-                Ok((response, inspected)) => {
-                    let accepted_revision = self
-                        .resources
-                        .features()
-                        .label_layers()
-                        .get_untracked()
-                        .iter()
-                        .find(|layer| layer.summary.name == name)
-                        .and_then(|layer| layer.segment_map.as_ref())
-                        .is_some_and(|status| status.revision <= response.revision);
-                    if !accepted_revision {
-                        return;
-                    }
-                    self.dispatch_feature(FeatureCommand::SetSegmentMapRevision {
-                        layer: LayerId::new(name.clone()),
-                        revision: response.revision,
-                    });
-                    self.proofread.message(format!(
-                        "Painted {} fragment(s) as {}",
-                        response.changed,
-                        if response.target_id == 0 {
-                            "background".into()
-                        } else {
-                            format!("ID {}", response.target_id)
+            UnsyncCallback::new(
+                move |result: Result<
+                    (
+                        newvolim_protocol::LabelPaintResponse,
+                        Option<newvolim_protocol::LabelInspection>,
+                    ),
+                    String,
+                >| match result {
+                    Ok((response, inspected)) => {
+                        let accepted_revision = self
+                            .resources
+                            .features()
+                            .label_layers()
+                            .get_untracked()
+                            .iter()
+                            .find(|layer| layer.summary.name == name)
+                            .and_then(|layer| layer.segment_map.as_ref())
+                            .is_some_and(|status| status.revision <= response.revision);
+                        if !accepted_revision {
+                            return;
                         }
-                    ));
-                    if let Some(value) = inspected {
-                        self.select_proof_segment(name.clone(), value.id);
-                        self.dispatch_feature(FeatureCommand::SelectLabel {
+                        self.dispatch_feature(FeatureCommand::SetSegmentMapRevision {
                             layer: LayerId::new(name.clone()),
-                            value,
-                            additive: false,
+                            revision: response.revision,
+                        });
+                        self.proofread.message(format!(
+                            "Painted {} fragment(s) as {}",
+                            response.changed,
+                            if response.target_id == 0 {
+                                "background".into()
+                            } else {
+                                format!("ID {}", response.target_id)
+                            }
+                        ));
+                        if let Some(value) = inspected {
+                            self.select_proof_segment(name.clone(), value.id);
+                            self.dispatch_feature(FeatureCommand::SelectLabel {
+                                layer: LayerId::new(name.clone()),
+                                value,
+                                additive: false,
+                            });
+                        }
+                        self.refresh_segment_maps(false);
+                        self.dispatch_feature(FeatureCommand::LabelContentChanged {
+                            layer: LayerId::new(name.clone()),
                         });
                     }
-                    self.refresh_segment_maps(false);
-                    self.dispatch_feature(FeatureCommand::LabelContentChanged {
-                        layer: LayerId::new(name.clone()),
-                    });
-                }
-                Err(message) => {
-                    self.proof_failed(&name, "Paint", message);
-                }
-            }),
+                    Err(message) => {
+                        self.proof_failed(&name, "Paint", message);
+                    }
+                },
+            ),
         );
     }
 

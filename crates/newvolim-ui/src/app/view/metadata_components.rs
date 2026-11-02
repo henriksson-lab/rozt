@@ -159,7 +159,8 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
     );
     let snapshot = controller.snapshot();
     let rows = RwSignal::new(Vec::<MetadataDraftRow>::new());
-    let error = controller.error();
+    let request_error = controller.error();
+    let validation_error = RwSignal::new(None::<String>);
     let dataset = StoredValue::new(dataset);
     Effect::new(move |_| {
         if !open.get() {
@@ -192,7 +193,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
             <div class="modal-backdrop" on:pointerdown=move |_| open.set(false)>
                 <section class="metadata-dialog" on:pointerdown=|event: web_sys::PointerEvent| event.stop_propagation()>
                     <header><h3>"Image metadata"</h3><button class="plain-button" on:click=move |_| open.set(false)>"Close"</button></header>
-                    {move || error.get().map(|message| view! { <div class="error">{message}</div> })}
+                    {move || request_error.get().or_else(|| validation_error.get()).map(|message| view! { <div class="error">{message}</div> })}
                     <div class="metadata-table">
                         <div class="metadata-heading"><b>"Key"</b><b>"Type"</b><b>"Value"</b><b>"Name"</b><b>"Unit"</b><b>"Description"</b><span></span></div>
                         {move || rows.get().into_iter().enumerate().map(|(index, row)| view! {
@@ -215,7 +216,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                             let Some(current) = snapshot.get_untracked() else { return; };
                             let result = rows.get_untracked().into_iter().map(|row| Ok((row.key.trim().to_owned(), metadata_property(&row)?))).collect::<Result<std::collections::BTreeMap<_, _>, String>>();
                             match result {
-                                Err(message) => error.set(Some(message.to_string())),
+                                Err(message) => validation_error.set(Some(message.to_string())),
                                 Ok(properties) => {
                                     if properties == current.document.properties {
                                         open.set(false);

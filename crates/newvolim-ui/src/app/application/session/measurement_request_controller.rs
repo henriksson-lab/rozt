@@ -2,9 +2,8 @@
 
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
-use crate::app::features::measurements::line_profile::LineProfileView;
 use crate::app::services::http_client::get_route;
-use leptos::prelude::Callable;
+use crate::app::services::measurement_store::LineProfileView;
 use leptos::task::spawn_local;
 use newvolim_protocol::OrthogonalPlane as Plane;
 

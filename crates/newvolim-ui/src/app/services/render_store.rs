@@ -228,6 +228,7 @@ pub(in crate::app) struct RenderInvalidationState {
     settings_inflight: StoredValue<bool>,
     settings_dirty: StoredValue<Option<SceneSettings>>,
     scene_mutations: StoredValue<SceneMutationCoordinator>,
+    volume_refresh_revision: RwSignal<u64>,
 }
 
 impl RenderInvalidationState {
@@ -240,6 +241,7 @@ impl RenderInvalidationState {
             settings_inflight: StoredValue::new(false),
             settings_dirty: StoredValue::new(None),
             scene_mutations: StoredValue::new(SceneMutationCoordinator::default()),
+            volume_refresh_revision: RwSignal::new(0),
         }
     }
 
@@ -279,6 +281,9 @@ impl RenderInvalidationState {
 
     pub(in crate::app) fn volume_dirty(self) -> bool {
         self.volume_dirty.get_value()
+    }
+    pub(in crate::app) fn volume_refresh_revision(self) -> ReadSignal<u64> {
+        self.volume_refresh_revision.read_only()
     }
     pub(in crate::app) fn browser_dirty(self) -> bool {
         self.browser_dirty.get_value()
@@ -398,6 +403,7 @@ pub(in crate::app) enum RenderCommand {
     BrowserRequestStarted(RequestToken, VolumePresentationKey),
     BrowserRequestFinished,
     VolumeInvalidated,
+    VolumeRefreshRequested,
     VolumeSchedulingStarted,
     RequestTrackingStarted(VolumeRequestStart),
     RequestTrackingFinished,
@@ -510,6 +516,10 @@ impl RenderStore {
             }
             RenderCommand::BrowserRequestFinished => self.transport.browser_request.set_value(None),
             RenderCommand::VolumeInvalidated => self.invalidation.volume_dirty.set_value(true),
+            RenderCommand::VolumeRefreshRequested => self
+                .invalidation
+                .volume_refresh_revision
+                .update(|revision| *revision = revision.wrapping_add(1)),
             RenderCommand::VolumeSchedulingStarted => {
                 self.invalidation.volume_dirty.set_value(false)
             }
@@ -614,6 +624,7 @@ impl RenderStore {
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.transport.browser_request.set_value(None);
         self.invalidation.volume_dirty.set_value(false);
+        self.invalidation.volume_refresh_revision.set(0);
         self.invalidation.ortho_dirty.set_value(false);
         self.invalidation.browser_dirty.set_value(false);
         self.transport.wire_scene.set_value(None);

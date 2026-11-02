@@ -326,11 +326,11 @@ fn PlateStatisticHistogram(
 #[component]
 fn PlateWellInspector(
     plate: PlateDetail,
-    statistics: RwSignal<HashMap<String, GatePlotResponse>>,
-    statistic_column: RwSignal<String>,
-    statistic_loading: RwSignal<bool>,
-    statistic_catalog_loading: RwSignal<bool>,
-    statistic_error: RwSignal<Option<String>>,
+    statistics: ReadSignal<HashMap<String, GatePlotResponse>>,
+    statistic_column: ReadSignal<String>,
+    statistic_loading: ReadSignal<bool>,
+    statistic_catalog_loading: ReadSignal<bool>,
+    statistic_error: ReadSignal<Option<String>>,
     statistic_selected_wells: RwSignal<Vec<String>>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();

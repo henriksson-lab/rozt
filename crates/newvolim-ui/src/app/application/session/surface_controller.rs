@@ -261,10 +261,15 @@ impl SurfaceController {
 impl super::Session {
     /// Compose the surface application boundary without exposing request authority to the view.
     pub(in crate::app) fn surface_controller(self) -> SurfaceController {
+        let render = self.resources.render();
         SurfaceController::new(
             self.workspace_requests,
             self.shell,
-            Callback::new(move |_| self.request_volume()),
+            Callback::new(move |_| {
+                render.apply(
+                    crate::app::services::render_store::RenderCommand::VolumeRefreshRequested,
+                )
+            }),
         )
     }
 }

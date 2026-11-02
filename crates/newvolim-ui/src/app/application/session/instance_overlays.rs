@@ -365,8 +365,13 @@ impl super::Session {
         InstanceOverlayKey(self.instance_overlay_requests())
     }
     pub(in crate::app) fn refresh_instance_overlays(self) {
+        let render = self.resources.render();
         self.instance_overlay_render
-            .refresh(Callback::new(move |_| self.request_volume()));
+            .refresh(Callback::new(move |_| {
+                render.apply(
+                    crate::app::services::render_store::RenderCommand::VolumeRefreshRequested,
+                )
+            }));
     }
     pub(in crate::app) fn set_instance_overlay(
         self,

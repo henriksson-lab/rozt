@@ -3,6 +3,7 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
+use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::feature_store::FeatureDomainCommand;
 use crate::app::services::http_client::{get_route, get_route_abortable};
@@ -60,7 +61,7 @@ impl TrackingRequestController {
         let key = (objects.clone(), track, down);
         let ticket = match self.lineage_jump.issue(key) {
             Ok(ticket) => ticket,
-            Err(error) => return self.shell.fail(error.to_string()),
+            Err(error) => return self.shell.fail(js_error(error)),
         };
         let features = self.resources.features();
         spawn_local(async move {

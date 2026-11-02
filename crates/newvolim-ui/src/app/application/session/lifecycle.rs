@@ -228,7 +228,6 @@ impl Session {
         let identity = super::identity_store::SessionIdentityStore::new(saved_open_datasets());
         let origin = identity.origin_signal();
         let dataset = identity.dataset_signal();
-        let catalog = identity.catalog_signal();
         let requests = super::requests::SessionRequestAuthority::new();
         let resources = super::resources::SessionResources::new();
         let workspace_requests =
@@ -330,12 +329,20 @@ impl Session {
         let route = RouteStore::new(WorkspaceRoute::parse(
             &window().location().search().unwrap_or_default(),
         ));
-        Self {
+        let session = Self {
             analysis_actions: super::capabilities::AnalysisActions::new(
                 route, analysis, origin, requests, shell,
             ),
             plate_actions: super::capabilities::PlateActions::new(
-                route, plate, origin, requests, catalog,
+                route,
+                plate,
+                origin,
+                requests,
+                Callback::new(move |plates| {
+                    identity.dispatch(super::identity_store::SessionIdentityCommand::PlatesLoaded(
+                        plates,
+                    ));
+                }),
             ),
             #[cfg(not(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam")))]
             sam_capability: super::capabilities::SamCapability,
@@ -383,7 +390,17 @@ impl Session {
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
             plate,
-        }
+        };
+        let refresh_revision = resources.render().invalidation().volume_refresh_revision();
+        let observed_revision = StoredValue::new(refresh_revision.get_untracked());
+        Effect::new(move || {
+            let revision = refresh_revision.get();
+            if observed_revision.get_value() != revision {
+                observed_revision.set_value(revision);
+                session.request_volume();
+            }
+        });
+        session
     }
 
     pub(in crate::app) fn fail(self, message: impl Into<String>) {

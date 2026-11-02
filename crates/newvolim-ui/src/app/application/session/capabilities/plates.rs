@@ -38,9 +38,7 @@ impl PlateActions {
                         .accepts_connection(connection_generation, &origin)
                         && self.plates.store.finish_list(request_token, &request_key) =>
                 {
-                    self.plates
-                        .catalog
-                        .update(|catalog| catalog.plates = plates)
+                    self.plates.install_plates.run(plates)
                 }
                 Ok(_) => {}
                 Err(message)

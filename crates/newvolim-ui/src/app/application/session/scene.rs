@@ -1057,13 +1057,17 @@ impl Session {
             .status("Validating comparison sources and restoring placement…");
         self.movie_requests.restore_comparison(
             snapshot.clone(),
-            UnsyncCallback::new(move |result| match result {
-                Ok(layers) => {
-                    commands.dispatch(DatasetCommand::ImageLayersLoaded(layers));
-                    self.refresh_peer_annotations();
-                    self.apply_viewer_snapshot(snapshot);
+            UnsyncCallback::new(move |result| {
+                let commands = commands.clone();
+                let snapshot = snapshot.clone();
+                match result {
+                    Ok(layers) => {
+                        commands.dispatch(DatasetCommand::ImageLayersLoaded(layers));
+                        self.refresh_peer_annotations();
+                        self.apply_viewer_snapshot(snapshot);
+                    }
+                    Err(e) => self.fail(e),
                 }
-                Err(e) => self.fail(e),
             }),
         );
     }

@@ -1,6 +1,5 @@
 use crate::app::application::session::Session;
 use crate::app::core::job_support::format_job_timestamp;
-use crate::app::core::request_authority::RequestAuthority;
 use crate::app::features::analysis::model::{
     AnalysisHistogramMode, AnalysisLabelPreference, Embedding3dTransform, EmbeddingCanvasTransform,
     EmbeddingProjector, ImageViewState, PlanePaneController,

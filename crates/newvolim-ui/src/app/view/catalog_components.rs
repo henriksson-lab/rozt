@@ -43,7 +43,8 @@ pub(in crate::app) fn dataset_refused(session: Session) -> bool {
 pub(in crate::app) fn auth_blocked(session: Session) -> bool {
     session.identity.auth_checked().get()
         && session
-            .auth_session
+            .identity
+            .auth_session()
             .get()
             .is_some_and(|auth| auth.required && !auth.authenticated)
 }
@@ -124,7 +125,8 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
     let active_selection_count = Memo::new(move |_| {
         let source = active_source.get();
         session
-            .catalog
+            .identity
+            .catalog()
             .get()
             .entries
             .iter()
@@ -202,7 +204,8 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
     Effect::new(move |_| {
         if visible_columns.get().is_empty() {
             let defaults = session
-                .catalog
+                .identity
+                .catalog()
                 .get()
                 .metadata_keys
                 .into_iter()
@@ -222,7 +225,8 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
         let source = active_source.get();
         let selected_now = selected.get();
         let entries = session
-            .catalog
+            .identity
+            .catalog()
             .get()
             .entries
             .into_iter()

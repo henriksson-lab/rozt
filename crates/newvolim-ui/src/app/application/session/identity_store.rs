@@ -17,6 +17,7 @@ pub(super) enum SessionIdentityCommand {
     WorkspaceCleared,
     CatalogCleared,
     CatalogLoaded(DatasetList),
+    PlatesLoaded(Vec<newvolim_protocol::PlateListEntry>),
     DatasetLocatorsChanged(Vec<String>),
     OpenDatasetsChanged(Vec<CatalogDatasetKey>),
     ActiveDatasetChanged {
@@ -118,6 +119,9 @@ impl SessionIdentityStore {
             SessionIdentityCommand::CatalogCleared => self.catalog.update(CatalogStore::clear),
             SessionIdentityCommand::CatalogLoaded(list) => {
                 self.catalog.update(|catalog| catalog.apply_list(list));
+            }
+            SessionIdentityCommand::PlatesLoaded(plates) => {
+                self.catalog.update(|catalog| catalog.plates = plates);
             }
             SessionIdentityCommand::DatasetLocatorsChanged(locators) => {
                 self.dataset_locators.set(locators);
