@@ -13,6 +13,7 @@ mod labels;
 mod layer_loader;
 mod lifecycle;
 mod measurements;
+pub(in crate::app) mod metadata_controller;
 mod movies;
 mod proofread;
 mod proofread_controller;
@@ -31,6 +32,8 @@ mod shell_effects;
     feature = "ui-overlay-tracking"
 ))]
 mod tracking;
+#[cfg(feature = "ui-pane-tracking")]
+pub(in crate::app) mod tracking_panel_controller;
 #[cfg(feature = "ui-ribbon-vessel")]
 mod vessel_tracing;
 

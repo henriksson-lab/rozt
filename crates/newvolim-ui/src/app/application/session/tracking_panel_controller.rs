@@ -1,0 +1,433 @@
+//! Authority-bound controller for the lineage panel's asynchronous projections.
+
+use crate::api::{core::route_target, tracking};
+use crate::app::application::session::Session;
+use crate::app::core::request_authority::RequestAuthority;
+use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::http_client::{
+    get_route, get_route_abortable, js_error, patch_route, post_route,
+};
+use crate::tracking_lineage::LineageMutationSnapshot;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use newvolim_protocol::{
+    FeatureSeries, LineageAnnotationOperation, LineageAnnotationSnapshot, TrackingOverviewQuery,
+    TrackingSeriesBatchRequest,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AnnotationRequestKey {
+    dataset: String,
+    objects: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FeatureRequestKey {
+    dataset: String,
+    objects: String,
+    tracks: Vec<u64>,
+    columns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OverviewRequestKey {
+    dataset: String,
+    objects: String,
+    min_branches: usize,
+    bubbles: bool,
+    bubble_frames: u32,
+}
+
+pub(in crate::app) enum TrackingPanelCommand {
+    ClearAnnotations,
+    LoadAnnotations {
+        dataset: String,
+        objects: String,
+    },
+    MutateAnnotation {
+        dataset: String,
+        objects: String,
+        change: LineageAnnotationOperation,
+    },
+    LoadFeatures {
+        dataset: String,
+        objects: String,
+        tracks: Vec<u64>,
+        columns: Vec<String>,
+    },
+    ClearFeatures,
+    LoadOverview {
+        dataset: String,
+        objects: String,
+        query: TrackingOverviewQuery,
+    },
+    ClearOverview,
+    Retire,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct TrackingPanelController {
+    session: Session,
+    annotations_request: RequestAuthority<AnnotationRequestKey>,
+    features_request: RequestAuthority<FeatureRequestKey>,
+    overview_request: RequestAuthority<OverviewRequestKey>,
+    annotations: RwSignal<LineageAnnotationSnapshot>,
+    annotation_loading: RwSignal<bool>,
+    annotation_saving: RwSignal<bool>,
+    annotation_error: RwSignal<Option<String>>,
+    feature_data: RwSignal<Vec<FeatureSeries>>,
+    feature_loading: RwSignal<bool>,
+    feature_error: RwSignal<Option<String>>,
+    overview_loading: RwSignal<bool>,
+    overview_error: RwSignal<Option<String>>,
+}
+
+impl TrackingPanelController {
+    pub(in crate::app) fn new(session: Session) -> Self {
+        Self {
+            session,
+            annotations_request: RequestAuthority::new(),
+            features_request: RequestAuthority::new(),
+            overview_request: RequestAuthority::new(),
+            annotations: RwSignal::new(LineageAnnotationSnapshot::default()),
+            annotation_loading: RwSignal::new(false),
+            annotation_saving: RwSignal::new(false),
+            annotation_error: RwSignal::new(None),
+            feature_data: RwSignal::new(Vec::new()),
+            feature_loading: RwSignal::new(false),
+            feature_error: RwSignal::new(None),
+            overview_loading: RwSignal::new(false),
+            overview_error: RwSignal::new(None),
+        }
+    }
+
+    pub(in crate::app) fn annotations(self) -> RwSignal<LineageAnnotationSnapshot> {
+        self.annotations
+    }
+
+    pub(in crate::app) fn annotation_loading(self) -> RwSignal<bool> {
+        self.annotation_loading
+    }
+
+    pub(in crate::app) fn annotation_saving(self) -> RwSignal<bool> {
+        self.annotation_saving
+    }
+
+    pub(in crate::app) fn annotation_error(self) -> RwSignal<Option<String>> {
+        self.annotation_error
+    }
+
+    pub(in crate::app) fn feature_data(self) -> RwSignal<Vec<FeatureSeries>> {
+        self.feature_data
+    }
+
+    pub(in crate::app) fn feature_loading(self) -> RwSignal<bool> {
+        self.feature_loading
+    }
+
+    pub(in crate::app) fn feature_error(self) -> RwSignal<Option<String>> {
+        self.feature_error
+    }
+
+    pub(in crate::app) fn overview_loading(self) -> RwSignal<bool> {
+        self.overview_loading
+    }
+
+    pub(in crate::app) fn overview_error(self) -> RwSignal<Option<String>> {
+        self.overview_error
+    }
+
+    pub(in crate::app) fn dispatch(self, command: TrackingPanelCommand) {
+        match command {
+            TrackingPanelCommand::ClearAnnotations => self.clear_annotations(),
+            TrackingPanelCommand::LoadAnnotations { dataset, objects } => {
+                self.load_annotations(dataset, objects)
+            }
+            TrackingPanelCommand::MutateAnnotation {
+                dataset,
+                objects,
+                change,
+            } => self.mutate_annotation(dataset, objects, change),
+            TrackingPanelCommand::LoadFeatures {
+                dataset,
+                objects,
+                tracks,
+                columns,
+            } => self.load_features(dataset, objects, tracks, columns),
+            TrackingPanelCommand::ClearFeatures => self.clear_features(),
+            TrackingPanelCommand::LoadOverview {
+                dataset,
+                objects,
+                query,
+            } => self.load_overview(dataset, objects, query),
+            TrackingPanelCommand::ClearOverview => self.clear_overview(),
+            TrackingPanelCommand::Retire => self.retire(),
+        }
+    }
+
+    fn clear_annotations(self) {
+        self.annotations_request.retire();
+        self.annotations.set(LineageAnnotationSnapshot::default());
+        self.annotation_loading.set(false);
+        self.annotation_saving.set(false);
+        self.annotation_error.set(None);
+    }
+
+    fn clear_features(self) {
+        self.features_request.retire();
+        self.feature_data.set(Vec::new());
+        self.feature_loading.set(false);
+        self.feature_error.set(None);
+    }
+
+    fn clear_overview(self) {
+        self.overview_request.retire();
+        self.session
+            .resources
+            .features()
+            .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
+        self.overview_loading.set(false);
+        self.overview_error.set(None);
+    }
+
+    fn load_annotations(self, dataset: String, objects: String) {
+        self.annotations.set(LineageAnnotationSnapshot::default());
+        self.annotation_error.set(None);
+        self.annotation_saving.set(false);
+        self.annotation_loading.set(true);
+        let Some(identity) = self.session.workspace_requests.identity() else {
+            self.annotation_loading.set(false);
+            return;
+        };
+        let key = AnnotationRequestKey {
+            dataset: dataset.clone(),
+            objects: objects.clone(),
+        };
+        let ticket = match self.annotations_request.issue(key) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.annotation_loading.set(false);
+                self.annotation_error.set(Some(js_error(error)));
+                return;
+            }
+        };
+        let target = tracking::tracking_annotations_target(&identity.origin, &dataset, &objects);
+        spawn_local(async move {
+            let result = match target {
+                Ok(target) => get_route_abortable(&target, ticket.signal()).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.session.workspace_requests.accepts(&identity)
+                || !self.annotations_request.accepts(&ticket)
+            {
+                return;
+            }
+            match result {
+                Ok(snapshot) => self.annotations.set(snapshot),
+                Err(error) => self.annotation_error.set(Some(error.to_string())),
+            }
+            self.annotation_loading.set(false);
+            self.annotations_request.finish(&ticket);
+        });
+    }
+
+    fn mutate_annotation(
+        self,
+        dataset: String,
+        objects: String,
+        change: LineageAnnotationOperation,
+    ) {
+        let Some(identity) = self.session.workspace_requests.identity() else {
+            self.annotation_error.set(Some(
+                "The dataset tab closed before the lineage edit started".into(),
+            ));
+            return;
+        };
+        let key = AnnotationRequestKey {
+            dataset: dataset.clone(),
+            objects: objects.clone(),
+        };
+        let ticket = match self.annotations_request.issue(key) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.annotation_error.set(Some(js_error(error)));
+                return;
+            }
+        };
+        let target = tracking::tracking_annotations_target(&identity.origin, &dataset, &objects);
+        let request = LineageMutationSnapshot {
+            value: self.annotations.get_untracked(),
+            request_generation: 1,
+            saving: true,
+            error: None,
+        }
+        .mutation(change);
+        self.annotation_loading.set(false);
+        self.annotation_saving.set(true);
+        self.annotation_error.set(None);
+        spawn_local(async move {
+            let result =
+                match route_target::<newvolim_api_contracts::endpoints::TrackingAnnotationsMutate>(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetTrackingPath { dataset, objects },
+                    &newvolim_protocol::NoParameters {},
+                ) {
+                    Ok(target) => {
+                        patch_route::<newvolim_api_contracts::endpoints::TrackingAnnotationsMutate>(
+                            &target, &request,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error.into()),
+                };
+            if !self.session.workspace_requests.accepts(&identity)
+                || !self.annotations_request.accepts(&ticket)
+            {
+                return;
+            }
+            self.annotation_saving.set(false);
+            match result {
+                Ok(snapshot) => self.annotations.set(snapshot),
+                Err(error) => {
+                    if let Ok(target) = target {
+                        if let Ok(snapshot) = get_route(&target).await {
+                            if self.session.workspace_requests.accepts(&identity)
+                                && self.annotations_request.accepts(&ticket)
+                            {
+                                self.annotations.set(snapshot);
+                            }
+                        }
+                    }
+                    if self.session.workspace_requests.accepts(&identity)
+                        && self.annotations_request.accepts(&ticket)
+                    {
+                        self.annotation_error.set(Some(error.to_string()));
+                    }
+                }
+            }
+            self.annotations_request.finish(&ticket);
+        });
+    }
+
+    fn load_features(
+        self,
+        dataset: String,
+        objects: String,
+        tracks: Vec<u64>,
+        columns: Vec<String>,
+    ) {
+        self.feature_data.set(Vec::new());
+        self.feature_error.set(None);
+        self.feature_loading.set(false);
+        if columns.is_empty() {
+            self.features_request.retire();
+            return;
+        }
+        let Some(identity) = self.session.workspace_requests.identity() else {
+            return;
+        };
+        let key = FeatureRequestKey {
+            dataset: dataset.clone(),
+            objects: objects.clone(),
+            tracks: tracks.clone(),
+            columns: columns.clone(),
+        };
+        let ticket = match self.features_request.issue(key) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.feature_error.set(Some(js_error(error)));
+                return;
+            }
+        };
+        self.feature_loading.set(true);
+        let target = route_target::<newvolim_api_contracts::endpoints::TrackingSeriesBatch>(
+            &identity.origin,
+            &newvolim_api_contracts::endpoints::DatasetTrackingPath { dataset, objects },
+            &newvolim_protocol::NoParameters {},
+        );
+        spawn_local(async move {
+            let result = match target {
+                Ok(target) => {
+                    post_route(&target, &TrackingSeriesBatchRequest { tracks, columns }).await
+                }
+                Err(error) => Err(error.into()),
+            };
+            if !self.session.workspace_requests.accepts(&identity)
+                || !self.features_request.accepts(&ticket)
+            {
+                return;
+            }
+            match result {
+                Ok(data) => self.feature_data.set(data),
+                Err(error) => self.feature_error.set(Some(error.to_string())),
+            }
+            self.feature_loading.set(false);
+            self.features_request.finish(&ticket);
+        });
+    }
+
+    fn load_overview(self, dataset: String, objects: String, query: TrackingOverviewQuery) {
+        self.session
+            .resources
+            .features()
+            .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
+        self.overview_error.set(None);
+        self.overview_loading.set(true);
+        let Some(identity) = self.session.workspace_requests.identity() else {
+            self.overview_loading.set(false);
+            return;
+        };
+        let key = OverviewRequestKey {
+            dataset: dataset.clone(),
+            objects: objects.clone(),
+            min_branches: query.min_branches,
+            bubbles: query.bubbles,
+            bubble_frames: query.bubble_frames,
+        };
+        let ticket = match self.overview_request.issue(key) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.overview_loading.set(false);
+                self.overview_error.set(Some(js_error(error)));
+                return;
+            }
+        };
+        let target = route_target::<newvolim_api_contracts::endpoints::TrackingOverview>(
+            &identity.origin,
+            &newvolim_api_contracts::endpoints::DatasetTrackingPath { dataset, objects },
+            &query,
+        );
+        spawn_local(async move {
+            let result = match target {
+                Ok(target) => get_route_abortable(&target, ticket.signal()).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.session.workspace_requests.accepts(&identity)
+                || !self.overview_request.accepts(&ticket)
+            {
+                return;
+            }
+            match result {
+                Ok(list) => {
+                    self.session
+                        .resources
+                        .features()
+                        .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(list));
+                }
+                Err(error) => self.overview_error.set(Some(error.to_string())),
+            }
+            self.overview_loading.set(false);
+            self.overview_request.finish(&ticket);
+        });
+    }
+
+    fn retire(self) {
+        self.annotations_request.retire();
+        self.features_request.retire();
+        self.overview_request.retire();
+        self.annotation_loading.set(false);
+        self.annotation_saving.set(false);
+        self.feature_loading.set(false);
+        self.overview_loading.set(false);
+    }
+}

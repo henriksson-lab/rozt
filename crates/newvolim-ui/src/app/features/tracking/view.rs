@@ -8,28 +8,24 @@
 use std::collections::{BTreeMap, HashSet};
 
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use wasm_bindgen::JsCast;
 
-use crate::api::{
-    core::route_target,
-    tracking::{self, link_kind_name, track_reason_name},
+use crate::api::tracking::{link_kind_name, track_reason_name};
+#[cfg(feature = "ui-pane-tracking")]
+use crate::app::application::session::tracking_panel_controller::{
+    TrackingPanelCommand, TrackingPanelController,
 };
 use crate::app::application::session::Session;
-use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
-use crate::app::services::http_client::{download_bytes, get_route, patch_route, post_route};
+use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::http_client::download_bytes;
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::overlay_colors::hashed_color;
-use crate::tracking_lineage::{
-    accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
-};
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use newvolim_protocol::{
-    BandBin, DaughterOutcome, DivisionOutcome, FeatureSeries, GateClause,
-    LineageAnnotationOperation, LineageAnnotationSnapshot, LineagePropertyTarget,
-    LineagePropertyValue, LineageResponse, LineageTrack, NoParameters, OrthogonalPlane as Plane,
-    SeriesPoint, TrackEdge, TrackingOverviewQuery, TrackingSeriesBatchRequest, TrailOverlay,
+    BandBin, DaughterOutcome, DivisionOutcome, GateClause, LineageAnnotationOperation,
+    LineagePropertyTarget, LineagePropertyValue, LineageResponse, LineageTrack,
+    OrthogonalPlane as Plane, SeriesPoint, TrackEdge, TrackingOverviewQuery, TrailOverlay,
 };
 
 /// Which part of the lineage around the selected track the trails and series cover.
@@ -185,91 +181,6 @@ fn lineage_rows(lineage: &LineageResponse) -> Vec<LineageTrack> {
     out
 }
 
-fn save_lineage_annotation(
-    session: Session,
-    source: Memo<Option<(String, String)>>,
-    generation: StoredValue<u64>,
-    dataset: String,
-    objects: String,
-    annotations: RwSignal<LineageAnnotationSnapshot>,
-    saving: RwSignal<bool>,
-    error: RwSignal<Option<String>>,
-    change: LineageAnnotationOperation,
-) {
-    let Some(identity) = session.workspace_requests.identity() else {
-        error.set(Some(
-            "The dataset tab closed before the lineage edit started".into(),
-        ));
-        return;
-    };
-    let expected_source = (dataset.clone(), objects.clone());
-    let request_generation = generation.get_value().wrapping_add(1).max(1);
-    generation.set_value(request_generation);
-    let origin = identity.origin.clone();
-    let target = match tracking::tracking_annotations_target(&origin, &dataset, &objects) {
-        Ok(target) => target,
-        Err(message) => {
-            error.set(Some(message.to_string()));
-            return;
-        }
-    };
-    let request = LineageMutationSnapshot {
-        value: annotations.get_untracked(),
-        request_generation,
-        saving: true,
-        error: None,
-    }
-    .mutation(change);
-    saving.set(true);
-    error.set(None);
-    spawn_local(async move {
-        let result = patch_route::<newvolim_api_contracts::endpoints::TrackingAnnotationsMutate>(
-            &route_target::<newvolim_api_contracts::endpoints::TrackingAnnotationsMutate>(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetTrackingPath {
-                    dataset: dataset.clone(),
-                    objects: objects.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            )
-            .expect("tracking mutation path"),
-            &request,
-        )
-        .await;
-        // Terminal bookkeeping belongs to this component even when its tab was superseded.
-        if accepts_lineage_completion(generation.get_value(), request_generation) {
-            saving.set(false);
-        }
-        if !session.workspace_requests.accepts(&identity)
-            || source.get_untracked().as_ref() != Some(&expected_source)
-            || !accepts_lineage_completion(generation.get_value(), request_generation)
-        {
-            return;
-        }
-        match result {
-            Ok(snapshot) => annotations.set(snapshot),
-            Err(message) => {
-                // A second browser may have advanced the revision. Refresh immediately so the
-                // next edit is based on visible current state rather than repeatedly conflicting.
-                if let Ok(snapshot) = get_route(&target).await {
-                    if session.workspace_requests.accepts(&identity)
-                        && source.get_untracked().as_ref() == Some(&expected_source)
-                        && accepts_lineage_completion(generation.get_value(), request_generation)
-                    {
-                        annotations.set(snapshot);
-                    }
-                }
-                if session.workspace_requests.accepts(&identity)
-                    && source.get_untracked().as_ref() == Some(&expected_source)
-                    && accepts_lineage_completion(generation.get_value(), request_generation)
-                {
-                    error.set(Some(message.to_string()));
-                }
-            }
-        }
-    });
-}
-
 fn property_value_text(value: &LineagePropertyValue) -> String {
     match value {
         LineagePropertyValue::Boolean(value) => value.to_string(),
@@ -284,16 +195,16 @@ fn property_value_text(value: &LineagePropertyValue) -> String {
 #[component]
 pub fn LineagePanel() -> impl IntoView {
     let session = expect_context::<Session>();
+    let controller = TrackingPanelController::new(session);
     let min_branches = RwSignal::new(1usize);
     let bubbles_only = RwSignal::new(false);
     let bubble_frames = RwSignal::new(3u32);
-    let loading = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let annotations = RwSignal::new(LineageAnnotationSnapshot::default());
-    let annotation_loading = RwSignal::new(false);
-    let annotation_saving = RwSignal::new(false);
-    let annotation_mutation_generation = StoredValue::new(0_u64);
-    let annotation_error = RwSignal::new(None::<String>);
+    let loading = controller.overview_loading();
+    let error = controller.overview_error();
+    let annotations = controller.annotations();
+    let annotation_loading = controller.annotation_loading();
+    let annotation_saving = controller.annotation_saving();
+    let annotation_error = controller.annotation_error();
     let annotation_filter = RwSignal::new("all".to_owned());
     let annotation_search = RwSignal::new(String::new());
     let track_property_key = RwSignal::new(String::new());
@@ -352,52 +263,17 @@ pub fn LineagePanel() -> impl IntoView {
             })
             .unwrap_or_default()
     });
-    Effect::new(move |_| {
-        let current = source.get();
-        annotation_mutation_generation.set_value(
-            annotation_mutation_generation
-                .get_value()
-                .wrapping_add(1)
-                .max(1),
-        );
-        annotation_saving.set(false);
-        let origin = session.origin.get();
-        annotations.set(LineageAnnotationSnapshot::default());
-        annotation_error.set(None);
-        let Some((dataset, objects)) = current else {
-            annotation_loading.set(false);
-            return;
-        };
-        let Some(identity) = session.workspace_requests.identity() else {
-            annotation_loading.set(false);
-            return;
-        };
-        annotation_loading.set(true);
-        let target = match tracking::tracking_annotations_target(&origin, &dataset, &objects) {
-            Ok(target) => target,
-            Err(message) => {
-                annotation_error.set(Some(message.to_string()));
-                annotation_loading.set(false);
-                return;
-            }
-        };
-        spawn_local(async move {
-            let result = get_route(&target).await;
-            if !session.workspace_requests.accepts(&identity) {
-                return;
-            }
-            match result {
-                Ok(snapshot) => annotations.set(snapshot),
-                Err(message) => annotation_error.set(Some(message.to_string())),
-            }
-            annotation_loading.set(false);
-        });
+    Effect::new(move |_| match source.get() {
+        Some((dataset, objects)) => {
+            controller.dispatch(TrackingPanelCommand::LoadAnnotations { dataset, objects })
+        }
+        None => controller.dispatch(TrackingPanelCommand::ClearAnnotations),
     });
     let chosen_features = RwSignal::new(Vec::<String>::new());
     let feature_traces = RwSignal::new(false);
-    let feature_data = RwSignal::new(Vec::<FeatureSeries>::new());
-    let feature_error = RwSignal::new(None::<String>);
-    let feature_loading = RwSignal::new(false);
+    let feature_data = controller.feature_data();
+    let feature_error = controller.feature_error();
+    let feature_loading = controller.feature_loading();
     let initialized = StoredValue::new(None::<(String, String)>);
     Effect::new(move |_| {
         let current_source = source.get();
@@ -427,67 +303,25 @@ pub fn LineagePanel() -> impl IntoView {
             }
         }
     });
-    let feature_generation = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let feature_cleanup = feature_generation.clone();
-    on_cleanup(move || {
-        feature_cleanup.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    });
     Effect::new(move |_| {
         let source = source.get();
         let lineage = session.resources.features().track_lineage().get();
         let columns = chosen_features.get();
-        let origin = session.origin.get();
-        let request = feature_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1);
-        let generation = feature_generation.clone();
-        feature_data.set(Vec::new());
-        feature_error.set(None);
-        feature_loading.set(false);
         let (Some((dataset, objects)), Some(lineage)) = (source, lineage) else {
-            return;
-        };
-        let Some(identity) = session.workspace_requests.identity() else {
+            controller.dispatch(TrackingPanelCommand::ClearFeatures);
             return;
         };
         if columns.is_empty() {
+            controller.dispatch(TrackingPanelCommand::ClearFeatures);
             return;
         }
         let tracks: Vec<_> = lineage.tracks.iter().map(|track| track.track_id).collect();
-        feature_loading.set(true);
-        let empty = newvolim_protocol::NoParameters {};
-        let target = route_target::<newvolim_api_contracts::endpoints::TrackingSeriesBatch>(
-            &origin,
-            &newvolim_api_contracts::endpoints::DatasetTrackingPath { dataset, objects },
-            &empty,
-        );
-        spawn_local(async move {
-            let result = match target {
-                Ok(target) => {
-                    post_route(
-                        &target,
-                        &newvolim_protocol::TrackingSeriesBatchRequest { tracks, columns },
-                    )
-                    .await
-                }
-                Err(error) => Err(error.into()),
-            };
-            if !session.workspace_requests.accepts(&identity)
-                || generation.load(std::sync::atomic::Ordering::Relaxed) != request
-            {
-                return;
-            }
-            match result {
-                Ok(data) => feature_data.set(data),
-                Err(error) => feature_error.set(Some(error.to_string())),
-            }
-            feature_loading.set(false);
+        controller.dispatch(TrackingPanelCommand::LoadFeatures {
+            dataset,
+            objects,
+            tracks,
+            columns,
         });
-    });
-    let generation = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let cleanup = generation.clone();
-    on_cleanup(move || {
-        cleanup.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
     Effect::new(move |_| {
         let source = source.get();
@@ -497,57 +331,31 @@ pub fn LineagePanel() -> impl IntoView {
         let branches = min_branches.get();
         let bubbles = bubbles_only.get();
         let frames = bubble_frames.get();
-        let origin = session.origin.get();
-        let request = generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1);
-        let generation = generation.clone();
-        session
-            .resources
-            .features()
-            .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
-        error.set(None);
         let Some((dataset, objects)) = source else {
-            loading.set(false);
+            controller.dispatch(TrackingPanelCommand::ClearOverview);
             return;
         };
-        let Some(identity) = session.workspace_requests.identity() else {
-            loading.set(false);
-            return;
-        };
-        loading.set(true);
-        let target = route_target::<newvolim_api_contracts::endpoints::TrackingOverview>(
-            &origin,
-            &newvolim_api_contracts::endpoints::DatasetTrackingPath { dataset, objects },
-            &newvolim_protocol::TrackingOverviewQuery {
+        controller.dispatch(TrackingPanelCommand::LoadOverview {
+            dataset,
+            objects,
+            query: TrackingOverviewQuery {
                 min_branches: branches,
                 bubbles,
                 bubble_frames: frames,
                 limit: 2_000,
             },
-        );
-        spawn_local(async move {
-            let result = match target {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            };
-            if !session.workspace_requests.accepts(&identity)
-                || generation.load(std::sync::atomic::Ordering::Relaxed) != request
-            {
-                return;
-            }
-            match result {
-                Ok(list) => {
-                    session
-                        .resources
-                        .features()
-                        .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(list));
-                }
-                Err(message) => error.set(Some(message.to_string())),
-            }
-            loading.set(false);
         });
     });
+    on_cleanup(move || controller.dispatch(TrackingPanelCommand::Retire));
+    let save_annotation = move |change| {
+        if let Some((dataset, objects)) = source.get_untracked() {
+            controller.dispatch(TrackingPanelCommand::MutateAnnotation {
+                dataset,
+                objects,
+                change,
+            });
+        }
+    };
     view! {
         <section class="pane lineage-pane">
             <header class="pane-header lineage-header">
@@ -790,7 +598,7 @@ pub fn LineagePanel() -> impl IntoView {
                                 let property_chips=track_properties.into_iter().map(|(key,value)|{
                                     let remove_key=key.clone();
                                     view!{<span class="lineage-property-chip">{format!("{key} = {}",property_value_text(&value))}<button title="Remove branch property" disabled=move||annotation_saving.get() on:click=move |_|{
-                                        if let Some((dataset,objects))=source.get_untracked(){save_lineage_annotation(session,source,annotation_mutation_generation,dataset,objects,annotations,annotation_saving,annotation_error,LineageAnnotationOperation::RemoveProperty{target:LineagePropertyTarget::Track{track_id},key:remove_key.clone()});}
+                                        save_annotation(LineageAnnotationOperation::RemoveProperty{target:LineagePropertyTarget::Track{track_id},key:remove_key.clone()});
                                     }>"×"</button></span>}
                                 }).collect_view();
                                 let division=if track.children.len()>1 {
@@ -811,7 +619,7 @@ pub fn LineagePanel() -> impl IntoView {
                                                     "notAssessable"=>LineageAnnotationOperation::SetDaughterOutcome{parent_track_id:track_id,daughter_track_id:daughter,outcome:DaughterOutcome::NotAssessable},
                                                     _=>LineageAnnotationOperation::ClearDaughterOutcome{parent_track_id:track_id,daughter_track_id:daughter},
                                                 };
-                                                if let Some((dataset,objects))=source.get_untracked(){save_lineage_annotation(session,source,annotation_mutation_generation,dataset,objects,annotations,annotation_saving,annotation_error,change);}
+                                                save_annotation(change);
                                             }>
                                                 <option value="" prop:selected=current.is_none()>"Unreviewed"</option>
                                                 <option value="present" prop:selected=current==Some(DaughterOutcome::Present)>"Present"</option>
@@ -824,7 +632,7 @@ pub fn LineagePanel() -> impl IntoView {
                                                 let confidence=suggestion.confidence.map(|value|format!(" · {:.0}%",value*100.0)).unwrap_or_default();
                                                 view!{<span class="lineage-suggestion">{format!("Suggested: {outcome} · {}{}{confidence}",suggestion.model,suggestion.model_revision.as_ref().map(|revision|format!(" @ {revision}")).unwrap_or_default())}
                                                     <button disabled=move||annotation_saving.get() on:click=move |_|{
-                                                        if let (Some(suggestion),Some((dataset,objects)))=(accept_suggestion.clone(),source.get_untracked()){save_lineage_annotation(session,source,annotation_mutation_generation,dataset,objects,annotations,annotation_saving,annotation_error,LineageAnnotationOperation::SetDaughterOutcome{parent_track_id:track_id,daughter_track_id:daughter,outcome:suggestion.outcome});}
+                                                        if let Some(suggestion)=accept_suggestion.clone(){save_annotation(LineageAnnotationOperation::SetDaughterOutcome{parent_track_id:track_id,daughter_track_id:daughter,outcome:suggestion.outcome});}
                                                     }>"Accept"</button>
                                                 </span>}
                                             })}
@@ -835,17 +643,17 @@ pub fn LineagePanel() -> impl IntoView {
                                 } else {view!{<div class="hint">"This branch does not end in a division."</div>}.into_any()};
                                 view!{<div class="lineage-classifier-section"><h4>{format!("Branch {track_id}")}</h4><div class="lineage-property-list">{property_chips}</div>
                                     <div class="row"><input placeholder="property" prop:value=move||track_property_key.get() on:input=move|ev|track_property_key.set(event_target_value(&ev))/><input placeholder="value" prop:value=move||track_property_value.get() on:input=move|ev|track_property_value.set(event_target_value(&ev))/><button disabled=move||annotation_saving.get()||track_property_key.get().trim().is_empty() on:click=move |_|{
-                                        if let Some((dataset,objects))=source.get_untracked(){let key=track_property_key.get_untracked();let value=track_property_value.get_untracked();save_lineage_annotation(session,source,annotation_mutation_generation,dataset,objects,annotations,annotation_saving,annotation_error,LineageAnnotationOperation::SetProperty{target:LineagePropertyTarget::Track{track_id},key,value:LineagePropertyValue::Category(value)});track_property_key.set(String::new());track_property_value.set(String::new());}
+                                        let key=track_property_key.get_untracked();let value=track_property_value.get_untracked();save_annotation(LineageAnnotationOperation::SetProperty{target:LineagePropertyTarget::Track{track_id},key,value:LineagePropertyValue::Category(value)});track_property_key.set(String::new());track_property_value.set(String::new());
                                     }>"Add branch property"</button></div>{division}</div>}.into_any()
                             }}
                             {move || {
                                 let lineage_id=lineage.lineage_id;
                                 let properties=annotations.get().lineages.get(&lineage_id).cloned().unwrap_or_default();
                                 let chips=properties.into_iter().map(|(key,value)|{let remove_key=key.clone();view!{<span class="lineage-property-chip">{format!("{key} = {}",property_value_text(&value))}<button title="Remove lineage property" disabled=move||annotation_saving.get() on:click=move |_|{
-                                    if let Some((dataset,objects))=source.get_untracked(){save_lineage_annotation(session,source,annotation_mutation_generation,dataset,objects,annotations,annotation_saving,annotation_error,LineageAnnotationOperation::RemoveProperty{target:LineagePropertyTarget::Lineage{lineage_id},key:remove_key.clone()});}
+                                    save_annotation(LineageAnnotationOperation::RemoveProperty{target:LineagePropertyTarget::Lineage{lineage_id},key:remove_key.clone()});
                                 }>"×"</button></span>}}).collect_view();
                                 view!{<div class="lineage-classifier-section"><h4>"Whole lineage"</h4><div class="lineage-property-list">{chips}</div><div class="row"><input placeholder="property" prop:value=move||lineage_property_key.get() on:input=move|ev|lineage_property_key.set(event_target_value(&ev))/><input placeholder="value" prop:value=move||lineage_property_value.get() on:input=move|ev|lineage_property_value.set(event_target_value(&ev))/><button disabled=move||annotation_saving.get()||lineage_property_key.get().trim().is_empty() on:click=move |_|{
-                                    if let Some((dataset,objects))=source.get_untracked(){let key=lineage_property_key.get_untracked();let value=lineage_property_value.get_untracked();save_lineage_annotation(session,source,annotation_mutation_generation,dataset,objects,annotations,annotation_saving,annotation_error,LineageAnnotationOperation::SetProperty{target:LineagePropertyTarget::Lineage{lineage_id},key,value:LineagePropertyValue::Category(value)});lineage_property_key.set(String::new());lineage_property_value.set(String::new());}
+                                    let key=lineage_property_key.get_untracked();let value=lineage_property_value.get_untracked();save_annotation(LineageAnnotationOperation::SetProperty{target:LineagePropertyTarget::Lineage{lineage_id},key,value:LineagePropertyValue::Category(value)});lineage_property_key.set(String::new());lineage_property_value.set(String::new());
                                 }>"Add lineage property"</button></div></div>}
                             }}
                         </div></div>
