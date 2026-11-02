@@ -18,6 +18,7 @@ pub(crate) async fn job_detail(
     let id = path.id;
     state
         .jobs
+        .application()
         .detail(&id)
         .map(Json)
         .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
@@ -30,6 +31,7 @@ pub(crate) async fn job_progress(
     let id = path.id;
     state
         .jobs
+        .application()
         .progress(&id)
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
@@ -43,6 +45,7 @@ pub(crate) async fn job_events(
     let id = path.id;
     state
         .jobs
+        .application()
         .events(&id, query.since, query.limit)
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
@@ -74,6 +77,7 @@ fn job_log(
 ) -> Result<JobLogSlice, CanonicalApiError> {
     state
         .jobs
+        .application()
         .log(id, stream, query.offset, query.limit)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
@@ -85,6 +89,7 @@ pub(crate) async fn job_artifact(
     let newvolim_api_contracts::endpoints::JobArtifactPath { id, name } = path;
     let path = state
         .jobs
+        .application()
         .artifact_path(&id, &name)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let file = tokio::fs::File::open(&path)

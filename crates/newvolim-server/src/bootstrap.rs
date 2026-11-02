@@ -545,7 +545,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         output_roots,
     )?;
     let model_catalog = ModelCatalog::new(models, jobs.model_registry_root());
-    let mut output_publications = jobs.publication_coordinator().subscribe();
+    let mut output_publications = jobs.application().publication_coordinator().subscribe();
     let pixel_cache_capacity = (maximum_memory / 4).min(512 * 1024 * 1024);
     let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
     let sam_masks = match &state_root {
@@ -649,13 +649,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ))
         }
     });
-    state
-        .jobs
-        .recover(input_version_validator, vec![dataset_change_hook])?;
+    crate::jobs::recovery::service::JobRecovery::recover(
+        &state.jobs,
+        input_version_validator,
+        vec![dataset_change_hook],
+    )?;
     // Reconcile the only cross-store operation by its shared durable identity.  Prepared
     // intents without matching SQLite tombstones never gained clear authority and are aborted;
     // matching pairs are resumed idempotently before the API is served.
-    let clear_coordinator = state.jobs.coordinator();
+    let clear_coordinator = state.jobs.application().coordinator();
     for (clear_id, job_ids) in clear_coordinator.prepared_clear_intents()? {
         clear_coordinator.reconcile_prepared_clear(
             &clear_id,
@@ -664,7 +666,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     state
         .uploads
-        .reconcile_leases(&state.jobs.active_job_ids()?)?;
+        .reconcile_leases(&state.jobs.application().active_job_ids()?)?;
     let app = app_router(state.clone(), args.cors_origin, args.page_dir);
     // Open the socket before scheduling the expensive recursive metadata scan. This makes the
     // page and health endpoints reachable while the initial registry is populated in the
@@ -739,7 +741,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let publications = match received {
                 None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    registry_state.jobs.publication_coordinator().pending()
+                    registry_state
+                        .jobs
+                        .application()
+                        .publication_coordinator()
+                        .pending()
                 }
                 Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                 Some(Ok(publication)) => vec![publication],
@@ -759,6 +765,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(_) => {
                         if let Err(message) = registry_state
                             .jobs
+                            .application()
                             .publication_coordinator()
                             .acknowledge(&publication_id)
                         {

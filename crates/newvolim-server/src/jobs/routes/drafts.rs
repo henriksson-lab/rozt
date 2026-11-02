@@ -49,11 +49,14 @@ pub(crate) async fn create_job_launch_draft(
     .map_err(compatibility_error_to_api)?;
     let jobs = state.jobs.clone();
     let owner = identity.0;
-    bounded_storage(move || jobs.create_launch_draft(&owner, request, compatibility))
-        .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
-        .map(|draft| (StatusCode::CREATED, Json(draft)))
-        .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))
+    bounded_storage(move || {
+        jobs.batches()
+            .create_launch_draft(&owner, request, compatibility)
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map(|draft| (StatusCode::CREATED, Json(draft)))
+    .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))
 }
 
 pub(crate) async fn get_job_launch_draft(
@@ -64,6 +67,7 @@ pub(crate) async fn get_job_launch_draft(
     let id = path.id;
     state
         .jobs
+        .batches()
         .launch_draft(&identity.0, &id)
         .map(Json)
         .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
@@ -78,6 +82,7 @@ pub(crate) async fn patch_job_launch_draft(
     let id = path.id;
     let current = state
         .jobs
+        .batches()
         .launch_draft(&identity.0, &id)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let compatibility = resolve_compatibility(
@@ -100,11 +105,14 @@ pub(crate) async fn patch_job_launch_draft(
     .map_err(compatibility_error_to_api)?;
     let jobs = state.jobs.clone();
     let owner = identity.0;
-    bounded_storage(move || jobs.patch_launch_draft(&owner, &id, patch, compatibility))
-        .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
-        .map(Json)
-        .map_err(|message| CanonicalApiError::from((StatusCode::CONFLICT, message)))
+    bounded_storage(move || {
+        jobs.batches()
+            .patch_launch_draft(&owner, &id, patch, compatibility)
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map(Json)
+    .map_err(|message| CanonicalApiError::from((StatusCode::CONFLICT, message)))
 }
 
 pub(crate) async fn delete_job_launch_draft(
@@ -115,7 +123,7 @@ pub(crate) async fn delete_job_launch_draft(
     let id = path.id;
     let jobs = state.jobs.clone();
     let owner = identity.0;
-    bounded_storage(move || jobs.delete_launch_draft(&owner, &id))
+    bounded_storage(move || jobs.batches().delete_launch_draft(&owner, &id))
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|()| StatusCode::NO_CONTENT)

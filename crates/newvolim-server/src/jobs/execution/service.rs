@@ -180,7 +180,7 @@ impl<P: ExecutionPort> img2omezarr::convert::progress::ProgressSink
     }
 
     fn message(&self, message: &str) {
-        if let Ok(progress) = self.store.progress(&self.id) {
+        if let Ok(progress) = self.store.application().progress(&self.id) {
             let _ = self.store.update_progress(
                 &self.id,
                 &progress.phase,

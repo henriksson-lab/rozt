@@ -1,13 +1,16 @@
 //! Durable job store composition and lifecycle ownership.
 
+use std::path::PathBuf;
+#[cfg(test)]
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::OpenOptions,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
 
+#[cfg(test)]
 use newvolim_protocol::{
     BuiltinJobDefinition, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest, DatasetId,
     InspectDatasetJobPayload, JobArtifact, JobBatchId, JobBatchMode, JobBatchSubmissionResult,
@@ -18,24 +21,29 @@ use newvolim_protocol::{
     JobSummary, MovieRenderJobPayload, PatchJobLaunchDraftRequest, PinnedDatasetInput,
     PinnedDatasetLocator, SamWholeImageJobPayload,
 };
+#[cfg(test)]
 use serde_json::{json, Value};
+#[cfg(test)]
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
+#[cfg(test)]
 use uuid::Uuid;
 
+use crate::batch_backend::SlurmBackendConfig;
+#[cfg(test)]
 use crate::batch_backend::{
     executable_artifact, read_backend_handle, BackendHandle, BackendLaunch, BackendState,
     BatchBackend, ComputeBackendId, ComputeBackendRegistry, JobExecutionBackend,
-    LocalProcessBackend, SlurmBackend, SlurmBackendConfig,
+    LocalProcessBackend, SlurmBackend,
 };
 #[cfg(test)]
 use crate::jobs::definitions::{
     model::JobDefinitionDescriptor, BEAD_LAYER_DEFINITION, CONVERT_OMEZARR_DEFINITION,
 };
-use crate::jobs::{
-    definitions::{validate_definition_registry, DEFINITION_REGISTRY},
-    review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION},
-};
+use crate::jobs::definitions::{validate_definition_registry, DEFINITION_REGISTRY};
+#[cfg(test)]
+use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
+mod resources;
 mod store;
 mod store_policy;
 

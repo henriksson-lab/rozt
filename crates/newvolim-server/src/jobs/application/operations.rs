@@ -64,12 +64,12 @@ pub(crate) async fn mutate_job(
     let subject = id.clone();
     bounded_storage(move || {
         let result = match mutation {
-            JobMutation::Cancel => jobs.coordinator().cancel(&id),
-            JobMutation::Pause => jobs.coordinator().pause(&id),
-            JobMutation::Resume => jobs.coordinator().resume(&id),
-            JobMutation::ApproveReview => jobs.coordinator().approve_review(&id),
-            JobMutation::RejectReview => jobs.coordinator().reject_review(&id),
-            JobMutation::RetryCleanup => jobs.coordinator().retry_cleanup(&id),
+            JobMutation::Cancel => jobs.application().coordinator().cancel(&id),
+            JobMutation::Pause => jobs.application().coordinator().pause(&id),
+            JobMutation::Resume => jobs.application().coordinator().resume(&id),
+            JobMutation::ApproveReview => jobs.application().coordinator().approve_review(&id),
+            JobMutation::RejectReview => jobs.application().coordinator().reject_review(&id),
+            JobMutation::RetryCleanup => jobs.application().coordinator().retry_cleanup(&id),
         };
         if result.is_ok() {
             if let Err(message) = auth.audit(&actor, action, &subject) {
@@ -89,6 +89,7 @@ pub(crate) async fn label_preview_summary(
 ) -> Result<JobLabelPreviewSummary, OperationsError> {
     let (staging, input_dataset) = state
         .jobs
+        .application()
         .coordinator()
         .review_label_staging(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
@@ -126,6 +127,7 @@ pub(crate) async fn label_preview_xy_tile(
 ) -> Result<Vec<u8>, OperationsError> {
     let (staging, _) = state
         .jobs
+        .application()
         .review_label_staging(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     let features = state.features.clone();
@@ -163,6 +165,7 @@ pub(crate) async fn label_preview_plane_tile(
 ) -> Result<Vec<u8>, OperationsError> {
     let (staging, _) = state
         .jobs
+        .application()
         .review_label_staging(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     let features = state.features.clone();
@@ -196,6 +199,7 @@ pub(crate) async fn retry_job(
 ) -> Result<JobSummary, OperationsError> {
     let (request, _, _legacy_additional_inputs) = state
         .jobs
+        .application()
         .coordinator()
         .retry_request(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
@@ -208,7 +212,7 @@ pub(crate) async fn retry_job(
     let submitter = actor;
     let retry_id = id;
     let job = bounded_storage(move || {
-        jobs.coordinator().submit(
+        jobs.application().coordinator().submit(
             resolved.request,
             resolved.input_root,
             resolved.feature_root,
@@ -233,7 +237,7 @@ pub(crate) async fn clear_job(
     actor: String,
     id: String,
 ) -> Result<(), OperationsError> {
-    let coordinator = state.jobs.coordinator();
+    let coordinator = state.jobs.application().coordinator();
     let auth = state.auth.clone();
     let completion = bounded_storage(move || {
         coordinator.clear_one(&id, |transaction, details| {
@@ -248,6 +252,7 @@ pub(crate) async fn clear_job(
     .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     state
         .jobs
+        .application()
         .coordinator()
         .finish_clear_in_background(completion);
     Ok(())
@@ -257,7 +262,7 @@ pub(crate) async fn clear_completed_jobs(
     state: &AppState,
     actor: String,
 ) -> Result<Vec<String>, OperationsError> {
-    let coordinator = state.jobs.coordinator();
+    let coordinator = state.jobs.application().coordinator();
     let auth = state.auth.clone();
     let completion = bounded_storage(move || {
         coordinator.clear_completed(|transaction, planned| {
@@ -274,6 +279,7 @@ pub(crate) async fn clear_completed_jobs(
         .collect();
     state
         .jobs
+        .application()
         .coordinator()
         .finish_clear_in_background(completion);
     Ok(cleared)

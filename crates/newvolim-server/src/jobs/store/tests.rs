@@ -169,7 +169,7 @@ fn bead_store_with_validator_and_output_roots(
         output_roots,
     )
     .unwrap();
-    store.recover(validator, Vec::new()).unwrap();
+    crate::jobs::recovery::service::JobRecovery::recover(&store, validator, Vec::new()).unwrap();
     store
 }
 
@@ -184,7 +184,8 @@ fn stale_output_reservations_are_reaped_and_corruption_is_quarantined() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);
     let destination = root.path().join("derived.ome.zarr");
-    let reservation_path = durable_reservation_path(&store.output_reservation_root, &destination);
+    let reservation_path =
+        durable_reservation_path(&store.publication.output_reservation_root, &destination);
     write_json_atomic(
         &reservation_path,
         &DurableOutputReservation {
@@ -195,16 +196,22 @@ fn stale_output_reservations_are_reaped_and_corruption_is_quarantined() {
     )
     .unwrap();
     let corrupt = durable_reservation_path(
-        &store.output_reservation_root,
+        &store.publication.output_reservation_root,
         &root.path().join("corrupt-output.ome.zarr"),
     );
     fs::write(&corrupt, b"not json").unwrap();
 
-    assert_eq!(store.reap_stale_output_reservations().unwrap(), 1);
+    assert_eq!(
+        store
+            .application()
+            .reap_stale_output_reservations()
+            .unwrap(),
+        1
+    );
     assert!(!reservation_path.exists());
     assert!(!corrupt.exists());
     assert!(
-        fs::read_dir(store.output_reservation_root.join("quarantine"))
+        fs::read_dir(store.publication.output_reservation_root.join("quarantine"))
             .unwrap()
             .any(|entry| entry
                 .unwrap()
@@ -224,7 +231,7 @@ fn corrupt_clear_intent_is_quarantined_without_blocking_recovery() {
     let corrupt = intents.join("broken.json");
     fs::write(&corrupt, b"not-json").unwrap();
 
-    store.recover_clear_intents().unwrap();
+    crate::jobs::recovery::service::JobRecovery::recover_clear_intents(&store).unwrap();
 
     assert!(!corrupt.exists());
     let quarantined = fs::read_dir(&intents)
@@ -233,7 +240,7 @@ fn corrupt_clear_intent_is_quarantined_without_blocking_recovery() {
         .collect::<Vec<_>>();
     assert_eq!(quarantined.len(), 1);
     assert!(quarantined[0].starts_with("broken.json.corrupt."));
-    store.recover_clear_intents().unwrap();
+    crate::jobs::recovery::service::JobRecovery::recover_clear_intents(&store).unwrap();
     let after_second_recovery = fs::read_dir(&intents)
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
@@ -248,8 +255,12 @@ fn incomplete_batch_recovery_releases_its_durable_output_reservations() {
     let store = bead_store(root.path(), false);
     let job_id = "planned-child".to_owned();
     let destination = root.path().join("planned-output.ome.zarr");
-    let (reservation, _) =
-        create_durable_reservation(&store.output_reservation_root, &destination, &job_id).unwrap();
+    let (reservation, _) = create_durable_reservation(
+        &store.publication.output_reservation_root,
+        &destination,
+        &job_id,
+    )
+    .unwrap();
     let batch_id = "planned-batch";
     let directory = store.root().join("launch-batches");
     fs::create_dir_all(&directory).unwrap();
@@ -273,7 +284,8 @@ fn incomplete_batch_recovery_releases_its_durable_output_reservations() {
     )
     .unwrap();
 
-    store.recover_incomplete_batch_admissions().unwrap();
+    crate::jobs::recovery::service::JobRecovery::recover_incomplete_batch_admissions(&store)
+        .unwrap();
 
     assert!(!reservation.exists());
     assert!(!directory.join(format!("{batch_id}.json")).exists());
@@ -329,6 +341,7 @@ async fn submission_requires_a_pinned_input_before_starting_a_job() {
         output: JobOutputTarget::default(),
     };
     let error = store
+        .admission()
         .submit(
             request,
             root.path().join("source.ome.zarr"),
@@ -341,7 +354,7 @@ async fn submission_requires_a_pinned_input_before_starting_a_job() {
         )
         .unwrap_err();
     assert!(error.contains("pinned input dataset version"), "{error}");
-    assert!(store.list().unwrap().is_empty());
+    assert!(store.application().list().unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -367,6 +380,7 @@ async fn multi_input_job_does_not_start_when_any_pinned_version_mismatches() {
     fs::create_dir_all(&primary).unwrap();
     fs::create_dir_all(&stale).unwrap();
     let summary = store
+        .admission()
         .submit_deferred(
             JobSubmission {
                 definition_id: BuiltinJobDefinition::InspectDataset.id().into(),
@@ -390,11 +404,11 @@ async fn multi_input_job_does_not_start_when_any_pinned_version_mismatches() {
             None,
         )
         .unwrap();
-    store.launch_deferred(&summary.id).unwrap();
+    store.admission().launch_deferred(&summary.id).unwrap();
 
     let failed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
-            let detail = store.detail(&summary.id).unwrap();
+            let detail = store.application().detail(&summary.id).unwrap();
             if detail.summary.state == JobLifecycleState::Failed {
                 break detail;
             }
@@ -428,6 +442,7 @@ fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
         compatibility_token: "test-token".into(),
     };
     let created = store
+        .batches()
         .create_launch_draft(
             "alice",
             CreateJobLaunchDraftRequest {
@@ -442,8 +457,9 @@ fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
         )
         .unwrap();
     assert_eq!(created.revision, 1);
-    assert!(store.launch_draft("bob", &created.id.0).is_err());
+    assert!(store.batches().launch_draft("bob", &created.id.0).is_err());
     assert!(store
+        .batches()
         .patch_launch_draft(
             "alice",
             &created.id.0,
@@ -458,6 +474,7 @@ fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
         .unwrap_err()
         .contains("revision changed"));
     let patched = store
+        .batches()
         .patch_launch_draft(
             "alice",
             &created.id.0,
@@ -475,6 +492,7 @@ fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
     let reopened = bead_store(root.path(), false);
     assert_eq!(
         reopened
+            .batches()
             .launch_draft("alice", &created.id.0)
             .unwrap()
             .payload["levels"],
@@ -647,10 +665,18 @@ fn failed_batch_reservation_creates_no_children_and_leaves_no_reservations() {
         ),
     ];
 
-    let error = store.reserve_batch_outputs(&children).unwrap_err();
+    let error = store
+        .application()
+        .reserve_batch_outputs(&children)
+        .unwrap_err();
     assert!(error.contains("same output destination"), "{error}");
-    assert!(store.output_reservations.lock().unwrap().is_empty());
-    assert!(store.list().unwrap().is_empty());
+    assert!(store
+        .publication
+        .output_reservations
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(store.application().list().unwrap().is_empty());
     assert!(!store.root().join("batch-child-a").exists());
     assert!(!store.root().join("batch-child-b").exists());
 }
@@ -660,6 +686,7 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);
     let admission = store
+        .batches()
         .begin_batch_admission(
             "owner",
             CONVERT_OMEZARR_DEFINITION,
@@ -675,7 +702,8 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
         fs::create_dir_all(store.root().join(&child.job_id.0)).unwrap();
     }
 
-    store.recover_incomplete_batch_admissions().unwrap();
+    crate::jobs::recovery::service::JobRecovery::recover_incomplete_batch_admissions(&store)
+        .unwrap();
 
     for child in &admission.jobs {
         assert!(!store.root().join(&child.job_id.0).exists());
@@ -685,8 +713,13 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
         .join("launch-batches")
         .join(format!("{}.json", admission.batch_id.0))
         .exists());
-    assert!(store.list().unwrap().is_empty());
-    assert!(store.output_reservations.lock().unwrap().is_empty());
+    assert!(store.application().list().unwrap().is_empty());
+    assert!(store
+        .publication
+        .output_reservations
+        .lock()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -694,6 +727,7 @@ fn batch_cancellation_checkpoints_each_dispatched_child() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);
     let batch = store
+        .batches()
         .save_batch(
             "owner",
             CONVERT_OMEZARR_DEFINITION,
@@ -705,24 +739,29 @@ fn batch_cancellation_checkpoints_each_dispatched_child() {
 
     assert_eq!(
         store
+            .batches()
             .prepare_batch_cancellation("owner", &batch.batch_id.0)
             .unwrap(),
         vec!["child-a".to_owned(), "child-b".to_owned()]
     );
     store
+        .batches()
         .record_batch_cancellation_dispatched(&batch.batch_id.0, "child-a")
         .unwrap();
     assert_eq!(
         store
+            .batches()
             .batch_cancellation_remaining(&batch.batch_id.0)
             .unwrap()
             .unwrap(),
         vec!["child-b".to_owned()]
     );
     store
+        .batches()
         .record_batch_cancellation_dispatched(&batch.batch_id.0, "child-b")
         .unwrap();
     assert!(store
+        .batches()
         .batch_cancellation_remaining(&batch.batch_id.0)
         .unwrap()
         .is_none());
@@ -741,9 +780,11 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     )
     .unwrap();
     store
+        .admission()
         .claim_batch_capacity("owner", &[job_id.to_owned()])
         .unwrap();
     store
+        .admission()
         .submit_deferred_for_batch(
             conversion_request("published.ome.zarr"),
             upload_root.clone(),
@@ -784,9 +825,12 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     )
     .unwrap();
 
-    store.finish_succeeded_from_result(job_id).unwrap();
+    store
+        .application()
+        .finish_succeeded_from_result(job_id)
+        .unwrap();
 
-    let publishing = store.detail(job_id).unwrap().summary;
+    let publishing = store.application().detail(job_id).unwrap().summary;
     assert_eq!(publishing.state, JobLifecycleState::Running);
     assert_eq!(publishing.progress.phase, "publishing");
     assert!(publishing.finished_at_ms.is_none());
@@ -794,16 +838,28 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     let publication: DatasetPublication =
         read_json(&store.root().join(job_id).join("publication.json")).unwrap();
     assert_eq!(publication.phase, DatasetPublicationPhase::Ready);
-    assert_eq!(store.output_reservations.lock().unwrap().len(), 1);
+    assert_eq!(
+        store.publication.output_reservations.lock().unwrap().len(),
+        1
+    );
 
-    store.publication_coordinator().acknowledge(job_id).unwrap();
+    store
+        .application()
+        .publication_coordinator()
+        .acknowledge(job_id)
+        .unwrap();
 
-    let published = store.detail(job_id).unwrap().summary;
+    let published = store.application().detail(job_id).unwrap().summary;
     assert_eq!(published.state, JobLifecycleState::Succeeded);
     assert_eq!(published.progress.phase, "complete");
     assert!(published.finished_at_ms.is_some());
     assert!(!store.root().join(job_id).join("publication.json").exists());
-    assert!(store.output_reservations.lock().unwrap().is_empty());
+    assert!(store
+        .publication
+        .output_reservations
+        .lock()
+        .unwrap()
+        .is_empty());
 }
 
 #[cfg(unix)]
@@ -820,9 +876,11 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
     )
     .unwrap();
     store
+        .admission()
         .claim_batch_capacity("owner", &[job_id.to_owned()])
         .unwrap();
     store
+        .admission()
         .submit_deferred_for_batch(
             conversion_request("rolled-back.ome.zarr"),
             upload_root.clone(),
@@ -851,9 +909,15 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
     .unwrap();
 
     let prepared = store.persist_publication_intent(job_id, &output).unwrap();
-    publish_separate_output(store.output_root_for(&output).unwrap(), &output, job_id).unwrap();
+    publish_separate_output(
+        store.application().output_root_for(&output).unwrap(),
+        &output,
+        job_id,
+    )
+    .unwrap();
     let installed = store.mark_publication_installed(job_id, prepared).unwrap();
     store
+        .application()
         .rollback_installed_publication(job_id, &output)
         .unwrap();
     fs::remove_file(store.root().join(job_id).join("result.json")).unwrap();
@@ -870,13 +934,17 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
     .unwrap();
     drop(store);
     let reopened = bead_store(root.path(), false);
-    assert!(reopened.detail(job_id).is_ok());
+    assert!(reopened.application().detail(job_id).is_ok());
     assert!(!reopened
         .root()
         .join(job_id)
         .join("publication.json")
         .exists());
-    assert!(reopened.publication_coordinator().pending().is_empty());
+    assert!(reopened
+        .application()
+        .publication_coordinator()
+        .pending()
+        .is_empty());
 }
 
 #[cfg(unix)]
@@ -893,9 +961,11 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
     .unwrap();
     let submit = |id: &str, name: &str| {
         store
+            .admission()
             .claim_batch_capacity("owner", &[id.to_owned()])
             .unwrap();
         store
+            .admission()
             .submit_deferred_for_batch(
                 conversion_request(name),
                 upload_root.clone(),
@@ -929,7 +999,12 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
     )
     .unwrap();
     let prepared = store.persist_publication_intent(bad_id, &output).unwrap();
-    publish_separate_output(store.output_root_for(&output).unwrap(), &output, bad_id).unwrap();
+    publish_separate_output(
+        store.application().output_root_for(&output).unwrap(),
+        &output,
+        bad_id,
+    )
+    .unwrap();
     store.mark_publication_installed(bad_id, prepared).unwrap();
     assert!(store.root().join(bad_id).join("publication.json").is_file());
     assert_eq!(
@@ -967,20 +1042,26 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
         Vec::new(),
     );
     assert_eq!(
-        reopened.detail(bad_id).unwrap().summary.state,
+        reopened.application().detail(bad_id).unwrap().summary.state,
         JobLifecycleState::Lost
     );
     assert_eq!(
         reopened
+            .application()
             .detail("corrupt-publication")
             .unwrap()
             .summary
             .state,
         JobLifecycleState::Lost
     );
-    assert!(reopened.detail("healthy-recovery").is_ok());
+    assert!(reopened.application().detail("healthy-recovery").is_ok());
     assert_eq!(
-        reopened.detail("healthy-recovery").unwrap().summary.state,
+        reopened
+            .application()
+            .detail("healthy-recovery")
+            .unwrap()
+            .summary
+            .state,
         JobLifecycleState::Succeeded
     );
 }

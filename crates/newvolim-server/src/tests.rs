@@ -2453,12 +2453,16 @@ fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_ab
     let clear_id = uuid::Uuid::new_v4().to_string();
     jobs.install_prepared_clear_fixture(&clear_id, vec!["job-visible".into()])
         .unwrap();
-    jobs.recover_clear_intents().unwrap();
+    crate::jobs::recovery::service::JobRecovery::recover_clear_intents(&jobs).unwrap();
     assert_eq!(
-        jobs.coordinator().prepared_clear_intents().unwrap(),
+        jobs.application()
+            .coordinator()
+            .prepared_clear_intents()
+            .unwrap(),
         vec![(clear_id.clone(), vec!["job-visible".into()])]
     );
-    jobs.coordinator()
+    jobs.application()
+        .coordinator()
         .reconcile_prepared_clear(&clear_id, false)
         .unwrap();
     assert!(jobs
