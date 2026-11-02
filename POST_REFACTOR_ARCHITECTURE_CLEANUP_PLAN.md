@@ -33,14 +33,14 @@ Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
       capabilities they support.
 - [x] Adapt tracking/lineage first, including division/link subjects, while retaining dedicated
       daughter-outcome and topology commands.
-- [ ] Reuse one typed versioned-document/CAS primitive where tracking and metadata genuinely share
+- [x] Reuse one typed versioned-document/CAS primitive where tracking and metadata genuinely share
       atomic persistence semantics.
 - [x] Adapt image metadata and remove duplicated conversions/formatting without initially changing
       its persistence contract.
 - [x] Adapt annotation measurements/metadata with QuPath foreign-field round-trip preservation.
 - [x] Split trace algorithm/provenance state from editable graph/node/edge properties and retain
       backward readers for string attributes.
-- [ ] Compile common scalar predicates once against columnar batches; keep polygon/time/track
+- [x] Compile common scalar predicates once against columnar batches; keep polygon/time/track
       expressions domain-specific.
 - [x] Add shared headless UI drafts, typed inputs, chips, editor rows and column descriptors; adapt
       track/lineage and metadata first.
@@ -93,7 +93,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       job-clear tombstones from `AuthStore`; HTTP adapters alone parse/format cookies and headers.
 - [x] Separate immutable `CatalogQuery` from `CatalogPublisher`; compose the repeated catalog,
       coordinator, registry and session dependencies once.
-- [ ] Encode batch admission/compensation as typed persistent states (`Planned`, `Journaled`,
+- [x] Encode batch admission/compensation as typed persistent states (`Planned`, `Journaled`,
       `Reserved`, `Admitted`, `Committed`) with one recovery path per transition.
 - [x] Inject `SourceChunkService` and `BlockingWorkLimiter` as configured process authorities rather
       than hidden `OnceLock` statics.
@@ -104,7 +104,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
 
 - [x] Replace feature-off `impl Session` no-op stubs with real enabled/unavailable `SamActions`,
       `TrackingActions` and future capability ports.
-- [ ] Replace controller-held `SessionResources` service locators with immutable authority-bound
+- [x] Replace controller-held `SessionResources` service locators with immutable authority-bound
       label, annotation, measurement, render and tracking contexts captured per active tab.
 - [ ] Split the cross-domain `FeatureCommand`/`FeatureEffects` reducer into label, object,
       measurement/gating, tracking, vessel and proofreading owners with typed invalidations.
@@ -130,10 +130,10 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       forbidding pointer-width wire fields.
 - [ ] Replace string-parsed render/admission/storage/progress failures with typed errors and enums;
       stringify only at API/UI boundaries.
-- [ ] Turn renderer and overlay registration into static host-composed extension descriptors with
+- [x] Turn renderer and overlay registration into static host-composed extension descriptors with
       opaque IDs/capabilities while preserving the exhaustive point/segment/triangle primitive
       boundary.
-- [ ] Move overlay models/CPU composition from residency to render; keep Palace packet conversion
+- [x] Move overlay models/CPU composition from residency to render; keep Palace packet conversion
       in its adapter and residency focused on request/page/chunk/cache ownership.
 - [ ] Return typed binary render attachments from portable rendering; desktop/socket adapters own
       Base64/data-URL/IPC encoding and extra copies are removed from interactive paths.
