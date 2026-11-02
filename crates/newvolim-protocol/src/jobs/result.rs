@@ -48,7 +48,7 @@ pub enum JobResultDocument {
         bytes: u64,
     },
     ImageConversion {
-        series_written: Vec<usize>,
+        series_written: Vec<u32>,
         input_file: String,
     },
     AnalysisCollection {
@@ -72,7 +72,7 @@ pub enum JobResultDocument {
         output_root_id: Option<String>,
     },
     Pyramid {
-        added_levels: Vec<usize>,
+        added_levels: Vec<u32>,
         levels: u64,
         image_group: String,
         layout: String,

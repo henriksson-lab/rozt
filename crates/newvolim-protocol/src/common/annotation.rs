@@ -40,15 +40,15 @@ const fn default_zoom() -> f32 {
 pub struct AnnotationSaveReport {
     pub target: String,
     pub format: String,
-    pub flattened: usize,
-    pub rows: usize,
+    pub flattened: u64,
+    pub rows: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoiSaveReport {
     pub target: String,
-    pub flattened: usize,
+    pub flattened: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

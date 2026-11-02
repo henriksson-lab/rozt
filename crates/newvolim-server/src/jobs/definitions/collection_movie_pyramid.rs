@@ -229,8 +229,8 @@ pub(super) fn decode_pyramid(value: Value) -> Result<JobResultDocument, String> 
             .into_iter()
             .flatten()
             .filter_map(Value::as_u64)
-            .map(|level| usize::try_from(level).unwrap_or(usize::MAX))
-            .collect(),
+            .map(|level| u32::try_from(level).map_err(|_| "pyramid level exceeds the wire contract".to_owned()))
+            .collect::<Result<Vec<_>, String>>()?,
         levels: legacy_u64(&value, "levels").unwrap_or(0),
         image_group: legacy_string(&value, "imageGroup").unwrap_or_default(),
         layout: legacy_string(&value, "layout").unwrap_or_else(|| {
@@ -342,7 +342,7 @@ fn validate_collection_payload(
                 && *spread > 0.0
                 && *min_dist <= *spread
                 && epochs.is_none_or(|epochs| epochs > 0)
-                && *pca_dimensions >= coordinate_names.len()
+                && u64::from(*pca_dimensions) >= coordinate_names.len() as u64
         }
     };
     if !safe(&payload.collection_id.0)

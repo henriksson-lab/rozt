@@ -266,7 +266,7 @@ pub(crate) async fn apply_layer_visibility(
 }
 
 /// Upper bound on markers one request may ask for.
-const MAX_3D_OBJECT_BUDGET: usize = 2_000_000;
+const MAX_3D_OBJECT_BUDGET: u32 = 2_000_000;
 
 pub(crate) async fn dataset_instance_overlays(
     State(state): State<DatasetImageGroupRouteState>,

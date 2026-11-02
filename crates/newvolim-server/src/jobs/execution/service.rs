@@ -555,16 +555,28 @@ impl JobExecution {
                 newvolim_protocol::ConversionDownsampling::Nearest => Downsampling::Nearest,
                 newvolim_protocol::ConversionDownsampling::Average => Downsampling::Average,
             };
+            let series = payload
+                .series
+                .iter()
+                .copied()
+                .map(|index| usize::try_from(index).map_err(|_| "series index exceeds this platform".to_owned()))
+                .collect::<Result<Vec<_>, String>>()?;
+            let chunk_zyx = payload
+                .chunk_zyx
+                .map(usize::try_from)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "conversion chunk shape exceeds this platform")?;
             let settings = ConversionSettings {
                 ngff_version: NgffVersion::V05,
                 series: if payload.series.is_empty() {
                     SeriesSelection::All
                 } else {
-                    SeriesSelection::Indices(payload.series.clone())
+                    SeriesSelection::Indices(series)
                 },
-                tile_width: payload.chunk_zyx[2],
-                tile_height: payload.chunk_zyx[1],
-                chunk_depth: payload.chunk_zyx[0],
+                tile_width: chunk_zyx[2],
+                tile_height: chunk_zyx[1],
+                chunk_depth: chunk_zyx[0],
                 resolution_policy: ResolutionPolicy::TargetMinSize(payload.target_min_size),
                 downsampling,
                 compression: CompressionSettings {

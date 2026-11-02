@@ -21,7 +21,7 @@ impl CatalogScanCoordinator {
     pub(crate) fn initialize(&self, revision: u64, datasets: usize) {
         if let Ok(mut status) = self.status.write() {
             status.catalog_revision = revision;
-            status.datasets = datasets;
+            status.datasets = datasets as u64;
             status.phase = "idle".into();
         }
     }

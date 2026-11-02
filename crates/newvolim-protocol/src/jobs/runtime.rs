@@ -46,9 +46,9 @@ pub struct ConvertOmeZarrJobPayload {
     pub upload_id: String,
     pub input_file: String,
     #[serde(default)]
-    pub series: Vec<usize>,
+    pub series: Vec<u32>,
     #[serde(default = "default_conversion_chunk")]
-    pub chunk_zyx: [usize; 3],
+    pub chunk_zyx: [u32; 3],
     #[serde(default = "default_conversion_target_size")]
     pub target_min_size: u32,
     #[serde(default)]
@@ -59,7 +59,7 @@ pub struct ConvertOmeZarrJobPayload {
     pub downsampling: ConversionDownsampling,
 }
 
-fn default_conversion_chunk() -> [usize; 3] {
+fn default_conversion_chunk() -> [u32; 3] {
     [32, 64, 64]
 }
 fn default_conversion_target_size() -> u32 {
@@ -102,7 +102,7 @@ pub struct UploadFileSpec {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UploadFileStatus {
-    pub index: usize,
+    pub index: u32,
     pub name: String,
     pub size: u64,
     pub received: u64,
@@ -114,7 +114,7 @@ pub struct UploadSessionSummary {
     pub id: String,
     pub files: Vec<UploadFileStatus>,
     pub complete: bool,
-    pub chunk_size: usize,
+    pub chunk_size: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -139,9 +139,9 @@ pub struct RegisterMergeJobPayload {
     pub registration_channel: String,
     /// Server-resolved source channel indices in reference + moving-dataset order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_channel_indices: Option<Vec<usize>>,
+    pub resolved_channel_indices: Option<Vec<u32>>,
     #[serde(default = "default_registration_level")]
-    pub level: usize,
+    pub level: u32,
     #[serde(default = "default_registration_window")]
     pub window: u32,
     #[serde(default = "default_registration_step")]
@@ -153,10 +153,10 @@ pub struct RegisterMergeJobPayload {
     #[serde(default = "default_registration_lambda")]
     pub bspline_lambda: f64,
     #[serde(default = "default_registration_chunk")]
-    pub chunk_size: usize,
+    pub chunk_size: u32,
 }
 
-fn default_registration_level() -> usize {
+fn default_registration_level() -> u32 {
     6
 }
 fn default_registration_window() -> u32 {
@@ -174,7 +174,7 @@ fn default_registration_grid() -> u32 {
 fn default_registration_lambda() -> f64 {
     0.001
 }
-fn default_registration_chunk() -> usize {
+fn default_registration_chunk() -> u32 {
     512
 }
 
@@ -805,7 +805,7 @@ pub enum JobTileState {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobProgressTile {
-    pub index: [usize; 3],
+    pub index: [u64; 3],
     pub state: JobTileState,
     pub operations: Vec<String>,
 }
@@ -813,7 +813,7 @@ pub struct JobProgressTile {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobPhaseProgress {
-    pub phase: usize,
+    pub phase: u32,
     pub admitted: u64,
     pub completed: u64,
     pub total: u64,

@@ -387,9 +387,9 @@ pub(crate) async fn publish_catalog_path_transaction(
         completed.elapsed_ms = completed
             .started_at_ms
             .map(|started| now.saturating_sub(started));
-        completed.datasets = dataset_count;
-        completed.metadata_reused = carried_metadata.saturating_add(cached_metadata);
-        completed.metadata_loaded = metadata_loaded;
+        completed.datasets = dataset_count as u64;
+        completed.metadata_reused = carried_metadata.saturating_add(cached_metadata) as u64;
+        completed.metadata_loaded = metadata_loaded as u64;
         completed.error = None;
         *task_state.catalog_scan.status.write().map_err(|_| {
             (

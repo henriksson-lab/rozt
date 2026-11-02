@@ -350,8 +350,8 @@ impl TrackingSet {
             time_column: self.time_column.clone(),
             elapsed_column: self.elapsed_column.clone(),
             linker: self.linker.clone(),
-            tracks: self.tracks.len(),
-            branching_tracks: branching,
+            tracks: self.tracks.len() as u64,
+            branching_tracks: branching as u64,
             has_drift: self.drift_voxels.is_some(),
         }
     }
@@ -452,7 +452,7 @@ impl TrackingSet {
             generation,
             t_start: node.t_start,
             t_end: node.t_end,
-            detections: node.rows.len(),
+            detections: node.rows.len() as u64,
             parents: node.parents.clone(),
             children: node.children.clone(),
             start_reason: node.start_reason,
@@ -504,14 +504,14 @@ impl TrackingSet {
             components.push(LineageComponent {
                 root,
                 root_name: self.names.get(&root).cloned(),
-                tracks: ids.len(),
-                branch_events,
+                tracks: ids.len() as u64,
+                branch_events: branch_events as u64,
                 division_events: lineage
                     .tracks
                     .iter()
                     .filter(|track| track.children.len() > 1)
-                    .count(),
-                bubbles,
+                    .count() as u64,
+                bubbles: bubbles as u64,
                 t_start: lineage.tracks.iter().map(|t| t.t_start).min().unwrap_or(0),
                 t_end: lineage.tracks.iter().map(|t| t.t_end).max().unwrap_or(0),
                 annotated_divisions: 0,

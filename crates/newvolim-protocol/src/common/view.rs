@@ -113,7 +113,7 @@ pub struct ImageInstanceDisplayState {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImageChannelDisplayState {
-    pub source_index: usize,
+    pub source_index: u32,
     pub enabled: bool,
     pub color_srgb: [u8; 3],
     pub window: [f64; 2],
@@ -129,7 +129,7 @@ pub struct SavedChannelWindow {
     pub layer_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_name: Option<String>,
-    pub source_index_fallback: usize,
+    pub source_index_fallback: u32,
     pub window: [f64; 2],
 }
 
@@ -505,9 +505,9 @@ pub struct SharedViewSummary {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ViewApplyReport {
     #[serde(default)]
-    pub applied_channels: usize,
+    pub applied_channels: u64,
     #[serde(default)]
-    pub applied_layers: usize,
+    pub applied_layers: u64,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

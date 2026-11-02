@@ -1081,10 +1081,33 @@ fn field_number(value: &Field) -> Option<f64> {
         Field::Float(value) => f64::from(*value),
         Field::Double(value) => *value,
         // Decimal is not produced by ROZT collection jobs. Preserve imported decimal support
-        // without making the primitive numeric hot path allocate.
-        Field::Decimal(value) => value.to_string().parse().ok()?,
+        // without formatting or allocating in the primitive numeric hot path.
+        Field::Decimal(value) => decimal_number(value)?,
         _ => return None,
     })
+}
+
+fn decimal_number(value: &parquet::data_type::Decimal) -> Option<f64> {
+    use parquet::data_type::Decimal;
+
+    let (unscaled, scale) = match value {
+        Decimal::Int32 { value, scale, .. } => (f64::from(i32::from_be_bytes(*value)), *scale),
+        Decimal::Int64 { value, scale, .. } => (i64::from_be_bytes(*value) as f64, *scale),
+        Decimal::Bytes { value, scale, .. } => {
+            let bytes = value.data();
+            let mut unscaled = if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+                -1.0
+            } else {
+                0.0
+            };
+            for byte in bytes {
+                unscaled = unscaled * 256.0 + f64::from(*byte);
+            }
+            (unscaled, *scale)
+        }
+    };
+    let result = unscaled * 10_f64.powi(scale.saturating_neg());
+    result.is_finite().then_some(result)
 }
 
 fn field_unsigned_integer(value: &Field) -> Option<u64> {

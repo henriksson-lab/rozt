@@ -143,13 +143,17 @@ pub(crate) async fn dataset_tracking_overview(
     Query(query): Query<newvolim_protocol::TrackingOverviewQuery>,
 ) -> Result<Json<Vec<tracking::LineageComponent>>, CanonicalApiError> {
     tracking_call(state, dataset, false, move |features, root| {
+        let min_branches = usize::try_from(query.min_branches)
+            .map_err(|_| "minimum branch count exceeds this platform")?;
+        let limit = usize::try_from(query.limit.min(2_000))
+            .map_err(|_| "tracking overview limit exceeds this platform")?;
         features.tracking().tracking_overview(
             root,
             &objects,
-            query.min_branches,
+            min_branches,
             query.bubbles,
             query.bubble_frames,
-            query.limit.min(2_000),
+            limit,
         )
     })
     .await
@@ -202,6 +206,8 @@ pub(crate) async fn dataset_tracking_trails(
         .transpose()
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     tracking_call(state, dataset, false, move |features, root| {
+        let max_tracks = usize::try_from(query.max.clamp(1, 20_000))
+            .map_err(|_| "tracking trail limit exceeds this platform")?;
         features.tracking().tracking_trails(
             root,
             &objects,
@@ -210,7 +216,7 @@ pub(crate) async fn dataset_tracking_trails(
             query.forward.min(10_000),
             bounds,
             query.drift,
-            query.max.clamp(1, 20_000),
+            max_tracks,
             only.as_deref(),
             query.any_time,
         )
@@ -292,6 +298,8 @@ pub(crate) async fn dataset_tracking_band(
     ];
     let gate = query.gate.map(|value| value.0);
     tracking_call(state, dataset, false, move |features, root| {
+        let max_lines = usize::try_from(query.lines.min(500))
+            .map_err(|_| "tracking band limit exceeds this platform")?;
         features.tracking().tracking_band(
             root,
             &objects,
@@ -299,7 +307,7 @@ pub(crate) async fn dataset_tracking_band(
             query.t,
             bounds,
             gate.as_ref(),
-            query.lines.min(500),
+            max_lines,
         )
     })
     .await

@@ -227,7 +227,12 @@ fn demand_scene_plan_inner(
         LayerRenderLimits::new(usize::MAX, usize::MAX)
     };
     let scene = prepare_demand_scene_inner(session, request, &levels, include_rays, limits)?;
-    let level_counts = demand_scene_level_counts(session)?;
+    let level_counts = demand_scene_level_counts(session)?
+        .into_iter()
+        .map(|count| {
+            u32::try_from(count).map_err(|_| "pyramid level count exceeds the wire contract".into())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let (reference_transform, reference_dimensions) = fixed_reference_geometry(session)?;
     let dimensions_zyx = [
         reference_dimensions[2],

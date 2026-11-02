@@ -100,6 +100,6 @@ fn session_object_markers(
         overlays,
         selected_labels,
         spacing.map(f64::from),
-        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET as usize,
     )
 }

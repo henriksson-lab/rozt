@@ -471,8 +471,8 @@ pub struct CollectionSummary {
     pub id: CollectionId,
     pub display_name: String,
     pub observation_count: u64,
-    pub source_count: usize,
-    pub embedding_count: usize,
+    pub source_count: u64,
+    pub embedding_count: u64,
     pub created_at_ms: u64,
 }
 
@@ -716,15 +716,15 @@ pub enum CollectionEmbeddingComputation {
     Umap {
         feature_columns: Vec<String>,
         #[serde(default = "default_umap_neighbors")]
-        n_neighbors: usize,
+        n_neighbors: u32,
         #[serde(default = "default_umap_min_dist")]
         min_dist: f32,
         #[serde(default = "default_umap_spread")]
         spread: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        epochs: Option<usize>,
+        epochs: Option<u32>,
         #[serde(default = "default_umap_pca_dimensions")]
-        pca_dimensions: usize,
+        pca_dimensions: u32,
         #[serde(default = "default_embedding_seed")]
         initialization_seed: u64,
     },
@@ -742,7 +742,7 @@ impl CollectionEmbeddingComputation {
     }
 }
 
-const fn default_umap_neighbors() -> usize {
+const fn default_umap_neighbors() -> u32 {
     15
 }
 
@@ -754,7 +754,7 @@ const fn default_umap_spread() -> f32 {
     1.0
 }
 
-const fn default_umap_pca_dimensions() -> usize {
+const fn default_umap_pca_dimensions() -> u32 {
     50
 }
 

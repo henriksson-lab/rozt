@@ -165,7 +165,7 @@ impl ReviewFeatures {
             revision: review.revision,
             total: 0,
             toggled: 0,
-            deleted,
+            deleted: deleted as u64,
             reviewable: true,
             recently_deleted,
             can_undo: false,
@@ -600,9 +600,9 @@ impl ReviewFeatures {
         }
         Ok(ReviewSummary {
             revision: review.revision,
-            total: table.positions.len(),
-            toggled,
-            deleted,
+            total: table.positions.len() as u64,
+            toggled: toggled as u64,
+            deleted: deleted as u64,
             reviewable: table.ids.is_some(),
             recently_deleted,
             can_undo: review.undo_states.is_some(),
@@ -891,9 +891,9 @@ impl ReviewFeatures {
                 gated: 0,
             })
             .collect::<Vec<_>>();
-        let mut total = 0;
-        let mut matching = 0;
-        let mut missing = 0;
+        let mut total = 0u64;
+        let mut matching = 0u64;
+        let mut missing = 0u64;
         let mut finite_count = 0usize;
         let mut sum = 0.0;
         let eligible = (0..table.positions.len())
@@ -965,7 +965,7 @@ impl ReviewFeatures {
             color_range,
             histogram,
             points,
-            density_size,
+            density_size: density_size.map(|[width, height]| [width as u32, height as u32]),
             density,
         })
     }
@@ -1001,15 +1001,15 @@ impl ReviewFeatures {
             self.review_gates
                 .issue_gate(root, name, review.revision, request.gate)?;
         Ok(GateEvaluateResponse {
-            matching,
-            changed_if_replaced,
+            matching: matching as u64,
+            changed_if_replaced: changed_if_replaced as u64,
             gate_token: token.clone(),
             review_revision: review.revision,
             expires_in_seconds,
             population: TypedPopulation {
                 domain: domain_to_wire(&table.identity_domain()),
                 generation: generation_to_wire(table.population_generation(review.revision)),
-                count: matching,
+                count: matching as u64,
                 token,
             },
         })

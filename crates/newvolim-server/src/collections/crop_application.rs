@@ -13,6 +13,10 @@ use crate::{
     session_store::SessionStore,
 };
 
+fn channel_index(index: u32) -> Result<usize, String> {
+    usize::try_from(index).map_err(|_| "channel index exceeds this platform".into())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CollectionCropErrorKind {
     BadRequest,
@@ -208,7 +212,7 @@ fn auto_contrast_crop(
             probe
                 .set_channel_state(
                     newvolim_scene::LayerId(layer.layer_id),
-                    candidate.source_index,
+                    channel_index(candidate.source_index)?,
                     ChannelStateInput {
                         enabled: candidate.source_index == channel.source_index,
                         color_srgb: [255, 255, 255],
@@ -241,7 +245,7 @@ fn auto_contrast_crop(
             probe
                 .set_channel_state(
                     newvolim_scene::LayerId(layer.layer_id),
-                    channel.source_index,
+                    channel_index(channel.source_index)?,
                     ChannelStateInput {
                         enabled: true,
                         color_srgb: [255, 255, 255],
@@ -262,7 +266,7 @@ fn auto_contrast_crop(
         session
             .set_channel_state(
                 newvolim_scene::LayerId(layer.layer_id),
-                channel.source_index,
+                channel_index(channel.source_index)?,
                 ChannelStateInput {
                     enabled: true,
                     color_srgb: channel.color_srgb,
@@ -363,7 +367,7 @@ fn apply_display_recipe(
         session
             .set_channel_state(
                 newvolim_scene::LayerId(layer.layer_id),
-                channel.source_index,
+                channel_index(channel.source_index)?,
                 state.into_state()?,
             )
             .map_err(|error| error.to_string())?;

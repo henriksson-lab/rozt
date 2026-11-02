@@ -37,8 +37,8 @@ pub struct GateEvaluateRequest {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GateEvaluateResponse {
-    pub matching: usize,
-    pub changed_if_replaced: usize,
+    pub matching: u64,
+    pub changed_if_replaced: u64,
     pub gate_token: String,
     pub review_revision: u64,
     pub expires_in_seconds: u64,
@@ -50,7 +50,7 @@ pub struct GateEvaluateResponse {
 pub struct TypedPopulation {
     pub domain: label_map::DomainId,
     pub generation: label_map::Generation,
-    pub count: usize,
+    pub count: u64,
     pub token: String,
 }
 
@@ -78,7 +78,7 @@ pub enum GatePlotKind {
     Scatter,
 }
 
-fn default_gate_bins() -> usize {
+fn default_gate_bins() -> u32 {
     64
 }
 
@@ -94,7 +94,7 @@ pub struct GatePlotRequest {
     #[serde(default)]
     pub x_range: Option<[f64; 2]>,
     #[serde(default = "default_gate_bins")]
-    pub bins: usize,
+    pub bins: u32,
     #[serde(default)]
     pub gate: GateDefinition,
 }
@@ -104,8 +104,8 @@ pub struct GatePlotRequest {
 pub struct HistogramBin {
     pub min: f64,
     pub max: f64,
-    pub count: usize,
-    pub gated: usize,
+    pub count: u64,
+    pub gated: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -124,9 +124,9 @@ pub struct ScatterPoint {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GatePlotResponse {
-    pub total: usize,
-    pub matching: usize,
-    pub missing: usize,
+    pub total: u64,
+    pub matching: u64,
+    pub missing: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean: Option<f64>,
     pub x_range: [f64; 2],
@@ -135,7 +135,7 @@ pub struct GatePlotResponse {
     pub color_range: Option<[f64; 2]>,
     pub histogram: Vec<HistogramBin>,
     pub points: Vec<ScatterPoint>,
-    pub density_size: Option<[usize; 2]>,
+    pub density_size: Option<[u32; 2]>,
     pub density: Vec<u32>,
 }
 
@@ -143,9 +143,9 @@ pub struct GatePlotResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewSummary {
     pub revision: u64,
-    pub total: usize,
-    pub toggled: usize,
-    pub deleted: usize,
+    pub total: u64,
+    pub toggled: u64,
+    pub deleted: u64,
     pub reviewable: bool,
     pub recently_deleted: Vec<u64>,
     pub can_undo: bool,

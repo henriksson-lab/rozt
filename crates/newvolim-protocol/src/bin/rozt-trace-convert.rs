@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path};
 #[derive(Deserialize)]
 struct Frame {
-    shape_xyz: [usize; 3],
+    shape_xyz: [u64; 3],
     spacing_mm: [f64; 3],
     origin_mm: [f64; 3],
 }

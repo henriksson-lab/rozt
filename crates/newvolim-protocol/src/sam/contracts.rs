@@ -540,7 +540,7 @@ pub struct SamPromptSet {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SamWorkAreaChannel {
     pub layer_id: u64,
-    pub source_index: usize,
+    pub source_index: u32,
     pub enabled: bool,
     pub color_srgb: [u8; 3],
     pub window: [f64; 2],

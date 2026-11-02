@@ -86,7 +86,7 @@ impl UploadStore {
                 }
                 total = total.checked_add(file.size).ok_or("upload size overflow")?;
                 Ok(UploadFileStatus {
-                    index,
+                    index: index as u32,
                     name: file.name,
                     size: file.size,
                     received: 0,
@@ -601,7 +601,7 @@ fn summary(manifest: &UploadManifest) -> UploadSessionSummary {
         id: manifest.id.clone(),
         files: manifest.files.clone(),
         complete: manifest.complete,
-        chunk_size: UPLOAD_CHUNK_SIZE,
+        chunk_size: UPLOAD_CHUNK_SIZE as u32,
     }
 }
 

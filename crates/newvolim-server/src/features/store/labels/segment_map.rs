@@ -44,7 +44,7 @@ fn segment_map_edit(record: &EditRecord) -> SegmentMapEdit {
         revision: record.revision,
         op: edit_op_to_wire(record.op),
         segments: record.segments.clone(),
-        moved_fragments: record.moves.len(),
+        moved_fragments: record.moves.len() as u64,
         undoes: record.undoes,
         redoes: record.redoes,
     }
@@ -519,7 +519,7 @@ impl SegmentMapFeatures {
             can_redo: state.can_redo(),
             redo_revision: state.redo_target(),
             region_graph,
-            fragments: state.map().len(),
+            fragments: state.map().len() as u64,
             storage: storage.into(),
             last_edit: state.records().last().map(segment_map_edit),
         }
@@ -635,7 +635,7 @@ impl SegmentMapFeatures {
                     newvolim_protocol::label_map::EditOp::Undo
                 },
                 segments: Vec::new(),
-                moved_fragments: changed,
+                moved_fragments: changed as u64,
                 undoes: (!redo).then_some(expected),
                 redoes: redo.then_some(expected),
             },
@@ -692,7 +692,7 @@ impl SegmentMapFeatures {
             fragments.truncate(SEGMENT_INFO_FRAGMENTS);
             SegmentInfo {
                 segment,
-                fragment_count,
+                fragment_count: fragment_count as u64,
                 fragments,
                 truncated,
                 revision: loaded.revision(),
@@ -701,7 +701,7 @@ impl SegmentMapFeatures {
         // Without a map every id is its own single fragment.
         Ok(info.unwrap_or(SegmentInfo {
             segment,
-            fragment_count: usize::from(segment != 0),
+            fragment_count: u64::from(segment != 0),
             fragments: if segment == 0 { vec![] } else { vec![segment] },
             truncated: false,
             revision: 0,
@@ -773,10 +773,10 @@ impl SegmentMapFeatures {
             status: response.status,
             segment_a,
             segment_b,
-            fragments_a: split.parts[0].len(),
-            fragments_b: split.parts[1].len(),
-            cut_edges: split.cut_edges,
-            unseeded: split.unseeded.len(),
+            fragments_a: split.parts[0].len() as u64,
+            fragments_b: split.parts[1].len() as u64,
+            cut_edges: split.cut_edges as u64,
+            unseeded: split.unseeded.len() as u64,
         })
     }
 

@@ -61,7 +61,7 @@ pub struct MovieProjectSummary {
     pub owner: String,
     pub revision: u64,
     pub duration_seconds: f64,
-    pub keyframe_count: usize,
+    pub keyframe_count: u64,
     pub updated_at_ms: u64,
 }
 
@@ -73,7 +73,8 @@ impl From<&MovieProject> for MovieProjectSummary {
             owner: project.owner.clone(),
             revision: project.revision,
             duration_seconds: project.duration_seconds,
-            keyframe_count: project.scene_keyframes.len(),
+            keyframe_count: u64::try_from(project.scene_keyframes.len())
+                .expect("keyframe count fits the fixed-width wire contract"),
             updated_at_ms: project.updated_at_ms,
         }
     }
@@ -203,7 +204,7 @@ pub struct MovieChannelState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_name: Option<String>,
     /// Used only when the source has no unique channel name.
-    pub source_index_fallback: usize,
+    pub source_index_fallback: u32,
     pub enabled: bool,
     /// Whether this selected channel participates in volume rendering. Slice views use
     /// `enabled`; keeping this separate lets users simplify 3D without hiding the channel in 2D.

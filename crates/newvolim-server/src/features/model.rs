@@ -277,7 +277,7 @@ impl ObjectTable {
         ObjectSummary {
             name: self.name.clone(),
             content_revision: String::new(),
-            count: self.positions.len(),
+            count: self.positions.len() as u64,
             has_z: self.has_z,
             identity_column: self.identity_column.clone(),
             identity_domain: self
@@ -323,7 +323,7 @@ impl MeasurementTable {
     pub(super) fn summary(&self) -> MeasurementSummary {
         MeasurementSummary {
             name: self.name.clone(),
-            count: self.ids.len(),
+            count: self.ids.len() as u64,
             region: self.region.clone(),
             columns: self
                 .columns

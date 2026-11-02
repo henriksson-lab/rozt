@@ -29,15 +29,15 @@ pub struct TrackingSummary {
     pub time_column: Option<String>,
     pub elapsed_column: Option<String>,
     pub linker: Option<String>,
-    pub tracks: usize,
-    pub branching_tracks: usize,
+    pub tracks: u64,
+    pub branching_tracks: u64,
     pub has_drift: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DetectionPoint {
-    pub row: usize,
+    pub row: u64,
     pub id: Option<u64>,
     pub t: u32,
     pub x: f64,
@@ -67,7 +67,7 @@ pub struct LineageTrack {
     pub generation: i32,
     pub t_start: u32,
     pub t_end: u32,
-    pub detections: usize,
+    pub detections: u64,
     pub parents: Vec<TrackEdge>,
     pub children: Vec<TrackEdge>,
     pub start_reason: Option<u8>,
@@ -91,17 +91,17 @@ pub struct LineageComponent {
     pub root: u64,
     #[serde(default)]
     pub root_name: Option<String>,
-    pub tracks: usize,
-    pub branch_events: usize,
-    pub division_events: usize,
-    pub bubbles: usize,
+    pub tracks: u64,
+    pub branch_events: u64,
+    pub division_events: u64,
+    pub bubbles: u64,
     pub t_start: u32,
     pub t_end: u32,
-    pub annotated_divisions: usize,
-    pub both: usize,
-    pub one: usize,
-    pub neither: usize,
-    pub uncertain: usize,
+    pub annotated_divisions: u64,
+    pub both: u64,
+    pub one: u64,
+    pub neither: u64,
+    pub uncertain: u64,
     #[serde(default)]
     pub properties: BTreeMap<String, LineagePropertyValue>,
 }
@@ -110,7 +110,7 @@ pub struct LineageComponent {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolvedTrackingObject {
     pub id: u64,
-    pub row: usize,
+    pub row: u64,
     pub track_id: u64,
     pub t: u32,
 }
@@ -135,7 +135,7 @@ pub struct TrailEvent {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrailsResponse {
     pub t: u32,
-    pub total_tracks: usize,
+    pub total_tracks: u64,
     pub drift_applied: bool,
     pub segments: Vec<TrailSegment>,
     #[serde(default)]
@@ -162,7 +162,7 @@ pub struct TrackSeries {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BandBin {
     pub t: u32,
-    pub count: usize,
+    pub count: u64,
     pub p10: f64,
     pub p50: f64,
     pub p90: f64,
@@ -171,7 +171,7 @@ pub struct BandBin {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BandResponse {
-    pub tracks: usize,
+    pub tracks: u64,
     pub bins: Vec<BandBin>,
     pub lines: Vec<TrackSeries>,
 }
@@ -187,13 +187,13 @@ pub struct TrackingLineageQuery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrackingOverviewQuery {
     #[serde(default = "default_one_usize")]
-    pub min_branches: usize,
+    pub min_branches: u32,
     #[serde(default)]
     pub bubbles: bool,
     #[serde(default = "default_three_u32")]
     pub bubble_frames: u32,
     #[serde(default = "default_overview_limit")]
-    pub limit: usize,
+    pub limit: u32,
 }
 
 impl Default for TrackingOverviewQuery {
@@ -224,7 +224,7 @@ pub struct TrackingTrailsQuery {
     #[serde(default)]
     pub drift: bool,
     #[serde(default = "default_trail_tracks")]
-    pub max: usize,
+    pub max: u32,
     #[serde(default)]
     pub any_time: bool,
     pub tracks: Option<String>,
@@ -257,24 +257,24 @@ pub struct TrackingBandQuery {
     pub z1: Option<f64>,
     pub gate: Option<QueryValueV1<GateDefinition>>,
     #[serde(default = "default_band_lines")]
-    pub lines: usize,
+    pub lines: u32,
 }
 
-const fn default_one_usize() -> usize {
+const fn default_one_usize() -> u32 {
     1
 }
 const fn default_three_u32() -> u32 {
     3
 }
-const fn default_overview_limit() -> usize {
+const fn default_overview_limit() -> u32 {
     200
 }
 const fn default_five_u32() -> u32 {
     5
 }
-const fn default_trail_tracks() -> usize {
+const fn default_trail_tracks() -> u32 {
     2_000
 }
-const fn default_band_lines() -> usize {
+const fn default_band_lines() -> u32 {
     50
 }

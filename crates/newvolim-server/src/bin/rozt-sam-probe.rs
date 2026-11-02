@@ -368,25 +368,28 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
         .into_iter()
         .next()
         .ok_or("dataset has no image layer")?;
-    layer
+    let selected_source = layer
         .channels
         .get(selected)
-        .ok_or_else(|| format!("channel {selected} does not exist"))?;
+        .ok_or_else(|| format!("channel {selected} does not exist"))?
+        .source_index;
     for channel in &layer.channels {
+        let source_index = usize::try_from(channel.source_index)
+            .map_err(|_| "channel index exceeds this platform")?;
         session
             .set_channel_state(
                 LayerId(layer.layer_id),
-                channel.source_index,
+                source_index,
                 ChannelState {
-                    enabled: channel.source_index == selected,
-                    color_srgb: if channel.source_index == selected {
+                    enabled: channel.source_index == selected_source,
+                    color_srgb: if channel.source_index == selected_source {
                         [255; 3]
                     } else {
                         channel.color_srgb
                     },
                     window: ChannelWindow::new(channel.window_start, channel.window_end)
                         .map_err(|error| error.to_string())?,
-                    opacity: if channel.source_index == selected {
+                    opacity: if channel.source_index == selected_source {
                         1.0
                     } else {
                         channel.opacity

@@ -570,29 +570,19 @@ impl JobRepository {
         monitor.poll()?;
         let offset = monitor.tail.offset();
         let corrupt_lines = monitor.tail.corrupt_lines();
-        Ok(monitor.fold.progress().map(|progress| JobRunProgress {
-            stream_offset: offset,
-            corrupt_lines,
-            percent: progress.percent,
-            elapsed_ms: progress.elapsed_ms,
-            eta_ms: progress.eta_ms,
-            outcome: progress.outcome.map(|outcome| format!("{outcome:?}")),
-            events_dropped: progress.events_dropped,
-            detail_complete: progress.detail_complete,
-            phases: progress
-                .phases
-                .into_iter()
-                .map(|phase| JobPhaseProgress {
-                    phase: phase.phase,
-                    admitted: phase.admitted,
-                    completed: phase.done,
-                    total: phase.total,
-                    percent: phase.percent,
-                    tiles: phase
-                        .tiles
-                        .into_iter()
-                        .map(|tile| JobProgressTile {
-                            index: tile.index,
+        let Some(progress) = monitor.fold.progress() else {
+            return Ok(None);
+        };
+        let phases = progress
+            .phases
+            .into_iter()
+            .map(|phase| {
+                let tiles = phase
+                    .tiles
+                    .into_iter()
+                    .map(|tile| {
+                        Ok(JobProgressTile {
+                            index: tile.index.map(|index| index as u64),
                             state: match tile.state {
                                 blockflow_progress::TileState::Pending => JobTileState::Pending,
                                 blockflow_progress::TileState::Running => JobTileState::Running,
@@ -603,9 +593,29 @@ impl JobRepository {
                             },
                             operations: tile.ops,
                         })
-                        .collect(),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(JobPhaseProgress {
+                    phase: u32::try_from(phase.phase)
+                        .map_err(|_| "job progress phase exceeds the wire contract")?,
+                    admitted: phase.admitted,
+                    completed: phase.done,
+                    total: phase.total,
+                    percent: phase.percent,
+                    tiles,
                 })
-                .collect(),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Some(JobRunProgress {
+            stream_offset: offset,
+            corrupt_lines,
+            percent: progress.percent,
+            elapsed_ms: progress.elapsed_ms,
+            eta_ms: progress.eta_ms,
+            outcome: progress.outcome.map(|outcome| format!("{outcome:?}")),
+            events_dropped: progress.events_dropped,
+            detail_complete: progress.detail_complete,
+            phases,
         }))
     }
 

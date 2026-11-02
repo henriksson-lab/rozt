@@ -6,9 +6,9 @@ use crate::objects::gating::GateDefinition;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_OBJECT_LIMIT: usize = 100_000;
+pub const DEFAULT_OBJECT_LIMIT: u32 = 100_000;
 
-const fn default_object_limit() -> usize {
+const fn default_object_limit() -> u32 {
     DEFAULT_OBJECT_LIMIT
 }
 
@@ -24,7 +24,7 @@ pub struct ObjectsQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z1: Option<f64>,
     #[serde(default = "default_object_limit")]
-    pub max: usize,
+    pub max: u32,
     #[serde(default)]
     pub toggled_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,11 +50,11 @@ pub struct ObjectOverlayRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_by: Option<usize>,
+    pub color_by: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_range: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size_by: Option<usize>,
+    pub size_by: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_pixels: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,7 +113,7 @@ pub struct ObjectMarkersQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<QueryValueV1<Vec<SelectedLabel3dRequest>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget: Option<usize>,
+    pub budget: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<u64>,
 }
@@ -141,4 +141,4 @@ pub struct TrailOverlay {
     pub any_time: bool,
 }
 
-pub const DEFAULT_3D_OBJECT_BUDGET: usize = 250_000;
+pub const DEFAULT_3D_OBJECT_BUDGET: u32 = 250_000;

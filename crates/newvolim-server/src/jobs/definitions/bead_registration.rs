@@ -125,7 +125,6 @@ pub(super) fn registration_resolve_payload(
                 .channels
                 .get(&payload.registration_channel)
                 .copied()
-                .map(|index| index as usize)
                 .ok_or_else(|| {
                     format!(
                         "compatibility evaluator did not resolve channel {:?} for {:?}",

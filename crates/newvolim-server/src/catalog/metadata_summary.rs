@@ -69,7 +69,7 @@ pub(crate) fn metadata_key_summaries(entries: &[DatasetListEntry]) -> Vec<ImageM
                 ImageMetadataKeySummary {
                     key,
                     property_type,
-                    present,
+                    present: present as u64,
                     values,
                     inconsistent_type,
                 }

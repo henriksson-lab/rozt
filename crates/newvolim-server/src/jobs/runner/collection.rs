@@ -100,13 +100,21 @@ fn compute_collection_embedding(
             initialization_seed,
             ..
         } => {
+            let n_neighbors = usize::try_from(*n_neighbors)
+                .map_err(|_| "UMAP neighbor count exceeds this platform")?;
+            let epochs = epochs
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| "UMAP epoch count exceeds this platform")?;
+            let pca_dimensions = usize::try_from(*pca_dimensions)
+                .map_err(|_| "UMAP PCA dimension count exceeds this platform")?;
             let options = UmapOptions {
                 dimensions,
-                n_neighbors: *n_neighbors,
+                n_neighbors,
                 min_dist: *min_dist,
                 spread: *spread,
-                epochs: *epochs,
-                pca_dimensions: *pca_dimensions,
+                epochs,
+                pca_dimensions,
                 initialization_seed: *initialization_seed,
             };
             let result = blockflow_embedding::umap(&features, &options)?;

@@ -517,7 +517,7 @@ pub struct DatasetCatalogMetadata {
 pub struct ImageMetadataKeySummary {
     pub key: String,
     pub property_type: String,
-    pub present: usize,
+    pub present: u64,
     #[serde(default)]
     pub values: Vec<String>,
     #[serde(default)]

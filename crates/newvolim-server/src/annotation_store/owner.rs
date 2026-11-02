@@ -464,7 +464,7 @@ impl AnnotationStore {
             target: path,
             format: format.into(),
             flattened,
-            rows,
+            rows: rows as u64,
         })
     }
 

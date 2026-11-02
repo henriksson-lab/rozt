@@ -1123,12 +1123,14 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
     for channel in layer
         .channels
         .iter()
-        .filter(|channel| channel.source_index != selected)
+        .filter(|channel| usize::try_from(channel.source_index).ok() != Some(selected))
     {
+        let source_index = usize::try_from(channel.source_index)
+            .map_err(|_| "channel index exceeds this platform")?;
         session
             .set_channel_state(
                 newvolim_scene::LayerId(layer.layer_id),
-                channel.source_index,
+                source_index,
                 ChannelState {
                     enabled: false,
                     color_srgb: channel.color_srgb,

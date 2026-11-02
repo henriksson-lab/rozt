@@ -2,6 +2,141 @@
 use super::*;
 
 #[test]
+fn serialized_protocol_fields_are_pointer_width_independent() {
+    use std::path::{Path, PathBuf};
+    use syn::{GenericArgument, Item, PathArguments, ReturnType, Type};
+
+    fn serialized(attributes: &[syn::Attribute]) -> bool {
+        attributes.iter().any(|attribute| {
+            attribute.path().is_ident("derive")
+                && attribute.meta.require_list().is_ok_and(|list| {
+                    let tokens = list.tokens.to_string();
+                    tokens.contains("Serialize") || tokens.contains("Deserialize")
+                })
+        })
+    }
+    fn pointer_width(ty: &Type) -> bool {
+        match ty {
+            Type::Path(path) => path.path.segments.iter().any(|segment| {
+                matches!(segment.ident.to_string().as_str(), "usize" | "isize")
+                    || match &segment.arguments {
+                        PathArguments::AngleBracketed(arguments) => arguments.args.iter().any(
+                            |argument| matches!(argument, GenericArgument::Type(ty) if pointer_width(ty)),
+                        ),
+                        PathArguments::Parenthesized(arguments) => {
+                            arguments.inputs.iter().any(pointer_width)
+                                || matches!(&arguments.output, ReturnType::Type(_, ty) if pointer_width(ty))
+                        }
+                        PathArguments::None => false,
+                    }
+            }),
+            Type::Array(ty) => pointer_width(&ty.elem),
+            Type::BareFn(ty) => {
+                ty.inputs.iter().any(|input| pointer_width(&input.ty))
+                    || matches!(&ty.output, ReturnType::Type(_, ty) if pointer_width(ty))
+            }
+            Type::Group(ty) => pointer_width(&ty.elem),
+            Type::Paren(ty) => pointer_width(&ty.elem),
+            Type::Ptr(ty) => pointer_width(&ty.elem),
+            Type::Reference(ty) => pointer_width(&ty.elem),
+            Type::Slice(ty) => pointer_width(&ty.elem),
+            Type::Tuple(ty) => ty.elems.iter().any(pointer_width),
+            _ => false,
+        }
+    }
+    fn inspect(items: &[Item], path: &Path, violations: &mut Vec<String>) {
+        for item in items {
+            match item {
+                Item::Struct(item) if serialized(&item.attrs) => {
+                    for field in &item.fields {
+                        if pointer_width(&field.ty) {
+                            violations.push(format!(
+                                "{}: serialized struct {} has pointer-width field {}",
+                                path.display(),
+                                item.ident,
+                                field.ident.as_ref().map(ToString::to_string).unwrap_or_else(|| "<unnamed>".into())
+                            ));
+                        }
+                    }
+                }
+                Item::Enum(item) if serialized(&item.attrs) => {
+                    for variant in &item.variants {
+                        for field in &variant.fields {
+                            if pointer_width(&field.ty) {
+                                violations.push(format!(
+                                    "{}: serialized enum {}::{} has a pointer-width field",
+                                    path.display(), item.ident, variant.ident
+                                ));
+                            }
+                        }
+                    }
+                }
+                Item::Mod(item) => {
+                    if let Some((_, items)) = &item.content {
+                        inspect(items, path, violations);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn sources(directory: &Path, output: &mut Vec<PathBuf>) {
+        let mut entries = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                sources(&path, output);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                output.push(path);
+            }
+        }
+    }
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = Vec::new();
+    sources(&source, &mut paths);
+    let mut violations = Vec::new();
+    for path in paths {
+        let syntax = syn::parse_file(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+        inspect(&syntax.items, &path, &mut violations);
+    }
+    assert!(
+        violations.is_empty(),
+        "pointer-width serialized protocol fields are architecture-dependent:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn fixed_width_fields_preserve_legacy_json_numbers_and_reject_overflow() {
+    let query: ObjectsQuery = serde_json::from_value(serde_json::json!({
+        "x0": 0.0, "x1": 1.0, "y0": 0.0, "y1": 1.0, "max": 100000
+    }))
+    .unwrap();
+    assert_eq!(query.max, 100_000);
+    assert_eq!(serde_json::to_value(&query).unwrap()["max"], 100_000);
+    assert!(serde_json::from_value::<ObjectsQuery>(serde_json::json!({
+        "x0": 0.0, "x1": 1.0, "y0": 0.0, "y1": 1.0, "max": 4294967296u64
+    }))
+    .is_err());
+
+    let conversion: ConvertOmeZarrJobPayload = serde_json::from_value(serde_json::json!({
+        "uploadId": "upload", "inputFile": "image.tif",
+        "series": [0, 3], "chunkZyx": [32, 64, 64]
+    }))
+    .unwrap();
+    assert_eq!(conversion.series, vec![0, 3]);
+    assert_eq!(conversion.chunk_zyx, [32, 64, 64]);
+    let encoded = serde_json::to_value(conversion).unwrap();
+    assert_eq!(encoded["series"], serde_json::json!([0, 3]));
+    assert_eq!(encoded["chunkZyx"], serde_json::json!([32, 64, 64]));
+}
+
+#[test]
 fn job_state_machine_rejects_racing_terminal_and_cancellation_events() {
     let canonical_state: crate::jobs::result::JobLifecycleState = JobLifecycleState::Accepted;
     let root_state: JobLifecycleState = canonical_state;

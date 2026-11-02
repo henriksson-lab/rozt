@@ -65,11 +65,11 @@ pub struct CatalogScanStatus {
     #[serde(default)]
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
-    pub datasets: usize,
+    pub datasets: u64,
     #[serde(default)]
-    pub metadata_reused: usize,
+    pub metadata_reused: u64,
     #[serde(default)]
-    pub metadata_loaded: usize,
+    pub metadata_loaded: u64,
     /// Incremental signatures cover only configured-root children. This is true only after a
     /// recursive full audit and becomes false after an ordinary incremental scan.
     #[serde(default)]
@@ -220,11 +220,11 @@ pub struct PlateListEntry {
     pub source_id: String,
     pub name: String,
     pub path: Vec<String>,
-    pub row_count: usize,
-    pub column_count: usize,
-    pub well_count: usize,
+    pub row_count: u64,
+    pub column_count: u64,
+    pub well_count: u64,
     pub maximum_field_count: Option<u64>,
-    pub acquisition_count: usize,
+    pub acquisition_count: u64,
 }
 
 #[cfg(test)]

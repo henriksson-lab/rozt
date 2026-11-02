@@ -307,7 +307,7 @@ impl TrackingFeatures {
         let points = matches
             .into_iter()
             .map(|row| ObjectPoint {
-                row,
+                row: row as u64,
                 id: table.ids.as_ref().and_then(|ids| ids.get(row)).copied(),
                 x: table.positions[row][2],
                 y: table.positions[row][1],
@@ -329,7 +329,7 @@ impl TrackingFeatures {
             .collect();
         Ok(ObjectQueryResult {
             points,
-            total,
+            total: total as u64,
             too_dense: false,
             decimated,
         })
@@ -368,7 +368,7 @@ impl TrackingFeatures {
     ) -> newvolim_protocol::DetectionPoint {
         let [z, y, x] = table.positions[row];
         newvolim_protocol::DetectionPoint {
-            row,
+            row: row as u64,
             id: table.ids.as_ref().and_then(|ids| ids.get(row)).copied(),
             t: set.time_of_row[row],
             x,
@@ -864,7 +864,7 @@ impl TrackingFeatures {
             .ok_or("detection id is not in the table")?;
         Ok(newvolim_protocol::ResolvedTrackingObject {
             id,
-            row,
+            row: row as u64,
             track_id: set.track_of(row).ok_or("row has no track")?,
             t: set.time_of_row[row],
         })
@@ -1012,7 +1012,7 @@ impl TrackingFeatures {
             .collect();
         Ok(newvolim_protocol::TrailsResponse {
             t,
-            total_tracks: total,
+            total_tracks: total as u64,
             drift_applied: drift.is_some(),
             segments,
             events,
@@ -1099,7 +1099,7 @@ impl TrackingFeatures {
                 let q = |p: f64| v[((p * (v.len() - 1) as f64).round() as usize).min(v.len() - 1)];
                 newvolim_protocol::BandBin {
                     t,
-                    count: v.len(),
+                    count: v.len() as u64,
                     p10: q(0.1),
                     p50: q(0.5),
                     p90: q(0.9),
@@ -1111,7 +1111,7 @@ impl TrackingFeatures {
         sample.truncate(max_lines);
         sample.sort_unstable();
         Ok(newvolim_protocol::BandResponse {
-            tracks: tracks.len(),
+            tracks: tracks.len() as u64,
             bins,
             lines: self.tracking_series(root, name, &sample, column)?,
         })
@@ -1229,7 +1229,7 @@ impl TrackingFeatures {
                     id,
                     name: atlas.and_then(|v| v.name.clone()),
                     acronym: atlas.and_then(|v| v.acronym.clone()),
-                    count,
+                    count: count as u64,
                 }
             })
             .collect::<Vec<_>>();

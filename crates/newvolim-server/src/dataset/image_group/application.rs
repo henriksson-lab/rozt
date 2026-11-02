@@ -185,7 +185,9 @@ impl ImageGroupApplication {
     ) -> Result<Vec<LayerChannelSummary>, ImageGroupError> {
         let sessions = self.sessions.clone();
         self.run("session", move || {
-            sessions.set_channel_state(&dataset, &root, edit.layer_id, edit.channel, edit.state)
+            let channel = usize::try_from(edit.channel)
+                .map_err(|_| "channel index exceeds this platform".to_owned())?;
+            sessions.set_channel_state(&dataset, &root, edit.layer_id, channel, edit.state)
         })
         .await
     }
@@ -228,7 +230,7 @@ impl ImageGroupApplication {
         feature_root: PathBuf,
         requests: Vec<newvolim_protocol::ObjectOverlayRequest>,
         labels: Vec<newvolim_protocol::SelectedLabel3dRequest>,
-        budget: usize,
+        budget: u32,
     ) -> Result<Vec<u8>, ImageGroupError> {
         let sessions = self.sessions.clone();
         let features = self.features.clone();
@@ -247,7 +249,8 @@ impl ImageGroupApplication {
                     &requests,
                     &labels,
                     spacing.map(f64::from),
-                    budget,
+                    usize::try_from(budget)
+                        .map_err(|_| "object marker budget exceeds this platform")?,
                 )
                 .map(|markers| markers.encode())
         })

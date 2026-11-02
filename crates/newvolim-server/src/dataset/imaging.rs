@@ -48,10 +48,12 @@ pub(crate) fn apply_tile_recipe(
             .set_layer_visible(newvolim_scene::LayerId(layer.layer_id), layer.visible)
             .map_err(|error| error.to_string())?;
         for channel in &layer.channels {
+            let source_index = usize::try_from(channel.source_index)
+                .map_err(|_| "channel index exceeds this platform")?;
             session
                 .set_channel_state(
                     newvolim_scene::LayerId(layer.layer_id),
-                    channel.source_index,
+                    source_index,
                     channel.state.clone().into_state()?,
                 )
                 .map_err(|error| error.to_string())?;

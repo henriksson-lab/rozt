@@ -972,7 +972,8 @@ impl LocalSession {
                         .iter()
                         .enumerate()
                         .map(|(source_index, state)| ChannelSummary {
-                            source_index,
+                            source_index: u32::try_from(source_index)
+                                .expect("an in-memory channel index fits the wire contract"),
                             label: metadata
                                 .and_then(|metadata| metadata.omero.as_ref())
                                 .and_then(|omero| omero.channels.get(source_index))
@@ -1370,8 +1371,14 @@ impl LocalSession {
             }
             let mut channel_indexes = std::collections::HashSet::new();
             for channel in &state.channels {
-                if channel.source_index >= layer.channels.len()
-                    || !channel_indexes.insert(channel.source_index)
+                let source_index = usize::try_from(channel.source_index).map_err(|_| {
+                    SessionError::LayerSource(format!(
+                        "image instance `{}` has an invalid channel index {}",
+                        state.instance_id, channel.source_index
+                    ))
+                })?;
+                if source_index >= layer.channels.len()
+                    || !channel_indexes.insert(source_index)
                 {
                     return Err(SessionError::LayerSource(format!(
                         "image instance `{}` has a duplicate or invalid channel index {}",
@@ -1434,12 +1441,18 @@ impl LocalSession {
                 next.set_image_layer_translation(layer_id, state.translation_xyz)?;
             }
             for desired in &state.channels {
+                let source_index = usize::try_from(desired.source_index).map_err(|_| {
+                    SessionError::LayerSource(format!(
+                        "image instance `{}` has an invalid channel index {}",
+                        state.instance_id, desired.source_index
+                    ))
+                })?;
                 let mut channel = next
                     .annotation_scene
                     .scene
                     .layer(layer_id)
                     .expect("validated image layer exists")
-                    .channels[desired.source_index]
+                    .channels[source_index]
                     .clone();
                 channel.enabled = desired.enabled;
                 channel.color_srgb = desired.color_srgb;
@@ -1447,7 +1460,7 @@ impl LocalSession {
                     .expect("window was validated");
                 channel.opacity = desired.opacity;
                 channel.inverted = desired.inverted;
-                next.set_channel_state(layer_id, desired.source_index, channel)?;
+                next.set_channel_state(layer_id, source_index, channel)?;
             }
         }
         *self = next;

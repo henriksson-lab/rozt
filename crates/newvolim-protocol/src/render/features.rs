@@ -52,7 +52,7 @@ pub struct ProfileSample {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProfileChannel {
-    pub index: usize,
+    pub index: u32,
     pub values: Vec<f32>,
 }
 

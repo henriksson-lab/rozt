@@ -67,7 +67,7 @@ pub struct LandmarkSurfacePickRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LandmarkSurfaceTarget {
     pub layer_id: u64,
-    pub channel: usize,
+    pub channel: u32,
     pub isosurface_value: f32,
 }
 
@@ -78,6 +78,6 @@ pub struct LandmarkSurfacePickResponse {
     pub physical_xyz: [f64; 3],
     pub voxel_xyz: [f64; 3],
     pub layer_id: u64,
-    pub channel: usize,
+    pub channel: u32,
     pub isosurface_value: f32,
 }

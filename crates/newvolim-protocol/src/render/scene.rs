@@ -29,7 +29,7 @@ pub struct ScenePlan {
     pub height: u32,
     pub camera: RayCamera,
     pub levels: Vec<u32>,
-    pub level_counts: Vec<usize>,
+    pub level_counts: Vec<u32>,
     pub step: f32,
     pub opacity_reference: f32,
     pub layers: Vec<PlanLayer>,
@@ -138,9 +138,9 @@ pub struct ScenePlanParameters {
     #[serde(default)]
     pub levels: Option<Vec<u32>>,
     #[serde(default)]
-    pub excluded_channels: Option<Vec<(u64, usize)>>,
+    pub excluded_channels: Option<Vec<(u64, u32)>>,
     #[serde(default)]
-    pub isosurfaces: Option<Vec<(u64, usize, f32)>>,
+    pub isosurfaces: Option<Vec<(u64, u32, f32)>>,
 }
 
 /// Typed body for both portable planning endpoints. `request_hash` is derived solely from the

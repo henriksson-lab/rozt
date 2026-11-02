@@ -343,7 +343,8 @@ pub fn portable_plane_line_profile(
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             Ok(ProfileChannel {
-                index: channel,
+                index: u32::try_from(channel)
+                    .map_err(|_| "profile channel index exceeds the wire contract")?,
                 values,
             })
         })

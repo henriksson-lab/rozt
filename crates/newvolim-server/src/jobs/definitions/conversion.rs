@@ -92,8 +92,8 @@ fn decode_convert(value: Value) -> Result<JobResultDocument, String> {
             .into_iter()
             .flatten()
             .filter_map(Value::as_u64)
-            .map(|item| usize::try_from(item).unwrap_or(usize::MAX))
-            .collect(),
+            .map(|item| u32::try_from(item).map_err(|_| "series index exceeds the wire contract".to_owned()))
+            .collect::<Result<Vec<_>, String>>()?,
         input_file: legacy_string(&value, "inputFile").unwrap_or_default(),
     })
 }

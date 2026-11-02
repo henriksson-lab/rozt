@@ -484,14 +484,14 @@ fn plate_record_from_metadata(
                 .map(str::to_owned)
                 .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| "plate".into())),
             path,
-            row_count: names("rows"),
-            column_count: names("columns"),
-            well_count: names("wells"),
+            row_count: names("rows") as u64,
+            column_count: names("columns") as u64,
+            well_count: names("wells") as u64,
             maximum_field_count: plate
                 .get("field_count")
                 .or_else(|| plate.get("fieldCount"))
                 .and_then(serde_json::Value::as_u64),
-            acquisition_count: names("acquisitions"),
+            acquisition_count: names("acquisitions") as u64,
         },
         directory: directory.to_owned(),
         metadata: plate,

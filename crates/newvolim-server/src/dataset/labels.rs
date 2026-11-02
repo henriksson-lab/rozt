@@ -186,11 +186,13 @@ pub(crate) async fn dataset_objects(
     ];
     let gate = query.gate.map(|value| value.0);
     scoped_blocking(move || {
+        let max = usize::try_from(query.max.clamp(1, 100_000))
+            .map_err(|_| "object query limit exceeds this platform".to_owned())?;
         features.tracking().query_objects_filtered(
             &root,
             &objects,
             bounds,
-            query.max.clamp(1, 100_000),
+            max,
             query.toggled_only,
             gate.as_ref(),
             query.include_values,

@@ -20,7 +20,7 @@ pub struct SegmentMapEdit {
     pub revision: u64,
     pub op: label_map::EditOp,
     pub segments: Vec<u64>,
-    pub moved_fragments: usize,
+    pub moved_fragments: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undoes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,7 +39,7 @@ pub struct SegmentMapStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redo_revision: Option<u64>,
     pub region_graph: bool,
-    pub fragments: usize,
+    pub fragments: u64,
     pub storage: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_edit: Option<SegmentMapEdit>,
@@ -85,10 +85,10 @@ pub struct SegmentSplitResponse {
     pub status: SegmentMapStatus,
     pub segment_a: u64,
     pub segment_b: u64,
-    pub fragments_a: usize,
-    pub fragments_b: usize,
-    pub cut_edges: usize,
-    pub unseeded: usize,
+    pub fragments_a: u64,
+    pub fragments_b: u64,
+    pub cut_edges: u64,
+    pub unseeded: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -107,7 +107,7 @@ pub struct SegmentDetachRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SegmentInfo {
     pub segment: u64,
-    pub fragment_count: usize,
+    pub fragment_count: u64,
     pub fragments: Vec<u64>,
     pub truncated: bool,
     pub revision: u64,

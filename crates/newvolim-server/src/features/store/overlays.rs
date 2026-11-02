@@ -436,11 +436,14 @@ impl OverlayFeatures {
         let mut set = MarkerSet::default();
         for ((table, rows), request) in selections.into_iter().zip(requests) {
             let opacity = request.opacity.clamp(0.0, 1.0);
-            let color_values = request
-                .color_by
+            let color_column = request.color_by.map(usize::try_from).transpose()
+                .map_err(|_| "color column index exceeds this platform")?;
+            let size_column = request.size_by.map(usize::try_from).transpose()
+                .map_err(|_| "size column index exceeds this platform")?;
+            let color_values = color_column
                 .and_then(|column| table.columns.get(column))
                 .and_then(|(_, values)| values.as_numbers());
-            let categorical_domain = request.color_by.and_then(|column| {
+            let categorical_domain = color_column.and_then(|column| {
                 let column_name = &table.columns.get(column)?.0;
                 let tracking = table.tracking.as_ref()?;
                 let role = if column_name == &tracking.track_column {
@@ -463,8 +466,7 @@ impl OverlayFeatures {
                         (description.role == role).then_some(domain.clone())
                     })
             });
-            let size_values = request
-                .size_by
+            let size_values = size_column
                 .and_then(|column| table.columns.get(column))
                 .and_then(|(_, values)| values.as_numbers());
             let radius_pixels = request

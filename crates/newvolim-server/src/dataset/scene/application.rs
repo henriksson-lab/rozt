@@ -270,8 +270,8 @@ impl SceneApplication {
     fn prepare_session(
         session: &mut LocalSession,
         query: &ScenePlanParameters,
-        excluded: &[(u64, usize)],
-        isosurfaces: &[(u64, usize, f32)],
+        excluded: &[(u64, u32)],
+        isosurfaces: &[(u64, u32, f32)],
         authorities: &[newvolim_protocol::LayerSourceAuthority],
     ) -> Result<(), String> {
         if let Some(timepoint) = query.timepoint {
@@ -288,8 +288,8 @@ impl SceneApplication {
 pub(crate) type ScenePlanParts = (
     NativePortableDrawRequest,
     Option<Vec<u32>>,
-    Vec<(u64, usize)>,
-    Vec<(u64, usize, f32)>,
+    Vec<(u64, u32)>,
+    Vec<(u64, u32, f32)>,
 );
 
 pub(crate) fn validate_plan_authorities(
@@ -354,8 +354,8 @@ pub(crate) fn scene_plan_request(query: &ScenePlanParameters) -> Result<ScenePla
 
 pub(crate) fn apply_volume_overrides(
     session: &mut LocalSession,
-    excluded: &[(u64, usize)],
-    isosurfaces: &[(u64, usize, f32)],
+    excluded: &[(u64, u32)],
+    isosurfaces: &[(u64, u32, f32)],
 ) -> Result<(), String> {
     exclude_volume_channels(session, excluded)?;
     set_volume_isosurfaces(session, isosurfaces)
@@ -363,7 +363,7 @@ pub(crate) fn apply_volume_overrides(
 
 fn exclude_volume_channels(
     session: &mut LocalSession,
-    excluded: &[(u64, usize)],
+    excluded: &[(u64, u32)],
 ) -> Result<(), String> {
     for &(layer_id, source_index) in excluded {
         let layers = session.layer_channels();
@@ -406,7 +406,7 @@ fn exclude_volume_channels(
 
 fn set_volume_isosurfaces(
     session: &mut LocalSession,
-    isosurfaces: &[(u64, usize, f32)],
+    isosurfaces: &[(u64, u32, f32)],
 ) -> Result<(), String> {
     for &(layer_id, source_index, isovalue) in isosurfaces {
         let layers = session.layer_channels();

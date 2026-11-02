@@ -21,3 +21,4 @@ sha2 = "0.10"
 [dev-dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_urlencoded = "0.7"
+syn = { version = "2", features = ["full"] }

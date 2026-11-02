@@ -29,6 +29,10 @@ use crate::{
     session_store::ScientificSessionProvider,
 };
 
+fn channel_index(index: u32) -> Result<usize, String> {
+    usize::try_from(index).map_err(|_| "channel index exceeds this platform".into())
+}
+
 pub struct MovieJobContext<'a> {
     pub job_id: &'a str,
     pub job_dir: &'a Path,
@@ -398,7 +402,7 @@ fn prepare_frozen_scientific_scene(
         feature_root,
         &scene.object_overlays,
         spacing,
-        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET as usize,
     )?;
     Ok(PreparedScientificScene {
         session: Some(session),
@@ -523,7 +527,7 @@ pub(crate) fn apply_scene(
             session
                 .set_channel_state(
                     LayerId(layer.layer_id),
-                    channel.source_index,
+                    channel_index(channel.source_index)?,
                     ChannelState {
                         enabled: captured.enabled
                             && captured.volume_enabled

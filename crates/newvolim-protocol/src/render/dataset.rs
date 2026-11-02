@@ -126,7 +126,7 @@ pub struct ChannelStateInput {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelSummary {
-    pub source_index: usize,
+    pub source_index: u32,
     #[serde(default)]
     pub label: Option<String>,
     pub enabled: bool,
@@ -206,7 +206,7 @@ pub struct LayerVisibility {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelEdit {
     pub layer_id: u64,
-    pub channel: usize,
+    pub channel: u32,
     pub state: ChannelStateInput,
 }
 
@@ -305,14 +305,14 @@ pub struct TileLayerRecipe {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TileChannelRecipe {
-    pub source_index: usize,
+    pub source_index: u32,
     pub state: ChannelStateInput,
 }
 
 impl TileDisplayRecipe {
     pub fn from_layers(
         layers: &[LayerChannelSummary],
-        windows: &std::collections::HashMap<(u64, usize), [f64; 2]>,
+        windows: &std::collections::HashMap<(u64, u32), [f64; 2]>,
     ) -> Self {
         Self {
             layers: layers

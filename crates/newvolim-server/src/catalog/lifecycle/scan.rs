@@ -113,7 +113,7 @@ pub(crate) async fn rescan_datasets_impl(
             partial.elapsed_ms = partial
                 .started_at_ms
                 .map(|started| now.saturating_sub(started));
-            partial.datasets = retained.datasets.len();
+            partial.datasets = retained.datasets.len() as u64;
             partial.authoritative = false;
             partial.error = Some(format!(
                 "partial catalog scan retained the previous generation; unavailable sources: {}",
@@ -228,9 +228,9 @@ pub(crate) async fn rescan_datasets_impl(
         completed.elapsed_ms = completed
             .started_at_ms
             .map(|started| now.saturating_sub(started));
-        completed.datasets = dataset_count;
-        completed.metadata_reused = metadata_reused;
-        completed.metadata_loaded = metadata_loaded;
+        completed.datasets = dataset_count as u64;
+        completed.metadata_reused = metadata_reused as u64;
+        completed.metadata_loaded = metadata_loaded as u64;
         completed.error = None;
         match mode {
             CatalogScanMode::FullAudit => {

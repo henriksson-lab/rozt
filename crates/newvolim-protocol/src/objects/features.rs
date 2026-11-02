@@ -85,7 +85,7 @@ pub struct ObjectSummary {
     /// Server-issued scientific publication identity for rows behind this table.
     #[serde(default)]
     pub content_revision: String,
-    pub count: usize,
+    pub count: u64,
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,
     pub identity_column: Option<String>,
@@ -101,7 +101,7 @@ pub struct ObjectSummary {
 #[serde(rename_all = "camelCase")]
 pub struct MeasurementSummary {
     pub name: String,
-    pub count: usize,
+    pub count: u64,
     pub region: Option<String>,
     pub columns: Vec<ObjectColumn>,
 }
@@ -109,7 +109,7 @@ pub struct MeasurementSummary {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectPoint {
-    pub row: usize,
+    pub row: u64,
     pub id: Option<u64>,
     pub x: f64,
     pub y: f64,
@@ -122,7 +122,7 @@ pub struct ObjectPoint {
 #[serde(rename_all = "camelCase")]
 pub struct ObjectQueryResult {
     pub points: Vec<ObjectPoint>,
-    pub total: usize,
+    pub total: u64,
     pub too_dense: bool,
     #[serde(default)]
     pub decimated: bool,
@@ -156,7 +156,7 @@ pub struct RegionCount {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acronym: Option<String>,
-    pub count: usize,
+    pub count: u64,
 }
 
 #[cfg(test)]
