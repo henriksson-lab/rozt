@@ -1,5 +1,6 @@
 use super::discovery::{
-    declares_overlay, hashed_domain_color, length_unit_meters, overlay_source, physical_column_unit,
+    declares_overlay, hashed_color, hashed_domain_color, length_unit_meters, overlay_source,
+    physical_column_unit,
 };
 use super::operations::splitmix64;
 use super::*;
@@ -8,7 +9,7 @@ use newvolim_protocol::{
     DaughterOutcome, DivisionOutcome, ExportPopulation, ExportRequest, GateClause, GateDefinition,
     GateEvaluateRequest, GatePlotRequest, GateReviewMutation, GateReviewOperation,
     LineageAnnotationMutation, LineageAnnotationOperation, LineagePropertyTarget,
-    ObjectOverlayRequest, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
+    ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
     TrackingEditRequest,
 };
 use ngff_label_map::{EntityKey, IdScope, IdentityGraph, RelationKind, ScopedId};
@@ -52,10 +53,6 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let segment_maps = include_str!("store/labels/identity_segment_maps.rs");
     let proofreading = include_str!("store/labels/proofreading_context.rs");
     let segment_map_service = include_str!("store/labels/segment_map.rs");
-    let segment_map_production = segment_map_service
-        .split("#[cfg(test)]\nuse crate::features::store::FeatureStore;")
-        .next()
-        .expect("segment-map service source");
     let dense_edits = include_str!("dense_label_edits.rs");
     let read_context = include_str!("store/read_context.rs");
     let label_service = include_str!("store/labels/mod.rs");
@@ -84,8 +81,9 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(proofreading.contains("labels: LabelFeatureStore"));
     assert!(proofreading.contains("identity_maps: IdentitySegmentMaps"));
     assert!(!proofreading.contains("FeatureStore"));
-    assert!(!segment_map_production.contains("FeatureStore"));
-    assert!(!segment_map_production.contains("self.store"));
+    assert!(!segment_map_service.contains("FeatureStore"));
+    assert!(!segment_map_service.contains("self.store"));
+    assert!(!segment_map_service.contains("mod tests"));
     assert!(!dense_edits.contains("FeatureStore"));
     assert!(read_context.contains("catalog: FeatureCatalog"));
     assert!(read_context.contains("labels: LabelFeatureStore"));

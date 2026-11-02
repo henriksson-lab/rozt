@@ -63,4 +63,6 @@ fn read_csv_table(path: &Path, name: String) -> Result<ObjectTable, String> {
 }
 
 #[cfg(test)]
+mod segment_map_tests;
+#[cfg(test)]
 mod tests;
