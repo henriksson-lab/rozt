@@ -1,0 +1,190 @@
+use crate::{
+    coordinates::{axis::Xyz, plane::OrthogonalPlane},
+    render::stream::{RenderClientId, RenderStreamId},
+    sources::authority::SourceIdentity,
+};
+use serde::{Deserialize, Serialize};
+
+/// One immutable source-plane request shared by browser and server. Unknown fields are rejected:
+/// cache identity fields may never be lost through a permissive JSON spelling mismatch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourcePlaneChunksRequest {
+    /// Monotonic generation within this browser view's plane stream. The server may stop a
+    /// waiting older batch before decode when a newer generation has already arrived.
+    pub batch_generation: u64,
+    pub render_client: RenderClientId,
+    /// Pane/controller whose generations may supersede one another.
+    pub render_stream: RenderStreamId,
+    pub layer_id: u64,
+    pub source: SourceIdentity,
+    pub level: u32,
+    pub source_index: u32,
+    pub plane: OrthogonalPlane,
+    pub cut: u32,
+    pub chunks: Vec<Xyz<u32>>,
+}
+
+/// Immutable full-source chunk request used by the browser residency renderer.  This lives next
+/// to the plane request so the server and WASM client cannot independently change its JSON field
+/// spelling or optional identity semantics.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneChunksRequest {
+    /// Monotonic generation within this browser view's volume stream.
+    pub batch_generation: u64,
+    pub render_client: RenderClientId,
+    /// Volume controller whose generations may supersede one another.
+    pub render_stream: RenderStreamId,
+    pub layer_id: u64,
+    pub source: SourceIdentity,
+    pub level: u32,
+    pub source_index: u32,
+    pub chunks: Vec<Xyz<u32>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SourceChunkScalar {
+    U8 = 1,
+    U16 = 2,
+    U32 = 3,
+    F32 = 4,
+}
+
+impl SourceChunkScalar {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 | Self::F32 => 4,
+        }
+    }
+}
+
+impl TryFrom<u8> for SourceChunkScalar {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::U8),
+            2 => Ok(Self::U16),
+            3 => Ok(Self::U32),
+            4 => Ok(Self::F32),
+            _ => Err(format!("source chunk reply has unknown scalar tag {value}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceChunkValues {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+    F32(Vec<f32>),
+}
+
+impl SourceChunkValues {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U8(values) => values.len(),
+            Self::U16(values) => values.len(),
+            Self::U32(values) => values.len(),
+            Self::F32(values) => values.len(),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::U8(values) => values.len(),
+            Self::U16(values) => values.len() * 2,
+            Self::U32(values) => values.len() * 4,
+            Self::F32(values) => values.len() * 4,
+        }
+    }
+}
+
+pub fn encode_source_chunks_binary(
+    scalar: SourceChunkScalar,
+    chunks: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RZC1");
+    bytes.extend_from_slice(&[scalar as u8, 0, 0, 0]);
+    bytes.extend_from_slice(
+        &u32::try_from(chunks.len())
+            .map_err(|_| "too many source chunks for the wire")?
+            .to_le_bytes(),
+    );
+    for chunk in chunks {
+        if !chunk.len().is_multiple_of(scalar.bytes()) {
+            return Err(format!(
+                "source chunk has {} incomplete bytes for {scalar:?}",
+                chunk.len()
+            ));
+        }
+        let elements = u32::try_from(chunk.len() / scalar.bytes())
+            .map_err(|_| "source chunk is too large for the wire")?;
+        bytes.extend_from_slice(&elements.to_le_bytes());
+        bytes.extend_from_slice(chunk);
+    }
+    Ok(bytes)
+}
+
+pub fn decode_source_chunks_binary(
+    bytes: &[u8],
+    expected: usize,
+) -> Result<Vec<SourceChunkValues>, String> {
+    if bytes.len() < 12 || &bytes[..4] != b"RZC1" {
+        return Err("source chunk reply has no RZC1 header".into());
+    }
+    if bytes[5..8] != [0, 0, 0] {
+        return Err("source chunk reply uses unsupported header flags".into());
+    }
+    let scalar = SourceChunkScalar::try_from(bytes[4])?;
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if count != expected {
+        return Err(format!(
+            "source chunk reply has {count} chunks, expected {expected}"
+        ));
+    }
+    let mut at = 12;
+    let mut chunks = Vec::with_capacity(count);
+    for _ in 0..count {
+        let count_bytes = bytes
+            .get(at..at + 4)
+            .ok_or("source chunk reply ended before an element count")?;
+        let elements = u32::from_le_bytes(count_bytes.try_into().unwrap()) as usize;
+        at += 4;
+        let byte_count = elements
+            .checked_mul(scalar.bytes())
+            .ok_or("source chunk element count overflows")?;
+        let body = bytes
+            .get(at..at + byte_count)
+            .ok_or("source chunk reply ended inside a chunk")?;
+        let values = match scalar {
+            SourceChunkScalar::U8 => SourceChunkValues::U8(body.to_vec()),
+            SourceChunkScalar::U16 => SourceChunkValues::U16(
+                body.chunks_exact(2)
+                    .map(|value| u16::from_le_bytes([value[0], value[1]]))
+                    .collect(),
+            ),
+            SourceChunkScalar::U32 => SourceChunkValues::U32(
+                body.chunks_exact(4)
+                    .map(|value| u32::from_le_bytes(value.try_into().unwrap()))
+                    .collect(),
+            ),
+            SourceChunkScalar::F32 => SourceChunkValues::F32(
+                body.chunks_exact(4)
+                    .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
+                    .collect(),
+            ),
+        };
+        chunks.push(values);
+        at += byte_count;
+    }
+    if at != bytes.len() {
+        return Err("source chunk reply has trailing bytes".into());
+    }
+    Ok(chunks)
+}
