@@ -7,18 +7,18 @@ use super::{
     rebuild_review_bitsets, render_staged_label_plane_tile, segment_map, segmentation_summaries,
     splitmix64, trail_event_color, Arc, BTreeMap, BTreeSet, BoundedLru, CachedLabelArray,
     ColumnValues, DatasetFeatureSlot, DatasetFeatures, DaughterOutcome, DivisionAnnotation,
-    DivisionOutcome, DomainId, Duration, EntityKey, EvaluatedGate, ExportPopulation, ExportRequest,
-    FeatureManifest, File, FileExt, GateClause, GateDefinition, GateEvaluateRequest,
-    GateEvaluateResponse, GatePlotRequest, GatePlotResponse, GateReviewMutation,
-    GateReviewOperation, HashMap, HashSet, HistogramBin, IdScope, Instant, LabelIdentityResolver,
-    LabelInspection, LabelLayer, LabelSummary, LineageAnnotationMutation,
-    LineageAnnotationOperation, LineageAnnotationSnapshot, LineagePropertyTarget, LocalArrayReader,
-    MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume, MeasurementTable, Mutex,
-    ObjectOverlayRequest, ObjectPoint, ObjectQueryResult, ObjectTable, OpenOptions, Ordering,
-    OrthogonalPlane, Path, PathBuf, RegionCount, ReviewDisk, ReviewFlags, ReviewMutation,
-    ReviewOperation, ReviewSummary, ScatterPoint, ScopedId, SelectedLabel3dRequest, SystemTime,
-    TrackingEditRequest, TrackingEditResponse, TrackingIdentityState, TrashEntry, TypedPopulation,
-    NEXT_MASK_CACHE_ID, UNIX_EPOCH,
+    DivisionOutcome, DomainId, EntityKey, ExportPopulation, ExportRequest, FeatureManifest, File,
+    FileExt, GateClause, GateDefinition, GateEvaluateRequest, GateEvaluateResponse,
+    GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation, HashMap, HashSet,
+    HistogramBin, IdScope, LabelIdentityResolver, LabelInspection, LabelLayer, LabelSummary,
+    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
+    LineagePropertyTarget, LocalArrayReader, MarkerLayerStats, MarkerPoint, MarkerSegment,
+    MarkerSet, MaskVolume, MeasurementTable, Mutex, ObjectOverlayRequest, ObjectPoint,
+    ObjectQueryResult, ObjectTable, OpenOptions, Ordering, OrthogonalPlane, Path, PathBuf,
+    RegionCount, ReviewDisk, ReviewFlags, ReviewMutation, ReviewOperation, ReviewSummary,
+    ScatterPoint, ScopedId, SelectedLabel3dRequest, SystemTime, TrackingEditRequest,
+    TrackingEditResponse, TrackingIdentityState, TrashEntry, TypedPopulation, NEXT_MASK_CACHE_ID,
+    UNIX_EPOCH,
 };
 use newvolim_protocol::GatePlotKind;
 use ngff_label_map::IdentityResolver;
@@ -29,10 +29,9 @@ pub struct FeatureStore {
     /// Complete parsed object/measurement tables can be hundreds of MiB per dataset. Retain a
     /// modest active working set rather than every dataset visited since server start.
     pub(super) datasets: Arc<Mutex<BoundedLru<PathBuf, DatasetFeatureSlot>>>,
-    pub(super) reviews: Arc<Mutex<HashMap<(PathBuf, String), ReviewDisk>>>,
+    review_gates: ReviewGateStore,
     pub(super) lineage_annotations:
         Arc<Mutex<HashMap<(PathBuf, String), LineageAnnotationSnapshot>>>,
-    pub(super) gates: Arc<Mutex<HashMap<String, EvaluatedGate>>>,
     /// Parsed array metadata and codec pipelines for interactive label tiles. The old free
     /// helper reopened the same Zarr array for every 512-pixel tile.
     pub(super) label_arrays: Arc<Mutex<BoundedLru<(PathBuf, String), Arc<CachedLabelArray>>>>,
@@ -52,9 +51,8 @@ impl Default for FeatureStore {
     fn default() -> Self {
         Self {
             datasets: Arc::new(Mutex::new(BoundedLru::new(8))),
-            reviews: Arc::default(),
+            review_gates: ReviewGateStore::default(),
             lineage_annotations: Arc::default(),
-            gates: Arc::default(),
             label_arrays: Arc::new(Mutex::new(BoundedLru::new(128))),
             state_root: None,
             markers: Arc::new(Mutex::new(BoundedLru::new(8))),
@@ -66,6 +64,9 @@ impl Default for FeatureStore {
 }
 
 mod labels;
+
+mod review_gate_store;
+use review_gate_store::ReviewGateStore;
 
 mod tracking;
 
@@ -79,10 +80,7 @@ impl FeatureStore {
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .clear();
-        self.gates
-            .lock()
-            .map_err(|_| "gate cache lock was poisoned")?
-            .clear();
+        self.review_gates.clear_gate_tokens()?;
         self.label_arrays
             .lock()
             .map_err(|_| "label array cache lock was poisoned")?
@@ -106,10 +104,7 @@ impl FeatureStore {
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .retain(|root| !roots.contains(root));
-        self.gates
-            .lock()
-            .map_err(|_| "gate cache lock was poisoned")?
-            .retain(|_, gate| !roots.contains(&gate.dataset));
+        self.review_gates.retain_gate_tokens_for_roots(roots)?;
         self.label_arrays
             .lock()
             .map_err(|_| "label array cache lock was poisoned")?
@@ -1447,22 +1442,8 @@ impl FeatureStore {
     }
 
     pub(super) fn review(&self, root: &Path, table: &ObjectTable) -> Result<ReviewDisk, String> {
-        let key = (root.to_owned(), table.name.clone());
-        if let Some(review) = self
-            .reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?
-            .get(&key)
-            .cloned()
-        {
-            return Ok(review);
-        }
-        let review = self.load_review_disk(root, table)?;
-        self.reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?
-            .insert(key, review.clone());
-        Ok(review)
+        self.review_gates
+            .review_or_load(root, &table.name, || self.load_review_disk(root, table))
     }
 
     pub(super) fn table<'a>(
@@ -1492,10 +1473,7 @@ impl FeatureStore {
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .remove(&root.to_owned());
-        self.reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?
-            .retain(|(dataset, _), _| dataset != root);
+        self.review_gates.invalidate_dataset(root)?;
         Ok(())
     }
 
@@ -1718,10 +1696,8 @@ impl FeatureStore {
         let data = self.dataset(root)?;
         let table = Self::table(&data, name)?;
         let review = self.load_review_disk(root, table)?;
-        self.reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?
-            .insert((root.to_owned(), name.to_owned()), review.clone());
+        self.review_gates
+            .replace_review((root.to_owned(), name.to_owned()), review.clone())?;
         let deleted = table
             .ids
             .as_ref()
@@ -1827,65 +1803,49 @@ impl FeatureStore {
         }
         let key = (root.to_owned(), name.to_owned());
         let latest = self.load_review_disk(root, table)?;
-        self.reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?
-            .insert(key.clone(), latest);
-        let mut reviews = self
-            .reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?;
-        if !reviews.contains_key(&key) {
-            drop(reviews);
-            let _ = self.review(root, table)?;
-            reviews = self
-                .reviews
-                .lock()
-                .map_err(|_| "review lock was poisoned")?;
-        }
-        let review = reviews.get_mut(&key).expect("review was loaded");
-        if review.revision != mutation.expected_revision {
-            return Err(format!(
-                "review revision conflict: expected {}, current {}",
-                mutation.expected_revision, review.revision
-            ));
-        }
-        let mut next = review.clone();
-        next.domain = Some(domain);
-        if matches!(mutation.operation, ReviewOperation::Undo) {
-            next.states = next
-                .undo_states
-                .take()
-                .ok_or("there is no gate application to undo")?;
-        } else {
-            next.undo_states = None;
-            for id in ids {
-                let state = next.states.entry(id).or_default();
-                match mutation.operation {
-                    ReviewOperation::Include => state.toggled = Some(true),
-                    ReviewOperation::Exclude => state.toggled = Some(false),
-                    ReviewOperation::Delete => state.deleted = Some(true),
-                    ReviewOperation::Restore => state.deleted = Some(false),
-                    ReviewOperation::Undo => unreachable!(),
-                }
-                match mutation.operation {
-                    ReviewOperation::Delete => {
-                        next.deleted_order.retain(|existing| *existing != id);
-                        next.deleted_order.insert(0, id);
+        let expected_revision = mutation.expected_revision;
+        let operation = mutation.operation;
+        self.review_gates.update_review(
+            key,
+            latest,
+            expected_revision,
+            |next| {
+                next.domain = Some(domain);
+                if matches!(operation, ReviewOperation::Undo) {
+                    next.states = next
+                        .undo_states
+                        .take()
+                        .ok_or("there is no gate application to undo")?;
+                } else {
+                    next.undo_states = None;
+                    for id in ids {
+                        let state = next.states.entry(id).or_default();
+                        match operation {
+                            ReviewOperation::Include => state.toggled = Some(true),
+                            ReviewOperation::Exclude => state.toggled = Some(false),
+                            ReviewOperation::Delete => state.deleted = Some(true),
+                            ReviewOperation::Restore => state.deleted = Some(false),
+                            ReviewOperation::Undo => unreachable!(),
+                        }
+                        match operation {
+                            ReviewOperation::Delete => {
+                                next.deleted_order.retain(|existing| *existing != id);
+                                next.deleted_order.insert(0, id);
+                            }
+                            ReviewOperation::Restore => {
+                                next.deleted_order.retain(|existing| *existing != id)
+                            }
+                            _ => {}
+                        }
                     }
-                    ReviewOperation::Restore => {
-                        next.deleted_order.retain(|existing| *existing != id)
-                    }
-                    _ => {}
                 }
-            }
-        }
-        normalize_review_overlay(table, &mut next);
-        rebuild_review_bitsets(table, &mut next);
-        next.revision = next.revision.wrapping_add(1);
-        self.write_review_zarr(root, name, &next)?;
-        *review = next;
-        drop(reviews);
+                normalize_review_overlay(table, next);
+                rebuild_review_bitsets(table, next);
+                next.revision = next.revision.wrapping_add(1);
+                Ok(())
+            },
+            |next| self.write_review_zarr(root, name, next),
+        )?;
         self.review_summary(root, name)
     }
 
@@ -2152,25 +2112,9 @@ impl FeatureStore {
                 !deleted && toggled != mask[*row]
             })
             .count();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_nanos();
-        let token = format!("{:x}-{:x}", std::process::id(), nonce);
-        let expires_in_seconds = 120;
-        let evaluated = EvaluatedGate {
-            dataset: root.to_owned(),
-            result: name.to_owned(),
-            review_revision: review.revision,
-            gate: request.gate,
-            expires: Instant::now() + Duration::from_secs(expires_in_seconds),
-        };
-        let mut gates = self
-            .gates
-            .lock()
-            .map_err(|_| "gate token lock was poisoned")?;
-        gates.retain(|_, gate| gate.expires > Instant::now());
-        gates.insert(token.clone(), evaluated);
+        let (token, expires_in_seconds) =
+            self.review_gates
+                .issue_gate(root, name, review.revision, request.gate)?;
         Ok(GateEvaluateResponse {
             matching,
             changed_if_replaced,
@@ -2199,65 +2143,42 @@ impl FeatureStore {
             .ids
             .as_ref()
             .ok_or("object table has no stable identity column")?;
+        let expected_revision = mutation.expected_revision;
+        let operation = mutation.operation;
         let gate = if let Some(token) = mutation.gate_token.as_deref() {
-            let evaluated = self
-                .gates
-                .lock()
-                .map_err(|_| "gate token lock was poisoned")?
-                .get(token)
-                .cloned()
-                .ok_or("gate token is unknown or expired")?;
-            if evaluated.expires <= Instant::now() {
-                return Err("gate token is unknown or expired".into());
-            }
-            if evaluated.dataset != root || evaluated.result != name {
-                return Err("gate token belongs to another segmentation result".into());
-            }
-            if evaluated.review_revision != mutation.expected_revision {
-                return Err("gate token is stale; evaluate the gate again".into());
-            }
-            evaluated.gate
+            self.review_gates
+                .resolve_gate(token, root, name, expected_revision)?
         } else {
             mutation.gate.ok_or("gate or gateToken is required")?
         };
         let mask = Self::gate_mask(table, &gate)?;
         let key = (root.to_owned(), name.to_owned());
         let latest = self.load_review_disk(root, table)?;
-        self.reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?
-            .insert(key.clone(), latest);
-        let mut reviews = self
-            .reviews
-            .lock()
-            .map_err(|_| "review lock was poisoned")?;
-        let review = reviews.get_mut(&key).expect("review was loaded");
-        if review.revision != mutation.expected_revision {
-            return Err(format!(
-                "review revision conflict: expected {}, current {}",
-                mutation.expected_revision, review.revision
-            ));
-        }
-        let mut next = review.clone();
-        next.undo_states = Some(next.states.clone());
-        for (row, id) in ids.iter().copied().enumerate() {
-            if logical_review_flags(table, &next, row).1 {
-                continue;
-            }
-            let toggled = match mutation.operation {
-                GateReviewOperation::Replace => mask[row],
-                GateReviewOperation::Include if mask[row] => true,
-                GateReviewOperation::Exclude if mask[row] => false,
-                _ => continue,
-            };
-            next.states.entry(id).or_default().toggled = Some(toggled);
-        }
-        normalize_review_overlay(table, &mut next);
-        rebuild_review_bitsets(table, &mut next);
-        next.revision = next.revision.wrapping_add(1);
-        self.write_review_zarr(root, name, &next)?;
-        *review = next;
-        drop(reviews);
+        self.review_gates.update_review(
+            key,
+            latest,
+            expected_revision,
+            |next| {
+                next.undo_states = Some(next.states.clone());
+                for (row, id) in ids.iter().copied().enumerate() {
+                    if logical_review_flags(table, next, row).1 {
+                        continue;
+                    }
+                    let toggled = match operation {
+                        GateReviewOperation::Replace => mask[row],
+                        GateReviewOperation::Include if mask[row] => true,
+                        GateReviewOperation::Exclude if mask[row] => false,
+                        _ => continue,
+                    };
+                    next.states.entry(id).or_default().toggled = Some(toggled);
+                }
+                normalize_review_overlay(table, next);
+                rebuild_review_bitsets(table, next);
+                next.revision = next.revision.wrapping_add(1);
+                Ok(())
+            },
+            |next| self.write_review_zarr(root, name, next),
+        )?;
         self.review_summary(root, name)
     }
 
