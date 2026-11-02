@@ -31,6 +31,7 @@ mod resources;
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam;
 mod scene;
+mod segment_map_controller;
 mod shell_controller;
 pub(in crate::app) mod surface_controller;
 #[cfg(any(
@@ -130,6 +131,7 @@ pub(in crate::app) struct Session {
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
     annotation_mutations: annotation_mutation_controller::AnnotationMutationController,
+    segment_maps: segment_map_controller::SegmentMapController,
     instance_overlay_render: instance_overlays::InstanceOverlayRenderController,
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
     pub(in crate::app) shell: shell_controller::SessionShellController,

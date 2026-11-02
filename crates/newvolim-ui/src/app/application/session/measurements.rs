@@ -4,7 +4,7 @@ use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
     default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateEvaluateRequest,
     GateReviewMutation, GateReviewOperation, LabelInspection, PaneTrails, PerPlane, ReviewMutation,
-    ReviewOperation, SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest,
+    ReviewOperation, SegmentMapStatus,
 };
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
@@ -496,38 +496,10 @@ impl Session {
     /// have a map, for the periodic multi-client refresh). The revision is part of the tile URL,
     /// so a changed map redraws its tiles.
     pub(in crate::app) fn refresh_segment_maps(self, visible_only: bool) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let origin = identity.origin.clone();
-        let names = self
-            .resources
-            .features()
-            .label_layers()
-            .get_untracked()
-            .into_iter()
-            .filter(|layer| !visible_only || layer.visible)
-            .map(|layer| layer.summary.name)
-            .collect::<Vec<_>>();
-        for name in names {
-            let target = match crate::api::annotations::segment_map_target(&origin, &dataset, &name)
-            {
-                Ok(target) => target,
-                Err(message) => {
-                    self.fail(message.to_string());
-                    continue;
-                }
-            };
-            let identity = identity.clone();
-            spawn_local(async move {
-                if let Ok(status) = get_route(&target).await {
-                    if self.workspace_requests.accepts(&identity) {
-                        self.commit_segment_map_status(&identity, &name, status);
-                    }
-                }
-            });
-        }
+        self.segment_maps.refresh(
+            visible_only,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
     }
 
     /// Commit a response only into the workspace which issued its request.
@@ -540,34 +512,12 @@ impl Session {
         name: &str,
         status: SegmentMapStatus,
     ) -> bool {
-        if !self.workspace_requests.accepts(identity) {
-            return false;
-        }
-        let Some(current) = self
-            .resources
-            .features()
-            .label_layers()
-            .get_untracked()
-            .iter()
-            .find(|layer| layer.summary.name == name)
-            .map(|layer| layer.segment_map.clone())
-        else {
-            return false;
-        };
-        if current
-            .as_ref()
-            .is_some_and(|old| old.revision > status.revision)
-        {
-            return false;
-        }
-        if current.as_ref() == Some(&status) {
-            return true;
-        }
-        self.dispatch_feature(FeatureCommand::SetSegmentMap {
-            layer: LayerId::new(name),
-            value: Some(status),
-        });
-        true
+        self.segment_maps.commit(
+            identity,
+            name,
+            status,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        )
     }
 
     pub(in crate::app) fn identity_generation(
@@ -597,91 +547,20 @@ impl Session {
 
     /// Merge segments `a` and `b` of label `name` at the revision this client last saw.
     pub(in crate::app) fn merge_segments(self, name: String, a: u64, b: u64) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let expected_revision = self
-            .resources
-            .features()
-            .label_layers()
-            .get_untracked()
-            .iter()
-            .find(|layer| layer.summary.name == name)
-            .and_then(|layer| layer.segment_map.as_ref().map(|m| m.revision))
-            .unwrap_or(0);
-        let target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentMapMerge,
-        >(
-            &self.origin.get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: dataset.clone(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            let request = SegmentMergeRequest {
-                expected_revision,
-                a,
-                b,
-            };
-            match post_route(&target, &request).await {
-                Ok(response) => {
-                    self.commit_segment_map_status(&identity, &name, response.status);
-                }
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("merge {a} + {b}: {message}"));
-                    self.refresh_segment_maps(false);
-                }
-                Err(_) => {}
-            }
-        });
+        self.segment_maps.merge(
+            name,
+            a,
+            b,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
     }
 
     /// Undo the latest live edit of label `name`'s segment map.
     pub(in crate::app) fn undo_segment_map(self, name: String) {
-        let (Some(identity), Some(expected_revision)) = (
-            self.workspace_requests.identity(),
-            self.resources
-                .features()
-                .label_layers()
-                .get_untracked()
-                .iter()
-                .find(|layer| layer.summary.name == name)
-                .and_then(|layer| layer.segment_map.as_ref().map(|m| m.revision)),
-        ) else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentMapUndo,
-        >(
-            &self.origin.get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: dataset.clone(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            match post_route(&target, &SegmentUndoRequest { expected_revision }).await {
-                Ok(response) => {
-                    self.commit_segment_map_status(&identity, &name, response.status);
-                }
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("undo merge: {message}"));
-                    self.refresh_segment_maps(false);
-                }
-                Err(_) => {}
-            }
-        });
+        self.segment_maps.undo(
+            name,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
     }
 
     pub(in crate::app) fn mutate_label_review(

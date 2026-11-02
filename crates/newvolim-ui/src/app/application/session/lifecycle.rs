@@ -248,6 +248,11 @@ impl Session {
                 annotations,
                 shell,
             );
+        let segment_maps = super::segment_map_controller::SegmentMapController::new(
+            resources,
+            workspace_requests,
+            shell,
+        );
         let status = shell.status_projection();
         let error = shell.error_projection();
         let notice = shell.notice_projection();
@@ -278,6 +283,7 @@ impl Session {
             render_lifecycle,
             annotations,
             annotation_mutations,
+            segment_maps,
             instance_overlay_render,
             proofread,
             shell,
