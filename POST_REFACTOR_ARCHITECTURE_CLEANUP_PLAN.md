@@ -1,0 +1,159 @@
+# Post-refactor architecture cleanup plan
+
+Status: active under the goal created 2026-11-02.
+
+This tracker records every actionable finding from the latest independent server, UI, workspace,
+property-trait and rendering audits. Detailed property, client transport/cache and Palace work lives
+in the linked plans; this file owns sequencing and closure so findings cannot disappear between
+batches.
+
+## Governing rules
+
+- Fix authority and data-flow boundaries before moving files for appearance.
+- Preserve existing persisted and browser/server wire contracts through explicit adapters and
+  fixtures. Remove compatibility only with evidence that no supported consumer remains.
+- Use concrete exhaustive DTOs at wire/persistence boundaries and narrow optional traits behind
+  them. Avoid universal repositories, service locators and dynamic dispatch in per-row/per-pixel
+  hot paths.
+- Keep domain scientific state typed. Properties do not replace geometry, topology, division
+  outcomes, transforms, render primitives or provenance records.
+- Benchmark before and after performance changes. A structurally cleaner path that adds warm-frame
+  work is incomplete.
+- Release-only builds/tests. Batch edits and run targeted checks before broad matrices.
+- After implementation, repeat independent server, UI, workspace, property and performance audits;
+  every actionable finding must be fixed or explicitly rejected here with evidence.
+
+## A. Shared properties and querying
+
+Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
+
+- [ ] Add canonical concrete property key/value/schema/provenance/subject/scope/patch/predicate
+      contracts with validation and legacy wire fixtures.
+- [ ] Add narrow schema, subject-resolution, query and mutation ports; domains implement only the
+      capabilities they support.
+- [ ] Adapt tracking/lineage first, including division/link subjects, while retaining dedicated
+      daughter-outcome and topology commands.
+- [ ] Reuse one typed versioned-document/CAS primitive where tracking and metadata genuinely share
+      atomic persistence semantics.
+- [ ] Adapt image metadata and remove duplicated conversions/formatting without initially changing
+      its persistence contract.
+- [ ] Adapt annotation measurements/metadata with QuPath foreign-field round-trip preservation.
+- [ ] Split trace algorithm/provenance state from editable graph/node/edge properties and retain
+      backward readers for string attributes.
+- [ ] Compile common scalar predicates once against columnar batches; keep polygon/time/track
+      expressions domain-specific.
+- [ ] Add shared headless UI drafts, typed inputs, chips, editor rows and column descriptors; adapt
+      track/lineage and metadata first.
+- [ ] Add delta overlays/compaction only for high-cardinality editable data whose benchmarks require
+      it; keep values dataset-local and rendering property-free.
+
+## B. Client fetch, cache and startup correctness
+
+Authoritative design: `CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`.
+
+- [ ] Replace status-only retry policy with typed transport/permanent/retryable/cancelled outcomes.
+- [ ] Make single-flight owners publish typed outcomes and allow exactly one waiter to take over a
+      retryable failed fetch.
+- [ ] Preserve generation/cancellation authority during backoff and guarantee failed claims cannot
+      poison cache state or create false hits.
+- [ ] Preserve the last valid frame and show a temporary retrying state; after exhaustion surface
+      the original cause rather than `shared source chunk fetch ended without inserting chunk`.
+- [ ] Add headless concurrency/state-machine tests and browser regressions across several datasets,
+      including `2079_merged_registered`.
+
+## C. 3D rendering performance and API
+
+Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
+
+- [ ] Compare current and pre-refactor release builds with identical datasets, camera traces,
+      viewport/configuration and cold/warm state.
+- [ ] Attribute end-to-end latency and allocations across admission, planning, preparation,
+      residency, GPU, overlay, readback, encode, wire, decode and presentation.
+- [ ] Remove all camera-invariant planning, hashing, metadata work, geometry expansion, allocation
+      and upload from warm frames.
+- [ ] If evidence requires it, introduce persistent revisioned scene handles, scene deltas,
+      camera-only requests and pooled typed binary frame results; do not preserve an internal
+      compatibility wrapper on the interactive path.
+- [ ] Restore known-good warm simple-volume latency and establish scene-class p50/p95 gates while
+      retaining byte-identical settled output and depth/picking correctness.
+- [ ] Verify camera bursts publish useful monotonic frames and one newest full-quality final without
+      encoding every intermediate request or starving the latest pose.
+
+## D. Server authority and plugin cleanup
+
+- [ ] Make each registered job definition own scientific resolution/admission through a narrow
+      `JobResolutionPort` and immutable `ResolvedJobPlan`; keep pinning, leasing, publication and
+      persistence generic. Remove central `SubmissionPolicy` branches as definitions migrate.
+- [ ] Remove the process-global `scientific_session_registry` and fallback `SessionStore`. Inject a
+      `DatasetRevisionReader`/`ScientificSessionProvider` into feature manifests and movie jobs.
+- [ ] Stop exposing raw `JobStore` through route state, control and preview contexts. Add exact
+      query, projection, artifact and control services so routes cannot mutate by construction.
+- [ ] Split identity persistence, authentication/rate limiting, view-session scope, audit events and
+      job-clear tombstones from `AuthStore`; HTTP adapters alone parse/format cookies and headers.
+- [ ] Separate immutable `CatalogQuery` from `CatalogPublisher`; compose the repeated catalog,
+      coordinator, registry and session dependencies once.
+- [ ] Encode batch admission/compensation as typed persistent states (`Planned`, `Journaled`,
+      `Reserved`, `Admitted`, `Committed`) with one recovery path per transition.
+- [ ] Inject `SourceChunkService` and `BlockingWorkLimiter` as configured process authorities rather
+      than hidden `OnceLock` statics.
+- [ ] After semantic boundaries land, split runner definitions, local/Slurm backends, collection
+      discovery/query/decode and server route/runtime concerns into their canonical owners.
+
+## E. UI authority, capability and reuse cleanup
+
+- [ ] Replace feature-off `impl Session` no-op stubs with real enabled/unavailable `SamActions`,
+      `TrackingActions` and future capability ports.
+- [ ] Replace controller-held `SessionResources` service locators with immutable authority-bound
+      label, annotation, measurement, render and tracking contexts captured per active tab.
+- [ ] Split the cross-domain `FeatureCommand`/`FeatureEffects` reducer into label, object,
+      measurement/gating, tracking, vessel and proofreading owners with typed invalidations.
+- [ ] Move image-group HTTP/request admission and orchestration out of `core` into a controller;
+      keep only the Leptos presentation under the sidebar/view owner.
+- [ ] Extract a composable base orthogonal/analysis slice pane with shared viewport, gestures, raw
+      surface, scale bar and ordered overlay/tool adapters without losing shared caches.
+- [ ] Make job forms registered adapters owning capability ID, definitions, initialization,
+      validation and typed submission instead of branches in one component.
+- [ ] Further reduce `Session`/lifecycle catch-alls into connection/authentication, activation,
+      navigation and feature-effect coordinators while keeping Session as composition root.
+- [ ] Consolidate latest-request admission primitives where semantics match; keep richer resource
+      lifecycle/render state machines separate.
+- [ ] Replace brittle source-text ownership tests with AST/resolution-based guards, preferably
+      through `rust_refactor`, while retaining behavioral tests.
+- [ ] Split large physical files only after their authority boundaries are established.
+
+## F. Workspace contracts, render extensions and ownership
+
+- [ ] Make protocol DTO identity feature-independent. Protocol owns one canonical API; optional
+      implementation crates use adapters instead of substituting public Rust types by feature.
+- [ ] Remove serialized `usize/isize`; use validated fixed-width indices/counts and add a guard
+      forbidding pointer-width wire fields.
+- [ ] Replace string-parsed render/admission/storage/progress failures with typed errors and enums;
+      stringify only at API/UI boundaries.
+- [ ] Turn renderer and overlay registration into static host-composed extension descriptors with
+      opaque IDs/capabilities while preserving the exhaustive point/segment/triangle primitive
+      boundary.
+- [ ] Move overlay models/CPU composition from residency to render; keep Palace packet conversion
+      in its adapter and residency focused on request/page/chunk/cache ownership.
+- [ ] Return typed binary render attachments from portable rendering; desktop/socket adapters own
+      Base64/data-URL/IPC encoding and extra copies are removed from interactive paths.
+- [ ] Split API endpoint contracts by domain and retire unused compatibility tuple/constants only
+      after external-consumer evidence.
+- [ ] Clarify scene versus protocol ownership: scientific scene/domain types should not be owned by
+      transport merely because both serialize them.
+- [ ] Remove the remaining portable route forwarding facade, move WGPU image encoders to the CLI,
+      feature-gate unnecessary IO, and physically split `LocalSession` orchestration after semantic
+      ownership is settled.
+
+## G. Verification and closure
+
+- [ ] Focused legacy serde/persistence fixtures cover every adapted contract.
+- [ ] Native and WASM minimal/default/selected-feature release matrices pass.
+- [ ] Server, portable, render, protocol, scene, residency, UI, WGPU and desktop release tests/checks
+      pass; optional hardware/toolchain gates report environmental absence distinctly.
+- [ ] Architecture, type ownership, cycle, physical-layout, module-size and diff guards pass.
+- [ ] Performance artifacts prove the fetch and 3D regressions fixed end to end, not only in a
+      narrow helper benchmark.
+- [ ] Independent final audits of server, UI, workspace/contracts, shared properties and rendering
+      performance report no actionable defect.
+- [ ] All plan checkboxes are backed by authoritative evidence; ROZT and every edited dependency
+      repository are committed and clean.
