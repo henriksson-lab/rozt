@@ -1,21 +1,21 @@
-use super::{JobDetail, JobSubmission, JobSummary, PinnedDatasetInput};
+use newvolim_protocol::{JobDetail, JobSubmission, JobSummary, PinnedDatasetInput};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub(super) struct CoordinatorSubmission {
-    pub(super) request: JobSubmission,
-    pub(super) input_root: PathBuf,
-    pub(super) feature_root: PathBuf,
-    pub(super) additional_input_roots: Vec<PathBuf>,
-    pub(super) additional_inputs: Vec<PinnedDatasetInput>,
-    pub(super) movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
-    pub(super) submitter: String,
-    pub(super) retry_of: Option<String>,
-    pub(super) deferred: bool,
-    pub(super) reserved_job_id: Option<String>,
+pub(crate) struct CoordinatorSubmission {
+    pub(crate) request: JobSubmission,
+    pub(crate) input_root: PathBuf,
+    pub(crate) feature_root: PathBuf,
+    pub(crate) additional_input_roots: Vec<PathBuf>,
+    pub(crate) additional_inputs: Vec<PinnedDatasetInput>,
+    pub(crate) movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
+    pub(crate) submitter: String,
+    pub(crate) retry_of: Option<String>,
+    pub(crate) deferred: bool,
+    pub(crate) reserved_job_id: Option<String>,
 }
 
-pub(super) trait CoordinatorPort: Send + Sync + 'static {
+pub(crate) trait CoordinatorPort: Send + Sync + 'static {
     fn cancel(&self, id: &str) -> Result<JobSummary, String>;
     fn prepare_batch_cancellation(&self, owner: &str, id: &str) -> Result<Vec<String>, String>;
     fn detail(&self, id: &str) -> Result<JobDetail, String>;
@@ -59,7 +59,7 @@ pub struct ClearCommit {
 }
 
 impl JobCoordinator {
-    pub(super) fn new(port: impl CoordinatorPort) -> Self {
+    pub(crate) fn new(port: impl CoordinatorPort) -> Self {
         Self {
             port: Arc::new(port),
         }

@@ -1,6 +1,6 @@
 // rust-refactor: test-only
-use super::dataset_lease_manager::DatasetLeaseManager;
 use super::*;
+use crate::jobs::admission::leases::DatasetLeaseManager;
 use crate::jobs::repository::artifact_identity::compiled_in_server_artifact;
 use crate::jobs::repository::artifact_ownership::{prepare_bead_overlay, publish_sam_review};
 use crate::jobs::repository::domain::{

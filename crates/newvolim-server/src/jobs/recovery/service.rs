@@ -1,9 +1,5 @@
-use super::recovery_port::RecoveryPort;
-use super::{
-    fs, read_backend_handle, Arc, AtomicBool, BackendHandle, BackendState, DatasetId, HashSet,
-    JobEvent, JobLifecycleState, JobManifest, JobOutputTarget, JobStateMachine, JobSummary, Mutex,
-    Value,
-};
+use super::port::RecoveryPort;
+use crate::batch_backend::{read_backend_handle, BackendHandle, BackendState};
 use crate::jobs::repository::artifact_ownership::{
     cleanup_separate_output, publish_separate_output,
 };
@@ -27,8 +23,18 @@ use crate::jobs::repository::persistence::{
 use crate::jobs::repository::policy::MANIFEST_SCHEMA_VERSION;
 use crate::jobs::repository::records::{BatchAdmissionState, PersistedJobBatch, StoredJob};
 use crate::jobs::repository::upload_lease::release_upload_lease;
+use newvolim_protocol::{
+    DatasetId, JobEvent, JobLifecycleState, JobManifest, JobOutputTarget, JobStateMachine,
+    JobSummary,
+};
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    fs,
+    sync::{atomic::AtomicBool, Arc, Mutex},
+};
 
-pub(super) struct JobRecovery;
+pub(crate) struct JobRecovery;
 
 #[derive(Clone)]
 enum TerminalProjection {
@@ -843,7 +849,7 @@ impl JobRecovery {
     /// Drive a durable cancellation intent until the backend has actually exited.  Retrying is
     /// harmless for the supported backends and closes the gap where one failed signal left a job
     /// in `Cancelling` forever.
-    pub(super) async fn supervise_cancellation(
+    pub(crate) async fn supervise_cancellation(
         store: &impl RecoveryPort,
         id: String,
         handle: BackendHandle,

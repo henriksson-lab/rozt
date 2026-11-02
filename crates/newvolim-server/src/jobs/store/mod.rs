@@ -9,14 +9,14 @@ use std::{
 };
 
 use newvolim_protocol::{
-    BuiltinJobDefinition, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest, DatasetAccess,
-    DatasetId, InspectDatasetJobPayload, JobArtifact, JobBatchId, JobBatchMode,
-    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
-    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobLaunchDraft,
-    JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary,
-    JobOutputTarget, JobProgress, JobProjectionEvent, JobResources, JobRunProgress,
-    JobStateMachine, JobSubmission, JobSummary, MovieRenderJobPayload, PatchJobLaunchDraftRequest,
-    PinnedDatasetInput, PinnedDatasetLocator, SamWholeImageJobPayload,
+    BuiltinJobDefinition, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest, DatasetId,
+    InspectDatasetJobPayload, JobArtifact, JobBatchId, JobBatchMode, JobBatchSubmissionResult,
+    JobBatchSummary, JobCleanupStatus, JobCompatibilityResult, JobDefinitionSummary,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobLaunchDraft, JobLifecycleState,
+    JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobProgress, JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission,
+    JobSummary, MovieRenderJobPayload, PatchJobLaunchDraftRequest, PinnedDatasetInput,
+    PinnedDatasetLocator, SamWholeImageJobPayload,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
@@ -36,9 +36,6 @@ use crate::jobs::{
     review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION},
 };
 
-mod coordinator;
-pub(crate) mod dataset_lease_manager;
-mod publication;
 mod store;
 mod store_policy;
 

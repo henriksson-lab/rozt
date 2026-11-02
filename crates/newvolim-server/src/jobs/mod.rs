@@ -1,7 +1,12 @@
 pub(crate) mod admission;
 pub(crate) mod application;
+pub(crate) mod cleanup;
+pub(crate) mod coordinator;
 pub(crate) mod definitions;
+pub(crate) mod execution;
 pub(crate) mod execution_contract;
+pub(crate) mod publication;
+pub(crate) mod recovery;
 pub(crate) mod repository;
 pub(crate) mod review;
 pub(crate) mod routes;

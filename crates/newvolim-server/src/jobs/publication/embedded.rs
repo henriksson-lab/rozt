@@ -1,4 +1,3 @@
-use super::{broadcast, JobEvent, JobLifecycleState, JobProgress, JobStateMachine, JobSummary};
 use crate::jobs::repository::domain::{
     DatasetPublication, DatasetPublicationPhase, PublicationFinalization, ResolvedJobInput,
     ResolvedSeparateOutput,
@@ -8,10 +7,12 @@ use crate::jobs::repository::persistence::{
     now_ms, read_json, remove_file_durable, validate_store_id, write_json_atomic,
 };
 use crate::jobs::repository::upload_lease::release_upload_lease;
+use newvolim_protocol::{JobEvent, JobLifecycleState, JobProgress, JobStateMachine, JobSummary};
 use std::{fs, path::Path};
+use tokio::sync::broadcast;
 
 /// Minimal durable authority required by publication orchestration.
-pub(super) trait PublicationPort {
+pub(crate) trait PublicationPort {
     fn root(&self) -> &Path;
     fn job_ids(&self) -> Result<Vec<String>, String>;
     fn job_summary(&self, id: &str) -> Result<JobSummary, String>;
@@ -28,16 +29,16 @@ pub(super) trait PublicationPort {
     fn publication_sender(&self) -> &broadcast::Sender<DatasetPublication>;
 }
 
-pub(super) struct JobPublication;
+pub(crate) struct JobPublication;
 
 impl JobPublication {
-    pub(super) fn subscribe_publications(
+    pub(crate) fn subscribe_publications(
         store: &impl PublicationPort,
     ) -> broadcast::Receiver<DatasetPublication> {
         store.publication_sender().subscribe()
     }
 
-    pub(super) fn pending_publications(store: &impl PublicationPort) -> Vec<DatasetPublication> {
+    pub(crate) fn pending_publications(store: &impl PublicationPort) -> Vec<DatasetPublication> {
         let Ok(ids) = store.job_ids() else {
             return Vec::new();
         };
@@ -77,7 +78,7 @@ impl JobPublication {
     }
 
     /// The catalog calls this only after the immutable snapshot containing the output is visible.
-    pub(super) fn acknowledge_publication(
+    pub(crate) fn acknowledge_publication(
         store: &impl PublicationPort,
         publication_id: &str,
     ) -> Result<(), String> {
@@ -106,7 +107,7 @@ impl JobPublication {
     /// Resume the local half of publication after the catalogue has acknowledged visibility.
     /// Every operation is idempotent and the durable finalization record remains until the
     /// terminal projection and lifecycle entry have both committed.
-    pub(super) fn finalize_acknowledged_publication(
+    pub(crate) fn finalize_acknowledged_publication(
         store: &impl PublicationPort,
         publication_id: &str,
     ) -> Result<(), String> {
@@ -182,7 +183,7 @@ impl JobPublication {
         Ok(())
     }
 
-    pub(super) fn persist_publication_intent(
+    pub(crate) fn persist_publication_intent(
         store: &impl PublicationPort,
         id: &str,
         output: &ResolvedSeparateOutput,
@@ -202,7 +203,7 @@ impl JobPublication {
         Ok(publication)
     }
 
-    pub(super) fn mark_publication_installed(
+    pub(crate) fn mark_publication_installed(
         store: &impl PublicationPort,
         id: &str,
         mut publication: DatasetPublication,
@@ -215,7 +216,7 @@ impl JobPublication {
         Ok(publication)
     }
 
-    pub(super) fn mark_publication_ready(
+    pub(crate) fn mark_publication_ready(
         store: &impl PublicationPort,
         id: &str,
         mut publication: DatasetPublication,
@@ -231,7 +232,7 @@ impl JobPublication {
         Ok(publication)
     }
 
-    pub(super) fn notify_publication(
+    pub(crate) fn notify_publication(
         store: &impl PublicationPort,
         publication: DatasetPublication,
     ) {

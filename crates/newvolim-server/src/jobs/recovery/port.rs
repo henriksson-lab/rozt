@@ -16,7 +16,7 @@ use crate::jobs::repository::domain::{
 
 use crate::jobs::repository::records::StoredJob;
 
-pub(super) trait RecoveryPort: Clone + Send + Sync + 'static {
+pub(crate) trait RecoveryPort: Clone + Send + Sync + 'static {
     fn root(&self) -> &Path;
     fn profile(&self) -> JobResources;
     fn install_recovery_dependencies(

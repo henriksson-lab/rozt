@@ -1,4 +1,4 @@
-use super::{DatasetAccess, DatasetId, PinnedDatasetInput};
+use newvolim_protocol::{DatasetAccess, DatasetId, PinnedDatasetInput};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -11,12 +11,12 @@ pub(crate) enum DatasetLeaseGuard {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct DatasetLeaseManager {
-    pub(super) locks: Arc<Mutex<HashMap<DatasetId, Arc<RwLock<()>>>>>,
+pub(crate) struct DatasetLeaseManager {
+    pub(crate) locks: Arc<Mutex<HashMap<DatasetId, Arc<RwLock<()>>>>>,
 }
 
 impl DatasetLeaseManager {
-    pub(super) async fn acquire_reads(
+    pub(crate) async fn acquire_reads(
         &self,
         datasets: impl IntoIterator<Item = DatasetId>,
     ) -> Result<Vec<DatasetLeaseGuard>, String> {
@@ -42,7 +42,7 @@ impl DatasetLeaseManager {
         Ok(guards)
     }
 
-    pub(super) async fn acquire(
+    pub(crate) async fn acquire(
         &self,
         inputs: &[PinnedDatasetInput],
     ) -> Result<Vec<DatasetLeaseGuard>, String> {

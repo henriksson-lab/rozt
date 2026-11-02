@@ -2470,7 +2470,7 @@ fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_ab
 
 #[test]
 fn every_backend_exit_path_transfers_terminalization_to_the_live_retry_owner() {
-    let source = include_str!("jobs/store/store/recovery.rs");
+    let source = include_str!("jobs/recovery/service.rs");
     let reconcile = &source[source.find("async fn reconcile_backend").unwrap()..];
     let supervise = &reconcile[reconcile.find("async fn supervise_cancellation").unwrap()..];
     assert!(

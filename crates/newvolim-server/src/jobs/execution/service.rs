@@ -1,42 +1,55 @@
-use super::{
-    capability_child_path, clone_dataset_for_output, fs, json, prepare_bead_overlay,
-    remove_owned_tree, validate_output_paths, verify_attempt_owner, Arc, BackendLaunch,
-    BatchBackend, InspectDatasetJobPayload, JobEvent, JobExecutionBackend, JobOutputConflictPolicy,
-    JobOutputRoot, JobProgress, JobResources, MovieRenderJobPayload, Ordering, OsString,
-    OwnedSemaphorePermit, Path, PathBuf, PinnedDatasetLocator,
-};
-#[cfg(feature = "job-convert")]
-use super::{AtomicU64, ConvertOmeZarrJobPayload};
+use crate::batch_backend::{BackendLaunch, BatchBackend, ComputeBackendId, JobExecutionBackend};
+use crate::jobs::admission::leases::DatasetLeaseGuard;
 use crate::jobs::definitions::{
     model::{ExternalExecution, JobDefinitionDescriptor, SeparateOutputStaging},
     registry::DefinitionRegistry,
 };
+use crate::jobs::repository::artifact_ownership::{
+    capability_child_path, clone_dataset_for_output, prepare_bead_overlay, remove_owned_tree,
+    validate_output_paths, verify_attempt_owner,
+};
+use crate::jobs::repository::domain::JobOutputRoot;
 use crate::jobs::repository::{
     domain::ResolvedJobInput,
     persistence::{append_text, now_ms, write_json_atomic},
     policy::OUTPUT_OWNER_FILE,
 };
-use crate::jobs::store::{dataset_lease_manager::DatasetLeaseGuard, ComputeBackendId};
+#[cfg(feature = "job-convert")]
+use newvolim_protocol::ConvertOmeZarrJobPayload;
 use newvolim_protocol::{DatasetAccess, JobManifest, PinnedDatasetInput};
+use newvolim_protocol::{
+    InspectDatasetJobPayload, JobEvent, JobOutputConflictPolicy, JobProgress, JobResources,
+    MovieRenderJobPayload, PinnedDatasetLocator,
+};
+use serde_json::json;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
+#[cfg(feature = "job-convert")]
+use std::sync::atomic::AtomicU64;
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc},
+};
+use tokio::sync::OwnedSemaphorePermit;
 
 #[derive(Clone)]
-pub(super) struct ExecutionJob {
-    pub(super) manifest: JobManifest,
-    pub(super) cancel: Arc<AtomicBool>,
+pub(crate) struct ExecutionJob {
+    pub(crate) manifest: JobManifest,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
 /// Installed-definition capabilities used while launching a durable job. Execution receives this
 /// authority from store composition and cannot reach admission or registry globals.
 #[derive(Clone, Copy)]
-pub(super) struct ExecutionDefinitionAuthority {
+pub(crate) struct ExecutionDefinitionAuthority {
     registry: &'static DefinitionRegistry,
 }
 
 impl ExecutionDefinitionAuthority {
-    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+    pub(crate) const fn new(registry: &'static DefinitionRegistry) -> Self {
         Self { registry }
     }
 
@@ -57,7 +70,7 @@ impl ExecutionDefinitionAuthority {
     }
 }
 
-pub(super) trait ExecutionPort: Clone + Send + Sync + 'static {
+pub(crate) trait ExecutionPort: Clone + Send + Sync + 'static {
     fn root(&self) -> &Path;
     fn execution_definitions(&self) -> ExecutionDefinitionAuthority;
     fn job(&self, id: &str) -> Result<ExecutionJob, String>;
@@ -183,7 +196,7 @@ impl<P: ExecutionPort> img2omezarr::convert::progress::ProgressSink
     }
 }
 
-pub(super) struct JobExecution;
+pub(crate) struct JobExecution;
 
 impl JobExecution {
     pub(in super::super) async fn run_job<P: ExecutionPort>(

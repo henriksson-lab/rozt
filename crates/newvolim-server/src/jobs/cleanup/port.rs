@@ -19,30 +19,30 @@ use crate::jobs::repository::legacy_result::LegacyDefinitionAuthority;
 use crate::jobs::repository::records::StoredJob;
 
 #[derive(Clone, Copy)]
-pub(super) struct CleanupRetryDefinition {
-    pub(super) policy: JobRetryPolicy,
-    pub(super) definition_id: Option<&'static str>,
+pub(crate) struct CleanupRetryDefinition {
+    pub(crate) policy: JobRetryPolicy,
+    pub(crate) definition_id: Option<&'static str>,
 }
 
 /// Installed-definition capabilities required by cleanup and cancellation. The authority exposes
 /// cleanup policy only; lifecycle orchestration cannot reach the full composition registry.
 #[derive(Clone, Copy)]
-pub(super) struct CleanupDefinitionAuthority {
+pub(crate) struct CleanupDefinitionAuthority {
     registry: &'static DefinitionRegistry,
 }
 
 impl CleanupDefinitionAuthority {
-    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+    pub(crate) const fn new(registry: &'static DefinitionRegistry) -> Self {
         Self { registry }
     }
 
-    pub(super) fn preview_policy(self, manifest: &JobManifest) -> Result<JobPreviewPolicy, String> {
+    pub(crate) fn preview_policy(self, manifest: &JobManifest) -> Result<JobPreviewPolicy, String> {
         self.registry
             .persisted_descriptor(&manifest.definition_id, manifest.definition_version)
             .map(|descriptor| descriptor.preview)
     }
 
-    pub(super) fn retry_definition(
+    pub(crate) fn retry_definition(
         self,
         manifest: &JobManifest,
     ) -> Result<CleanupRetryDefinition, String> {
@@ -54,7 +54,7 @@ impl CleanupDefinitionAuthority {
             })
     }
 
-    pub(super) fn owned_artifacts(
+    pub(crate) fn owned_artifacts(
         self,
         manifest: &JobManifest,
     ) -> Result<OwnedArtifactInventory, String> {
@@ -62,14 +62,14 @@ impl CleanupDefinitionAuthority {
             .owned_artifacts(&manifest.definition_id, manifest)
     }
 
-    pub(super) fn owns_artifacts_directory(self, manifest: &JobManifest) -> Result<bool, String> {
+    pub(crate) fn owns_artifacts_directory(self, manifest: &JobManifest) -> Result<bool, String> {
         self.registry
             .persisted_descriptor(&manifest.definition_id, manifest.definition_version)
             .map(|descriptor| descriptor.owns_artifacts_directory)
     }
 }
 
-pub(super) trait CleanupPort: Clone + Send + Sync + 'static {
+pub(crate) trait CleanupPort: Clone + Send + Sync + 'static {
     fn root(&self) -> &Path;
     fn cleanup_definitions(&self) -> CleanupDefinitionAuthority;
     fn legacy_definitions(&self) -> LegacyDefinitionAuthority;

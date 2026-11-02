@@ -1,9 +1,5 @@
-use super::cleanup_port::CleanupPort;
-use super::{
-    fs, read_backend_handle, JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress,
-    JobStateMachine, JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput,
-    SamJobReview, SamWholeImageJobPayload, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
-};
+use super::port::CleanupPort;
+use crate::batch_backend::read_backend_handle;
 use crate::jobs::definitions::model::{JobPreviewPolicy, JobRetryPolicy};
 use crate::jobs::repository::artifact_ownership::{
     add_job_scratch_artifacts, cleanup_model_segmentation_attempt, cleanup_model_training_attempt,
@@ -25,10 +21,22 @@ use crate::jobs::repository::persistence::{
 };
 use crate::jobs::repository::policy::OUTPUT_OWNER_FILE;
 use crate::jobs::repository::upload_lease::release_upload_lease;
+use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
+use newvolim_protocol::{
+    JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress, JobStateMachine,
+    JobSubmission, JobSummary, PinnedDatasetInput, SamWholeImageJobPayload,
+};
+use serde_json::Value;
+use std::{
+    fs::{self, OpenOptions},
+    path::PathBuf,
+    sync::atomic::Ordering,
+};
+use uuid::Uuid;
 
-pub(super) struct JobCleanup;
+pub(crate) struct JobCleanup;
 
 impl JobCleanup {
     pub(in super::super) fn cancel(
@@ -503,7 +511,7 @@ impl JobCleanup {
     /// The returned details contain only the fields needed for the durable audit tombstone;
     /// reading logs and lifecycle history here made bulk clearing proportional to all retained
     /// diagnostic output.
-    pub(in crate::jobs::store) fn completed_details_for_clear(
+    pub(crate) fn completed_details_for_clear(
         store: &impl CleanupPort,
     ) -> Result<Vec<JobDetail>, String> {
         let candidates = store
@@ -545,7 +553,7 @@ impl JobCleanup {
     /// Persist the cross-store clear authority before the audit database is changed. The caller
     /// may now commit tombstones bearing this ID, after which `commit_prepared_clear` makes the
     /// jobs invisible. Recovery compares both durable stores by the same ID.
-    pub(in crate::jobs::store) fn prepare_clear(
+    pub(crate) fn prepare_clear(
         store: &impl CleanupPort,
         expected: &[JobDetail],
     ) -> Result<String, String> {
@@ -585,7 +593,7 @@ impl JobCleanup {
         Ok(clear_intent.id)
     }
 
-    pub(in crate::jobs::store) fn abort_prepared_clear(
+    pub(crate) fn abort_prepared_clear(
         store: &impl CleanupPort,
         clear_id: &str,
     ) -> Result<(), String> {
@@ -601,7 +609,7 @@ impl JobCleanup {
         remove_file_durable(&path).map_err(|error| format!("remove aborted clear intent: {error}"))
     }
 
-    pub(in crate::jobs::store) fn commit_prepared_clear(
+    pub(crate) fn commit_prepared_clear(
         store: &impl CleanupPort,
         clear_id: &str,
         expected: &[JobDetail],
@@ -706,7 +714,7 @@ impl JobCleanup {
         ))
     }
 
-    pub(in crate::jobs::store) fn prepared_clear_intents(
+    pub(crate) fn prepared_clear_intents(
         store: &impl CleanupPort,
     ) -> Result<Vec<(String, Vec<String>)>, String> {
         let directory = store.root().join("clear-intents");
@@ -747,7 +755,7 @@ impl JobCleanup {
         )
     }
 
-    pub(in crate::jobs::store) fn resume_prepared_clear(
+    pub(crate) fn resume_prepared_clear(
         store: &impl CleanupPort,
         clear_id: &str,
     ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
@@ -777,7 +785,7 @@ impl JobCleanup {
     /// Complete the asynchronous purge half of a clear transaction. Retired directories are
     /// already invisible; failures deliberately leave the Retired intent for live/restart
     /// reconciliation instead of turning an acknowledged clear back into a visible job.
-    pub(in crate::jobs::store) fn finish_clear(
+    pub(crate) fn finish_clear(
         store: &impl CleanupPort,
         clear_id: &str,
         retired: &[PathBuf],

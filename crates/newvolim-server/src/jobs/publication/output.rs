@@ -1,7 +1,3 @@
-use super::{
-    fs, HashSet, JobEvent, JobOutputConflictPolicy, JobOutputTarget, JobProgress, JobStateMachine,
-    JobSubmission, Ordering, Path, PathBuf, Value,
-};
 use crate::jobs::definitions::model::JobDefinitionDescriptor;
 use crate::jobs::definitions::registry::DefinitionRegistry;
 use crate::jobs::repository::artifact_ownership::{
@@ -21,22 +17,32 @@ use crate::jobs::repository::output_reservation::{
 use crate::jobs::repository::persistence::{
     now_ms, read_json, remove_file_durable, write_json_atomic,
 };
+use newvolim_protocol::{
+    JobEvent, JobOutputConflictPolicy, JobOutputTarget, JobProgress, JobStateMachine, JobSubmission,
+};
 use newvolim_protocol::{JobLifecycleState, JobManifest, JobSummary};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Component;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 
-use crate::jobs::store::publication::{JobPublication, PublicationPort};
+use super::embedded::{JobPublication, PublicationPort};
 
 /// Definition metadata needed to resolve and publish job outputs. Publication orchestration
 /// receives this capability explicitly rather than reaching into store composition.
 #[derive(Clone, Copy)]
-pub(super) struct PublicationDefinitionAuthority {
+pub(crate) struct PublicationDefinitionAuthority {
     registry: &'static DefinitionRegistry,
 }
 
 impl PublicationDefinitionAuthority {
-    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+    pub(crate) const fn new(registry: &'static DefinitionRegistry) -> Self {
         Self { registry }
     }
 
@@ -51,7 +57,7 @@ impl PublicationDefinitionAuthority {
     }
 }
 
-pub(super) trait OutputPublicationPort:
+pub(crate) trait OutputPublicationPort:
     PublicationPort + Clone + Send + Sync + 'static
 {
     fn publication_definitions(&self) -> PublicationDefinitionAuthority;
@@ -67,10 +73,10 @@ pub(super) trait OutputPublicationPort:
     ) -> Result<R, String>;
 }
 
-pub(super) struct JobOutputPublication<'a, P>(&'a P);
+pub(crate) struct JobOutputPublication<'a, P>(&'a P);
 
 impl<'a, P> JobOutputPublication<'a, P> {
-    pub(super) fn new(store: &'a P) -> Self {
+    pub(crate) fn new(store: &'a P) -> Self {
         Self(store)
     }
 }
@@ -365,7 +371,7 @@ impl<'a, P: OutputPublicationPort> JobOutputPublication<'a, P> {
         Ok(removed)
     }
 
-    pub(super) fn start_output_reservation_reaper(&self) {
+    pub(crate) fn start_output_reservation_reaper(&self) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -553,7 +559,7 @@ impl<'a, P: OutputPublicationPort> JobOutputPublication<'a, P> {
     /// The intent remains when output cleanup fails, so recovery never mistakes a partially
     /// cleaned destination for a fresh attempt.  Once cleanup is durable, retaining `Installed`
     /// would instead resurrect a failed publication on restart, so retire it before returning.
-    pub(in crate::jobs::store) fn rollback_installed_publication(
+    pub(crate) fn rollback_installed_publication(
         &self,
         id: &str,
         output: &ResolvedSeparateOutput,
