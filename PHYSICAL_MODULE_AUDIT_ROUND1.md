@@ -32,11 +32,11 @@ ownership.
       Progress: the provider-neutral bounded `DatasetReadPort`, asset records/errors, provider ID,
       and allocation limits now live below both families; array decoding no longer depends on
       source construction. Raw V3 decoding and facade cleanup remain.
-- [ ] Replace scattered `JobStore` implementations with repository, recovery, execution, cleanup,
+- [x] Replace scattered `JobStore` implementations with repository, recovery, execution, cleanup,
       and publication collaborators. Keep one canonical composition implementation.
-      Progress: `JobRepository` now owns durable records, locking, and projections; `JobExecution`
-      owns all six execution operations; `JobRecovery` owns recovery and reconciliation; and
-      `JobCleanup` owns cancellation and cleanup. Publication remains.
+      `JobRepository` owns durable records, drafts, batches, query/log/artifact access, locking, and
+      projections; execution, recovery, cleanup, publication, and output publication have dedicated
+      collaborators. Only canonical `store.rs` declares `impl JobStore`.
 - [ ] Replace scattered `FeatureStore` implementations with label, tracking, segment-map, and query
       collaborators. Keep one canonical composition implementation.
       Progress: `ReviewGateStore` now owns review-cache locking, revision-checked persistence, and
@@ -50,7 +50,7 @@ ownership.
 
 ## P2
 
-- [ ] Split residency point rasterization into mask, segment, marker, composite, and shared-math
+- [x] Split residency point rasterization into mask, segment, marker, composite, and shared-math
       owners; break camera-parent cycles.
 - [x] Delete stale empty directories left by completed moves.
 - [x] Normalize the one-child annotation store family by either making it a real owner directory or
