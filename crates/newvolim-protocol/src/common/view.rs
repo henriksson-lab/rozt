@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::coordinates::placement::{ImageInstanceOverlays, RigidPlacement};
 use crate::coordinates::plane::OrthogonalPlane;
+use crate::render::features::TimeSelectionPolicy;
 use crate::render::movie::SceneSnapshot;
-use crate::render::scientific::TimeSelectionPolicy;
 
 pub const VIEWER_SNAPSHOT_VERSION: u32 = 2;
 

@@ -110,6 +110,21 @@ pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, SceneChunksRequest,
     SourceChunkScalar, SourceChunkValues, SourcePlaneChunksRequest,
 };
+pub use render::dataset::{
+    AnnotationLayerWire, ChannelEdit, ChannelStateInput, ChannelSummary, DatasetImageDescriptor,
+    FrameSocketChannelRequest, FrameSocketControlReply, FrameSocketRequest,
+    FrameSocketVisibilityRequest, HealthResponse, LayerChannelSummary, LayerTransformValue,
+    LayerVisibility, StorageBudget, TileChannelRecipe, TileDisplayRecipe, TileLayerRecipe,
+};
+pub use render::features::{
+    FeatureManifest, FeatureSeries, FrameRequest, GroupImage, LineProfile, ProfileChannel,
+    ProfileSample, RenderView, SceneSettings, TimeSelectionPolicy,
+};
+pub use render::gating::{
+    ExportPopulation, ExportRequest, GateEvaluateRequest, GateEvaluateResponse, GatePlotKind,
+    GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation, HistogramBin,
+    ReviewSummary, ScatterPoint, TypedPopulation,
+};
 pub use render::movie::{
     BoolKeyframe, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState, MovieLayerKind,
     MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate,
@@ -118,27 +133,24 @@ pub use render::movie::{
     MovieTrack, MovieValidationError, QuaternionKeyframe, ScalarKeyframe, SceneSnapshot,
     U32Keyframe, Vec2Keyframe, Vec3Keyframe, Vec3fKeyframe, MOVIE_SCHEMA_VERSION,
 };
-pub use render::scientific::{
-    AnnotationLayerWire, BandBin, BandResponse, ChannelEdit, ChannelStateInput, ChannelSummary,
-    DatasetImageDescriptor, DetectionPoint, ExportPopulation, ExportRequest, FeatureManifest,
-    FeatureSeries, FrameRequest, FrameSocketChannelRequest, FrameSocketControlReply,
-    FrameSocketRequest, FrameSocketVisibilityRequest, GateEvaluateRequest, GateEvaluateResponse,
-    GatePlotKind, GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation,
-    GroupImage, HealthResponse, HistogramBin, LayerChannelSummary, LayerTransformValue,
-    LayerVisibility, LineProfile, LineageComponent, LineageResponse, LineageTrack, PlanChannel,
-    PlanLayer, PlateDetail, PlateField, PlateTrackingResult, PlateWell, ProfileChannel,
-    ProfileSample, RayCamera, RenderView, ResolvedTrackingObject, ReviewSummary, ScatterPoint,
-    ScenePlan, ScenePlanParameters, ScenePlanRequest, SceneSettings, SegmentDetachRequest,
-    SegmentInfo, SegmentMapEdit, SegmentMapEditResponse, SegmentMapStatus, SegmentMergeRequest,
-    SegmentSeedRef, SegmentSplitRequest, SegmentSplitResponse, SegmentUndoRequest, SeriesPoint,
-    SourcePlan, SourcePlanChannel, SourcePlanLayer, StorageBudget, TileChannelRecipe,
-    TileDisplayRecipe, TileLayerRecipe, TimeSelectionPolicy, TrackDetail, TrackEdge, TrackSeries,
-    TrackingBandQuery, TrackingLineageQuery, TrackingOverviewQuery, TrackingSeriesBatchRequest,
-    TrackingSeriesQuery, TrackingSummary, TrackingTrailsQuery, TrailEvent, TrailSegment,
-    TrailsResponse, TypedPopulation,
+pub use render::plates::{PlateDetail, PlateField, PlateTrackingResult, PlateWell};
+pub use render::scene::{
+    PlanChannel, PlanLayer, RayCamera, ScenePlan, ScenePlanParameters, ScenePlanRequest,
+    SourcePlan, SourcePlanChannel, SourcePlanLayer,
+};
+pub use render::segment::{
+    SegmentDetachRequest, SegmentInfo, SegmentMapEdit, SegmentMapEditResponse, SegmentMapStatus,
+    SegmentMergeRequest, SegmentSeedRef, SegmentSplitRequest, SegmentSplitResponse,
+    SegmentUndoRequest,
 };
 pub use render::stream::{
     RenderClientId, RenderStreamId, RenderStreamRetireQuery, VolumeRenderIntent,
+};
+pub use render::tracking::{
+    BandBin, BandResponse, DetectionPoint, LineageComponent, LineageResponse, LineageTrack,
+    ResolvedTrackingObject, SeriesPoint, TrackDetail, TrackEdge, TrackSeries, TrackingBandQuery,
+    TrackingLineageQuery, TrackingOverviewQuery, TrackingSeriesBatchRequest, TrackingSeriesQuery,
+    TrackingSummary, TrackingTrailsQuery, TrailEvent, TrailSegment, TrailsResponse,
 };
 pub use render::wire::{
     BinaryLabelTile, BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene,
