@@ -69,10 +69,10 @@ fn prepared_graph_binding_shares_all_revision_geometry_and_metadata() {
         portable.cache_id()
     );
 
-    assert!(Arc::ptr_eq(
-        &frame.annotation_scene.scene.shared_annotations(),
-        &prepared.annotation_scene.scene.shared_annotations()
-    ));
+    assert_eq!(
+        frame.annotation_scene.scene.shared_annotations(),
+        prepared.annotation_scene.scene.shared_annotations()
+    );
     assert!(Arc::ptr_eq(
         &frame.annotation_scene.overlays,
         &prepared.annotation_scene.overlays

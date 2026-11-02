@@ -37,16 +37,23 @@ use crate::{
         imaging::parse_profile_channels,
         scene::routes::{parse_focus_query, parse_orientation_query},
     },
+    dataset::{DatasetAnnotationRouteState, DatasetImageGroupRouteState},
     dataset_identity,
     dataset_revision::zarr_metadata_revision,
     features::{self, store::FeatureStore},
-    jobs::{repository::domain::JobOutputRoot, store::owner::JobStore},
+    jobs::{
+        repository::domain::JobOutputRoot,
+        store::{
+            config::{JobComputeProfile, JobStoreConfig, SegmentationModels, WorkflowExecutables},
+            owner::JobStore,
+        },
+    },
     model_catalog::ModelCatalog,
     movie_store::MovieStore,
     physical_object_store,
     plates::{detail::plate_detail, model::PlateCatalog},
     render::{
-        admission::{enqueue_render, request_crosshair},
+        admission::{enqueue_render, request_crosshair, RenderRouteState},
         completion::RenderStageRelease,
         dispatcher::{
             model::{FrameAdmission, FrameJob, SessionId},
@@ -74,7 +81,7 @@ use crate::{
     views::store::ViewStore,
 };
 use axum::{
-    extract::{Path as AxumPath, State},
+    extract::{FromRef, Path as AxumPath, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     Json, Router,
 };
@@ -640,7 +647,7 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     let pose = newvolim_protocol::RigidPlacement::new([0.5; 4], [7., 8., 9.]).unwrap();
     let mut snapshot:newvolim_protocol::ViewerSnapshot=serde_json::from_value(serde_json::json!({"schemaVersion":2,"scene":{"camera":{"orientation":[0,0,0,1],"focusXyz":[4,4,2],"zoom":1,"projection":"orthographic"},"timepoint":0,"channels":[],"layers":[]},"imageInstances":[{"instanceId":"primary","datasetId":"A","sourceRevision":ra,"visible":true,"translationXyz":[0,0,0],"placement":newvolim_protocol::RigidPlacement::IDENTITY},{"instanceId":"moving","datasetId":"B","sourceRevision":rb,"visible":true,"translationXyz":[0,0,0],"placement":pose}]})).unwrap();
     let restored = restore_image_comparison(
-        State(state.clone()),
+        State(DatasetImageGroupRouteState::from_ref(&state)),
         AxumPath(endpoints::DatasetPath {
             dataset: "A".into(),
         }),
@@ -660,7 +667,7 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     snapshot.image_instances[1].source_revision = "wrong revision".into();
     snapshot.image_instances[1].placement = Some(newvolim_protocol::RigidPlacement::IDENTITY);
     let rejected = restore_image_comparison(
-        State(state.clone()),
+        State(DatasetImageGroupRouteState::from_ref(&state)),
         AxumPath(endpoints::DatasetPath {
             dataset: "A".into(),
         }),
@@ -690,29 +697,35 @@ fn test_services() -> (JobStore, AuthStore) {
         "rozt-server-test-services-{}-{serial}",
         std::process::id()
     ));
-    let jobs = crate::jobs::store::open_job_store(
-        root.join("jobs"),
-        128 * 1024 * 1024,
-        1,
-        0,
-        None,
-        3_600,
-        0,
-        1,
-        128 * 1024 * 1024,
-        0,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Vec::new(),
-    )
+    let jobs = crate::jobs::store::open_job_store(JobStoreConfig {
+        root: root.join("jobs"),
+        compute: JobComputeProfile {
+            maximum_memory_per_node: 128 * 1024 * 1024,
+            cpus_per_node: 1,
+            gpus_per_node: 0,
+            gpu_kind: None,
+            wall_time_seconds: 3_600,
+            scratch_bytes: 0,
+            local_concurrency: 1,
+            local_total_memory: 128 * 1024 * 1024,
+            local_gpu_capacity: 0,
+            slurm: None,
+        },
+        models: SegmentationModels {
+            sam_checkpoint: None,
+            sam2_small_checkpoint: None,
+            sam2_base_plus_checkpoint: None,
+            sam2_large_checkpoint: None,
+            sam1_checkpoint: None,
+            cellpose: None,
+            stardist: None,
+        },
+        workflows: WorkflowExecutables {
+            registration: None,
+            bead: None,
+        },
+        output_roots: Vec::new(),
+    })
     .unwrap();
     let auth = AuthStore::open(&root.join("auth.sqlite3"), false, false, 1).unwrap();
     (jobs, auth)
@@ -3521,10 +3534,14 @@ async fn trace_graph_overlay_saves_without_modifying_source() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
     };
-    assert_eq!(annotation_dataset(&state, "review").unwrap(), overlay);
+    let annotation_state = DatasetAnnotationRouteState::from_ref(&state);
+    assert_eq!(
+        annotation_dataset(&annotation_state, "review").unwrap(),
+        overlay
+    );
     // No prior image request: the layer must bind the image revision rather than the overlay's metadata.
     let layer = create_annotation_layer(
-        State(state.clone()),
+        State(annotation_state.clone()),
         AxumPath(endpoints::DatasetPath {
             dataset: "review".into(),
         }),
@@ -3549,7 +3566,7 @@ async fn trace_graph_overlay_saves_without_modifying_source() {
         ..Default::default()
     };
     let _ = add_annotation(
-        State(state.clone()),
+        State(annotation_state.clone()),
         AxumPath(endpoints::DatasetLayerPath {
             dataset: "review".into(),
             layer: layer.id,
@@ -3559,7 +3576,7 @@ async fn trace_graph_overlay_saves_without_modifying_source() {
     .await
     .unwrap();
     let saved = save_annotation_layer(
-        State(state),
+        State(annotation_state),
         AxumPath(endpoints::DatasetLayerPath {
             dataset: "review".into(),
             layer: layer.id,
@@ -3851,8 +3868,9 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
     assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(png_dimensions(&body), [32, 24]);
 
+    let render_state = RenderRouteState::from_ref(&state);
     let default_view = enqueue_render(
-        &state,
+        &render_state,
         SessionId::Socket(1),
         FrameRequest {
             render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
@@ -3897,7 +3915,7 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
     );
 
     let orthogonal = enqueue_render(
-        &state,
+        &render_state,
         SessionId::Socket(2),
         FrameRequest {
             render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),

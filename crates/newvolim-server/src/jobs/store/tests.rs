@@ -21,12 +21,15 @@ use crate::jobs::repository::output_reservation::{
 use crate::jobs::repository::persistence::{now_ms, read_json, write_json_atomic};
 use crate::jobs::repository::policy::OUTPUT_OWNER_FILE;
 use crate::jobs::repository::upload_lease::acquire_upload_lease;
+use crate::jobs::store::config::{
+    JobComputeProfile, JobStoreConfig, SegmentationModels, WorkflowExecutables,
+};
 use fs2::FileExt;
 use newvolim_protocol::{
     DatasetAccess, DatasetVersion, JobArtifactKind, JobBatchChild, JobExecutionEvent, JobId,
     JobResultDocument,
 };
-use std::fs;
+use std::{fs, path::PathBuf};
 
 #[test]
 fn installed_registry_has_unique_identity_and_dispatch_parity() {
@@ -151,29 +154,35 @@ fn bead_store_with_validator_and_output_roots(
     validator: DatasetVersionValidator,
     output_roots: Vec<JobOutputRoot>,
 ) -> JobStore {
-    let store = open_job_store(
-        root.join("jobs"),
-        128 * 1024 * 1024,
-        2,
-        1,
-        Some("test-gpu".into()),
-        3600,
-        0,
-        1,
-        128 * 1024 * 1024,
-        1,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        enabled.then(|| PathBuf::from("/bin/sh")),
-        None,
+    let store = open_job_store(JobStoreConfig {
+        root: root.join("jobs"),
+        compute: JobComputeProfile {
+            maximum_memory_per_node: 128 * 1024 * 1024,
+            cpus_per_node: 2,
+            gpus_per_node: 1,
+            gpu_kind: Some("test-gpu".into()),
+            wall_time_seconds: 3600,
+            scratch_bytes: 0,
+            local_concurrency: 1,
+            local_total_memory: 128 * 1024 * 1024,
+            local_gpu_capacity: 1,
+            slurm: None,
+        },
+        models: SegmentationModels {
+            sam_checkpoint: None,
+            sam2_small_checkpoint: None,
+            sam2_base_plus_checkpoint: None,
+            sam2_large_checkpoint: None,
+            sam1_checkpoint: None,
+            cellpose: None,
+            stardist: None,
+        },
+        workflows: WorkflowExecutables {
+            registration: None,
+            bead: enabled.then(|| PathBuf::from("/bin/sh")),
+        },
         output_roots,
-    )
+    })
     .unwrap();
     crate::jobs::recovery::service::JobRecovery::recover(&store, validator, Vec::new()).unwrap();
     store

@@ -1,6 +1,6 @@
 // rust-refactor: test-only
 use super::*;
-use newvolim_protocol::AnnotationSemantic;
+use newvolim_protocol::{AnnotationSemantic, OrthogonalPlane};
 
 #[test]
 fn planar_annotations_have_axis_correct_cross_sections() {

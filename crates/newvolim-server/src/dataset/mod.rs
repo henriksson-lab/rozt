@@ -1,5 +1,7 @@
 pub(crate) mod annotations;
 mod context;
+#[cfg(test)]
+pub(crate) use context::{DatasetAnnotationRouteState, DatasetImageGroupRouteState};
 pub(crate) mod gating;
 pub(crate) mod image_group;
 pub(crate) mod imaging;

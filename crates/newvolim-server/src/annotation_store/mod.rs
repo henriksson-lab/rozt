@@ -13,17 +13,19 @@ mod state;
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, fs};
+    use std::{collections::HashSet, fs, path::Path, sync::Arc};
 
     use super::{
+        interchange::qupath_geojson,
         layer::AnnotationLayer,
-        model::{AnnotationDatasetKey, MAX_ANNOTATION_BYTES},
         owner::AnnotationStore,
         persistence::load_dataset,
         roi::{roi_backend, roi_row_to_annotation, RoiScale},
         roi_model::RoiRow,
     };
-    use newvolim_scene::authoring::{Geometry, Plane};
+    use newvolim_portable::session::LocalSession;
+    use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
+    use newvolim_scene::authoring::{Annotation, Geometry, Plane};
 
     #[test]
     fn annotation_cache_is_root_qualified_and_publication_invalidation_retires_it() {
