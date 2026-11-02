@@ -15,7 +15,7 @@ use crate::http::error::CanonicalApiError;
 use crate::jobs::application::compatibility::compatibility_for;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
-use crate::views::routes::object_table_revision;
+use crate::features::table_revision::object_table_revision;
 
 /// The immutable result of definition evaluation.  No scheduler or persistence code is allowed
 /// to rediscover inputs from the JSON payload: it consumes this value verbatim.  Keeping the

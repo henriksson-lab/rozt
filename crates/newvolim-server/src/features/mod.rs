@@ -18,6 +18,7 @@ mod measured_features;
 mod overlay_loader;
 mod review;
 mod table_metadata;
+pub(crate) mod table_revision;
 pub(super) mod tracking;
 mod trash;
 #[cfg(test)]
