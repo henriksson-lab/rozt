@@ -192,7 +192,9 @@ impl ProofreadController {
         self,
         label: String,
         request: newvolim_protocol::SegmentMergeRequest,
-        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentMapEditResponse, String>>,
+        done: leptos::prelude::UnsyncCallback<
+            Result<newvolim_protocol::SegmentMapEditResponse, String>,
+        >,
     ) {
         post_proofread_edit!(
             self,
@@ -207,7 +209,9 @@ impl ProofreadController {
         self,
         label: String,
         request: newvolim_protocol::SegmentSplitRequest,
-        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentSplitResponse, String>>,
+        done: leptos::prelude::UnsyncCallback<
+            Result<newvolim_protocol::SegmentSplitResponse, String>,
+        >,
     ) {
         post_proofread_edit!(
             self,
@@ -222,7 +226,9 @@ impl ProofreadController {
         self,
         label: String,
         request: newvolim_protocol::SegmentDetachRequest,
-        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentMapEditResponse, String>>,
+        done: leptos::prelude::UnsyncCallback<
+            Result<newvolim_protocol::SegmentMapEditResponse, String>,
+        >,
     ) {
         post_proofread_edit!(
             self,
@@ -238,7 +244,9 @@ impl ProofreadController {
         label: String,
         redo: bool,
         request: newvolim_protocol::SegmentUndoRequest,
-        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentMapEditResponse, String>>,
+        done: leptos::prelude::UnsyncCallback<
+            Result<newvolim_protocol::SegmentMapEditResponse, String>,
+        >,
     ) {
         if redo {
             post_proofread_edit!(

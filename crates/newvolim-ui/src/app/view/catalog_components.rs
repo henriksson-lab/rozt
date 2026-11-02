@@ -22,7 +22,8 @@ use std::collections::HashSet;
 /// view): the loading overlay then shows why and how to fix it instead of waiting.
 pub(in crate::app) fn dataset_refused(session: Session) -> bool {
     session
-        .error
+        .shell
+        .error_projection()
         .get()
         .is_some_and(|error| is_unrenderable_message(&error))
         || session

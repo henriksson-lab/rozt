@@ -299,18 +299,24 @@ impl Session {
         self.proofread.merge(
             name.clone(),
             request,
-            Callback::new(move |result| match result {
-                Ok(response) => {
-                    let survivor = response.edit.segments.first().copied().unwrap_or(a);
-                    if !self.commit_segment_map_status(&identity, &name, response.status) {
-                        return;
+            UnsyncCallback::new(
+                move |result: Result<newvolim_protocol::SegmentMapEditResponse, String>| {
+                    match result {
+                        Ok(response) => {
+                            let survivor = response.edit.segments.first().copied().unwrap_or(a);
+                            if !self.commit_segment_map_status(&identity, &name, response.status) {
+                                return;
+                            }
+                            self.proofread
+                                .message(format!("Merged {a} and {b} into {survivor}"));
+                            self.select_proof_segment(name, survivor);
+                        }
+                        Err(message) => {
+                            self.proof_failed(&name, &format!("Merge {a} + {b}"), message)
+                        }
                     }
-                    self.proofread
-                        .message(format!("Merged {a} and {b} into {survivor}"));
-                    self.select_proof_segment(name, survivor);
-                }
-                Err(message) => self.proof_failed(&name, &format!("Merge {a} + {b}"), message),
-            }),
+                },
+            ),
         );
     }
 
@@ -367,7 +373,7 @@ impl Session {
                 ),
             ),
         );
-        self.proofread.split(name.clone(), request, Callback::new(move |result| {
+        self.proofread.split(name.clone(), request, UnsyncCallback::new(move |result| {
             match result {
                 Ok(response) => {
                     if !self.commit_segment_map_status(
@@ -417,7 +423,7 @@ impl Session {
         self.proofread.detach(
             name.clone(),
             request,
-            Callback::new(move |result| match result {
+            UnsyncCallback::new(move |result| match result {
                 Ok(response) => {
                     let new_id = response.edit.segments.first().copied().unwrap_or(0);
                     if !self.commit_segment_map_status(&identity, &name, response.status) {
@@ -441,7 +447,7 @@ impl Session {
         diameter_level_zero: f64,
         sample_xyz: [u32; 3],
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
+        let Some(context) = self.workspace_requests.context() else {
             return;
         };
         let Some(layer) = self.proofread.layer() else {
@@ -581,7 +587,7 @@ impl Session {
 
     /// Undo (`redo == false`) or redo the proofread layer's latest map edit.
     pub(in crate::app) fn proof_history(self, redo: bool) {
-        let Some(context) = self.workspace_requests.context() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer) = self.proofread.layer() else {
@@ -603,21 +609,25 @@ impl Session {
             name.clone(),
             redo,
             request,
-            Callback::new(move |result| match result {
-                Ok(response) => {
-                    if !self.commit_segment_map_status(&identity, &name, response.status) {
-                        return;
+            UnsyncCallback::new(
+                move |result: Result<newvolim_protocol::SegmentMapEditResponse, String>| {
+                    match result {
+                        Ok(response) => {
+                            if !self.commit_segment_map_status(&identity, &name, response.status) {
+                                return;
+                            }
+                            let op = format!("{:?}", response.edit.segments);
+                            self.proofread
+                                .message(format!("{action} done (segments {op})"));
+                            let selected = self.proofread.selected_id();
+                            if let Some(selected) = selected {
+                                self.select_proof_segment(name, selected);
+                            }
+                        }
+                        Err(message) => self.proof_failed(&name, action, message),
                     }
-                    let op = format!("{:?}", response.edit.segments);
-                    self.proofread
-                        .message(format!("{action} done (segments {op})"));
-                    let selected = self.proofread.selected_id();
-                    if let Some(selected) = selected {
-                        self.select_proof_segment(name, selected);
-                    }
-                }
-                Err(message) => self.proof_failed(&name, action, message),
-            }),
+                },
+            ),
         );
     }
 
