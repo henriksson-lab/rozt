@@ -184,12 +184,6 @@ pub(in crate::app) struct Session {
 
     /// Plate workspace state and request identity share one lifecycle owner.
     pub(in crate::app) plate: PlateDomainStore,
-    /// False until the first dataset response has selected its final 2D or 3D layout and the
-    /// browser has had a frame to apply it.
-    /// Explicit navigation lifecycle. Dataset metadata may provide a shape before any view has
-    /// chosen a focus, so shape availability cannot stand in for initialized navigation.
-    /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
-    /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
 }
 
 impl Session {
