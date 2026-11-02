@@ -2,7 +2,7 @@
 
 pub(crate) const PAGE_COUNT: u32 = 4;
 pub(crate) const PAGE_BYTES: u64 = 4 * 1024 * 1024;
-const OFFSET_BITS: u32 = 20;
+pub(super) const OFFSET_BITS: u32 = 20;
 pub(crate) const PAGE_WORDS: usize = PAGE_BYTES as usize / std::mem::size_of::<u32>();
 
 pub const MAX_PORTABLE_SCENE_RAY_STEPS: u32 = 4_096;
@@ -32,15 +32,6 @@ pub enum RayAxis {
 }
 
 impl RayAxis {
-    pub(crate) fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "z" | "Z" => Ok(Self::Z),
-            "y" | "Y" => Ok(Self::Y),
-            "x" | "X" => Ok(Self::X),
-            _ => Err(format!("--axis must be x, y, or z; got {value:?}")),
-        }
-    }
-
     pub fn output_dimensions(self, [width, height, depth]: [usize; 3]) -> [usize; 2] {
         match self {
             Self::Z => [width, height],

@@ -5,7 +5,7 @@ mod smoke;
 
 use std::{path::Path, sync::Mutex};
 
-use commands::*;
+use commands::{render::*, session::*};
 use newvolim_portable::{routes::PickableDepthCache, session::LocalSession};
 use smoke::smoke_local_dataset;
 
@@ -94,14 +94,26 @@ mod tests {
     #[test]
     fn webview_talks_to_the_server_routes_and_invokes_no_desktop_command() {
         let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui");
-        let app = std::fs::read_to_string(ui.join("src/app.rs")).unwrap();
-        let transport = std::fs::read_to_string(ui.join("src/transport/mod.rs")).unwrap();
-        let rendering = std::fs::read_to_string(ui.join("src/app/session_render.rs")).unwrap();
-        let shell = std::fs::read_to_string(ui.join("index.html")).unwrap();
-        let webgpu = std::fs::read_to_string(ui.join("scene-webgpu.js")).unwrap();
+        let read = |relative: &str| {
+            std::fs::read_to_string(ui.join(relative)).unwrap_or_else(|error| {
+                panic!("desktop/UI contract source {relative} is unavailable: {error}")
+            })
+        };
+        let app = read("src/app.rs");
+        let transport = read("src/transport/mod.rs");
+        let render_transport = read("src/transport/render.rs");
+        let catalog_transport = read("src/transport/auth_catalog.rs");
+        let browser_execution = read("src/app/application/session/render/browser_execution.rs");
+        let browser_gpu = read("src/app/services/browser_gpu.rs");
+        let shell = read("index.html");
+        let webgpu = read("scene-webgpu.js");
         for (name, source) in [
             ("app.rs", &app),
             ("transport/mod.rs", &transport),
+            ("transport/render.rs", &render_transport),
+            ("transport/auth_catalog.rs", &catalog_transport),
+            ("browser_execution.rs", &browser_execution),
+            ("browser_gpu.rs", &browser_gpu),
             ("index.html", &shell),
             ("scene-webgpu.js", &webgpu),
         ] {
@@ -111,16 +123,19 @@ mod tests {
             );
         }
         assert!(
-            transport.contains("/v1/frames")
-                && transport.contains("/channels")
-                && transport.contains("/layers")
+            render_transport.contains("websocket_target::<endpoints::FrameSocket>")
+                && render_transport.contains("dataset_route_path::<endpoints::DisplayLayerAdd>")
+                && catalog_transport.contains("dataset_route_path::<endpoints::DisplayChannels>")
         );
         assert!(
-            rendering.contains("PortablePlan") && rendering.contains("post_route(&plan_target"),
+            browser_execution.contains("SceneRequestBuilder::plan(")
+                && browser_execution.contains("post_route(&plan_target")
+                && browser_execution.contains("ClientResidency::new("),
             "the page runs client-side residency against the server's routes"
         );
         assert!(
-            app.contains("scene_webgpu_dispatch(") && app.contains("ClientResidency::new("),
+            browser_execution.contains("dispatch_on_gpu(")
+                && browser_gpu.contains("scene_webgpu_dispatch("),
             "the page dispatches the scene itself"
         );
         assert!(webgpu.contains("async function dispatch("));

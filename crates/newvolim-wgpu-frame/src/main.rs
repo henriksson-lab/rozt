@@ -1,3 +1,6 @@
+mod cli;
+mod cli_source;
+
 fn main() -> Result<(), String> {
-    newvolim_wgpu_frame::run()
+    cli::run()
 }

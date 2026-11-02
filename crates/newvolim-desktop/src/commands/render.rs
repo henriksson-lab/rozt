@@ -29,7 +29,7 @@ use palace_frame::{
 };
 
 #[tauri::command]
-pub(super) fn native_portable_scene_page_admission(
+pub(crate) fn native_portable_scene_page_admission(
     origin_xyz: [u64; 3],
     extent_xyz: [u32; 3],
     session: tauri::State<'_, Mutex<LocalSession>>,
@@ -59,7 +59,7 @@ pub(super) fn native_portable_scene_page_admission(
 /// Build the complete trusted scene-camera packet: source admission, Palace camera projection,
 /// stable annotation records, and world-ray conversion occur under one desktop session lock.
 #[tauri::command]
-pub(super) fn native_portable_scene_camera_draw_admission(
+pub(crate) fn native_portable_scene_camera_draw_admission(
     request: NativePortableDrawRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<newvolim_render::NativePortableSceneCameraDrawInput, String> {
@@ -73,7 +73,7 @@ pub(super) fn native_portable_scene_camera_draw_admission(
 /// trusted host for this exact Palace camera and extent, and travels with the direct-volume
 /// admission rather than as an independently replayable webview payload.
 #[tauri::command]
-pub(super) fn native_portable_draw_admission(
+pub(crate) fn native_portable_draw_admission(
     request: NativePortableDrawRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<newvolim_render::NativePortableDrawInput, String> {
@@ -87,7 +87,7 @@ pub(super) fn native_portable_draw_admission(
 /// raw ZYX array order to the direct portable volume's XYZ order, preserving the same camera
 /// that projected the annotation records.
 #[tauri::command]
-pub(super) fn native_portable_camera_draw_admission(
+pub(crate) fn native_portable_camera_draw_admission(
     request: NativePortableDrawRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<newvolim_render::NativePortableCameraDrawInput, String> {
@@ -104,7 +104,7 @@ pub(super) fn native_portable_camera_draw_admission(
 /// admission. Inputs outside the selected resident box return an error so the caller can retain
 /// the established full-volume Palace route instead of rendering a misleading slice.
 #[tauri::command]
-pub(super) fn render_native_portable_orthogonal(
+pub(crate) fn render_native_portable_orthogonal(
     request: NativePortableDrawRequest,
     x: u32,
     y: u32,
@@ -155,7 +155,7 @@ pub(super) fn render_native_portable_orthogonal(
 /// Render the admitted native portable packet. The webview receives an encoded frame and paired
 /// first-opacity attachment, never a backend-specific GPU handle or an untrusted depth surface.
 #[tauri::command]
-pub(super) fn render_native_portable_camera_draw(
+pub(crate) fn render_native_portable_camera_draw(
     request: NativePortableDrawRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<FramePayload, String> {
@@ -174,7 +174,7 @@ pub(super) fn render_native_portable_camera_draw(
 /// Render the trusted multi-layer scene packet and return the same bounded colour/depth payload
 /// as the direct recorder route.
 #[tauri::command]
-pub(super) fn render_native_portable_scene_camera_draw(
+pub(crate) fn render_native_portable_scene_camera_draw(
     request: NativePortableDrawRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<FramePayload, String> {
@@ -188,7 +188,7 @@ pub(super) fn render_native_portable_scene_camera_draw(
 /// axis-aligned layer at the reference layer's physical voxel centers; unrepresentable scene
 /// admissions still return an error so callers can retain the Palace slice route.
 #[tauri::command]
-pub(super) fn render_native_portable_scene_orthogonal(
+pub(crate) fn render_native_portable_scene_orthogonal(
     request: NativePortableDrawRequest,
     x: u32,
     y: u32,
@@ -259,7 +259,7 @@ pub(super) fn render_native_portable_scene_orthogonal(
 /// Pick an annotation against a freshly recorded native-portable frame. Re-recording avoids
 /// accepting a browser-owned depth sidecar and makes the camera/volume/annotation tuple exact.
 #[tauri::command]
-pub(super) fn pick_native_portable_annotation(
+pub(crate) fn pick_native_portable_annotation(
     request: NativePortablePickRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Option<AnnotationPickPayload>, String> {
@@ -273,7 +273,7 @@ pub(super) fn pick_native_portable_annotation(
 /// first-opacity distances are physical world units, so no single-layer voxel conversion or
 /// browser-provided depth may enter this path.
 #[tauri::command]
-pub(super) fn pick_native_portable_scene_annotation(
+pub(crate) fn pick_native_portable_scene_annotation(
     request: NativePortableScenePickRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Option<AnnotationPickPayload>, String> {
@@ -284,7 +284,7 @@ pub(super) fn pick_native_portable_scene_annotation(
 }
 
 #[tauri::command]
-pub(super) fn delete_annotation(
+pub(crate) fn delete_annotation(
     id: u64,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Annotation, String> {
@@ -298,7 +298,7 @@ pub(super) fn delete_annotation(
 
 /// Explicit user-selected export; no automatic background write is performed.
 #[tauri::command]
-pub(super) fn export_annotations(
+pub(crate) fn export_annotations(
     path: String,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<(), String> {
@@ -312,7 +312,7 @@ pub(super) fn export_annotations(
 
 /// Import is dataset-bound and validated by [`LocalSession`] before it replaces scene state.
 #[tauri::command]
-pub(super) fn import_annotations(
+pub(crate) fn import_annotations(
     path: String,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Vec<AnnotationPlacement>, String> {
@@ -327,7 +327,7 @@ pub(super) fn import_annotations(
 
 /// Append a physical annotation document without replacing existing review annotations.
 #[tauri::command]
-pub(super) fn merge_annotations(
+pub(crate) fn merge_annotations(
     path: String,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Vec<AnnotationPlacement>, String> {
@@ -344,7 +344,7 @@ pub(super) fn merge_annotations(
 /// separate from `render_open_dataset` so source authorization can never be confused with the
 /// deterministic smoke volume.
 #[tauri::command]
-pub(super) fn render_synthetic_preview(width: u32, height: u32) -> Result<FramePayload, String> {
+pub(crate) fn render_synthetic_preview(width: u32, height: u32) -> Result<FramePayload, String> {
     let size = desktop_frame_size(width, height, 1)?;
     render_synthetic_png(64, size)
         .map(|png| FramePayload::png(width, height, png))
@@ -353,7 +353,7 @@ pub(super) fn render_synthetic_preview(width: u32, height: u32) -> Result<FrameP
 
 /// Palace sliceviewer transport proof for the three linked 2D panes.
 #[tauri::command]
-pub(super) fn render_synthetic_orthogonal_preview(
+pub(crate) fn render_synthetic_orthogonal_preview(
     width: u32,
     height: u32,
 ) -> Result<OrthogonalPayload, String> {
@@ -371,7 +371,7 @@ pub(super) fn render_synthetic_orthogonal_preview(
 }
 
 #[tauri::command]
-pub(super) fn render_synthetic_orthogonal_at(
+pub(crate) fn render_synthetic_orthogonal_at(
     width: u32,
     height: u32,
     x: u32,
@@ -392,7 +392,7 @@ pub(super) fn render_synthetic_orthogonal_at(
 }
 
 #[tauri::command]
-pub(super) fn render_open_dataset(
+pub(crate) fn render_open_dataset(
     width: u32,
     height: u32,
     session: tauri::State<'_, Mutex<LocalSession>>,
@@ -418,7 +418,7 @@ pub(super) fn render_open_dataset(
 
 /// Render the opened local dataset after applying the UI's bounded trackball controls.
 #[tauri::command]
-pub(super) fn render_open_dataset_camera(
+pub(crate) fn render_open_dataset_camera(
     width: u32,
     height: u32,
     orbit_x: i32,
@@ -449,7 +449,7 @@ pub(super) fn render_open_dataset_camera(
 /// submit these words to its annotation pass only with the same extent and camera controls; they
 /// are intentionally derived in the trusted host from persisted physical geometry.
 #[tauri::command]
-pub(super) fn project_open_dataset_annotations(
+pub(crate) fn project_open_dataset_annotations(
     width: u32,
     height: u32,
     orbit_x: i32,
@@ -481,7 +481,7 @@ pub(super) fn project_open_dataset_annotations(
 /// The browser never supplies depth, and the reconstructed Palace ray and sampled attachment
 /// always belong to the same local camera/extent/controls tuple.
 #[tauri::command]
-pub(super) fn pick_open_dataset_annotation(
+pub(crate) fn pick_open_dataset_annotation(
     request: AnnotationPickRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
     depth_cache: tauri::State<'_, Mutex<PickableDepthCache>>,
@@ -529,7 +529,7 @@ pub(super) fn pick_open_dataset_annotation(
 }
 
 #[tauri::command]
-pub(super) fn render_open_dataset_orthogonal(
+pub(crate) fn render_open_dataset_orthogonal(
     width: u32,
     height: u32,
     session: tauri::State<'_, Mutex<LocalSession>>,
@@ -559,7 +559,7 @@ pub(super) fn render_open_dataset_orthogonal(
 }
 
 #[tauri::command]
-pub(super) fn render_open_dataset_orthogonal_at(
+pub(crate) fn render_open_dataset_orthogonal_at(
     width: u32,
     height: u32,
     x: u32,

@@ -2,17 +2,13 @@ use crate::cli_source::{
     open_source, physical_ray_step, resolve_level, source_description, transfer_function,
     SourceArgument,
 };
-use crate::implementation::{
-    common::{RayAxis, PAGE_BYTES, PAGE_COUNT, PAGE_WORDS},
-    direct_volume_input,
-    encoding::{encode_pfm, encode_pgm, encode_ppm},
-    gpu::{render_projection, ProjectionRequest},
-    render_portable_draw,
-};
 use newvolim_io::read_v3_raw_u16_volume;
 use newvolim_render::{
-    NativePortableDrawInput, PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind,
-    PortableCameraControls, ProjectedAnnotationVertex,
+    PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind, ProjectedAnnotationVertex,
+};
+use newvolim_wgpu_frame::{
+    encode_pfm, encode_pgm, encode_ppm, render_u16_orthogonal, OrthogonalVolumeInput, RayAxis,
+    MAX_ORTHOGONAL_VOLUME_BYTES,
 };
 use std::{env, fs, path::PathBuf, time::Instant};
 
@@ -34,9 +30,8 @@ pub fn run() -> Result<(), String> {
     let load_started = Instant::now();
     let source = open_source(&arguments.source)?;
     let level = resolve_level(source.as_ref(), &arguments.level)?;
-    let volume =
-        read_v3_raw_u16_volume(source.as_ref(), &level, PAGE_BYTES * u64::from(PAGE_COUNT))
-            .map_err(|error| format!("failed to load raw v3 volume: {error}"))?;
+    let volume = read_v3_raw_u16_volume(source.as_ref(), &level, MAX_ORTHOGONAL_VOLUME_BYTES)
+        .map_err(|error| format!("failed to load raw v3 volume: {error}"))?;
     let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
     let [depth, height, width] = volume.dimensions_zyx;
     let dimensions_xyz = [width, height, depth];
@@ -48,31 +43,15 @@ pub fn run() -> Result<(), String> {
     } else {
         Vec::new()
     };
-    let frame = if volume.voxels.len() <= PAGE_WORDS {
-        let direct = direct_volume_input(&volume.voxels, dimensions_xyz, transfer)?;
-        let draw = NativePortableDrawInput::new(
-            direct,
-            [frame_width as u32, frame_height as u32],
-            PortableCameraControls::new([0, 0], 1.0).map_err(|error| error.to_string())?,
-            annotation_words,
-        )
-        .map_err(|error| error.to_string())?;
-        render_portable_draw(&draw, arguments.axis, ray_step, arguments.warm_iterations)?
-    } else {
-        render_projection(
-            &volume.voxels,
-            dimensions_xyz,
-            ProjectionRequest {
-                axis: arguments.axis,
-                ray_step,
-                transfer,
-                annotation_words: &annotation_words,
-                camera_rays: None,
-                frame_extent: None,
-                warm_iterations: arguments.warm_iterations,
-            },
-        )?
-    };
+    let frame = render_u16_orthogonal(OrthogonalVolumeInput {
+        voxels: &volume.voxels,
+        dimensions_xyz,
+        transfer,
+        axis: arguments.axis,
+        ray_step,
+        annotation_words: &annotation_words,
+        warm_iterations: arguments.warm_iterations,
+    })?;
     let pgm = encode_pgm(frame_width, frame_height, &frame.pixels)?;
     fs::write(&arguments.output, pgm)
         .map_err(|error| format!("failed to write {}: {error}", arguments.output.display()))?;
@@ -93,7 +72,7 @@ pub fn run() -> Result<(), String> {
     if let Some(timing_output) = &arguments.timing_output {
         fs::write(
             timing_output,
-            frame.timing.as_json(load_ms, frame_width, frame_height),
+            timing_json(&frame.timing, load_ms, frame_width, frame_height),
         )
         .map_err(|error| format!("failed to write {}: {error}", timing_output.display()))?;
     }
@@ -200,7 +179,14 @@ pub(super) fn parse_arguments(
                 }
             }
             "--level" if !value.is_empty() => level = value,
-            "--axis" => axis = RayAxis::parse(&value)?,
+            "--axis" => {
+                axis = match value.as_str() {
+                    "z" | "Z" => RayAxis::Z,
+                    "y" | "Y" => RayAxis::Y,
+                    "x" | "X" => RayAxis::X,
+                    _ => return Err(format!("--axis must be x, y, or z; got {value:?}")),
+                }
+            }
             "--zarr" | "--https-root" | "--s3-bucket" | "--s3-prefix" | "--s3-profile"
             | "--s3-region" | "--output" | "--color-output" | "--depth-output"
             | "--timing-output" | "--warm-iterations" => {
@@ -302,4 +288,85 @@ pub(super) fn fixture_annotation_words(frame_width: usize, frame_height: usize) 
         .into_iter()
         .flatten()
         .collect()
+}
+
+fn timing_json(
+    timing: &newvolim_wgpu_frame::RenderTiming,
+    load_ms: f64,
+    width: usize,
+    height: usize,
+) -> String {
+    format!(
+        concat!(
+            "{{\"kind\":\"newvolim-native-wgpu-frame\",",
+            "\"width\":{width},\"height\":{height},",
+            "\"loadMs\":{load_ms:.6},",
+            "\"adapterDeviceMs\":{adapter_device_ms:.6},",
+            "\"setupUploadMs\":{setup_upload_ms:.6},",
+            "\"dispatchReadbackMs\":{dispatch_readback_ms:.6},",
+            "\"warmIterations\":{warm_iterations},",
+            "\"warmDispatchMs\":{warm_dispatch_ms:.6}}}\n"
+        ),
+        width = width,
+        height = height,
+        load_ms = load_ms,
+        adapter_device_ms = timing.adapter_device_ms,
+        setup_upload_ms = timing.setup_upload_ms,
+        dispatch_readback_ms = timing.dispatch_readback_ms,
+        warm_iterations = timing.warm_iterations,
+        warm_dispatch_ms = timing.warm_dispatch_ms,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_source::{
+        open_source, physical_ray_step, resolve_level, transfer_function, SourceArgument,
+    };
+
+    #[test]
+    fn command_parsing_and_source_policy_stay_in_the_binary() {
+        let arguments = parse_arguments(
+            [
+                "--zarr",
+                "data.zarr",
+                "--output",
+                "frame.pgm",
+                "--axis",
+                "x",
+                "--warm-iterations",
+                "3",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(arguments.source, SourceArgument::Local("data.zarr".into()));
+        assert_eq!(arguments.axis, RayAxis::X);
+        assert_eq!(arguments.warm_iterations, 3);
+        assert!(parse_arguments(["--zarr", "data.zarr"].map(str::to_owned)).is_err());
+        assert!(parse_arguments(
+            [
+                "--https-root",
+                "https://example.org/store/",
+                "--output",
+                "remote.pgm"
+            ]
+            .map(str::to_owned)
+        )
+        .is_err());
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+        let source = open_source(&SourceArgument::Local(fixture)).unwrap();
+        assert_eq!(resolve_level(source.as_ref(), "auto").unwrap(), "0");
+        assert_eq!(
+            physical_ray_step(source.as_ref(), "0", RayAxis::Z).unwrap(),
+            0.29
+        );
+        let transfer = transfer_function(source.as_ref()).unwrap();
+        assert_eq!(transfer.color_srgb, [255, 51, 85]);
+        assert_eq!([transfer.window_start, transfer.window_end], [0.0, 65535.0]);
+        assert_eq!(fixture_annotation_words(128, 64).len(), 26);
+    }
 }

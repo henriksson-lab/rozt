@@ -29,7 +29,7 @@ use palace_frame::{
 };
 
 #[tauri::command]
-pub(super) fn session_summary(
+pub(crate) fn session_summary(
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<SessionSummary, String> {
     let session = session
@@ -39,7 +39,7 @@ pub(super) fn session_summary(
 }
 
 #[tauri::command]
-pub(super) fn open_local_omezarr(
+pub(crate) fn open_local_omezarr(
     root: String,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<SessionSummary, String> {
@@ -55,7 +55,7 @@ pub(super) fn open_local_omezarr(
 /// This is separate from opening metadata so an arbitrary renderer cannot acquire a local source
 /// merely because a dataset is visible in the desktop session.
 #[tauri::command]
-pub(super) fn prepare_default_portable_image_layer(
+pub(crate) fn prepare_default_portable_image_layer(
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<newvolim_portable::session::LocalOmeZarrSource, String> {
     session
@@ -68,7 +68,7 @@ pub(super) fn prepare_default_portable_image_layer(
 /// Add an image layer reading its own local OME-Zarr, composited over the layers before it.
 /// Like `open_local_omezarr`, the path is the user's own choice on their own machine.
 #[tauri::command]
-pub(super) fn add_portable_image_layer(
+pub(crate) fn add_portable_image_layer(
     root: String,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Vec<newvolim_portable::session::LayerChannelSummary>, String> {
@@ -83,7 +83,7 @@ pub(super) fn add_portable_image_layer(
 
 /// Every image layer's channels for the transfer-function panel.
 #[tauri::command]
-pub(super) fn layer_channels(
+pub(crate) fn layer_channels(
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Vec<newvolim_portable::session::LayerChannelSummary>, String> {
     let session = session
@@ -94,7 +94,7 @@ pub(super) fn layer_channels(
 
 /// Replace one channel's transfer state; the next frame of every route renders it.
 #[tauri::command]
-pub(super) fn set_channel_state(
+pub(crate) fn set_channel_state(
     layer_id: u64,
     channel: usize,
     state: ChannelStateInput,
@@ -114,7 +114,7 @@ pub(super) fn set_channel_state(
 }
 
 #[tauri::command]
-pub(super) fn add_point_annotation(
+pub(crate) fn add_point_annotation(
     label: String,
     x: u32,
     y: u32,
@@ -137,7 +137,7 @@ pub(super) fn add_point_annotation(
 /// Add a user-drawn 2D ROI as a physical polygon. The webview supplies level-zero voxel
 /// vertices only; [`LocalSession`] owns bounds checks and NGFF physical-coordinate conversion.
 #[tauri::command]
-pub(super) fn add_polygon_annotation(
+pub(crate) fn add_polygon_annotation(
     label: String,
     points: Vec<[u32; 3]>,
     session: tauri::State<'_, Mutex<LocalSession>>,
@@ -161,7 +161,7 @@ pub(super) fn add_polygon_annotation(
 /// Add a rectangle ROI from opposite corners in one linked slice. `LocalSession` validates the
 /// slice plane and converts the corners to physical NGFF centre/half-axis geometry.
 #[tauri::command]
-pub(super) fn add_rectangle_annotation(
+pub(crate) fn add_rectangle_annotation(
     label: String,
     first: [u32; 3],
     opposite: [u32; 3],
@@ -182,7 +182,7 @@ pub(super) fn add_rectangle_annotation(
 
 /// Add an ellipse ROI inscribed in the physical rectangle defined by opposite slice corners.
 #[tauri::command]
-pub(super) fn add_ellipse_annotation(
+pub(crate) fn add_ellipse_annotation(
     label: String,
     first: [u32; 3],
     opposite: [u32; 3],
@@ -202,7 +202,7 @@ pub(super) fn add_ellipse_annotation(
 }
 
 #[tauri::command]
-pub(super) fn list_annotations(
+pub(crate) fn list_annotations(
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Vec<AnnotationPlacement>, String> {
     let session = session
@@ -215,7 +215,7 @@ pub(super) fn list_annotations(
 /// The request is an admission boundary, so excess visible content is reported instead of being
 /// silently truncated by a particular webview or native adapter.
 #[tauri::command]
-pub(super) fn layer_render_plan(
+pub(crate) fn layer_render_plan(
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<LayerRenderPlan, String> {
     session
@@ -229,7 +229,7 @@ pub(super) fn layer_render_plan(
 /// address.  This is the adapter hand-off: renderers receive C/T and axis addressing rather
 /// than reconstructing it from layer names or browser state.
 #[tauri::command]
-pub(super) fn local_layer_render_requests(
+pub(crate) fn local_layer_render_requests(
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<Vec<LocalLayerRenderRequest>, String> {
     session
@@ -240,7 +240,7 @@ pub(super) fn local_layer_render_requests(
 }
 
 #[tauri::command]
-pub(super) fn native_layer_admission(
+pub(crate) fn native_layer_admission(
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<NativeLayerAdmission, String> {
     let (descriptors, requests) = session
@@ -257,7 +257,7 @@ pub(super) fn native_layer_admission(
 /// Explicitly associate an existing scene image layer with the dataset the user already opened.
 /// There is no implicit fallback from a layer name to a filesystem path.
 #[tauri::command]
-pub(super) fn bind_layer_to_open_dataset(
+pub(crate) fn bind_layer_to_open_dataset(
     layer_id: u64,
     session: tauri::State<'_, Mutex<LocalSession>>,
 ) -> Result<(), String> {
@@ -271,7 +271,7 @@ pub(super) fn bind_layer_to_open_dataset(
 /// Plan a bounded XYZ chunk box for all selected and bound image-layer C pages.  The returned
 /// asset paths use the source's detected v2/v3 key encoding and coordinates retain NGFF order.
 #[tauri::command]
-pub(super) fn local_layer_chunk_plan(
+pub(crate) fn local_layer_chunk_plan(
     origin_xyz: [u64; 3],
     extent_xyz: [u32; 3],
     session: tauri::State<'_, Mutex<LocalSession>>,
@@ -291,7 +291,7 @@ pub(super) fn local_layer_chunk_plan(
 /// separate from frame rendering while adapters are being connected: the returned bytes have
 /// already passed asset-path, total-budget, and edge-aware size validation.
 #[tauri::command]
-pub(super) fn read_local_layer_chunks(
+pub(crate) fn read_local_layer_chunks(
     origin_xyz: [u64; 3],
     extent_xyz: [u32; 3],
     session: tauri::State<'_, Mutex<LocalSession>>,
@@ -316,7 +316,7 @@ pub(super) fn read_local_layer_chunks(
 /// channel page ranges and rejects gaps, overlaps, or pool overflow instead of overwriting a
 /// static page.
 #[tauri::command]
-pub(super) fn native_portable_page_admission(
+pub(crate) fn native_portable_page_admission(
     origin_xyz: [u64; 3],
     extent_xyz: [u32; 3],
     session: tauri::State<'_, Mutex<LocalSession>>,

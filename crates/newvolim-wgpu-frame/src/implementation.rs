@@ -1,9 +1,4 @@
-//! A native capability-scoped WGPU frame proof.
-//!
-//! It intentionally supports only the bounded raw Zarr v3 subset implemented by `newvolim-io`.
-//! The command assembles an authorized local, HTTPS, or S3 OME-Zarr volume, resolves every sample
-//! through the same packed static-page table selected by Stage-0, and writes opacity plus an
-//! optional OME-coloured projection.
+//! Native capability-scoped WGPU rendering implementation.
 
 use newvolim_render::{
     NativeLayerDescriptor, NativePortableCameraDrawInput, NativePortableDrawInput,
@@ -12,6 +7,79 @@ use newvolim_render::{
 };
 use newvolim_scene::{LayerId, LayerTransform};
 use std::{sync::mpsc, time::Instant};
+
+/// Maximum uncompressed uint16 volume accepted by the bounded orthogonal renderer.
+pub const MAX_ORTHOGONAL_VOLUME_BYTES: u64 = PAGE_BYTES * PAGE_COUNT as u64;
+
+/// An in-memory uint16 volume projection request.
+///
+/// Dataset access and output encoding deliberately remain outside this API.
+pub struct OrthogonalVolumeInput<'a> {
+    pub voxels: &'a [u16],
+    pub dimensions_xyz: [usize; 3],
+    pub transfer: PortableChannelTransfer,
+    pub axis: RayAxis,
+    pub ray_step: f32,
+    pub annotation_words: &'a [u32],
+    pub warm_iterations: u32,
+}
+
+/// Render an orthogonal uint16 projection without exposing page-layout or GPU-path decisions.
+pub fn render_u16_orthogonal(
+    input: OrthogonalVolumeInput<'_>,
+) -> Result<RenderedProjection, String> {
+    let OrthogonalVolumeInput {
+        voxels,
+        dimensions_xyz,
+        transfer,
+        axis,
+        ray_step,
+        annotation_words,
+        warm_iterations,
+    } = input;
+    let transfer = TransferFunction {
+        color_linear: transfer
+            .color_srgb
+            .map(|component| srgb_to_linear(f32::from(component) / 255.0)),
+        color_srgb: transfer.color_srgb,
+        window: [transfer.window_start as f32, transfer.window_end as f32],
+        opacity: transfer.opacity,
+        inverted: transfer.inverted,
+    };
+    if !transfer.window.iter().all(|value| value.is_finite()) {
+        return Err("orthogonal volume window cannot be represented as f32".into());
+    }
+    if voxels.len() <= common::PAGE_WORDS {
+        let volume = direct_volume_input(voxels, dimensions_xyz, transfer)?;
+        let [width, height] = axis.output_dimensions(dimensions_xyz);
+        let draw = NativePortableDrawInput::new(
+            volume,
+            [
+                u32::try_from(width).map_err(|_| "orthogonal width exceeds u32")?,
+                u32::try_from(height).map_err(|_| "orthogonal height exceeds u32")?,
+            ],
+            newvolim_render::PortableCameraControls::new([0, 0], 1.0)
+                .map_err(|error| error.to_string())?,
+            annotation_words.to_vec(),
+        )
+        .map_err(|error| error.to_string())?;
+        render_portable_draw(&draw, axis, ray_step, warm_iterations)
+    } else {
+        gpu::render_projection(
+            voxels,
+            dimensions_xyz,
+            ProjectionRequest {
+                axis,
+                ray_step,
+                transfer,
+                annotation_words,
+                camera_rays: None,
+                frame_extent: None,
+                warm_iterations,
+            },
+        )
+    }
+}
 
 pub(crate) mod common;
 use common::{
@@ -423,7 +491,7 @@ pub(crate) fn direct_volume_input(
             window_start: f64::from(transfer.window[0]),
             window_end: f64::from(transfer.window[1]),
             opacity: transfer.opacity,
-            inverted: false,
+            inverted: transfer.inverted,
         },
     )
     .map_err(|error| error.to_string())
@@ -433,8 +501,8 @@ pub(crate) fn direct_volume_input(
 /// raw v3 reader is deliberately three-dimensional; composing the NGFF affine here means the
 /// depth attachment stays valid for anisotropic data and for a rotated physical coordinate frame.
 pub(crate) mod gpu;
-pub use gpu::RenderedProjection;
-use gpu::{render_projection_channels, ProjectionRequest, RenderTiming};
+use gpu::{render_projection_channels, ProjectionRequest};
+pub use gpu::{RenderTiming, RenderedProjection};
 
 pub(crate) mod encoding;
 #[cfg(test)]

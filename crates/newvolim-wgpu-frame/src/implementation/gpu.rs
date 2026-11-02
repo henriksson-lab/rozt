@@ -423,42 +423,15 @@ pub struct RenderedProjection {
     pub pixels: Vec<u8>,
     pub rgba: Vec<[u8; 4]>,
     pub ray_distances: Vec<f32>,
-    pub(crate) timing: RenderTiming,
+    pub timing: RenderTiming,
 }
 
 /// Cold-path timing boundaries plus optional completed warm dispatches. The warm series reuses
 /// the device, pipeline, bind group, and uploaded pages, but deliberately omits readback.
-pub(crate) struct RenderTiming {
-    pub(crate) adapter_device_ms: f64,
-    pub(crate) setup_upload_ms: f64,
-    pub(crate) dispatch_readback_ms: f64,
-    pub(crate) warm_iterations: u32,
-    pub(crate) warm_dispatch_ms: f64,
-}
-
-impl RenderTiming {
-    /// Stable, dependency-free JSON for repeated local benchmark collection. Values are cold
-    /// phase timings in milliseconds, while frame dimensions document the exact workload.
-    pub(crate) fn as_json(&self, load_ms: f64, width: usize, height: usize) -> String {
-        format!(
-            concat!(
-                "{{\"kind\":\"newvolim-native-wgpu-frame\",",
-                "\"width\":{width},\"height\":{height},",
-                "\"loadMs\":{load_ms:.6},",
-                "\"adapterDeviceMs\":{adapter_device_ms:.6},",
-                "\"setupUploadMs\":{setup_upload_ms:.6},",
-                "\"dispatchReadbackMs\":{dispatch_readback_ms:.6},",
-                "\"warmIterations\":{warm_iterations},",
-                "\"warmDispatchMs\":{warm_dispatch_ms:.6}}}\n"
-            ),
-            width = width,
-            height = height,
-            load_ms = load_ms,
-            adapter_device_ms = self.adapter_device_ms,
-            setup_upload_ms = self.setup_upload_ms,
-            dispatch_readback_ms = self.dispatch_readback_ms,
-            warm_iterations = self.warm_iterations,
-            warm_dispatch_ms = self.warm_dispatch_ms,
-        )
-    }
+pub struct RenderTiming {
+    pub adapter_device_ms: f64,
+    pub setup_upload_ms: f64,
+    pub dispatch_readback_ms: f64,
+    pub warm_iterations: u32,
+    pub warm_dispatch_ms: f64,
 }

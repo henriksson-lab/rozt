@@ -1,10 +1,9 @@
-use crate::implementation::common::{
-    srgb_to_linear, RayAxis, TransferFunction, PAGE_BYTES, PAGE_COUNT,
-};
 use newvolim_io::{
     level_transform, read_source_array_info, read_source_dataset_metadata, DatasetReadSource,
     LocalSourcePolicy, RemoteSourcePolicy, S3SourcePolicy, SourceRegistry, MAX_REMOTE_ASSET_BYTES,
 };
+use newvolim_render::PortableChannelTransfer;
+use newvolim_wgpu_frame::{RayAxis, MAX_ORTHOGONAL_VOLUME_BYTES};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,7 +23,7 @@ pub(crate) enum SourceArgument {
 
 pub(crate) fn transfer_function(
     source: &dyn DatasetReadSource,
-) -> Result<TransferFunction, String> {
+) -> Result<PortableChannelTransfer, String> {
     let metadata = read_source_dataset_metadata(source).map_err(|error| {
         format!("could not read OME-Zarr metadata for colour transfer: {error}")
     })?;
@@ -36,7 +35,6 @@ pub(crate) fn transfer_function(
         .and_then(|channel| channel.color.as_deref())
         .and_then(parse_srgb_hex_bytes)
         .unwrap_or([0xf2, 0x28, 0x1f]);
-    let color_linear = color_srgb.map(|component| srgb_to_linear(f32::from(component) / 255.0));
     let window = channel
         .and_then(|channel| channel.window)
         .filter(|window| {
@@ -45,10 +43,10 @@ pub(crate) fn transfer_function(
         .map(|window| [window.start as f32, window.end as f32])
         .filter(|window| window[0].is_finite() && window[1].is_finite())
         .unwrap_or([0.0, 65535.0]);
-    Ok(TransferFunction {
-        color_linear,
+    Ok(PortableChannelTransfer {
         color_srgb,
-        window,
+        window_start: f64::from(window[0]),
+        window_end: f64::from(window[1]),
         opacity: 1.0,
         inverted: false,
     })
@@ -64,12 +62,6 @@ pub(super) fn parse_srgb_hex_bytes(value: &str) -> Option<[u8; 3]> {
         u8::from_str_radix(&value[4..6], 16).ok()?,
     ])
 }
-
-/// Render a validated one-to-four-page portable draw packet through the native bounded WGPU pass.
-///
-/// This is intentionally a library entry point as well as the CLI's direct-volume route: desktop
-/// and headless callers can submit the exact packet admitted by `newvolim-render`, including its
-/// annotation stream, without serializing it through a command-line-only format.
 
 pub(crate) fn physical_ray_step(
     source: &dyn DatasetReadSource,
@@ -191,7 +183,7 @@ pub(crate) fn resolve_level(
         .multiscales
         .first()
         .ok_or_else(|| "automatic level choice requires an OME-NGFF multiscale".to_owned())?;
-    let pool_bytes = PAGE_BYTES * u64::from(PAGE_COUNT);
+    let pool_bytes = MAX_ORTHOGONAL_VOLUME_BYTES;
     for dataset in &multiscale.datasets {
         let array = read_source_array_info(source, &dataset.path).map_err(|error| {
             format!(

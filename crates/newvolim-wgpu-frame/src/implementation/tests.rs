@@ -1,181 +1,12 @@
 // rust-refactor: test-only
 use super::*;
-use crate::cli::parse_arguments;
-use crate::cli_source::{
-    open_source, physical_ray_step, resolve_level, transfer_function, SourceArgument,
+use super::common::{pack_page_location, OFFSET_BITS, PAGE_WORDS};
+use newvolim_render::{
+    NativePortableSceneInput, PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind,
+    PortableCameraControls, ProjectedAnnotationVertex,
 };
-use std::path::PathBuf;
 #[test]
-fn parses_local_frame_command_and_encodes_pgm() {
-    let arguments = parse_arguments(
-        [
-            "--output",
-            "frame.pgm",
-            "--color-output",
-            "frame.ppm",
-            "--axis",
-            "x",
-            "--depth-output",
-            "depth.pfm",
-            "--timing-output",
-            "timing.json",
-            "--zarr",
-            "data.zarr",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap();
-    assert_eq!(arguments.level, "0");
-    assert_eq!(arguments.axis, RayAxis::X);
-    assert_eq!(arguments.color_output, Some(PathBuf::from("frame.ppm")));
-    assert_eq!(arguments.depth_output, Some(PathBuf::from("depth.pfm")));
-    assert_eq!(arguments.timing_output, Some(PathBuf::from("timing.json")));
-    assert_eq!(arguments.warm_iterations, 0);
-    assert!(!arguments.annotation_fixture);
-    let annotation_fixture = parse_arguments(
-        [
-            "--zarr",
-            "data.zarr",
-            "--output",
-            "annotations.pgm",
-            "--annotation-fixture",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap();
-    assert!(annotation_fixture.annotation_fixture);
-    assert!(parse_arguments(
-        [
-            "--zarr",
-            "data.zarr",
-            "--output",
-            "annotations.pgm",
-            "--annotation-fixture",
-            "--annotation-fixture",
-        ]
-        .map(str::to_owned)
-    )
-    .is_err());
-    let warmed = parse_arguments(
-        [
-            "--zarr",
-            "data.zarr",
-            "--output",
-            "warmed.pgm",
-            "--warm-iterations",
-            "3",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap();
-    assert_eq!(warmed.warm_iterations, 3);
-    assert!(parse_arguments(
-        [
-            "--zarr",
-            "data.zarr",
-            "--output",
-            "bad-warm.pgm",
-            "--warm-iterations",
-            "0",
-        ]
-        .map(str::to_owned)
-    )
-    .is_err());
-    assert_eq!(
-        arguments.source,
-        SourceArgument::Local(PathBuf::from("data.zarr"))
-    );
-    let automatic = parse_arguments(
-        [
-            "--zarr",
-            "data.zarr",
-            "--level",
-            "auto",
-            "--output",
-            "automatic.pgm",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap();
-    assert_eq!(automatic.level, "auto");
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-data/cells3d-anisotropic.ome.zarr");
-    let fixture_source = open_source(&SourceArgument::Local(fixture)).unwrap();
-    assert_eq!(resolve_level(&fixture_source, "auto").unwrap(), "0");
-    assert_eq!(resolve_level(&fixture_source, "1").unwrap(), "1");
-    assert_eq!(
-        physical_ray_step(&fixture_source, "0", RayAxis::Z).unwrap(),
-        0.29
-    );
-    assert_eq!(
-        physical_ray_step(&fixture_source, "0", RayAxis::Y).unwrap(),
-        0.26
-    );
-    assert_eq!(
-        physical_ray_step(&fixture_source, "0", RayAxis::X).unwrap(),
-        0.26
-    );
-    let s3 = parse_arguments(
-        [
-            "--s3-bucket",
-            "microscopy-data",
-            "--s3-prefix",
-            "study/cells3d",
-            "--s3-profile",
-            "newvolim-readonly",
-            "--s3-region",
-            "eu-north-1",
-            "--output",
-            "s3.pgm",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap();
-    assert_eq!(
-        s3.source,
-        SourceArgument::S3 {
-            bucket: "microscopy-data".into(),
-            prefix: "study/cells3d".into(),
-            profile: "newvolim-readonly".into(),
-            region: Some("eu-north-1".into()),
-        }
-    );
-    assert!(parse_arguments(
-        ["--s3-bucket", "microscopy-data", "--output", "s3.pgm"].map(str::to_owned)
-    )
-    .is_err());
-    let remote = parse_arguments(
-        [
-            "--https-root",
-            "https://example.org/store/",
-            "--allow-host",
-            "example.org",
-            "--output",
-            "remote.pgm",
-        ]
-        .map(str::to_owned),
-    )
-    .unwrap();
-    assert_eq!(
-        remote.source,
-        SourceArgument::Https {
-            root: "https://example.org/store/".into(),
-            allowed_hosts: vec!["example.org".into()],
-        }
-    );
-    assert!(open_https_source("https://example.org/store/", &["example.org".into()]).is_ok());
-    assert!(open_https_source("https://other.example/store/", &["example.org".into()]).is_err());
-    assert!(parse_arguments(
-        [
-            "--https-root",
-            "https://example.org/store/",
-            "--output",
-            "remote.pgm"
-        ]
-        .map(str::to_owned)
-    )
-    .is_err());
-    assert!(parse_arguments(["--zarr", "data.zarr"].map(str::to_owned)).is_err());
+fn renderer_encodings_and_layout_invariants_hold() {
     assert_eq!(RayAxis::Y.output_dimensions([128, 64, 32]), [128, 32]);
     assert_eq!(pack_page_location(PAGE_WORDS - 1), (1 << OFFSET_BITS) - 1);
     assert_eq!(pack_page_location(PAGE_WORDS), 1 << OFFSET_BITS);
@@ -205,9 +36,6 @@ fn parses_local_frame_command_and_encodes_pgm() {
         .map(|bytes| f32::from_le_bytes(*bytes))
         .collect::<Vec<_>>();
     assert_eq!(values, vec![3.0, f32::INFINITY, 1.0, 2.0]);
-    assert_eq!(parse_srgb_hex_bytes("FF3355"), Some([255, 51, 85]));
-    assert_eq!(parse_srgb_hex_bytes("bad"), None);
-    assert_eq!(fixture_annotation_words(128, 64).len(), 26);
     assert_eq!(unpack_f16_pair(0x3c00_0000), [0.0, 1.0]);
     assert_eq!(unpack_f16_pair(0x3c00_3c00), [1.0, 1.0]);
     assert!(half_to_f32(0x7c00).is_infinite());
@@ -221,19 +49,9 @@ fn parses_local_frame_command_and_encodes_pgm() {
             warm_iterations: 3,
             warm_dispatch_ms: 6.0,
         }
-        .as_json(1.5, 128, 64),
-        concat!(
-            "{\"kind\":\"newvolim-native-wgpu-frame\",",
-            "\"width\":128,\"height\":64,\"loadMs\":1.500000,",
-            "\"adapterDeviceMs\":2.500000,\"setupUploadMs\":3.250000,",
-            "\"dispatchReadbackMs\":4.000000,\"warmIterations\":3,",
-            "\"warmDispatchMs\":6.000000}\n"
-        )
+        .warm_dispatch_ms,
+        6.0
     );
-    let transfer = transfer_function(&fixture_source).unwrap();
-    assert_eq!(transfer.window, [0.0, 65535.0]);
-    assert_eq!(transfer.color_srgb, [255, 51, 85]);
-    assert_eq!(transfer.color_linear, [1.0, 0.033_104_762, 0.090_841_73]);
 }
 
 #[test]
