@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 use newvolim_protocol::{FeatureManifest, LabelSummary};
 use ngff_label_map::IdentityResolver;
 
+use crate::features::label_map_adapter::{domain_to_wire, generation_to_wire, metadata_to_wire};
 use crate::features::{model::MeasurementTable, segmentation_summary::segmentation_summaries};
 use crate::session_store::DatasetRevisionReader;
 
@@ -58,7 +59,8 @@ impl FeatureManifestReader {
                         .graph()
                         .generation(&path, |relation| resolver.relation_revision(relation))
                         .map_err(|error| error.to_string())?;
-                    identity_generations.insert(domain.clone(), generation);
+                    identity_generations
+                        .insert(domain_to_wire(domain), generation_to_wire(generation));
                 }
                 Ok(LabelSummary {
                     name: label.name.clone(),
@@ -69,7 +71,7 @@ impl FeatureManifestReader {
                     timepoints: label.timepoints,
                     has_segment_map: label.segment_map.is_some(),
                     has_region_graph: label.region_graph.is_some(),
-                    identity_graph: Some(metadata.clone()),
+                    identity_graph: Some(metadata_to_wire(metadata)),
                     identity_generations,
                 })
             })

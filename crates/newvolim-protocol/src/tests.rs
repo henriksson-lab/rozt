@@ -328,6 +328,11 @@ fn label_cache_fields_are_declared_contract_members() {
 
 #[test]
 fn identity_mutations_are_one_shared_strict_camel_case_contract() {
+    assert_eq!(
+        std::any::type_name::<label_map::DomainId>(),
+        "newvolim_protocol::labels::map_wire::DomainId",
+        "Cargo features must not substitute an implementation type for the wire DTO",
+    );
     let entity = label_map::EntityKey {
         domain: label_map::DomainId::new("cells.detections").unwrap(),
         id: label_map::ScopedId::at_time(3, 42),

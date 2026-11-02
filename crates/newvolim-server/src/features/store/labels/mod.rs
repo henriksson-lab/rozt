@@ -21,6 +21,7 @@ use crate::features::discovery::hashed_domain_color;
 use crate::features::discovery::{
     decode_ids, hashed_color, open_staged_label, read_label_plane_region,
 };
+use crate::features::label_map_adapter::entity_to_wire;
 use crate::features::model::LabelLayer;
 #[cfg(test)]
 use crate::features::model::{ObjectTable, ReviewDisk};
@@ -905,9 +906,12 @@ impl LabelFeatures {
             fragment: (metadata.stored_domain != metadata.default_display_domain)
                 .then_some(fragment),
             segment_map_revision,
-            stored_entity,
-            display_entity,
-            related_entities,
+            stored_entity: stored_entity.map(entity_to_wire),
+            display_entity: display_entity.map(entity_to_wire),
+            related_entities: related_entities
+                .into_iter()
+                .map(|(role, entity)| (role, entity_to_wire(entity)))
+                .collect(),
             name: atlas.and_then(|v| v.name.clone()),
             acronym: atlas.and_then(|v| v.acronym.clone()),
         })

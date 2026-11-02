@@ -5,10 +5,6 @@ edition = "2021"
 license = "MPL-2.0"
 description = "Acyclic shared HTTP route contracts for ROZT"
 
-[features]
-default = ["label-map-types"]
-label-map-types = ["newvolim-protocol/label-map-types"]
-
 [dependencies]
 newvolim-protocol = { path = "../newvolim-protocol", default-features = false }
 newvolim-scene = { path = "../newvolim-scene" }

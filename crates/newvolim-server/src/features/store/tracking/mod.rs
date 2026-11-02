@@ -19,6 +19,7 @@ use ngff_label_map::{ScopedId, TrackingIdentityState};
 use self::state::TrackingFeatureStore;
 use super::{catalog::FeatureCatalog, labels::LabelFeatures, query_store::ObjectQueryStore};
 use crate::features::{
+    label_map_adapter::{tracking_edit_to_wire, tracking_operation_to_engine},
     model::{ColumnValues, DatasetFeatures, ObjectTable},
     operations::{decimation_key, decimation_threshold, logical_review_flags, splitmix64},
     review::ReviewFeatures,
@@ -219,7 +220,10 @@ impl TrackingFeatures {
         };
         let transaction_id = request.transaction_id;
         let mut edit = state
-            .apply(request.expected_revision, request.operation)
+            .apply(
+                request.expected_revision,
+                tracking_operation_to_engine(request.operation),
+            )
             .map_err(|error| error.to_string())?;
         edit.transaction_id = transaction_id;
         let mut effective_tracking = set.as_ref().clone();
@@ -244,7 +248,7 @@ impl TrackingFeatures {
         self.invalidate_dataset(root)?;
         Ok(TrackingEditResponse {
             revision: state.revision,
-            edit,
+            edit: tracking_edit_to_wire(edit),
         })
     }
 }

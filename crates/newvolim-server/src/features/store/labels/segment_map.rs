@@ -37,11 +37,12 @@ use ngff_label_map::{
 };
 
 use super::{identity_segment_maps::current, proofreading_context::ProofreadingContext};
+use crate::features::label_map_adapter::{edit_op_to_wire, entity_to_engine};
 
 fn segment_map_edit(record: &EditRecord) -> SegmentMapEdit {
     SegmentMapEdit {
         revision: record.revision,
-        op: record.op,
+        op: edit_op_to_wire(record.op),
         segments: record.segments.clone(),
         moved_fragments: record.moves.len(),
         undoes: record.undoes,
@@ -138,7 +139,13 @@ impl SegmentMapFeatures {
                     .iter()
                     .find(|relation| relation.kind == ngff_label_map::RelationKind::Partition)
                     .map_or(&metadata.default_display_domain, |relation| &relation.to);
-                self.resolve_paint_entity(root, &label, entity, target_domain, request.timepoint)?
+                self.resolve_paint_entity(
+                    root,
+                    &label,
+                    &entity_to_engine(entity.clone()),
+                    target_domain,
+                    request.timepoint,
+                )?
             }
         };
         if matches!(request.target, LabelPaintTarget::PickAtStart)
@@ -301,7 +308,7 @@ impl SegmentMapFeatures {
                 self.resolve_paint_entity(
                     root,
                     label,
-                    entity,
+                    &entity_to_engine(entity.clone()),
                     &metadata.stored_domain,
                     request.timepoint,
                 )?
@@ -623,9 +630,9 @@ impl SegmentMapFeatures {
             edit: SegmentMapEdit {
                 revision,
                 op: if redo {
-                    ngff_label_map::EditOp::Redo
+                    newvolim_protocol::label_map::EditOp::Redo
                 } else {
-                    ngff_label_map::EditOp::Undo
+                    newvolim_protocol::label_map::EditOp::Undo
                 },
                 segments: Vec::new(),
                 moved_fragments: changed,

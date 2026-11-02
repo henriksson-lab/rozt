@@ -5411,7 +5411,6 @@ dependencies = [
 name = "newvolim-protocol"
 version = "0.1.0"
 dependencies = [
- "ngff-label-map",
  "rmp-serde",
  "schemars 1.2.2",
  "serde",

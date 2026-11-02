@@ -258,36 +258,23 @@ pub(super) fn SamObjectControls() -> impl IntoView {
     }
 }
 
-#[cfg(feature = "ui-label-identities")]
 fn label_color_domains(
     metadata: Option<&crate::label_map_compat::IdentityGraphMetadata>,
 ) -> Vec<(crate::label_map_compat::DomainId, String)> {
     metadata
-        .and_then(|metadata| {
-            crate::label_map_compat::IdentityGraph::new(metadata.clone())
-                .ok()
-                .map(|graph| (metadata, graph))
-        })
-        .map(|(metadata, graph)| {
+        .map(|metadata| {
             metadata
                 .domains
                 .iter()
                 .filter(|(domain, descriptor)| {
                     descriptor.role != "fragment"
                         && domain != &&metadata.default_display_domain
-                        && graph.path(&metadata.default_display_domain, domain).is_ok()
+                        && crate::label_map_compat::has_path(metadata, domain)
                 })
                 .map(|(domain, descriptor)| (domain.clone(), descriptor.role.clone()))
                 .collect()
         })
         .unwrap_or_default()
-}
-
-#[cfg(not(feature = "ui-label-identities"))]
-fn label_color_domains(
-    _: Option<&crate::label_map_compat::IdentityGraphMetadata>,
-) -> Vec<(crate::label_map_compat::DomainId, String)> {
-    Vec::new()
 }
 
 #[component]

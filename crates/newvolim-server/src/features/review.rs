@@ -15,6 +15,7 @@ use std::{
 
 use super::store::{catalog::FeatureCatalog, review_gate_store::ReviewGateStore};
 use super::{
+    label_map_adapter::{domain_to_wire, entity_to_engine, generation_to_wire},
     model::{ColumnValues, DatasetFeatures, ObjectTable, ReviewDisk, ReviewFlags},
     operations::{
         logical_review_flags, normalize_review_overlay, point_in_polygon, rebuild_review_bitsets,
@@ -168,12 +169,12 @@ impl ReviewFeatures {
             recently_deleted,
             can_undo: false,
             total_known: false,
-            domain: review.domain.clone().or_else(|| {
+            domain: review.domain.as_ref().map(domain_to_wire).or_else(|| {
                 data.labels
                     .iter()
                     .find(|label| label.name == name)
                     .and_then(|label| label.identity_graph.as_ref())
-                    .map(|graph| graph.metadata().default_display_domain.clone())
+                    .map(|graph| domain_to_wire(&graph.metadata().default_display_domain))
             }),
         })
     }
@@ -241,6 +242,7 @@ impl ReviewFeatures {
                 .entities
                 .into_iter()
                 .map(|entity| {
+                    let entity = entity_to_engine(entity);
                     if entity.domain != domain {
                         return Err(format!(
                             "review entity domain {} does not match {}",
@@ -603,10 +605,12 @@ impl ReviewFeatures {
             recently_deleted,
             can_undo: review.undo_states.is_some(),
             total_known: true,
-            domain: review
-                .domain
-                .clone()
-                .or_else(|| table.ids.as_ref().map(|_| table.identity_domain())),
+            domain: review.domain.as_ref().map(domain_to_wire).or_else(|| {
+                table
+                    .ids
+                    .as_ref()
+                    .map(|_| domain_to_wire(&table.identity_domain()))
+            }),
         })
     }
 
@@ -631,6 +635,7 @@ impl ReviewFeatures {
                 .entities
                 .into_iter()
                 .map(|entity| {
+                    let entity = entity_to_engine(entity);
                     if entity.domain != domain {
                         return Err(format!(
                             "review entity domain {} does not match {}",
@@ -968,8 +973,8 @@ impl ReviewFeatures {
             review_revision: review.revision,
             expires_in_seconds,
             population: TypedPopulation {
-                domain: table.identity_domain(),
-                generation: table.population_generation(review.revision),
+                domain: domain_to_wire(&table.identity_domain()),
+                generation: generation_to_wire(table.population_generation(review.revision)),
                 count: matching,
                 token,
             },

@@ -280,7 +280,10 @@ impl ObjectTable {
             count: self.positions.len(),
             has_z: self.has_z,
             identity_column: self.identity_column.clone(),
-            identity_domain: self.ids.as_ref().map(|_| self.identity_domain()),
+            identity_domain: self
+                .ids
+                .as_ref()
+                .map(|_| super::label_map_adapter::domain_to_wire(&self.identity_domain())),
             time_column: self.times.as_ref().and(self.time_column.clone()),
             timepoints: self
                 .times

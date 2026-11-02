@@ -12,6 +12,7 @@ use ngff_label_map::{EntityKey, IdScope, IdentityResolver, ScopedId};
 
 use crate::features::{
     discovery::{hashed_color, hashed_domain_color},
+    label_map_adapter::{domain_to_engine, entity_to_engine, generation_to_engine},
     model::{DatasetFeatures, ObjectTable},
     object_io::trail_event_color,
     operations::{decimation_key, decimation_threshold, object_measurement_color},
@@ -185,7 +186,8 @@ impl OverlayFeatures {
         };
         let metadata = resolver.graph().metadata();
         let display_domain = &metadata.default_display_domain;
-        let color_domain = request.color_domain.as_ref().unwrap_or(display_domain);
+        let requested_color_domain = request.color_domain.as_ref().map(domain_to_engine);
+        let color_domain = requested_color_domain.as_ref().unwrap_or(display_domain);
         resolver
             .graph()
             .path(display_domain, color_domain)
@@ -198,13 +200,17 @@ impl OverlayFeatures {
             if selection.id == 0 && selection.entity.is_none() {
                 continue;
             }
-            let target = selection.entity.clone().unwrap_or_else(|| EntityKey {
-                domain: metadata.default_display_domain.clone(),
-                id: match metadata.domains[&metadata.default_display_domain].scope {
-                    IdScope::Dataset => ScopedId::dataset(selection.id),
-                    IdScope::Timepoint => ScopedId::at_time(request.t, selection.id),
-                },
-            });
+            let target = selection
+                .entity
+                .clone()
+                .map(entity_to_engine)
+                .unwrap_or_else(|| EntityKey {
+                    domain: metadata.default_display_domain.clone(),
+                    id: match metadata.domains[&metadata.default_display_domain].scope {
+                        IdScope::Dataset => ScopedId::dataset(selection.id),
+                        IdScope::Timepoint => ScopedId::at_time(request.t, selection.id),
+                    },
+                });
             let surface_color = if let Some(color) = selection.color {
                 color
             } else {
@@ -237,7 +243,7 @@ impl OverlayFeatures {
                 .members(target, &metadata.stored_domain)
                 .map_err(|error| error.to_string())?;
             if let Some(expected) = &selection.identity_generation {
-                if expected != &members.generation {
+                if generation_to_engine(expected) != members.generation {
                     return Err(format!(
                         "selected label identity generation changed: supplied {}, current {}",
                         serde_json::to_string(expected).unwrap_or_default(),

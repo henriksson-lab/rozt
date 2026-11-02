@@ -13,6 +13,7 @@ use ngff_label_map::ScopedId;
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 
 mod dense_label_edits;
+mod label_map_adapter;
 mod label_metadata;
 mod measured_features;
 mod overlay_loader;

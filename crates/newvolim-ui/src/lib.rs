@@ -20,14 +20,36 @@ pub mod job_projection;
 pub mod label_presentation;
 #[cfg(target_arch = "wasm32")]
 mod label_map_compat {
-    #[cfg(not(feature = "ui-label-identities"))]
     pub(crate) use newvolim_protocol::label_map::{
         DomainId, EntityKey, Generation, IdScope, IdentityGraphMetadata, ScopedId,
     };
+
     #[cfg(feature = "ui-label-identities")]
-    pub(crate) use ngff_label_map_impl::{
-        DomainId, EntityKey, Generation, IdScope, IdentityGraph, IdentityGraphMetadata, ScopedId,
-    };
+    pub(crate) fn has_path(metadata: &IdentityGraphMetadata, target: &DomainId) -> bool {
+        use ngff_label_map_impl::IdentityGraph;
+
+        // This adapter is intentionally local to the algorithm boundary. UI state and every API
+        // contract continue to use protocol-owned DTOs regardless of the selected feature set.
+        let Ok(value) = serde_json::to_value(metadata) else {
+            return false;
+        };
+        let Ok(engine_metadata) = serde_json::from_value(value) else {
+            return false;
+        };
+        let Ok(graph) = IdentityGraph::new(engine_metadata) else {
+            return false;
+        };
+        let Ok(target) = ngff_label_map_impl::DomainId::new(target.as_str()) else {
+            return false;
+        };
+        let source = graph.metadata().default_display_domain.clone();
+        graph.path(&source, &target).is_ok()
+    }
+
+    #[cfg(not(feature = "ui-label-identities"))]
+    pub(crate) fn has_path(_: &IdentityGraphMetadata, _: &DomainId) -> bool {
+        false
+    }
 }
 pub mod label_identity;
 pub mod lifecycle;
