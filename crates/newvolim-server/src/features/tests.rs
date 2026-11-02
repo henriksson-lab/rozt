@@ -1591,9 +1591,9 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
     let polygon = GateDefinition {
         all: vec![GateClause::Polygon {
             polygon: PolygonGate {
-                x: "id".into(),
+                x: "score".into(),
                 y: "score".into(),
-                vertices: vec![[7.5, 0.4], [9.5, 0.4], [9.5, 1.0], [7.5, 1.0]],
+                vertices: vec![[0.4, 0.4], [1.0, 0.4], [1.0, 1.0], [0.4, 1.0]],
             },
         }],
     };
@@ -1604,7 +1604,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
             "cells",
             GatePlotRequest {
                 kind: GatePlotKind::Scatter,
-                x: "id".into(),
+                x: "score".into(),
                 y: Some("score".into()),
                 color: None,
                 x_range: None,
@@ -1624,6 +1624,38 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
             .sum::<usize>(),
         3
     );
+
+    for identity_gate in [
+        GateDefinition {
+            all: vec![GateClause::Range {
+                range: RangeGate {
+                    column: "id".into(),
+                    min: 0.0,
+                    max: 10.0,
+                },
+            }],
+        },
+        GateDefinition {
+            all: vec![GateClause::Polygon {
+                polygon: PolygonGate {
+                    x: "id".into(),
+                    y: "score".into(),
+                    vertices: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 1.0]],
+                },
+            }],
+        },
+    ] {
+        assert!(store
+            .reviews()
+            .evaluate_gate(
+                root.path(),
+                "cells",
+                GateEvaluateRequest {
+                    gate: identity_gate,
+                },
+            )
+            .is_err());
+    }
 
     let evaluated = store
         .reviews()
@@ -1718,6 +1750,29 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         )
         .unwrap_err()
         .contains("revision conflict"));
+}
+
+#[test]
+fn tracking_gates_reject_the_detection_identity_column() {
+    let root = timed_fixture();
+    let store = FeatureStore::default();
+    let result = store.reviews().evaluate_gate(
+        root.path(),
+        "detections",
+        GateEvaluateRequest {
+            gate: GateDefinition {
+                all: vec![GateClause::Track {
+                    track: newvolim_protocol::TrackGate {
+                        column: "detection_id".into(),
+                        stat: newvolim_protocol::TrackStat::Mean,
+                        min: 0.0,
+                        max: 1_000.0,
+                    },
+                }],
+            },
+        },
+    );
+    assert!(result.is_err_and(|message| message.contains("identity column")));
 }
 
 #[test]

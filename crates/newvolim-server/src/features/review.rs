@@ -715,6 +715,16 @@ impl ReviewFeatures {
             .ok_or_else(|| format!("gate column {name} is not numeric"))
     }
 
+    fn gateable_numeric_column<'a>(
+        table: &'a ObjectTable,
+        name: &str,
+    ) -> Result<&'a [f64], String> {
+        if table.identity_column.as_deref() == Some(name) {
+            return Err(format!("identity column {name} is not gateable"));
+        }
+        Self::numeric_column(table, name)
+    }
+
     pub(super) fn gate_mask(
         table: &ObjectTable,
         gate: &GateDefinition,
@@ -731,18 +741,13 @@ impl ReviewFeatures {
             }),
             RangeOrder::Normalize,
             |name| {
-                if table.identity_column.as_deref() == Some(name) {
-                    return Err(format!("identity column {name} is not gateable"));
-                }
-                let (index, (_, values)) = table
+                let values = Self::gateable_numeric_column(table, name)?;
+                let (index, _) = table
                     .columns
                     .iter()
                     .enumerate()
                     .find(|(_, (column, _))| column == name)
                     .ok_or_else(|| format!("unknown gate column {name}"))?;
-                let values = values
-                    .as_numbers()
-                    .ok_or_else(|| format!("gate column {name} is not numeric"))?;
                 if values.len() != table.positions.len() {
                     return Err(format!(
                         "gate column {name} has {} rows but the object table has {}",
@@ -766,8 +771,8 @@ impl ReviewFeatures {
                     if polygon.vertices.len() < 3 {
                         return Err("polygon gate needs at least three vertices".into());
                     }
-                    let xs = Self::numeric_column(table, &polygon.x)?;
-                    let ys = Self::numeric_column(table, &polygon.y)?;
+                    let xs = Self::gateable_numeric_column(table, &polygon.x)?;
+                    let ys = Self::gateable_numeric_column(table, &polygon.y)?;
                     let [min_x, max_x, min_y, max_y] = polygon.vertices.iter().fold(
                         [
                             f64::INFINITY,
@@ -790,15 +795,15 @@ impl ReviewFeatures {
                     }
                 }
                 GateClause::Track { track } => {
+                    let values = if track.stat == newvolim_protocol::TrackStat::Length {
+                        vec![0.0; table.positions.len()]
+                    } else {
+                        Self::gateable_numeric_column(table, &track.column)?.to_vec()
+                    };
                     let set = table
                         .tracking
                         .as_ref()
                         .ok_or("a track gate needs a detections table with tracking")?;
-                    let values = if track.stat == newvolim_protocol::TrackStat::Length {
-                        vec![0.0; table.positions.len()]
-                    } else {
-                        Self::numeric_column(table, &track.column)?.to_vec()
-                    };
                     let per_row = set.track_statistic(&values, track.stat);
                     let lo = track.min.min(track.max);
                     let hi = track.min.max(track.max);
