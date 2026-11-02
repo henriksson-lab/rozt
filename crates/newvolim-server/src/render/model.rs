@@ -123,14 +123,6 @@ pub(crate) struct PreparedScientificScene {
     pub(crate) markers: Arc<MarkerSet>,
 }
 
-#[derive(Clone)]
-pub(crate) struct InstalledVolumeScene {
-    pub(crate) scene: newvolim_protocol::VolumeScene,
-    /// Only successful preparation is memoized. Transient IO/GPU failures leave this cell empty
-    /// so the next camera request can recover without reinstalling an otherwise valid scene.
-    pub(crate) prepared: Arc<std::sync::OnceLock<PreparedScientificScene>>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VolumeRenderWork {
     Present(VolumeRenderIntent),
