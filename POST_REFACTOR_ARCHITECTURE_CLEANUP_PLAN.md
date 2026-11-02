@@ -112,7 +112,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       keep only the Leptos presentation under the sidebar/view owner.
 - [ ] Extract a composable base orthogonal/analysis slice pane with shared viewport, gestures, raw
       surface, scale bar and ordered overlay/tool adapters without losing shared caches.
-- [ ] Make job forms registered adapters owning capability ID, definitions, initialization,
+- [x] Make job forms registered adapters owning capability ID, definitions, initialization,
       validation and typed submission instead of branches in one component.
 - [ ] Further reduce `Session`/lifecycle catch-alls into connection/authentication, activation,
       navigation and feature-effect coordinators while keeping Session as composition root.
