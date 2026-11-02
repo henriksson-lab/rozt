@@ -9,7 +9,9 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 
 use crate::auth_store::Identity;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::jobs::application::context::JobApplicationContext;
+use crate::jobs::application::context::{
+    JobControlContext, JobPreviewContext, JobResolutionContext,
+};
 use crate::jobs::application::operations::{
     clear_completed_jobs as clear_completed, clear_job as clear_one, label_preview_plane_tile,
     label_preview_summary, label_preview_xy_tile, mutate_job, retry_job as retry, JobMutation,
@@ -27,7 +29,7 @@ fn operation_error_to_api(error: OperationsError) -> CanonicalApiError {
 }
 
 async fn mutation(
-    state: JobApplicationContext,
+    state: JobControlContext,
     identity: Identity,
     id: String,
     mutation: JobMutation,
@@ -41,7 +43,7 @@ async fn mutation(
 macro_rules! mutation_route {
     ($name:ident, $mutation:expr) => {
         pub(crate) async fn $name(
-            State(state): State<JobApplicationContext>,
+            State(state): State<JobControlContext>,
             Extension(identity): Extension<Identity>,
             AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
         ) -> Result<Json<JobSummary>, CanonicalApiError> {
@@ -58,7 +60,7 @@ mutation_route!(reject_job_review, JobMutation::RejectReview);
 mutation_route!(retry_job_cleanup, JobMutation::RetryCleanup);
 
 pub(crate) async fn job_label_preview(
-    State(state): State<JobApplicationContext>,
+    State(state): State<JobPreviewContext>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobLabelPreviewSummary>, CanonicalApiError> {
     label_preview_summary(&state, path.id)
@@ -80,7 +82,7 @@ fn png_response<R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>>(
 }
 
 pub(crate) async fn job_label_preview_tile(
-    State(state): State<JobApplicationContext>,
+    State(state): State<JobPreviewContext>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPreviewTilePath>,
     Query(query): Query<LabelTileQuery>,
 ) -> Result<BinaryRouteResponse<endpoints::JobsPreviewTile>, CanonicalApiError> {
@@ -91,7 +93,7 @@ pub(crate) async fn job_label_preview_tile(
 }
 
 pub(crate) async fn job_label_preview_plane_tile(
-    State(state): State<JobApplicationContext>,
+    State(state): State<JobPreviewContext>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPreviewPlaneTilePath>,
     Query(query): Query<LabelTileQuery>,
 ) -> Result<BinaryRouteResponse<endpoints::JobsPreviewPlaneTile>, CanonicalApiError> {
@@ -117,7 +119,7 @@ pub(crate) async fn job_label_preview_plane_tile(
 }
 
 pub(crate) async fn retry_job(
-    State(state): State<JobApplicationContext>,
+    State(state): State<JobResolutionContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {
@@ -128,7 +130,7 @@ pub(crate) async fn retry_job(
 }
 
 pub(crate) async fn clear_job(
-    State(state): State<JobApplicationContext>,
+    State(state): State<JobControlContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
@@ -139,7 +141,7 @@ pub(crate) async fn clear_job(
 }
 
 pub(crate) async fn clear_completed_jobs(
-    State(state): State<JobApplicationContext>,
+    State(state): State<JobControlContext>,
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<Vec<String>>, CanonicalApiError> {
     clear_completed(&state, identity.0)

@@ -4,7 +4,9 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 
 use crate::dataset::imaging::XY_TILE_EDGE;
 use crate::jobs::admission::service::resolve_submission;
-use crate::jobs::application::context::JobApplicationContext;
+use crate::jobs::application::context::{
+    JobControlContext, JobPreviewContext, JobResolutionContext,
+};
 use crate::server_services::{bounded_storage, scoped_blocking};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +55,7 @@ impl JobMutation {
 }
 
 pub(crate) async fn mutate_job(
-    state: &JobApplicationContext,
+    state: &JobControlContext,
     actor: String,
     id: String,
     mutation: JobMutation,
@@ -108,7 +110,7 @@ pub(crate) async fn mutate_job(
 }
 
 pub(crate) async fn label_preview_summary(
-    state: &JobApplicationContext,
+    state: &JobPreviewContext,
     id: String,
 ) -> Result<JobLabelPreviewSummary, OperationsError> {
     let (staging, input_dataset) =
@@ -141,7 +143,7 @@ pub(crate) async fn label_preview_summary(
 }
 
 pub(crate) async fn label_preview_xy_tile(
-    state: &JobApplicationContext,
+    state: &JobPreviewContext,
     id: String,
     level: usize,
     tile_x: u32,
@@ -176,7 +178,7 @@ pub(crate) async fn label_preview_xy_tile(
 }
 
 pub(crate) async fn label_preview_plane_tile(
-    state: &JobApplicationContext,
+    state: &JobPreviewContext,
     id: String,
     plane: OrthogonalPlane,
     level: usize,
@@ -214,7 +216,7 @@ pub(crate) async fn label_preview_plane_tile(
 }
 
 pub(crate) async fn retry_job(
-    state: JobApplicationContext,
+    state: JobResolutionContext,
     actor: String,
     id: String,
 ) -> Result<JobSummary, OperationsError> {
@@ -255,7 +257,7 @@ pub(crate) async fn retry_job(
 }
 
 pub(crate) async fn clear_job(
-    state: &JobApplicationContext,
+    state: &JobControlContext,
     actor: String,
     id: String,
 ) -> Result<(), OperationsError> {
@@ -281,7 +283,7 @@ pub(crate) async fn clear_job(
 }
 
 pub(crate) async fn clear_completed_jobs(
-    state: &JobApplicationContext,
+    state: &JobControlContext,
     actor: String,
 ) -> Result<Vec<String>, OperationsError> {
     let coordinator =

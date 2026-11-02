@@ -7,16 +7,15 @@ use axum::{
 use newvolim_protocol::{UploadCreateRequest, UploadSessionSummary};
 
 use crate::{
-    auth_store::Identity, http::error::CanonicalApiError,
-    jobs::application::context::JobApplicationContext, server_services::bounded_storage,
+    auth_store::Identity, http::error::CanonicalApiError, server_services::bounded_storage,
+    upload_store::UploadStore,
 };
 
 pub(crate) async fn create_upload(
-    State(state): State<JobApplicationContext>,
+    State(uploads): State<UploadStore>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<UploadCreateRequest>,
 ) -> Result<(StatusCode, Json<UploadSessionSummary>), CanonicalApiError> {
-    let uploads = state.uploads.clone();
     let owner = identity.0;
     bounded_storage(move || uploads.create(&owner, request))
         .await
@@ -26,12 +25,11 @@ pub(crate) async fn create_upload(
 }
 
 pub(crate) async fn get_upload(
-    State(state): State<JobApplicationContext>,
+    State(uploads): State<UploadStore>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     let id = path.id;
-    let uploads = state.uploads.clone();
     let owner = identity.0;
     bounded_storage(move || uploads.status(&id, &owner))
         .await
@@ -41,14 +39,13 @@ pub(crate) async fn get_upload(
 }
 
 pub(crate) async fn append_upload(
-    State(state): State<JobApplicationContext>,
+    State(uploads): State<UploadStore>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadChunkPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::UploadOffsetQuery>,
     bytes: Bytes,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::UploadChunkPath { id, index } = path;
-    let uploads = state.uploads.clone();
     let owner = identity.0;
     bounded_storage(move || uploads.append(&id, &owner, index, query.offset, &bytes))
         .await
@@ -58,12 +55,11 @@ pub(crate) async fn append_upload(
 }
 
 pub(crate) async fn complete_upload(
-    State(state): State<JobApplicationContext>,
+    State(uploads): State<UploadStore>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     let id = path.id;
-    let uploads = state.uploads.clone();
     let owner = identity.0;
     bounded_storage(move || uploads.complete(&id, &owner))
         .await
@@ -73,12 +69,11 @@ pub(crate) async fn complete_upload(
 }
 
 pub(crate) async fn delete_upload(
-    State(state): State<JobApplicationContext>,
+    State(uploads): State<UploadStore>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
     let id = path.id;
-    let uploads = state.uploads.clone();
     let owner = identity.0;
     bounded_storage(move || uploads.remove(&id, &owner))
         .await

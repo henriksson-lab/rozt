@@ -2,18 +2,55 @@
 
 use axum::extract::FromRef;
 
-use crate::{app_state::AppState, jobs::application::context::JobApplicationContext};
+use crate::{
+    app_state::AppState,
+    jobs::{
+        application::context::{JobControlContext, JobPreviewContext, JobResolutionContext},
+        store::owner::JobStore,
+    },
+    upload_store::UploadStore,
+};
 
-impl FromRef<AppState> for JobApplicationContext {
+impl FromRef<AppState> for JobStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.jobs.clone()
+    }
+}
+
+impl FromRef<AppState> for UploadStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.uploads.clone()
+    }
+}
+
+impl FromRef<AppState> for JobControlContext {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            jobs: state.jobs.clone(),
+            auth: state.auth.clone(),
+        }
+    }
+}
+
+impl FromRef<AppState> for JobPreviewContext {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            jobs: state.jobs.clone(),
+            features: state.features.clone(),
+        }
+    }
+}
+
+impl FromRef<AppState> for JobResolutionContext {
     fn from_ref(state: &AppState) -> Self {
         Self {
             catalog: state.catalog.clone(),
             catalog_scan: state.catalog_scan.clone(),
             registry_config: state.registry_config.clone(),
             sessions: state.sessions.clone(),
+            uploads: state.uploads.clone(),
             features: state.features.clone(),
             jobs: state.jobs.clone(),
-            uploads: state.uploads.clone(),
             auth: state.auth.clone(),
             annotations: state.annotations.clone(),
             annotation_snapshots: state.annotation_snapshots.clone(),

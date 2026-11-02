@@ -8,41 +8,36 @@ use axum::{
 use newvolim_protocol::{JobOutputRootSummary, JobSummary};
 
 use crate::http::error::{canonical_internal, CanonicalApiError};
-use crate::jobs::application::context::JobApplicationContext;
 use crate::jobs::store::owner::JobStore;
 use newvolim_api_contracts::endpoints;
 
 pub(crate) async fn job_output_roots(
-    State(state): State<JobApplicationContext>,
+    State(jobs): State<JobStore>,
 ) -> Json<Vec<JobOutputRootSummary>> {
-    Json(state.jobs.output_roots())
+    Json(jobs.output_roots())
 }
 
 pub(crate) async fn list_jobs(
-    State(state): State<JobApplicationContext>,
+    State(jobs): State<JobStore>,
 ) -> Result<Json<Vec<JobSummary>>, CanonicalApiError> {
-    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
+    crate::jobs::application::store_service::JobApplicationStore::new(jobs)
         .list()
         .map(Json)
         .map_err(canonical_internal)
 }
 
 pub(crate) async fn job_projection(
-    State(state): State<JobApplicationContext>,
+    State(jobs): State<JobStore>,
 ) -> Result<Json<newvolim_protocol::JobProjectionEvent>, CanonicalApiError> {
-    state
-        .jobs
-        .job_projection()
-        .map(Json)
-        .map_err(canonical_internal)
+    jobs.job_projection().map(Json).map_err(canonical_internal)
 }
 
 pub(crate) async fn job_projection_notifications(
     upgrade: WebSocketUpgrade,
-    State(state): State<JobApplicationContext>,
+    State(jobs): State<JobStore>,
 ) -> Response {
     upgrade
-        .on_upgrade(move |socket| serve_job_projection_notifications(socket, state.jobs))
+        .on_upgrade(move |socket| serve_job_projection_notifications(socket, jobs))
         .into_response()
 }
 

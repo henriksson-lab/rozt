@@ -11,7 +11,7 @@ use newvolim_protocol::{
     RequestedOutputPlacement,
 };
 
-use crate::jobs::application::context::JobApplicationContext;
+use crate::jobs::application::context::JobResolutionContext;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -118,7 +118,7 @@ fn selected_batch_datasets(inputs: &JobInputSelection) -> Result<Vec<DatasetInpu
 }
 
 fn batch_requests(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     submission: &JobBatchSubmission,
 ) -> Result<(JobBatchMode, Vec<JobSubmission>), BatchError> {
     let definition = state
@@ -265,7 +265,7 @@ fn batch_requests(
 }
 
 pub(crate) async fn submit_job_batch(
-    state: JobApplicationContext,
+    state: JobResolutionContext,
     actor: String,
     submission: JobBatchSubmission,
 ) -> Result<JobBatchSubmissionResult, BatchError> {
@@ -306,7 +306,7 @@ pub(crate) async fn submit_job_batch(
 }
 
 async fn coordinate_job_batch(
-    state: JobApplicationContext,
+    state: JobResolutionContext,
     actor: String,
     mut submission: JobBatchSubmission,
 ) -> Result<JobBatchSubmissionResult, BatchError> {
@@ -557,31 +557,32 @@ async fn coordinate_job_batch(
 }
 
 pub(crate) fn summarize_batch(
-    state: &JobApplicationContext,
+    jobs: &crate::jobs::store::owner::JobStore,
     owner: &str,
     id: &str,
 ) -> Result<JobBatchSummary, BatchError> {
-    crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
+    crate::jobs::application::batch_store::JobBatchStore::from_store(jobs)
         .batch_summary(owner, id)
         .map_err(|message| BatchError::new(BatchErrorKind::NotFound, message))
 }
 
 pub(crate) async fn cancel_job_batch(
-    state: &JobApplicationContext,
+    jobs: &crate::jobs::store::owner::JobStore,
     owner: &str,
     id: &str,
 ) -> Result<JobBatchSummary, BatchError> {
-    let jobs = state.jobs.clone();
+    let jobs = jobs.clone();
+    let cancel_jobs = jobs.clone();
     let owner = owner.to_owned();
     let cancel_owner = owner.clone();
     let batch_id = id.to_owned();
     bounded_storage(move || -> Result<(), String> {
-        crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
+        crate::jobs::application::store_service::JobApplicationStore::new(cancel_jobs)
             .coordinator()
             .cancel_batch(&cancel_owner, &batch_id)
     })
     .await
     .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
     .map_err(|message| BatchError::new(BatchErrorKind::Invalid, message))?;
-    summarize_batch(state, &owner, id)
+    summarize_batch(&jobs, &owner, id)
 }

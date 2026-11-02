@@ -9,7 +9,7 @@ use newvolim_protocol::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::jobs::application::context::JobApplicationContext;
+use crate::jobs::application::context::JobResolutionContext;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CompatibilityErrorKind {
@@ -44,7 +44,7 @@ impl CompatibilityError {
 /// Resolve floating dataset inputs to immutable publication versions before drafts or batches
 /// cross a persistence boundary.
 pub(crate) fn pin_current_dataset_versions(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     inputs: &mut JobInputSelection,
 ) -> Result<(), CompatibilityError> {
     let JobInputSelection::Datasets { datasets } = inputs else {
@@ -81,7 +81,7 @@ pub(crate) fn job_contracts(
 }
 
 fn resolve_dataset_bindings(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     selected: &DatasetInputRef,
     requirements: &newvolim_protocol::DatasetRequirements,
 ) -> (ResolvedDatasetBindings, Vec<CompatibilityIssue>) {
@@ -298,7 +298,7 @@ fn resolve_dataset_bindings(
 }
 
 fn resolve_payload_bindings(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     request: &JobCompatibilityRequest,
     selected: &DatasetInputRef,
     resolved: &mut ResolvedDatasetBindings,
@@ -377,7 +377,7 @@ fn resolve_payload_bindings(
 }
 
 pub(crate) fn compatibility_for(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     request: &JobCompatibilityRequest,
 ) -> JobCompatibilityResult {
     compatibility_for_request(state, request, true)
@@ -387,7 +387,7 @@ pub(crate) fn compatibility_for(
 /// inputs can be offered to a definition. Explicit preview and admission always set
 /// `validate_payload`, and therefore share the registry's exact payload validator.
 fn compatibility_for_request(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     request: &JobCompatibilityRequest,
     validate_payload: bool,
 ) -> JobCompatibilityResult {
@@ -564,7 +564,7 @@ fn compatibility_for_request(
 }
 
 pub(crate) fn compatible_job_definitions(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     request: &CompatibleJobDefinitionsRequest,
 ) -> CompatibleJobDefinitions {
     let selected_count = match &request.inputs {

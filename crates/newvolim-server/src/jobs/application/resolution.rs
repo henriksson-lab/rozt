@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 
 use super::compatibility::{compatibility_for, CompatibilityError, CompatibilityErrorKind};
 use crate::jobs::admission::service::resolve_submission;
-use crate::jobs::application::context::JobApplicationContext;
+use crate::jobs::application::context::JobResolutionContext;
 
 fn compatibility_submission(
-    state: &JobApplicationContext,
+    state: &JobResolutionContext,
     request: &JobCompatibilityRequest,
 ) -> Result<JobSubmission, CompatibilityError> {
     let definition = state
@@ -75,7 +75,7 @@ fn compatibility_submission(
 }
 
 pub(crate) async fn resolve_compatibility(
-    state: JobApplicationContext,
+    state: JobResolutionContext,
     actor: &str,
     request: &JobCompatibilityRequest,
 ) -> Result<JobCompatibilityResult, CompatibilityError> {
@@ -105,12 +105,20 @@ pub(crate) async fn resolve_compatibility(
         .await
         .map(|resolved| resolved.compatibility)
         .map_err(|error| {
-            let (status, message) = error.into_parts();
-            let kind = match status.as_u16() {
-                400 | 404 => CompatibilityErrorKind::Invalid,
-                409 => CompatibilityErrorKind::Conflict,
-                503 => CompatibilityErrorKind::Unavailable,
-                _ => CompatibilityErrorKind::Internal,
+            let (kind, message) = error.into_parts();
+            let kind = match kind {
+                crate::jobs::admission::service::JobAdmissionErrorKind::Invalid => {
+                    CompatibilityErrorKind::Invalid
+                }
+                crate::jobs::admission::service::JobAdmissionErrorKind::Conflict => {
+                    CompatibilityErrorKind::Conflict
+                }
+                crate::jobs::admission::service::JobAdmissionErrorKind::Unavailable => {
+                    CompatibilityErrorKind::Unavailable
+                }
+                crate::jobs::admission::service::JobAdmissionErrorKind::Internal => {
+                    CompatibilityErrorKind::Internal
+                }
             };
             CompatibilityError { kind, message }
         })

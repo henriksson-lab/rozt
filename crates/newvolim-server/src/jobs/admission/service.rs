@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use axum::http::StatusCode;
 use newvolim_protocol::{
     DatasetInputRef, JobCompatibilityRequest, JobCompatibilityResult, JobDefinitionId,
     JobDefinitionVersion, JobInputSelection, JobOutputTarget, JobSubmission, JobSummary,
@@ -9,11 +8,11 @@ use newvolim_protocol::{
 use sha2::{Digest, Sha256};
 
 use crate::annotation_store::layer::AnnotationLayer;
+use crate::catalog::service::{CatalogAccessError, CatalogAccessErrorKind};
 use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
 use crate::features::table_revision::object_table_revision;
-use crate::http::error::CanonicalApiError;
 use crate::jobs::application::compatibility::compatibility_for;
-use crate::jobs::application::context::JobApplicationContext;
+use crate::jobs::application::context::JobResolutionContext;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -47,20 +46,36 @@ pub(crate) struct JobAdmissionError {
 }
 
 impl JobAdmissionError {
+    pub(crate) fn new(kind: JobAdmissionErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn into_parts(self) -> (JobAdmissionErrorKind, String) {
         (self.kind, self.message)
     }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
 }
 
-fn job_admission_error_from_api(error: CanonicalApiError) -> JobAdmissionError {
-    let (status, message) = error.into_parts();
-    let kind = match status {
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => JobAdmissionErrorKind::Invalid,
-        StatusCode::CONFLICT => JobAdmissionErrorKind::Conflict,
-        StatusCode::SERVICE_UNAVAILABLE => JobAdmissionErrorKind::Unavailable,
-        _ => JobAdmissionErrorKind::Internal,
-    };
-    JobAdmissionError { kind, message }
+impl From<(JobAdmissionErrorKind, String)> for JobAdmissionError {
+    fn from((kind, message): (JobAdmissionErrorKind, String)) -> Self {
+        Self { kind, message }
+    }
+}
+
+impl From<CatalogAccessError> for JobAdmissionError {
+    fn from(error: CatalogAccessError) -> Self {
+        let kind = match error.kind {
+            CatalogAccessErrorKind::NotFound => JobAdmissionErrorKind::Invalid,
+            CatalogAccessErrorKind::Internal => JobAdmissionErrorKind::Internal,
+        };
+        Self::new(kind, error.message)
+    }
 }
 
 #[derive(Clone)]
@@ -120,18 +135,18 @@ impl JobAdmissionService {
 }
 
 pub(crate) async fn resolve_submission(
-    state: JobApplicationContext,
+    state: JobResolutionContext,
     actor: &str,
     mut request: JobSubmission,
-) -> Result<ResolvedSubmission, CanonicalApiError> {
+) -> Result<ResolvedSubmission, JobAdmissionError> {
     let policy = crate::jobs::definitions::DEFINITION_REGISTRY
         .submission_policy(&request.definition_id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message))?;
     if policy == crate::jobs::definitions::model::SubmissionPolicy::Movie {
         let mut payload: MovieRenderJobPayload =
             serde_json::from_value(request.payload).map_err(|error| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    JobAdmissionErrorKind::Invalid,
                     format!("invalid movie payload: {error}"),
                 )
             })?;
@@ -141,11 +156,13 @@ pub(crate) async fn resolve_submission(
             None => state
                 .movies
                 .get(actor, request.input_dataset.as_str(), &payload.project_id)
-                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
+                .map_err(|message| {
+                    JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
+                })?,
         };
         if project.revision != payload.project_revision {
-            return Err(CanonicalApiError::from((
-                StatusCode::CONFLICT,
+            return Err(JobAdmissionError::from((
+                JobAdmissionErrorKind::Conflict,
                 format!(
                     "movie revision changed: expected {}, current {}",
                     payload.project_revision, project.revision
@@ -155,7 +172,7 @@ pub(crate) async fn resolve_submission(
         payload.project = Some(project);
         request.payload = serde_json::to_value(payload).map_err(|error| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                JobAdmissionErrorKind::Internal,
                 format!("serialize frozen movie payload: {error}"),
             )
         })?;
@@ -164,7 +181,7 @@ pub(crate) async fn resolve_submission(
         let mut payload: TrainSamDecoderJobPayload = serde_json::from_value(request.payload)
             .map_err(|error| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    JobAdmissionErrorKind::Invalid,
                     format!("invalid training payload: {error}"),
                 )
             })?;
@@ -174,21 +191,23 @@ pub(crate) async fn resolve_submission(
             None => state
                 .annotation_snapshots
                 .get(&payload.snapshot_id)
-                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
+                .map_err(|message| {
+                    JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
+                })?,
         };
         if snapshot.dataset != request.input_dataset.as_str() {
-            return Err(CanonicalApiError::from((
-                StatusCode::BAD_REQUEST,
+            return Err(JobAdmissionError::from((
+                JobAdmissionErrorKind::Invalid,
                 "training snapshot belongs to another input dataset".into(),
             )));
         }
         let parent = state
             .model_catalog
             .get(&payload.base_model_revision_id)
-            .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
+            .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Internal, message))?
             .ok_or_else(|| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    JobAdmissionErrorKind::Invalid,
                     "training parent model revision is not installed".into(),
                 )
             })?;
@@ -196,8 +215,8 @@ pub(crate) async fn resolve_submission(
             .training_scopes
             .contains(&ModelTrainingScope::MaskDecoder)
         {
-            return Err(CanonicalApiError::from((
-                StatusCode::BAD_REQUEST,
+            return Err(JobAdmissionError::from((
+                JobAdmissionErrorKind::Invalid,
                 "selected parent model cannot train its mask decoder".into(),
             )));
         }
@@ -206,22 +225,22 @@ pub(crate) async fn resolve_submission(
         payload.snapshot = Some(snapshot);
         request.payload = serde_json::to_value(payload).map_err(|error| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                JobAdmissionErrorKind::Internal,
                 format!("serialize training payload: {error}"),
             )
         })?;
     }
     if policy == crate::jobs::definitions::model::SubmissionPolicy::Collection {
         if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
-            return Err(CanonicalApiError::from((
-                StatusCode::BAD_REQUEST,
+            return Err(JobAdmissionError::from((
+                JobAdmissionErrorKind::Invalid,
                 "cross-dataset analysis requires a separate .rozt-analysis output".into(),
             )));
         }
         let mut payload: newvolim_protocol::BuildCollectionJobPayload =
             serde_json::from_value(request.payload).map_err(|error| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    JobAdmissionErrorKind::Invalid,
                     format!("invalid collection payload: {error}"),
                 )
             })?;
@@ -231,8 +250,8 @@ pub(crate) async fn resolve_submission(
             .map(|source| source.dataset_id.0.as_str())
             != Some(request.input_dataset.as_str())
         {
-            return Err(CanonicalApiError::from((
-                StatusCode::BAD_REQUEST,
+            return Err(JobAdmissionError::from((
+                JobAdmissionErrorKind::Invalid,
                 "the first collection source must be the selected input dataset".into(),
             )));
         }
@@ -242,7 +261,7 @@ pub(crate) async fn resolve_submission(
             let table_root = feature_root.join("tables").join(&source.table_id.0);
             let reader = ngff_object_table::TableReader::open(&table_root).map_err(|error| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    JobAdmissionErrorKind::Invalid,
                     format!(
                         "cannot open object table {}/{}: {error}",
                         source.dataset_id.0, source.table_id.0
@@ -292,8 +311,8 @@ pub(crate) async fn resolve_submission(
                     .iter()
                     .any(|candidate| candidate.name == column)
                 {
-                    return Err(CanonicalApiError::from((
-                        StatusCode::BAD_REQUEST,
+                    return Err(JobAdmissionError::from((
+                        JobAdmissionErrorKind::Invalid,
                         format!(
                             "object table {}/{} has no column {column:?}",
                             source.dataset_id.0, source.table_id.0
@@ -302,8 +321,8 @@ pub(crate) async fn resolve_submission(
                 }
             }
             if reader.spec().identity != source.identity_column {
-                return Err(CanonicalApiError::from((
-                    StatusCode::BAD_REQUEST,
+                return Err(JobAdmissionError::from((
+                    JobAdmissionErrorKind::Invalid,
                     format!(
                         "object table {}/{} identifies rows by {:?}, not {:?}",
                         source.dataset_id.0,
@@ -315,7 +334,7 @@ pub(crate) async fn resolve_submission(
             }
             source.resolved_revision = Some(
                 object_table_revision(&feature_root, &source.table_id.0).map_err(|message| {
-                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                    JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                 })?,
             );
             let (canonical_id, _, canonical_root) =
@@ -326,9 +345,9 @@ pub(crate) async fn resolve_submission(
                 .into_iter()
                 .find(|record| record.id == canonical_id)
                 .ok_or_else(|| {
-                    CanonicalApiError::new(
-                        StatusCode::CONFLICT,
-                        "collection source disappeared while its authority was pinned".into(),
+                    JobAdmissionError::new(
+                        JobAdmissionErrorKind::Conflict,
+                        "collection source disappeared while its authority was pinned",
                     )
                 })?;
             source.resolved_authority = Some(newvolim_protocol::CollectionDatasetAuthority {
@@ -339,15 +358,16 @@ pub(crate) async fn resolve_submission(
                     .sessions
                     .revision_for(canonical_id.as_str(), &canonical_root)
                     .map_err(|message| {
-                        CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                        JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                     })?,
             });
             let image_root = state.resolve_dataset(&source.dataset_id.0)?;
-            let image_group = resolved_image_group(&image_root)
-                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+            let image_group = resolved_image_group(&image_root).map_err(|message| {
+                JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
+            })?;
             let metadata =
                 blockflow::image_metadata::read_image_metadata(&image_group).map_err(|error| {
-                    CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string())
+                    JobAdmissionError::new(JobAdmissionErrorKind::Invalid, error.to_string())
                 })?;
             source.resolved_image_metadata_revision = Some(metadata.revision);
             source.resolved_image_metadata =
@@ -367,7 +387,9 @@ pub(crate) async fn resolve_submission(
                 let session = state
                     .sessions
                     .session_for(&dataset_id.0, &image_root)
-                    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+                    .map_err(|message| {
+                        JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
+                    })?;
                 let channels = session
                     .layer_channels()
                     .into_iter()
@@ -407,7 +429,7 @@ pub(crate) async fn resolve_submission(
         }
         request.payload = serde_json::to_value(payload).map_err(|error| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                JobAdmissionErrorKind::Internal,
                 format!("serialize resolved collection payload: {error}"),
             )
         })?;
@@ -415,23 +437,23 @@ pub(crate) async fn resolve_submission(
     let conversion_upload =
         if policy == crate::jobs::definitions::model::SubmissionPolicy::Conversion {
             if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
-                return Err(CanonicalApiError::from((
-                    StatusCode::BAD_REQUEST,
+                return Err(JobAdmissionError::from((
+                    JobAdmissionErrorKind::Invalid,
                     "image conversion requires a separate OME-Zarr output".into(),
                 )));
             }
             let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
                 serde_json::from_value(request.payload.clone()).map_err(|error| {
                     (
-                        StatusCode::BAD_REQUEST,
+                        JobAdmissionErrorKind::Invalid,
                         format!("invalid conversion payload: {error}"),
                     )
                 })?;
             if request.input_dataset
                 != newvolim_protocol::DatasetId(format!("upload:{}", payload.upload_id))
             {
-                return Err(CanonicalApiError::from((
-                    StatusCode::BAD_REQUEST,
+                return Err(JobAdmissionError::from((
+                    JobAdmissionErrorKind::Invalid,
                     "conversion input must identify its upload session".into(),
                 )));
             }
@@ -439,7 +461,9 @@ pub(crate) async fn resolve_submission(
                 state
                     .uploads
                     .completed_root(&payload.upload_id, actor)
-                    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
+                    .map_err(|message| {
+                        JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
+                    })?,
             )
         } else {
             None
@@ -459,7 +483,7 @@ pub(crate) async fn resolve_submission(
                 .dataset_versions
                 .version(request.input_dataset.as_str())
                 .map_err(|message| {
-                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                    JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                 })?,
         );
     }
@@ -468,7 +492,7 @@ pub(crate) async fn resolve_submission(
             let payload: newvolim_protocol::BuildCollectionJobPayload =
                 serde_json::from_value(request.payload.clone()).map_err(|error| {
                     (
-                        StatusCode::BAD_REQUEST,
+                        JobAdmissionErrorKind::Invalid,
                         format!("invalid collection payload: {error}"),
                     )
                 })?;
@@ -487,15 +511,15 @@ pub(crate) async fn resolve_submission(
             (roots, dataset_ids)
         } else if policy == crate::jobs::definitions::model::SubmissionPolicy::Registration {
             if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
-                return Err(CanonicalApiError::from((
-                    StatusCode::BAD_REQUEST,
+                return Err(JobAdmissionError::from((
+                    JobAdmissionErrorKind::Invalid,
                     "register-and-merge requires a separate output dataset".into(),
                 )));
             }
             let mut payload: newvolim_protocol::RegisterMergeJobPayload =
                 serde_json::from_value(request.payload.clone()).map_err(|error| {
                     (
-                        StatusCode::BAD_REQUEST,
+                        JobAdmissionErrorKind::Invalid,
                         format!("invalid registration payload: {error}"),
                     )
                 })?;
@@ -519,7 +543,7 @@ pub(crate) async fn resolve_submission(
             payload.moving_datasets = moving_dataset_ids.clone();
             request.payload = serde_json::to_value(payload).map_err(|error| {
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    JobAdmissionErrorKind::Internal,
                     format!("serialize registration payload: {error}"),
                 )
             })?;
@@ -528,13 +552,13 @@ pub(crate) async fn resolve_submission(
             let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
                 .map_err(|error| {
                     (
-                        StatusCode::BAD_REQUEST,
+                        JobAdmissionErrorKind::Invalid,
                         format!("invalid movie payload: {error}"),
                     )
                 })?;
             let project = payload.project.ok_or_else(|| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    JobAdmissionErrorKind::Invalid,
                     "movie payload has no frozen project".to_owned(),
                 )
             })?;
@@ -565,8 +589,8 @@ pub(crate) async fn resolve_submission(
                         .ne(sources.iter().map(String::as_str))
                 })
             {
-                return Err(CanonicalApiError::from((
-                    StatusCode::BAD_REQUEST,
+                return Err(JobAdmissionError::from((
+                    JobAdmissionErrorKind::Invalid,
                     "movie image layers changed between keyframes".into(),
                 )));
             }
@@ -583,13 +607,13 @@ pub(crate) async fn resolve_submission(
         .sessions
         .dataset_versions
         .versions_for(additional_dataset_ids.iter().map(String::as_str))
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Internal, message))?;
     let additional_inputs = additional_dataset_ids
         .into_iter()
         .map(|dataset_id| {
             Ok(newvolim_protocol::PinnedDatasetInput {
                 expected_version: additional_versions[&dataset_id].try_into().map_err(
-                    |message: &'static str| (StatusCode::BAD_REQUEST, message.to_owned()),
+                    |message: &'static str| (JobAdmissionErrorKind::Invalid, message.to_owned()),
                 )?,
                 dataset_id: newvolim_protocol::DatasetId(dataset_id),
                 // JobStore binds the resolved immutable roots below before persistence.
@@ -598,7 +622,7 @@ pub(crate) async fn resolve_submission(
                 access: newvolim_protocol::DatasetAccess::Read,
             })
         })
-        .collect::<Result<Vec<_>, CanonicalApiError>>()?;
+        .collect::<Result<Vec<_>, JobAdmissionError>>()?;
     let feature_root = if policy == crate::jobs::definitions::model::SubmissionPolicy::Conversion {
         root.clone()
     } else {
@@ -610,7 +634,7 @@ pub(crate) async fn resolve_submission(
                 .annotations
                 .layers(request.input_dataset.as_str(), &feature_root)
                 .map_err(|message| {
-                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                    JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                 })?,
         )
     } else {
@@ -621,12 +645,17 @@ pub(crate) async fn resolve_submission(
         .definitions()
         .into_iter()
         .find(|definition| definition.id == request.definition_id)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown job definition".into()))?;
+        .ok_or_else(|| {
+            (
+                JobAdmissionErrorKind::Invalid,
+                "unknown job definition".into(),
+            )
+        })?;
     let inputs = if conversion_input {
         let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
                 (
-                    StatusCode::BAD_REQUEST,
+                    JobAdmissionErrorKind::Invalid,
                     format!("invalid conversion payload: {error}"),
                 )
             })?;
@@ -667,8 +696,8 @@ pub(crate) async fn resolve_submission(
         },
     );
     if !compatibility.compatible {
-        return Err(CanonicalApiError::from((
-            StatusCode::CONFLICT,
+        return Err(JobAdmissionError::from((
+            JobAdmissionErrorKind::Conflict,
             serde_json::to_string(&compatibility)
                 .unwrap_or_else(|_| "resolved inputs are incompatible".into()),
         )));
@@ -679,7 +708,7 @@ pub(crate) async fn resolve_submission(
             request.payload.clone(),
             &compatibility.datasets,
         )
-        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?;
+        .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Conflict, message))?;
     if resolved_payload != request.payload {
         request.payload = resolved_payload;
         compatibility = compatibility_for(
@@ -692,8 +721,8 @@ pub(crate) async fn resolve_submission(
             },
         );
         if !compatibility.compatible {
-            return Err(CanonicalApiError::from((
-                StatusCode::CONFLICT,
+            return Err(JobAdmissionError::from((
+                JobAdmissionErrorKind::Conflict,
                 serde_json::to_string(&compatibility)
                     .unwrap_or_else(|_| "resolved inputs are incompatible".into()),
             )));
@@ -718,7 +747,7 @@ pub(crate) async fn resolve_submission(
     ))
     .map_err(|error| {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            JobAdmissionErrorKind::Internal,
             format!("serialize compatibility evidence: {error}"),
         )
     })?;
@@ -735,7 +764,7 @@ pub(crate) async fn resolve_submission(
     ))
     .map_err(|error| {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            JobAdmissionErrorKind::Internal,
             format!("serialize resolved submission: {error}"),
         )
     })?;
@@ -752,15 +781,13 @@ pub(crate) async fn resolve_submission(
 }
 
 pub(crate) async fn submit_job_impl(
-    state: JobApplicationContext,
+    state: JobResolutionContext,
     actor: String,
     request: JobSubmission,
     deferred: bool,
     reserved_job_id: Option<String>,
 ) -> Result<JobSummary, JobAdmissionError> {
-    let resolved = resolve_submission(state.clone(), &actor, request)
-        .await
-        .map_err(job_admission_error_from_api)?;
+    let resolved = resolve_submission(state.clone(), &actor, request).await?;
     JobAdmissionService::new(state.jobs.clone(), state.auth.clone())
         .admit(actor, resolved, deferred, reserved_job_id)
         .await

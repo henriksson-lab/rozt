@@ -21,14 +21,14 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) struct JobApplicationContext {
+pub(crate) struct JobResolutionContext {
     pub(crate) catalog: CatalogSnapshotStore,
     pub(crate) catalog_scan: CatalogScanCoordinator,
     pub(crate) registry_config: RegistryConfig,
     pub(crate) sessions: SessionStore,
+    pub(crate) uploads: UploadStore,
     pub(crate) features: FeatureStore,
     pub(crate) jobs: JobStore,
-    pub(crate) uploads: UploadStore,
     pub(crate) auth: AuthStore,
     pub(crate) annotations: AnnotationStore,
     pub(crate) annotation_snapshots: AnnotationSnapshotStore,
@@ -36,7 +36,21 @@ pub(crate) struct JobApplicationContext {
     pub(crate) movies: MovieStore,
 }
 
-impl JobApplicationContext {
+/// Exact authority for lifecycle mutations and clear operations.
+#[derive(Clone)]
+pub(crate) struct JobControlContext {
+    pub(crate) jobs: JobStore,
+    pub(crate) auth: AuthStore,
+}
+
+/// Exact authority for staged-label preview reads.
+#[derive(Clone)]
+pub(crate) struct JobPreviewContext {
+    pub(crate) jobs: JobStore,
+    pub(crate) features: FeatureStore,
+}
+
+impl JobResolutionContext {
     fn catalog_access(&self) -> CatalogAccess<'_> {
         CatalogAccess::new(
             &self.catalog,
