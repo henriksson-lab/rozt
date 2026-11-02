@@ -56,7 +56,7 @@ Authoritative design: `CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`.
       retryable failed fetch.
 - [x] Preserve generation/cancellation authority during backoff and guarantee failed claims cannot
       poison cache state or create false hits.
-- [ ] Preserve the last valid frame and show a temporary retrying state; after exhaustion surface
+- [x] Preserve the last valid frame and show a temporary retrying state; after exhaustion surface
       the original cause rather than `shared source chunk fetch ended without inserting chunk`.
 - [ ] Add headless concurrency/state-machine tests and browser regressions across several datasets,
       including `2079_merged_registered`.

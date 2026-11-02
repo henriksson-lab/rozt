@@ -271,14 +271,14 @@ Required correction:
 - [x] Define ownership recovery: after a retryable owner failure, exactly one admitted waiter may
       atomically claim the missing chunk and retry while the others keep waiting. A failed or
       cancelled claim must never remain permanently in flight or produce a false cache hit.
-- [ ] Use bounded exponential backoff with jitter and cancellation. A superseded dataset/tab/pane
+- [x] Use bounded exponential backoff with jitter and cancellation. A superseded dataset/tab/pane
       generation stops retrying immediately, and retry retains the same semantic request identity
       rather than creating competing startup loads.
-- [ ] Keep the last valid framebuffer when refresh fails. During first load, show a concise
+- [x] Keep the last valid framebuffer when refresh fails. During first load, show a concise
       `Loading — retrying…` state instead of a terminal pane error until the bounded policy is
       exhausted. After exhaustion, show the original actionable failure, not the secondary shared
       fetch symptom.
-- [ ] Add headless tests for owner-failure/waiter takeover, several waiters with exactly one new
+- [x] Add headless tests for owner-failure/waiter takeover, several waiters with exactly one new
       owner, transport-failure-then-success, transient-status-then-success, permanent failure
       without retry, cancellation during backoff, stale completion after tab replacement and claim
       cleanup under cache eviction.
