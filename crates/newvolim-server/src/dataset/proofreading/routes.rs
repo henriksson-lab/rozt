@@ -11,9 +11,18 @@ use newvolim_api_contracts::endpoints;
 use newvolim_protocol as features;
 
 fn application_error(error: ProofreadingError) -> CanonicalApiError {
+    if error.kind == ProofreadingErrorKind::RevisionConflict {
+        return CanonicalApiError::revision_conflict(
+            error.message,
+            error
+                .current_revision
+                .expect("revision conflict carries the authoritative revision"),
+        );
+    }
     let status = match error.kind {
         ProofreadingErrorKind::Invalid => StatusCode::BAD_REQUEST,
         ProofreadingErrorKind::Conflict => StatusCode::CONFLICT,
+        ProofreadingErrorKind::RevisionConflict => unreachable!(),
         ProofreadingErrorKind::NotFound => StatusCode::NOT_FOUND,
         ProofreadingErrorKind::TaskFailed => StatusCode::INTERNAL_SERVER_ERROR,
     };

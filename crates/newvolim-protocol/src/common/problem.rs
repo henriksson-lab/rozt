@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub const REVISION_CONFLICT_PROBLEM_CODE: &str = "revisionConflict";
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoParameters {}
@@ -24,6 +26,32 @@ impl ApiProblem {
             details: None,
             current_revision: None,
         }
+    }
+
+    pub fn revision_conflict(message: impl Into<String>, current_revision: u64) -> Self {
+        Self {
+            code: REVISION_CONFLICT_PROBLEM_CODE.into(),
+            message: message.into(),
+            details: None,
+            current_revision: Some(current_revision),
+        }
+    }
+
+    pub fn is_revision_conflict(&self) -> bool {
+        self.code == REVISION_CONFLICT_PROBLEM_CODE
+    }
+}
+
+#[cfg(test)]
+mod problem_tests {
+    use super::*;
+
+    #[test]
+    fn revision_conflict_has_a_distinct_code_and_current_revision() {
+        let problem = ApiProblem::revision_conflict("stale edit", 17);
+        assert!(problem.is_revision_conflict());
+        assert_eq!(problem.current_revision, Some(17));
+        assert_eq!(problem.code, REVISION_CONFLICT_PROBLEM_CODE);
     }
 }
 

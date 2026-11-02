@@ -70,19 +70,24 @@ impl DenseLabelEdits {
             })
     }
 
-    fn with_loaded<R>(
+    fn with_loaded<R, E>(
         &self,
         path: PathBuf,
-        f: impl FnOnce(&mut Loaded) -> Result<R, String>,
-    ) -> Result<R, String> {
+        f: impl FnOnce(&mut Loaded) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<String>,
+    {
         let mut cache = self
             .loaded
             .lock()
-            .map_err(|_| "dense label edit lock was poisoned")?;
+            .map_err(|_| E::from("dense label edit lock was poisoned".into()))?;
         if !cache.contains_key(&path) {
             let disk = if path.is_file() {
-                serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                    .map_err(|e| format!("read {}: {e}", path.display()))?
+                serde_json::from_slice(
+                    &fs::read(&path).map_err(|error| E::from(error.to_string()))?,
+                )
+                .map_err(|error| E::from(format!("read {}: {error}", path.display())))?
             } else {
                 Disk::default()
             };
@@ -149,13 +154,14 @@ impl DenseLabelEdits {
         label: &LabelLayer,
         expected: u64,
         redo: bool,
-    ) -> Result<(u64, usize), String> {
-        let path = Self::path(state_dataset_dir, label)?;
+    ) -> Result<(u64, usize), crate::features::FeatureMutationError> {
+        let path = Self::path(state_dataset_dir, label)
+            .map_err(crate::features::FeatureMutationError::invalid)?;
         self.with_loaded(path.clone(), |loaded| {
             if loaded.disk.revision != expected {
-                return Err(format!(
-                    "revision conflict: expected {expected}, current {}",
-                    loaded.disk.revision
+                return Err(crate::features::FeatureMutationError::revision_conflict(
+                    expected,
+                    loaded.disk.revision,
                 ));
             }
             let transaction = if redo {
@@ -231,20 +237,24 @@ impl DenseLabelEdits {
         label: &LabelLayer,
         expected: u64,
         edits: &[(u32, [u32; 3], u64, u64)],
-    ) -> Result<(u64, usize), String> {
+    ) -> Result<(u64, usize), crate::features::FeatureMutationError> {
         if state_dataset_dir.is_none() {
-            return Err("dense label editing requires a configured server state directory".into());
+            return Err(crate::features::FeatureMutationError::invalid(
+                "dense label editing requires a configured server state directory",
+            ));
         }
-        let path = Self::path(state_dataset_dir, label)?;
+        let path = Self::path(state_dataset_dir, label)
+            .map_err(crate::features::FeatureMutationError::invalid)?;
         self.with_loaded(path.clone(), |loaded| {
             if loaded.disk.revision != expected {
-                return Err(format!(
-                    "revision conflict: expected {expected}, current {}",
-                    loaded.disk.revision
+                return Err(crate::features::FeatureMutationError::revision_conflict(
+                    expected,
+                    loaded.disk.revision,
                 ));
             }
-            let edit_revision =
-                next_durable_revision(expected).map_err(|error| error.to_string())?;
+            let edit_revision = next_durable_revision(expected).map_err(|error| {
+                crate::features::FeatureMutationError::invalid(error.to_string())
+            })?;
             let mut changes = Vec::new();
             for &(t, xyz, base, id) in edits {
                 let voxel = Voxel {
@@ -283,7 +293,7 @@ impl DenseLabelEdits {
             loaded.disk.cursor = loaded.disk.history.len();
             loaded.disk.revision = edit_revision;
             let changed = loaded.disk.history.last().map_or(0, |tx| tx.changes.len());
-            Self::persist(&path, loaded)?;
+            Self::persist(&path, loaded).map_err(crate::features::FeatureMutationError::invalid)?;
             Ok((edit_revision, changed))
         })
     }

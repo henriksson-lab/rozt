@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub(super) enum ProofreadingErrorKind {
     Invalid,
     Conflict,
+    RevisionConflict,
     NotFound,
     TaskFailed,
 }
@@ -18,6 +19,7 @@ pub(super) enum ProofreadingErrorKind {
 pub(super) struct ProofreadingError {
     pub(super) kind: ProofreadingErrorKind,
     pub(super) message: String,
+    pub(super) current_revision: Option<u64>,
 }
 
 impl ProofreadingError {
@@ -25,6 +27,7 @@ impl ProofreadingError {
         Self {
             kind: ProofreadingErrorKind::Invalid,
             message,
+            current_revision: None,
         }
     }
 
@@ -32,6 +35,7 @@ impl ProofreadingError {
         Self {
             kind: ProofreadingErrorKind::NotFound,
             message,
+            current_revision: None,
         }
     }
 
@@ -39,17 +43,27 @@ impl ProofreadingError {
         Self {
             kind: ProofreadingErrorKind::TaskFailed,
             message: format!("{task} task failed"),
+            current_revision: None,
         }
     }
 
     fn mutation(error: crate::features::FeatureMutationError) -> Self {
-        let kind = match error.kind() {
-            crate::features::FeatureMutationErrorKind::Invalid => ProofreadingErrorKind::Invalid,
-            crate::features::FeatureMutationErrorKind::Conflict => ProofreadingErrorKind::Conflict,
+        let current_revision = error.current_revision();
+        let kind = match (error.kind(), current_revision) {
+            (crate::features::FeatureMutationErrorKind::Conflict, Some(_)) => {
+                ProofreadingErrorKind::RevisionConflict
+            }
+            (crate::features::FeatureMutationErrorKind::Invalid, _) => {
+                ProofreadingErrorKind::Invalid
+            }
+            (crate::features::FeatureMutationErrorKind::Conflict, None) => {
+                ProofreadingErrorKind::Conflict
+            }
         };
         Self {
             kind,
             message: error.into_message(),
+            current_revision,
         }
     }
 }

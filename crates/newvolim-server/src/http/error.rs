@@ -33,6 +33,13 @@ impl CanonicalApiError {
             ),
         }
     }
+
+    pub(crate) fn revision_conflict(message: String, current_revision: u64) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            problem: newvolim_protocol::ApiProblem::revision_conflict(message, current_revision),
+        }
+    }
 }
 
 impl From<(StatusCode, String)> for CanonicalApiError {

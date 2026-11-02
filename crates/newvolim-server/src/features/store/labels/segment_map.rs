@@ -125,10 +125,10 @@ impl SegmentMapFeatures {
         })?;
         let (current_revision, sampled_target) = current.unwrap_or((0, sample_fragment));
         if current_revision != request.expected_revision {
-            return Err(crate::features::FeatureMutationError::conflict(format!(
-                "revision conflict: expected {}, current {}",
-                request.expected_revision, current_revision
-            )));
+            return Err(crate::features::FeatureMutationError::revision_conflict(
+                request.expected_revision,
+                current_revision,
+            ));
         }
         let target = match &request.target {
             LabelPaintTarget::PickAtStart => sampled_target,
@@ -245,12 +245,13 @@ impl SegmentMapFeatures {
         root: &Path,
         label: &LabelLayer,
         request: LabelPaintRequest,
-    ) -> Result<LabelPaintResponse, String> {
+    ) -> Result<LabelPaintResponse, crate::features::FeatureMutationError> {
         if request.timepoint >= label.timepoints {
             return Err(format!(
                 "timepoint {} lies outside the label",
                 request.timepoint
-            ));
+            )
+            .into());
         }
         let shape = label.levels[0];
         let (plane, plane_shape) = match request.plane {
@@ -260,7 +261,7 @@ impl SegmentMapFeatures {
         };
         let cut_axis = plane.axes()[2];
         if request.cut >= shape[cut_axis] {
-            return Err(format!("cut {} lies outside the label", request.cut));
+            return Err(format!("cut {} lies outside the label", request.cut).into());
         }
         let first_xyz = plane.point_to_xyz(
             [
@@ -296,9 +297,9 @@ impl SegmentMapFeatures {
             .dense_edits
             .revision(self.context.state_dataset_dir(root), label)?;
         if current_revision != request.expected_revision {
-            return Err(format!(
-                "revision conflict: expected {}, current {current_revision}",
-                request.expected_revision
+            return Err(crate::features::FeatureMutationError::revision_conflict(
+                request.expected_revision,
+                current_revision,
             ));
         }
         let target = match &request.target {
@@ -590,8 +591,8 @@ impl SegmentMapFeatures {
                 plan,
             )
             .map_err(|error| match error {
-                ngff_label_map::Error::Conflict { .. } => {
-                    crate::features::FeatureMutationError::conflict(error.to_string())
+                ngff_label_map::Error::Conflict { expected, current } => {
+                    crate::features::FeatureMutationError::revision_conflict(expected, current)
                 }
                 _ => crate::features::FeatureMutationError::invalid(error.to_string()),
             })?;
@@ -628,7 +629,7 @@ impl SegmentMapFeatures {
         label: &LabelLayer,
         expected: u64,
         redo: bool,
-    ) -> Result<SegmentMapEditResponse, String> {
+    ) -> Result<SegmentMapEditResponse, crate::features::FeatureMutationError> {
         let (revision, changed) = self.context.labels.dense_edits.history(
             self.context.state_dataset_dir(root),
             label,

@@ -2,7 +2,7 @@
 //! label feature service and view,
 //! tools (select, merge, split, detach), undo/redo, "show fragments", and the label context
 //! menu's proofreading commands. Every edit is sent with the map revision this client last
-//! saw; a 409 (another edit got there first) refreshes the status and says so.
+//! saw; a typed revision conflict refreshes the status and says so.
 
 use crate::app::application::session::Session;
 use crate::app::features::labels::ui_state::LabelUiState;
@@ -145,14 +145,6 @@ pub struct ProofContext {
     pub layer: String,
     pub segment: u64,
     pub xyz: [u32; 3],
-}
-
-pub(in crate::app) fn conflict_message(action: &str, message: &str) -> String {
-    if message.contains(" 409 ") || message.contains("revision conflict") {
-        format!("{action}: the map was edited elsewhere; refreshed, try again")
-    } else {
-        format!("{action} failed: {message}")
-    }
 }
 
 /// The Proofread ribbon tab.

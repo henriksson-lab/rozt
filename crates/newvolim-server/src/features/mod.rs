@@ -63,6 +63,7 @@ pub(crate) enum FeatureMutationErrorKind {
 pub(crate) struct FeatureMutationError {
     kind: FeatureMutationErrorKind,
     message: String,
+    current_revision: Option<u64>,
 }
 
 impl FeatureMutationError {
@@ -70,6 +71,7 @@ impl FeatureMutationError {
         Self {
             kind: FeatureMutationErrorKind::Invalid,
             message: message.into(),
+            current_revision: None,
         }
     }
 
@@ -77,6 +79,17 @@ impl FeatureMutationError {
         Self {
             kind: FeatureMutationErrorKind::Conflict,
             message: message.into(),
+            current_revision: None,
+        }
+    }
+
+    pub(crate) fn revision_conflict(expected_revision: u64, current_revision: u64) -> Self {
+        Self {
+            kind: FeatureMutationErrorKind::Conflict,
+            message: format!(
+                "revision conflict: expected {expected_revision}, current {current_revision}"
+            ),
+            current_revision: Some(current_revision),
         }
     }
 
@@ -86,6 +99,10 @@ impl FeatureMutationError {
 
     pub(crate) fn into_message(self) -> String {
         self.message
+    }
+
+    pub(crate) fn current_revision(&self) -> Option<u64> {
+        self.current_revision
     }
 }
 

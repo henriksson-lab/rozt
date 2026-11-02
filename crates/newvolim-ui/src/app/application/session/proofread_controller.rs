@@ -7,10 +7,71 @@ use crate::app::features::labels::proofread::ProofTool;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::LayerId;
-use crate::app::services::http_client::{get_route, post_route};
+use crate::app::services::http_client::{get_route, post_route, RouteClientError};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::{Callable, GetUntracked, WithUntracked};
 use leptos::task::spawn_local;
+
+#[derive(Debug)]
+pub(in crate::app) enum ProofreadEditFailure {
+    RevisionConflict {
+        current_revision: u64,
+        message: String,
+    },
+    Request(RouteClientError<newvolim_protocol::ApiProblem>),
+    Contract(String),
+    WorkspaceChanged,
+}
+
+impl ProofreadEditFailure {
+    fn from_request(error: RouteClientError<newvolim_protocol::ApiProblem>) -> Self {
+        match error {
+            RouteClientError::Status {
+                status, problem, ..
+            } if status == 409 && problem.is_revision_conflict() => {
+                match problem.current_revision {
+                    Some(current_revision) => Self::RevisionConflict {
+                        current_revision,
+                        message: problem.message,
+                    },
+                    None => Self::Request(RouteClientError::Contract(
+                        "revision-conflict response omitted currentRevision".into(),
+                    )),
+                }
+            }
+            other => Self::Request(other),
+        }
+    }
+
+    pub(in crate::app) fn current_revision(&self) -> Option<u64> {
+        match self {
+            Self::RevisionConflict {
+                current_revision, ..
+            } => Some(*current_revision),
+            _ => None,
+        }
+    }
+
+    pub(in crate::app) fn message(&self, action: &str) -> String {
+        match self {
+            Self::RevisionConflict { .. } => {
+                format!("{action}: the map was edited elsewhere; refreshed, try again")
+            }
+            _ => format!("{action} failed: {self}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ProofreadEditFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RevisionConflict { message, .. } => out.write_str(message),
+            Self::Request(error) => error.fmt(out),
+            Self::Contract(message) => out.write_str(message),
+            Self::WorkspaceChanged => out.write_str("workspace changed before edit completed"),
+        }
+    }
+}
 
 macro_rules! post_proofread_edit {
     ($owner:expr, $label:expr, $body:expr, $done:expr, $route:ty) => {{
@@ -32,8 +93,8 @@ macro_rules! post_proofread_edit {
             let result = match target {
                 Ok(target) => post_route(&target, &body)
                     .await
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error),
+                    .map_err(ProofreadEditFailure::from_request),
+                Err(error) => Err(ProofreadEditFailure::Contract(error)),
             };
             if context.accepts() {
                 done.run(result);
@@ -186,7 +247,7 @@ impl ProofreadController {
         label: String,
         request: newvolim_protocol::SegmentMergeRequest,
         done: leptos::prelude::UnsyncCallback<
-            Result<newvolim_protocol::SegmentMapEditResponse, String>,
+            Result<newvolim_protocol::SegmentMapEditResponse, ProofreadEditFailure>,
         >,
     ) {
         post_proofread_edit!(
@@ -203,7 +264,7 @@ impl ProofreadController {
         label: String,
         request: newvolim_protocol::SegmentSplitRequest,
         done: leptos::prelude::UnsyncCallback<
-            Result<newvolim_protocol::SegmentSplitResponse, String>,
+            Result<newvolim_protocol::SegmentSplitResponse, ProofreadEditFailure>,
         >,
     ) {
         post_proofread_edit!(
@@ -220,7 +281,7 @@ impl ProofreadController {
         label: String,
         request: newvolim_protocol::SegmentDetachRequest,
         done: leptos::prelude::UnsyncCallback<
-            Result<newvolim_protocol::SegmentMapEditResponse, String>,
+            Result<newvolim_protocol::SegmentMapEditResponse, ProofreadEditFailure>,
         >,
     ) {
         post_proofread_edit!(
@@ -238,7 +299,7 @@ impl ProofreadController {
         redo: bool,
         request: newvolim_protocol::SegmentUndoRequest,
         done: leptos::prelude::UnsyncCallback<
-            Result<newvolim_protocol::SegmentMapEditResponse, String>,
+            Result<newvolim_protocol::SegmentMapEditResponse, ProofreadEditFailure>,
         >,
     ) {
         if redo {
@@ -273,7 +334,7 @@ impl ProofreadController {
                     newvolim_protocol::LabelPaintResponse,
                     Option<newvolim_protocol::LabelInspection>,
                 ),
-                String,
+                ProofreadEditFailure,
             >,
         >,
     ) {
@@ -289,12 +350,12 @@ impl ProofreadController {
         >(context.origin(), &path, &newvolim_protocol::NoParameters {});
         spawn_local(async move {
             let result = async {
-                let paint = paint?;
+                let paint = paint.map_err(ProofreadEditFailure::Contract)?;
                 let response = post_route(&paint, &request)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(ProofreadEditFailure::from_request)?;
                 if !context.accepts() {
-                    return Err("workspace changed before paint completed".into());
+                    return Err(ProofreadEditFailure::WorkspaceChanged);
                 }
                 let inspect = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::LabelsValue,
@@ -316,5 +377,50 @@ impl ProofreadController {
                 done.run(result);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_problem(
+        code: &str,
+        current_revision: Option<u64>,
+    ) -> RouteClientError<newvolim_protocol::ApiProblem> {
+        RouteClientError::Status {
+            method: "POST",
+            url: "/proofread".into(),
+            status: 409,
+            problem: newvolim_protocol::ApiProblem {
+                code: code.into(),
+                message: "conflict".into(),
+                details: None,
+                current_revision,
+            },
+        }
+    }
+
+    #[test]
+    fn only_typed_revision_conflict_requests_refresh() {
+        let revision = ProofreadEditFailure::from_request(status_problem(
+            newvolim_protocol::REVISION_CONFLICT_PROBLEM_CODE,
+            Some(23),
+        ));
+        assert_eq!(revision.current_revision(), Some(23));
+
+        let unrelated = ProofreadEditFailure::from_request(status_problem("conflict", None));
+        assert_eq!(unrelated.current_revision(), None);
+        assert!(matches!(unrelated, ProofreadEditFailure::Request(_)));
+    }
+
+    #[test]
+    fn malformed_revision_conflict_is_not_retryable() {
+        let failure = ProofreadEditFailure::from_request(status_problem(
+            newvolim_protocol::REVISION_CONFLICT_PROBLEM_CODE,
+            None,
+        ));
+        assert_eq!(failure.current_revision(), None);
+        assert!(matches!(failure, ProofreadEditFailure::Request(_)));
     }
 }

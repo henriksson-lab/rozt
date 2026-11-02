@@ -1,6 +1,7 @@
+use super::proofread_controller::ProofreadEditFailure;
 use super::Session;
 use crate::app::features::labels::proofread::{
-    conflict_message, typed_display_entity, ProofContext, ProofTool, ProofreadState, SeedSide,
+    typed_display_entity, ProofContext, ProofTool, ProofreadState, SeedSide,
 };
 use crate::app::services::feature_store::{LabelCommand, LayerId, ProofreadCommand};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
@@ -10,12 +11,15 @@ use newvolim_protocol::{
     SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
 };
 impl Session {
-    fn proof_failed(self, name: &str, action: &str, message: String) {
-        let text = conflict_message(action, &message);
+    fn proof_failed(self, name: &str, action: &str, failure: ProofreadEditFailure) {
+        let revision_conflict = failure.current_revision();
+        let text = failure.message(action);
         self.proofread.message(text.clone());
         self.shell.fail(text);
+        if revision_conflict.is_some() {
+            self.refresh_segment_maps(false);
+        }
         let _ = name;
-        self.refresh_segment_maps(false);
     }
 
     /// Select mask `id`; mapped layers also fetch the segment's fragment count.
@@ -298,7 +302,10 @@ impl Session {
             name.clone(),
             request,
             UnsyncCallback::new(
-                move |result: Result<newvolim_protocol::SegmentMapEditResponse, String>| {
+                move |result: Result<
+                    newvolim_protocol::SegmentMapEditResponse,
+                    ProofreadEditFailure,
+                >| {
                     match result {
                         Ok(response) => {
                             let survivor = response.edit.segments.first().copied().unwrap_or(a);
@@ -371,7 +378,7 @@ impl Session {
                 ),
             ),
         );
-        self.proofread.split(name.clone(), request, UnsyncCallback::new(move |result: Result<newvolim_protocol::SegmentSplitResponse, String>| {
+        self.proofread.split(name.clone(), request, UnsyncCallback::new(move |result: Result<newvolim_protocol::SegmentSplitResponse, ProofreadEditFailure>| {
             match result {
                 Ok(response) => {
                     if !self.commit_segment_map_status(
@@ -422,7 +429,10 @@ impl Session {
             name.clone(),
             request,
             UnsyncCallback::new(
-                move |result: Result<newvolim_protocol::SegmentMapEditResponse, String>| {
+                move |result: Result<
+                    newvolim_protocol::SegmentMapEditResponse,
+                    ProofreadEditFailure,
+                >| {
                     match result {
                         Ok(response) => {
                             let new_id = response.edit.segments.first().copied().unwrap_or(0);
@@ -506,7 +516,7 @@ impl Session {
                         newvolim_protocol::LabelPaintResponse,
                         Option<newvolim_protocol::LabelInspection>,
                     ),
-                    String,
+                    ProofreadEditFailure,
                 >| match result {
                     Ok((response, inspected)) => {
                         let accepted_revision = self
@@ -580,7 +590,10 @@ impl Session {
             redo,
             request,
             UnsyncCallback::new(
-                move |result: Result<newvolim_protocol::SegmentMapEditResponse, String>| {
+                move |result: Result<
+                    newvolim_protocol::SegmentMapEditResponse,
+                    ProofreadEditFailure,
+                >| {
                     match result {
                         Ok(response) => {
                             if !self.commit_segment_map_status(&identity, &name, response.status) {
