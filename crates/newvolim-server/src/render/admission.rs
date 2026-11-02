@@ -6,7 +6,6 @@ use std::{
     time::Instant,
 };
 
-use axum::http::StatusCode;
 use newvolim_portable::render_budget::is_unrenderable;
 use newvolim_protocol::{FrameRequest, RenderView};
 use palace_frame::{CameraControls, FrameSize};
@@ -14,7 +13,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     annotation_store::owner::AnnotationStore,
-    app_state::AppState,
     catalog::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
@@ -22,7 +20,6 @@ use crate::{
         service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
     },
     features::store::FeatureStore,
-    http::error::CanonicalApiError,
     jobs::store::owner::JobStore,
     render::{
         dispatcher::{
@@ -39,35 +36,63 @@ use crate::{
 };
 use newvolim_portable::session::LayerChannelSummary;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenderAdmissionErrorKind {
+    Invalid,
+    NotFound,
+    Conflict,
+    Capacity,
+    Unavailable,
+    Unrenderable,
+    Internal,
+}
+
+#[derive(Debug)]
+pub(crate) struct RenderAdmissionError {
+    pub(crate) kind: RenderAdmissionErrorKind,
+    pub(crate) message: String,
+}
+
+impl RenderAdmissionError {
+    pub(crate) fn new(kind: RenderAdmissionErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::new(RenderAdmissionErrorKind::Invalid, message)
+    }
+}
+
+impl From<CatalogAccessError> for RenderAdmissionError {
+    fn from(error: CatalogAccessError) -> Self {
+        let kind = match error.kind {
+            crate::catalog::service::CatalogAccessErrorKind::NotFound => {
+                RenderAdmissionErrorKind::NotFound
+            }
+            crate::catalog::service::CatalogAccessErrorKind::Internal => {
+                RenderAdmissionErrorKind::Internal
+            }
+        };
+        Self::new(kind, error.message)
+    }
+}
+
 /// Complete authority needed to admit render work, deliberately excluding unrelated HTTP,
 /// upload, authentication, model-training, saved-view, and SAM state.
 #[derive(Clone)]
 pub(crate) struct RenderRouteState {
-    catalog: CatalogSnapshotStore,
-    catalog_scan: CatalogScanCoordinator,
-    registry_config: RegistryConfig,
+    pub(super) catalog: CatalogSnapshotStore,
+    pub(super) catalog_scan: CatalogScanCoordinator,
+    pub(super) registry_config: RegistryConfig,
     pub(super) sessions: SessionStore,
-    annotations: AnnotationStore,
-    features: FeatureStore,
+    pub(super) annotations: AnnotationStore,
+    pub(super) features: FeatureStore,
     pub(super) jobs: JobStore,
     pub(super) render_queue: mpsc::Sender<RenderDispatchCommand>,
-    next_session_id: Arc<AtomicU64>,
-}
-
-impl axum::extract::FromRef<AppState> for RenderRouteState {
-    fn from_ref(state: &AppState) -> Self {
-        Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
-            sessions: state.sessions.clone(),
-            annotations: state.annotations.clone(),
-            features: state.features.clone(),
-            jobs: state.jobs.clone(),
-            render_queue: state.render_queue.clone(),
-            next_session_id: state.next_session_id.clone(),
-        }
-    }
+    pub(super) next_session_id: Arc<AtomicU64>,
 }
 
 impl RenderRouteState {
@@ -109,7 +134,7 @@ impl RenderRouteState {
         &self,
         dataset: String,
         edit: newvolim_protocol::ChannelEdit,
-    ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
+    ) -> Result<Vec<LayerChannelSummary>, RenderAdmissionError> {
         let root = self.resolve_dataset(&dataset)?;
         crate::dataset::image_group::application::ImageGroupApplication::new(
             self.sessions.clone(),
@@ -125,7 +150,7 @@ impl RenderRouteState {
         dataset: String,
         layer_id: u64,
         visible: bool,
-    ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
+    ) -> Result<Vec<LayerChannelSummary>, RenderAdmissionError> {
         let root = self.resolve_dataset(&dataset)?;
         crate::dataset::image_group::application::ImageGroupApplication::new(
             self.sessions.clone(),
@@ -139,16 +164,16 @@ impl RenderRouteState {
 
 fn image_group_error(
     error: crate::dataset::image_group::application::ImageGroupError,
-) -> CanonicalApiError {
-    let status = match error.kind {
+) -> RenderAdmissionError {
+    let kind = match error.kind {
         crate::dataset::image_group::application::ImageGroupErrorKind::Invalid => {
-            StatusCode::BAD_REQUEST
+            RenderAdmissionErrorKind::Invalid
         }
         crate::dataset::image_group::application::ImageGroupErrorKind::TaskFailed => {
-            StatusCode::INTERNAL_SERVER_ERROR
+            RenderAdmissionErrorKind::Internal
         }
     };
-    CanonicalApiError::new(status, error.message)
+    RenderAdmissionError::new(kind, error.message)
 }
 
 /// Shares admission, extent, source authorization, and renderer controls across HTTP and
@@ -158,7 +183,7 @@ pub(crate) async fn enqueue_render(
     state: &RenderRouteState,
     session_id: SessionId,
     request: FrameRequest,
-) -> Result<RenderOutput, CanonicalApiError> {
+) -> Result<RenderOutput, RenderAdmissionError> {
     let intent = request.render_intent;
     enqueue_render_work(
         state,
@@ -178,18 +203,17 @@ pub(crate) async fn enqueue_render_work(
     render_work: VolumeRenderWork,
     prepared_scene: Option<Arc<std::sync::OnceLock<PreparedScientificScene>>>,
     expected_sources: Option<&[newvolim_protocol::LayerSourceAuthority]>,
-) -> Result<RenderOutput, CanonicalApiError> {
+) -> Result<RenderOutput, RenderAdmissionError> {
     let session_started = Instant::now();
     validate_render_extent(request.width, request.height, request.view)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+        .map_err(RenderAdmissionError::invalid)?;
     if request.slice_axis > 2 {
-        return Err(CanonicalApiError::from((
-            StatusCode::BAD_REQUEST,
-            "sliceAxis must be 0, 1, or 2".to_owned(),
-        )));
+        return Err(RenderAdmissionError::invalid(
+            "sliceAxis must be 0, 1, or 2",
+        ));
     }
     let size = FrameSize::new(request.width, request.height)
-        .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| RenderAdmissionError::invalid(error.to_string()))?;
     let controls = CameraControls {
         orbit_delta: [request.orbit_x, request.orbit_y],
         zoom: request.zoom,
@@ -200,76 +224,72 @@ pub(crate) async fn enqueue_render_work(
     let controls = match request.view {
         RenderView::Volume => controls
             .validate()
-            .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?,
+            .map_err(|error| RenderAdmissionError::invalid(error.to_string()))?,
         RenderView::Orthogonal => {
             if slice_zooms
                 .iter()
                 .any(|zoom| !zoom.is_finite() || *zoom < 0.25)
             {
-                return Err(CanonicalApiError::from((
-                    StatusCode::BAD_REQUEST,
-                    "2D zoom must be finite and at least 0.25".to_owned(),
-                )));
+                return Err(RenderAdmissionError::invalid(
+                    "2D zoom must be finite and at least 0.25",
+                ));
             }
             if controls.focus_xyz.is_some_and(|focus| {
                 focus
                     .iter()
                     .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
             }) {
-                return Err(CanonicalApiError::from((
-                    StatusCode::BAD_REQUEST,
-                    "2D focus must be normalized to finite values in 0..=1".to_owned(),
-                )));
+                return Err(RenderAdmissionError::invalid(
+                    "2D focus must be normalized to finite values in 0..=1",
+                ));
             }
             controls
         }
     };
     #[cfg(test)]
-    let crosshair = request_crosshair(&request)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let crosshair = request_crosshair(&request).map_err(RenderAdmissionError::invalid)?;
     #[cfg(not(test))]
-    request_crosshair(&request)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    request_crosshair(&request).map_err(RenderAdmissionError::invalid)?;
     let root = state.resolve_dataset(&request.dataset)?;
     let feature_root = state.resolve_features(&request.dataset)?;
     let mut dataset_read_leases = state
         .jobs
         .acquire_dataset_reads([newvolim_protocol::DatasetId(request.dataset.clone())])
         .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
+        .map_err(|message| {
+            RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message)
+        })?;
     let captured = state
         .sessions
         .session_for(&request.dataset, &root)
-        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+        .map_err(RenderAdmissionError::invalid)?;
     let layer_sources = captured.layer_channels();
     let additional = layer_sources
         .iter()
         .map(|layer| newvolim_protocol::DatasetId(layer.dataset_id.clone()))
         .filter(|dataset| dataset.0 != request.dataset)
         .collect::<Vec<_>>();
-    dataset_read_leases.extend(
-        state
-            .jobs
-            .acquire_dataset_reads(additional)
-            .await
-            .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?,
-    );
+    dataset_read_leases.extend(state.jobs.acquire_dataset_reads(additional).await.map_err(
+        |message| RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message),
+    )?);
     // The preliminary session snapshot tells us which secondary datasets need leases. A writer
     // may have completed while those leases were being acquired, so validate every captured layer
     // under the complete lease set before admitting any source IO.
     for layer in &layer_sources {
         let canonical = newvolim_protocol::CanonicalDatasetId::new(layer.dataset_id.clone())
-            .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message.to_owned()))?;
+            .map_err(|message| {
+                RenderAdmissionError::new(RenderAdmissionErrorKind::Conflict, message)
+            })?;
         let (dataset, _, layer_root) = state.resolve_canonical_dataset_record(&canonical)?;
         let (publication, revision) = state
             .sessions
             .source_authority(dataset.as_str(), &layer_root)
             .map_err(|message| {
-                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                RenderAdmissionError::new(RenderAdmissionErrorKind::Internal, message)
             })?;
         if publication != layer.publication || revision != layer.source_revision {
-            return Err(CanonicalApiError::new(
-                StatusCode::CONFLICT,
+            return Err(RenderAdmissionError::new(
+                RenderAdmissionErrorKind::Conflict,
                 format!(
                     "image layer {} changed before render admission",
                     layer.instance_id
@@ -292,15 +312,18 @@ pub(crate) async fn enqueue_render_work(
                         source,
                     })
                     .map_err(|error| {
-                        CanonicalApiError::new(StatusCode::CONFLICT, error.to_string())
+                        RenderAdmissionError::new(
+                            RenderAdmissionErrorKind::Conflict,
+                            error.to_string(),
+                        )
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
         if actual != expected {
-            return Err(CanonicalApiError::from((
-                StatusCode::CONFLICT,
-                "volume scene layer publications changed before render admission".to_owned(),
-            )));
+            return Err(RenderAdmissionError::new(
+                RenderAdmissionErrorKind::Conflict,
+                "volume scene layer publications changed before render admission",
+            ));
         }
     }
     let captured_session = Some(captured);
@@ -345,34 +368,34 @@ pub(crate) async fn enqueue_render_work(
             },
         }))
         .map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => (
-                StatusCode::TOO_MANY_REQUESTS,
-                "render admission queue is full; retry the newest view".to_owned(),
+            mpsc::error::TrySendError::Full(_) => RenderAdmissionError::new(
+                RenderAdmissionErrorKind::Capacity,
+                "render admission queue is full; retry the newest view",
             ),
-            mpsc::error::TrySendError::Closed(_) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "renderer is shutting down".to_owned(),
+            mpsc::error::TrySendError::Closed(_) => RenderAdmissionError::new(
+                RenderAdmissionErrorKind::Unavailable,
+                "renderer is shutting down",
             ),
         })?;
     let rendered = response_receiver
         .await
         .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "renderer stopped before completing the request".to_owned(),
+            RenderAdmissionError::new(
+                RenderAdmissionErrorKind::Unavailable,
+                "renderer stopped before completing the request",
             )
         })?
         .map_err(|error| {
-            let status = if error == SUPERSEDED_MESSAGE {
-                StatusCode::CONFLICT
+            let kind = if error == SUPERSEDED_MESSAGE {
+                RenderAdmissionErrorKind::Conflict
             } else if error == PENDING_SESSION_LIMIT_MESSAGE {
-                StatusCode::TOO_MANY_REQUESTS
+                RenderAdmissionErrorKind::Capacity
             } else if is_unrenderable(&error) {
-                StatusCode::UNPROCESSABLE_ENTITY
+                RenderAdmissionErrorKind::Unrenderable
             } else {
-                StatusCode::INTERNAL_SERVER_ERROR
+                RenderAdmissionErrorKind::Internal
             };
-            (status, error)
+            RenderAdmissionError::new(kind, error)
         })?;
 
     Ok(rendered)

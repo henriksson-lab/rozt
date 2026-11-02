@@ -13,7 +13,7 @@ use crate::jobs::application::batch::{
     cancel_job_batch as cancel_batch, submit_job_batch as submit_batch, summarize_batch,
     BatchError, BatchErrorKind,
 };
-use crate::jobs::application::context::JobResolutionContext;
+use crate::jobs::application::context::JobBatchContext;
 use crate::jobs::routes::context::JobStoreRouteState;
 
 fn batch_error_to_api(error: BatchError) -> CanonicalApiError {
@@ -30,7 +30,7 @@ fn batch_error_to_api(error: BatchError) -> CanonicalApiError {
 }
 
 pub(crate) async fn submit_job_batch(
-    State(state): State<JobResolutionContext>,
+    State(state): State<JobBatchContext>,
     Extension(identity): Extension<Identity>,
     Json(submission): Json<JobBatchSubmission>,
 ) -> Result<(StatusCode, Json<JobBatchSubmissionResult>), CanonicalApiError> {

@@ -3,13 +3,13 @@ use newvolim_protocol::{JobSubmission, JobSummary};
 
 use crate::{
     auth_store::Identity, http::error::CanonicalApiError,
-    jobs::application::context::JobResolutionContext,
+    jobs::application::context::JobAdmissionContext,
 };
 
 use crate::jobs::admission::service::{submit_job_impl, JobAdmissionError, JobAdmissionErrorKind};
 
 pub(crate) async fn submit_job(
-    State(state): State<JobResolutionContext>,
+    State(state): State<JobAdmissionContext>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<JobSubmission>,
 ) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {

@@ -9,9 +9,7 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 
 use crate::auth_store::Identity;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::jobs::application::context::{
-    JobControlContext, JobPreviewContext, JobResolutionContext,
-};
+use crate::jobs::application::context::{JobControlContext, JobPreviewContext, JobRetryContext};
 use crate::jobs::application::operations::{
     clear_completed_jobs as clear_completed, clear_job as clear_one, label_preview_plane_tile,
     label_preview_summary, label_preview_xy_tile, mutate_job, retry_job as retry, JobMutation,
@@ -119,7 +117,7 @@ pub(crate) async fn job_label_preview_plane_tile(
 }
 
 pub(crate) async fn retry_job(
-    State(state): State<JobResolutionContext>,
+    State(state): State<JobRetryContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {

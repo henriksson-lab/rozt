@@ -1,7 +1,9 @@
 #[cfg(test)]
 use crate::catalog::model::is_dataset_name;
 use crate::http::limits::MAX_SOCKET_REQUEST_BYTES;
-use crate::render::admission::{enqueue_render, enqueue_render_work};
+use crate::render::admission::{
+    enqueue_render, enqueue_render_work, RenderAdmissionError, RenderAdmissionErrorKind,
+};
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
 use crate::render::encoding::RenderedFrame;
@@ -37,11 +39,43 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::{collections::HashMap, path::PathBuf};
 
+impl axum::extract::FromRef<crate::app_state::AppState> for RenderRouteState {
+    fn from_ref(state: &crate::app_state::AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+            annotations: state.annotations.clone(),
+            features: state.features.clone(),
+            jobs: state.jobs.clone(),
+            render_queue: state.render_queue.clone(),
+            next_session_id: state.next_session_id.clone(),
+        }
+    }
+}
+
 fn volume_renderer_available() -> bool {
     newvolim_render::RendererRegistry::builtin()
         .descriptors()
         .iter()
         .any(|descriptor| descriptor.backend != newvolim_render::planner::RenderBackend::EmptyScene)
+}
+
+fn render_error_status(kind: RenderAdmissionErrorKind) -> StatusCode {
+    match kind {
+        RenderAdmissionErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        RenderAdmissionErrorKind::NotFound => StatusCode::NOT_FOUND,
+        RenderAdmissionErrorKind::Conflict => StatusCode::CONFLICT,
+        RenderAdmissionErrorKind::Capacity => StatusCode::TOO_MANY_REQUESTS,
+        RenderAdmissionErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        RenderAdmissionErrorKind::Unrenderable => StatusCode::UNPROCESSABLE_ENTITY,
+        RenderAdmissionErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn render_error_to_api(error: RenderAdmissionError) -> CanonicalApiError {
+    CanonicalApiError::new(render_error_status(error.kind), error.message)
 }
 
 #[cfg(all(
@@ -80,7 +114,9 @@ pub(crate) async fn render_frame(
                 "view-session identity is not a canonical UUID".to_owned(),
             ))
         })?;
-    let rendered = enqueue_render(&state, session_id, request).await?;
+    let rendered = enqueue_render(&state, session_id, request)
+        .await
+        .map_err(render_error_to_api)?;
     let RenderOutput::Volume(rendered) = rendered else {
         unreachable!("volume HTTP request cannot produce slices")
     };
@@ -292,8 +328,8 @@ async fn present_socket_action(
     let sent = match action.presentation.take() {
         None => true,
         Some(SocketPresentation::Error { request_id, error }) => {
-            let (status, message) = error.into_parts();
-            send_socket_error(socket, request_id, status, &message)
+            let status = render_error_status(error.kind);
+            send_socket_error(socket, request_id, status, &error.message)
                 .await
                 .is_ok()
         }
@@ -374,6 +410,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, sess
                                         dataset,
                                         layers,
                                     })
+                                    .map_err(render_error_to_api)
                                     .map_err(|error| (Some(request_id), error))
                             }
                             SocketRequest::Visibility(edit) => {
@@ -390,6 +427,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, sess
                                     dataset,
                                     layers,
                                 })
+                                .map_err(render_error_to_api)
                                 .map_err(|error| (Some(request_id), error))
                             }
                             SocketRequest::Frame(request) => Err((

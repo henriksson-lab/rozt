@@ -112,12 +112,38 @@ while IFS=: read -r source line content; do
 done < <(rg -n '(axum::|CanonicalApiError|jobs::routes|super::routes)' \
     crates/newvolim-server/src/jobs/application -g '*.rs' || true)
 
+# Portable sibling modules consume canonical render owners, never the compatibility facade.
+while IFS=: read -r source line content; do
+    printf '%s:%s: portable sibling imports the routes compatibility facade: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'crate::routes' \
+    crates/newvolim-portable/src/comparison_slice.rs \
+    crates/newvolim-portable/src/overlay_gpu_tests.rs || true)
+
+# Render admission and socket-session state are application owners. HTTP status/problem mapping
+# belongs in render/routes.rs, alongside the other transport adaptation.
+while IFS=: read -r source line content; do
+    printf '%s:%s: render application state depends on HTTP transport: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(axum::|CanonicalApiError|StatusCode)' \
+    crates/newvolim-server/src/render/admission.rs \
+    crates/newvolim-server/src/render/socket_state.rs || true)
+
 while IFS=: read -r source line content; do
     printf '%s:%s: job route adapter contains application/storage orchestration: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
-done < <(rg -n '(begin_batch_admission|reserve_batch_outputs|commit_batch_admission|resolve_submission|staged_label_(levels|tile|plane_tile)|\.coordinator\(\)\.(clear_completed|clear_one))' \
+done < <(rg -n '(begin_batch_admission|reserve_batch_outputs|commit_batch_admission|resolve_submission|pin_current_dataset_versions|JobBatchStore|staged_label_(levels|tile|plane_tile)|\.coordinator\(\)\.(clear_completed|clear_one))' \
     crates/newvolim-server/src/jobs/routes -g '*.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: launch-draft route contains blocking/storage orchestration: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(bounded_storage|JobBatchStore|pin_current_dataset_versions)' \
+    crates/newvolim-server/src/jobs/routes/drafts.rs || true)
 
 # SAM application/domain owners are transport independent. Axum extractors, HTTP statuses, and
 # the route adapter must remain at the boundary rather than becoming hidden application inputs.

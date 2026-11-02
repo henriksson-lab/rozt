@@ -1,16 +1,12 @@
 //! Per-WebSocket render authority. Transport code owns bytes; this owner owns generations,
 //! retained scenes, cancellation, and refinement continuation.
 
-use crate::{
-    http::error::CanonicalApiError,
-    render::{
-        admission::RenderRouteState,
-        dispatcher::model::{RenderDispatchCommand, SessionId},
-        encoding::RenderedFrame,
-        frame::model::{PreparedScientificScene, RenderOutput, VolumeRenderWork},
-    },
+use crate::render::{
+    admission::{RenderAdmissionError, RenderAdmissionErrorKind, RenderRouteState},
+    dispatcher::model::{RenderDispatchCommand, SessionId},
+    encoding::RenderedFrame,
+    frame::model::{PreparedScientificScene, RenderOutput, VolumeRenderWork},
 };
-use axum::http::StatusCode;
 use newvolim_protocol::{
     FrameProgress, FrameRequest, FrameSocketBinaryCommand, LayerSourceAuthority, RenderView,
     VolumeRenderIntent,
@@ -69,7 +65,7 @@ pub(crate) struct SocketRenderCompletion {
     pub(crate) work: VolumeRenderWork,
     pub(crate) prepared_scene: Arc<OnceLock<PreparedScientificScene>>,
     pub(crate) source_authorities: Vec<LayerSourceAuthority>,
-    pub(crate) result: Result<RenderOutput, CanonicalApiError>,
+    pub(crate) result: Result<RenderOutput, RenderAdmissionError>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -84,7 +80,7 @@ pub(crate) struct RefinementTelemetry {
 pub(crate) enum SocketPresentation {
     Error {
         request_id: Option<u64>,
-        error: CanonicalApiError,
+        error: RenderAdmissionError,
     },
     Frame {
         request: FrameRequest,
@@ -161,7 +157,7 @@ impl SocketRenderSession {
                     Ok(false) => {
                         return Self::message(
                             None,
-                            StatusCode::CONFLICT,
+                            RenderAdmissionErrorKind::Conflict,
                             "volume scene dataset publication changed; reload the scene",
                         )
                     }
@@ -171,7 +167,7 @@ impl SocketRenderSession {
                     if existing.scene != message.scene {
                         return Self::message(
                             None,
-                            StatusCode::CONFLICT,
+                            RenderAdmissionErrorKind::Conflict,
                             "volume scene revision was reused with different state",
                         );
                     }
@@ -200,7 +196,7 @@ impl SocketRenderSession {
                 let Some(installed) = self.scenes.get(&camera.scene_revision).cloned() else {
                     return Self::message(
                         Some(camera.request_id),
-                        StatusCode::CONFLICT,
+                        RenderAdmissionErrorKind::Conflict,
                         "unknown volume scene revision",
                     );
                 };
@@ -210,7 +206,7 @@ impl SocketRenderSession {
                         self.scenes.remove(&camera.scene_revision);
                         return Self::message(
                             Some(camera.request_id),
-                            StatusCode::CONFLICT,
+                            RenderAdmissionErrorKind::Conflict,
                             "volume scene dataset publication changed; reinstall the scene",
                         );
                     }
@@ -349,7 +345,7 @@ impl SocketRenderSession {
                 if completion.refinement_passes >= MAX_REFINEMENT_PASSES {
                     return Self::message(
                         Some(request_id),
-                        StatusCode::INTERNAL_SERVER_ERROR,
+                        RenderAdmissionErrorKind::Internal,
                         "Palace did not converge within the bounded refinement pass limit",
                     );
                 }
@@ -437,14 +433,14 @@ impl SocketRenderSession {
     fn scene_is_current(
         &self,
         scene: &newvolim_protocol::VolumeScene,
-    ) -> Result<bool, CanonicalApiError> {
+    ) -> Result<bool, RenderAdmissionError> {
         self.sources_are_current(&scene.sources)
     }
 
     fn sources_are_current(
         &self,
         sources: &[LayerSourceAuthority],
-    ) -> Result<bool, CanonicalApiError> {
+    ) -> Result<bool, RenderAdmissionError> {
         if sources.is_empty() {
             return Ok(false);
         }
@@ -457,7 +453,7 @@ impl SocketRenderSession {
                 .sessions
                 .source_authority(dataset.as_str(), &root)
                 .map_err(|error| {
-                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
+                    RenderAdmissionError::new(RenderAdmissionErrorKind::Internal, error)
                 })?;
             if dataset != expected.source.dataset_id
                 || publication != expected.source.publication
@@ -472,7 +468,7 @@ impl SocketRenderSession {
     async fn validate_presentation(
         &self,
         sources: &[LayerSourceAuthority],
-    ) -> Result<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>, CanonicalApiError> {
+    ) -> Result<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>, RenderAdmissionError> {
         let lease = self
             .state
             .jobs
@@ -480,24 +476,27 @@ impl SocketRenderSession {
                 newvolim_protocol::DatasetId(source.source.dataset_id.as_str().to_owned())
             }))
             .await
-            .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
+            .map_err(|message| {
+                RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message)
+            })?;
         if self.sources_are_current(sources)? {
             Ok(lease)
         } else {
-            Err(CanonicalApiError::new(
-                StatusCode::CONFLICT,
-                "volume source publication changed before presentation".into(),
+            Err(RenderAdmissionError::new(
+                RenderAdmissionErrorKind::Conflict,
+                "volume source publication changed before presentation",
             ))
         }
     }
 
-    fn error(request_id: Option<u64>, error: CanonicalApiError) -> SocketAction {
+    fn error(request_id: Option<u64>, error: RenderAdmissionError) -> SocketAction {
         SocketAction::present(SocketPresentation::Error { request_id, error })
     }
-    fn message(request_id: Option<u64>, status: StatusCode, message: &str) -> SocketAction {
-        Self::error(
-            request_id,
-            CanonicalApiError::new(status, message.to_owned()),
-        )
+    fn message(
+        request_id: Option<u64>,
+        kind: RenderAdmissionErrorKind,
+        message: &str,
+    ) -> SocketAction {
+        Self::error(request_id, RenderAdmissionError::new(kind, message))
     }
 }

@@ -12,7 +12,7 @@ use crate::catalog::service::{CatalogAccessError, CatalogAccessErrorKind};
 use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
 use crate::features::table_revision::object_table_revision;
 use crate::jobs::application::compatibility::compatibility_for;
-use crate::jobs::application::context::JobResolutionContext;
+use crate::jobs::application::context::JobAdmissionContext;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -135,7 +135,7 @@ impl JobAdmissionService {
 }
 
 pub(crate) async fn resolve_submission(
-    state: JobResolutionContext,
+    state: JobAdmissionContext,
     actor: &str,
     mut request: JobSubmission,
 ) -> Result<ResolvedSubmission, JobAdmissionError> {
@@ -781,7 +781,7 @@ pub(crate) async fn resolve_submission(
 }
 
 pub(crate) async fn submit_job_impl(
-    state: JobResolutionContext,
+    state: JobAdmissionContext,
     actor: String,
     request: JobSubmission,
     deferred: bool,

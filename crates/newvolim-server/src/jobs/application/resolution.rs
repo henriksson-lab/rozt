@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 
 use super::compatibility::{compatibility_for, CompatibilityError, CompatibilityErrorKind};
 use crate::jobs::admission::service::resolve_submission;
-use crate::jobs::application::context::JobResolutionContext;
+use crate::jobs::application::context::JobCompatibilityResolutionContext;
 
 fn compatibility_submission(
-    state: &JobResolutionContext,
+    state: &JobCompatibilityResolutionContext,
     request: &JobCompatibilityRequest,
 ) -> Result<JobSubmission, CompatibilityError> {
     let definition = state
@@ -75,7 +75,7 @@ fn compatibility_submission(
 }
 
 pub(crate) async fn resolve_compatibility(
-    state: JobResolutionContext,
+    state: JobCompatibilityResolutionContext,
     actor: &str,
     request: &JobCompatibilityRequest,
 ) -> Result<JobCompatibilityResult, CompatibilityError> {
@@ -101,7 +101,7 @@ pub(crate) async fn resolve_compatibility(
         return Ok(basic);
     }
     let submission = compatibility_submission(&state, request)?;
-    resolve_submission(state, actor, submission)
+    resolve_submission(state.admission, actor, submission)
         .await
         .map(|resolved| resolved.compatibility)
         .map_err(|error| {

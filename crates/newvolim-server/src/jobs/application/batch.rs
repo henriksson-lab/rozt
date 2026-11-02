@@ -11,7 +11,7 @@ use newvolim_protocol::{
     RequestedOutputPlacement,
 };
 
-use crate::jobs::application::context::JobResolutionContext;
+use crate::jobs::application::context::{JobBatchContext, JobCompatibilityResolutionContext};
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -118,7 +118,7 @@ fn selected_batch_datasets(inputs: &JobInputSelection) -> Result<Vec<DatasetInpu
 }
 
 fn batch_requests(
-    state: &JobResolutionContext,
+    state: &JobBatchContext,
     submission: &JobBatchSubmission,
 ) -> Result<(JobBatchMode, Vec<JobSubmission>), BatchError> {
     let definition = state
@@ -265,7 +265,7 @@ fn batch_requests(
 }
 
 pub(crate) async fn submit_job_batch(
-    state: JobResolutionContext,
+    state: JobBatchContext,
     actor: String,
     submission: JobBatchSubmission,
 ) -> Result<JobBatchSubmissionResult, BatchError> {
@@ -306,7 +306,7 @@ pub(crate) async fn submit_job_batch(
 }
 
 async fn coordinate_job_batch(
-    state: JobResolutionContext,
+    state: JobBatchContext,
     actor: String,
     mut submission: JobBatchSubmission,
 ) -> Result<JobBatchSubmissionResult, BatchError> {
@@ -337,7 +337,9 @@ async fn coordinate_job_batch(
                 .into());
         }
         let recomputed = resolve_compatibility(
-            state.clone(),
+            JobCompatibilityResolutionContext {
+                admission: state.admission.clone(),
+            },
             &actor,
             &JobCompatibilityRequest {
                 definition_id: submission.definition_id.clone(),
@@ -453,7 +455,7 @@ async fn coordinate_job_batch(
     for (request, (reserved_job_id, _)) in requests.into_iter().zip(&planned_children) {
         let input = request.input_dataset.clone();
         let summary = match submit_job_impl(
-            state.clone(),
+            state.admission.clone(),
             actor.clone(),
             request,
             true,

@@ -4,9 +4,7 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 
 use crate::dataset::imaging::XY_TILE_EDGE;
 use crate::jobs::admission::service::resolve_submission;
-use crate::jobs::application::context::{
-    JobControlContext, JobPreviewContext, JobResolutionContext,
-};
+use crate::jobs::application::context::{JobControlContext, JobPreviewContext, JobRetryContext};
 use crate::server_services::{bounded_storage, scoped_blocking};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,7 +214,7 @@ pub(crate) async fn label_preview_plane_tile(
 }
 
 pub(crate) async fn retry_job(
-    state: JobResolutionContext,
+    state: JobRetryContext,
     actor: String,
     id: String,
 ) -> Result<JobSummary, OperationsError> {
@@ -225,7 +223,7 @@ pub(crate) async fn retry_job(
             .coordinator()
             .retry_request(&id)
             .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    let resolved = resolve_submission(state.clone(), &actor, request)
+    let resolved = resolve_submission(state.admission.clone(), &actor, request)
         .await
         .map_err(|error| {
             OperationsError::new(OperationsErrorKind::Invalid, error.into_message())
