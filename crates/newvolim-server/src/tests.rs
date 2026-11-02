@@ -1889,6 +1889,99 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
     std::thread::sleep(Duration::from_millis(100));
 }
 
+/// Opt-in release benchmark for allocation traffic on a camera-only warm frame. Run with:
+///
+/// `cargo test --release -p newvolim-server --features allocation-profiling \
+/// native_warm_camera_frame_attributes_allocations -- --ignored --exact --nocapture \
+/// --test-threads=1`
+#[cfg(feature = "allocation-profiling")]
+#[test]
+#[ignore = "requires local Vulkan and the opt-in allocation profiler"]
+fn native_warm_camera_frame_attributes_allocations() {
+    use crate::render::{
+        allocation_probe::{AllocationPhase, AllocationProfile},
+        encoding::palace_native_scalar_request,
+        frame::service::render_prepared_volume_frame,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("native-allocation-profile.zarr");
+    write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
+    let store = SessionStore::default();
+    let session = store.session_for("allocation-profile", &root).unwrap();
+    let native = palace_native_scalar_request(&session).expect("fixture stays on native route");
+    let root_identity = native.root.clone();
+    let transfer_identity = native.transfers.clone();
+    let prepared = crate::render::frame::model::PreparedScientificScene {
+        session: Some(session.clone()),
+        markers: std::sync::Arc::new(MarkerSet::default()),
+        native_volume: Some(native.clone()),
+    };
+    let service = PalaceNativeService::start(PalaceNativeConfig::default()).unwrap();
+    let size = FrameSize::new(128, 96).unwrap();
+    let render = |controls| {
+        let mut stage = RenderStageRelease::detached();
+        render_prepared_volume_frame(
+            &prepared,
+            &root,
+            size,
+            controls,
+            Some(&service),
+            VolumeRenderIntent::Settled,
+            false,
+            VolumeImageCodec::LosslessWebp,
+            &mut stage,
+        )
+        .unwrap()
+    };
+
+    let cold = render(CameraControls::default());
+    assert!(cold.renderer.starts_with("palace-vulkan"));
+    let before = AllocationProfile::snapshot();
+    let warm = render(
+        CameraControls {
+            orientation: Some([0.0, 0.087_155_74, 0.0, 0.996_194_7]),
+            ..CameraControls::default()
+        }
+        .validate()
+        .unwrap(),
+    );
+    let profile = AllocationProfile::snapshot().since(before);
+    let timings = warm.native_timings.expect("native timings");
+    eprintln!(
+        "warm camera allocation profile: {profile}; source={:.3} ms graph={:.3} ms GPU/readback={:.3} ms encode={:.3} ms",
+        timings.source_ms,
+        timings.frame_graph_ms,
+        timings.resolve_readback_ms,
+        warm.encode_ms,
+    );
+
+    assert!(
+        timings.source_cache_hit,
+        "warm camera reopened source metadata"
+    );
+    assert_eq!(
+        profile.phase(AllocationPhase::ScenePrepare).calls,
+        0,
+        "camera-only request rematerialized scientific scene state"
+    );
+    assert_eq!(
+        profile.phase(AllocationPhase::Plan).calls,
+        0,
+        "camera-only request allocated while selecting its already-admitted renderer"
+    );
+    assert_eq!(
+        profile.phase(AllocationPhase::OverlayPrepare).calls,
+        0,
+        "empty immutable overlay state expanded on the warm camera path"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&native.root, &root_identity)
+            && std::sync::Arc::ptr_eq(&native.transfers, &transfer_identity),
+        "camera-only request replaced its immutable source recipe"
+    );
+}
+
 #[test]
 fn fixture_volume_response_carries_the_paired_palace_depth_attachment() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -70,6 +70,20 @@ use palace_frame::{
 };
 #[cfg(feature = "renderer-native")]
 use std::path::PathBuf;
+#[cfg(feature = "renderer-native")]
+use std::sync::Arc;
+
+/// Camera-invariant Palace source recipe, materialized once per installed scene revision.
+///
+/// A camera request only clones these two `Arc`s. In particular, it does not rediscover the
+/// session's visible layers, rebuild transfer functions, or allocate/copy source paths. Palace's
+/// own persistent renderer remains responsible for the corresponding operator/GPU caches.
+#[cfg(feature = "renderer-native")]
+#[derive(Clone)]
+pub(crate) struct PreparedNativeVolume {
+    pub(crate) root: Arc<PathBuf>,
+    pub(crate) transfers: Arc<[(ScalarVolumeSource, ScalarTransfer)]>,
+}
 
 pub(crate) fn encode_portable_volume_transport(
     attachments: &palace_core::gpu::PortableFrameAttachments,
@@ -135,11 +149,9 @@ pub(crate) fn encode_palace_volume_transport(
 }
 
 #[cfg(feature = "renderer-native")]
-pub(crate) fn palace_native_scalar_request(
-    session: &LocalSession,
-) -> Option<(PathBuf, Vec<(ScalarVolumeSource, ScalarTransfer)>)> {
+pub(crate) fn palace_native_scalar_request(session: &LocalSession) -> Option<PreparedNativeVolume> {
     let native = session.palace_native_scalar_channels()?;
-    let root = native.first()?.root.clone();
+    let root = Arc::new(native.first()?.root.clone());
     let channels = native
         .into_iter()
         .map(|native| {
@@ -189,7 +201,10 @@ pub(crate) fn palace_native_scalar_request(
             ))
         })
         .collect::<Option<Vec<_>>>()?;
-    Some((root, channels))
+    Some(PreparedNativeVolume {
+        root,
+        transfers: channels.into(),
+    })
 }
 
 #[cfg(feature = "renderer-native")]

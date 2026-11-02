@@ -21,9 +21,11 @@ use palace_frame::{CameraControls, FrameSize};
 #[cfg(feature = "renderer-native")]
 use crate::render::encoding::{
     encode_palace_volume_transport, palace_native_markers, palace_native_masks,
-    palace_native_scalar_request,
+    palace_native_scalar_request, PreparedNativeVolume,
 };
-use crate::render::frame::model::{FrameRenderFailure, FrameRenderFailureKind};
+use crate::render::frame::model::{
+    FrameRenderFailure, FrameRenderFailureKind, PreparedScientificScene,
+};
 use crate::render::{
     completion::RenderStageRelease,
     encoding::encode_portable_volume_transport,
@@ -49,14 +51,76 @@ pub(crate) fn render_volume_frame(
     image_codec: VolumeImageCodec,
     stage: &mut RenderStageRelease,
 ) -> Result<VolumeRenderFrame, FrameRenderFailure> {
-    if let Some(session) = session {
+    render_volume_frame_with_prepared_native(
+        session,
+        root,
+        size,
+        controls,
+        markers,
+        palace_native,
+        render_intent,
+        wants_depth,
+        image_codec,
+        stage,
+        None,
+    )
+}
+
+pub(crate) fn render_prepared_volume_frame(
+    prepared: &PreparedScientificScene,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    palace_native: Option<&PalaceNativeService>,
+    render_intent: VolumeRenderIntent,
+    wants_depth: bool,
+    image_codec: VolumeImageCodec,
+    stage: &mut RenderStageRelease,
+) -> Result<VolumeRenderFrame, FrameRenderFailure> {
+    render_volume_frame_with_prepared_native(
+        prepared.session.as_ref(),
+        root,
+        size,
+        controls,
+        &prepared.markers,
+        palace_native,
+        render_intent,
+        wants_depth,
+        image_codec,
+        stage,
         #[cfg(feature = "renderer-native")]
-        let native_request = palace_native_scalar_request(session);
+        prepared.native_volume.clone(),
+        #[cfg(not(feature = "renderer-native"))]
+        None,
+    )
+}
+
+fn render_volume_frame_with_prepared_native(
+    session: Option<&LocalSession>,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    markers: &MarkerSet,
+    palace_native: Option<&PalaceNativeService>,
+    render_intent: VolumeRenderIntent,
+    wants_depth: bool,
+    image_codec: VolumeImageCodec,
+    stage: &mut RenderStageRelease,
+    #[cfg(feature = "renderer-native")] prepared_native: Option<PreparedNativeVolume>,
+    #[cfg(not(feature = "renderer-native"))] _prepared_native: Option<()>,
+) -> Result<VolumeRenderFrame, FrameRenderFailure> {
+    if let Some(session) = session {
+        let plan_allocation_phase = crate::render::allocation_probe::AllocationPhaseGuard::enter(
+            crate::render::allocation_probe::AllocationPhase::Plan,
+        );
+        #[cfg(feature = "renderer-native")]
+        let native_request = prepared_native.or_else(|| palace_native_scalar_request(session));
         #[cfg(feature = "renderer-native")]
         let native_available = palace_native.is_some() && native_request.is_some();
         #[cfg(not(feature = "renderer-native"))]
         let native_available = false;
         let render_plan = scene_render_plan(session, markers, wants_depth, true, native_available);
+        drop(plan_allocation_phase);
         let semantics = render_plan.intent;
         #[cfg(not(feature = "overlay-scientific"))]
         if semantics.projected_annotations
@@ -126,9 +190,13 @@ pub(crate) fn render_volume_frame(
         #[cfg(feature = "renderer-native")]
         let native_admitted = render_plan.attempt(RenderBackend::PalaceNativeScene);
         #[cfg(feature = "renderer-native")]
-        if let (Some(service), Some((native_root, transfers)), Some(plan)) =
+        if let (Some(service), Some(native), Some(plan)) =
             (palace_native, native_request, native_admitted)
         {
+            let overlay_allocation_phase =
+                crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                    crate::render::allocation_probe::AllocationPhase::OverlayPrepare,
+                );
             let annotation_projection_started = Instant::now();
             let annotations = service.with_annotation_projection_scratch(|scratch| {
                 let mut annotations = service.take_annotation_packets()?;
@@ -188,22 +256,29 @@ pub(crate) fn render_volume_frame(
                 VolumeRenderIntent::Interactive => PALACE_INTERACTIVE_BUDGET,
                 VolumeRenderIntent::Settled | VolumeRenderIntent::Final => PALACE_SETTLED_BUDGET,
             };
+            drop(overlay_allocation_phase);
             let palace_worker_started = Instant::now();
-            let native_result = service.render(
-                &native_root,
-                size,
-                controls,
-                transfers,
-                annotations,
-                world_annotations,
-                native_masks,
-                native_markers,
-                overlay_camera,
-                ProgressiveFramePolicy {
-                    frame_duration,
-                    read_depth,
-                },
-            );
+            let native_result = {
+                let _allocation_phase =
+                    crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                        crate::render::allocation_probe::AllocationPhase::Renderer,
+                    );
+                service.render(
+                    native.root,
+                    size,
+                    controls,
+                    native.transfers,
+                    annotations,
+                    world_annotations,
+                    native_masks,
+                    native_markers,
+                    overlay_camera,
+                    ProgressiveFramePolicy {
+                        frame_duration,
+                        read_depth,
+                    },
+                )
+            };
             let palace_worker_ms = palace_worker_started.elapsed().as_secs_f64() * 1_000.0;
             match native_result {
                 Ok(native) => {
@@ -238,6 +313,10 @@ pub(crate) fn render_volume_frame(
                         "palace-vulkan-preview"
                     };
                     let attachment_started = Instant::now();
+                    let presentation_allocation_phase =
+                        crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                            crate::render::allocation_probe::AllocationPhase::Presentation,
+                        );
                     if let Some(native) = native.attachments.portable_frame_attachments() {
                         let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
                         let overlay_started = Instant::now();
@@ -264,7 +343,12 @@ pub(crate) fn render_volume_frame(
                             |error| format!("native composition contract failed: {error:?}"),
                         )?;
                         let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
+                        drop(presentation_allocation_phase);
                         let encode_started = Instant::now();
+                        let _encode_allocation_phase =
+                            crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                                crate::render::allocation_probe::AllocationPhase::Encode,
+                            );
                         let (png, pfm) = encode_portable_volume_transport(
                             &attachments,
                             wants_depth,
@@ -294,7 +378,12 @@ pub(crate) fn render_volume_frame(
                             },
                         )?;
                         let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
+                        drop(presentation_allocation_phase);
                         let encode_started = Instant::now();
+                        let _encode_allocation_phase =
+                            crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                                crate::render::allocation_probe::AllocationPhase::Encode,
+                            );
                         let (png, pfm) = encode_palace_volume_transport(
                             &native.attachments,
                             false,
@@ -317,6 +406,7 @@ pub(crate) fn render_volume_frame(
                             portable_phases: Default::default(),
                         });
                     }
+                    drop(presentation_allocation_phase);
                     eprintln!(
                         "Palace native route returned no depth attachment for {}",
                         root.display()
@@ -345,8 +435,13 @@ pub(crate) fn render_volume_frame(
             let portable_gpu_before = session.portable_gpu_total_ms();
             let portable_phases_before = session.portable_host_phase_totals();
             let portable_started = Instant::now();
-            let portable_result =
-                execute_portable_render_plan(session, request, markers, &render_plan);
+            let portable_result = {
+                let _allocation_phase =
+                    crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                        crate::render::allocation_probe::AllocationPhase::Renderer,
+                    );
+                execute_portable_render_plan(session, request, markers, &render_plan)
+            };
             match portable_result {
                 Ok((plan, executed_frame)) => {
                     if executed_frame.execution.backend != plan.backend {
@@ -394,6 +489,10 @@ pub(crate) fn render_volume_frame(
                         RouteRenderer::Native => "portable-native",
                     };
                     let overlay_started = Instant::now();
+                    let presentation_allocation_phase =
+                        crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                            crate::render::allocation_probe::AllocationPhase::Presentation,
+                        );
                     let composite_annotations = !executed_composition
                         .is_consumed(CompositionSemantic::ProjectedAnnotations)
                         || !executed_composition.is_consumed(CompositionSemantic::WorldAnnotations);
@@ -410,7 +509,12 @@ pub(crate) fn render_volume_frame(
                     )?;
                     stage.release();
                     let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
+                    drop(presentation_allocation_phase);
                     let encode_started = Instant::now();
+                    let _encode_allocation_phase =
+                        crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                            crate::render::allocation_probe::AllocationPhase::Encode,
+                        );
                     let (png, pfm) =
                         encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
                     let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
@@ -498,10 +602,10 @@ fn render_palace_native(
     match service {
         Some(service) => service
             .render(
-                root,
+                std::sync::Arc::new(root.to_path_buf()),
                 size,
                 controls,
-                Vec::new(),
+                std::sync::Arc::from([]),
                 Vec::new(),
                 None,
                 Vec::new(),

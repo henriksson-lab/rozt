@@ -24,19 +24,15 @@ use palace_frame::{
     ScalarVolumeSource,
 };
 #[cfg(feature = "renderer-native")]
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[cfg(feature = "renderer-native")]
 enum PalaceNativeRequest {
     Render {
-        root: PathBuf,
+        root: Arc<PathBuf>,
         size: FrameSize,
         controls: CameraControls,
-        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
+        transfers: Arc<[(ScalarVolumeSource, ScalarTransfer)]>,
         annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
         world_annotations: Option<palace_frame::NativeWorldAnnotationPacket>,
         masks: Vec<NativeMaskVolume>,
@@ -51,7 +47,7 @@ enum PalaceNativeRequest {
     Refine {
         size: FrameSize,
         controls: CameraControls,
-        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
+        transfers: Arc<[(ScalarVolumeSource, ScalarTransfer)]>,
         frame_duration: Duration,
         response: std::sync::mpsc::SyncSender<Result<PersistentRefineResult, String>>,
     },
@@ -132,7 +128,7 @@ impl PalaceNativeService {
                             response,
                         } => {
                             let result = match renderer.as_mut() {
-                                Ok(renderer) => match transfers.as_slice() {
+                                Ok(renderer) => match transfers.as_ref() {
                                     [(source, transfer)] if !annotations.is_empty() || world_annotations.is_some() || !masks.is_empty() || !markers.is_empty() => renderer
                                         .render_local_zarr_scalar_selection_with_annotations_versioned_using(
                                             &source.root, source.selection.clone(), size, controls, *transfer, &annotations,
@@ -157,7 +153,7 @@ impl PalaceNativeService {
                                         ),
                                     [] => renderer
                                         .render_local_zarr_with_camera_attachments_using_versioned(
-                                            &root,
+                                            root.as_path(),
                                             size,
                                             controls,
                                             palace_frame::CameraRenderOptions::default(),
@@ -180,7 +176,7 @@ impl PalaceNativeService {
                             response,
                         } => {
                             let result = match renderer.as_mut() {
-                                Ok(renderer) => match transfers.as_slice() {
+                                Ok(renderer) => match transfers.as_ref() {
                                     [(source, transfer)] => renderer
                                         .refine_local_zarr_scalar_selection_versioned(
                                             &source.root, source.selection.clone(), size, controls, *transfer,
@@ -249,10 +245,10 @@ impl PalaceNativeService {
 
     pub(crate) fn render(
         &self,
-        root: &Path,
+        root: Arc<PathBuf>,
         size: FrameSize,
         controls: CameraControls,
-        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
+        transfers: Arc<[(ScalarVolumeSource, ScalarTransfer)]>,
         annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
         world_annotations: Option<palace_frame::NativeWorldAnnotationPacket>,
         masks: Vec<NativeMaskVolume>,
@@ -264,7 +260,7 @@ impl PalaceNativeService {
         self.worker
             .requests
             .send(PalaceNativeRequest::Render {
-                root: root.to_path_buf(),
+                root,
                 size,
                 controls,
                 transfers,
@@ -293,7 +289,7 @@ impl PalaceNativeService {
         &self,
         size: FrameSize,
         controls: CameraControls,
-        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
+        transfers: Arc<[(ScalarVolumeSource, ScalarTransfer)]>,
         frame_duration: Duration,
     ) -> Result<PersistentRefineResult, String> {
         let (response, receive) = std::sync::mpsc::sync_channel(1);

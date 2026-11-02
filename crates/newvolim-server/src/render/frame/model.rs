@@ -51,6 +51,8 @@ pub(crate) struct FrameRenderRequest {
 pub(crate) struct PreparedScientificScene {
     pub(crate) session: Option<LocalSession>,
     pub(crate) markers: Arc<MarkerSet>,
+    #[cfg(feature = "renderer-native")]
+    pub(crate) native_volume: Option<crate::render::encoding::PreparedNativeVolume>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

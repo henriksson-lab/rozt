@@ -1,4 +1,5 @@
 pub(crate) mod admission;
+pub(crate) mod allocation_probe;
 pub(crate) mod dispatcher;
 
 pub(crate) mod frame;

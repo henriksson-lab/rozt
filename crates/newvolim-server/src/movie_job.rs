@@ -405,9 +405,13 @@ fn prepare_frozen_scientific_scene(
         spacing,
         newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET as usize,
     )?;
+    #[cfg(feature = "renderer-native")]
+    let native_volume = crate::render::encoding::palace_native_scalar_request(&session);
     Ok(PreparedScientificScene {
         session: Some(session),
         markers,
+        #[cfg(feature = "renderer-native")]
+        native_volume,
     })
 }
 

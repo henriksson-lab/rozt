@@ -1,13 +1,11 @@
 use crate::render::dispatcher::model::{FrameJob, RenderDispatchCommand, SessionId};
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
-#[cfg(feature = "renderer-native")]
-use crate::render::encoding::palace_native_scalar_request;
 use crate::render::encoding::{RenderedFrame, RenderedFramePayload, VolumeImageCodec};
 use crate::render::frame::model::{
     FrameRenderFailure, FrameRenderFailureKind, FrameSceneAuthority, PreparedScientificScene,
     RenderOutput, RenderedRefinement, VolumeRenderWork,
 };
-use crate::render::frame::service::render_volume_frame;
+use crate::render::frame::service::render_prepared_volume_frame;
 use crate::render::telemetry::{RenderedFrameTelemetry, RenderedObjectCounts};
 #[cfg(test)]
 use crate::{movie_job, render::frame::model::RenderedOrthogonal};
@@ -25,7 +23,6 @@ use newvolim_portable::render::{
     error::{PortableRenderFailure, PortableRenderFailureKind},
     slices::portable_orthogonal_slice_pngs_for_view,
 };
-use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{RenderView, VolumeRenderIntent};
 #[cfg(test)]
 use palace_frame::render_local_zarr_orthogonal_at_png;
@@ -151,24 +148,29 @@ pub(crate) fn close_render_session(
 }
 
 fn refine_volume_frame(
-    session: Option<&LocalSession>,
+    prepared: Option<&PreparedScientificScene>,
     size: FrameSize,
     controls: CameraControls,
     palace_native: Option<&PalaceNativeService>,
 ) -> Result<PersistentRefineResult, String> {
     #[cfg(not(feature = "renderer-native"))]
     {
-        let _ = (session, size, controls, palace_native);
+        let _ = (prepared, size, controls, palace_native);
         Err("native Palace refinement is not installed in this server build".into())
     }
     #[cfg(feature = "renderer-native")]
     {
-        let session = session.ok_or("Palace refinement has no captured image recipe")?;
-        let (_native_root, transfers) = palace_native_scalar_request(session)
+        let native = prepared
+            .and_then(|prepared| prepared.native_volume.as_ref())
             .ok_or("Palace refinement scene no longer satisfies native capability")?;
         palace_native
             .ok_or("Palace Vulkan worker is unavailable")?
-            .refine(size, controls, transfers, PALACE_REFINEMENT_BUDGET)
+            .refine(
+                size,
+                controls,
+                native.transfers.clone(),
+                PALACE_REFINEMENT_BUDGET,
+            )
     }
 }
 
@@ -212,15 +214,10 @@ fn start_render(
         let started = Instant::now();
         let result = match request.view {
             RenderView::Volume if request.render_work == VolumeRenderWork::Refine => {
-                let session = scene
-                    .prepared_scene
-                    .as_ref()
-                    .and_then(|cell| cell.get())
-                    .and_then(|prepared| prepared.session.as_ref())
-                    .or_else(|| scene.captured_session.as_deref());
+                let prepared = scene.prepared_scene.as_ref().and_then(|cell| cell.get());
                 {
                     refine_volume_frame(
-                        session,
+                        prepared,
                         request.size,
                         request.controls,
                         palace_native.as_ref(),
@@ -265,12 +262,11 @@ fn start_render(
                     .map_err(FrameRenderFailure::internal)
                     .and_then(|prepared| {
                         let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1_000.0;
-                        render_volume_frame(
-                            prepared.session.as_ref(),
+                        let rendered = render_prepared_volume_frame(
+                            &prepared,
                             &scene.root,
                             request.size,
                             request.controls,
-                            &prepared.markers,
                             palace_native.as_ref(),
                             match request.render_work {
                                 VolumeRenderWork::Present(intent) => intent,
@@ -292,8 +288,8 @@ fn start_render(
                                 VolumeRenderWork::Refine => unreachable!(),
                             },
                             &mut stage,
-                        )
-                        .map(|frame| {
+                        );
+                        rendered.map(|frame| {
                             (
                                 frame,
                                 prepared.markers.shown(),

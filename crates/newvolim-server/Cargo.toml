@@ -75,6 +75,9 @@ source-local = ["newvolim-io/source-local", "newvolim-portable/source-local"]
 source-http = ["newvolim-io/source-http", "newvolim-portable/source-http"]
 source-s3 = ["newvolim-io/source-s3", "newvolim-portable/source-s3"]
 sam-cuda = ["job-sam", "blockflow/sam-cuda"]
+# Isolated release benchmark support. This is deliberately off in ordinary servers: the global
+# allocator records allocation traffic against explicitly scoped render phases.
+allocation-profiling = []
 
 [dependencies]
 axum = { version = "0.8", features = ["json", "ws"] }

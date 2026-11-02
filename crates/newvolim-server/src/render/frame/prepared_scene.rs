@@ -40,6 +40,9 @@ impl PreparedSceneBuilder<'_> {
         selected_label_overlays: &[SelectedLabel3dRequest],
         instance_overlays: &[newvolim_protocol::ImageInstanceOverlays],
     ) -> Result<PreparedScientificScene, String> {
+        let _allocation_phase = crate::render::allocation_probe::AllocationPhaseGuard::enter(
+            crate::render::allocation_probe::AllocationPhase::ScenePrepare,
+        );
         let markers = if let Some(session) = session.as_mut() {
             scene.map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))?;
             bind_instance_annotations(
@@ -74,7 +77,16 @@ impl PreparedSceneBuilder<'_> {
         } else {
             Arc::new(MarkerSet::default())
         };
-        Ok(PreparedScientificScene { session, markers })
+        #[cfg(feature = "renderer-native")]
+        let native_volume = session
+            .as_ref()
+            .and_then(crate::render::encoding::palace_native_scalar_request);
+        Ok(PreparedScientificScene {
+            session,
+            markers,
+            #[cfg(feature = "renderer-native")]
+            native_volume,
+        })
     }
 }
 
