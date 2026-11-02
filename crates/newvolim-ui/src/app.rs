@@ -821,6 +821,7 @@ use features::analysis::display_state::preserve_analysis_display;
 #[cfg(test)]
 mod analysis_display_tests {
     use super::*;
+    use newvolim_protocol::ChannelSummary;
 
     #[test]
     fn xy_lineage_pan_tool_reserves_clicks_for_cell_inspection() {
@@ -903,8 +904,8 @@ mod analysis_display_tests {
             source_path: "/image".into(),
             name: "image".into(),
             visible: true,
-            transform: newvolim_scene::LayerTransform::IDENTITY,
-            source_transform: newvolim_scene::LayerTransform::IDENTITY,
+            transform: newvolim_protocol::LayerTransformValue::IDENTITY,
+            source_transform: newvolim_protocol::LayerTransformValue::IDENTITY,
             channels,
             storage: None,
         }

@@ -17,6 +17,7 @@ pub(in crate::app) struct DatasetResourcePool {
 #[cfg(test)]
 mod tests {
     use crate::app::*;
+    use crate::dataset_workspace::DatasetAuthority;
     use std::num::NonZeroU64;
     use std::rc::Rc;
     fn authority(name: &str) -> DatasetAuthority {

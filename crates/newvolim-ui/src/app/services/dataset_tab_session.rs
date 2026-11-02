@@ -492,7 +492,7 @@ impl DatasetTabOwner {
 
 #[cfg(test)]
 mod mutation_lane_tests {
-    use crate::app::AnnotationMutationLanes;
+    use super::AnnotationMutationLanes;
     use std::rc::Rc;
     #[test]
     fn writes_to_one_layer_share_exactly_one_ordering_lane() {
