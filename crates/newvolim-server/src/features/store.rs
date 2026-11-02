@@ -3,11 +3,12 @@ use super::{
     model::{
         ColumnValues, DatasetFeatures, MeasurementTable, ObjectTable, ReviewDisk, ReviewFlags,
     },
+    object_io::trail_event_color,
     operations::{
         decimation_key, decimation_threshold, logical_review_flags, normalize_review_overlay,
         object_measurement_color, point_in_polygon, rebuild_review_bitsets,
     },
-    segmentation_summaries, trail_event_color, LabelIdentityResolver,
+    segmentation_summary::segmentation_summaries,
 };
 use fs2::FileExt;
 use newvolim_protocol::{
@@ -61,6 +62,7 @@ use catalog::FeatureCatalog;
 mod cache;
 
 mod labels;
+use labels::identity::LabelIdentityResolver;
 use labels::state::LabelFeatureStore;
 use labels::LabelFeatures;
 

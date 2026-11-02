@@ -2,13 +2,16 @@ use super::discovery::{
     declares_overlay, hashed_domain_color, length_unit_meters, overlay_source, physical_column_unit,
 };
 use super::*;
+use super::{object_io::trail_event_color, store::FeatureStore};
 use newvolim_protocol::{
-    DaughterOutcome, DivisionOutcome, ExportPopulation, ExportRequest, GateClause,
-    GateDefinition, GateEvaluateRequest, GatePlotRequest, GateReviewMutation, GateReviewOperation,
+    DaughterOutcome, DivisionOutcome, ExportPopulation, ExportRequest, GateClause, GateDefinition,
+    GateEvaluateRequest, GatePlotRequest, GateReviewMutation, GateReviewOperation,
     LineageAnnotationMutation, LineageAnnotationOperation, LineagePropertyTarget,
     ObjectOverlayRequest, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
     TrackingEditRequest,
 };
+use ngff_label_map::{EntityKey, IdScope, IdentityGraph, RelationKind, ScopedId};
+use std::fs;
 
 #[test]
 fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
@@ -43,11 +46,20 @@ fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
 fn feature_models_and_operations_have_one_way_ownership() {
     let model = include_str!("model.rs");
     let operations = include_str!("operations.rs");
+    let identity = include_str!("store/labels/identity.rs");
+    let segmentation_summary = include_str!("segmentation_summary.rs");
+    let root = include_str!("mod.rs");
     assert!(!model.contains("use super::*"));
     assert!(!model.contains("FeatureStore"));
     assert!(!model.contains("discovery::") && !model.contains("object_io::"));
     assert!(operations.contains("use super::model::"));
     assert!(!operations.contains("FeatureStore"));
+    assert!(identity.contains("store::FeatureStore"));
+    assert!(identity.contains("model::{DatasetFeatures, LabelLayer, ObjectTable}"));
+    assert!(!identity.contains("use super::*"));
+    assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
+    assert!(!segmentation_summary.contains("use super::*"));
+    assert!(!root.contains("LabelIdentityResolver"));
 
     for (name, source) in [
         ("discovery", include_str!("discovery.rs")),

@@ -548,7 +548,7 @@ impl SegmentMapFeatures<'_> {
             .iter()
             .find(|item| item.name == label.name)
             .ok_or("unknown label layer")?;
-        let resolver = super::LabelIdentityResolver {
+        let resolver = super::identity::LabelIdentityResolver {
             store: self.store,
             root,
             data: &data,

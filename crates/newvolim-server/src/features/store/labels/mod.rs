@@ -22,10 +22,12 @@ use crate::features::store::FeatureStore;
 use crate::features::{
     discovery::{decode_ids, open_staged_label},
     model::LabelLayer,
-    render_staged_label_plane_tile, LabelIdentityResolver,
+    render_staged_label_plane_tile,
 };
+use identity::LabelIdentityResolver;
 use state::CachedLabelArray;
 
+pub(super) mod identity;
 pub(in crate::features) mod segment_map;
 pub(super) mod state;
 
