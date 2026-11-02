@@ -1,10 +1,9 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use serde::{Deserialize, Serialize};
 
 /// A world-pixel coordinate pair, `[x, y]`.
 ///
 /// x and y only: z and t are properties of the *plane* an annotation sits on,
-/// which is how both QuPath and OME-XML model them, and mixing them into the
+/// which is how common ROI interchange formats model them, and mixing them into the
 /// coordinate list is what makes a geometry stop being GeoJSON.
 pub type Point = [f64; 2];
 

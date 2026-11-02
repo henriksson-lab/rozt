@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::{PhysicalVec3, SceneError};
+use crate::{error::SceneError, identity::PhysicalVec3};
 use newvolim_protocol::RigidPlacement;
 use serde::{Deserialize, Serialize};
 

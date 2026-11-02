@@ -1,4 +1,3 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
 use serde::{Deserialize, Serialize};
 
 /// Transfer-function state for one image channel.

@@ -1,5 +1,5 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{Annotation, AnnotationContent, Geometry, Plane};
+use newvolim_protocol::{AnnotationSemantic, OrthogonalPlane};
 
 impl Annotation {
     /// The one exhaustive boundary between persisted annotation semantics and display adapters.
@@ -55,7 +55,7 @@ impl Annotation {
     }
 
     /// Whether this annotation belongs to the requested orthogonal slice. The stored `plane.z`
-    /// is the owning plane's cut coordinate; its historical name is retained for QuPath files.
+    /// is the owning plane's cut coordinate; its historical name remains part of the wire schema.
     pub fn at_orthogonal_plane(&self, plane: OrthogonalPlane, cut: i32, t: i32) -> bool {
         self.orthogonal_plane == plane && self.at_plane(cut, t)
     }

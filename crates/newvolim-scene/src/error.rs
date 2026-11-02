@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use crate::identity::{AnnotationId, LayerId, PhysicalVec3};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]

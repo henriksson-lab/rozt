@@ -1,5 +1,8 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    slice_geometry::{graph_slice_geometry, polygon_cross_sections, projected_line_cross_section},
+    Annotation, AnnotationContent, Geometry,
+};
+use newvolim_protocol::{LandmarkPosition, OrthogonalPlane};
 
 impl Annotation {
     /// Geometry to display in an orthogonal slice. The owning plane receives the original shape;

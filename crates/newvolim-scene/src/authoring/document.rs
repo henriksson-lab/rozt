@@ -1,5 +1,7 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{geometry::Geometry, is_xy_plane, plane::Plane};
+use newvolim_protocol::{AnnotationSemantic, OrthogonalPlane};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Exhaustive semantic content presented to projection and rendering adapters.
 ///
@@ -21,11 +23,9 @@ pub enum AnnotationContentKind {
     Graph,
 }
 
-/// What kind of object this is, in QuPath's vocabulary.
+/// The semantic role assigned by an annotation author or interchange adapter.
 ///
-/// Carried through even for the kinds this viewer does not itself create, so a
-/// file that came from QuPath goes back unchanged rather than having every
-/// detection turned into an annotation on the way through.
+/// Roles from external formats are carried through even when ROZT does not create them itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum AnnotationRole {
@@ -45,26 +45,25 @@ pub struct Annotation {
     #[serde(default)]
     pub id: u64,
     pub geometry: Geometry,
-    /// ROZT's owning orthogonal plane. QuPath omits this extension and therefore decodes as XY.
+    /// ROZT's owning orthogonal plane. Formats without this extension decode as XY.
     #[serde(default, skip_serializing_if = "is_xy_plane")]
     pub orthogonal_plane: OrthogonalPlane,
     #[serde(default)]
     pub plane: Plane,
     /// How many *further* z planes this covers beyond `plane.z`. Zero is one
-    /// plane, which is all QuPath and OME-XML can say. See the module docs.
+    /// plane, which is all common ROI interchange formats can say. See the module docs.
     #[serde(default)]
     pub z_extent: u32,
     /// Likewise for time.
     #[serde(default)]
     pub t_extent: u32,
-    /// The classification, as QuPath's `PathClass`: a derived class is written
-    /// with `": "` between its parts, which is how QuPath itself renders one.
+    /// The classification label; derived class parts are separated by `": "`.
     #[serde(default)]
     pub label: String,
     /// The classification's colour, when the file gave one.
     #[serde(default)]
     pub class_color: Option<[u8; 3]>,
-    /// The object's own name, which QuPath shows instead of the class.
+    /// The object's own name, shown instead of the class when present.
     #[serde(default)]
     pub name: Option<String>,
     /// The object's own colour, overriding the class's.
@@ -74,15 +73,14 @@ pub struct Annotation {
     pub object_type: AnnotationRole,
     #[serde(default)]
     pub locked: bool,
-    /// QuPath draws this as an ellipse; the geometry is its polygon
-    /// approximation. Kept so a round trip through here does not flatten it.
+    /// An interchange adapter may store an ellipse as a polygon approximation. This marker keeps
+    /// a round trip from flattening that distinction.
     #[serde(default)]
     pub is_ellipse: bool,
     /// A cell object's *second* geometry: the nucleus inside the membrane.
     ///
-    /// QuPath's cell segmentation produces both, and a file that has been
-    /// through a viewer that only knew about one of them has lost half of every
-    /// cell. Drawn as an inner outline, and written back where it came from.
+    /// Some cell-segmentation formats provide both. The nucleus is drawn as an inner outline and
+    /// retained for round trips.
     #[serde(default)]
     pub nucleus: Option<Geometry>,
     /// A TMA core the grid has but the slide does not.
@@ -95,13 +93,13 @@ pub struct Annotation {
     /// The annotation this is a child of, when the file had a hierarchy.
     #[serde(default)]
     pub parent: Option<u64>,
-    /// QuPath's own UUID, preserved so a round trip does not renumber objects.
+    /// An external stable UUID, preserved so a round trip does not renumber objects.
     #[serde(default)]
     pub uuid: Option<String>,
     /// The width this shape's outline covers, in the world's own pixels.
     ///
     /// `None` is a *geometric* line — a mathematical curve of no area, which is
-    /// what QuPath and GeoJSON mean by a `LineString`. `Some(w)` is a **stroke**:
+    /// what GeoJSON means by a `LineString`. `Some(w)` is a **stroke**:
     /// the region within `w / 2` of the path, which is what a brush produces and
     /// what a pixel classifier trains on.
     ///
@@ -129,7 +127,7 @@ pub struct Annotation {
     #[serde(default)]
     pub dense_region: bool,
     /// ROZT's typed authority for specialized observations.  `geometry` and `plane` remain a
-    /// compatibility projection for QuPath and older readers.
+    /// compatibility projection for older and geometry-only readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<AnnotationSemantic>,
 }

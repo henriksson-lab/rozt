@@ -1,10 +1,8 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use serde::{Deserialize, Serialize};
 
-/// Which plane an annotation sits on, as QuPath's `ImagePlane`.
+/// Which channel, depth and time plane an annotation sits on.
 ///
-/// `c = -1` means "every channel", which is QuPath's default and the same thing
-/// OME-XML says by leaving `TheC` out.
+/// `c = -1` means "every channel".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plane {
     pub c: i32,

@@ -1,8 +1,9 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{Geometry, Point, Ring};
+use newvolim_protocol::OrthogonalPlane;
+use std::collections::BTreeSet;
 
 /// Clip a semantic graph to one source-voxel slab without projecting remote branches into it.
-/// This returns QuPath geometry, so it belongs with the annotation projection authority rather
+/// This returns authored geometry, so it belongs with the annotation projection authority rather
 /// than making the typed graph adapter depend back on this module.
 pub(super) fn graph_slice_geometry(
     graph: &newvolim_protocol::TraceGraphData,

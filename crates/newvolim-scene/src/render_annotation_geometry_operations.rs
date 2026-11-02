@@ -1,5 +1,10 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use crate::{
+    error::SceneError,
+    geometry_math::{cross, dot},
+    identity::PhysicalVec3,
+    render_annotation_geometry::AnnotationGeometry,
+    transform::LayerTransform,
+};
 
 impl AnnotationGeometry {
     /// Transport a physical source annotation through its image instance, keeping

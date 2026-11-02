@@ -1,5 +1,9 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::{Annotation, AnnotationId, Layer, LayerId, SceneError};
+use crate::{
+    error::SceneError,
+    identity::{AnnotationId, LayerId},
+    layer::Layer,
+    render_annotation::Annotation,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
 

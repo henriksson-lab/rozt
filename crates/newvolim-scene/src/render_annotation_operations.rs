@@ -1,5 +1,7 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use crate::{
+    error::SceneError, identity::AnnotationId, render_annotation::Annotation,
+    render_annotation_geometry::AnnotationGeometry,
+};
 
 impl Annotation {
     pub fn new(

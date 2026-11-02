@@ -20,8 +20,6 @@ pub use render_annotation_geometry::AnnotationGeometry;
 mod render_annotation_geometry_operations;
 
 mod geometry_math;
-use geometry_math::cross;
-use geometry_math::dot;
 
 mod render_annotation;
 pub use render_annotation::Annotation;

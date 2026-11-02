@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::{AnnotationGeometry, AnnotationId};
+use crate::{identity::AnnotationId, render_annotation_geometry::AnnotationGeometry};
 use serde::{Deserialize, Serialize};
 
 /// A labelled annotation with style intentionally independent of a renderer backend.

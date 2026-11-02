@@ -1,4 +1,3 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
 use serde::{Deserialize, Serialize};
 
 /// Stable identifier for a layer within one viewing session.

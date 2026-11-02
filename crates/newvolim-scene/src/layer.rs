@@ -1,5 +1,7 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::{ChannelState, LabelPalette, LayerId, LayerKind, LayerTransform};
+use crate::{
+    channel_state::ChannelState, identity::LayerId, label_palette::LabelPalette,
+    layer_kind::LayerKind, transform::LayerTransform,
+};
 use serde::{Deserialize, Serialize};
 
 /// One independently transformable item in a session.

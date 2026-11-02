@@ -1,6 +1,6 @@
 //! Projection of stored graph topology into backend-neutral scene geometry.
 
-use crate::AnnotationGeometry;
+use crate::render_annotation_geometry::AnnotationGeometry;
 use newvolim_protocol::TraceGraphData;
 use std::collections::BTreeSet;
 

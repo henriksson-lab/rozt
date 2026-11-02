@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::SceneError;
+use crate::error::SceneError;
 use serde::{Deserialize, Serialize};
 
 /// One semantic label's display intent. Label `0` is conventionally background, but the palette

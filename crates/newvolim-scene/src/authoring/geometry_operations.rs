@@ -1,5 +1,7 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    geometry::{Geometry, Point, Ring},
+    geometry_helpers::{closed, distance_to_segment, inside, ring_area},
+};
 
 impl Geometry {
     /// An axis-aligned rectangle, as the four corners of a closed ring.

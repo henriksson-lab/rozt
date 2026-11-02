@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use crate::identity::PhysicalVec3;
 
 pub(super) fn dot(left: PhysicalVec3, right: PhysicalVec3) -> f64 {
     left.iter()

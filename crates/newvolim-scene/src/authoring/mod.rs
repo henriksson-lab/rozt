@@ -1,30 +1,25 @@
-//! Vector annotation authoring model, with QuPath-compatible interchange semantics.
+//! Backend-neutral vector annotation authoring model.
 //!
 //! # Why this shape
 //!
 //! OME-Zarr specifies no vector annotation at all (`info_roi.md`), so the
-//! question is whose model to borrow. `info_annotation_formats.md` works it
-//! through; the answer is **QuPath's GeoJSON dialect**, because it is what the
-//! tool we want to replace reads and writes, because its coordinate system is
-//! already ours — full-resolution pixels, origin top-left, y down — and because
-//! OME-XML's ROI model cannot express a polygon with a hole at all, its only
-//! composition operator being `Union`.
+//! model uses GeoJSON geometry because its full-resolution pixel coordinates match the viewer
+//! and because OME-XML's ROI model cannot express a polygon with a hole.
 //!
 //! So [`Geometry`] is RFC 7946's geometry set, serialising as GeoJSON verbatim,
-//! and [`Annotation`] carries QuPath's per-object properties beside it.
+//! and [`Annotation`] carries format-independent per-object properties beside it.
 //!
 //! # What we add, and why it is written down
 //!
-//! QuPath and OME-XML both say **one plane per shape**: a 3D region is several
-//! shapes. This viewer allows a shape to span a *range* of z planes
+//! Common interchange formats say **one plane per shape**: a 3D region is several shapes. This
+//! viewer allows a shape to span a *range* of z planes
 //! ([`Annotation::z_extent`]), which is more expressive than either, because a
 //! box drawn through a stack is the common case here and one row per plane is a
 //! poor way to say it. That is a deviation, and the group attributes record it
 //! so a reader is told rather than left to infer.
 
-use newvolim_protocol::{AnnotationSemantic, LandmarkPosition, OrthogonalPlane};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use newvolim_protocol::OrthogonalPlane;
+use std::collections::BTreeMap;
 
 mod document;
 pub use document::Annotation;
@@ -78,10 +73,6 @@ pub fn class_color(class: &str) -> [u8; 3] {
 mod geometry_operations;
 
 mod geometry_helpers;
-use geometry_helpers::closed;
-use geometry_helpers::distance_to_segment;
-use geometry_helpers::inside;
-use geometry_helpers::ring_area;
 
 mod plane;
 pub use plane::Plane;
@@ -144,9 +135,6 @@ mod slice_projection;
 mod document_operations;
 
 mod slice_geometry;
-use slice_geometry::graph_slice_geometry;
-use slice_geometry::polygon_cross_sections;
-use slice_geometry::projected_line_cross_section;
 
 /// The annotation under a click: the smallest one that contains the point.
 ///
@@ -175,8 +163,8 @@ pub fn pick_annotation(
 /// The annotation a new shape belongs *inside*: the smallest one that contains
 /// it and is bigger than it.
 ///
-/// This is QuPath's rule. Its hierarchy is spatial rather than something you
-/// assemble by hand — an object goes under the smallest annotation that covers
+/// Its hierarchy is spatial rather than something you assemble by hand: an object goes under the
+/// smallest annotation that covers
 /// it — which is why drawing a cell inside a region makes it a child of that
 /// region without anybody saying so.
 ///

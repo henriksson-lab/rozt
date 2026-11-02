@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::PhysicalVec3;
+use crate::identity::PhysicalVec3;
 use serde::{Deserialize, Serialize};
 
 /// Backend-neutral geometry. Coordinates are physical `[x, y, z]`, so an overlay never silently

@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::{LabelPaletteEntry, SceneError};
+use crate::{error::SceneError, label_palette_entry::LabelPaletteEntry};
 use serde::{Deserialize, Serialize};
 
 /// A deterministic sparse label palette. Unlisted values are transparent, avoiding accidental

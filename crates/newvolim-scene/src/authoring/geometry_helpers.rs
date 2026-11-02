@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::geometry::{Point, Ring};
 
 /// A ring with its first point repeated at the end, for stroking.
 pub(super) fn closed(ring: &[Point]) -> Vec<Point> {

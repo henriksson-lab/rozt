@@ -1,5 +1,6 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use crate::{ChannelVolumeMode, ChannelWindow, SceneError};
+use crate::{
+    channel_volume_mode::ChannelVolumeMode, channel_window::ChannelWindow, error::SceneError,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
