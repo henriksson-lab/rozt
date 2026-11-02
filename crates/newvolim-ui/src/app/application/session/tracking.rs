@@ -3,16 +3,14 @@
 use std::collections::{BTreeMap, HashSet};
 
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use super::Session;
 use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
-use crate::app::services::http_client::{get_route, patch_route};
 use crate::label_presentation::Label3dMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
-use crate::transport::tracking::{self, PaneTrails};
+use crate::transport::tracking::PaneTrails;
 use newvolim_protocol::{
     DetectionPoint, GateClause, LabelInspection, ObjectColumn, ObjectOverlayRequest,
     OrthogonalPlane as Plane, PerPlane, RangeGate, ReviewOperation, TrackStat, TrackingSummary,

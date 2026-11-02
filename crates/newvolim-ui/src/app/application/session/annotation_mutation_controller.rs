@@ -13,7 +13,7 @@ use crate::app::services::http_client::{
 use crate::overlay_colors::assign_distinct_colors;
 use crate::transport::annotations::AnnotationLayer;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
-use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked, RwSignal};
+use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked, ReadSignal};
 use leptos::task::spawn_local;
 use newvolim_protocol::{
     AnnotationLayerCreateRequest, AnnotationLayerKind, Axis3, LandmarkCoordinateSpace,

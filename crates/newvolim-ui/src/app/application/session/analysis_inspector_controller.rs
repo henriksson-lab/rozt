@@ -38,6 +38,18 @@ pub(in crate::app) enum AnalysisInspectorCommand {
     Zoom(f64),
     Cut(u32),
     Timepoint(u32),
+    LabelVisible {
+        name: String,
+        visible: bool,
+    },
+    LabelOpacity {
+        name: String,
+        opacity: f64,
+    },
+    LabelOutline {
+        name: String,
+        outline: bool,
+    },
     Retire,
 }
 
@@ -202,6 +214,21 @@ impl AnalysisInspectorController {
             AnalysisInspectorCommand::Zoom(value) => self.zoom.set(value.max(0.05)),
             AnalysisInspectorCommand::Cut(value) => self.cut.set(value),
             AnalysisInspectorCommand::Timepoint(value) => self.timepoint.set(value),
+            AnalysisInspectorCommand::LabelVisible { name, visible } => {
+                self.label_preferences.update(|preferences| {
+                    preferences.entry(name).or_default().visible = visible;
+                });
+            }
+            AnalysisInspectorCommand::LabelOpacity { name, opacity } => {
+                self.label_preferences.update(|preferences| {
+                    preferences.entry(name).or_default().opacity = opacity.clamp(0.0, 1.0);
+                });
+            }
+            AnalysisInspectorCommand::LabelOutline { name, outline } => {
+                self.label_preferences.update(|preferences| {
+                    preferences.entry(name).or_default().outline = outline;
+                });
+            }
             AnalysisInspectorCommand::Retire => self.retire(),
         }
     }

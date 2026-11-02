@@ -14,7 +14,7 @@ use crate::catalog::CatalogStore;
 use crate::segmentation_state::PromptEdit as SamPromptEdit;
 use crate::tracking_state::{SeriesMode, TrackScope};
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
-use leptos::prelude::RwSignal;
+use leptos::prelude::ReadSignal;
 use newvolim_protocol::{ObjectColumn, OrthogonalPlane as Plane, ReviewOperation};
 use newvolim_protocol::{ObjectOverlayRequest, TrailOverlay};
 use newvolim_protocol::{SamWorkAreaChannel, SamWorkAreaImageRecipe};

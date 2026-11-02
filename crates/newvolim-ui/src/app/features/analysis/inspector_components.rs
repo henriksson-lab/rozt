@@ -481,8 +481,8 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                         <label class="analysis-label-title">
                                             <input type="checkbox"
                                                 prop:checked=move || label_preferences.get().get(&visible_read).copied().unwrap_or_default().visible
-                                                on:change=move |ev| label_preferences.update(|preferences| {
-                                                    preferences.entry(visible_write.clone()).or_default().visible = event_target_checked(&ev);
+                                                on:change=move |ev| inspector.dispatch(AnalysisInspectorCommand::LabelVisible {
+                                                    name: visible_write.clone(), visible: event_target_checked(&ev)
                                                 })/>
                                             <span>{name}</span>
                                         </label>
@@ -491,16 +491,16 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                                 prop:value=move || (label_preferences.get().get(&opacity_read).copied().unwrap_or_default().opacity * 100.0).round().to_string()
                                                 on:input=move |ev| {
                                                     if let Ok(value) = event_target_value(&ev).parse::<f64>() {
-                                                        label_preferences.update(|preferences| {
-                                                            preferences.entry(opacity_write.clone()).or_default().opacity = (value / 100.0).clamp(0.0, 1.0);
+                                                        inspector.dispatch(AnalysisInspectorCommand::LabelOpacity {
+                                                            name: opacity_write.clone(), opacity: value / 100.0
                                                         });
                                                     }
                                                 }/>
                                         </label>
                                         <label><input type="checkbox"
                                             prop:checked=move || label_preferences.get().get(&outline_read).copied().unwrap_or_default().outline
-                                            on:change=move |ev| label_preferences.update(|preferences| {
-                                                preferences.entry(outline_write.clone()).or_default().outline = event_target_checked(&ev);
+                                            on:change=move |ev| inspector.dispatch(AnalysisInspectorCommand::LabelOutline {
+                                                name: outline_write.clone(), outline: event_target_checked(&ev)
                                             })/>" Outlines"</label>
                                     </div>
                                 }
