@@ -9,11 +9,9 @@ use newvolim_protocol::{
 };
 
 use crate::{
-    auth_store::Identity, http::error::CanonicalApiError,
-    jobs::{
-        application::context::JobResolutionContext,
-        store::owner::JobStore,
-    },
+    auth_store::Identity,
+    http::error::CanonicalApiError,
+    jobs::{application::context::JobResolutionContext, routes::context::JobStoreRouteState},
     server_services::bounded_storage,
 };
 
@@ -67,7 +65,7 @@ pub(crate) async fn create_job_launch_draft(
 }
 
 pub(crate) async fn get_job_launch_draft(
-    State(jobs): State<JobStore>,
+    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
@@ -123,7 +121,7 @@ pub(crate) async fn patch_job_launch_draft(
 }
 
 pub(crate) async fn delete_job_launch_draft(
-    State(jobs): State<JobStore>,
+    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<StatusCode, CanonicalApiError> {

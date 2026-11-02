@@ -14,7 +14,7 @@ use crate::jobs::application::batch::{
     BatchError, BatchErrorKind,
 };
 use crate::jobs::application::context::JobResolutionContext;
-use crate::jobs::store::owner::JobStore;
+use crate::jobs::routes::context::JobStoreRouteState;
 
 fn batch_error_to_api(error: BatchError) -> CanonicalApiError {
     let status = match error.kind {
@@ -41,7 +41,7 @@ pub(crate) async fn submit_job_batch(
 }
 
 pub(crate) async fn job_batch_summary(
-    State(jobs): State<JobStore>,
+    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
@@ -51,7 +51,7 @@ pub(crate) async fn job_batch_summary(
 }
 
 pub(crate) async fn cancel_job_batch(
-    State(jobs): State<JobStore>,
+    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {

@@ -13,10 +13,10 @@ use crate::jobs::application::compatibility::{
 };
 use crate::jobs::application::context::JobResolutionContext;
 use crate::jobs::application::resolution::resolve_compatibility;
-use crate::jobs::store::owner::JobStore;
+use crate::jobs::routes::context::JobStoreRouteState;
 
 pub(crate) async fn job_definitions(
-    State(jobs): State<JobStore>,
+    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
 ) -> Json<Vec<newvolim_protocol::JobDefinitionSummary>> {
     Json(jobs.definitions())
 }

@@ -11,15 +11,34 @@ use crate::{
     upload_store::UploadStore,
 };
 
-impl FromRef<AppState> for JobStore {
+/// Exact route authority for job-store-only endpoints.
+///
+/// The wrapper keeps Axum extraction off the durable [`JobStore`] owner itself, so transport
+/// wiring cannot become another implementation site for the store's domain type.
+#[derive(Clone)]
+pub(super) struct JobStoreRouteState {
+    pub(super) jobs: JobStore,
+}
+
+impl FromRef<AppState> for JobStoreRouteState {
     fn from_ref(state: &AppState) -> Self {
-        state.jobs.clone()
+        Self {
+            jobs: state.jobs.clone(),
+        }
     }
 }
 
-impl FromRef<AppState> for UploadStore {
+/// Exact route authority for upload-only endpoints.
+#[derive(Clone)]
+pub(super) struct UploadRouteState {
+    pub(super) uploads: UploadStore,
+}
+
+impl FromRef<AppState> for UploadRouteState {
     fn from_ref(state: &AppState) -> Self {
-        state.uploads.clone()
+        Self {
+            uploads: state.uploads.clone(),
+        }
     }
 }
 
