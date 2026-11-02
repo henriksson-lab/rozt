@@ -2,15 +2,17 @@
 
 use crate::api::DatasetImageDescriptor;
 use crate::app::services::dataset_resource_pool::DatasetResourcePool;
-use crate::app::services::dataset_tab_session::DatasetRuntimeStore;
-use crate::app::services::dataset_tab_session::DatasetTabRegistry;
+use crate::app::services::dataset_tab_session::{
+    CatalogTabProjection, DatasetRuntimeStore, DatasetTabProjection, DatasetTabRegistry,
+};
 use crate::app::services::{
     annotation_store::AnnotationDomainStore, dataset_workspace::DatasetWorkspace,
     feature_store::FeatureDomainStore, measurement_store::MeasurementDomainStore,
     placement_store::PlacementDomainStore, presentation_store::PresentationDomainStore,
     render_store::RenderStore, segmentation_store::SegmentationDomainStore,
 };
-use crate::dataset_workspace::DatasetAuthority;
+use crate::catalog::CatalogDatasetKey;
+use crate::dataset_workspace::{DatasetAuthority, DatasetTabKey};
 use crate::lifecycle::RequestToken;
 use crate::plane_loading::{RawChunkCache, RawLabelTileCache, RawSourcePlanCache};
 use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
@@ -33,48 +35,122 @@ impl SessionResources {
         }
     }
 
-    pub(in crate::app) fn with_tabs<R>(self, f: impl FnOnce(&DatasetTabRegistry) -> R) -> R {
-        self.tabs.with_value(f)
-    }
-
-    pub(in crate::app) fn update_tabs(self, f: impl FnOnce(&mut DatasetTabRegistry)) {
-        self.tabs.update_value(f)
-    }
-
     pub(in crate::app) fn annotations(self) -> AnnotationDomainStore {
-        self.with_tabs(|tabs| tabs.current().annotations)
+        self.tabs
+            .with_value(|tabs| tabs.current_domains().annotations)
     }
 
     pub(in crate::app) fn workspace(self) -> DatasetWorkspace {
-        self.with_tabs(|tabs| tabs.current().workspace)
+        self.tabs
+            .with_value(|tabs| tabs.current_domains().workspace)
     }
 
     pub(in crate::app) fn segmentation(self) -> SegmentationDomainStore {
-        self.with_tabs(|tabs| tabs.current().segmentation)
+        self.tabs
+            .with_value(|tabs| tabs.current_domains().segmentation)
     }
 
     pub(in crate::app) fn measurements(self) -> MeasurementDomainStore {
-        self.with_tabs(|tabs| tabs.current().measurements)
+        self.tabs
+            .with_value(|tabs| tabs.current_domains().measurements)
     }
 
     pub(in crate::app) fn features(self) -> FeatureDomainStore {
-        self.with_tabs(|tabs| tabs.current().features)
+        self.tabs.with_value(|tabs| tabs.current_domains().features)
     }
 
     pub(in crate::app) fn placement(self) -> PlacementDomainStore {
-        self.with_tabs(|tabs| tabs.current().placement)
+        self.tabs
+            .with_value(|tabs| tabs.current_domains().placement)
     }
 
     pub(in crate::app) fn presentation(self) -> PresentationDomainStore {
-        self.with_tabs(|tabs| tabs.current().presentation)
+        self.tabs
+            .with_value(|tabs| tabs.current_domains().presentation)
     }
 
     pub(in crate::app) fn render(self) -> RenderStore {
-        self.with_tabs(|tabs| tabs.current().render)
+        self.tabs.with_value(|tabs| tabs.current_domains().render)
     }
 
     pub(in crate::app) fn runtime(self) -> DatasetRuntimeStore {
-        self.with_tabs(|tabs| tabs.current().runtime)
+        self.tabs.with_value(|tabs| tabs.current_domains().runtime)
+    }
+
+    pub(in crate::app) fn current_tab(self) -> DatasetTabProjection {
+        self.tabs.with_value(DatasetTabRegistry::current_projection)
+    }
+
+    pub(in crate::app) fn active_tab(self) -> Option<DatasetTabProjection> {
+        self.tabs.with_value(DatasetTabRegistry::active_projection)
+    }
+
+    pub(in crate::app) fn catalog_tab(
+        self,
+        origin: &str,
+        key: &CatalogDatasetKey,
+    ) -> Option<CatalogTabProjection> {
+        self.tabs
+            .with_value(|tabs| tabs.catalog_projection(origin, key))
+    }
+
+    pub(in crate::app) fn catalog_tabs(self, origin: &str) -> Vec<CatalogTabProjection> {
+        self.tabs
+            .with_value(|tabs| tabs.catalog_projections(origin))
+    }
+
+    pub(in crate::app) fn any_dirty_annotations(self) -> bool {
+        self.tabs
+            .with_value(DatasetTabRegistry::any_dirty_annotations)
+    }
+
+    pub(in crate::app) fn clear_tabs(self) {
+        self.tabs.update_value(DatasetTabRegistry::clear);
+    }
+
+    pub(in crate::app) fn rotate_connection_epoch(self) {
+        self.tabs
+            .with_value(DatasetTabRegistry::rotate_connection_epoch);
+    }
+
+    pub(in crate::app) fn install_render_client(self, client: newvolim_protocol::RenderClientId) {
+        self.tabs
+            .with_value(|tabs| tabs.install_render_client(client));
+    }
+
+    pub(in crate::app) fn activate_authority(self, authority: DatasetAuthority) {
+        self.tabs.update_value(|tabs| {
+            tabs.activate_authority(authority);
+        });
+    }
+
+    pub(in crate::app) fn recover_exact_authority(self, authority: &DatasetAuthority) -> bool {
+        let mut recovered = false;
+        self.tabs
+            .update_value(|tabs| recovered = tabs.recover_exact_authority(authority));
+        recovered
+    }
+
+    pub(in crate::app) fn close_catalog(self, origin: &str, key: &CatalogDatasetKey) {
+        self.tabs
+            .update_value(|tabs| tabs.close_catalog(origin, key));
+    }
+
+    pub(in crate::app) fn block_catalog_for_publication_conflict(
+        self,
+        origin: &str,
+        key: &CatalogDatasetKey,
+    ) {
+        self.tabs
+            .with_value(|tabs| tabs.block_catalog_for_publication_conflict(origin, key));
+    }
+
+    pub(in crate::app) fn deactivate_tab(self) {
+        self.tabs.update_value(DatasetTabRegistry::deactivate);
+    }
+
+    pub(in crate::app) fn close_tab(self, key: &DatasetTabKey) {
+        self.tabs.update_value(|tabs| tabs.close(key));
     }
 
     pub(in crate::app) fn dataset_caches(
@@ -109,26 +185,17 @@ impl SessionResources {
         self,
         layer: u64,
     ) -> Option<std::rc::Rc<futures::lock::Mutex<()>>> {
-        self.with_tabs(|owners| {
-            owners
-                .active()
-                .map(|owner| owner.annotation_write_lock(layer))
-        })
+        self.tabs
+            .with_value(|tabs| tabs.annotation_write_lock(layer))
     }
 
     pub(in crate::app) fn begin_request(self, kind: &'static str) -> Option<RequestToken> {
-        self.with_tabs(|owners| {
-            owners
-                .active()
-                .map(|owner| owner.begin_resource_request(kind))
-        })
+        self.tabs
+            .with_value(|tabs| tabs.begin_resource_request(kind))
     }
 
     pub(in crate::app) fn accepts_request(self, kind: &'static str, token: RequestToken) -> bool {
-        self.with_tabs(|owners| {
-            owners
-                .active()
-                .is_some_and(|owner| owner.accepts_resource_request(kind, token))
-        })
+        self.tabs
+            .with_value(|tabs| tabs.accepts_resource_request(kind, token))
     }
 }

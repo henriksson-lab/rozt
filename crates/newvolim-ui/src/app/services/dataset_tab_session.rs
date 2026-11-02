@@ -119,6 +119,38 @@ pub(in crate::app) struct DatasetTabRegistry {
     staging: Rc<DatasetTabOwner>,
 }
 
+/// Immutable authority/request projection. Callers can admit work without retaining the owner.
+#[derive(Clone)]
+pub(in crate::app) struct DatasetTabProjection {
+    pub(in crate::app) id: DatasetTabId,
+    pub(in crate::app) render_client: Option<newvolim_protocol::RenderClientId>,
+    pub(in crate::app) request_token: CancellationToken,
+    pub(in crate::app) authority_current: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct DatasetTabDomains {
+    pub(in crate::app) workspace: DatasetWorkspace,
+    pub(in crate::app) annotations: AnnotationDomainStore,
+    pub(in crate::app) segmentation: SegmentationDomainStore,
+    pub(in crate::app) measurements: MeasurementDomainStore,
+    pub(in crate::app) features: FeatureDomainStore,
+    pub(in crate::app) placement: PlacementDomainStore,
+    pub(in crate::app) presentation: PresentationDomainStore,
+    pub(in crate::app) render: RenderStore,
+    pub(in crate::app) runtime: DatasetRuntimeStore,
+}
+
+/// Catalogue reconciliation projection. Domain handles are copied explicitly; the registry and
+/// owner lifetime remain private to the tab service.
+#[derive(Clone)]
+pub(in crate::app) struct CatalogTabProjection {
+    pub(in crate::app) key: CatalogDatasetKey,
+    pub(in crate::app) id: DatasetTabId,
+    pub(in crate::app) dirty_annotations: bool,
+    pub(in crate::app) render: RenderStore,
+}
+
 impl Default for DatasetTabRegistry {
     fn default() -> Self {
         let one = std::num::NonZeroU64::new(1).expect("one is nonzero");
@@ -143,6 +175,98 @@ impl Default for DatasetTabRegistry {
 }
 
 impl DatasetTabRegistry {
+    fn projection(owner: &DatasetTabOwner) -> DatasetTabProjection {
+        DatasetTabProjection {
+            id: owner.id.clone(),
+            render_client: owner.render_client(),
+            request_token: owner.request_token(),
+            authority_current: owner.authority_current(),
+        }
+    }
+
+    pub(in crate::app) fn current_projection(&self) -> DatasetTabProjection {
+        Self::projection(&self.current())
+    }
+
+    pub(in crate::app) fn current_domains(&self) -> DatasetTabDomains {
+        let owner = self.current();
+        DatasetTabDomains {
+            workspace: owner.workspace,
+            annotations: owner.annotations,
+            segmentation: owner.segmentation,
+            measurements: owner.measurements,
+            features: owner.features,
+            placement: owner.placement,
+            presentation: owner.presentation,
+            render: owner.render,
+            runtime: owner.runtime,
+        }
+    }
+
+    pub(in crate::app) fn annotation_write_lock(
+        &self,
+        layer: u64,
+    ) -> Option<Rc<futures::lock::Mutex<()>>> {
+        self.active()
+            .map(|owner| owner.annotation_write_lock(layer))
+    }
+
+    pub(in crate::app) fn begin_resource_request(
+        &self,
+        kind: &'static str,
+    ) -> Option<RequestToken> {
+        self.active()
+            .map(|owner| owner.begin_resource_request(kind))
+    }
+
+    pub(in crate::app) fn accepts_resource_request(
+        &self,
+        kind: &'static str,
+        token: RequestToken,
+    ) -> bool {
+        self.active()
+            .is_some_and(|owner| owner.accepts_resource_request(kind, token))
+    }
+
+    pub(in crate::app) fn active_projection(&self) -> Option<DatasetTabProjection> {
+        self.active().as_deref().map(Self::projection)
+    }
+
+    pub(in crate::app) fn catalog_projection(
+        &self,
+        origin: &str,
+        key: &CatalogDatasetKey,
+    ) -> Option<CatalogTabProjection> {
+        let owner = self.owner_for_catalog(origin, key)?;
+        Some(CatalogTabProjection {
+            key: key.clone(),
+            id: owner.id.clone(),
+            dirty_annotations: owner.has_dirty_annotations(),
+            render: owner.render,
+        })
+    }
+
+    pub(in crate::app) fn catalog_projections(&self, origin: &str) -> Vec<CatalogTabProjection> {
+        self.catalog_owners(origin)
+            .into_iter()
+            .map(|(key, owner)| CatalogTabProjection {
+                key,
+                id: owner.id.clone(),
+                dirty_annotations: owner.has_dirty_annotations(),
+                render: owner.render,
+            })
+            .collect()
+    }
+
+    pub(in crate::app) fn block_catalog_for_publication_conflict(
+        &self,
+        origin: &str,
+        key: &CatalogDatasetKey,
+    ) {
+        if let Some(owner) = self.owner_for_catalog(origin, key) {
+            owner.block_for_publication_conflict();
+        }
+    }
     pub fn rotate_connection_epoch(&self) {
         self.staging.rotate_connection_epoch();
         for owner in self.owners.values() {
@@ -156,7 +280,7 @@ impl DatasetTabRegistry {
             owner.install_render_client(client);
         }
     }
-    pub fn owner_for_catalog(
+    fn owner_for_catalog(
         &self,
         origin: &str,
         key: &CatalogDatasetKey,
@@ -180,7 +304,7 @@ impl DatasetTabRegistry {
         }
     }
 
-    pub fn catalog_owners(&self, origin: &str) -> Vec<(CatalogDatasetKey, Rc<DatasetTabOwner>)> {
+    fn catalog_owners(&self, origin: &str) -> Vec<(CatalogDatasetKey, Rc<DatasetTabOwner>)> {
         self.catalog_index
             .iter()
             .filter_map(|((owner_origin, source_id, dataset_id), tab)| {
@@ -270,12 +394,12 @@ impl DatasetTabRegistry {
 
     /// The sole owner-installation boundary. It allocates a generation and updates the catalogue
     /// index atomically, so callers cannot create two owners for one catalogue dataset.
-    pub fn activate_authority(&mut self, authority: DatasetAuthority) -> Rc<DatasetTabOwner> {
+    pub(in crate::app) fn activate_authority(&mut self, authority: DatasetAuthority) {
         let tab_generation = self.next_generation(&authority);
         self.activate(DatasetTabId {
             authority,
             tab_generation,
-        })
+        });
     }
 
     /// Restore an owner only when the catalogue proves the complete authority it was created for.
@@ -297,14 +421,14 @@ impl DatasetTabRegistry {
             .any(|owner| owner.has_dirty_annotations())
     }
 
-    pub fn active(&self) -> Option<Rc<DatasetTabOwner>> {
+    fn active(&self) -> Option<Rc<DatasetTabOwner>> {
         self.active
             .as_ref()
             .and_then(|key| self.owners.get(key))
             .cloned()
     }
 
-    pub fn current(&self) -> Rc<DatasetTabOwner> {
+    fn current(&self) -> Rc<DatasetTabOwner> {
         self.active().unwrap_or_else(|| self.staging.clone())
     }
 
@@ -334,7 +458,7 @@ impl DatasetTabRegistry {
     }
 }
 
-pub(in crate::app) struct DatasetTabOwner {
+struct DatasetTabOwner {
     pub id: DatasetTabId,
     render_client: StoredValue<Option<newvolim_protocol::RenderClientId>>,
     pub workspace: DatasetWorkspace,
@@ -453,10 +577,6 @@ impl DatasetTabOwner {
             self.authority_state
                 .set_value(DatasetAuthorityState::Current);
         }
-    }
-
-    pub fn accepts(&self, id: &DatasetTabId, token: &CancellationToken) -> bool {
-        self.authority_current() && &self.id == id && !token.cancelled()
     }
 
     fn retire_workspace_streams(&self, through_generation: Option<u64>) {

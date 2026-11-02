@@ -813,7 +813,8 @@ impl Session {
         let timepoint = self.resources.workspace().timepoint.get_untracked();
         let render_client = self
             .resources
-            .with_tabs(|owners| owners.current().render_client())
+            .current_tab()
+            .render_client
             .ok_or("dataset tab has no render client identity")?;
         let authorities = crate::api::render::layer_source_authorities(&layers, timepoint)?;
         let image_recipe = TileDisplayRecipe::from_layers(&layers, &HashMap::new());
@@ -1092,9 +1093,7 @@ impl Session {
                 .object_presentation_revision()
                 .get_untracked();
             let marker_key = ObjectMarkerCacheKey {
-                tab: self
-                    .resources
-                    .with_tabs(|owners| owners.current().id.clone()),
+                tab: self.resources.current_tab().id,
                 overlays: overlays.clone(),
                 selected_labels: selected_labels.clone(),
                 budget: newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,

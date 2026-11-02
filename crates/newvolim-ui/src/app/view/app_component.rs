@@ -426,10 +426,7 @@ pub fn App() -> impl IntoView {
         session.resources.annotations().change_temporary_pan(false);
     });
     window_event_listener(leptos::ev::beforeunload, move |ev| {
-        if session
-            .resources
-            .with_tabs(|owners| owners.any_dirty_annotations())
-        {
+        if session.resources.any_dirty_annotations() {
             ev.prevent_default();
             ev.set_return_value("Unsaved annotations");
         }

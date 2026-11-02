@@ -548,6 +548,217 @@ if rg -n 'crate::app::(feature_store|http_client|measurement_store|dataset_tab_s
     status=1
 fi
 
+# `app.rs` is the WASM composition root, not an implementation owner or lexical prelude. Child
+# modules name canonical owners explicitly; the sole public export is the mounted component.
+if rg -n '^use[[:space:]]' crates/newvolim-ui/src/app.rs >/dev/null; then
+    echo 'UI composition root must not regain private imports/prelude ownership' >&2
+    status=1
+fi
+
+if rg -n '^pub[[:space:]]+use[[:space:]]' crates/newvolim-ui/src/app.rs \
+    | rg -v '^.*:pub use view::app_component::App;$' >/dev/null; then
+    echo 'UI composition root exposes more than the mounted App component' >&2
+    status=1
+fi
+
+if rg -n '^pub\(in crate::app\)[[:space:]]+use[[:space:]]' \
+    crates/newvolim-ui/src/app.rs >/dev/null; then
+    echo 'UI composition root must not expose crate-private compatibility aliases' >&2
+    status=1
+fi
+
+if rg -n '^(pub(\([^)]*\))?[[:space:]]+)?(struct|enum|trait|impl|fn|const|static)[[:space:]]' \
+    crates/newvolim-ui/src/app.rs >/dev/null; then
+    echo 'UI implementation returned to app.rs instead of a canonical owner' >&2
+    status=1
+fi
+
+if rg -n '^use[[:space:]]+crate::app(::\{|::[A-Za-z_][A-Za-z0-9_]*;)' \
+    crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'UI child imports through the app.rs compatibility prelude' >&2
+    status=1
+fi
+
+# Metadata dialogs are projections over the typed metadata controller. Keeping routes, task
+# spawning, cancellation, and stale-response admission out of the view prevents modal lifecycle
+# from becoming a second request authority.
+if rg -n '(services::http_client|spawn_local|route_target::<|request_generation|accepts_connection)' \
+    crates/newvolim-ui/src/app/view/metadata_components.rs >/dev/null; then
+    echo 'metadata presentation regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+# The tracking view renders controller projections and emits typed commands. Network execution
+# and latest-only admission belong to the session tracking controllers; exporting CSV is a local
+# browser action and intentionally remains in the view.
+if rg -n '\b(get_route|post_route|patch_route|route_target|spawn_local|workspace_requests|RequestAuthority|AtomicU(32|64))\b' \
+    crates/newvolim-ui/src/app/features/tracking/view.rs >/dev/null; then
+    echo 'tracking presentation regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+# The catalog page owns search/tree interaction only. Directory discovery, compatibility checks,
+# launch drafts, and organizing mutations are admitted by the typed catalog session controller.
+if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_target|spawn_local|accepts_connection|RequestAuthority)\b|request_generation' \
+    crates/newvolim-ui/src/app/view/catalog_components.rs >/dev/null; then
+    echo 'catalog presentation regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+# Physical-surface controls render application projections and emit typed edits. The session
+# controller owns route construction, abort authority, stale completion admission, and cache-safe
+# volume refresh effects.
+if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_target|spawn_local|workspace_requests|RequestAuthority)\b|request_generation' \
+    crates/newvolim-ui/src/app/view/surface_controls.rs >/dev/null; then
+    echo 'surface controls regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+# Raw-plane views are canvas and annotation-geometry adapters. Planning, center-first transport,
+# stream retirement, cancellation, cache pinning, and stale completion admission are owned by the
+# shared raw-plane pipeline/controller so main and analysis panes cannot diverge.
+if rg -n '\b(get_route|get_route_bytes|post_route|post_route_bytes|put_route|patch_route|delete_route|route_target|spawn_local|PaneRenderSession|CancellationToken|RequestToken)\b|services::http_client' \
+    crates/newvolim-ui/src/app/view/raw_plane_components.rs \
+    crates/newvolim-ui/src/app/view/raw_plane_components/raw_plane_surface.rs \
+    crates/newvolim-ui/src/app/view/raw_plane_annotations.rs >/dev/null; then
+    echo 'raw-plane presentation regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+# Plate presentation owns grid, selection, miniature, and histogram rendering only. Common-feature
+# discovery and progressive per-well statistics requests are admitted by the typed plate controller.
+if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_target|spawn_local|accepts_connection|RequestAuthority|RequestTicket)\b|request_generation|services::http_client' \
+    crates/newvolim-ui/src/app/features/plates/components.rs >/dev/null; then
+    echo 'plate presentation regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+# The analysis source inspector renders a controller projection and reuses the shared raw-plane
+# pipeline. Source resolution, descriptor/feature transport, aborts, and stale admission belong to
+# its typed controller, so changing the selected object cannot create a second request authority.
+if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_target|spawn_local|accepts_connection|RequestAuthority|RequestTicket)\b|request_generation|services::http_client' \
+    crates/newvolim-ui/src/app/features/analysis/inspector_components.rs >/dev/null; then
+    echo 'analysis inspector presentation regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+# Instance-overlay presentation is canvas geometry plus typed selection commands. Manifest and
+# marker transport, abort ownership, stale admission, and cache publication stay in application
+# controllers; the placement store owns their durable projection models below presentation.
+if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_target|spawn_local|accepts_connection|RequestAuthority|RequestTicket)\b|request_generation|services::http_client' \
+    crates/newvolim-ui/src/app/features/annotations/instance_overlays.rs >/dev/null; then
+    echo 'instance-overlay presentation regained transport or request-lifecycle ownership' >&2
+    status=1
+fi
+
+if rg -n 'features::annotations::instance_overlays' \
+    crates/newvolim-ui/src/app/services/placement_store.rs >/dev/null; then
+    echo 'placement state must not import instance-overlay models from presentation' >&2
+    status=1
+fi
+
+# Job HTTP/upload lifecycles are application coordinators, even though their projections are used
+# only by the Jobs page today. Keeping them below `features` prevents a page component from becoming
+# the owner of upload, draft loading, or registration-channel request semantics.
+if find crates/newvolim-ui/src/app/features/jobs -maxdepth 1 -name '*coordinator.rs' -print -quit \
+    | rg . >/dev/null; then
+    echo 'job request coordinators must remain under app/application/jobs' >&2
+    status=1
+fi
+
+if rg -n 'features::jobs' crates/newvolim-ui/src/app/application/jobs -g '*.rs' >/dev/null; then
+    echo 'job application coordinators must not depend on Jobs-page presentation' >&2
+    status=1
+fi
+
+# These presentation adapters intentionally retain only browser-local asynchronous behavior:
+# orthogonal cut throttling and user-selected File.text() reads. Network routes, request authority,
+# and admission must not be added beside those timers/file readers.
+if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_target|accepts_connection|RequestAuthority|RequestTicket)\b|request_generation|services::http_client' \
+    crates/newvolim-ui/src/app/view/ortho_components.rs \
+    crates/newvolim-ui/src/app/view/sidebar_annotations.rs \
+    crates/newvolim-ui/src/app/features/annotations/placement.rs >/dev/null; then
+    echo 'local timer/file presentation adapters regained network request ownership' >&2
+    status=1
+fi
+
+# The Jobs page may spawn one browser-local batch loop over selected File objects, but every upload
+# and submission operation in that loop is a typed application coordinator command.
+if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_target|accepts_connection|RequestAuthority|RequestTicket)\b|request_generation|services::http_client' \
+    crates/newvolim-ui/src/app/features/jobs/components.rs >/dev/null; then
+    echo 'Jobs-page presentation regained HTTP request ownership' >&2
+    status=1
+fi
+
+# Shell presentation state has one reactive owner. Session and feature code receives read-only
+# projections and emits typed shell commands, so a new feature cannot bypass transition ownership
+# by retaining a raw writer for status/error/notice/busy/layout state.
+if rg -n 'pub\(in crate::app\)[[:space:]]+(layout_tick|status|error|notice|busy):[[:space:]]+RwSignal' \
+    crates/newvolim-ui/src/app/application/session/mod.rs >/dev/null; then
+    echo 'Session shell projections must remain read-only' >&2
+    status=1
+fi
+
+if rg -n '(status|error|notice|busy|layout_revision):[[:space:]]+RwSignal' \
+    crates/newvolim-ui/src/app/application/session/capabilities.rs >/dev/null; then
+    echo 'session capabilities must emit shell commands, not own shell writers' >&2
+    status=1
+fi
+
+if rg -n 'mod shell_effects|SessionShellEffects' \
+    crates/newvolim-ui/src/app/application/session -g '*.rs' >/dev/null; then
+    echo 'shell state must remain owned by SessionShellController' >&2
+    status=1
+fi
+
+# Plate display mode is one domain value shared by request identity and the reactive store. A
+# second request-only key recreates conversion drift between presentation and stale admission.
+if rg -n '\bPlateDisplayKey\b' crates/newvolim-ui/src -g '*.rs' >/dev/null; then
+    echo 'plate request identity must use the canonical PlateDisplayMode' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-ui/src/plate_domain.rs) continue ;;
+    esac
+    printf '%s:%s: PlateDisplayMode escaped its domain owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub([^[:space:]]*)?[[:space:]]+enum[[:space:]]+PlateDisplayMode\b' \
+    crates/newvolim-ui/src -g '*.rs' || true)
+
+# DatasetAuthority already contains origin, source, publication, and source revision. Wrapping it
+# in a one-field key plus an identity map creates two authorities for the same decoded cache.
+if rg -n '\bDatasetResourceKey\b|current_by_authority' \
+    crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'decoded dataset resources must be keyed directly by DatasetAuthority' >&2
+    status=1
+fi
+
+if rg -n 'fn[[:space:]]+(with_datasets|update_datasets|try_update_datasets)\b' \
+    crates/newvolim-ui/src/app/application/session/resources.rs >/dev/null; then
+    echo 'SessionResources must expose typed decoded-resource operations, not pool closures' >&2
+    status=1
+fi
+
+# Tab caching, activation generations, and owner cancellation are one registry authority. Session
+# consumers use typed projections/commands; arbitrary registry closures or owner handles would let
+# them bypass publication reconciliation and workspace restoration.
+if rg -n '\b(with_tabs|update_tabs)\b' crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'session consumers must use typed tab-registry projections and commands' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-ui/src/app/services/dataset_tab_session.rs) continue ;;
+    esac
+    printf '%s:%s: DatasetTabOwner escaped its registry owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '\bDatasetTabOwner\b' crates/newvolim-ui/src/app -g '*.rs' || true)
+
 if rg -n '^(struct (ClipboardViewPosition|CachedVolumeFrame|VolumeRequestStart|VolumeInteractionTelemetry|VolumeInteractionProfile|DatasetResourceKey)|enum VolumeFramePresentation|async fn (write_browser_clipboard|read_view_position_text|dispatch_on_gpu)|fn (write_legacy_browser_clipboard|install_shader|projected_annotations_from_words|should_present_server_volume_frame|unrenderable_text))\b' \
     crates/newvolim-ui/src/app.rs >/dev/null; then
     echo 'browser/render/resource implementation must not return to the UI composition root' >&2

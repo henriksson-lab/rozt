@@ -234,9 +234,7 @@ impl Session {
     }
 
     pub(in crate::app) fn confirm_discard_all_dirty(self, message: &str) -> bool {
-        !self
-            .resources
-            .with_tabs(|owners| owners.any_dirty_annotations())
+        !self.resources.any_dirty_annotations()
             || window().confirm_with_message(message).unwrap_or(false)
     }
 
@@ -258,7 +256,7 @@ impl Session {
                 return;
             }
             self.close_inner(true);
-            self.resources.update_tabs(|owners| owners.clear());
+            self.resources.clear_tabs();
             self.pending_image_view.set_value(None);
             self.open_datasets.set(Vec::new());
             self.resources.render().reset_authority();
@@ -275,8 +273,7 @@ impl Session {
         // A reconnect is a new authority epoch even when its URL is unchanged.  Retire the old
         // render client and revoke every dataset request before installing credentials for the
         // replacement connection.
-        self.resources
-            .with_tabs(|owners| owners.rotate_connection_epoch());
+        self.resources.rotate_connection_epoch();
         self.analysis.retire_requests();
         self.origin.set(origin.clone());
         self.shell.clear_error();
@@ -302,8 +299,7 @@ impl Session {
             };
             crate::api::render::install_view_scope(&auth.view_session);
             crate::api::render::install_render_client(auth.render_client);
-            self.resources
-                .with_tabs(|owners| owners.install_render_client(auth.render_client));
+            self.resources.install_render_client(auth.render_client);
             self.auth_session.set(Some(auth.clone()));
             self.auth_checked.set(true);
             if auth.required && !auth.authenticated {
@@ -609,11 +605,9 @@ impl Session {
             source_id: authority.source_id.clone(),
             dataset_id: authority.dataset_id.clone(),
         };
-        let existing = self
-            .resources
-            .with_tabs(|owners| owners.owner_for_catalog(&authority.origin, &key));
+        let existing = self.resources.catalog_tab(&authority.origin, &key);
         if existing.as_ref().is_some_and(|owner| {
-            owner.id.authority != authority && owner.has_dirty_annotations()
+            owner.id.authority != authority && owner.dirty_annotations
         }) && !window()
             .confirm_with_message(
                 "This dataset was republished. Discard its unsaved annotations and load the new publication?",
@@ -621,7 +615,8 @@ impl Session {
             .unwrap_or(false)
         {
             if let Some(owner) = existing {
-                owner.block_for_publication_conflict();
+                self.resources
+                    .block_catalog_for_publication_conflict(&authority.origin, &key);
                 if let Some(socket) = owner.render.transport().socket() {
                     let _ = socket.borrow().ws.close();
                 }
@@ -645,9 +640,7 @@ impl Session {
             render.apply(RenderCommand::SocketDetached);
             render.apply(RenderCommand::SocketSceneCleared);
         }
-        self.resources.update_tabs(|owners| {
-            owners.activate_authority(authority);
-        });
+        self.resources.activate_authority(authority);
         true
     }
 
@@ -720,11 +713,10 @@ impl Session {
         }
         if !active {
             let origin = self.origin.get_untracked();
-            let dirty = self.resources.with_tabs(|owners| {
-                owners
-                    .owner_for_catalog(&origin, &key)
-                    .is_some_and(|owner| owner.has_dirty_annotations())
-            });
+            let dirty = self
+                .resources
+                .catalog_tab(&origin, &key)
+                .is_some_and(|owner| owner.dirty_annotations);
             if dirty
                 && !window()
                     .confirm_with_message("Unsaved annotations will be lost. Close this dataset?")
@@ -732,8 +724,7 @@ impl Session {
             {
                 return;
             }
-            self.resources
-                .update_tabs(|owners| owners.close_catalog(&origin, &key));
+            self.resources.close_catalog(&origin, &key);
         }
         self.open_datasets
             .update(|datasets| datasets.retain(|dataset| dataset != &key));
@@ -916,11 +907,11 @@ impl Session {
     }
 
     pub fn request_volume(self) {
-        if !self.resources.with_tabs(|owners| {
-            owners
-                .active()
-                .is_some_and(|owner| owner.authority_current())
-        }) {
+        if !self
+            .resources
+            .active_tab()
+            .is_some_and(|owner| owner.authority_current)
+        {
             return;
         }
         let Some(dataset) = self.dataset.get_untracked() else {
@@ -1085,7 +1076,8 @@ impl Session {
             .request(presentation_key.clone(), "server");
         let owner_token = self
             .resources
-            .with_tabs(|owners| owners.active().map(|owner| owner.request_token()))
+            .active_tab()
+            .map(|owner| owner.request_token)
             .expect("volume requests require an active dataset tab");
         self.resources
             .render()

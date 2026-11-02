@@ -62,7 +62,7 @@ pub(in crate::app) fn RawPlaneCanvas(
         let _ = session.layout_tick.get();
         let batch_generation = session.resources.runtime().tile_generation().get();
         let workspace_identity = session.resources.workspace().identity.get()?;
-        let owner = session.resources.with_tabs(|owners| owners.current());
+        let owner = session.resources.current_tab();
         let (cache, label_cache, source_plan_cache) = session
             .resources
             .dataset_caches_or_create(owner.id.authority.clone());
@@ -76,7 +76,7 @@ pub(in crate::app) fn RawPlaneCanvas(
                 canonical_dataset_id: owner.id.authority.dataset_id.clone(),
                 publication: workspace_identity.publication,
                 source_revision: session.resources.workspace().source_revision.get(),
-                render_client: owner.render_client()?,
+                render_client: owner.render_client?,
                 label_content_revision: session
                     .resources
                     .features()
@@ -101,7 +101,8 @@ pub(in crate::app) fn RawPlaneCanvas(
                 render_stream,
                 owner_token: session
                     .resources
-                    .with_tabs(|owners| owners.active().map(|owner| owner.request_token())),
+                    .active_tab()
+                    .map(|owner| owner.request_token),
                 cache,
                 labels: current_label_layers
                     .into_iter()

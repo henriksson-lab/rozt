@@ -91,13 +91,12 @@ impl WorkspaceRequestController {
 
     pub(in crate::app) fn identity(self) -> Option<WorkspaceRequestIdentity> {
         let route_name = self.dataset.get_untracked()?;
-        let (tab_id, owner_token) = self.resources.with_tabs(|owners| {
-            let owner = owners.active()?;
-            if !owner.authority_current() {
-                return None;
-            }
-            Some((owner.id.clone(), owner.request_token()))
-        })?;
+        let owner = self.resources.active_tab()?;
+        if !owner.authority_current {
+            return None;
+        }
+        let tab_id = owner.id;
+        let owner_token = owner.request_token;
         Some(WorkspaceRequestIdentity {
             connection_generation: self.requests.connection_generation(),
             origin: self.origin.get_untracked(),
@@ -151,10 +150,10 @@ impl WorkspaceRequestController {
     }
 
     fn owner_accepts(self, identity: &WorkspaceRequestIdentity) -> bool {
-        self.resources.with_tabs(|owners| {
-            owners
-                .active()
-                .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
+        self.resources.active_tab().is_some_and(|owner| {
+            owner.authority_current
+                && owner.id == identity.tab_id
+                && !identity.owner_token.cancelled()
         })
     }
 }

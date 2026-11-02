@@ -32,9 +32,7 @@ impl Session {
     }
 
     pub(in crate::app) fn cache_image_descriptor(self, descriptor: DatasetImageDescriptor) -> bool {
-        let authority = self
-            .resources
-            .with_tabs(|owners| owners.current().id.authority.clone());
+        let authority = self.resources.current_tab().id.authority;
         if !authority.matches_descriptor(&descriptor) {
             return false;
         }
@@ -56,11 +54,10 @@ impl Session {
         let dataset = view.dataset.route_token();
         self.pending_image_view.set_value(Some(view.clone()));
         self.open(dataset);
-        let activated = self.resources.with_tabs(|owners| {
-            owners
-                .active()
-                .is_some_and(|owner| owner.id.authority == view.authority)
-        });
+        let activated = self
+            .resources
+            .active_tab()
+            .is_some_and(|owner| owner.id.authority == view.authority);
         if !activated {
             self.pending_image_view.set_value(None);
             return;
@@ -83,11 +80,11 @@ impl Session {
         if self.dataset_key.get_untracked().as_ref() != Some(&view.dataset) {
             return;
         }
-        if !self.resources.with_tabs(|owners| {
-            owners
-                .active()
-                .is_some_and(|owner| owner.id.authority == view.authority)
-        }) {
+        if !self
+            .resources
+            .active_tab()
+            .is_some_and(|owner| owner.id.authority == view.authority)
+        {
             self.pending_image_view.set_value(None);
             return;
         }
@@ -429,7 +426,7 @@ impl Session {
             } {
                 Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
                     self.close_inner(true);
-                    self.resources.update_tabs(|owners| owners.clear());
+                    self.resources.clear_tabs();
                     self.open_datasets.set(Vec::new());
                     save_open_datasets(&[]);
                     self.auth_session.set(Some(auth));
@@ -486,12 +483,11 @@ impl Session {
             .collect::<HashSet<_>>();
         let origin = self.origin.get_untracked();
         let active_catalog_key = self.dataset_key.get_untracked();
-        let owners = self
-            .resources
-            .with_tabs(|owners| owners.catalog_owners(&origin));
+        let owners = self.resources.catalog_tabs(&origin);
         let mut retain_unavailable = HashSet::new();
         let mut active_recovered = false;
-        for (key, owner) in owners {
+        for owner in owners {
+            let key = owner.key.clone();
             let replacement = self.catalog.with_untracked(|catalog| {
                 catalog
                     .record(&key)
@@ -501,10 +497,7 @@ impl Session {
                 .as_ref()
                 .filter(|authority| owner.id.authority == **authority)
             {
-                let mut recovered = false;
-                self.resources.update_tabs(|owners| {
-                    recovered = owners.recover_exact_authority(authority);
-                });
+                let recovered = self.resources.recover_exact_authority(authority);
                 active_recovered |= recovered && active_catalog_key.as_ref() == Some(&key);
                 continue;
             }
@@ -513,7 +506,7 @@ impl Session {
                 // bootstrap. Never partially replace it in this owner reconciliation loop.
                 continue;
             }
-            if owner.has_dirty_annotations()
+            if owner.dirty_annotations
                 && !window()
                     .confirm_with_message(
                         if replacement.is_some() {
@@ -526,8 +519,7 @@ impl Session {
             {
                 retain_unavailable.insert(key);
             } else {
-                self.resources
-                    .update_tabs(|owners| owners.close_catalog(&origin, &key));
+                self.resources.close_catalog(&origin, &key);
             }
         }
         self.open_datasets.update(|open| {
@@ -550,9 +542,7 @@ impl Session {
             if let Some(route_name) = route_name {
                 self.dataset.set(Some(route_name));
             }
-            let current_owner = self
-                .resources
-                .with_tabs(|owners| owners.owner_for_catalog(&origin, &active_key));
+            let current_owner = self.resources.catalog_tab(&origin, &active_key);
             if let Some(authority) = replacement.as_ref().and_then(|record| {
                 let authority = DatasetAuthority::from_record(origin.clone(), record);
                 let unchanged = current_owner
@@ -681,9 +671,9 @@ impl Session {
         closing_render.apply(crate::app::services::render_store::RenderCommand::SocketDetached);
         closing_render.apply(crate::app::services::render_store::RenderCommand::SocketSceneCleared);
         if preserve_tab {
-            self.resources.update_tabs(|owners| owners.deactivate());
+            self.resources.deactivate_tab();
         } else if let Some(key) = closing_tab.as_ref() {
-            self.resources.update_tabs(|owners| owners.close(key));
+            self.resources.close_tab(key);
         }
         if delete_mask_session {
             if let (Some(session), Some(dataset)) = (mask_session, mask_dataset) {
