@@ -313,15 +313,12 @@ fn require_dataset(status: &SamPropagationStatus, dataset: &str) -> Result<(), S
     }
 }
 
-fn propagation_error(message: String) -> SamError {
-    let status = if message.contains("does not exist") {
-        SamErrorKind::NotFound
-    } else if message.contains("stale") || message.contains("not ready") {
-        SamErrorKind::Conflict
-    } else if message.contains("busy") || message.contains("active SAM") {
-        SamErrorKind::Unavailable
-    } else {
-        SamErrorKind::BadRequest
+fn propagation_error(error: crate::sam_worker::SamPropagationError) -> SamError {
+    let status = match error.kind() {
+        crate::sam_worker::SamPropagationErrorKind::Invalid => SamErrorKind::BadRequest,
+        crate::sam_worker::SamPropagationErrorKind::NotFound => SamErrorKind::NotFound,
+        crate::sam_worker::SamPropagationErrorKind::Conflict => SamErrorKind::Conflict,
+        crate::sam_worker::SamPropagationErrorKind::Unavailable => SamErrorKind::Unavailable,
     };
-    SamError::new(status, message)
+    SamError::new(status, error.into_message())
 }

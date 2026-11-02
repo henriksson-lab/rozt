@@ -23,6 +23,42 @@ const SCHEMA_VERSION: u32 = 1;
 const MAX_SESSIONS: usize = 64;
 const MAX_TILES_PER_SESSION: usize = 2_048;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SamMutationErrorKind {
+    Invalid,
+    Conflict,
+}
+
+#[derive(Debug)]
+pub(crate) struct SamMutationError {
+    kind: SamMutationErrorKind,
+    message: String,
+}
+
+impl SamMutationError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            kind: SamMutationErrorKind::Invalid,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            kind: SamMutationErrorKind::Conflict,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> SamMutationErrorKind {
+        self.kind
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
 #[derive(Clone)]
 pub struct SamMaskStore {
     inner: Arc<Mutex<Store>>,
@@ -355,35 +391,40 @@ impl SamMaskStore {
         dataset: &str,
         id: &str,
         request: SamWorkAreaUpdate,
-    ) -> Result<SamWorkArea, String> {
-        let mut store = self.lock()?;
-        let current = owned_session(&store.sessions, owner, dataset, id)?;
+    ) -> Result<SamWorkArea, SamMutationError> {
+        let mut store = self.lock().map_err(SamMutationError::invalid)?;
+        let current = owned_session(&store.sessions, owner, dataset, id)
+            .map_err(SamMutationError::invalid)?;
         let mut candidate = current.clone();
         let area = candidate
             .area
             .as_mut()
-            .ok_or("SAM work area does not exist")?;
+            .ok_or_else(|| SamMutationError::invalid("SAM work area does not exist"))?;
         if request.expected_revision != area.revision {
-            return Err(format!(
+            return Err(SamMutationError::conflict(format!(
                 "SAM work-area revision changed: expected {}, current {}",
                 request.expected_revision, area.revision
-            ));
+            )));
         }
         if request.name.trim().is_empty() {
-            return Err("SAM work-area name is empty".into());
+            return Err(SamMutationError::invalid("SAM work-area name is empty"));
         }
-        validate_prompts(&request.prompts, candidate.z, area.bounds)?;
+        validate_prompts(&request.prompts, candidate.z, area.bounds)
+            .map_err(SamMutationError::invalid)?;
         let expected_mask = SamMaskSessionRef {
             id: id.into(),
             revision: candidate.revision,
         };
         if request.prompts.mask_session.as_ref() != Some(&expected_mask) {
-            return Err("SAM work-area prompts refer to a different mask revision".into());
+            return Err(SamMutationError::invalid(
+                "SAM work-area prompts refer to a different mask revision",
+            ));
         }
         area.name = request.name.trim().to_owned();
         area.image_recipe = request.image_recipe;
         area.prompts = request.prompts;
-        validate_class_selection(request.label_schema.as_ref(), request.active_class_id)?;
+        validate_class_selection(request.label_schema.as_ref(), request.active_class_id)
+            .map_err(SamMutationError::invalid)?;
         area.model_revision_id = request.model_revision_id;
         area.label_schema = request.label_schema;
         area.active_class_id = request.active_class_id;
@@ -391,8 +432,9 @@ impl SamMaskStore {
         area.revision = area
             .revision
             .checked_add(1)
-            .ok_or("SAM work-area revision overflow")?;
-        self.persist(id, &candidate)?;
+            .ok_or_else(|| SamMutationError::invalid("SAM work-area revision overflow"))?;
+        self.persist(id, &candidate)
+            .map_err(SamMutationError::invalid)?;
         let result = work_area(id, &candidate).unwrap();
         store.sessions.insert(id.into(), candidate);
         Ok(result)
@@ -600,18 +642,21 @@ impl SamMaskStore {
         dataset: &str,
         id: &str,
         patch: SamMaskPatch,
-    ) -> Result<SamMaskSessionState, String> {
-        let mut store = self.lock()?;
-        let current = owned_session(&store.sessions, owner, dataset, id)?;
+    ) -> Result<SamMaskSessionState, SamMutationError> {
+        let mut store = self.lock().map_err(SamMutationError::invalid)?;
+        let current = owned_session(&store.sessions, owner, dataset, id)
+            .map_err(SamMutationError::invalid)?;
         let mut candidate = current.clone();
         if patch.header.expected_revision != candidate.revision {
-            return Err(format!(
+            return Err(SamMutationError::conflict(format!(
                 "SAM mask revision changed: expected {}, current {}",
                 patch.header.expected_revision, candidate.revision
-            ));
+            )));
         }
         if patch.header.z != candidate.z || patch.header.tile_size != SAM_MASK_TILE_SIDE {
-            return Err("SAM mask patch plane or tile size differs from its session".into());
+            return Err(SamMutationError::invalid(
+                "SAM mask patch plane or tile size differs from its session",
+            ));
         }
         let new_keys = patch
             .header
@@ -620,12 +665,14 @@ impl SamMaskStore {
             .filter(|tile| !candidate.tiles.contains_key(&(tile.tile_x, tile.tile_y)))
             .count();
         if candidate.tiles.len().saturating_add(new_keys) > MAX_TILES_PER_SESSION {
-            return Err("SAM mask session exceeds its tile limit".into());
+            return Err(SamMutationError::invalid(
+                "SAM mask session exceeds its tile limit",
+            ));
         }
         let next_revision = candidate
             .revision
             .checked_add(1)
-            .ok_or("SAM mask revision overflow")?;
+            .ok_or_else(|| SamMutationError::invalid("SAM mask revision overflow"))?;
         for (descriptor, planes) in patch.header.tiles.into_iter().zip(patch.planes) {
             let key = (descriptor.tile_x, descriptor.tile_y);
             if planes.foreground.iter().all(|byte| *byte == 0)
@@ -657,7 +704,8 @@ impl SamMaskStore {
             });
             area.preview = None;
         }
-        self.persist(id, &candidate)?;
+        self.persist(id, &candidate)
+            .map_err(SamMutationError::invalid)?;
         let result = state(id, &candidate);
         store.sessions.insert(id.into(), candidate);
         Ok(result)

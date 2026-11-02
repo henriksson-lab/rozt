@@ -3,6 +3,7 @@ use super::{
     service,
 };
 use crate::annotation_store::interchange::qupath_geojson;
+use crate::annotation_store::owner::AnnotationPropertyMutationError;
 use crate::{
     annotation_store::owner::AnnotationStore, dataset::imaging::apply_tile_recipe,
     server_services::scoped_blocking, session_store::SessionStore,
@@ -13,8 +14,9 @@ use newvolim_api_contracts::endpoints::{
 };
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
-    AnnotationLayerCreateRequest, AnnotationPropertyPatchRequest, AnnotationPropertyPatchResponse,
-    AnnotationSaveReport, RoiSaveReport, RoiTableSummary, properties::ports::PropertyMutationPort,
+    properties::ports::PropertyMutationPort, AnnotationLayerCreateRequest,
+    AnnotationPropertyPatchRequest, AnnotationPropertyPatchResponse, AnnotationSaveReport,
+    RoiSaveReport, RoiTableSummary,
 };
 use newvolim_scene::authoring::Annotation as AuthoredAnnotation;
 use std::{
@@ -184,8 +186,10 @@ impl AnnotationApplication {
                 property_revision: receipt.revision,
                 changed: receipt.changed,
             })
-            .map_err(|message| {
-                if message.contains("revision conflict") {
+            .map_err(|error| {
+                let conflict = matches!(error, AnnotationPropertyMutationError::Conflict(_));
+                let message = error.into_message();
+                if conflict {
                     AnnotationError::conflict(message)
                 } else {
                     AnnotationError::bad_request(message)

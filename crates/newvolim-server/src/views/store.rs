@@ -31,6 +31,20 @@ struct StoredShare {
     view: SharedView,
 }
 
+#[derive(Debug)]
+pub(crate) enum BookmarkUpdateError {
+    Conflict(String),
+    Invalid(String),
+}
+
+impl BookmarkUpdateError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Conflict(message) | Self::Invalid(message) => message,
+        }
+    }
+}
+
 impl ViewStore {
     pub fn open(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(root.join("bookmarks")).map_err(|e| e.to_string())?;
@@ -121,29 +135,36 @@ impl ViewStore {
         dataset: &str,
         id: &str,
         request: BookmarkUpdate,
-    ) -> Result<Bookmark, String> {
-        request.snapshot.validate()?;
-        let name = checked_name(&request.name)?;
+    ) -> Result<Bookmark, BookmarkUpdateError> {
+        request
+            .snapshot
+            .validate()
+            .map_err(BookmarkUpdateError::Invalid)?;
+        let name = checked_name(&request.name).map_err(BookmarkUpdateError::Invalid)?;
         let mut values = self
             .bookmarks
             .lock()
-            .map_err(|_| "bookmark store is unavailable")?;
-        let current = values.get(id).cloned().ok_or("bookmark does not exist")?;
-        authorize(&current, owner, dataset)?;
+            .map_err(|_| BookmarkUpdateError::Invalid("bookmark store is unavailable".into()))?;
+        let current = values
+            .get(id)
+            .cloned()
+            .ok_or_else(|| BookmarkUpdateError::Invalid("bookmark does not exist".into()))?;
+        authorize(&current, owner, dataset).map_err(BookmarkUpdateError::Invalid)?;
         if current.revision != request.expected_revision {
-            return Err(format!(
+            return Err(BookmarkUpdateError::Conflict(format!(
                 "bookmark revision changed: expected {}, current {}",
                 request.expected_revision, current.revision
-            ));
+            )));
         }
         let value = Bookmark {
             name,
             revision: current.revision + 1,
             snapshot: request.snapshot,
-            updated_at_ms: now_ms()?,
+            updated_at_ms: now_ms().map_err(BookmarkUpdateError::Invalid)?,
             ..current
         };
-        self.persist_bookmark(&value)?;
+        self.persist_bookmark(&value)
+            .map_err(BookmarkUpdateError::Invalid)?;
         values.insert(id.into(), value.clone());
         Ok(value)
     }
@@ -344,7 +365,7 @@ fn remove_if_present(path: &PathBuf) -> Result<(), String> {
 mod tests {
     use super::*;
     use newvolim_protocol::{
-        BookmarkCreate, MovieCamera, MovieOverlayState, MovieProjection, SceneSnapshot,
+        BookmarkCreate, BookmarkUpdate, MovieCamera, MovieOverlayState, MovieProjection, SceneSnapshot,
         ViewerSnapshot, WorkspaceView, VIEWER_SNAPSHOT_VERSION,
     };
 
@@ -391,6 +412,23 @@ mod tests {
             )
             .unwrap();
         let link = store.share_bookmark("guest", "cells", &saved.id).unwrap();
+        let conflict = store
+            .update(
+                "guest",
+                "cells",
+                &saved.id,
+                BookmarkUpdate {
+                    expected_revision: 0,
+                    name: "Start".into(),
+                    snapshot: snapshot(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(conflict, BookmarkUpdateError::Conflict(_)));
+        assert_eq!(
+            conflict.into_message(),
+            "bookmark revision changed: expected 0, current 1"
+        );
         let reopened = ViewStore::open(root.path().to_owned()).unwrap();
         assert_eq!(reopened.list("guest", "cells").unwrap().len(), 1);
         assert_eq!(reopened.list_shares("guest", "cells").unwrap().len(), 1);

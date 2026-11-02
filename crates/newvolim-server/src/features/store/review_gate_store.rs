@@ -1,3 +1,4 @@
+use crate::features::FeatureMutationError;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -96,7 +97,7 @@ impl ReviewGateStore {
         expected_revision: u64,
         mutate: M,
         persist: P,
-    ) -> Result<ReviewDisk, String>
+    ) -> Result<ReviewDisk, FeatureMutationError>
     where
         M: FnOnce(&mut ReviewDisk) -> Result<(), String>,
         P: FnOnce(&ReviewDisk) -> Result<(), String>,
@@ -108,14 +109,14 @@ impl ReviewGateStore {
         reviews.insert(key.clone(), latest);
         let current = reviews.get_mut(&key).expect("review was inserted");
         if current.revision != expected_revision {
-            return Err(format!(
+            return Err(FeatureMutationError::conflict(format!(
                 "review revision conflict: expected {expected_revision}, current {}",
                 current.revision
-            ));
+            )));
         }
         let mut next = current.clone();
-        mutate(&mut next)?;
-        persist(&next)?;
+        mutate(&mut next).map_err(FeatureMutationError::invalid)?;
+        persist(&next).map_err(FeatureMutationError::invalid)?;
         *current = next.clone();
         Ok(next)
     }
@@ -155,22 +156,28 @@ impl ReviewGateStore {
         dataset: &Path,
         result: &str,
         expected_revision: u64,
-    ) -> Result<GateDefinition, String> {
+    ) -> Result<GateDefinition, FeatureMutationError> {
         let evaluated = self
             .gates
             .lock()
             .map_err(|_| "gate token lock was poisoned")?
             .get(token)
             .cloned()
-            .ok_or("gate token is unknown or expired")?;
+            .ok_or_else(|| FeatureMutationError::conflict("gate token is unknown or expired"))?;
         if evaluated.expires <= Instant::now() {
-            return Err("gate token is unknown or expired".into());
+            return Err(FeatureMutationError::conflict(
+                "gate token is unknown or expired",
+            ));
         }
         if evaluated.dataset != dataset || evaluated.result != result {
-            return Err("gate token belongs to another segmentation result".into());
+            return Err(FeatureMutationError::invalid(
+                "gate token belongs to another segmentation result",
+            ));
         }
         if evaluated.review_revision != expected_revision {
-            return Err("gate token is stale; evaluate the gate again".into());
+            return Err(FeatureMutationError::conflict(
+                "gate token is stale; evaluate the gate again",
+            ));
         }
         Ok(evaluated.gate)
     }

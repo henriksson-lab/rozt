@@ -28,13 +28,6 @@ impl ProofreadingError {
         }
     }
 
-    fn conflict(message: String) -> Self {
-        Self {
-            kind: ProofreadingErrorKind::Conflict,
-            message,
-        }
-    }
-
     fn not_found(message: String) -> Self {
         Self {
             kind: ProofreadingErrorKind::NotFound,
@@ -49,22 +42,14 @@ impl ProofreadingError {
         }
     }
 
-    fn revision_conflict(message: String) -> Self {
-        if message.contains("revision conflict") {
-            Self::conflict(message)
-        } else {
-            Self::invalid(message)
-        }
-    }
-
-    fn object_review_conflict(message: String) -> Self {
-        if message.contains("revision conflict")
-            || message.contains("stale")
-            || message.contains("expired")
-        {
-            Self::conflict(message)
-        } else {
-            Self::invalid(message)
+    fn mutation(error: crate::features::FeatureMutationError) -> Self {
+        let kind = match error.kind() {
+            crate::features::FeatureMutationErrorKind::Invalid => ProofreadingErrorKind::Invalid,
+            crate::features::FeatureMutationErrorKind::Conflict => ProofreadingErrorKind::Conflict,
+        };
+        Self {
+            kind,
+            message: error.into_message(),
         }
     }
 }
@@ -88,6 +73,23 @@ impl ProofreadingService {
     where
         T: Send + 'static,
         F: FnOnce(FeatureStore) -> Result<T, String> + Send + 'static,
+    {
+        let features = self.features.clone();
+        scoped_blocking(move || operation(features))
+            .await
+            .map_err(|_| ProofreadingError::task_failed(task))
+    }
+
+    async fn run_mutation<T, F>(
+        &self,
+        task: &'static str,
+        operation: F,
+    ) -> Result<Result<T, crate::features::FeatureMutationError>, ProofreadingError>
+    where
+        T: Send + 'static,
+        F: FnOnce(FeatureStore) -> Result<T, crate::features::FeatureMutationError>
+            + Send
+            + 'static,
     {
         let features = self.features.clone();
         scoped_blocking(move || operation(features))
@@ -167,13 +169,13 @@ impl ProofreadingService {
     ) -> Result<features::ReviewSummary, ProofreadingError> {
         let event_label = label.clone();
         let summary = self
-            .run("label review mutation", move |features| {
+            .run_mutation("label review mutation", move |features| {
                 features
                     .reviews()
                     .mutate_label_review(&root, &label, mutation)
             })
             .await?
-            .map_err(ProofreadingError::revision_conflict)?;
+            .map_err(ProofreadingError::mutation)?;
         self.publish_change(
             dataset_id,
             features::DatasetChangeKind::LabelReview,
@@ -203,12 +205,14 @@ impl ProofreadingService {
     ) -> Result<T, ProofreadingError>
     where
         T: Send + 'static,
-        F: FnOnce(FeatureStore) -> Result<T, String> + Send + 'static,
+        F: FnOnce(FeatureStore) -> Result<T, crate::features::FeatureMutationError>
+            + Send
+            + 'static,
     {
         let result = self
-            .run(task, operation)
+            .run_mutation(task, operation)
             .await?
-            .map_err(ProofreadingError::revision_conflict)?;
+            .map_err(ProofreadingError::mutation)?;
         self.publish_change(dataset_id, features::DatasetChangeKind::SegmentMap, label);
         Ok(result)
     }
@@ -352,11 +356,11 @@ impl ProofreadingService {
     ) -> Result<features::ReviewSummary, ProofreadingError> {
         let event_layer = objects.clone();
         let summary = self
-            .run("review mutation", move |features| {
+            .run_mutation("review mutation", move |features| {
                 features.reviews().mutate_review(&root, &objects, mutation)
             })
             .await?
-            .map_err(ProofreadingError::object_review_conflict)?;
+            .map_err(ProofreadingError::mutation)?;
         self.publish_change(
             dataset_id,
             features::DatasetChangeKind::ObjectReview,

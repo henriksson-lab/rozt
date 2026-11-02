@@ -53,6 +53,60 @@ impl ReviewDisk {
 
 pub(crate) mod store;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FeatureMutationErrorKind {
+    Invalid,
+    Conflict,
+}
+
+#[derive(Debug)]
+pub(crate) struct FeatureMutationError {
+    kind: FeatureMutationErrorKind,
+    message: String,
+}
+
+impl FeatureMutationError {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            kind: FeatureMutationErrorKind::Invalid,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            kind: FeatureMutationErrorKind::Conflict,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> FeatureMutationErrorKind {
+        self.kind
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl From<String> for FeatureMutationError {
+    fn from(message: String) -> Self {
+        Self::invalid(message)
+    }
+}
+
+impl From<&'static str> for FeatureMutationError {
+    fn from(message: &'static str) -> Self {
+        Self::invalid(message)
+    }
+}
+
+impl std::fmt::Display for FeatureMutationError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.message)
+    }
+}
+
 mod segmentation_summary;
 
 mod discovery;

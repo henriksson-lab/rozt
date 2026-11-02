@@ -20,14 +20,14 @@ mod tests {
         layer::AnnotationLayer,
         owner::AnnotationStore,
         persistence::load_dataset,
-        roi::{RoiScale, roi_backend, roi_row_to_annotation},
+        roi::{roi_backend, roi_row_to_annotation, RoiScale},
         roi_model::RoiRow,
     };
     use newvolim_portable::session::LocalSession;
     use newvolim_protocol::{
+        properties::ports::{PropertyMutationPort, PropertySubjectAdapter},
         AnnotationLayerKind, LandmarkCoordinateSystem, PropertyAssignment, PropertyKey,
         PropertyPatch, PropertyPatchOperation, PropertyValue,
-        properties::ports::{PropertyMutationPort, PropertySubjectAdapter},
     };
     use newvolim_scene::authoring::{Annotation, Geometry, Plane};
 
@@ -92,21 +92,31 @@ mod tests {
         let port = store.annotation_property_mutation("sample", root.path(), layer.id);
         let before_rejected =
             serde_json::to_vec(&store.layers("sample", root.path()).unwrap().remove(0)).unwrap();
-        assert!(
-            port.patch_properties(current.property_revision + 99, patch.clone())
-                .unwrap_err()
-                .contains("revision conflict")
+        let conflict = port
+            .patch_properties(current.property_revision + 99, patch.clone())
+            .unwrap_err();
+        assert_eq!(
+            conflict.kind(),
+            super::owner::AnnotationPropertyMutationErrorKind::Conflict
+        );
+        assert_eq!(
+            conflict.to_string(),
+            format!(
+                "annotation property revision conflict: expected {}, current {}",
+                current.property_revision + 99,
+                current.property_revision
+            )
         );
         let after_rejected =
             serde_json::to_vec(&store.layers("sample", root.path()).unwrap().remove(0)).unwrap();
         assert_eq!(after_rejected, before_rejected);
         let mut invalid_scope = patch.clone();
         invalid_scope.scope.source_revision = "another-image-revision".into();
-        assert!(
-            port.patch_properties(current.property_revision, invalid_scope)
-                .unwrap_err()
-                .contains("scope")
-        );
+        assert!(port
+            .patch_properties(current.property_revision, invalid_scope)
+            .unwrap_err()
+            .to_string()
+            .contains("scope"));
         assert_eq!(
             serde_json::to_vec(&store.layers("sample", root.path()).unwrap().remove(0)).unwrap(),
             before_rejected
@@ -116,11 +126,11 @@ mod tests {
             .unwrap();
         assert!(receipt.changed);
         assert_eq!(receipt.revision, current.property_revision + 1);
-        assert!(
-            port.patch_properties(current.property_revision, patch.clone())
-                .unwrap_err()
-                .contains("revision conflict")
-        );
+        assert!(port
+            .patch_properties(current.property_revision, patch.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("revision conflict"));
         let no_op = port.patch_properties(receipt.revision, patch).unwrap();
         assert!(!no_op.changed);
         assert_eq!(no_op.revision, receipt.revision);
@@ -130,8 +140,8 @@ mod tests {
                 layer.remove(annotation.id)
             })
             .unwrap();
-        assert!(
-            port.patch_properties(
+        assert!(port
+            .patch_properties(
                 receipt.revision,
                 PropertyPatch {
                     scope: current.property_scope().unwrap(),
@@ -142,8 +152,8 @@ mod tests {
                 },
             )
             .unwrap_err()
-            .contains("revision conflict")
-        );
+            .to_string()
+            .contains("revision conflict"));
     }
 
     #[test]
@@ -231,10 +241,9 @@ mod tests {
         store.layers("another-alias", &root).unwrap();
         let keys = store.datasets.lock().unwrap();
         assert_eq!(keys.len(), 2);
-        assert!(
-            keys.keys()
-                .any(|key| key.dataset == first.dataset && key.publication != first.publication)
-        );
+        assert!(keys
+            .keys()
+            .any(|key| key.dataset == first.dataset && key.publication != first.publication));
     }
 
     #[test]
@@ -316,26 +325,20 @@ mod tests {
         if let Some(AnnotationSemantic::Graph(g)) = &mut wrong.semantic {
             g.coordinate_system.source_revision = "other-revision".into();
         }
-        assert!(
-            store
-                .edit("sample", root.path(), layer.id, |layer| layer
-                    .update(saved.id, wrong.clone()))
-                .is_err()
-        );
+        assert!(store
+            .edit("sample", root.path(), layer.id, |layer| layer
+                .update(saved.id, wrong.clone()))
+            .is_err());
         let bytes = qupath_geojson::write(&[wrong]).unwrap();
-        assert!(
-            store
-                .replace_from_geojson("sample", root.path(), layer.id, &bytes)
-                .is_err()
-        );
+        assert!(store
+            .replace_from_geojson("sample", root.path(), layer.id, &bytes)
+            .is_err());
         let mut wrong = saved;
         wrong.dense_region = true;
-        assert!(
-            store
-                .edit("sample", root.path(), layer.id, |layer| layer
-                    .update(wrong.id, wrong))
-                .is_err()
-        );
+        assert!(store
+            .edit("sample", root.path(), layer.id, |layer| layer
+                .update(wrong.id, wrong))
+            .is_err());
     }
 
     #[test]
@@ -354,12 +357,10 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(
-            store
-                .save("d", root.path(), layer.id)
-                .unwrap_err()
-                .contains("symlink")
-        );
+        assert!(store
+            .save("d", root.path(), layer.id)
+            .unwrap_err()
+            .contains("symlink"));
         assert!(!outside.path().join("cells").exists());
     }
 
@@ -668,11 +669,10 @@ mod tests {
             .unwrap();
         assert_eq!(saved.format, "geojson");
         assert_eq!(saved.flattened, 0);
-        assert!(
-            root.path()
-                .join("annotations/curated/annotations.geojson")
-                .is_file()
-        );
+        assert!(root
+            .path()
+            .join("annotations/curated/annotations.geojson")
+            .is_file());
         assert_eq!(
             store.layers("v3", root.path()).unwrap()[0].save_target,
             "annotations/curated"

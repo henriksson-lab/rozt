@@ -592,7 +592,7 @@ impl TrackingFeatures {
         root: &Path,
         name: &str,
         mutation: LineageAnnotationMutation,
-    ) -> Result<LineageAnnotationSnapshot, String> {
+    ) -> Result<LineageAnnotationSnapshot, crate::features::FeatureMutationError> {
         let (_, _, tracking) = self.tracked(root, name)?;
         let key = (root.to_owned(), name.to_owned());
         let mut cache = self
@@ -617,7 +617,9 @@ impl TrackingFeatures {
         let current = VersionedDocument::new(current.revision, current);
         let witness = current
             .verify_expected(&mutation.expected_revision)
-            .map_err(|conflict| conflict.to_string())?;
+            .map_err(|conflict| {
+                crate::features::FeatureMutationError::conflict(conflict.to_string())
+            })?;
         let mut next = current.document;
         let subjects = TrackingPropertySubjects {
             tracking: &tracking,

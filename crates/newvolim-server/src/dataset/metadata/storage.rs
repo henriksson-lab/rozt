@@ -16,6 +16,7 @@ pub(super) type MetadataCommit = VersionedCommit<String, ImageMetadataDocument>;
 #[derive(Debug)]
 pub(super) enum MetadataStorageError {
     Conflict(RevisionConflict<String>),
+    ReadOnly(String),
     Storage(String),
 }
 
@@ -23,6 +24,7 @@ impl MetadataStorageError {
     pub(super) fn message(&self) -> String {
         match self {
             Self::Conflict(conflict) => conflict.to_string(),
+            Self::ReadOnly(message) => message.clone(),
             Self::Storage(message) => message.clone(),
         }
     }
@@ -59,6 +61,7 @@ pub(super) fn replace_observed(
     let witness = current
         .verify_expected(&expected_revision)
         .map_err(MetadataStorageError::Conflict)?;
+    ensure_writable(image_group)?;
     match blockflow::image_metadata::replace_image_metadata(
         image_group,
         Some(&expected_revision),
@@ -79,6 +82,29 @@ pub(super) fn replace_observed(
             Err(MetadataStorageError::Storage(error.to_string()))
         }
     }
+}
+
+fn ensure_writable(image_group: &Path) -> Result<(), MetadataStorageError> {
+    let metadata_path = [image_group.join("zarr.json"), image_group.join(".zattrs")]
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            MetadataStorageError::Storage(format!(
+                "invalid argument: {} is not a Zarr v2/v3 group",
+                image_group.display()
+            ))
+        })?;
+    let directory = std::fs::metadata(image_group)
+        .map_err(|error| MetadataStorageError::Storage(error.to_string()))?;
+    let metadata = std::fs::metadata(&metadata_path)
+        .map_err(|error| MetadataStorageError::Storage(error.to_string()))?;
+    if directory.permissions().readonly() || metadata.permissions().readonly() {
+        return Err(MetadataStorageError::ReadOnly(format!(
+            "backend: read-only metadata path {}",
+            metadata_path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

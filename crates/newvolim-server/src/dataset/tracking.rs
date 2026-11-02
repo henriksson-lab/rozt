@@ -125,13 +125,12 @@ pub(crate) async fn mutate_dataset_lineage_annotations(
         )
     })?
     .map(Json)
-    .map_err(|message| {
-        let status = if message.starts_with("revision conflict:") {
-            StatusCode::CONFLICT
-        } else {
-            StatusCode::BAD_REQUEST
+    .map_err(|error| {
+        let status = match error.kind() {
+            crate::features::FeatureMutationErrorKind::Conflict => StatusCode::CONFLICT,
+            crate::features::FeatureMutationErrorKind::Invalid => StatusCode::BAD_REQUEST,
         };
-        (status, message).into()
+        (status, error.into_message()).into()
     })
 }
 

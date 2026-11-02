@@ -1019,11 +1019,15 @@ fn lineage_classifications_are_validated_revisioned_and_persisted() {
     assert_eq!(first.divisions[&1].outcome, DivisionOutcome::Unreviewed);
     let second = set(&store, 1, 4, DaughterOutcome::Absent).unwrap();
     assert_eq!(second.divisions[&1].outcome, DivisionOutcome::One);
-    assert!(set(&store, 1, 4, DaughterOutcome::Present)
-        .unwrap_err()
-        .starts_with("revision conflict:"));
+    let conflict = set(&store, 1, 4, DaughterOutcome::Present).unwrap_err();
+    assert_eq!(conflict.kind(), super::FeatureMutationErrorKind::Conflict);
+    assert_eq!(
+        conflict.into_message(),
+        "revision conflict: expected 1, current 2"
+    );
     assert!(set(&store, 2, 99, DaughterOutcome::Present)
         .unwrap_err()
+        .to_string()
         .contains("does not belong"));
 
     let tagged = store
@@ -1137,6 +1141,7 @@ fn lineage_properties_validate_and_persist_division_and_link_subjects() {
         "user:quality"
     )
     .unwrap_err()
+    .to_string()
     .contains("not a division"));
     assert!(set(
         2,
@@ -1144,6 +1149,7 @@ fn lineage_properties_validate_and_persist_division_and_link_subjects() {
         "user:quality"
     )
     .unwrap_err()
+    .to_string()
     .contains("unknown or edited"));
 
     let reopened = FeatureStore::with_state_root(Some(state.path().to_owned()));
@@ -1441,6 +1447,7 @@ fn review_state_defaults_included_and_persists_exclusion_and_deletion_by_id() {
             }
         )
         .unwrap_err()
+        .to_string()
         .contains("revision conflict"));
     let reopened = FeatureStore::default();
     let summary = reopened
@@ -1749,6 +1756,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
             },
         )
         .unwrap_err()
+        .to_string()
         .contains("revision conflict"));
 }
 

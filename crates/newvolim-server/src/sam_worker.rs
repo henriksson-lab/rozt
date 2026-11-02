@@ -26,6 +26,51 @@ use uuid::Uuid;
 const MAX_PROPAGATIONS: usize = 4;
 const MAX_PROPAGATION_SLICES: usize = 64;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SamPropagationErrorKind {
+    Invalid,
+    NotFound,
+    Conflict,
+    Unavailable,
+}
+
+#[derive(Debug)]
+pub(crate) struct SamPropagationError {
+    kind: SamPropagationErrorKind,
+    message: String,
+}
+
+impl SamPropagationError {
+    fn new(kind: SamPropagationErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::new(SamPropagationErrorKind::Conflict, message)
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(SamPropagationErrorKind::Unavailable, message)
+    }
+
+    pub(crate) fn kind(&self) -> SamPropagationErrorKind {
+        self.kind
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl From<String> for SamPropagationError {
+    fn from(message: String) -> Self {
+        Self::new(SamPropagationErrorKind::Invalid, message)
+    }
+}
+
 pub struct SamImage {
     pub key: String,
     pub rgb: Vec<u8>,
@@ -181,7 +226,7 @@ impl SamWorker {
         owner: String,
         images: Vec<SamImage>,
         request: SamPropagationRequest,
-    ) -> Result<SamPropagationStatus, String> {
+    ) -> Result<SamPropagationStatus, SamPropagationError> {
         let count = request
             .z_end
             .checked_sub(request.z_start)
@@ -190,10 +235,13 @@ impl SamWorker {
         if count == 0 || count > MAX_PROPAGATION_SLICES || images.len() != count {
             return Err(format!(
                 "SAM propagation requires 1..={MAX_PROPAGATION_SLICES} prepared z slices"
-            ));
+            )
+            .into());
         }
         if request.prompts.z < request.z_start || request.prompts.z > request.z_end {
-            return Err("SAM seed z is outside the propagation range".into());
+            return Err("SAM seed z is outside the propagation range"
+                .to_owned()
+                .into());
         }
         let id = Uuid::new_v4().to_string();
         let status = SamPropagationStatus {
@@ -235,7 +283,9 @@ impl SamWorker {
                         .map(|_| id.clone())
                 });
                 let Some(removable) = removable else {
-                    return Err("too many active SAM propagation sessions".into());
+                    return Err(SamPropagationError::unavailable(
+                        "too many active SAM propagation sessions",
+                    ));
                 };
                 propagations.remove(&removable);
             }
@@ -249,10 +299,10 @@ impl SamWorker {
             if let Ok(mut propagations) = self.propagations.lock() {
                 propagations.remove(&id);
             }
-            return Err(match error {
-                mpsc::TrySendError::Full(_) => "SAM is busy; retry propagation".to_owned(),
-                mpsc::TrySendError::Disconnected(_) => "SAM worker stopped".to_owned(),
-            });
+            return Err(SamPropagationError::unavailable(match error {
+                mpsc::TrySendError::Full(_) => "SAM is busy; retry propagation",
+                mpsc::TrySendError::Disconnected(_) => "SAM worker stopped",
+            }));
         }
         Ok(status)
     }
@@ -261,7 +311,7 @@ impl SamWorker {
         &self,
         id: &str,
         owner: &str,
-    ) -> Result<SamPropagationStatus, String> {
+    ) -> Result<SamPropagationStatus, SamPropagationError> {
         let record = self.propagation(id, owner)?;
         let status = record
             .data
@@ -277,17 +327,16 @@ impl SamWorker {
         id: &str,
         owner: &str,
         z: u32,
-    ) -> Result<SamPreviewResponse, String> {
+    ) -> Result<SamPreviewResponse, SamPropagationError> {
         let record = self.propagation(id, owner)?;
         let data = record
             .data
             .lock()
             .map_err(|_| "SAM propagation status is unavailable".to_owned())?;
-        let mask = data
-            .masks
-            .get(&z)
-            .cloned()
-            .ok_or_else(|| "SAM propagation slice is not ready".to_owned())?;
+        let mask =
+            data.masks.get(&z).cloned().ok_or_else(|| {
+                SamPropagationError::conflict("SAM propagation slice is not ready")
+            })?;
         Ok(SamPreviewResponse {
             prompt_revision: data.status.prompt_revision,
             image_recipe_revision: data.image_recipe_revision,
@@ -307,7 +356,7 @@ impl SamWorker {
         id: String,
         owner: String,
         correction: SamPropagationCorrection,
-    ) -> Result<SamPropagationStatus, String> {
+    ) -> Result<SamPropagationStatus, SamPropagationError> {
         let record = self.propagation(&id, &owner)?;
         {
             let data = record
@@ -315,13 +364,15 @@ impl SamWorker {
                 .lock()
                 .map_err(|_| "SAM propagation status is unavailable".to_owned())?;
             if data.status.revision != correction.expected_revision {
-                return Err(format!(
+                return Err(SamPropagationError::conflict(format!(
                     "stale SAM propagation revision; current revision is {}",
                     data.status.revision
-                ));
+                )));
             }
             if data.status.state != SamPropagationState::Ready {
-                return Err("SAM propagation is not ready for correction".into());
+                return Err(SamPropagationError::conflict(
+                    "SAM propagation is not ready for correction",
+                ));
             }
         }
         record.cancel.store(false, Ordering::Release);
@@ -332,25 +383,32 @@ impl SamWorker {
                 correction,
                 reply,
             })
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => "SAM is busy; retry the correction".to_owned(),
-                mpsc::TrySendError::Disconnected(_) => "SAM worker stopped".to_owned(),
+            .map_err(|error| {
+                SamPropagationError::unavailable(match error {
+                    mpsc::TrySendError::Full(_) => "SAM is busy; retry the correction",
+                    mpsc::TrySendError::Disconnected(_) => "SAM worker stopped",
+                })
             })?;
-        receive.await.map_err(|_| "SAM worker stopped".to_owned())?
+        receive
+            .await
+            .map_err(|_| SamPropagationError::unavailable("SAM worker stopped"))?
+            .map_err(SamPropagationError::from)
     }
 
     pub fn cancel_propagation(
         &self,
         id: &str,
         owner: &str,
-    ) -> Result<SamPropagationStatus, String> {
+    ) -> Result<SamPropagationStatus, SamPropagationError> {
         let record = self.propagation(id, owner)?;
         let mut data = record
             .data
             .lock()
             .map_err(|_| "SAM propagation status is unavailable".to_owned())?;
         if data.status.state == SamPropagationState::Publishing {
-            return Err("SAM propagation publication is already committing".into());
+            return Err(SamPropagationError::conflict(
+                "SAM propagation publication is already committing",
+            ));
         }
         record.cancel.store(true, Ordering::Release);
         if !data.status.state.terminal() {
@@ -364,23 +422,25 @@ impl SamWorker {
         id: &str,
         owner: &str,
         expected_revision: u64,
-    ) -> Result<(SamPropagationStatus, Vec<(u32, SamRleMask)>), String> {
+    ) -> Result<(SamPropagationStatus, Vec<(u32, SamRleMask)>), SamPropagationError> {
         let record = self.propagation(id, owner)?;
         let mut data = record
             .data
             .lock()
             .map_err(|_| "SAM propagation status is unavailable".to_owned())?;
         if data.status.revision != expected_revision {
-            return Err(format!(
+            return Err(SamPropagationError::conflict(format!(
                 "stale SAM propagation revision; current revision is {}",
                 data.status.revision
-            ));
+            )));
         }
         if data.status.state != SamPropagationState::Ready {
-            return Err("SAM propagation is not ready for publication".into());
+            return Err(SamPropagationError::conflict(
+                "SAM propagation is not ready for publication",
+            ));
         }
         if data.masks.len() != data.status.total as usize {
-            return Err("SAM propagation volume is incomplete".into());
+            return Err("SAM propagation volume is incomplete".to_owned().into());
         }
         data.status.state = SamPropagationState::Publishing;
         let mut masks = data
@@ -398,7 +458,9 @@ impl SamWorker {
         owner: &str,
         result: Result<(), String>,
     ) -> Result<(), String> {
-        let record = self.propagation(id, owner)?;
+        let record = self
+            .propagation(id, owner)
+            .map_err(SamPropagationError::into_message)?;
         let mut data = record
             .data
             .lock()
@@ -416,16 +478,28 @@ impl SamWorker {
         Ok(())
     }
 
-    fn propagation(&self, id: &str, owner: &str) -> Result<Arc<PropagationRecord>, String> {
+    fn propagation(
+        &self,
+        id: &str,
+        owner: &str,
+    ) -> Result<Arc<PropagationRecord>, SamPropagationError> {
         let record = self
             .propagations
             .lock()
             .map_err(|_| "SAM propagation store is unavailable".to_owned())?
             .get(id)
             .cloned()
-            .ok_or_else(|| "SAM propagation session does not exist".to_owned())?;
+            .ok_or_else(|| {
+                SamPropagationError::new(
+                    SamPropagationErrorKind::NotFound,
+                    "SAM propagation session does not exist",
+                )
+            })?;
         if record.owner != owner {
-            return Err("SAM propagation session does not exist".into());
+            return Err(SamPropagationError::new(
+                SamPropagationErrorKind::NotFound,
+                "SAM propagation session does not exist",
+            ));
         }
         Ok(record)
     }

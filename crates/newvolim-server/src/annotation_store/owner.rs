@@ -7,9 +7,9 @@ use std::{
 
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
+    properties::ports::{PropertyMutationPort, PropertyMutationReceipt},
     AnnotationLayerKind, AnnotationSaveReport, LandmarkCoordinateSystem, PropertyPatch,
     RoiSaveReport, RoiTableSummary,
-    properties::ports::{PropertyMutationPort, PropertyMutationReceipt},
 };
 
 use crate::session_store::SessionStore;
@@ -20,19 +20,53 @@ use super::{
     interchange::qupath_geojson,
     layer::AnnotationLayer,
     model::{
-        AnnotationDatasetKey, AnnotationDisplayItem, MAX_ANNOTATION_BYTES, validate_annotation,
-        validate_landmark_coordinate_system,
+        validate_annotation, validate_landmark_coordinate_system, AnnotationDatasetKey,
+        AnnotationDisplayItem, MAX_ANNOTATION_BYTES,
     },
     persistence::{
         atomic_write_file, load_dataset, safe_name, with_retained_annotation_group,
         write_group_metadata_locked, write_roi_group_metadata_locked,
     },
     roi::{
-        RoiScale, is_axis_aligned_roi, roi_backend, roi_row_to_annotation, roi_rows_from_csv,
-        roi_rows_from_json, roi_rows_from_parquet, table_attributes,
+        is_axis_aligned_roi, roi_backend, roi_row_to_annotation, roi_rows_from_csv,
+        roi_rows_from_json, roi_rows_from_parquet, table_attributes, RoiScale,
     },
     state::AnnotationDataset,
 };
+
+#[derive(Debug)]
+pub(crate) enum AnnotationPropertyMutationError {
+    Conflict(String),
+    Invalid(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnnotationPropertyMutationErrorKind {
+    Conflict,
+    Invalid,
+}
+
+impl AnnotationPropertyMutationError {
+    pub(crate) fn kind(&self) -> AnnotationPropertyMutationErrorKind {
+        match self {
+            Self::Conflict(_) => AnnotationPropertyMutationErrorKind::Conflict,
+            Self::Invalid(_) => AnnotationPropertyMutationErrorKind::Invalid,
+        }
+    }
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Conflict(message) | Self::Invalid(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for AnnotationPropertyMutationError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(message) | Self::Invalid(message) => out.write_str(message),
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct AnnotationStore {
@@ -236,20 +270,26 @@ impl AnnotationStore {
         layer_id: u64,
         expected_revision: u64,
         patch: PropertyPatch,
-    ) -> Result<PropertyMutationReceipt<u64>, String> {
+    ) -> Result<PropertyMutationReceipt<u64>, AnnotationPropertyMutationError> {
         // Resolve immutable source identity outside the annotation lock. Legacy descriptors may
         // predate these fields, but adoption is committed only together with a fully validated
         // patch below.
-        let needs_source_revision = self.with_dataset(dataset, root, |state| {
-            state
-                .layers
-                .iter()
-                .find(|layer| layer.id == layer_id)
-                .map(|layer| layer.source_revision.is_empty())
-                .ok_or_else(|| "annotation layer not found".to_owned())
-        })?;
+        let needs_source_revision = self
+            .with_dataset(dataset, root, |state| {
+                state
+                    .layers
+                    .iter()
+                    .find(|layer| layer.id == layer_id)
+                    .map(|layer| layer.source_revision.is_empty())
+                    .ok_or_else(|| "annotation layer not found".to_owned())
+            })
+            .map_err(AnnotationPropertyMutationError::Invalid)?;
         let canonical_source_revision = if needs_source_revision {
-            Some(self.authority.revision_for(dataset, root)?)
+            Some(
+                self.authority
+                    .revision_for(dataset, root)
+                    .map_err(AnnotationPropertyMutationError::Invalid)?,
+            )
         } else {
             None
         };
@@ -268,13 +308,20 @@ impl AnnotationStore {
                     .clone()
                     .ok_or("annotation source revision is unavailable")?;
             }
+            if expected_revision != next.property_revision {
+                return Ok(Err(AnnotationPropertyMutationError::Conflict(format!(
+                    "annotation property revision conflict: expected {expected_revision}, current {}",
+                    next.property_revision
+                ))));
+            }
             let receipt = next.patch_properties(expected_revision, patch)?;
             if receipt.changed {
                 state.layers[index] = next;
                 state.revision = state.revision.wrapping_add(1);
             }
-            Ok(receipt)
-        })?;
+            Ok(Ok(receipt))
+        })
+        .map_err(AnnotationPropertyMutationError::Invalid)??;
         if receipt.changed {
             if let Ok(mut bindings) = self.bindings.lock() {
                 bindings.clear();
@@ -625,7 +672,7 @@ pub(crate) struct AnnotationPropertyMutation<'a> {
 }
 
 impl PropertyMutationPort for AnnotationPropertyMutation<'_> {
-    type Error = String;
+    type Error = AnnotationPropertyMutationError;
     type Revision = u64;
 
     fn patch_properties(

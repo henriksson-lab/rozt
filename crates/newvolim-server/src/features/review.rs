@@ -198,23 +198,31 @@ impl ReviewFeatures {
         root: &Path,
         name: &str,
         mutation: ReviewMutation,
-    ) -> Result<ReviewSummary, String> {
-        Self::validate_feature_name(name)?;
+    ) -> Result<ReviewSummary, super::FeatureMutationError> {
+        Self::validate_feature_name(name).map_err(super::FeatureMutationError::invalid)?;
         if mutation.ids.iter().any(|id| *id == 0) {
-            return Err("label ID zero is background".into());
+            return Err(super::FeatureMutationError::invalid(
+                "label ID zero is background",
+            ));
         }
         let key = Self::label_review_name(name);
-        let _lock = self.lock_review(root, &key)?;
-        let current = self.load_sparse_review(root, &key)?;
+        let _lock = self
+            .lock_review(root, &key)
+            .map_err(super::FeatureMutationError::invalid)?;
+        let current = self
+            .load_sparse_review(root, &key)
+            .map_err(super::FeatureMutationError::invalid)?;
         if current.revision != mutation.expected_revision {
-            return Err(format!(
+            return Err(super::FeatureMutationError::conflict(format!(
                 "review revision conflict: expected {}, current {}",
                 mutation.expected_revision, current.revision
-            ));
+            )));
         }
         let mut next = current;
         if matches!(mutation.operation, ReviewOperation::Undo) {
-            return Err("there is no gate application to undo".into());
+            return Err(super::FeatureMutationError::invalid(
+                "there is no gate application to undo",
+            ));
         }
         let label = self
             .dataset(root)?
@@ -283,7 +291,7 @@ impl ReviewFeatures {
         }
         next.revision = next.revision.wrapping_add(1);
         self.write_review_zarr(root, &key, &next)?;
-        self.label_review_summary(root, name)
+        Ok(self.label_review_summary(root, name)?)
     }
 
     pub(super) fn review_dir(&self, root: &Path, name: &str) -> PathBuf {
@@ -621,7 +629,7 @@ impl ReviewFeatures {
         root: &Path,
         name: &str,
         mutation: ReviewMutation,
-    ) -> Result<ReviewSummary, String> {
+    ) -> Result<ReviewSummary, super::FeatureMutationError> {
         let data = self.dataset(root)?;
         let table = Self::table(&data, name)?;
         let _disk_lock = self.lock_review(root, name)?;
@@ -699,7 +707,7 @@ impl ReviewFeatures {
             },
             |next| self.write_review_zarr(root, name, next),
         )?;
-        self.review_summary(root, name)
+        Ok(self.review_summary(root, name)?)
     }
 
     pub(super) fn numeric_column<'a>(
@@ -1025,7 +1033,7 @@ impl ReviewFeatures {
         root: &Path,
         name: &str,
         mutation: GateReviewMutation,
-    ) -> Result<ReviewSummary, String> {
+    ) -> Result<ReviewSummary, super::FeatureMutationError> {
         let data = self.dataset(root)?;
         let table = Self::table(&data, name)?;
         let _disk_lock = self.lock_review(root, name)?;
@@ -1069,7 +1077,7 @@ impl ReviewFeatures {
             },
             |next| self.write_review_zarr(root, name, next),
         )?;
-        self.review_summary(root, name)
+        Ok(self.review_summary(root, name)?)
     }
 
     pub fn export_objects(

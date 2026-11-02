@@ -75,26 +75,28 @@ impl SegmentMapFeatures {
         name: &str,
         request: LabelPaintRequest,
         author: Option<String>,
-    ) -> Result<LabelPaintResponse, String> {
+    ) -> Result<LabelPaintResponse, crate::features::FeatureMutationError> {
         if request.points.is_empty() || request.points.len() > 100_000 {
-            return Err("a label paint stroke needs 1 to 100000 points".into());
+            return Err(crate::features::FeatureMutationError::invalid(
+                "a label paint stroke needs 1 to 100000 points",
+            ));
         }
         if !request.diameter_level_zero.is_finite()
             || !(0.25..=4096.0).contains(&request.diameter_level_zero)
         {
-            return Err(
-                "label paint diameter must be between 0.25 and 4096 level-zero voxels".into(),
-            );
+            return Err(crate::features::FeatureMutationError::invalid(
+                "label paint diameter must be between 0.25 and 4096 level-zero voxels",
+            ));
         }
         let label = self.label_layer(root, name)?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            return self.paint_dense_label(root, &label, request);
+            return Ok(self.paint_dense_label(root, &label, request)?);
         }
         if request.timepoint >= label.timepoints {
-            return Err(format!(
+            return Err(crate::features::FeatureMutationError::invalid(format!(
                 "timepoint {} lies outside the label",
                 request.timepoint
-            ));
+            )));
         }
         let shape = label.levels[0];
         let (plane, plane_shape) = match request.plane {
@@ -104,7 +106,10 @@ impl SegmentMapFeatures {
         };
         let cut_axis = plane.axes()[2];
         if request.cut >= shape[cut_axis] {
-            return Err(format!("cut {} lies outside the label", request.cut));
+            return Err(crate::features::FeatureMutationError::invalid(format!(
+                "cut {} lies outside the label",
+                request.cut
+            )));
         }
         let sample_fragment = Self::fragment_at(
             &label,
@@ -120,10 +125,10 @@ impl SegmentMapFeatures {
         })?;
         let (current_revision, sampled_target) = current.unwrap_or((0, sample_fragment));
         if current_revision != request.expected_revision {
-            return Err(format!(
+            return Err(crate::features::FeatureMutationError::conflict(format!(
                 "revision conflict: expected {}, current {}",
                 request.expected_revision, current_revision
-            ));
+            )));
         }
         let target = match &request.target {
             LabelPaintTarget::PickAtStart => sampled_target,
@@ -532,7 +537,7 @@ impl SegmentMapFeatures {
         name: &str,
         request: SegmentMergeRequest,
         author: Option<String>,
-    ) -> Result<SegmentMapEditResponse, String> {
+    ) -> Result<SegmentMapEditResponse, crate::features::FeatureMutationError> {
         self.edit_segment_map(root, name, request.expected_revision, author, |state| {
             state.plan_merge(request.a, request.b)
         })
@@ -545,10 +550,10 @@ impl SegmentMapFeatures {
         name: &str,
         request: SegmentUndoRequest,
         author: Option<String>,
-    ) -> Result<SegmentMapEditResponse, String> {
+    ) -> Result<SegmentMapEditResponse, crate::features::FeatureMutationError> {
         let label = self.label_layer(root, name)?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            return self.dense_history(root, &label, request.expected_revision, false);
+            return Ok(self.dense_history(root, &label, request.expected_revision, false)?);
         }
         self.edit_segment_map(
             root,
@@ -568,7 +573,7 @@ impl SegmentMapFeatures {
         expected_revision: u64,
         author: Option<String>,
         plan: impl FnOnce(&SegmentMapState) -> ngff_label_map::Result<EditRecord>,
-    ) -> Result<SegmentMapEditResponse, String> {
+    ) -> Result<SegmentMapEditResponse, crate::features::FeatureMutationError> {
         let label = self.label_layer(root, name)?;
         let (store, storage) = self.writable_segment_map(root, &label)?;
         let slot = self.context.labels.segment_maps.slot(root, &label.name)?;
@@ -584,7 +589,12 @@ impl SegmentMapFeatures {
                 },
                 plan,
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                ngff_label_map::Error::Conflict { .. } => {
+                    crate::features::FeatureMutationError::conflict(error.to_string())
+                }
+                _ => crate::features::FeatureMutationError::invalid(error.to_string()),
+            })?;
         Ok(SegmentMapEditResponse {
             edit: segment_map_edit(&record),
             status: Self::status_of(loaded.state(), storage, label.region_graph.is_some()),
@@ -598,10 +608,10 @@ impl SegmentMapFeatures {
         name: &str,
         request: SegmentUndoRequest,
         author: Option<String>,
-    ) -> Result<SegmentMapEditResponse, String> {
+    ) -> Result<SegmentMapEditResponse, crate::features::FeatureMutationError> {
         let label = self.label_layer(root, name)?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            return self.dense_history(root, &label, request.expected_revision, true);
+            return Ok(self.dense_history(root, &label, request.expected_revision, true)?);
         }
         self.edit_segment_map(
             root,
@@ -716,7 +726,7 @@ impl SegmentMapFeatures {
         name: &str,
         request: SegmentSplitRequest,
         author: Option<String>,
-    ) -> Result<SegmentSplitResponse, String> {
+    ) -> Result<SegmentSplitResponse, crate::features::FeatureMutationError> {
         let label = self.label_layer(root, name)?;
         let graph_path = label.region_graph.clone().ok_or(
             "this label declares no region graph (attributes.region_graph), so it cannot be split",
@@ -787,7 +797,7 @@ impl SegmentMapFeatures {
         name: &str,
         request: SegmentDetachRequest,
         author: Option<String>,
-    ) -> Result<SegmentMapEditResponse, String> {
+    ) -> Result<SegmentMapEditResponse, crate::features::FeatureMutationError> {
         let label = self.label_layer(root, name)?;
         let fragment = match (request.fragment, request.point) {
             (Some(fragment), _) => fragment,

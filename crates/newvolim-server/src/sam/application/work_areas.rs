@@ -1,6 +1,7 @@
 //! Durable SAM work-area and editable-mask use cases.
 
 use super::{SamContext, SamError};
+use crate::sam_mask_store::{SamMutationError, SamMutationErrorKind};
 use newvolim_protocol::SamMaskPatch;
 use newvolim_protocol::{
     SamMaskSessionCreate, SamMaskSessionState, SamWorkArea, SamWorkAreaCreate, SamWorkAreaUpdate,
@@ -158,10 +159,10 @@ pub(crate) fn delete_mask_session(
         .map_err(SamError::not_found)
 }
 
-fn classify_mutation_error(message: String) -> SamError {
-    if message.contains("revision changed") {
-        SamError::conflict(message)
-    } else {
-        SamError::bad_request(message)
-    }
+fn classify_mutation_error(error: SamMutationError) -> SamError {
+    let kind = match error.kind() {
+        SamMutationErrorKind::Invalid => super::SamErrorKind::BadRequest,
+        SamMutationErrorKind::Conflict => super::SamErrorKind::Conflict,
+    };
+    SamError::new(kind, error.into_message())
 }

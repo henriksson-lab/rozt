@@ -89,15 +89,12 @@ pub(crate) async fn update_bookmark(
         .views
         .update(&identity.0, &dataset, &id, request)
         .map(Json)
-        .map_err(|message| {
-            CanonicalApiError::new(
-                if message.starts_with("bookmark revision changed") {
-                    StatusCode::CONFLICT
-                } else {
-                    StatusCode::BAD_REQUEST
-                },
-                message,
-            )
+        .map_err(|error| {
+            let status = match error {
+                crate::views::store::BookmarkUpdateError::Conflict(_) => StatusCode::CONFLICT,
+                crate::views::store::BookmarkUpdateError::Invalid(_) => StatusCode::BAD_REQUEST,
+            };
+            CanonicalApiError::new(status, error.into_message())
         })
 }
 
@@ -415,15 +412,13 @@ pub(crate) async fn update_movie(
     let movie = state
         .movies
         .update(&identity.0, &dataset, &id, request)
-        .map_err(|message| {
-            let status = if message.starts_with("movie revision changed") {
-                StatusCode::CONFLICT
-            } else if message == "movie does not exist" {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
+        .map_err(|error| {
+            let status = match error {
+                crate::movie_store::MovieUpdateError::Conflict(_) => StatusCode::CONFLICT,
+                crate::movie_store::MovieUpdateError::NotFound(_) => StatusCode::NOT_FOUND,
+                crate::movie_store::MovieUpdateError::Invalid(_) => StatusCode::BAD_REQUEST,
             };
-            (status, message)
+            (status, error.into_message())
         })?;
     state
         .audit

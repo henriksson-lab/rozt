@@ -82,7 +82,8 @@ fn split_cuts_the_strong_membrane_and_redo_reapplies_it() {
             None,
         )
         .unwrap_err();
-    assert!(stale.contains("revision conflict"), "{stale}");
+    assert_eq!(stale.kind(), super::FeatureMutationErrorKind::Conflict);
+    assert!(stale.to_string().contains("revision conflict"), "{stale}");
     // seeds in different segments are refused
     let mixed = store
         .segment_maps()
@@ -93,7 +94,7 @@ fn split_cuts_the_strong_membrane_and_redo_reapplies_it() {
             None,
         )
         .unwrap_err();
-    assert!(mixed.contains("belongs to segment 11"), "{mixed}");
+    assert!(mixed.to_string().contains("belongs to segment 11"), "{mixed}");
     let undone = store
         .segment_maps()
         .undo_segment_map(
@@ -170,7 +171,7 @@ fn detach_moves_one_fragment_to_a_new_segment() {
             None,
         )
         .unwrap_err();
-    assert!(alone.contains("only fragment"), "{alone}");
+    assert!(alone.to_string().contains("only fragment"), "{alone}");
 }
 
 #[test]
@@ -338,7 +339,8 @@ fn merge_conflict_and_undo_in_the_dataset_redraw_tiles() {
             None,
         )
         .unwrap_err();
-    assert!(stale.contains("revision conflict"), "{stale}");
+    assert_eq!(stale.kind(), super::FeatureMutationErrorKind::Conflict);
+    assert!(stale.to_string().contains("revision conflict"), "{stale}");
     let undone = store
         .segment_maps()
         .undo_segment_map(
@@ -467,5 +469,6 @@ fn the_first_merge_on_a_plain_label_creates_its_map() {
             None,
         )
         .unwrap_err()
+        .to_string()
         .contains("background"));
 }

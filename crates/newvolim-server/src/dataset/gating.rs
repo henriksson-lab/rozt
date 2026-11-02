@@ -109,16 +109,12 @@ pub(crate) async fn mutate_dataset_object_review_from_gate(
             "gate review task failed".into(),
         )
     })?;
-    let summary = result.map_err(|message| {
-        let status = if message.contains("revision conflict")
-            || message.contains("stale")
-            || message.contains("expired")
-        {
-            StatusCode::CONFLICT
-        } else {
-            StatusCode::BAD_REQUEST
+    let summary = result.map_err(|error| {
+        let status = match error.kind() {
+            crate::features::FeatureMutationErrorKind::Conflict => StatusCode::CONFLICT,
+            crate::features::FeatureMutationErrorKind::Invalid => StatusCode::BAD_REQUEST,
         };
-        CanonicalApiError::from((status, message))
+        CanonicalApiError::from((status, error.into_message()))
     })?;
     state
         .jobs

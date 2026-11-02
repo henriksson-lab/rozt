@@ -27,6 +27,21 @@ struct StoredMovie {
     project: MovieProject,
 }
 
+#[derive(Debug)]
+pub(crate) enum MovieUpdateError {
+    Conflict(String),
+    NotFound(String),
+    Invalid(String),
+}
+
+impl MovieUpdateError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Conflict(message) | Self::NotFound(message) | Self::Invalid(message) => message,
+        }
+    }
+}
+
 impl MovieStore {
     pub fn open(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(|error| format!("create movie directory: {error}"))?;
@@ -140,24 +155,26 @@ impl MovieStore {
         dataset: &str,
         id: &str,
         request: MovieProjectUpdate,
-    ) -> Result<MovieProject, String> {
+    ) -> Result<MovieProject, MovieUpdateError> {
         let mut projects = self
             .projects
             .lock()
-            .map_err(|_| "movie store is unavailable".to_owned())?;
+            .map_err(|_| MovieUpdateError::Invalid("movie store is unavailable".to_owned()))?;
         let old = &projects
             .get(id)
-            .ok_or_else(|| "movie does not exist".to_owned())?
+            .ok_or_else(|| MovieUpdateError::NotFound("movie does not exist".to_owned()))?
             .project;
-        authorize(old, owner, dataset)?;
+        authorize(old, owner, dataset).map_err(MovieUpdateError::Invalid)?;
         if old.revision != request.expected_revision {
-            return Err(format!(
+            return Err(MovieUpdateError::Conflict(format!(
                 "movie revision changed: expected {}, current {}",
                 request.expected_revision, old.revision
-            ));
+            )));
         }
         if request.name.trim().is_empty() {
-            return Err("movie name cannot be empty".into());
+            return Err(MovieUpdateError::Invalid(
+                "movie name cannot be empty".into(),
+            ));
         }
         let mut project = old.clone();
         project.name = request.name.trim().to_owned();
@@ -166,12 +183,14 @@ impl MovieStore {
         project.tracks = request.tracks;
         project.default_render = request.default_render;
         project.revision = project.revision.saturating_add(1);
-        project.updated_at_ms = now_ms()?;
-        project.validate().map_err(|error| error.to_string())?;
+        project.updated_at_ms = now_ms().map_err(MovieUpdateError::Invalid)?;
+        project
+            .validate()
+            .map_err(|error| MovieUpdateError::Invalid(error.to_string()))?;
         let stored = StoredMovie {
             project: project.clone(),
         };
-        self.persist(&stored)?;
+        self.persist(&stored).map_err(MovieUpdateError::Invalid)?;
         projects.insert(id.to_owned(), stored);
         Ok(project)
     }

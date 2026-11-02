@@ -157,6 +157,7 @@ impl DatasetMetadataService {
             MetadataStorageError::Conflict(conflict) => {
                 DatasetMetadataError::new(DatasetMetadataErrorKind::Conflict, conflict.to_string())
             }
+            MetadataStorageError::ReadOnly(message) => DatasetMetadataError::invalid(message),
             MetadataStorageError::Storage(message) => DatasetMetadataError::invalid(message),
         })?;
         let writable = std::fs::metadata(if image_group.join("zarr.json").is_file() {
@@ -192,6 +193,9 @@ impl DatasetMetadataService {
                     DatasetMetadataErrorKind::Conflict,
                     conflict.to_string(),
                 ),
+                MetadataStorageError::ReadOnly(message) => {
+                    DatasetMetadataError::new(DatasetMetadataErrorKind::Invalid, message)
+                }
                 MetadataStorageError::Storage(message) => {
                     DatasetMetadataError::new(DatasetMetadataErrorKind::Invalid, message)
                 }
@@ -301,14 +305,11 @@ impl DatasetMetadataService {
             Err(MetadataStorageError::Conflict(conflict)) => {
                 return fail(ImageMetadataPatchStatus::Conflict, conflict.to_string());
             }
+            Err(MetadataStorageError::ReadOnly(message)) => {
+                return fail(ImageMetadataPatchStatus::ReadOnly, message);
+            }
             Err(MetadataStorageError::Storage(message)) => {
-                let status =
-                    if message.contains("Permission denied") || message.contains("read-only") {
-                        ImageMetadataPatchStatus::ReadOnly
-                    } else {
-                        ImageMetadataPatchStatus::Error
-                    };
-                return fail(status, message);
+                return fail(ImageMetadataPatchStatus::Error, message);
             }
         };
         let status = if next.changed() {
