@@ -13,6 +13,7 @@ mod feature_manifest_controller;
 mod gating;
 mod instance_annotations;
 pub(in crate::app) mod instance_overlays;
+mod job_controller;
 mod jobs;
 mod label_inspection_controller;
 mod labels;

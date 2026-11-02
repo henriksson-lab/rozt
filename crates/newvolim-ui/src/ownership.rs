@@ -626,9 +626,15 @@ mod tests {
             .exists());
 
         let jobs = include_str!("app/application/session/jobs.rs");
-        assert!(jobs.contains("Always-on background-job application-service adapter"));
-        assert!(!jobs.contains("#[component]"));
-        assert!(!jobs.contains("view!"));
+        let controller = include_str!("app/application/session/job_controller.rs");
+        assert!(controller.contains("Independent background-job request"));
+        assert!(controller.contains("struct JobController"));
+        assert!(controller.contains("advance_socket_generation"));
+        assert!(controller.contains("selected_request_matches"));
+        assert!(!jobs.contains("spawn_local"));
+        assert!(!jobs.contains("route_target"));
+        assert!(!controller.contains("#[component]"));
+        assert!(!controller.contains("view!"));
         assert!(
             include_str!("app/features/jobs/mod.rs").contains("#[cfg(feature = \"ui-page-jobs\")]")
         );
