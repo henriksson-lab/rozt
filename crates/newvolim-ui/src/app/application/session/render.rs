@@ -27,6 +27,7 @@ use crate::app::services::browser_clipboard::{
 use crate::app::services::browser_gpu::{
     dispatch_on_gpu, install_shader, projected_annotations_from_words, scene_webgpu_present,
 };
+use crate::app::services::chunk_transport::fetch_chunks;
 use crate::app::services::http_client::{
     delete_route, get_route, get_route_bytes, js_error, post_route, put_route,
 };
@@ -39,7 +40,7 @@ use crate::app::services::render_store::{
 use crate::app::services::socket::Socket;
 use crate::app::view::browser_geometry::physical_size;
 use crate::app::{
-    fetch_chunks, interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE,
+    interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE,
     INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
 };
 use crate::dataset_workspace::DatasetCommand;

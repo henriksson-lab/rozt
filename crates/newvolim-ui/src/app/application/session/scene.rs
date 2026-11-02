@@ -10,13 +10,48 @@ use crate::app::core::{camera::Camera, workspace_request::WorkspaceRequestIdenti
 use crate::app::features::annotations::{instance_overlays, placement::effective_placement};
 use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::http_client::{get_route, post_route};
-use crate::app::{apply_saved_pane, load_gate, save_gate, save_pane_preset, spawn_local};
+use crate::app::services::measurement_store::{decode_gate, encode_gate};
+use crate::app::services::presentation_store::{encode_pane_preset, PresentationCommand};
+use crate::app::spawn_local;
 use crate::dataset_workspace::DatasetCommand;
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
-use crate::workspace_presentation::Renderer;
+use crate::ui_capabilities::{project_persisted, CapabilityProjection, UiCapability};
+use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
+
+fn apply_saved_pane(session: Session, saved: crate::api::PersistedUiCapability) {
+    match project_persisted(saved.clone()) {
+        CapabilityProjection::Available(spec) => {
+            let UiCapability::Pane(pane) = spec.capability else {
+                return;
+            };
+            session.set_pane_preset(pane);
+            session
+                .resources
+                .presentation()
+                .apply(PresentationCommand::RestoredPaneSelected(saved.clone()));
+            match saved
+                .settings
+                .get("viewMode")
+                .and_then(|value| value.as_str())
+            {
+                Some("xz") => session.set_view_mode(ViewMode::Xz),
+                Some("yz") => session.set_view_mode(ViewMode::Yz),
+                Some("volume") => session.set_view_mode(ViewMode::Volume),
+                Some("xy") => session.set_view_mode(ViewMode::Xy),
+                _ => {}
+            }
+        }
+        CapabilityProjection::Unavailable { persisted, .. } => session
+            .resources
+            .presentation()
+            .apply(PresentationCommand::UnavailablePaneSelected(Some(
+                persisted,
+            ))),
+    }
+}
 
 fn movie_label_mode(value: Label3dMode) -> MovieSelectedLabel3dMode {
     match value {
@@ -695,7 +730,7 @@ impl Session {
                             x,
                             y,
                             color,
-                            gate: save_gate(&editor.gate),
+                            gate: encode_gate(&editor.gate),
                         }
                     })
             };
@@ -710,7 +745,7 @@ impl Session {
                     .unavailable_pane()
                     .get_untracked()
                     .unwrap_or_else(|| {
-                        save_pane_preset(
+                        encode_pane_preset(
                             self.resources.presentation().pane_preset().get_untracked(),
                             self.resources.presentation().view_mode().get_untracked(),
                             self.resources.presentation().restored_pane(),
@@ -998,7 +1033,7 @@ impl Session {
                                     object_name: object_table,
                                     plot,
                                     lut: MeasurementLut::default(),
-                                    gate: load_gate(gate),
+                                    gate: decode_gate(gate),
                                     response: None,
                                     loading: true,
                                     error: None,

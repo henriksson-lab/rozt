@@ -1,16 +1,81 @@
 //! Measurement, gating and object-review domain service.
 
-use crate::api::{ObjectOverlayRequest, PerPlane, SelectedLabel3dRequest};
+use crate::api::{
+    FrameGate, GateClause, GateDefinition, ObjectOverlayRequest, PerPlane, PolygonGate, RangeGate,
+    SavedGateClause, SavedGateDefinition, SelectedLabel3dRequest, TrackGate, TrackStat,
+};
 use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
 use crate::app::services::feature_store::{FeatureEffects, LayerId};
 use crate::app::{
-    Arc, DatasetTabId, FeatureCommand, FrameGate, GateClause, GateEditorState, GatePlotKind,
-    GatePlotResponse, GatePlotSpec, HashMap, LabelPaintConflictPolicy, LineProfileResponse,
-    MeasurementLut, MeasurementUiState, ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime,
-    ObjectUiState, Plane, ProofTool, ProofreadState, SeedSide, TrackGate, TrackStat,
+    Arc, DatasetTabId, FeatureCommand, GateEditorState, GatePlotKind, GatePlotResponse,
+    GatePlotSpec, HashMap, LabelPaintConflictPolicy, LineProfileResponse, MeasurementLut,
+    MeasurementUiState, ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime, ObjectUiState,
+    Plane, ProofTool, ProofreadState, SeedSide,
 };
 use crate::measurement_gate::{accepts_completion, apply_gate_command, GateCommand};
 use leptos::prelude::*;
+
+pub(in crate::app) fn encode_gate(gate: &GateDefinition) -> SavedGateDefinition {
+    SavedGateDefinition {
+        all: gate
+            .all
+            .iter()
+            .map(|clause| match clause {
+                GateClause::Range { range } => SavedGateClause::Range {
+                    column: range.column.clone(),
+                    min: range.min,
+                    max: range.max,
+                },
+                GateClause::Polygon { polygon } => SavedGateClause::Polygon {
+                    x: polygon.x.clone(),
+                    y: polygon.y.clone(),
+                    vertices: polygon.vertices.clone(),
+                },
+                GateClause::Frame { frame } => SavedGateClause::Frame { timepoint: frame.t },
+                GateClause::Track { track } => SavedGateClause::Track {
+                    column: track.column.clone(),
+                    statistic: track.stat.to_string(),
+                    min: track.min,
+                    max: track.max,
+                },
+            })
+            .collect(),
+    }
+}
+
+pub(in crate::app) fn decode_gate(gate: SavedGateDefinition) -> GateDefinition {
+    GateDefinition {
+        all: gate
+            .all
+            .into_iter()
+            .map(|clause| match clause {
+                SavedGateClause::Range { column, min, max } => GateClause::Range {
+                    range: RangeGate { column, min, max },
+                },
+                SavedGateClause::Polygon { x, y, vertices } => GateClause::Polygon {
+                    polygon: PolygonGate { x, y, vertices },
+                },
+                SavedGateClause::Frame { timepoint } => GateClause::Frame {
+                    frame: FrameGate { t: timepoint },
+                },
+                SavedGateClause::Track {
+                    column,
+                    statistic,
+                    min,
+                    max,
+                } => GateClause::Track {
+                    track: TrackGate {
+                        column,
+                        stat: serde_json::from_value(serde_json::Value::String(statistic))
+                            .unwrap_or(TrackStat::Mean),
+                        min,
+                        max,
+                    },
+                },
+            })
+            .collect(),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct LineProfileView {

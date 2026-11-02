@@ -8,8 +8,43 @@ use crate::app::{
     saved_analysis_split_ratio, saved_grid_split_ratio, Camera, HashMap, PanePreset, Renderer,
     ViewMode,
 };
+use crate::ui_capabilities::{capability, UiCapability};
 use leptos::prelude::*;
 use newvolim_protocol::PersistedUiCapability;
+
+pub(in crate::app) fn encode_pane_preset(
+    preset: PanePreset,
+    mode: ViewMode,
+    restored: Option<PersistedUiCapability>,
+) -> PersistedUiCapability {
+    let spec = capability(UiCapability::Pane(preset));
+    let view_mode = match mode {
+        ViewMode::Grid => "grid",
+        ViewMode::Xy => "xy",
+        ViewMode::Xz => "xz",
+        ViewMode::Yz => "yz",
+        ViewMode::Volume => "volume",
+    };
+    let mut envelope = restored
+        .filter(|saved| saved.id == spec.id && saved.version == spec.version)
+        .unwrap_or_else(|| PersistedUiCapability {
+            id: spec.id.into(),
+            version: spec.version,
+            settings: serde_json::Value::Object(Default::default()),
+        });
+    if !envelope.settings.is_object() {
+        envelope.settings = serde_json::Value::Object(Default::default());
+    }
+    envelope
+        .settings
+        .as_object_mut()
+        .expect("object assigned above")
+        .insert(
+            "viewMode".into(),
+            serde_json::Value::String(view_mode.into()),
+        );
+    envelope
+}
 
 #[derive(Clone)]
 pub(in crate::app) enum PresentationCommand {
