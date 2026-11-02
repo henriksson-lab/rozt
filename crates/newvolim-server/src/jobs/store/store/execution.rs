@@ -11,13 +11,12 @@ use crate::jobs::definitions::{
     model::{ExternalExecution, JobDefinitionDescriptor, SeparateOutputStaging},
     registry::DefinitionRegistry,
 };
-use crate::jobs::store::{
-    dataset_lease_manager::DatasetLeaseGuard,
-    model::ResolvedJobInput,
+use crate::jobs::repository::{
+    domain::ResolvedJobInput,
     persistence::{append_text, now_ms, write_json_atomic},
-    store_policy::OUTPUT_OWNER_FILE,
-    ComputeBackendId,
+    policy::OUTPUT_OWNER_FILE,
 };
+use crate::jobs::store::{dataset_lease_manager::DatasetLeaseGuard, ComputeBackendId};
 use newvolim_protocol::{DatasetAccess, JobManifest, PinnedDatasetInput};
 use std::future::Future;
 use std::pin::Pin;

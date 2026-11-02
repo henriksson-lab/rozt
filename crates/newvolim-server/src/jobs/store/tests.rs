@@ -1,20 +1,21 @@
 // rust-refactor: test-only
-use super::artifact_identity::compiled_in_server_artifact;
 use super::dataset_lease_manager::DatasetLeaseManager;
-use super::legacy_result::{
-    decode_legacy_execution_event, decode_legacy_result, LegacyDefinitionAuthority,
-};
-use super::model::{
+use super::*;
+use crate::jobs::repository::artifact_identity::compiled_in_server_artifact;
+use crate::jobs::repository::artifact_ownership::{prepare_bead_overlay, publish_sam_review};
+use crate::jobs::repository::domain::{
     DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, JobOutputRoot,
     ResolvedJobInput, ResolvedSeparateOutput,
 };
-use super::output_reservation::{
+use crate::jobs::repository::legacy_result::{
+    decode_legacy_execution_event, decode_legacy_result, LegacyDefinitionAuthority,
+};
+use crate::jobs::repository::output_reservation::{
     create_durable_reservation, durable_reservation_path, DurableOutputReservation,
 };
-use super::persistence::{now_ms, read_json, write_json_atomic};
-use super::store_policy::OUTPUT_OWNER_FILE;
-use super::upload_lease::acquire_upload_lease;
-use super::*;
+use crate::jobs::repository::persistence::{now_ms, read_json, write_json_atomic};
+use crate::jobs::repository::policy::OUTPUT_OWNER_FILE;
+use crate::jobs::repository::upload_lease::acquire_upload_lease;
 use fs2::FileExt;
 use newvolim_protocol::{DatasetVersion, JobArtifactKind, JobExecutionEvent, JobResultDocument};
 use std::fs;

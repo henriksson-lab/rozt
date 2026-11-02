@@ -1,26 +1,32 @@
 use super::recovery_port::RecoveryPort;
-use super::repository_model::{BatchAdmissionState, PersistedJobBatch, StoredJob};
 use super::{
-    cleanup_separate_output, commit_projection_transition, fs, lost_summary_from_manifest,
-    mark_summary_lost, publish_separate_output, quarantine_corrupt_record, read_backend_handle,
-    recover_projection_transition, recovery_manifest_from_summary, Arc, AtomicBool, BackendHandle,
-    BackendState, DatasetId, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
-    JobOutputTarget, JobStateMachine, JobSummary, Mutex, Value,
+    fs, read_backend_handle, Arc, AtomicBool, BackendHandle, BackendState, DatasetId, HashSet,
+    JobEvent, JobLifecycleState, JobManifest, JobOutputTarget, JobStateMachine, JobSummary, Mutex,
+    Value,
 };
-use crate::jobs::store::model::{
+use crate::jobs::repository::artifact_ownership::{
+    cleanup_separate_output, publish_separate_output,
+};
+use crate::jobs::repository::domain::{
     BackendCancellationIntent, DatasetChangeHook, DatasetPublication, DatasetPublicationPhase,
     DatasetVersionValidator, DurableClearIntent, DurableClearPhase, ResolvedJobInput,
 };
-use crate::jobs::store::output_reservation::{
+use crate::jobs::repository::lifecycle::{
+    commit_projection_transition, lost_summary_from_manifest, mark_summary_lost,
+    quarantine_corrupt_record, recover_projection_transition, recovery_manifest_from_summary,
+};
+use crate::jobs::repository::monitor::JobMonitor;
+use crate::jobs::repository::output_reservation::{
     canonical_reservation_record, quarantine_output_reservation, DurableOutputReservation,
     ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
-use crate::jobs::store::persistence::{
+use crate::jobs::repository::persistence::{
     append_text, now_ms, read_json, remove_file_durable, sync_directory, validate_store_id,
     write_json_atomic,
 };
-use crate::jobs::store::store_policy::MANIFEST_SCHEMA_VERSION;
-use crate::jobs::store::upload_lease::release_upload_lease;
+use crate::jobs::repository::policy::MANIFEST_SCHEMA_VERSION;
+use crate::jobs::repository::records::{BatchAdmissionState, PersistedJobBatch, StoredJob};
+use crate::jobs::repository::upload_lease::release_upload_lease;
 
 pub(super) struct JobRecovery;
 

@@ -60,7 +60,7 @@ pub(crate) fn model_artifact(path: &Path) -> Result<JobArtifact, String> {
     })
 }
 
-pub(super) fn compiled_in_server_artifact() -> JobArtifact {
+pub(crate) fn compiled_in_server_artifact() -> JobArtifact {
     let build_id = option_env!("ROZT_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"));
     let identity = format!("newvolim-server@{build_id}");
     let mut digest = Sha256::new();

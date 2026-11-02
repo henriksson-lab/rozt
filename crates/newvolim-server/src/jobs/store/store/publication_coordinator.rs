@@ -1,20 +1,26 @@
 use super::{
-    cleanup_separate_output, commit_projection_transition, fs, publish_separate_output,
-    stable_output_dataset_name, validate_output_paths, HashSet, JobEvent, JobOutputConflictPolicy,
-    JobOutputTarget, JobProgress, JobStateMachine, JobSubmission, Ordering, Path, PathBuf, Value,
+    fs, HashSet, JobEvent, JobOutputConflictPolicy, JobOutputTarget, JobProgress, JobStateMachine,
+    JobSubmission, Ordering, Path, PathBuf, Value,
 };
 use crate::jobs::definitions::model::JobDefinitionDescriptor;
 use crate::jobs::definitions::registry::DefinitionRegistry;
-use crate::jobs::store::model::{
+use crate::jobs::repository::artifact_ownership::{
+    cleanup_separate_output, publish_separate_output, stable_output_dataset_name,
+    validate_output_paths,
+};
+use crate::jobs::repository::domain::{
     DatasetPublication, DatasetPublicationPhase, JobOutputRoot, ResolvedJobInput,
     ResolvedSeparateOutput,
 };
-use crate::jobs::store::output_reservation::{
+use crate::jobs::repository::lifecycle::commit_projection_transition;
+use crate::jobs::repository::output_reservation::{
     canonical_reservation_record, create_durable_reservation, durable_reservation_path,
     quarantine_output_reservation, DurableOutputReservation, OutputReservationGuard,
     ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
-use crate::jobs::store::persistence::{now_ms, read_json, remove_file_durable, write_json_atomic};
+use crate::jobs::repository::persistence::{
+    now_ms, read_json, remove_file_durable, write_json_atomic,
+};
 use newvolim_protocol::{JobLifecycleState, JobManifest, JobSummary};
 use std::collections::HashMap;
 use std::path::Component;

@@ -1,49 +1,49 @@
-use super::artifact_identity::compiled_in_server_artifact;
 use super::coordinator::{CoordinatorPort, CoordinatorSubmission, JobCoordinator};
 use super::dataset_lease_manager::{DatasetLeaseGuard, DatasetLeaseManager};
-use super::legacy_result::LegacyDefinitionAuthority;
-use super::model::{
-    DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
-    ResolvedJobInput, ResolvedSeparateOutput,
+use super::store_policy::memory_permits;
+#[cfg(feature = "job-convert")]
+use super::ConvertOmeZarrJobPayload;
+use super::{
+    broadcast, executable_artifact, json, read_backend_handle, Arc, BackendHandle, BackendLaunch,
+    BackendState, BatchBackend, BuiltinJobDefinition, ComputeBackendId, ComputeBackendRegistry,
+    CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet, InspectDatasetJobPayload,
+    JobArtifact, JobBatchId, JobBatchMode, JobBatchSubmissionResult, JobBatchSummary,
+    JobCleanupStatus, JobCompatibilityResult, JobDefinitionSummary, JobDefinitionVersion,
+    JobDetail, JobEvent, JobEventPage, JobExecutionBackend, JobLaunchDraft, JobLifecycleState,
+    JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobProgress, JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission,
+    JobSummary, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, OsString,
+    OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput,
+    PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload, Semaphore, SlurmBackend,
+    SlurmBackendConfig, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
 };
-use super::output_reservation::{create_durable_reservation, OutputReservationGuard};
-use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
-use super::store_policy::{memory_permits, MANIFEST_SCHEMA_VERSION};
-use super::upload_lease::{acquire_upload_lease, release_upload_lease};
 use crate::jobs::definitions::model::{
     DefinitionRuntime, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobResourcePolicy,
 };
 use crate::jobs::definitions::registry::DefinitionRegistry;
-pub(super) mod repository_model;
-#[cfg(feature = "job-convert")]
-use super::ConvertOmeZarrJobPayload;
-use super::{
-    add_job_scratch_artifacts, append_lifecycle_transition, broadcast, capability_child_path,
-    cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
-    cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
-    commit_projection_transition, executable_artifact, json, lost_summary_from_manifest,
-    mark_summary_lost, marker_owned_by_job, prepare_bead_overlay, publish_sam_review,
-    publish_separate_output, quarantine_corrupt_record, read_backend_handle, rebase_sam_review,
-    recover_projection_transition, recovery_manifest_from_summary, remove_owned_tree,
-    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, Arc, BackendHandle,
-    BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition, ComputeBackendId,
-    ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet,
-    InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
-    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
-    JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
-    JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
-    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
-    JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent, JobResources,
-    JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend,
-    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, OsString, OwnedSemaphorePermit,
-    PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput, PinnedDatasetLocator,
-    SamJobReview, SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
-    SlurmBackendConfig, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
+use crate::jobs::repository::{
+    artifact_identity::compiled_in_server_artifact,
+    artifact_ownership::{
+        capability_child_path, clone_dataset_for_output, prepare_bead_overlay, remove_owned_tree,
+        validate_output_paths, verify_attempt_owner,
+    },
+    domain::{
+        DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot,
+        ModelJobConfig, ResolvedJobInput, ResolvedSeparateOutput,
+    },
+    legacy_result::LegacyDefinitionAuthority,
+    lifecycle::commit_projection_transition,
+    monitor::JobMonitor,
+    output_reservation::{create_durable_reservation, OutputReservationGuard},
+    owner::{JobRepository, RepositoryDefinitionAuthority},
+    persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic},
+    policy::MANIFEST_SCHEMA_VERSION,
+    records::StoredJob,
+    upload_lease::{acquire_upload_lease, release_upload_lease},
 };
-use repository_model::StoredJob;
 use std::{
-    fs::{self, File},
+    fs,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -101,10 +101,6 @@ use publication_coordinator::{
 
 mod execution;
 use execution::{ExecutionDefinitionAuthority, ExecutionJob, ExecutionPort, JobExecution};
-
-mod repository;
-mod repository_owner;
-use repository_owner::{JobRepository, RepositoryDefinitionAuthority};
 
 impl EmbeddedExecutionPort for JobStore {
     fn run_embedded_inspection<'a>(

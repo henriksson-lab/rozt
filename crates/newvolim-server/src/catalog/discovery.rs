@@ -20,7 +20,7 @@ use crate::{
         },
     },
     dataset_identity, image_group,
-    jobs::store::model::JobOutputRoot,
+    jobs::repository::domain::JobOutputRoot,
     plates::model::{PlateCatalog, PlateRecord},
 };
 

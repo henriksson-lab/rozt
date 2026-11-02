@@ -5,8 +5,8 @@ use super::model::{
     JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
     PayloadBindingHints, SeparateOutputStaging,
 };
-use crate::jobs::store::artifact_identity::model_artifact;
-use crate::jobs::store::model::{
+use crate::jobs::repository::artifact_identity::model_artifact;
+use crate::jobs::repository::domain::{
     ModelJobConfig, OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput,
 };
 use newvolim_protocol::{

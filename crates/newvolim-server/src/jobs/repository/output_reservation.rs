@@ -10,11 +10,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::persistence::{now_ms, read_json, sync_directory};
+use crate::jobs::repository::persistence::{now_ms, read_json, sync_directory};
 
-pub(super) const ORPHAN_GRACE_MS: u64 = 24 * 60 * 60 * 1_000;
+pub(crate) const ORPHAN_GRACE_MS: u64 = 24 * 60 * 60 * 1_000;
 
-pub(super) fn canonical_reservation_record(path: &Path) -> bool {
+pub(crate) fn canonical_reservation_record(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -22,7 +22,7 @@ pub(super) fn canonical_reservation_record(path: &Path) -> bool {
     bytes.len() == 69 && bytes.ends_with(b".json") && bytes[..64].iter().all(u8::is_ascii_hexdigit)
 }
 
-pub(super) fn quarantine_output_reservation(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn quarantine_output_reservation(root: &Path, path: &Path) -> Result<(), String> {
     let quarantine = root.join("quarantine");
     fs::create_dir_all(&quarantine)
         .map_err(|error| format!("create output reservation quarantine: {error}"))?;
@@ -38,16 +38,16 @@ pub(super) fn quarantine_output_reservation(root: &Path, path: &Path) -> Result<
     Ok(())
 }
 
-pub(super) struct OutputReservationGuard {
-    pub(super) reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
-    pub(super) path: Option<PathBuf>,
-    pub(super) reservation_file: Option<PathBuf>,
-    pub(super) job_id: String,
-    pub(super) committed: bool,
+pub(crate) struct OutputReservationGuard {
+    pub(crate) reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) reservation_file: Option<PathBuf>,
+    pub(crate) job_id: String,
+    pub(crate) committed: bool,
 }
 
 impl OutputReservationGuard {
-    pub(super) fn commit(mut self) {
+    pub(crate) fn commit(mut self) {
         self.committed = true;
     }
 }
@@ -70,20 +70,20 @@ impl Drop for OutputReservationGuard {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct DurableOutputReservation {
-    pub(super) job_id: String,
-    pub(super) destination: PathBuf,
+pub(crate) struct DurableOutputReservation {
+    pub(crate) job_id: String,
+    pub(crate) destination: PathBuf,
     #[serde(default)]
-    pub(super) created_at_ms: u64,
+    pub(crate) created_at_ms: u64,
 }
 
-pub(super) fn durable_reservation_path(root: &Path, destination: &Path) -> PathBuf {
+pub(crate) fn durable_reservation_path(root: &Path, destination: &Path) -> PathBuf {
     let mut digest = Sha256::new();
     digest.update(destination.as_os_str().as_encoded_bytes());
     root.join(format!("{:x}.json", digest.finalize()))
 }
 
-pub(super) fn create_durable_reservation(
+pub(crate) fn create_durable_reservation(
     root: &Path,
     destination: &Path,
     job_id: &str,

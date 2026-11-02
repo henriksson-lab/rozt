@@ -19,10 +19,10 @@ use super::{
     PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
     TRAIN_SAM_DECODER_DEFINITION,
 };
-use crate::jobs::store::artifact_identity::model_artifact;
-use crate::jobs::store::legacy_result::{legacy_string, legacy_u64};
-use crate::jobs::store::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
-use crate::jobs::store::persistence::read_json;
+use crate::jobs::repository::artifact_identity::model_artifact;
+use crate::jobs::repository::domain::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::repository::legacy_result::{legacy_string, legacy_u64};
+use crate::jobs::repository::persistence::read_json;
 
 #[cfg(feature = "job-sam")]
 impl ServerJobDefinition for SamWholeImageJob {

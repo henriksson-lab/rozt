@@ -9,7 +9,7 @@ use newvolim_protocol::{
 };
 use serde_json::Value;
 
-use crate::jobs::store::model::{ModelJobConfig, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::repository::domain::{ModelJobConfig, OwnedArtifactInventory, ResolvedJobInput};
 
 /// Immutable runtime inputs exposed to definition callbacks during admission. Keeping this record
 /// below the registry prevents a definition from acquiring storage or lifecycle authority merely

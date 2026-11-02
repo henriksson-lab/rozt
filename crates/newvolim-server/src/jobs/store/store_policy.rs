@@ -1,8 +1,4 @@
-//! Durable store schema constants and local admission policy.
-
-pub(super) const MANIFEST_SCHEMA_VERSION: u32 = 2;
-pub(super) const LAUNCH_DRAFT_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
-pub(super) const OUTPUT_OWNER_FILE: &str = ".rozt-job-owner.json";
+//! Local execution admission policy.
 
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
 

@@ -1,26 +1,30 @@
 use super::cleanup_port::CleanupPort;
 use super::{
-    add_job_scratch_artifacts, append_lifecycle_transition, cleanup_model_segmentation_attempt,
-    cleanup_model_training_attempt, cleanup_sam_label_attempt, cleanup_sam_object_table_attempt,
-    cleanup_separate_output, commit_projection_transition, fs, marker_owned_by_job,
-    publish_sam_review, publish_separate_output, read_backend_handle, rebase_sam_review,
-    JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress, JobStateMachine,
-    JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput, SamJobReview,
-    SamWholeImageJobPayload, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
+    fs, read_backend_handle, JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress,
+    JobStateMachine, JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput,
+    SamJobReview, SamWholeImageJobPayload, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
 };
 use crate::jobs::definitions::model::{JobPreviewPolicy, JobRetryPolicy};
-use crate::jobs::store::legacy_result::decode_legacy_result;
-use crate::jobs::store::model::lifecycle_state_name;
-use crate::jobs::store::model::{
+use crate::jobs::repository::artifact_ownership::{
+    add_job_scratch_artifacts, cleanup_model_segmentation_attempt, cleanup_model_training_attempt,
+    cleanup_sam_label_attempt, cleanup_sam_object_table_attempt, cleanup_separate_output,
+    marker_owned_by_job, publish_sam_review, publish_separate_output, rebase_sam_review,
+};
+use crate::jobs::repository::domain::lifecycle_state_name;
+use crate::jobs::repository::domain::{
     BackendCancellationIntent, DurableClearIntent, DurableClearPhase, FailureCleanupIntent,
     OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput,
 };
-use crate::jobs::store::persistence::{
+use crate::jobs::repository::legacy_result::decode_legacy_result;
+use crate::jobs::repository::lifecycle::{
+    append_lifecycle_transition, commit_projection_transition,
+};
+use crate::jobs::repository::persistence::{
     append_text, now_ms, read_json, remove_file_durable, sync_directory, validate_store_id,
     write_json_atomic,
 };
-use crate::jobs::store::store_policy::OUTPUT_OWNER_FILE;
-use crate::jobs::store::upload_lease::release_upload_lease;
+use crate::jobs::repository::policy::OUTPUT_OWNER_FILE;
+use crate::jobs::repository::upload_lease::release_upload_lease;
 use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 

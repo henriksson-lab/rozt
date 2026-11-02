@@ -3,16 +3,16 @@ use newvolim_protocol::JobExecutionEvent;
 use serde_json::Value;
 use std::{collections::VecDeque, path::PathBuf};
 
-pub(super) struct JobMonitor {
-    pub(super) tail: blockflow_progress::Tail,
-    pub(super) fold: blockflow_progress::Fold,
-    pub(super) events: VecDeque<(u64, JobExecutionEvent)>,
-    pub(super) last_heartbeat_at_ms: Option<u64>,
-    pub(super) external_definition: Option<String>,
+pub(crate) struct JobMonitor {
+    pub(crate) tail: blockflow_progress::Tail,
+    pub(crate) fold: blockflow_progress::Fold,
+    pub(crate) events: VecDeque<(u64, JobExecutionEvent)>,
+    pub(crate) last_heartbeat_at_ms: Option<u64>,
+    pub(crate) external_definition: Option<String>,
 }
 
 impl JobMonitor {
-    pub(super) fn new(path: PathBuf, definition_id: &str, definition_registered: bool) -> Self {
+    pub(crate) fn new(path: PathBuf, definition_id: &str, definition_registered: bool) -> Self {
         Self {
             tail: blockflow_progress::Tail::new(path),
             fold: Default::default(),
@@ -22,7 +22,7 @@ impl JobMonitor {
         }
     }
 
-    pub(super) fn poll(&mut self) -> Result<(), String> {
+    pub(crate) fn poll(&mut self) -> Result<(), String> {
         for record in self.tail.poll().map_err(|error| error.to_string())? {
             if let blockflow_progress::Record::Heartbeat(heartbeat) = &record {
                 self.last_heartbeat_at_ms = Some(heartbeat.t_unix_ms);

@@ -1,4 +1,4 @@
-//! Durable job-store filesystem primitives.
+//! Durable job-repository filesystem primitives.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -12,7 +12,7 @@ use fs2::FileExt;
 use newvolim_protocol::{JobLogSlice, JobSummary};
 use serde::{Deserialize, Serialize};
 
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -21,11 +21,11 @@ pub(super) fn now_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-pub(super) fn persist_summary(root: &Path, summary: &JobSummary) -> Result<(), String> {
+pub(crate) fn persist_summary(root: &Path, summary: &JobSummary) -> Result<(), String> {
     write_json_atomic(&root.join(&summary.id).join("status.json"), summary)
 }
 
-pub(super) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -73,13 +73,13 @@ pub(super) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
     sync_directory(parent)
 }
 
-pub(super) fn sync_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("sync {}: {error}", path.display()))
 }
 
-pub(super) fn remove_file_durable(path: &Path) -> Result<(), std::io::Error> {
+pub(crate) fn remove_file_durable(path: &Path) -> Result<(), std::io::Error> {
     fs::remove_file(path)?;
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
@@ -87,7 +87,7 @@ pub(super) fn remove_file_durable(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-pub(super) fn validate_store_id(id: &str) -> Result<(), String> {
+pub(crate) fn validate_store_id(id: &str) -> Result<(), String> {
     if !id.is_empty()
         && id
             .bytes()
@@ -99,7 +99,7 @@ pub(super) fn validate_store_id(id: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
     let mut file = OpenOptions::new()
@@ -115,7 +115,7 @@ pub(super) fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), St
         .map_err(|error| format!("append and sync {}: {error}", path.display()))
 }
 
-pub(super) fn append_text(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn append_text(path: &Path, text: &str) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -130,7 +130,7 @@ pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, 
     serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display()))
 }
 
-pub(super) fn read_log_slice(
+pub(crate) fn read_log_slice(
     path: &Path,
     offset: u64,
     maximum: usize,

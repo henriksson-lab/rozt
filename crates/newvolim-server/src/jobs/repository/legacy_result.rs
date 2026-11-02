@@ -12,12 +12,12 @@ use crate::jobs::definitions::registry::DefinitionRegistry;
 /// Keeping this handle beside the compatibility codec prevents persistence adapters from
 /// reaching back into the job-store composition module for its process-global registry.
 #[derive(Clone, Copy)]
-pub(super) struct LegacyDefinitionAuthority {
+pub(crate) struct LegacyDefinitionAuthority {
     registry: &'static DefinitionRegistry,
 }
 
 impl LegacyDefinitionAuthority {
-    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+    pub(crate) const fn new(registry: &'static DefinitionRegistry) -> Self {
         Self { registry }
     }
 
@@ -32,7 +32,7 @@ impl LegacyDefinitionAuthority {
     }
 }
 
-pub(super) fn viewer_links(
+pub(crate) fn viewer_links(
     definitions: LegacyDefinitionAuthority,
     summary: &JobSummary,
     result: Option<&JobResultDocument>,
@@ -75,7 +75,7 @@ pub(crate) fn legacy_dataset(value: &Value, field: &str) -> Option<DatasetId> {
     legacy_string(value, field).map(DatasetId)
 }
 
-pub(super) fn decode_legacy_result(
+pub(crate) fn decode_legacy_result(
     definitions: LegacyDefinitionAuthority,
     definition_id: &str,
     value: Value,
@@ -109,7 +109,7 @@ fn legacy_event_index(value: &Value) -> Option<[u64; 3]> {
         .then(|| std::array::from_fn(|axis| values[axis].as_u64().unwrap_or_default()))
 }
 
-pub(super) fn decode_legacy_execution_event(
+pub(crate) fn decode_legacy_execution_event(
     value: Value,
     external_definition: Option<&str>,
 ) -> JobExecutionEvent {

@@ -5,8 +5,8 @@ use super::model::{
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
     JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging, SubmissionPolicy,
 };
-use crate::jobs::store::legacy_result::legacy_string;
-use crate::jobs::store::model::ResolvedJobInput;
+use crate::jobs::repository::domain::ResolvedJobInput;
+use crate::jobs::repository::legacy_result::legacy_string;
 use newvolim_protocol::{
     BuiltinJobDefinition, ConvertOmeZarrJob, CountRange, JobBatchMode,
     JobDefinition as TypedJobDefinition, JobInputContract, JobOutputContract, JobResultDocument,

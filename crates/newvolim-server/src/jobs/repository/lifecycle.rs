@@ -1,15 +1,16 @@
 use super::persistence::{
     append_jsonl, now_ms, persist_summary, read_json, remove_file_durable, write_json_atomic,
 };
-use super::store_policy::MANIFEST_SCHEMA_VERSION;
-use super::{
+use super::policy::MANIFEST_SCHEMA_VERSION;
+use newvolim_protocol::{
     JobEvent, JobLifecycleEvent, JobLifecycleState, JobManifest, JobProgress, JobStateMachine,
-    JobSummary, Path, Value,
+    JobSummary,
 };
 use serde::{Deserialize, Serialize};
-use std::fs;
+use serde_json::Value;
+use std::{fs, path::Path};
 
-pub(super) fn mark_summary_lost(
+pub(crate) fn mark_summary_lost(
     root: &Path,
     summary: &mut JobSummary,
     message: &str,
@@ -30,7 +31,7 @@ pub(super) fn mark_summary_lost(
     commit_projection_transition(root, summary, Some("lost"), Some(message), None)
 }
 
-pub(super) fn quarantine_corrupt_record(path: &Path) -> Result<(), String> {
+pub(crate) fn quarantine_corrupt_record(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
@@ -48,7 +49,7 @@ pub(super) fn quarantine_corrupt_record(path: &Path) -> Result<(), String> {
     })
 }
 
-pub(super) fn lost_summary_from_manifest(manifest: &JobManifest, message: String) -> JobSummary {
+pub(crate) fn lost_summary_from_manifest(manifest: &JobManifest, message: String) -> JobSummary {
     JobSummary {
         id: manifest.id.clone(),
         display_name: format!("Corrupt job — {}", manifest.input_dataset),
@@ -76,7 +77,7 @@ pub(super) fn lost_summary_from_manifest(manifest: &JobManifest, message: String
     }
 }
 
-pub(super) fn recovery_manifest_from_summary(summary: &JobSummary) -> JobManifest {
+pub(crate) fn recovery_manifest_from_summary(summary: &JobSummary) -> JobManifest {
     JobManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         id: summary.id.clone(),
@@ -102,7 +103,7 @@ pub(super) fn recovery_manifest_from_summary(summary: &JobSummary) -> JobManifes
     }
 }
 
-pub(super) fn append_lifecycle_transition(
+pub(crate) fn append_lifecycle_transition(
     path: &Path,
     state: JobLifecycleState,
     phase: Option<&str>,
@@ -136,7 +137,7 @@ fn lifecycle_has_event(path: &Path, expected: &JobLifecycleEvent) -> bool {
     })
 }
 
-pub(super) fn commit_projection_transition(
+pub(crate) fn commit_projection_transition(
     root: &Path,
     summary: &JobSummary,
     phase: Option<&str>,
@@ -173,7 +174,7 @@ pub(super) fn commit_projection_transition(
     Ok(())
 }
 
-pub(super) fn recover_projection_transition(directory: &Path, root: &Path) -> Result<(), String> {
+pub(crate) fn recover_projection_transition(directory: &Path, root: &Path) -> Result<(), String> {
     let pending_path = directory.join("projection-commit.json");
     if !pending_path.is_file() {
         return Ok(());

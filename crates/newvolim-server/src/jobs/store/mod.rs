@@ -10,15 +10,13 @@ use std::{
 
 use newvolim_protocol::{
     BuiltinJobDefinition, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest, DatasetAccess,
-    DatasetId, InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode,
-    JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
-    JobCompatibilityResult, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail,
-    JobEvent, JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleEvent,
+    DatasetId, InspectDatasetJobPayload, JobArtifact, JobBatchId, JobBatchMode,
+    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
+    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobLaunchDraft,
     JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary,
-    JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent,
-    JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState,
-    MovieRenderJobPayload, PatchJobLaunchDraftRequest, PinnedDatasetInput, PinnedDatasetLocator,
-    SamWholeImageJobPayload, SequencedJobExecutionEvent,
+    JobOutputTarget, JobProgress, JobProjectionEvent, JobResources, JobRunProgress,
+    JobStateMachine, JobSubmission, JobSummary, MovieRenderJobPayload, PatchJobLaunchDraftRequest,
+    PinnedDatasetInput, PinnedDatasetLocator, SamWholeImageJobPayload,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
@@ -38,35 +36,13 @@ use crate::jobs::{
     review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION},
 };
 
-pub(crate) mod artifact_identity;
-pub(crate) mod artifact_ownership;
 mod coordinator;
 pub(crate) mod dataset_lease_manager;
-mod job_monitor;
-pub(crate) mod legacy_result;
-mod lifecycle;
-pub(crate) mod model;
-mod output_reservation;
-pub(crate) mod persistence;
 mod publication;
 mod store;
 mod store_policy;
-mod upload_lease;
 
-use artifact_ownership::{
-    add_job_scratch_artifacts, capability_child_path, cleanup_model_segmentation_attempt,
-    cleanup_model_training_attempt, cleanup_sam_label_attempt, cleanup_sam_object_table_attempt,
-    cleanup_separate_output, clone_dataset_for_output, marker_owned_by_job, prepare_bead_overlay,
-    publish_sam_review, publish_separate_output, rebase_sam_review, remove_owned_tree,
-    stable_output_dataset_name, validate_output_paths, verify_attempt_owner,
-};
-use job_monitor::JobMonitor;
-use lifecycle::{
-    append_lifecycle_transition, commit_projection_transition, lost_summary_from_manifest,
-    mark_summary_lost, quarantine_corrupt_record, recover_projection_transition,
-    recovery_manifest_from_summary,
-};
-use model::{JobOutputRoot, ModelJobConfig};
+use crate::jobs::repository::domain::{JobOutputRoot, ModelJobConfig};
 pub use store::JobStore;
 
 #[allow(clippy::too_many_arguments)]

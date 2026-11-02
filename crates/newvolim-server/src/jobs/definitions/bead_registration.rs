@@ -14,8 +14,8 @@ use super::model::{
 };
 #[cfg(feature = "job-bead")]
 use crate::jobs::definitions::catalog::BeadLayerDistanceJob;
-use crate::jobs::store::legacy_result::{legacy_dataset, legacy_string, legacy_viewer_links};
-use crate::jobs::store::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::repository::domain::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::repository::legacy_result::{legacy_dataset, legacy_string, legacy_viewer_links};
 
 use super::{
     contract_result, dataset_input_contract, decode_job_payload, descriptor, push_owned,

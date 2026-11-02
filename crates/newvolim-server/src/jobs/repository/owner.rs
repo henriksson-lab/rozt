@@ -1,23 +1,30 @@
 //! Canonical durable job repository and projection-notification state.
 
-use super::repository_model::StoredJob;
-use super::{
-    broadcast, write_json_atomic, Arc, AtomicU64, HashMap, JobId, JobProjectionEvent, JobSummary,
-    Mutex, Ordering, Path, PathBuf,
-};
+use super::persistence::write_json_atomic;
+use super::records::StoredJob;
 use crate::jobs::definitions::registry::DefinitionRegistry;
-use crate::jobs::store::legacy_result::LegacyDefinitionAuthority;
+use crate::jobs::repository::legacy_result::LegacyDefinitionAuthority;
+use newvolim_protocol::{JobId, JobProjectionEvent, JobSummary};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::sync::broadcast;
 
 /// Definition capabilities used by durable repository projections and compatibility decoding.
 /// The repository receives this authority from composition instead of discovering the global
 /// registry through its parent module.
 #[derive(Clone, Copy)]
-pub(super) struct RepositoryDefinitionAuthority {
+pub(crate) struct RepositoryDefinitionAuthority {
     registry: &'static DefinitionRegistry,
 }
 
 impl RepositoryDefinitionAuthority {
-    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+    pub(crate) const fn new(registry: &'static DefinitionRegistry) -> Self {
         Self { registry }
     }
 
@@ -34,7 +41,7 @@ impl RepositoryDefinitionAuthority {
 }
 
 #[derive(Clone)]
-pub(super) struct JobRepository {
+pub(crate) struct JobRepository {
     definitions: RepositoryDefinitionAuthority,
     root: Arc<PathBuf>,
     jobs: Arc<Mutex<HashMap<String, StoredJob>>>,
@@ -46,7 +53,7 @@ pub(super) struct JobRepository {
 }
 
 impl JobRepository {
-    pub(super) fn new(
+    pub(crate) fn new(
         definitions: RepositoryDefinitionAuthority,
         root: PathBuf,
         projection_revision: u64,
@@ -64,19 +71,19 @@ impl JobRepository {
         }
     }
 
-    pub(super) fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         self.root.as_ref()
     }
 
-    pub(super) fn launch_state_lock(&self) -> &Mutex<()> {
+    pub(crate) fn launch_state_lock(&self) -> &Mutex<()> {
         self.launch_state_lock.as_ref()
     }
 
-    pub(super) fn legacy_definitions(&self) -> LegacyDefinitionAuthority {
+    pub(crate) fn legacy_definitions(&self) -> LegacyDefinitionAuthority {
         self.definitions.legacy()
     }
 
-    pub(super) fn lock(
+    pub(crate) fn lock(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {
         self.jobs
@@ -84,17 +91,17 @@ impl JobRepository {
             .map_err(|_| "job store lock was poisoned".into())
     }
 
-    pub(super) fn projected_summary(&self, mut summary: JobSummary) -> JobSummary {
+    pub(crate) fn projected_summary(&self, mut summary: JobSummary) -> JobSummary {
         let supports_pause = self.definitions.supports_pause(&summary.definition_id);
         summary.capabilities = summary.state.capabilities(supports_pause);
         summary
     }
 
-    pub(super) fn subscribe_projection(&self) -> broadcast::Receiver<JobProjectionEvent> {
+    pub(crate) fn subscribe_projection(&self) -> broadcast::Receiver<JobProjectionEvent> {
         self.projection_events.subscribe()
     }
 
-    pub(super) fn job_projection(&self) -> Result<JobProjectionEvent, String> {
+    pub(crate) fn job_projection(&self) -> Result<JobProjectionEvent, String> {
         let jobs = self.lock()?;
         let mut upserts = jobs
             .values()
@@ -110,11 +117,11 @@ impl JobRepository {
         })
     }
 
-    pub(super) fn notification_revision(&self) -> u64 {
+    pub(crate) fn notification_revision(&self) -> u64 {
         self.notification_revision.load(Ordering::Acquire)
     }
 
-    pub(super) fn notify(&self) {
+    pub(crate) fn notify(&self) {
         let Ok(_notification_guard) = self.notification_lock.lock() else {
             return;
         };
@@ -155,7 +162,7 @@ impl JobRepository {
         });
     }
 
-    pub(super) fn publish_dataset_change(&self, change: newvolim_protocol::DatasetChangeEvent) {
+    pub(crate) fn publish_dataset_change(&self, change: newvolim_protocol::DatasetChangeEvent) {
         let Ok(_notification_guard) = self.notification_lock.lock() else {
             return;
         };

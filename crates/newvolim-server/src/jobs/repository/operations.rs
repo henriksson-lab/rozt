@@ -1,24 +1,30 @@
-use super::repository_model::{
+use super::legacy_result::{decode_legacy_result, viewer_links};
+use super::lifecycle::commit_projection_transition;
+use super::owner::JobRepository;
+use super::persistence::{
+    now_ms, read_json, read_log_slice, remove_file_durable, validate_store_id, write_json_atomic,
+};
+use super::policy::LAUNCH_DRAFT_LIFETIME_MS;
+use super::records::{
     BatchAdmissionState, BatchCancellationIntent, PersistedJobBatch, PersistedLaunchDraft,
     StoredJob,
 };
-use super::repository_owner::JobRepository;
-use super::{
-    commit_projection_transition, fs, CreateJobLaunchDraftRequest, DatasetId, File, HashSet,
-    JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
-    JobBatchSummary, JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail,
-    JobEvent, JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState,
-    JobLogSlice, JobPhaseProgress, JobProgress, JobProgressTile, JobRunProgress, JobStateMachine,
-    JobSummary, JobTileState, OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path, PathBuf,
-    SequencedJobExecutionEvent, Uuid,
-};
-use crate::jobs::store::legacy_result::{decode_legacy_result, viewer_links};
-use crate::jobs::store::persistence::{
-    now_ms, read_json, read_log_slice, remove_file_durable, validate_store_id, write_json_atomic,
-};
-use crate::jobs::store::store_policy::LAUNCH_DRAFT_LIFETIME_MS;
 use fs2::FileExt;
-use std::path::Component;
+use newvolim_protocol::{
+    CreateJobLaunchDraftRequest, DatasetId, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
+    JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityResult, JobDefinitionId,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobId, JobLaunchDraft,
+    JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobPhaseProgress, JobProgress,
+    JobProgressTile, JobRunProgress, JobStateMachine, JobSummary, JobTileState,
+    PatchJobLaunchDraftRequest, SequencedJobExecutionEvent,
+};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    path::{Component, Path, PathBuf},
+    sync::atomic::Ordering,
+};
+use uuid::Uuid;
 
 impl JobRepository {
     /// Hold this guard across every launch-draft or batch read/modify/write transaction. The
@@ -649,7 +655,7 @@ impl JobRepository {
     /// Claim the single Accepted -> Starting transition, or continue an already claimed deferred
     /// launch. This is the only entry to execution, so task creation and backend submission cannot
     /// race through independent check-then-act paths.
-    pub(super) fn claim_execution_start(&self, id: &str, message: &str) -> Result<(), String> {
+    pub(crate) fn claim_execution_start(&self, id: &str, message: &str) -> Result<(), String> {
         let state = self
             .lock()?
             .get(id)
@@ -667,7 +673,7 @@ impl JobRepository {
     /// The sole in-memory projection mutation boundary. The next projection is constructed on a
     /// clone and committed while the per-store state lock serializes transitions; memory becomes
     /// visible only after the durable projection and lifecycle event are complete.
-    pub(super) fn commit_summary_change<R>(
+    pub(crate) fn commit_summary_change<R>(
         &self,
         id: &str,
         phase: Option<&str>,

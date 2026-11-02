@@ -1,4 +1,4 @@
-//! Shared job-store value types. This module contains data only; orchestration belongs to the
+//! Shared job-repository value types. This module contains data only; orchestration belongs to the
 //! repository, publication and execution owners that consume these records.
 
 use std::{
@@ -57,9 +57,9 @@ impl Default for DatasetPublicationPhase {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct PublicationFinalization {
-    pub(super) publication: DatasetPublication,
-    pub(super) acknowledged_at_ms: u64,
+pub(crate) struct PublicationFinalization {
+    pub(crate) publication: DatasetPublication,
+    pub(crate) acknowledged_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,62 +67,62 @@ pub(super) struct PublicationFinalization {
 pub(crate) struct ResolvedJobInput {
     pub(crate) input_root: PathBuf,
     #[serde(default)]
-    pub(super) feature_root: PathBuf,
+    pub(crate) feature_root: PathBuf,
     #[serde(default)]
     pub(crate) additional_input_roots: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
+    pub(crate) movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) separate_output: Option<ResolvedSeparateOutput>,
+    pub(crate) separate_output: Option<ResolvedSeparateOutput>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ResolvedSeparateOutput {
-    pub(super) configured_root_id: String,
-    pub(super) staging_root: PathBuf,
-    pub(super) destination_root: PathBuf,
-    pub(super) backup_root: PathBuf,
-    pub(super) dataset_name: String,
-    pub(super) conflict_policy: JobOutputConflictPolicy,
+pub(crate) struct ResolvedSeparateOutput {
+    pub(crate) configured_root_id: String,
+    pub(crate) staging_root: PathBuf,
+    pub(crate) destination_root: PathBuf,
+    pub(crate) backup_root: PathBuf,
+    pub(crate) dataset_name: String,
+    pub(crate) conflict_policy: JobOutputConflictPolicy,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OwnedArtifactInventory {
-    pub(super) schema_version: u32,
-    pub(super) job_id: String,
+    pub(crate) schema_version: u32,
+    pub(crate) job_id: String,
     pub(crate) artifacts: Vec<OwnedArtifact>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FailureCleanupIntent {
-    pub(super) message: String,
+pub(crate) struct FailureCleanupIntent {
+    pub(crate) message: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct BackendCancellationIntent {
-    pub(super) attempts: u32,
+pub(crate) struct BackendCancellationIntent {
+    pub(crate) attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) last_error: Option<String>,
-    pub(super) updated_at_ms: u64,
+    pub(crate) last_error: Option<String>,
+    pub(crate) updated_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct DurableClearIntent {
-    pub(super) id: String,
-    pub(super) job_ids: Vec<String>,
-    pub(super) created_at_ms: u64,
+pub(crate) struct DurableClearIntent {
+    pub(crate) id: String,
+    pub(crate) job_ids: Vec<String>,
+    pub(crate) created_at_ms: u64,
     #[serde(default)]
-    pub(super) phase: DurableClearPhase,
+    pub(crate) phase: DurableClearPhase,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) enum DurableClearPhase {
+pub(crate) enum DurableClearPhase {
     Prepared,
     #[default]
     Tombstoned,
@@ -145,7 +145,7 @@ pub(crate) enum OwnedArtifact {
 }
 
 impl OwnedArtifact {
-    pub(super) fn display_name(&self) -> String {
+    pub(crate) fn display_name(&self) -> String {
         match self {
             Self::JobFile { relative_path } => format!("job:{relative_path}"),
             Self::JobDirectory { relative_path } => format!("job-directory:{relative_path}"),
@@ -164,7 +164,7 @@ impl OwnedArtifact {
     }
 }
 
-pub(super) fn lifecycle_state_name(state: JobLifecycleState) -> &'static str {
+pub(crate) fn lifecycle_state_name(state: JobLifecycleState) -> &'static str {
     match state {
         JobLifecycleState::Accepted => "accepted",
         JobLifecycleState::Starting => "starting",

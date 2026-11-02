@@ -13,10 +13,10 @@ pub(crate) mod catalog;
 pub(crate) mod model;
 pub(crate) mod registry;
 
-use crate::jobs::store::{
+use crate::jobs::repository::{
     artifact_identity,
     artifact_ownership::common_owned_artifacts,
-    model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput},
+    domain::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput},
 };
 use model::{
     ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,

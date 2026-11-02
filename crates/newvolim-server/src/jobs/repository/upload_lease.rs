@@ -8,15 +8,17 @@ use std::{
 use fs2::FileExt;
 use serde_json::Value;
 
-use super::persistence::{now_ms, remove_file_durable, sync_directory, write_json_atomic};
+use crate::jobs::repository::persistence::{
+    now_ms, remove_file_durable, sync_directory, write_json_atomic,
+};
 
-pub(super) struct UploadLeaseGuard {
+pub(crate) struct UploadLeaseGuard {
     path: PathBuf,
     committed: bool,
 }
 
 impl UploadLeaseGuard {
-    pub(super) fn commit(mut self) {
+    pub(crate) fn commit(mut self) {
         self.committed = true;
     }
 }
@@ -29,7 +31,7 @@ impl Drop for UploadLeaseGuard {
     }
 }
 
-pub(super) fn acquire_upload_lease(
+pub(crate) fn acquire_upload_lease(
     input_root: &Path,
     job_id: &str,
 ) -> Result<UploadLeaseGuard, String> {
@@ -80,7 +82,7 @@ pub(super) fn acquire_upload_lease(
     })
 }
 
-pub(super) fn release_upload_lease(input_root: &Path, job_id: &str) {
+pub(crate) fn release_upload_lease(input_root: &Path, job_id: &str) {
     let Some(session) = input_root.parent() else {
         return;
     };

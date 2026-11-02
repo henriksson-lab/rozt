@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use newvolim_io::LocalSourcePolicy;
 
-use crate::{collection_store::CollectionCatalog, jobs::store::model::JobOutputRoot};
+use crate::{collection_store::CollectionCatalog, jobs::repository::domain::JobOutputRoot};
 
 use super::index::CatalogIndex;
 

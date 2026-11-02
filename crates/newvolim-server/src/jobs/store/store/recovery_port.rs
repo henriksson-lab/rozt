@@ -9,12 +9,12 @@ use std::{
 use newvolim_protocol::{JobDetail, JobManifest, JobResources, JobSummary};
 
 use crate::batch_backend::{BackendHandle, BatchBackend};
-use crate::jobs::store::model::{
+use crate::jobs::repository::domain::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot,
     ResolvedJobInput, ResolvedSeparateOutput,
 };
 
-use super::repository_model::StoredJob;
+use crate::jobs::repository::records::StoredJob;
 
 pub(super) trait RecoveryPort: Clone + Send + Sync + 'static {
     fn root(&self) -> &Path;

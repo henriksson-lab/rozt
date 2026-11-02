@@ -11,12 +11,12 @@ use newvolim_protocol::{DatasetId, JobDetail, JobEvent, JobManifest, JobSummary}
 use crate::batch_backend::{BackendHandle, BatchBackend};
 use crate::jobs::definitions::model::{JobPreviewPolicy, JobRetryPolicy};
 use crate::jobs::definitions::registry::DefinitionRegistry;
-use crate::jobs::store::legacy_result::LegacyDefinitionAuthority;
-use crate::jobs::store::model::{
+use crate::jobs::repository::domain::{
     DatasetPublication, JobOutputRoot, OwnedArtifactInventory, ResolvedSeparateOutput,
 };
+use crate::jobs::repository::legacy_result::LegacyDefinitionAuthority;
 
-use super::repository_model::StoredJob;
+use crate::jobs::repository::records::StoredJob;
 
 #[derive(Clone, Copy)]
 pub(super) struct CleanupRetryDefinition {

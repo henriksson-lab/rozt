@@ -13,7 +13,7 @@ use super::model::{
     ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback,
     ResultDecoderCallback, SubmissionPolicy, ValidationCallback,
 };
-use crate::jobs::store::model::{OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::repository::domain::{OwnedArtifactInventory, ResolvedJobInput};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RegisteredDefinition {

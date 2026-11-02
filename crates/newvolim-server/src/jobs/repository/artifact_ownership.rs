@@ -1,6 +1,6 @@
-use super::model::{JobOutputRoot, OwnedArtifact, OwnedArtifactInventory, ResolvedSeparateOutput};
+use super::domain::{JobOutputRoot, OwnedArtifact, OwnedArtifactInventory, ResolvedSeparateOutput};
 use super::persistence::{read_json, write_json_atomic};
-use super::store_policy::OUTPUT_OWNER_FILE;
+use super::policy::OUTPUT_OWNER_FILE;
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 use newvolim_protocol::{
     BuiltinJobDefinition, JobManifest, JobOutputConflictPolicy, JobOutputTarget,
@@ -74,7 +74,7 @@ pub(crate) fn common_owned_artifacts(
     })
 }
 
-pub(super) fn add_job_scratch_artifacts(inventory: &mut OwnedArtifactInventory) -> bool {
+pub(crate) fn add_job_scratch_artifacts(inventory: &mut OwnedArtifactInventory) -> bool {
     const PATHS: &[&str] = &[
         "result.json",
         "result.tmp",
@@ -102,7 +102,7 @@ pub(super) fn add_job_scratch_artifacts(inventory: &mut OwnedArtifactInventory) 
     changed
 }
 
-pub(super) fn marker_owned_by_job(path: &Path, job_id: &str) -> Result<bool, String> {
+pub(crate) fn marker_owned_by_job(path: &Path, job_id: &str) -> Result<bool, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -113,7 +113,7 @@ pub(super) fn marker_owned_by_job(path: &Path, job_id: &str) -> Result<bool, Str
     Ok(marker.get("jobId").and_then(Value::as_str) == Some(job_id))
 }
 
-pub(super) fn rebase_sam_review(
+pub(crate) fn rebase_sam_review(
     review: &SamJobReview,
     old_root: &Path,
     new_root: &Path,
@@ -138,7 +138,7 @@ pub(super) fn rebase_sam_review(
     })
 }
 
-pub(super) fn publish_sam_review(
+pub(crate) fn publish_sam_review(
     review: &SamJobReview,
     root: &Path,
     job_id: &str,
@@ -216,7 +216,7 @@ pub(super) fn publish_sam_review(
     Ok(())
 }
 
-pub(super) fn stable_output_dataset_name(relative_name: &str) -> String {
+pub(crate) fn stable_output_dataset_name(relative_name: &str) -> String {
     let source = relative_name
         .strip_suffix(".ome.zarr")
         .or_else(|| relative_name.strip_suffix(".zarr"))
@@ -240,7 +240,7 @@ pub(super) fn stable_output_dataset_name(relative_name: &str) -> String {
     format!("{}-{hash:08x}", &name[..47], hash = hash as u32)
 }
 
-pub(super) fn cleanup_model_training_attempt(
+pub(crate) fn cleanup_model_training_attempt(
     registry_root: &Path,
     model_id: &str,
     job_id: &str,
@@ -285,7 +285,7 @@ pub(super) fn cleanup_model_training_attempt(
     Ok(())
 }
 
-pub(super) fn prepare_bead_overlay(
+pub(crate) fn prepare_bead_overlay(
     staging: &Path,
     source: &Path,
     job_id: &str,
@@ -316,7 +316,7 @@ pub(super) fn prepare_bead_overlay(
     )
 }
 
-pub(super) fn clone_dataset_for_output(
+pub(crate) fn clone_dataset_for_output(
     source: &Path,
     destination: &Path,
     job_id: &str,
@@ -381,7 +381,7 @@ pub(super) fn clone_dataset_for_output(
     Ok(())
 }
 
-pub(super) fn verify_attempt_owner(root: &Path, job_id: &str) -> Result<(), String> {
+pub(crate) fn verify_attempt_owner(root: &Path, job_id: &str) -> Result<(), String> {
     let owner: Value = read_json(&root.join(OUTPUT_OWNER_FILE))?;
     if owner.get("jobId").and_then(Value::as_str) != Some(job_id) {
         return Err(format!(
@@ -395,7 +395,7 @@ pub(super) fn verify_attempt_owner(root: &Path, job_id: &str) -> Result<(), Stri
 /// Resolve a browser-chosen descendant beneath a server-configured output capability. By default
 /// every existing component must be a real directory. Operators may explicitly allow links for
 /// trusted filesystem layouts with `--allow-job-output-symlinks`.
-pub(super) fn validate_output_paths<'a>(
+pub(crate) fn validate_output_paths<'a>(
     root: &JobOutputRoot,
     parent: &Path,
     leaves: impl IntoIterator<Item = &'a PathBuf>,
@@ -431,7 +431,7 @@ pub(super) fn validate_output_paths<'a>(
     Ok(Some(capability))
 }
 
-pub(super) fn capability_child_path(
+pub(crate) fn capability_child_path(
     capability: Option<&crate::filesystem_capability::RetainedDirectory>,
     path: &Path,
 ) -> Result<PathBuf, String> {
@@ -464,7 +464,7 @@ fn rename_output_child(
     }
 }
 
-pub(super) fn remove_owned_tree(root: &Path, job_id: &str) -> Result<(), String> {
+pub(crate) fn remove_owned_tree(root: &Path, job_id: &str) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
     }
@@ -521,7 +521,7 @@ fn remove_capability_child(
     Ok(true)
 }
 
-pub(super) fn cleanup_separate_output(
+pub(crate) fn cleanup_separate_output(
     root: &JobOutputRoot,
     output: &ResolvedSeparateOutput,
     job_id: &str,
@@ -586,7 +586,7 @@ pub(super) fn cleanup_separate_output(
     Ok(())
 }
 
-pub(super) fn publish_separate_output(
+pub(crate) fn publish_separate_output(
     root: &JobOutputRoot,
     output: &ResolvedSeparateOutput,
     job_id: &str,
@@ -667,7 +667,7 @@ pub(super) fn publish_separate_output(
     Ok(())
 }
 
-pub(super) fn cleanup_sam_label_attempt(
+pub(crate) fn cleanup_sam_label_attempt(
     manifest: &JobManifest,
     input_root: &Path,
     result_name: &str,
@@ -688,7 +688,7 @@ pub(super) fn cleanup_sam_label_attempt(
         .map_err(|error| format!("clean cancelled SAM output: {error}"))
 }
 
-pub(super) fn cleanup_sam_object_table_attempt(
+pub(crate) fn cleanup_sam_object_table_attempt(
     input_root: &Path,
     result_name: &str,
     job_id: &str,
@@ -740,7 +740,7 @@ pub(super) fn cleanup_sam_object_table_attempt(
     Ok(removed)
 }
 
-pub(super) fn cleanup_model_segmentation_attempt(
+pub(crate) fn cleanup_model_segmentation_attempt(
     input_root: &Path,
     result_name: &str,
     job_id: &str,

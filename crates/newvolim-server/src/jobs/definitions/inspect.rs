@@ -3,8 +3,8 @@ use super::model::{
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
     JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
 };
-use crate::jobs::store::legacy_result::legacy_u64;
-use crate::jobs::store::model::ResolvedJobInput;
+use crate::jobs::repository::domain::ResolvedJobInput;
+use crate::jobs::repository::legacy_result::legacy_u64;
 use newvolim_protocol::{
     BuiltinJobDefinition, InspectDatasetJob, InspectDatasetProcessJob, JobResultDocument,
     PublicationMode,
