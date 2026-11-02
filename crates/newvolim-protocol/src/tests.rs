@@ -100,7 +100,7 @@ fn job_projection_event_is_strict_revisioned_and_camel_case() {
 
 #[test]
 fn landmark_contract_is_typed_strict_and_camel_case() {
-    let canonical_space = crate::tracking::landmarks::LandmarkCoordinateSpace::Physical;
+    let canonical_space = crate::annotations::landmarks::LandmarkCoordinateSpace::Physical;
     let root_space: LandmarkCoordinateSpace = canonical_space;
     assert_eq!(root_space, LandmarkCoordinateSpace::Physical);
 

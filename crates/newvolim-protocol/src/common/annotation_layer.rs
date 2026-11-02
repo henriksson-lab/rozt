@@ -1,6 +1,6 @@
 //! Annotation-layer creation and semantic-kind contracts.
 
-use crate::tracking::landmarks::LandmarkCoordinateSystem;
+use crate::annotations::landmarks::LandmarkCoordinateSystem;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

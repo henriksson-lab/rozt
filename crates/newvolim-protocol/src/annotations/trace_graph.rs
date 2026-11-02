@@ -1,4 +1,4 @@
-//! Topology-preserving trace annotations shared by vessel and neuron tools.
+//! Topology-preserving graph annotations shared by vessel, neuron, and other network tools.
 //! Positions are source level-zero XYZ voxel centres; radii have a separately named unit.
 use super::landmarks::{LandmarkCoordinateSpace, LandmarkCoordinateSystem};
 use crate::coordinates::axis::Axis3;

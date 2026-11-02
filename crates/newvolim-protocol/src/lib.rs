@@ -4,6 +4,7 @@
 //! unknown fields: a spelling mismatch must become a visible HTTP 400 rather than silently
 //! disabling a filter.
 
+mod annotations;
 mod common;
 mod coordinates;
 mod jobs;
@@ -16,6 +17,12 @@ mod tracking;
 
 pub use labels::label_map;
 
+pub use annotations::contracts::AnnotationSemantic;
+pub use annotations::landmarks::{
+    LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
+    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
+};
+pub use annotations::trace_graph::{TraceGraphData, TraceGraphEdge, TraceGraphNode};
 pub use common::annotation::{
     AnnotationSaveReport, AnnotationSaveTarget, AnnotationSceneQuery, RoiSaveReport,
     RoiTableSummary,
@@ -177,16 +184,11 @@ pub use sources::metadata::{
 };
 pub use sources::version::{DatasetVersion, PinnedDatasetVersion};
 pub use tracking::contracts::{
-    AnnotationSemantic, DaughterOutcome, DaughterOutcomeSuggestion, DivisionAnnotation,
-    DivisionOutcome, LineageAnnotationMutation, LineageAnnotationOperation,
-    LineageAnnotationSnapshot, LineagePropertyTarget, TrackingEditRequest, TrackingEditResponse,
-};
-pub use tracking::landmarks::{
-    LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
-    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
+    DaughterOutcome, DaughterOutcomeSuggestion, DivisionAnnotation, DivisionOutcome,
+    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
+    LineagePropertyTarget, TrackingEditRequest, TrackingEditResponse,
 };
 pub use tracking::lineage::LineagePropertyValue;
-pub use tracking::trace_graph::{TraceGraphData, TraceGraphEdge, TraceGraphNode};
 
 #[cfg(test)]
 mod tests;

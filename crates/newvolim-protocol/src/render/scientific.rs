@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::annotations::landmarks::LandmarkCoordinateSystem;
 use crate::common::annotation_layer::AnnotationLayerKind;
 use crate::common::problem::QueryValueV1;
 use crate::coordinates::placement::{ImageInstanceOverlays, RigidPlacement};
@@ -25,7 +26,6 @@ use crate::render::movie::SceneSnapshot;
 use crate::render::stream::{RenderClientId, RenderStreamId, VolumeRenderIntent};
 use crate::sources::authority::{LayerSourceAuthority, SourceIdentity};
 use crate::sources::version::PinnedDatasetVersion;
-use crate::tracking::landmarks::LandmarkCoordinateSystem;
 use crate::tracking::lineage::LineagePropertyValue;
 
 fn identity_scene_to_source() -> [[f32; 4]; 3] {

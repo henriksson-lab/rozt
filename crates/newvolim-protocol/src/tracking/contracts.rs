@@ -1,25 +1,6 @@
-use crate::{
-    labels::label_map,
-    tracking::{
-        landmarks::LandmarkData, lineage::LineagePropertyValue, trace_graph::TraceGraphData,
-    },
-};
+use crate::{labels::label_map, tracking::lineage::LineagePropertyValue};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-/// Typed semantic extension on a compatibility annotation geometry.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(
-    tag = "kind",
-    content = "data",
-    rename_all = "camelCase",
-    deny_unknown_fields
-)]
-pub enum AnnotationSemantic {
-    Landmark(LandmarkData),
-    /// A connected or disconnected vessel/neuron trace, with explicit topology.
-    Graph(TraceGraphData),
-}
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
