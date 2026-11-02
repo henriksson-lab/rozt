@@ -13,6 +13,7 @@ scripts/check_architecture_boundaries.sh
 # wherever that reviewed tool is available.
 if [ -x "${RUST_REFACTOR_BIN:-../rust_refactor/target/release/rust-refactor}" ]; then
     scripts/check_module_cycles.sh
+    scripts/check_type_ownership.sh
 fi
 cargo fmt --check
 scripts/check_actionable_lints.sh
