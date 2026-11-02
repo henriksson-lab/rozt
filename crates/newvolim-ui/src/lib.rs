@@ -22,7 +22,7 @@ pub mod label_presentation;
 mod label_map_compat {
     #[cfg(not(feature = "ui-label-identities"))]
     pub(crate) use newvolim_protocol::label_map::{
-        DomainId, EntityKey, Generation, IdScope, IdentityGraph, IdentityGraphMetadata, ScopedId,
+        DomainId, EntityKey, Generation, IdScope, IdentityGraphMetadata, ScopedId,
     };
     #[cfg(feature = "ui-label-identities")]
     pub(crate) use ngff_label_map_impl::{
