@@ -51,10 +51,10 @@ Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
 
 Authoritative design: `CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`.
 
-- [ ] Replace status-only retry policy with typed transport/permanent/retryable/cancelled outcomes.
-- [ ] Make single-flight owners publish typed outcomes and allow exactly one waiter to take over a
+- [x] Replace status-only retry policy with typed transport/permanent/retryable/cancelled outcomes.
+- [x] Make single-flight owners publish typed outcomes and allow exactly one waiter to take over a
       retryable failed fetch.
-- [ ] Preserve generation/cancellation authority during backoff and guarantee failed claims cannot
+- [x] Preserve generation/cancellation authority during backoff and guarantee failed claims cannot
       poison cache state or create false hits.
 - [ ] Preserve the last valid frame and show a temporary retrying state; after exhaustion surface
       the original cause rather than `shared source chunk fetch ended without inserting chunk`.
@@ -65,10 +65,11 @@ Authoritative design: `CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`.
 
 Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
 
-- [ ] Compare current and pre-refactor release builds with identical datasets, camera traces,
+- [x] Compare current and pre-refactor release builds with identical datasets, camera traces,
       viewport/configuration and cold/warm state.
 - [ ] Attribute end-to-end latency and allocations across admission, planning, preparation,
       residency, GPU, overlay, readback, encode, wire, decode and presentation.
+      Latency is now phase-attributed; allocation attribution remains before closure.
 - [ ] Remove all camera-invariant planning, hashing, metadata work, geometry expansion, allocation
       and upload from warm frames.
 - [ ] If evidence requires it, introduce persistent revisioned scene handles, scene deltas,
@@ -86,7 +87,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       persistence generic. Remove central `SubmissionPolicy` branches as definitions migrate.
 - [x] Remove the process-global `scientific_session_registry` and fallback `SessionStore`. Inject a
       `DatasetRevisionReader`/`ScientificSessionProvider` into feature manifests and movie jobs.
-- [ ] Stop exposing raw `JobStore` through route state, control and preview contexts. Add exact
+- [x] Stop exposing raw `JobStore` through route state, control and preview contexts. Add exact
       query, projection, artifact and control services so routes cannot mutate by construction.
 - [ ] Split identity persistence, authentication/rate limiting, view-session scope, audit events and
       job-clear tombstones from `AuthStore`; HTTP adapters alone parse/format cookies and headers.
@@ -101,13 +102,13 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
 
 ## E. UI authority, capability and reuse cleanup
 
-- [ ] Replace feature-off `impl Session` no-op stubs with real enabled/unavailable `SamActions`,
+- [x] Replace feature-off `impl Session` no-op stubs with real enabled/unavailable `SamActions`,
       `TrackingActions` and future capability ports.
 - [ ] Replace controller-held `SessionResources` service locators with immutable authority-bound
       label, annotation, measurement, render and tracking contexts captured per active tab.
 - [ ] Split the cross-domain `FeatureCommand`/`FeatureEffects` reducer into label, object,
       measurement/gating, tracking, vessel and proofreading owners with typed invalidations.
-- [ ] Move image-group HTTP/request admission and orchestration out of `core` into a controller;
+- [x] Move image-group HTTP/request admission and orchestration out of `core` into a controller;
       keep only the Leptos presentation under the sidebar/view owner.
 - [ ] Extract a composable base orthogonal/analysis slice pane with shared viewport, gestures, raw
       surface, scale bar and ordered overlay/tool adapters without losing shared caches.
