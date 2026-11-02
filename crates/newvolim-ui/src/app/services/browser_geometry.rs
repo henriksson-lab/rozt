@@ -1,4 +1,4 @@
-//! Browser pixel geometry shared by render surfaces.
+//! Browser pixel geometry shared by render surfaces and application render orchestration.
 
 const MAX_FRAME_SIDE: u32 = 4096;
 pub(in crate::app) const VOLUME_WHEEL_ZOOM_FACTOR: f32 = 1.019_244_9;

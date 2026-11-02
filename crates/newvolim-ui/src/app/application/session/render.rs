@@ -22,6 +22,7 @@ use crate::app::services::browser_clipboard::{
     read_view_position_text, write_browser_clipboard, write_legacy_browser_clipboard,
     ClipboardViewPosition,
 };
+use crate::app::services::browser_geometry::physical_size;
 use crate::app::services::browser_gpu::{
     dispatch_on_gpu, install_shader, projected_annotations_from_words, scene_webgpu_present,
 };
@@ -36,7 +37,6 @@ use crate::app::services::render_store::{
     VolumeRequestStart, CHUNK_CACHE_WORDS,
 };
 use crate::app::services::socket::Socket;
-use crate::app::view::browser_geometry::physical_size;
 use crate::dataset_workspace::DatasetCommand;
 use crate::lifecycle::{is_unrenderable_message, RequestToken};
 use crate::measurement_gate::ObjectDisplayMode;

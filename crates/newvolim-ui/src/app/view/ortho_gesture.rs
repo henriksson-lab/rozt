@@ -22,8 +22,8 @@ pub(in crate::app) struct OrthoGestureController {
     pending_click: StoredValue<Option<ClickPanGesture>>,
     annotation_drag: StoredValue<Option<AnnotationDrag>>,
     sam_pick_mode: StoredValue<Option<newvolim_protocol::SamMaskMode>>,
-    pub(in crate::app) sam_brush_cursor: RwSignal<Option<[f64; 2]>>,
-    pub(in crate::app) proof_paint_cursor: RwSignal<Option<[f64; 2]>>,
+    sam_brush_cursor: RwSignal<Option<[f64; 2]>>,
+    proof_paint_cursor: RwSignal<Option<[f64; 2]>>,
 }
 
 pub(in crate::app) struct FinishedPointerGesture {
@@ -127,5 +127,13 @@ impl OrthoGestureController {
     pub(in crate::app) fn clear_cursors(self) {
         self.sam_brush_cursor.set(None);
         self.proof_paint_cursor.set(None);
+    }
+
+    pub(in crate::app) fn sam_brush_cursor(self) -> RwSignal<Option<[f64; 2]>> {
+        self.sam_brush_cursor
+    }
+
+    pub(in crate::app) fn proof_paint_cursor(self) -> RwSignal<Option<[f64; 2]>> {
+        self.proof_paint_cursor
     }
 }

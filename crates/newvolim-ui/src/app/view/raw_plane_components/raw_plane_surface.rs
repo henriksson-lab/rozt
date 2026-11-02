@@ -4,8 +4,8 @@ use super::{present_raw_plane_tiles, texture_resident};
 use crate::app::application::session::raw_plane_controller::{
     RawPlaneCommand, RawPlaneController, RawPlanePresentationPort,
 };
+use crate::app::services::browser_geometry::physical_size;
 use crate::app::services::raw_plane_pipeline::RawPlaneState;
-use crate::app::view::browser_geometry::physical_size;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 

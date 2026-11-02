@@ -3,7 +3,7 @@ use crate::app::application::session::Session;
 use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
 #[cfg(feature = "ui-pane-gating")]
 use crate::app::features::tracking::view::GateScopeControls;
-use crate::app::view::browser_geometry::{
+use crate::app::services::browser_geometry::{
     css_display_size, physical_size, VOLUME_WHEEL_ZOOM_FACTOR,
 };
 use crate::app::view::overlay_components::sam_mask_svg_path;

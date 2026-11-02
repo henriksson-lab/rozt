@@ -340,8 +340,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     // One typed transition owner prevents pointer-cancel, pointer-up and click-to-pan state from
     // diverging. Browser events decide intent; the controller owns gesture lifetime.
     let gestures = OrthoGestureController::new();
-    let sam_brush_cursor = gestures.sam_brush_cursor;
-    let proof_paint_cursor = gestures.proof_paint_cursor;
+    let sam_brush_cursor = gestures.sam_brush_cursor();
+    let proof_paint_cursor = gestures.proof_paint_cursor();
     let world_at = move |ev: &web_sys::PointerEvent| -> Option<([f64; 2], PlaneViewport)> {
         let projection = projection()?;
         Some((

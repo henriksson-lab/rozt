@@ -59,6 +59,7 @@ use crate::app::core::render_policy::{
     INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
 };
 use crate::app::core::route_store::{RouteCommand, RouteStore};
+use crate::app::services::browser_geometry::{css_display_size, physical_size};
 use crate::app::services::dataset_tab_session;
 use crate::app::services::dataset_tab_session::DatasetRuntimeCommand;
 use crate::app::services::http_client::*;
@@ -78,7 +79,6 @@ use crate::app::services::{
     render_store::{RenderCommand, RenderStore, VolumeInteractionProfile, VolumeRequestStart},
     segmentation_store::{SegmentationCommand, SegmentationDomainStore},
 };
-use crate::app::view::browser_geometry::{css_display_size, physical_size};
 use crate::catalog::CatalogStore;
 use crate::dataset_workspace::DatasetCommand;
 use crate::navigation::{VoxelFocus, VoxelIndex};

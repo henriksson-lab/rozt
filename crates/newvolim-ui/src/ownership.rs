@@ -18,7 +18,7 @@ mod tests {
     fn session_declaration() -> &'static str {
         let source = include_str!("app/application/session/mod.rs");
         let (_, tail) = source
-            .split_once("pub struct Session {")
+            .split_once("pub(in crate::app) struct Session {")
             .expect("Session declaration");
         let (declaration, _) = tail.split_once("\n}\n").expect("Session body");
         declaration
@@ -378,7 +378,30 @@ mod tests {
         let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
         let mut sources = Vec::new();
         rust_sources_below(&app.join("view"), &mut sources);
-        rust_sources_below(&app.join("features"), &mut sources);
+        let features = app.join("features");
+        for entry in std::fs::read_dir(&features).expect("read feature directory") {
+            let path = entry.expect("read feature entry").path();
+            if path.is_dir() {
+                for child in std::fs::read_dir(path).expect("read feature family") {
+                    let child = child.expect("read feature family entry").path();
+                    // Job form drafts are the typed state owner, not presentation adapters. Their
+                    // writers stay confined to the sibling job form composition module.
+                    if child
+                        .file_name()
+                        .is_some_and(|name| name == "form_state.rs")
+                    {
+                        continue;
+                    }
+                    if child.is_dir() {
+                        rust_sources_below(&child, &mut sources);
+                    } else if child.extension().is_some_and(|extension| extension == "rs") {
+                        sources.push(std::fs::read_to_string(child).expect("read feature source"));
+                    }
+                }
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                sources.push(std::fs::read_to_string(path).expect("read feature source"));
+            }
+        }
         for source in sources {
             for line in source.lines().map(str::trim) {
                 let exported = line.starts_with("pub ")
@@ -393,6 +416,10 @@ mod tests {
                 );
             }
         }
+
+        let job_form_state = include_str!("app/features/jobs/form_state.rs");
+        assert!(!job_form_state.contains("pub(in crate::app)"));
+        assert!(!job_form_state.contains("pub(crate)"));
     }
 
     #[test]
@@ -442,12 +469,12 @@ mod tests {
 
     #[test]
     fn optional_overlay_sessions_apply_compiled_projection_before_loading() {
-        let annotations = include_str!("app/application/session/annotations.rs");
+        let annotations = include_str!("app/application/session/annotation_mutation_controller.rs");
         assert!(annotations.contains("OverlayCapability::Annotations"));
         assert!(annotations.contains("OverlayCapability::Landmarks"));
         assert!(annotations.contains("layers.retain"));
 
-        let measurements = include_str!("app/application/session/measurements.rs");
+        let measurements = include_str!("app/application/session/feature_manifest_controller.rs");
         for capability in ["Labels", "Measurements", "Tracking"] {
             assert!(
                 measurements.contains(&format!("OverlayCapability::{capability}")),
@@ -505,15 +532,21 @@ mod tests {
             .contains("ui-ribbon-labels = [\"ui-label-identities\", \"ui-overlay-labels\"]"));
         assert!(manifest.contains("ui-overlay-labels = [\"ui-label-edit\"]"));
 
+        let session = include_str!("app/application/session/mod.rs");
+        assert!(session.contains(
+            "#[cfg(feature = \"ui-page-analysis\")]\npub(in crate::app) mod analysis_inspector_controller;"
+        ));
+        assert!(session.contains(
+            "#[cfg(feature = \"ui-page-plates\")]\npub(in crate::app) mod plate_statistics_controller;"
+        ));
+
         let analysis = include_str!("app/features/analysis/mod.rs");
-        assert!(analysis
-            .contains("#[cfg(feature = \"ui-page-analysis\")]\npub(in crate::app) mod session;"));
-        assert!(analysis.contains("#[cfg(not(feature = \"ui-page-analysis\"))]\npub(in crate::app) mod session_unavailable;"));
+        assert!(!analysis.contains("session"));
+        assert!(!analysis.contains("unavailable"));
 
         let plates = include_str!("app/features/plates/mod.rs");
-        assert!(plates
-            .contains("#[cfg(feature = \"ui-page-plates\")]\npub(in crate::app) mod session;"));
-        assert!(plates.contains("#[cfg(not(feature = \"ui-page-plates\"))]\npub(in crate::app) mod session_unavailable;"));
+        assert!(!plates.contains("session"));
+        assert!(!plates.contains("unavailable"));
 
         let annotations = include_str!("app/features/annotations/mod.rs");
         assert!(annotations.contains(
@@ -531,11 +564,16 @@ mod tests {
         ));
 
         let tracking = include_str!("app/features/tracking/mod.rs");
-        assert!(tracking.contains("pub(in crate::app) mod controller;"));
-        assert!(tracking.contains("mod controller_unavailable;"));
+        assert!(tracking.contains("pub(in crate::app) mod view;"));
+        assert!(!tracking.contains("controller"));
+        assert!(!tracking.contains("unavailable"));
+        assert!(session.contains(
+            "#[cfg(feature = \"ui-pane-tracking\")]\npub(in crate::app) mod tracking_panel_controller;"
+        ));
 
-        let services = include_str!("app/services/mod.rs");
-        assert!(services.contains("pub(in crate::app) mod layer_loader;"));
+        assert!(session.contains("mod layer_loader;"));
+        let layer_loader = include_str!("app/application/session/layer_loader.rs");
+        assert!(layer_loader.contains("fn refresh_layers"));
         assert!(!sam.contains("fn refresh_layers"));
     }
 

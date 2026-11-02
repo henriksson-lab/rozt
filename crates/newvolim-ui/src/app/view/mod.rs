@@ -3,7 +3,6 @@
 //! Views are adapters over services and capability metadata, never independent state owners.
 
 pub(in crate::app) mod app_component;
-pub(in crate::app) mod browser_geometry;
 pub(in crate::app) mod catalog_components;
 pub(in crate::app) mod channel_components;
 pub(in crate::app) mod input_policy;
