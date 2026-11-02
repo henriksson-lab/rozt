@@ -12,9 +12,10 @@ use newvolim_protocol::SourceChunkValues;
 use newvolim_scene::authoring::Annotation;
 use wasm_bindgen::prelude::*;
 
+use super::input_policy::implicitly_inspects_lineage;
 use super::raw_plane_annotations::{
-    annotation_z_fade, closest_annotation_edge, implicitly_inspects_lineage,
-    is_rectangle_annotation, move_annotation_drag, selected_handle,
+    annotation_z_fade, closest_annotation_edge, is_rectangle_annotation, move_annotation_drag,
+    selected_handle,
 };
 
 #[wasm_bindgen]

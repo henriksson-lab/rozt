@@ -1,6 +1,4 @@
 use super::raw_plane_components::{AnnotationDrag, AnnotationHandle};
-use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
-use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_scene::authoring::{Annotation, Geometry};
 
 pub(in crate::app) fn annotation_z_fade(item: &Annotation, z: i32, slab: f64) -> f64 {
@@ -17,22 +15,6 @@ pub(in crate::app) fn annotation_z_fade(item: &Annotation, z: i32, slab: f64) ->
     } else {
         1.0
     }
-}
-
-/// The lineage layout treats the normal Pan tool as a click-or-pan gesture: a stationary click
-/// inspects the cell beneath it, while crossing the existing drag threshold pans the XY view.
-/// Explicit drawing/editing tools keep ownership of their clicks, and Space remains an
-/// unconditional temporary pan modifier.
-pub(in crate::app) fn implicitly_inspects_lineage(
-    preset: PanePreset,
-    plane: Plane,
-    tool: AnnotationTool,
-    temporary_pan: bool,
-) -> bool {
-    preset == PanePreset::TwoDLineage
-        && plane == Plane::Xy
-        && tool == AnnotationTool::Pan
-        && !temporary_pan
 }
 
 pub(in crate::app) fn selected_handle(
