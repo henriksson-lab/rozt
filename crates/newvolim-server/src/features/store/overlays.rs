@@ -19,10 +19,15 @@ use crate::features::{
 };
 
 use super::{
-    labels::{identity::LabelIdentityResolver, LabelFeatures},
-    read_context::FeatureReadContext,
+    catalog::FeatureCatalog,
+    labels::{
+        identity::LabelIdentityResolver, identity_segment_maps::IdentitySegmentMaps,
+        state::LabelFeatureStore, LabelFeatures,
+    },
+    query_store::ObjectQueryStore,
     tracking::TrackingFeatures,
 };
+use crate::features::review::ReviewFeatures;
 
 /// Stable only for this server process, exactly matching the lifetime of Palace's GPU caches.
 /// Zero remains reserved for masks decoded from an external wire payload without cache identity.
@@ -30,15 +35,38 @@ static NEXT_MASK_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// Builds cacheable 3D object, trail, and categorical-label overlay resources.
 ///
-/// The service borrows no request/session state. Its cloned context shares the authoritative
-/// discovery, identity, review, label-array, and marker caches owned by [`super::FeatureStore`].
+/// The service borrows no request/session state. Its explicit collaborators share the
+/// authoritative discovery, identity, review, label-array, and marker caches owned by
+/// [`super::FeatureStore`].
 pub(crate) struct OverlayFeatures {
-    context: FeatureReadContext,
+    catalog: FeatureCatalog,
+    labels: LabelFeatures,
+    label_store: LabelFeatureStore,
+    identity_maps: IdentitySegmentMaps,
+    reviews: ReviewFeatures,
+    queries: ObjectQueryStore,
+    tracking: TrackingFeatures,
 }
 
 impl OverlayFeatures {
-    pub(super) fn new(context: FeatureReadContext) -> Self {
-        Self { context }
+    pub(super) fn new(
+        catalog: FeatureCatalog,
+        labels: LabelFeatures,
+        label_store: LabelFeatureStore,
+        identity_maps: IdentitySegmentMaps,
+        reviews: ReviewFeatures,
+        queries: ObjectQueryStore,
+        tracking: TrackingFeatures,
+    ) -> Self {
+        Self {
+            catalog,
+            labels,
+            label_store,
+            identity_maps,
+            reviews,
+            queries,
+            tracking,
+        }
     }
 
     fn table<'a>(data: &'a DatasetFeatures, name: &str) -> Result<&'a ObjectTable, String> {
@@ -88,7 +116,7 @@ impl OverlayFeatures {
         if selected_labels.len() > 4 {
             return Err("at most four bounded categorical label previews per source".into());
         }
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         // Everything the set depends on: the discovered tables (a rediscovery replaces the
         // Arc), each table's review revision, the requests, spacing and budget.
         let mut key = format!(
@@ -100,13 +128,9 @@ impl OverlayFeatures {
         );
         for request in requests {
             let table = Self::table(&data, &request.name)?;
-            key.push_str(&format!(
-                "|{}",
-                self.context.reviews.review(root, table)?.revision
-            ));
+            key.push_str(&format!("|{}", self.reviews.review(root, table)?.revision));
         }
         if let Some((cached_key, set)) = self
-            .context
             .queries
             .markers
             .lock()
@@ -127,8 +151,7 @@ impl OverlayFeatures {
         set.segments.append(&mut objects.segments);
         set.masks.append(&mut objects.masks);
         let set = Arc::new(overlay_loader::load_marker_payloads(set)?);
-        self.context
-            .queries
+        self.queries
             .markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
@@ -155,7 +178,7 @@ impl OverlayFeatures {
             .find(|label| label.name == request.name)
             .ok_or_else(|| format!("unknown label layer {}", request.name))?;
         let resolver = LabelIdentityResolver {
-            segment_maps: self.context.identity_maps.clone(),
+            segment_maps: self.identity_maps.clone(),
             root,
             data,
             label,
@@ -258,14 +281,15 @@ impl OverlayFeatures {
         let mut occupied_min_xyz = shape;
         let mut occupied_max_xyz = [0_u32; 3];
         for z in 0..shape[2] {
-            let (mut ids, width, height) = LabelFeatures::new(self.context.clone())
+            let (mut ids, width, height) = self
+                .labels
                 .read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
             if width != shape[0] || height != shape[1] || ids.len() != plane_len {
                 return Err("selected label plane has an unexpected shape".into());
             }
             if label.segment_map.is_none() && label.region_graph.is_none() {
-                self.context.labels.dense_edits.apply_plane(
-                    self.context.state_dataset_dir(root),
+                self.label_store.dense_edits.apply_plane(
+                    self.catalog.state_dataset_dir(root),
                     label,
                     OrthogonalPlane::Xy,
                     level,
@@ -384,7 +408,7 @@ impl OverlayFeatures {
         let mut selections = Vec::with_capacity(requests.len());
         for request in requests {
             let table = Self::table(data, &request.name)?;
-            let mut rows = self.context.reviews.matching_rows(
+            let mut rows = self.reviews.matching_rows(
                 root,
                 table,
                 request.bounds,
@@ -526,7 +550,7 @@ impl OverlayFeatures {
         spacing_xyz: [f64; 3],
         set: &mut MarkerSet,
     ) -> Result<(), String> {
-        let response = TrackingFeatures::new(self.context.clone()).tracking_trails(
+        let response = self.tracking.tracking_trails(
             root,
             &request.name,
             t,

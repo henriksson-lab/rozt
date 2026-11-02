@@ -15,7 +15,8 @@ use newvolim_protocol::{
 };
 use ngff_label_map::{ScopedId, TrackingIdentityState};
 
-use super::{labels::LabelFeatures, read_context::FeatureReadContext};
+use self::state::TrackingFeatureStore;
+use super::{catalog::FeatureCatalog, labels::LabelFeatures, query_store::ObjectQueryStore};
 use crate::features::{
     model::{ColumnValues, DatasetFeatures, ObjectTable},
     operations::{decimation_key, decimation_threshold, logical_review_flags, splitmix64},
@@ -25,16 +26,38 @@ use crate::features::{
 pub(super) mod state;
 
 pub(crate) struct TrackingFeatures {
-    context: FeatureReadContext,
+    catalog: FeatureCatalog,
+    labels: LabelFeatures,
+    reviews: ReviewFeatures,
+    queries: ObjectQueryStore,
+    tracking: TrackingFeatureStore,
 }
 
 impl TrackingFeatures {
-    pub(super) fn new(context: FeatureReadContext) -> Self {
-        Self { context }
+    pub(super) fn new(
+        catalog: FeatureCatalog,
+        labels: LabelFeatures,
+        reviews: ReviewFeatures,
+        queries: ObjectQueryStore,
+        tracking: TrackingFeatureStore,
+    ) -> Self {
+        Self {
+            catalog,
+            labels,
+            reviews,
+            queries,
+            tracking,
+        }
+    }
+
+    fn invalidate_dataset(&self, root: &Path) -> Result<(), String> {
+        self.catalog.invalidate_dataset(root)?;
+        self.queries.invalidate_dataset(root)?;
+        self.reviews.invalidate_dataset(root)
     }
 
     fn identity_path(&self, root: &Path, name: &str) -> PathBuf {
-        self.context
+        self.catalog
             .state_dataset_dir(root)
             .map(|state| {
                 state
@@ -105,7 +128,7 @@ impl TrackingFeatures {
         request: TrackingEditRequest,
     ) -> Result<TrackingEditResponse, String> {
         validate_feature_name(name)?;
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let set = data
             .tracking
             .iter()
@@ -159,7 +182,7 @@ impl TrackingFeatures {
         log.write_all(b"\n").map_err(|error| error.to_string())?;
         log.sync_all().map_err(|error| error.to_string())?;
         drop(data);
-        self.context.invalidate_dataset(root)?;
+        self.invalidate_dataset(root)?;
         Ok(TrackingEditResponse {
             revision: state.revision,
             edit,
@@ -200,16 +223,15 @@ impl TrackingFeatures {
         include_values: bool,
         time: Option<u32>,
     ) -> Result<ObjectQueryResult, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let table = data
             .objects
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown object table")?;
-        let review = self.context.reviews.review(root, table)?;
+        let review = self.reviews.review(root, table)?;
         let mut matches =
-            self.context
-                .reviews
+            self.reviews
                 .matching_rows(root, table, bounds, toggled_only, gate, time)?;
         let total = matches.len();
         // Above `max`, show the same deterministic, unbiased subset the 3D view uses instead of
@@ -263,7 +285,7 @@ impl TrackingFeatures {
         ),
         String,
     > {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let index = data
             .objects
             .iter()
@@ -340,7 +362,7 @@ impl TrackingFeatures {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        self.context
+        self.catalog
             .state_dataset_dir(root)
             .unwrap_or_else(|| root.join(".rozt-state"))
             .join("lineage-annotations")
@@ -354,7 +376,6 @@ impl TrackingFeatures {
     ) -> Result<LineageAnnotationSnapshot, String> {
         let key = (root.to_owned(), name.to_owned());
         let mut cache = self
-            .context
             .tracking
             .lineage_annotations
             .lock()
@@ -441,7 +462,6 @@ impl TrackingFeatures {
         let (_, _, tracking) = self.tracked(root, name)?;
         let key = (root.to_owned(), name.to_owned());
         let mut cache = self
-            .context
             .tracking
             .lineage_annotations
             .lock()
@@ -729,7 +749,6 @@ impl TrackingFeatures {
                 .collect(),
             // Every track with a detection in view anywhere in the window.
             None if any_time => self
-                .context
                 .reviews
                 .matching_rows(root, table, bounds, false, None, None)?
                 .into_iter()
@@ -737,7 +756,6 @@ impl TrackingFeatures {
                 .filter_map(|row| set.track_of(row))
                 .collect(),
             None => self
-                .context
                 .reviews
                 .matching_rows(root, table, bounds, false, None, Some(t))?
                 .into_iter()
@@ -906,7 +924,6 @@ impl TrackingFeatures {
         let table = &data.objects[index];
         let values = ReviewFeatures::numeric_column(table, column)?;
         let tracks: BTreeSet<u64> = self
-            .context
             .reviews
             .matching_rows(root, table, bounds, false, gate, Some(t))?
             .into_iter()
@@ -954,7 +971,7 @@ impl TrackingFeatures {
         name: &str,
         row: usize,
     ) -> Result<serde_json::Value, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let table = data
             .objects
             .iter()
@@ -964,7 +981,7 @@ impl TrackingFeatures {
             .positions
             .get(row)
             .ok_or("object row is outside the table")?;
-        let review = self.context.reviews.review(root, table)?;
+        let review = self.reviews.review(root, table)?;
         let id = table.ids.as_ref().and_then(|ids| ids.get(row)).copied();
         let (toggled, deleted) = logical_review_flags(table, &review, row);
         let mut columns = serde_json::Map::new();
@@ -992,7 +1009,7 @@ impl TrackingFeatures {
         name: &str,
         id: u64,
     ) -> Result<serde_json::Value, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let table = ReviewFeatures::table(&data, name)?;
         let row = table
             .rows_by_id
@@ -1008,7 +1025,7 @@ impl TrackingFeatures {
         label_name: &str,
         object_name: &str,
     ) -> Result<Vec<RegionCount>, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -1043,7 +1060,8 @@ impl TrackingFeatures {
                 let y0 = key.1 * EDGE;
                 let w = EDGE.min(shape[0] - x0);
                 let h = EDGE.min(shape[1] - y0);
-                let (ids, _, _) = LabelFeatures::new(self.context.clone())
+                let (ids, _, _) = self
+                    .labels
                     .read_label_region(label, 0, x0, y0, w, h, z, 0)?;
                 entry.insert((ids, w));
             }

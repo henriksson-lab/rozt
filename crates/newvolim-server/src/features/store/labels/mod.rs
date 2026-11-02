@@ -14,7 +14,8 @@ use newvolim_protocol::{LabelInspection, OrthogonalPlane};
 use ngff_label_map::RelationKind;
 use ngff_label_map::{DomainId, EntityKey, IdScope, IdentityResolver, ScopedId};
 
-use super::read_context::FeatureReadContext;
+use self::{identity_segment_maps::IdentitySegmentMaps, state::LabelFeatureStore};
+use super::catalog::FeatureCatalog;
 #[cfg(test)]
 use crate::features::discovery::hashed_domain_color;
 use crate::features::discovery::{
@@ -131,13 +132,31 @@ fn render_staged_label_plane_tile(
     Ok(palace_png::encode_rgba(&frame))
 }
 
+#[derive(Clone)]
 pub(crate) struct LabelFeatures {
-    context: FeatureReadContext,
+    catalog: FeatureCatalog,
+    labels: LabelFeatureStore,
+    identity_maps: IdentitySegmentMaps,
+    /// Needed only by the legacy PNG-rendering regression helpers. Production label tiles
+    /// carry raw identities to the browser and do not depend on review state.
+    #[cfg(test)]
+    reviews: ReviewFeatures,
 }
 
 impl LabelFeatures {
-    pub(super) fn new(context: FeatureReadContext) -> Self {
-        Self { context }
+    pub(super) fn new(
+        catalog: FeatureCatalog,
+        labels: LabelFeatureStore,
+        identity_maps: IdentitySegmentMaps,
+        #[cfg(test)] reviews: ReviewFeatures,
+    ) -> Self {
+        Self {
+            catalog,
+            labels,
+            identity_maps,
+            #[cfg(test)]
+            reviews,
+        }
     }
 
     /// Refuse a tile URL whose identity generation no longer names the current relation state.
@@ -153,14 +172,14 @@ impl LabelFeatures {
         let Some(supplied) = supplied else {
             return Ok(());
         };
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let label = data
             .labels
             .iter()
             .find(|label| label.name == name)
             .ok_or_else(|| format!("unknown label layer {name}"))?;
         let resolver = LabelIdentityResolver {
-            segment_maps: self.context.identity_maps.clone(),
+            segment_maps: self.identity_maps.clone(),
             root,
             data: &data,
             label,
@@ -332,7 +351,7 @@ impl LabelFeatures {
         t: u32,
         color_domain: Option<&DomainId>,
     ) -> Result<newvolim_protocol::BinaryLabelTile, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -366,8 +385,8 @@ impl LabelFeatures {
             t,
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.context.labels.dense_edits.apply_plane(
-                self.context.state_dataset_dir(root),
+            self.labels.dense_edits.apply_plane(
+                self.catalog.state_dataset_dir(root),
                 label,
                 plane,
                 level,
@@ -379,7 +398,7 @@ impl LabelFeatures {
             )?;
         }
         let resolver = LabelIdentityResolver {
-            segment_maps: self.context.identity_maps.clone(),
+            segment_maps: self.identity_maps.clone(),
             root,
             data: &data,
             label,
@@ -429,14 +448,14 @@ impl LabelFeatures {
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
         color_domain: Option<&DomainId>,
     ) -> Result<palace_png::RgbaFrame, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let label = data
             .labels
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
         let identity_resolver = LabelIdentityResolver {
-            segment_maps: self.context.identity_maps.clone(),
+            segment_maps: self.identity_maps.clone(),
             root,
             data: &data,
             label,
@@ -494,8 +513,8 @@ impl LabelFeatures {
             t,
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.context.labels.dense_edits.apply_plane(
-                self.context.state_dataset_dir(root),
+            self.labels.dense_edits.apply_plane(
+                self.catalog.state_dataset_dir(root),
                 label,
                 plane,
                 level,
@@ -520,11 +539,9 @@ impl LabelFeatures {
                 == RelationKind::Partition
             && label.scoped_relations.is_empty();
         if is_legacy_partition {
-            self.context
-                .identity_maps
-                .with_segment_map(root, label, |map| {
-                    ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
-                })?;
+            self.identity_maps.with_segment_map(root, label, |map| {
+                ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
+            })?;
         } else if stored_domain != display_domain {
             let mut displayed = HashMap::<u64, u64>::new();
             for id in &mut ids {
@@ -568,14 +585,14 @@ impl LabelFeatures {
             .map(
                 |(name, toggled_only, gate, highlight_gate)| -> Result<_, String> {
                     if let Some(label_name) = name.strip_prefix("@label:") {
-                        let review = self.context.reviews.load_sparse_review(
+                        let review = self.reviews.load_sparse_review(
                             root,
                             &ReviewFeatures::label_review_name(label_name),
                         )?;
                         return Ok(LabelReviewFilter::Labels(review, toggled_only));
                     }
                     let table = ReviewFeatures::table(&data, name)?;
-                    let review = self.context.reviews.review(root, table)?;
+                    let review = self.reviews.review(root, table)?;
                     let gate = gate
                         .map(|gate| ReviewFeatures::gate_mask(table, gate))
                         .transpose()?;
@@ -815,7 +832,7 @@ impl LabelFeatures {
         z: u32,
         t: u32,
     ) -> Result<LabelInspection, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -823,8 +840,8 @@ impl LabelFeatures {
             .ok_or("unknown label layer")?;
         let (values, _, _) = self.read_label_region(label, 0, x, y, 1, 1, z, t)?;
         let fragment = if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.context.labels.dense_edits.value(
-                self.context.state_dataset_dir(root),
+            self.labels.dense_edits.value(
+                self.catalog.state_dataset_dir(root),
                 label,
                 t,
                 [x, y, z],
@@ -834,7 +851,7 @@ impl LabelFeatures {
             values[0]
         };
         let resolver = LabelIdentityResolver {
-            segment_maps: self.context.identity_maps.clone(),
+            segment_maps: self.identity_maps.clone(),
             root,
             data: &data,
             label,
@@ -861,10 +878,9 @@ impl LabelFeatures {
             .as_ref()
             .map_or(0, |entity| entity.id.local_id);
         let atlas = label.properties.get(&id).or_else(|| data.atlas.get(&id));
-        let segment_map_revision =
-            self.context
-                .identity_maps
-                .with_segment_map(root, label, |map| map.revision())?;
+        let segment_map_revision = self
+            .identity_maps
+            .with_segment_map(root, label, |map| map.revision())?;
         let mut related_entities = BTreeMap::new();
         if let Some(display) = display_entity.clone() {
             for (domain, description) in &metadata.domains {
@@ -905,7 +921,6 @@ impl LabelFeatures {
         let path = label.paths[level].clone();
         let key = (label.root.clone(), path.clone());
         if let Some(array) = self
-            .context
             .labels
             .arrays
             .lock()
@@ -919,7 +934,6 @@ impl LabelFeatures {
             reader: LocalArrayReader::open(&label.root, &path)?,
         });
         let mut arrays = self
-            .context
             .labels
             .arrays
             .lock()

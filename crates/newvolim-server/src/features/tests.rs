@@ -74,7 +74,6 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let proofreading = include_str!("store/labels/proofreading_context.rs");
     let segment_map_service = include_str!("store/labels/segment_map.rs");
     let dense_edits = include_str!("dense_label_edits.rs");
-    let read_context = include_str!("store/read_context.rs");
     let label_service = include_str!("store/labels/mod.rs");
     let tracking_service = include_str!("store/tracking/mod.rs");
     let feature_store = include_str!("store.rs");
@@ -105,11 +104,7 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!segment_map_service.contains("self.store"));
     assert!(!segment_map_service.contains("mod tests"));
     assert!(!dense_edits.contains("FeatureStore"));
-    assert!(read_context.contains("catalog: FeatureCatalog"));
-    assert!(read_context.contains("labels: LabelFeatureStore"));
-    assert!(read_context.contains("queries: ObjectQueryStore"));
-    assert!(read_context.contains("tracking: TrackingFeatureStore"));
-    assert!(!read_context.contains("FeatureStore"));
+    assert!(!feature_store.contains("FeatureReadContext"));
     assert!(!label_service.contains("FeatureStore"));
     assert!(!tracking_service.contains("FeatureStore"));
     assert!(!label_service.contains("self.store"));

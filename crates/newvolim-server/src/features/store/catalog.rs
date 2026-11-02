@@ -30,6 +30,13 @@ impl Default for FeatureCatalog {
 }
 
 impl FeatureCatalog {
+    pub(in crate::features) fn with_state_root(state_root: Option<PathBuf>) -> Self {
+        Self {
+            state_root: state_root.map(Arc::new),
+            ..Self::default()
+        }
+    }
+
     pub(in crate::features) fn has_state_root(&self) -> bool {
         self.state_root.is_some()
     }

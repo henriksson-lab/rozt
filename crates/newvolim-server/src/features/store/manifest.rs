@@ -5,23 +5,30 @@ use ngff_label_map::IdentityResolver;
 
 use crate::features::{model::MeasurementTable, segmentation_summary::segmentation_summaries};
 
-use super::{labels::identity::LabelIdentityResolver, read_context::FeatureReadContext};
+use super::{
+    catalog::FeatureCatalog, labels::identity::LabelIdentityResolver,
+    labels::identity_segment_maps::IdentitySegmentMaps,
+};
 
 /// Read-only discovery projection used by API routes, jobs, and movie revision hashing.
 ///
 /// This service shares the catalog and identity-map caches with the other feature capabilities;
 /// it does not own or duplicate discovery state.
 pub(crate) struct FeatureManifestReader {
-    context: FeatureReadContext,
+    catalog: FeatureCatalog,
+    identity_maps: IdentitySegmentMaps,
 }
 
 impl FeatureManifestReader {
-    pub(super) fn new(context: FeatureReadContext) -> Self {
-        Self { context }
+    pub(super) fn new(catalog: FeatureCatalog, identity_maps: IdentitySegmentMaps) -> Self {
+        Self {
+            catalog,
+            identity_maps,
+        }
     }
 
     pub(crate) fn read(&self, root: &Path) -> Result<FeatureManifest, String> {
-        let data = self.context.dataset(root)?;
+        let data = self.catalog.dataset(root)?;
         let content_revision =
             crate::scientific_session_registry::get_or_default().revision_for("", root)?;
         let segmentations = segmentation_summaries(root, &data);
@@ -30,7 +37,7 @@ impl FeatureManifestReader {
             .iter()
             .map(|label| {
                 let resolver = LabelIdentityResolver {
-                    segment_maps: self.context.identity_maps.clone(),
+                    segment_maps: self.identity_maps.clone(),
                     root,
                     data: &data,
                     label,

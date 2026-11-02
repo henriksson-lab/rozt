@@ -1,6 +1,6 @@
 use super::review::ReviewFeatures;
 use super::trash::SegmentationTrash;
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Clone)]
 pub(crate) struct FeatureStore {
@@ -14,18 +14,7 @@ pub(crate) struct FeatureStore {
 
 impl Default for FeatureStore {
     fn default() -> Self {
-        let catalog = FeatureCatalog::default();
-        let queries = ObjectQueryStore::with_marker_capacity(8);
-        let review_gates = review_gate_store::ReviewGateStore::default();
-        let reviews = ReviewFeatures::new(catalog.clone(), review_gates);
-        Self {
-            trash: SegmentationTrash::new(catalog.clone(), queries.clone(), reviews.clone()),
-            review_service: reviews,
-            catalog,
-            labels: LabelFeatureStore::default(),
-            tracking: TrackingFeatureStore::default(),
-            queries,
-        }
+        Self::compose(FeatureCatalog::default())
     }
 }
 
@@ -46,9 +35,6 @@ use manifest::FeatureManifestReader;
 mod query_store;
 pub(super) use query_store::ObjectQueryStore;
 
-mod read_context;
-use read_context::FeatureReadContext;
-
 mod review_gate_store;
 pub(super) use review_gate_store::ReviewGateStore;
 
@@ -62,14 +48,17 @@ mod overlays;
 use overlays::OverlayFeatures;
 
 impl FeatureStore {
-    fn read_context(&self) -> FeatureReadContext {
-        FeatureReadContext {
-            catalog: self.catalog.clone(),
-            labels: self.labels.clone(),
-            identity_maps: self.identity_segment_maps(),
-            reviews: self.review_service.clone(),
-            queries: self.queries.clone(),
-            tracking: self.tracking.clone(),
+    fn compose(catalog: FeatureCatalog) -> Self {
+        let queries = ObjectQueryStore::with_marker_capacity(8);
+        let review_gates = review_gate_store::ReviewGateStore::default();
+        let reviews = ReviewFeatures::new(catalog.clone(), review_gates);
+        Self {
+            trash: SegmentationTrash::new(catalog.clone(), queries.clone(), reviews.clone()),
+            review_service: reviews,
+            catalog,
+            labels: LabelFeatureStore::default(),
+            tracking: TrackingFeatureStore::default(),
+            queries,
         }
     }
 
@@ -81,19 +70,39 @@ impl FeatureStore {
     }
 
     pub(crate) fn labels(&self) -> LabelFeatures {
-        LabelFeatures::new(self.read_context())
+        LabelFeatures::new(
+            self.catalog.clone(),
+            self.labels.clone(),
+            self.identity_segment_maps(),
+            #[cfg(test)]
+            self.review_service.clone(),
+        )
     }
 
     pub(crate) fn tracking(&self) -> TrackingFeatures {
-        TrackingFeatures::new(self.read_context())
+        TrackingFeatures::new(
+            self.catalog.clone(),
+            self.labels(),
+            self.review_service.clone(),
+            self.queries.clone(),
+            self.tracking.clone(),
+        )
     }
 
     pub(crate) fn manifests(&self) -> FeatureManifestReader {
-        FeatureManifestReader::new(self.read_context())
+        FeatureManifestReader::new(self.catalog.clone(), self.identity_segment_maps())
     }
 
     pub(crate) fn overlays(&self) -> OverlayFeatures {
-        OverlayFeatures::new(self.read_context())
+        OverlayFeatures::new(
+            self.catalog.clone(),
+            self.labels(),
+            self.labels.clone(),
+            self.identity_segment_maps(),
+            self.review_service.clone(),
+            self.queries.clone(),
+            self.tracking(),
+        )
     }
 
     pub(crate) fn reviews(&self) -> ReviewFeatures {
@@ -162,17 +171,6 @@ impl FeatureStore {
     }
 
     pub fn with_state_root(state_root: Option<PathBuf>) -> Self {
-        let mut store = Self::default();
-        store.catalog.state_root = state_root.map(Arc::new);
-        store.review_service = ReviewFeatures::new(
-            store.catalog.clone(),
-            review_gate_store::ReviewGateStore::default(),
-        );
-        store.trash = SegmentationTrash::new(
-            store.catalog.clone(),
-            store.queries.clone(),
-            store.review_service.clone(),
-        );
-        store
+        Self::compose(FeatureCatalog::with_state_root(state_root))
     }
 }
