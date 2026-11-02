@@ -189,7 +189,7 @@ fn save_lineage_annotation(
     error: RwSignal<Option<String>>,
     change: LineageAnnotationOperation,
 ) {
-    let Some(identity) = session.workspace_request_identity() else {
+    let Some(identity) = session.workspace_requests.identity() else {
         error.set(Some(
             "The dataset tab closed before the lineage edit started".into(),
         ));
@@ -233,7 +233,7 @@ fn save_lineage_annotation(
         if accepts_lineage_completion(generation.get_value(), request_generation) {
             saving.set(false);
         }
-        if !session.accepts_workspace_request(&identity)
+        if !session.workspace_requests.accepts(&identity)
             || source.get_untracked().as_ref() != Some(&expected_source)
             || !accepts_lineage_completion(generation.get_value(), request_generation)
         {
@@ -245,14 +245,14 @@ fn save_lineage_annotation(
                 // A second browser may have advanced the revision. Refresh immediately so the
                 // next edit is based on visible current state rather than repeatedly conflicting.
                 if let Ok(snapshot) = get_route(&target).await {
-                    if session.accepts_workspace_request(&identity)
+                    if session.workspace_requests.accepts(&identity)
                         && source.get_untracked().as_ref() == Some(&expected_source)
                         && accepts_lineage_completion(generation.get_value(), request_generation)
                     {
                         annotations.set(snapshot);
                     }
                 }
-                if session.accepts_workspace_request(&identity)
+                if session.workspace_requests.accepts(&identity)
                     && source.get_untracked().as_ref() == Some(&expected_source)
                     && accepts_lineage_completion(generation.get_value(), request_generation)
                 {
@@ -361,7 +361,7 @@ pub fn LineagePanel() -> impl IntoView {
             annotation_loading.set(false);
             return;
         };
-        let Some(identity) = session.workspace_request_identity() else {
+        let Some(identity) = session.workspace_requests.identity() else {
             annotation_loading.set(false);
             return;
         };
@@ -376,7 +376,7 @@ pub fn LineagePanel() -> impl IntoView {
         };
         spawn_local(async move {
             let result = get_route(&target).await;
-            if !session.accepts_workspace_request(&identity) {
+            if !session.workspace_requests.accepts(&identity) {
                 return;
             }
             match result {
@@ -440,7 +440,7 @@ pub fn LineagePanel() -> impl IntoView {
         let (Some((dataset, objects)), Some(lineage)) = (source, lineage) else {
             return;
         };
-        let Some(identity) = session.workspace_request_identity() else {
+        let Some(identity) = session.workspace_requests.identity() else {
             return;
         };
         if columns.is_empty() {
@@ -465,7 +465,7 @@ pub fn LineagePanel() -> impl IntoView {
                 }
                 Err(error) => Err(error.into()),
             };
-            if !session.accepts_workspace_request(&identity)
+            if !session.workspace_requests.accepts(&identity)
                 || generation.load(std::sync::atomic::Ordering::Relaxed) != request
             {
                 return;
@@ -504,7 +504,7 @@ pub fn LineagePanel() -> impl IntoView {
             loading.set(false);
             return;
         };
-        let Some(identity) = session.workspace_request_identity() else {
+        let Some(identity) = session.workspace_requests.identity() else {
             loading.set(false);
             return;
         };
@@ -524,7 +524,7 @@ pub fn LineagePanel() -> impl IntoView {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            if !session.accepts_workspace_request(&identity)
+            if !session.workspace_requests.accepts(&identity)
                 || generation.load(std::sync::atomic::Ordering::Relaxed) != request
             {
                 return;

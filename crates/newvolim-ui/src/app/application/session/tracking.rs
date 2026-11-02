@@ -61,7 +61,7 @@ impl Session {
     }
 
     pub(in crate::app) fn select_track_by_detection(self, objects: String, id: u64) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let target = match api::tracking_resolve_target(
@@ -75,11 +75,11 @@ impl Session {
         };
         spawn_local(async move {
             match get_route(&target).await {
-                Ok(resolved) if self.accepts_workspace_request(&identity) => {
+                Ok(resolved) if self.workspace_requests.accepts(&identity) => {
                     self.select_track(objects, resolved.track_id)
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("track lookup: {message}"))
                 }
                 Err(_) => {}
@@ -103,7 +103,7 @@ impl Session {
                 detail: None,
                 scope,
             }));
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let features = self.resources.features();
@@ -129,20 +129,20 @@ impl Session {
         };
         spawn_local(async move {
             match get_route(&detail_target).await {
-                Ok(detail) if self.accepts_workspace_request(&identity) => {
+                Ok(detail) if self.workspace_requests.accepts(&identity) => {
                     self.commit_tracking_transition(FeatureDomainCommand::TrackDetailLoaded {
                         track_id: track,
                         detail,
                     });
                 }
                 Ok(_) => return,
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("track {track}: {message}"))
                 }
                 Err(_) => return,
             }
             if let Ok(lineage) = get_route(&lineage_target).await {
-                if !self.accepts_workspace_request(&identity)
+                if !self.workspace_requests.accepts(&identity)
                     || !features
                         .selected_track()
                         .get_untracked()
@@ -285,7 +285,7 @@ impl Session {
                 .apply(crate::app::MeasurementCommand::Gate(
                     crate::app::GateTransition::FrameAdvanced(t),
                 ));
-            self.request_gate_plot();
+            self.gates.request_plot();
         }
     }
 
@@ -334,7 +334,7 @@ impl Session {
         let objects = selection.objects.clone();
         self.select_track(objects.clone(), target);
         // Jump to where the new track begins (down) or ends (up).
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let request_target = match api::tracking_track_target(
@@ -348,7 +348,7 @@ impl Session {
         };
         spawn_local(async move {
             if let Ok(detail) = get_route(&request_target).await {
-                if !self.accepts_workspace_request(&identity) {
+                if !self.workspace_requests.accepts(&identity) {
                     return;
                 }
                 let point = if down {
@@ -503,7 +503,7 @@ impl Session {
     /// Trails of every tracking result for `plane`'s viewport `bounds` (XYZ voxel
     /// ranges, the cut axis a slab around the slice) at the current timepoint.
     pub(in crate::app) fn load_trails(self, plane: Plane, bounds: [f64; 6]) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let features = self.resources.features();
@@ -566,7 +566,7 @@ impl Session {
                     }
                 }
             }
-            if self.accepts_workspace_request(&identity)
+            if self.workspace_requests.accepts(&identity)
                 && *features.trail_generation().get(plane) == generation
             {
                 features.dispatch_domain(FeatureDomainCommand::LoadTrailPlane {
@@ -580,7 +580,7 @@ impl Session {
 
     /// The time series the panel shows, for its mode and column.
     pub(in crate::app) fn load_series(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let features = self.resources.features();
@@ -699,7 +699,7 @@ impl Session {
                     .await
                     .map(|lines: Vec<TrackSeries>| (lines, None)),
             };
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             features.dispatch_domain(FeatureDomainCommand::CompleteSeries {
@@ -716,7 +716,7 @@ impl Session {
         id: u64,
         operation: ReviewOperation,
     ) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let resolve = match api::tracking_resolve_target(
@@ -730,12 +730,12 @@ impl Session {
         };
         spawn_local(async move {
             let Ok(resolved) = get_route(&resolve).await else {
-                if self.accepts_workspace_request(&identity) {
+                if self.workspace_requests.accepts(&identity) {
                     self.fail("track lookup failed");
                 }
                 return;
             };
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             let target = match api::tracking_track_target(
@@ -751,12 +751,12 @@ impl Session {
                 }
             };
             match get_route(&target).await {
-                Ok(detail) if self.accepts_workspace_request(&identity) => {
+                Ok(detail) if self.workspace_requests.accepts(&identity) => {
                     let ids = detail.detections.iter().filter_map(|d| d.id).collect();
                     self.mutate_object_review(objects, ids, operation);
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("track {}: {message}", resolved.track_id))
                 }
                 Err(_) => {}
@@ -775,7 +775,7 @@ impl Session {
                     timepoint: t,
                 },
             ));
-        self.request_gate_plot();
+        self.gates.request_plot();
     }
 
     pub(in crate::app) fn add_track_gate(self, column: String, stat: String, min: f64, max: f64) {
@@ -794,7 +794,7 @@ impl Session {
                     max,
                 },
             ));
-        self.request_gate_plot();
+        self.gates.request_plot();
     }
 }
 

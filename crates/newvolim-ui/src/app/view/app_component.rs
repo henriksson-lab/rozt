@@ -386,7 +386,7 @@ pub fn App() -> impl IntoView {
                 .len()
                 >= 3
         {
-            session.set_polygon_gate(
+            session.gates.set_polygon(
                 session
                     .resources
                     .measurements()

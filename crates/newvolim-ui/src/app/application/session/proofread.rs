@@ -168,7 +168,7 @@ impl Session {
             Ok(target) => target,
             Err(message) => return self.proof_message(message),
         };
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer_id) = self
@@ -190,7 +190,7 @@ impl Session {
         spawn_local(async move {
             match get_route(&target).await {
                 Ok(info)
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && self
                             .resources
                             .features()
@@ -216,7 +216,7 @@ impl Session {
                         ))
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.proof_message(format!("Fragment count unavailable: {message}"))
                 }
                 Err(_) => {}
@@ -396,7 +396,7 @@ impl Session {
     }
 
     pub(in crate::app) fn proof_merge(self, name: String, a: u64, b: u64) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapMerge>(
@@ -422,7 +422,7 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.accepts_workspace_request(&identity) => {
+                Ok(response) if self.workspace_requests.accepts(&identity) => {
                     let survivor = response.edit.segments.first().copied().unwrap_or(a);
                     if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
@@ -431,7 +431,7 @@ impl Session {
                     self.select_proof_segment(name, survivor);
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.proof_failed(&name, &format!("Merge {a} + {b}"), message.to_string());
                 }
                 Err(_) => {}
@@ -449,7 +449,7 @@ impl Session {
     }
 
     pub(in crate::app) fn apply_split(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer) = self.proof_layer() else {
@@ -502,7 +502,7 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.accepts_workspace_request(&identity) => {
+                Ok(response) if self.workspace_requests.accepts(&identity) => {
                     if !self.commit_segment_map_status(&identity, &name, response.status.clone()) {
                         return;
                     }
@@ -522,7 +522,7 @@ impl Session {
                     self.select_proof_segment(name, response.segment_a);
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.proof_failed(&name, "Split", message.to_string());
                 }
                 Err(_) => {}
@@ -531,7 +531,7 @@ impl Session {
     }
 
     pub(in crate::app) fn proof_detach(self, name: String, [x, y, z]: [u32; 3]) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapDetach>(
@@ -558,7 +558,7 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.accepts_workspace_request(&identity) => {
+                Ok(response) if self.workspace_requests.accepts(&identity) => {
                     let new_id = response.edit.segments.first().copied().unwrap_or(0);
                     if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
@@ -567,7 +567,7 @@ impl Session {
                     self.select_proof_segment(name, new_id);
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.proof_failed(&name, "Detach", message.to_string());
                 }
                 Err(_) => {}
@@ -584,7 +584,7 @@ impl Session {
         diameter_level_zero: f64,
         sample_xyz: [u32; 3],
     ) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer) = self.proof_layer() else {
@@ -645,7 +645,7 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.accepts_workspace_request(&identity) => {
+                Ok(response) if self.workspace_requests.accepts(&identity) => {
                     let accepted_revision = self
                         .resources
                         .features()
@@ -688,7 +688,7 @@ impl Session {
                         Ok(target) => get_route(&target).await,
                         Err(error) => Err(error.into()),
                     } {
-                        if self.accepts_workspace_request(&identity) {
+                        if self.workspace_requests.accepts(&identity) {
                             self.select_proof_segment(name.clone(), value.id);
                             self.dispatch_feature(FeatureCommand::SelectLabel {
                                 layer: LayerId::new(name.clone()),
@@ -697,7 +697,7 @@ impl Session {
                             });
                         }
                     }
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     self.refresh_segment_maps(false);
@@ -706,7 +706,7 @@ impl Session {
                     });
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.proof_failed(&name, "Paint", message.to_string());
                 }
                 Err(_) => {}
@@ -716,7 +716,7 @@ impl Session {
 
     /// Undo (`redo == false`) or redo the proofread layer's latest map edit.
     pub(in crate::app) fn proof_history(self, redo: bool) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer) = self.proof_layer() else {
@@ -755,7 +755,7 @@ impl Session {
                 }
             };
             match response {
-                Ok(response) if self.accepts_workspace_request(&identity) => {
+                Ok(response) if self.workspace_requests.accepts(&identity) => {
                     if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
                     }
@@ -767,7 +767,7 @@ impl Session {
                     }
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.proof_failed(&name, action, message.to_string());
                 }
                 Err(_) => {}

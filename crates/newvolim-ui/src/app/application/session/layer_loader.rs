@@ -12,7 +12,7 @@ impl Session {
         let Some(dataset) = self.dataset.get() else {
             return;
         };
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -32,7 +32,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(descriptor) => {
-                    if !self.accepts_workspace_metadata(&request_identity) {
+                    if !self.workspace_requests.accepts_metadata(&request_identity) {
                         return;
                     }
                     if !request_identity
@@ -95,7 +95,7 @@ impl Session {
                         }
                         let layout_identity = request_identity.clone();
                         request_animation_frame(move || {
-                            if !self.accepts_workspace_request(&layout_identity) {
+                            if !self.workspace_requests.accepts(&layout_identity) {
                                 return;
                             }
                             self.mark_layout_changed();
@@ -175,7 +175,7 @@ impl Session {
                     self.try_apply_pending_shared_view();
                 }
                 Err(message) => {
-                    if self.accepts_workspace_metadata(&request_identity) {
+                    if self.workspace_requests.accepts_metadata(&request_identity) {
                         self.fail(message.to_string());
                     }
                 }

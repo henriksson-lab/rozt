@@ -1,6 +1,9 @@
 //! Request generations and stale-response admission shared by UI application controllers.
 
-use leptos::prelude::{GetValue, LocalStorage, SetValue, StoredValue};
+use super::resources::SessionResources;
+use crate::app::core::workspace_request::WorkspaceRequestIdentity;
+use crate::lifecycle::RequestToken;
+use leptos::prelude::{GetUntracked, GetValue, LocalStorage, RwSignal, SetValue, StoredValue};
 
 /// Copyable handle to the request epochs owned by one browser session.
 ///
@@ -55,5 +58,111 @@ impl SessionRequestAuthority {
 
     pub(in crate::app) fn accepts_catalog(self, generation: u64) -> bool {
         self.catalog.get_value() == generation
+    }
+}
+
+/// Active-workspace request identity and stale-response admission.
+///
+/// This controller deliberately owns only the route signals, connection epochs, and per-tab
+/// resource authority needed to prove that a response still belongs to the active workspace.
+/// Feature controllers can carry it without retaining or calling back into the whole `Session`.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct WorkspaceRequestController {
+    origin: RwSignal<String>,
+    dataset: RwSignal<Option<String>>,
+    requests: SessionRequestAuthority,
+    resources: SessionResources,
+}
+
+impl WorkspaceRequestController {
+    pub(in crate::app) fn new(
+        origin: RwSignal<String>,
+        dataset: RwSignal<Option<String>>,
+        requests: SessionRequestAuthority,
+        resources: SessionResources,
+    ) -> Self {
+        Self {
+            origin,
+            dataset,
+            requests,
+            resources,
+        }
+    }
+
+    pub(in crate::app) fn identity(self) -> Option<WorkspaceRequestIdentity> {
+        let route_name = self.dataset.get_untracked()?;
+        let (tab_id, owner_token) = self.resources.with_tabs(|owners| {
+            let owner = owners.active()?;
+            if !owner.authority_current() {
+                return None;
+            }
+            Some((owner.id.clone(), owner.request_token()))
+        })?;
+        Some(WorkspaceRequestIdentity {
+            connection_generation: self.requests.connection_generation(),
+            origin: self.origin.get_untracked(),
+            route_name,
+            workspace: self.resources.workspace().identity.get_untracked()?,
+            tab_id,
+            owner_token,
+        })
+    }
+
+    pub(in crate::app) fn accepts(self, identity: &WorkspaceRequestIdentity) -> bool {
+        self.route_matches(identity)
+            && self.resources.workspace().identity.get_untracked().as_ref()
+                == Some(&identity.workspace)
+            && self.owner_accepts(identity)
+    }
+
+    pub(in crate::app) fn accepts_metadata(self, identity: &WorkspaceRequestIdentity) -> bool {
+        let Some(active) = self.resources.workspace().identity.get_untracked() else {
+            return false;
+        };
+        self.route_matches(identity)
+            && active.token == identity.workspace.token
+            && active.dataset_id == identity.workspace.dataset_id
+            && active.publication == identity.workspace.publication
+            && self.owner_accepts(identity)
+    }
+
+    pub(in crate::app) fn accepts_resource(
+        self,
+        identity: &WorkspaceRequestIdentity,
+        kind: &'static str,
+        token: RequestToken,
+    ) -> bool {
+        self.accepts(identity) && self.resources.accepts_request(kind, token)
+    }
+
+    fn route_matches(self, identity: &WorkspaceRequestIdentity) -> bool {
+        connection_epoch_matches(
+            self.requests.connection_generation(),
+            identity.connection_generation,
+        ) && self.origin.get_untracked() == identity.origin
+            && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
+    }
+
+    fn owner_accepts(self, identity: &WorkspaceRequestIdentity) -> bool {
+        self.resources.with_tabs(|owners| {
+            owners
+                .active()
+                .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
+        })
+    }
+}
+
+fn connection_epoch_matches(current: u64, captured: u64) -> bool {
+    current == captured
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_epoch_matches;
+
+    #[test]
+    fn reconnect_rejects_prior_epoch_even_for_same_origin() {
+        assert!(connection_epoch_matches(9, 9));
+        assert!(!connection_epoch_matches(10, 9));
     }
 }

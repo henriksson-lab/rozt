@@ -89,7 +89,7 @@ impl Session {
         InstanceOverlayKey(self.instance_overlay_requests())
     }
     pub(in crate::app) fn refresh_instance_overlays(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let requests = self.instance_overlay_requests();
@@ -126,7 +126,9 @@ impl Session {
                 Err(error) => Err(error.into()),
             }
             .and_then(|b| newvolim_residency::points::MarkerSet::decode(&b).map_err(Into::into));
-            if !self.accepts_workspace_metadata(&identity) || self.instance_overlay_key() != key {
+            if !self.workspace_requests.accepts_metadata(&identity)
+                || self.instance_overlay_key() != key
+            {
                 return;
             }
             match result {

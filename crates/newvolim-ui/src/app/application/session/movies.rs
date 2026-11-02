@@ -54,7 +54,7 @@ where
 
 impl Session {
     pub(in crate::app) fn refresh_bookmarks(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -77,7 +77,7 @@ impl Session {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             match (bookmarks, shares) {
@@ -105,7 +105,7 @@ impl Session {
     }
 
     pub(in crate::app) fn create_bookmark(self, name: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -123,7 +123,7 @@ impl Session {
             }
             .await;
             match result {
-                Ok(value) if self.accepts_workspace_request(&identity) => {
+                Ok(value) if self.workspace_requests.accepts(&identity) => {
                     presentation.apply(crate::app::PresentationCommand::BookmarkActivated(Some(
                         value,
                     )));
@@ -131,7 +131,7 @@ impl Session {
                     self.set_ui_status("View bookmarked");
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -140,7 +140,7 @@ impl Session {
     }
 
     pub(in crate::app) fn open_bookmark(self, id: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -154,14 +154,14 @@ impl Session {
                 }
                 .await;
             match result {
-                Ok(value) if self.accepts_workspace_request(&identity) => {
+                Ok(value) if self.workspace_requests.accepts(&identity) => {
                     self.apply_viewer_snapshot(value.snapshot.clone());
                     presentation.apply(crate::app::PresentationCommand::BookmarkActivated(Some(
                         value,
                     )));
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -171,7 +171,7 @@ impl Session {
 
     pub(in crate::app) fn update_bookmark_from_current(self, id: String) {
         let (Some(identity), Some(current)) = (
-            self.workspace_request_identity(),
+            self.workspace_requests.identity(),
             self.resources
                 .presentation()
                 .active_bookmark()
@@ -195,7 +195,7 @@ impl Session {
             }
             .await;
             match result {
-                Ok(value) if self.accepts_workspace_request(&identity) => {
+                Ok(value) if self.workspace_requests.accepts(&identity) => {
                     presentation.apply(crate::app::PresentationCommand::BookmarkActivated(Some(
                         value,
                     )));
@@ -203,7 +203,7 @@ impl Session {
                     self.set_ui_status("Bookmark updated");
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -212,7 +212,7 @@ impl Session {
     }
 
     pub(in crate::app) fn delete_bookmark(self, id: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -225,7 +225,7 @@ impl Session {
             }
             .await;
             match result {
-                Ok(_) if self.accepts_workspace_request(&identity) => {
+                Ok(_) if self.workspace_requests.accepts(&identity) => {
                     if presentation
                         .active_bookmark()
                         .get_untracked()
@@ -237,7 +237,7 @@ impl Session {
                     self.refresh_bookmarks();
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -246,7 +246,7 @@ impl Session {
     }
 
     pub(in crate::app) fn share_bookmark(self, id: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         spawn_local(async move {
@@ -259,12 +259,12 @@ impl Session {
                 }
                 .await;
             match result {
-                Ok(link) if self.accepts_workspace_request(&identity) => {
+                Ok(link) if self.workspace_requests.accepts(&identity) => {
                     show_share_link(&link.relative_url);
                     self.refresh_bookmarks();
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -273,7 +273,7 @@ impl Session {
     }
 
     pub(in crate::app) fn share_current_view(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let request = ShareCurrentView {
@@ -289,12 +289,12 @@ impl Session {
             }
             .await;
             match result {
-                Ok(link) if self.accepts_workspace_request(&identity) => {
+                Ok(link) if self.workspace_requests.accepts(&identity) => {
                     show_share_link(&link.relative_url);
                     self.refresh_bookmarks();
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -303,7 +303,7 @@ impl Session {
     }
 
     pub(in crate::app) fn revoke_shared_view(self, token: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         spawn_local(async move {
@@ -320,12 +320,12 @@ impl Session {
             }
             .await;
             match result {
-                Ok(_) if self.accepts_workspace_request(&identity) => {
+                Ok(_) if self.workspace_requests.accepts(&identity) => {
                     self.refresh_bookmarks();
                     self.set_ui_status("Shared link revoked");
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -349,7 +349,7 @@ impl Session {
             return;
         }
 
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -369,7 +369,7 @@ impl Session {
             }
             .await;
             match result {
-                Ok(project) if self.accepts_workspace_request(&identity) => {
+                Ok(project) if self.workspace_requests.accepts(&identity) => {
                     presentation.apply(crate::app::PresentationCommand::MovieLoaded(Some(
                         project.clone(),
                     )));
@@ -380,7 +380,7 @@ impl Session {
                     self.refresh_movies();
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -389,7 +389,7 @@ impl Session {
     }
 
     pub(in crate::app) fn open_movie(self, id: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -404,7 +404,7 @@ impl Session {
             }
             .await;
             match result {
-                Ok(project) if self.accepts_workspace_request(&identity) => {
+                Ok(project) if self.workspace_requests.accepts(&identity) => {
                     presentation.apply(crate::app::PresentationCommand::MovieTimeChanged(0.0));
                     presentation.apply(crate::app::PresentationCommand::MovieLoaded(Some(
                         project.clone(),
@@ -414,7 +414,7 @@ impl Session {
                     }
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -423,7 +423,7 @@ impl Session {
     }
 
     pub(in crate::app) fn save_movie(self, project: MovieProject) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -446,12 +446,12 @@ impl Session {
                 }
                 .await;
             match result {
-                Ok(project) if self.accepts_workspace_request(&identity) => {
+                Ok(project) if self.workspace_requests.accepts(&identity) => {
                     presentation.apply(crate::app::PresentationCommand::MovieLoaded(Some(project)));
                     self.refresh_movies();
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -973,7 +973,7 @@ impl Session {
     }
 
     pub(in crate::app) fn preview_movie(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -987,7 +987,7 @@ impl Session {
         spawn_local(async move {
             loop {
                 if presentation.preview_generation() != generation
-                    || !self.accepts_workspace_request(&identity)
+                    || !self.workspace_requests.accepts(&identity)
                 {
                     break;
                 }
@@ -1015,7 +1015,7 @@ impl Session {
     }
 
     pub(in crate::app) fn delete_movie(self, id: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -1029,7 +1029,7 @@ impl Session {
                 }
                 .await;
             match result {
-                Ok(_) if self.accepts_workspace_request(&identity) => {
+                Ok(_) if self.workspace_requests.accepts(&identity) => {
                     if presentation
                         .movie()
                         .get_untracked()
@@ -1042,7 +1042,7 @@ impl Session {
                     self.refresh_movies();
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}

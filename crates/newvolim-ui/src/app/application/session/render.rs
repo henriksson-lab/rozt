@@ -109,7 +109,7 @@ fn annotation_projection_target(
 
 impl Session {
     pub(in crate::app) fn refresh_settings(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let commands = self.resources.workspace().commands();
@@ -128,7 +128,7 @@ impl Session {
             }
             .await;
             match result {
-                Ok(settings) if self.accepts_workspace_request(&identity) => {
+                Ok(settings) if self.workspace_requests.accepts(&identity) => {
                     runtime.apply(crate::app::DatasetRuntimeCommand::DepthScaleChanged(
                         settings.depth_scale,
                     ));
@@ -143,7 +143,7 @@ impl Session {
                     );
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -204,7 +204,7 @@ impl Session {
     }
 
     pub(in crate::app) fn post_settings(self, wanted: SceneSettings) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let workspace = self.resources.workspace();
@@ -236,7 +236,7 @@ impl Session {
                 post_route(&target, &wanted).await
             }
             .await;
-            let active = self.accepts_workspace_request(&identity);
+            let active = self.workspace_requests.accepts(&identity);
             match result {
                 Ok(settings) => {
                     if render.settings_dirty().is_none() {
@@ -279,7 +279,7 @@ impl Session {
     }
 
     pub(in crate::app) fn open_socket(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let render = self.resources.render();
@@ -307,7 +307,7 @@ impl Session {
             let identity = identity.clone();
             Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
                 if render.socket_generation() != generation
-                    || !self.accepts_workspace_request(&identity)
+                    || !self.workspace_requests.accepts(&identity)
                 {
                     return;
                 }
@@ -324,7 +324,7 @@ impl Session {
         let message_identity = identity.clone();
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
             if render.socket_generation() != generation
-                || !self.accepts_workspace_request(&message_identity)
+                || !self.workspace_requests.accepts(&message_identity)
             {
                 return;
             }
@@ -365,7 +365,7 @@ impl Session {
             render.apply(crate::app::RenderCommand::BrowserRequestFinished);
             render.apply(crate::app::RenderCommand::RequestTrackingFinished);
             render.apply(crate::app::RenderCommand::PresentedRequestAdvanced(0));
-            if !self.accepts_workspace_request(&close_identity) {
+            if !self.workspace_requests.accepts(&close_identity) {
                 return;
             }
             self.update_busy();
@@ -377,7 +377,7 @@ impl Session {
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(750).await;
                 if render.socket_generation() == generation
-                    && self.accepts_workspace_request(&reconnect_identity)
+                    && self.workspace_requests.accepts(&reconnect_identity)
                 {
                     self.open_socket();
                     self.request_volume();
@@ -390,7 +390,7 @@ impl Session {
         let error_identity = identity;
         let on_error = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
             if render.socket_generation() == generation
-                && self.accepts_workspace_request(&error_identity)
+                && self.workspace_requests.accepts(&error_identity)
             {
                 self.status.set("Frame socket error; reconnecting…".into());
             }
@@ -671,7 +671,7 @@ impl Session {
     }
 
     pub(in crate::app) fn render_in_browser(self, dataset: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let render = self.resources.render();
@@ -752,7 +752,7 @@ impl Session {
                 return;
             }
             render.apply(crate::app::RenderCommand::BrowserRequestFinished);
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             match outcome {
@@ -875,7 +875,7 @@ impl Session {
         let plan: ScenePlan = post_route(&plan_target, &plan_body)
             .await
             .map_err(|error| error.to_string())?;
-        if !self.accepts_workspace_request(&identity) {
+        if !self.workspace_requests.accepts(&identity) {
             return Err("browser volume owner was superseded".into());
         }
         // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
@@ -900,7 +900,7 @@ impl Session {
                     &identity,
                 )
                 .await?;
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return Err("browser volume owner was superseded".into());
             }
             return Ok(format!("Image volume hidden · overlays only{drawn}"));
@@ -928,7 +928,7 @@ impl Session {
         let projection_words: Vec<u32> = get_route(&projection_target)
             .await
             .map_err(|error| error.to_string())?;
-        if !self.accepts_workspace_request(&identity) {
+        if !self.workspace_requests.accepts(&identity) {
             return Err("browser volume owner was superseded".into());
         }
         let projected_primitives = projected_annotations_from_words(&projection_words)?;
@@ -948,7 +948,7 @@ impl Session {
             }
             let dispatch = client.dispatch()?;
             let (output, requests) = dispatch_on_gpu(&dispatch).await?;
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return Err("browser volume owner was superseded".into());
             }
             passes += 1;
@@ -986,7 +986,7 @@ impl Session {
                             &identity,
                         )
                         .await?;
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return Err("browser volume owner was superseded".into());
                     }
                     let cache = client.cache();
@@ -1019,7 +1019,7 @@ impl Session {
                         render_stream,
                     )
                     .await?;
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return Err("browser volume owner was superseded".into());
                     }
                 }
@@ -1051,7 +1051,7 @@ impl Session {
                     let plan: ScenePlan = post_route(&target, &body)
                         .await
                         .map_err(|error| error.to_string())?;
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return Err("browser volume owner was superseded".into());
                     }
                     ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
@@ -1151,7 +1151,7 @@ impl Session {
                     let bytes = get_route_bytes(&marker_target)
                         .await
                         .map_err(|error| error.to_string())?;
-                    if !self.accepts_workspace_request(identity) {
+                    if !self.workspace_requests.accepts(identity) {
                         return Err("browser overlay owner was superseded".into());
                     }
                     let markers =
@@ -1222,7 +1222,7 @@ impl Session {
                     let words: Vec<u32> = get_route(&target)
                         .await
                         .map_err(|error| error.to_string())?;
-                    if !self.accepts_workspace_request(identity) {
+                    if !self.workspace_requests.accepts(identity) {
                         return Err("browser overlay owner was superseded".into());
                     }
                     projected_annotations_from_words(&words)?
@@ -1248,7 +1248,7 @@ impl Session {
         {
             return Ok("Discarded a superseded image/camera recipe".into());
         }
-        if !self.accepts_workspace_request(identity) {
+        if !self.workspace_requests.accepts(identity) {
             return Err("browser overlay owner was superseded".into());
         }
         scene_webgpu_present(
@@ -1299,7 +1299,7 @@ impl Session {
         received_ms: f64,
         server_ms: f64,
     ) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         // Bitmap decode crosses a browser await. Retain the originating owner stores so a tab
@@ -1343,7 +1343,7 @@ impl Session {
                     ));
                 }
                 let decoded_ms = js_sys::Date::now();
-                if !self.accepts_workspace_request(&identity)
+                if !self.workspace_requests.accepts(&identity)
                     || render.volume_decode_generation() != generation
                     || self.frame_presentation_key() != frame.presentation_key
                     || request_start.as_ref().is_some_and(|start| {
@@ -1398,7 +1398,7 @@ impl Session {
                     render.apply(crate::app::RenderCommand::CachedFrameChanged(Some(
                         frame.clone(),
                     )));
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     self.error.set(None);
@@ -1435,7 +1435,7 @@ impl Session {
                 Ok(VolumeFramePresentation::CanvasPending) => {
                     render.apply(crate::app::RenderCommand::CachedFrameChanged(Some(frame)));
                 }
-                Err(error) if self.accepts_workspace_request(&identity) => {
+                Err(error) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("server frame presentation failed: {error}"))
                 }
                 Err(_) => {}
@@ -1826,7 +1826,7 @@ impl Session {
     }
 
     pub(in crate::app) fn copy_view_position(self, plane: Option<Plane>) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let position = if let Some(plane) = plane {
@@ -1857,13 +1857,13 @@ impl Session {
         };
         spawn_local(async move {
             if write_browser_clipboard(&text).await.is_ok() {
-                if self.accepts_workspace_request(&identity) {
+                if self.workspace_requests.accepts(&identity) {
                     self.status.set("View position copied".into());
                     self.error.set(None);
                 }
                 return;
             }
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             let Some(window) = web_sys::window() else {
@@ -1887,7 +1887,7 @@ impl Session {
     }
 
     pub(in crate::app) fn paste_view_position(self, target_plane: Option<Plane>) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let workspace = self.resources.workspace();
@@ -1896,7 +1896,7 @@ impl Session {
             let Some(text) = (match read_view_position_text().await {
                 Ok(text) => text,
                 Err(message) => {
-                    if self.accepts_workspace_request(&identity) {
+                    if self.workspace_requests.accepts(&identity) {
                         self.fail(message.to_string());
                     }
                     return;
@@ -1904,7 +1904,7 @@ impl Session {
             }) else {
                 return;
             };
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             let position = match serde_json::from_str::<ClipboardViewPosition>(text.trim()) {
@@ -1991,7 +1991,7 @@ impl Session {
     }
 
     pub(in crate::app) fn request_interactive_volume(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let render = self.resources.render();
@@ -2005,7 +2005,7 @@ impl Session {
             let frame_identity = identity.clone();
             request_animation_frame(move || {
                 render.apply(crate::app::RenderCommand::InteractiveFrameDispatched);
-                if self.accepts_workspace_request(&frame_identity) {
+                if self.workspace_requests.accepts(&frame_identity) {
                     self.request_volume();
                 }
             });
@@ -2021,7 +2021,7 @@ impl Session {
         spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(settle_ms).await;
             if render.volume_preview_generation() == generation
-                && self.accepts_workspace_request(&identity)
+                && self.workspace_requests.accepts(&identity)
             {
                 render.apply(crate::app::RenderCommand::InteractivePreviewFinished);
                 self.request_volume();
@@ -2109,7 +2109,7 @@ impl Session {
     }
 
     fn execute_scene_mutation(self, ticket: SceneMutationTicket) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let render = self.resources.render();
@@ -2140,7 +2140,7 @@ impl Session {
             let Some(completion) = render.complete_scene_mutation(ticket.revision) else {
                 return;
             };
-            let active = self.accepts_workspace_request(&identity);
+            let active = self.workspace_requests.accepts(&identity);
             match result {
                 Ok(layers) => {
                     if let SceneMutation::Placement {

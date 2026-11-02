@@ -66,7 +66,7 @@ impl Session {
     }
 
     pub(in crate::app) fn clear_sam_prompts(self) {
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -91,7 +91,7 @@ impl Session {
                     Err(error) => Err(error.into()),
                 } {
                     Ok(cleared) => {
-                        if !self.accepts_workspace_request(&request_identity) {
+                        if !self.workspace_requests.accepts(&request_identity) {
                             return;
                         }
                         segmentation
@@ -114,7 +114,7 @@ impl Session {
                         annotations.dispatch(AnnotationCommand::ClearDraft);
                         self.set_ui_status("SAM work area cleared");
                     }
-                    Err(message) if self.accepts_workspace_request(&request_identity) => {
+                    Err(message) if self.workspace_requests.accepts(&request_identity) => {
                         self.fail(message.to_string())
                     }
                     Err(_) => {}
@@ -193,7 +193,7 @@ impl Session {
     }
 
     pub(in crate::app) fn request_sam_preview(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -256,7 +256,7 @@ impl Session {
             {
                 Ok(prompts) => prompts,
                 Err(message) => {
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
@@ -288,7 +288,7 @@ impl Session {
             .and_then(|bytes| decode_sam_preview_binary(&bytes).map_err(Into::into));
             match preview {
                 Ok(response)
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && response.prompt_revision
                             == segmentation.prompts().get_untracked().revision =>
                 {
@@ -303,7 +303,7 @@ impl Session {
                     self.refresh_sam_work_areas();
                 }
                 Ok(_) => {
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
@@ -311,7 +311,7 @@ impl Session {
                     }
                 }
                 Err(message) => {
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
@@ -324,7 +324,7 @@ impl Session {
     }
 
     pub(in crate::app) fn start_sam_propagation(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -373,7 +373,7 @@ impl Session {
             let mut status = match started {
                 Ok(status) => status,
                 Err(message) => {
-                    if self.accepts_workspace_request(&identity) {
+                    if self.workspace_requests.accepts(&identity) {
                         segmentation
                             .apply(crate::app::SegmentationCommand::InferenceChanged(false));
                         self.fail(message.to_string());
@@ -381,7 +381,7 @@ impl Session {
                     return;
                 }
             };
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             let id = status.id.clone();
@@ -389,7 +389,7 @@ impl Session {
                 status.clone(),
             )));
             loop {
-                if !self.accepts_workspace_request(&identity)
+                if !self.workspace_requests.accepts(&identity)
                     || segmentation.propagation_generation() != generation
                 {
                     return;
@@ -430,7 +430,7 @@ impl Session {
                         Err(error) => Err(error.into()),
                     }
                     .and_then(|bytes| decode_sam_preview_binary(&bytes).map_err(Into::into));
-                    if !self.accepts_workspace_request(&identity)
+                    if !self.workspace_requests.accepts(&identity)
                         || segmentation.propagation_generation() != generation
                     {
                         return;
@@ -509,10 +509,10 @@ impl Session {
                     Ok(target) => get_route(&target).await,
                     Err(error) => Err(error.into()),
                 } {
-                    Ok(next) if self.accepts_workspace_request(&identity) => status = next,
+                    Ok(next) if self.workspace_requests.accepts(&identity) => status = next,
                     Ok(_) => return,
                     Err(message) => {
-                        if self.accepts_workspace_request(&identity) {
+                        if self.workspace_requests.accepts(&identity) {
                             segmentation
                                 .apply(crate::app::SegmentationCommand::InferenceChanged(false));
                             self.fail(message.to_string());
@@ -526,7 +526,7 @@ impl Session {
 
     pub(in crate::app) fn correct_sam_propagation(self) {
         let (Some(identity), Some(current)) = (
-            self.workspace_request_identity(),
+            self.workspace_requests.identity(),
             self.resources.segmentation().propagation().get_untracked(),
         ) else {
             return;
@@ -567,7 +567,7 @@ impl Session {
                 Ok(target) => post_route(&target, &correction).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(status) if self.accepts_workspace_request(&identity) => {
+                Ok(status) if self.workspace_requests.accepts(&identity) => {
                     // Keep the previous volume preview visible and replace its slices as the
                     // corrected revision arrives. The current slice is fetched first.
                     let current_z = workspace.crosshair.get_untracked()[2];
@@ -577,7 +577,7 @@ impl Session {
                     let mut slices = status.available_z.clone();
                     slices.sort_unstable_by_key(|z| (*z != current_z, *z));
                     for z in slices {
-                        if !self.accepts_workspace_request(&identity)
+                        if !self.workspace_requests.accepts(&identity)
                             || segmentation.propagation_generation() != generation
                         {
                             return;
@@ -598,7 +598,7 @@ impl Session {
                             Err(error) => Err(error.into()),
                         }
                         .and_then(|bytes| decode_sam_preview_binary(&bytes).map_err(Into::into));
-                        if !self.accepts_workspace_request(&identity)
+                        if !self.workspace_requests.accepts(&identity)
                             || segmentation.propagation_generation() != generation
                         {
                             return;
@@ -634,7 +634,7 @@ impl Session {
                     self.set_ui_status("SAM z correction ready");
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
                     self.fail(message.to_string());
                 }
@@ -644,7 +644,7 @@ impl Session {
     }
 
     pub(in crate::app) fn cancel_sam_propagation(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -671,7 +671,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(status) => {
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     segmentation.apply(crate::app::SegmentationCommand::PropagationChanged(Some(
@@ -683,7 +683,7 @@ impl Session {
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
                     self.set_ui_status("SAM z propagation cancelled");
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -692,7 +692,7 @@ impl Session {
     }
 
     pub(in crate::app) fn commit_sam_propagation(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -725,7 +725,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(result) => {
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
@@ -744,7 +744,7 @@ impl Session {
                     ));
                     self.refresh_features();
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
                     self.fail(message.to_string());
                 }
@@ -754,7 +754,7 @@ impl Session {
     }
 
     pub(in crate::app) fn accept_sam_preview(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -798,7 +798,7 @@ impl Session {
             {
                 Ok(prompts) => prompts,
                 Err(message) => {
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && prompt_revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
@@ -837,7 +837,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(result) => {
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
@@ -855,7 +855,7 @@ impl Session {
                     ));
                     self.refresh_features();
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
                     self.fail(message.to_string());
                 }
@@ -903,7 +903,7 @@ impl Session {
         )) {
             return;
         }
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -929,7 +929,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(areas)
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && segmentation.work_areas_generation() == generation =>
                 {
                     let sole_area = (areas.len() == 1).then(|| areas[0].id.clone());

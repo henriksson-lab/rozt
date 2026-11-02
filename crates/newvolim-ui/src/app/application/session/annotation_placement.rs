@@ -19,7 +19,7 @@ impl Session {
         pose: RigidPlacement,
         remember: bool,
     ) {
-        if self.workspace_request_identity().is_none() {
+        if self.workspace_requests.identity().is_none() {
             return;
         }
         let Some(layer) = self

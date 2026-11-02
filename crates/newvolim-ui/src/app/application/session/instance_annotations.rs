@@ -43,7 +43,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(resource_token) = self.resources.begin_request("peer-annotations") else {
@@ -63,7 +63,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(sources)
-                    if self.accepts_workspace_resource(
+                    if self.workspace_requests.accepts_resource(
                         &request_identity,
                         "peer-annotations",
                         resource_token,
@@ -73,7 +73,7 @@ impl Session {
                 }
                 Ok(_) => {}
                 Err(e)
-                    if self.accepts_workspace_resource(
+                    if self.workspace_requests.accepts_resource(
                         &request_identity,
                         "peer-annotations",
                         resource_token,

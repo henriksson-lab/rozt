@@ -15,7 +15,7 @@ struct Target {
 }
 impl Target {
     fn current(session: Session) -> Option<Self> {
-        let identity = session.workspace_request_identity()?;
+        let identity = session.workspace_requests.identity()?;
         let origin = identity.origin.clone();
         let dataset = identity.route_name.clone();
         Some(Self {
@@ -25,7 +25,7 @@ impl Target {
         })
     }
     fn active(&self, session: Session) -> bool {
-        session.accepts_workspace_request(&self.identity)
+        session.workspace_requests.accepts(&self.identity)
     }
 }
 fn update(

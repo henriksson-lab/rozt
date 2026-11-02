@@ -12,7 +12,6 @@ use crate::app::{
     save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
     HashMap, HashSet, MeasurementLut, ObjectDisplayMode, Session, WorkspaceRequestIdentity,
 };
-use crate::lifecycle::RequestToken;
 use crate::workspace_presentation::Renderer;
 use leptos::prelude::*;
 
@@ -46,26 +45,17 @@ fn label_mode_from_movie(value: MovieSelectedLabel3dMode) -> Label3dMode {
 }
 
 impl Session {
-    pub(in crate::app) fn accepts_workspace_resource(
-        self,
-        identity: &WorkspaceRequestIdentity,
-        kind: &'static str,
-        token: RequestToken,
-    ) -> bool {
-        self.accepts_workspace_request(identity) && self.resources.accepts_request(kind, token)
-    }
-
     pub(in crate::app) fn fail_workspace_request(
         self,
         identity: &WorkspaceRequestIdentity,
         message: impl ToString,
     ) {
-        if self.accepts_workspace_request(identity) {
+        if self.workspace_requests.accepts(identity) {
             self.fail(message.to_string());
         }
     }
     pub(in crate::app) fn refresh_annotation_snapshots(self, dataset: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -82,11 +72,11 @@ impl Session {
             }
             .await;
             match result {
-                Ok(snapshots) if self.accepts_workspace_request(&identity) => {
+                Ok(snapshots) if self.workspace_requests.accepts(&identity) => {
                     segmentation.apply(crate::app::SegmentationCommand::SnapshotsLoaded(snapshots))
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -638,7 +628,7 @@ impl Session {
     }
 
     pub(in crate::app) fn refresh_movies(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let presentation = self.resources.presentation();
@@ -655,11 +645,11 @@ impl Session {
             }
             .await;
             match result {
-                Ok(movies) if self.accepts_workspace_request(&identity) => {
+                Ok(movies) if self.workspace_requests.accepts(&identity) => {
                     presentation.apply(crate::app::PresentationCommand::MoviesLoaded(movies))
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -1009,7 +999,7 @@ impl Session {
                                     error: None,
                                 }),
                             ));
-                        self.request_gate_plot();
+                        self.gates.request_plot();
                     } else {
                         warnings.push("saved scatter gate has no Y axis".into());
                     }
@@ -1030,12 +1020,12 @@ impl Session {
             .get_untracked()
             .is_some()
         {
-            let restored_identity = self.workspace_request_identity();
+            let restored_identity = self.workspace_requests.identity();
             let runtime = self.resources.runtime();
             request_animation_frame(move || {
                 if restored_identity
                     .as_ref()
-                    .is_some_and(|identity| self.accepts_workspace_request(identity))
+                    .is_some_and(|identity| self.workspace_requests.accepts(identity))
                 {
                     self.layout_tick.update(|tick| *tick += 1);
                     runtime.apply(crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(
@@ -1075,7 +1065,7 @@ impl Session {
     /// same public layer endpoints as direct UI actions, keeping one mutation path and ensuring
     /// the server renderer and every 2D tile route see the same ordered scene.
     pub(in crate::app) fn reconcile_viewer_snapshot_images(self, snapshot: ViewerSnapshot) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let commands = self.resources.workspace().commands();
@@ -1096,13 +1086,13 @@ impl Session {
             }
             .await;
             match result {
-                Ok(layers) if self.accepts_workspace_request(&identity) => {
+                Ok(layers) if self.workspace_requests.accepts(&identity) => {
                     commands.dispatch(DatasetCommand::ImageLayersLoaded(layers));
                     self.refresh_peer_annotations();
                     self.apply_viewer_snapshot(snapshot);
                 }
                 Ok(_) => {}
-                Err(e) if self.accepts_workspace_request(&identity) => self.fail(e.to_string()),
+                Err(e) if self.workspace_requests.accepts(&identity) => self.fail(e.to_string()),
                 Err(_) => {}
             }
         });
@@ -1131,78 +1121,5 @@ impl Session {
             .presentation()
             .apply(crate::app::PresentationCommand::DefaultViewPending(false));
         self.apply_viewer_snapshot(shared.snapshot);
-    }
-
-    pub(in crate::app) fn workspace_request_identity(self) -> Option<WorkspaceRequestIdentity> {
-        let route_name = self.dataset.get_untracked()?;
-        let (tab_id, owner_token) = self.resources.with_tabs(|owners| {
-            let owner = owners.active()?;
-            if !owner.authority_current() {
-                return None;
-            }
-            Some((owner.id.clone(), owner.request_token()))
-        })?;
-        Some(WorkspaceRequestIdentity {
-            connection_generation: self.request_authority().connection_generation(),
-            origin: self.origin.get_untracked(),
-            route_name,
-            workspace: self.resources.workspace().identity.get_untracked()?,
-            tab_id,
-            owner_token,
-        })
-    }
-
-    pub(in crate::app) fn accepts_workspace_request(
-        self,
-        identity: &WorkspaceRequestIdentity,
-    ) -> bool {
-        connection_epoch_matches(
-            self.request_authority().connection_generation(),
-            identity.connection_generation,
-        ) && self.origin.get_untracked() == identity.origin
-            && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
-            && self.resources.workspace().identity.get_untracked().as_ref()
-                == Some(&identity.workspace)
-            && self.resources.with_tabs(|owners| {
-                owners
-                    .active()
-                    .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
-            })
-    }
-
-    pub(in crate::app) fn accepts_workspace_metadata(
-        &self,
-        identity: &WorkspaceRequestIdentity,
-    ) -> bool {
-        let Some(active) = self.resources.workspace().identity.get_untracked() else {
-            return false;
-        };
-        connection_epoch_matches(
-            self.request_authority().connection_generation(),
-            identity.connection_generation,
-        ) && self.origin.get_untracked() == identity.origin
-            && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
-            && active.token == identity.workspace.token
-            && active.dataset_id == identity.workspace.dataset_id
-            && active.publication == identity.workspace.publication
-            && self.resources.with_tabs(|owners| {
-                owners
-                    .active()
-                    .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
-            })
-    }
-}
-
-fn connection_epoch_matches(current: u64, captured: u64) -> bool {
-    current == captured
-}
-
-#[cfg(test)]
-mod request_authority_tests {
-    use crate::app::connection_epoch_matches;
-    #[test]
-    fn reconnect_rejects_prior_epoch_even_for_same_origin() {
-        assert!(connection_epoch_matches(9, 9));
-        assert!(!connection_epoch_matches(10, 9));
     }
 }

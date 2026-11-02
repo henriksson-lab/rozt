@@ -42,7 +42,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         let annotation_dataset = dataset.clone();
         let annotations = self.resources.annotations();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(resource_token) = self.resources.begin_request("annotations") else {
@@ -65,7 +65,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(mut layers) => {
-                    if !self.accepts_workspace_resource(
+                    if !self.workspace_requests.accepts_resource(
                         &request_identity,
                         "annotations",
                         resource_token,
@@ -169,7 +169,7 @@ impl Session {
                     }
                     request_animation_frame(move || {
                         request_animation_frame(move || {
-                            if self.accepts_workspace_resource(
+                            if self.workspace_requests.accepts_resource(
                                 &request_identity,
                                 "annotations",
                                 resource_token,
@@ -184,7 +184,7 @@ impl Session {
                     });
                 }
                 Err(message) => {
-                    if self.accepts_workspace_resource(
+                    if self.workspace_requests.accepts_resource(
                         &request_identity,
                         "annotations",
                         resource_token,
@@ -200,7 +200,7 @@ impl Session {
         });
         let origin = self.origin.get_untracked();
         let annotations = self.resources.annotations();
-        let request_identity = self.workspace_request_identity();
+        let request_identity = self.workspace_requests.identity();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsRoiTables>(
@@ -214,7 +214,7 @@ impl Session {
             } {
                 if request_identity
                     .as_ref()
-                    .is_some_and(|identity| self.accepts_workspace_request(identity))
+                    .is_some_and(|identity| self.workspace_requests.accepts(identity))
                 {
                     annotations.load_roi_tables(tables);
                 }
@@ -380,7 +380,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -400,7 +400,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(updated) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -599,7 +599,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -623,7 +623,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(layer) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -686,7 +686,7 @@ impl Session {
             space: LandmarkCoordinateSpace::LevelZeroVoxelCenter,
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -710,7 +710,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(layer) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1004,7 +1004,7 @@ impl Session {
             targets,
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -1022,7 +1022,7 @@ impl Session {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
             };
-            if !self.accepts_workspace_request(&request_identity)
+            if !self.workspace_requests.accepts(&request_identity)
                 || annotations.landmark_pick_generation() != generation
             {
                 return;
@@ -1079,7 +1079,7 @@ impl Session {
             return;
         }
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -1099,7 +1099,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(_) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     annotations.remove_peer_layer(dataset.clone(), id);
@@ -1137,7 +1137,7 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         let annotations = self.resources.annotations();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer_id) = self.resources.annotations().layer.get_untracked() else {
@@ -1167,7 +1167,7 @@ impl Session {
                     Err(error) => Err(error.into()),
                 } {
                     Ok(layer) => {
-                        if !self.accepts_workspace_request(&request_identity) {
+                        if !self.workspace_requests.accepts(&request_identity) {
                             return;
                         }
                         self.refresh_peer_annotations();
@@ -1184,7 +1184,7 @@ impl Session {
                     }
                     Err(message) => self.fail(message.to_string()),
                 }
-                if self.accepts_workspace_request(&request_identity) {
+                if self.workspace_requests.accepts(&request_identity) {
                     annotations.change_creation_state(false);
                 }
             });
@@ -1196,7 +1196,7 @@ impl Session {
         };
         spawn_local(async move {
             let _write = write_lock.lock().await;
-            if !self.accepts_workspace_request(&request_identity) {
+            if !self.workspace_requests.accepts(&request_identity) {
                 return;
             }
             let id = layer_id;
@@ -1229,7 +1229,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(stored) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1254,7 +1254,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -1278,7 +1278,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(stored) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1303,7 +1303,7 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         self.remember_annotations();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -1327,7 +1327,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(_) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1363,7 +1363,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -1372,7 +1372,7 @@ impl Session {
         };
         spawn_local(async move {
             let _write = write_lock.lock().await;
-            if !self.accepts_workspace_request(&request_identity) {
+            if !self.workspace_requests.accepts(&request_identity) {
                 return;
             }
             // Capture after prior queued mutations have committed.
@@ -1392,7 +1392,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(report) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1410,7 +1410,7 @@ impl Session {
                     ));
                     self.clear_ui_error();
                 }
-                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                Err(message) if self.workspace_requests.accepts(&request_identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -1444,7 +1444,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         spawn_local(async move {
@@ -1462,7 +1462,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(report) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1472,7 +1472,7 @@ impl Session {
                     ));
                     self.refresh_annotations();
                 }
-                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                Err(message) if self.workspace_requests.accepts(&request_identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -1485,7 +1485,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -1504,7 +1504,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(layer) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1514,7 +1514,7 @@ impl Session {
                     self.clear_ui_error();
                     self.request_volume();
                 }
-                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                Err(message) if self.workspace_requests.accepts(&request_identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -1531,7 +1531,7 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         self.remember_annotations();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -1551,7 +1551,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(updated) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
@@ -1577,7 +1577,7 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         self.remember_annotations();
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         spawn_local(async move {
@@ -1615,14 +1615,14 @@ impl Session {
             };
             match result {
                 Ok(_) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     self.refresh_peer_annotations();
                     self.refresh_annotations();
                     self.clear_ui_error();
                 }
-                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                Err(message) if self.workspace_requests.accepts(&request_identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}

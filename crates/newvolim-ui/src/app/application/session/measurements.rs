@@ -3,9 +3,8 @@ use super::Session;
 use crate::api::{self as api, OrthogonalPlane as Plane};
 use crate::api::{
     default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateEvaluateRequest,
-    GatePlotKind, GatePlotRequest, GateReviewMutation, GateReviewOperation, LabelInspection,
-    PaneTrails, PerPlane, ReviewMutation, ReviewOperation, SegmentMapStatus, SegmentMergeRequest,
-    SegmentUndoRequest,
+    GateReviewMutation, GateReviewOperation, LabelInspection, PaneTrails, PerPlane, ReviewMutation,
+    ReviewOperation, SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest,
 };
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::labels::proofread::ProofContext;
@@ -18,8 +17,7 @@ use crate::app::services::feature_store::{
     FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId,
 };
 use crate::app::services::http_client::{
-    delete_route, download_bytes, get_route, patch_route, post_route, post_route_abortable,
-    post_route_bytes,
+    delete_route, download_bytes, get_route, patch_route, post_route, post_route_bytes,
 };
 use crate::app::view::raw_plane_components::label_supports_plane;
 use crate::label_presentation::MergePick;
@@ -54,7 +52,7 @@ impl Session {
         if !labels_enabled && !measurements_enabled && !tracking_enabled {
             return;
         }
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(resource_token) = self.resources.begin_request("features") else {
@@ -72,8 +70,8 @@ impl Session {
         spawn_local(async move {
             match get_route(&target).await {
                 Ok(mut manifest) => {
-                    if !self.accepts_workspace_metadata(&request_identity)
-                        || !self.accepts_workspace_resource(
+                    if !self.workspace_requests.accepts_metadata(&request_identity)
+                        || !self.workspace_requests.accepts_resource(
                             &request_identity,
                             "features",
                             resource_token,
@@ -297,8 +295,8 @@ impl Session {
                         self.refresh_segmentation_trash();
                     }
                     request_animation_frame(move || {
-                        if self.accepts_workspace_metadata(&request_identity)
-                            && self.accepts_workspace_resource(
+                        if self.workspace_requests.accepts_metadata(&request_identity)
+                            && self.workspace_requests.accepts_resource(
                                 &request_identity,
                                 "features",
                                 resource_token,
@@ -313,8 +311,8 @@ impl Session {
                     });
                 }
                 Err(message) => {
-                    if self.accepts_workspace_metadata(&request_identity)
-                        && self.accepts_workspace_resource(
+                    if self.workspace_requests.accepts_metadata(&request_identity)
+                        && self.workspace_requests.accepts_resource(
                             &request_identity,
                             "features",
                             resource_token,
@@ -332,7 +330,7 @@ impl Session {
     }
 
     pub(in crate::app) fn refresh_object_reviews(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -363,7 +361,7 @@ impl Session {
             let identity = identity.clone();
             spawn_local(async move {
                 match get_route(&target).await {
-                    Ok(review) if self.accepts_workspace_request(&identity) => {
+                    Ok(review) if self.workspace_requests.accepts(&identity) => {
                         if self
                             .resources
                             .measurements()
@@ -403,7 +401,7 @@ impl Session {
                         self.reload_object_layer(name.clone());
                     }
                     Ok(_) => {}
-                    Err(message) if self.accepts_workspace_request(&identity) => {
+                    Err(message) if self.workspace_requests.accepts(&identity) => {
                         self.fail(format!("object review: {message}"));
                     }
                     Err(_) => {}
@@ -413,7 +411,7 @@ impl Session {
     }
 
     pub(in crate::app) fn refresh_label_reviews(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -447,7 +445,7 @@ impl Session {
             let identity = identity.clone();
             spawn_local(async move {
                 if let Ok(review) = get_route(&target).await {
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     if self
@@ -496,7 +494,7 @@ impl Session {
     /// have a map, for the periodic multi-client refresh). The revision is part of the tile URL,
     /// so a changed map redraws its tiles.
     pub(in crate::app) fn refresh_segment_maps(self, visible_only: bool) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -521,7 +519,7 @@ impl Session {
             let identity = identity.clone();
             spawn_local(async move {
                 if let Ok(status) = get_route(&target).await {
-                    if self.accepts_workspace_request(&identity) {
+                    if self.workspace_requests.accepts(&identity) {
                         self.commit_segment_map_status(&identity, &name, status);
                     }
                 }
@@ -539,7 +537,7 @@ impl Session {
         name: &str,
         status: SegmentMapStatus,
     ) -> bool {
-        if !self.accepts_workspace_request(identity) {
+        if !self.workspace_requests.accepts(identity) {
             return false;
         }
         let Some(current) = self
@@ -596,7 +594,7 @@ impl Session {
 
     /// Merge segments `a` and `b` of label `name` at the revision this client last saw.
     pub(in crate::app) fn merge_segments(self, name: String, a: u64, b: u64) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -630,7 +628,7 @@ impl Session {
                 Ok(response) => {
                     self.commit_segment_map_status(&identity, &name, response.status);
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("merge {a} + {b}: {message}"));
                     self.refresh_segment_maps(false);
                 }
@@ -642,7 +640,7 @@ impl Session {
     /// Undo the latest live edit of label `name`'s segment map.
     pub(in crate::app) fn undo_segment_map(self, name: String) {
         let (Some(identity), Some(expected_revision)) = (
-            self.workspace_request_identity(),
+            self.workspace_requests.identity(),
             self.resources
                 .features()
                 .label_layers()
@@ -670,7 +668,7 @@ impl Session {
                 Ok(response) => {
                     self.commit_segment_map_status(&identity, &name, response.status);
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("undo merge: {message}"));
                     self.refresh_segment_maps(false);
                 }
@@ -685,7 +683,7 @@ impl Session {
         ids: Vec<u64>,
         operation: ReviewOperation,
     ) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -751,14 +749,14 @@ impl Session {
             )
             .await
             {
-                Ok(updated) if self.accepts_workspace_request(&identity) => {
+                Ok(updated) if self.workspace_requests.accepts(&identity) => {
                     self.dispatch_feature(FeatureCommand::SetLabelReview {
                         layer: LayerId::new(name.clone()),
                         value: Some(updated),
                     });
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string());
                     self.refresh_label_reviews();
                 }
@@ -773,7 +771,7 @@ impl Session {
         ids: Vec<u64>,
         operation: ReviewOperation,
     ) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -830,7 +828,7 @@ impl Session {
             )
             .await
             {
-                Ok(updated) if self.accepts_workspace_request(&identity) => {
+                Ok(updated) if self.workspace_requests.accepts(&identity) => {
                     self.dispatch_feature(FeatureCommand::SetObjectReview {
                         layer: LayerId::new(name.clone()),
                         value: Some(updated),
@@ -854,7 +852,7 @@ impl Session {
                     }
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string());
                     self.refresh_object_reviews();
                     self.reload_object_layer(name);
@@ -893,7 +891,7 @@ impl Session {
         {
             return;
         }
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let store = self.resources.measurements();
@@ -911,7 +909,7 @@ impl Session {
                 Ok(target) => delete_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             match result {
@@ -932,7 +930,7 @@ impl Session {
     }
 
     pub(in crate::app) fn refresh_segmentation_trash(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let features = self.resources.features();
@@ -949,7 +947,7 @@ impl Session {
             };
         spawn_local(async move {
             let result = get_route(&target).await;
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             match result {
@@ -962,7 +960,7 @@ impl Session {
     }
 
     pub(in crate::app) fn restore_segmentation(self, id: String) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let target =
@@ -979,7 +977,7 @@ impl Session {
             };
         spawn_local(async move {
             let result = post_route(&target, &()).await;
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             match result {
@@ -1060,7 +1058,7 @@ impl Session {
             }
         }
         self.relayout();
-        self.request_gate_plot();
+        self.gates.request_plot();
     }
 
     pub(in crate::app) fn close_gate_editor(self) {
@@ -1104,89 +1102,9 @@ impl Session {
         );
     }
 
-    pub(in crate::app) fn request_gate_plot(self) {
-        let store = self.resources.measurements();
-        let Some(identity) = self.workspace_request_identity() else {
-            return;
-        };
-        let (Some(dataset), Some(editor)) = (
-            self.dataset.get_untracked(),
-            store.gate_editor().get_untracked(),
-        ) else {
-            return;
-        };
-        let generation = store.gate_generation().wrapping_add(1);
-        let controller = match web_sys::AbortController::new() {
-            Ok(controller) => controller,
-            Err(_) => return,
-        };
-        store.apply(crate::app::MeasurementCommand::Gate(
-            crate::app::GateTransition::RequestStarted {
-                generation,
-                abort: Some(controller.clone()),
-            },
-        ));
-        let empty = newvolim_protocol::NoParameters {};
-        let target = api::route_target::<newvolim_api_contracts::endpoints::ObjectGatePlot>(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                dataset,
-                objects: editor.object_name.clone(),
-            },
-            &empty,
-        );
-        let (kind, x, y, color) = match editor.plot {
-            crate::app::GatePlotSpec::Histogram { x } => (GatePlotKind::Histogram, x, None, None),
-            crate::app::GatePlotSpec::Scatter { x, y, color } => {
-                (GatePlotKind::Scatter, x, Some(y), color)
-            }
-        };
-        let request = GatePlotRequest {
-            kind,
-            x,
-            y,
-            color,
-            x_range: None,
-            bins: 64,
-            gate: editor.gate,
-        };
-        spawn_local(async move {
-            let result = match target {
-                Ok(target) => post_route_abortable(&target, &request, &controller.signal()).await,
-                Err(error) => Err(error.into()),
-            };
-            if !self.accepts_workspace_request(&identity) || store.gate_generation() != generation {
-                return;
-            }
-            store.apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::RequestFinished {
-                    generation,
-                    result: result.map_err(|message| message.to_string()),
-                },
-            ));
-        });
-    }
-
-    pub(in crate::app) fn schedule_gate_plot(self) {
-        let Some(identity) = self.workspace_request_identity() else {
-            return;
-        };
-        let store = self.resources.measurements();
-        let generation = store.gate_generation().wrapping_add(1);
-        store.apply(crate::app::MeasurementCommand::Gate(
-            crate::app::GateTransition::RequestScheduled(generation),
-        ));
-        spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(100).await;
-            if self.accepts_workspace_request(&identity) && store.gate_generation() == generation {
-                self.request_gate_plot();
-            }
-        });
-    }
-
     pub(in crate::app) fn apply_gate_to_review(self, operation: GateReviewOperation) {
         let (Some(identity), Some(editor)) = (
-            self.workspace_request_identity(),
+            self.workspace_requests.identity(),
             self.resources.measurements().gate_editor().get_untracked(),
         ) else {
             return;
@@ -1232,9 +1150,9 @@ impl Session {
             )
             .await
             {
-                Ok(evaluated) if self.accepts_workspace_request(&identity) => evaluated,
+                Ok(evaluated) if self.workspace_requests.accepts(&identity) => evaluated,
                 Ok(_) => return,
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string());
                     return;
                 }
@@ -1268,16 +1186,16 @@ impl Session {
             )
             .await
             {
-                Ok(updated) if self.accepts_workspace_request(&identity) => {
+                Ok(updated) if self.workspace_requests.accepts(&identity) => {
                     self.dispatch_feature(FeatureCommand::SetObjectReview {
                         layer: LayerId::new(name.clone()),
                         value: Some(updated),
                     });
                     self.reload_object_layer(name.clone());
-                    self.request_gate_plot();
+                    self.gates.request_plot();
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string());
                     self.refresh_object_reviews();
                     self.reload_object_layer(name);
@@ -1288,7 +1206,7 @@ impl Session {
     }
 
     pub(in crate::app) fn export_objects(self, name: String, population: ExportPopulation) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let gate = (matches!(population, ExportPopulation::Gated))
@@ -1315,84 +1233,18 @@ impl Session {
                 Err(error) => Err(error.into()),
             };
             match result {
-                Ok(bytes) if self.accepts_workspace_request(&identity) => {
+                Ok(bytes) if self.workspace_requests.accepts(&identity) => {
                     if let Err(message) = download_bytes(&bytes, &format!("{name}-objects.csv")) {
                         self.fail(message.to_string());
                     }
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
             }
         });
-    }
-
-    pub(in crate::app) fn set_gate_kind(self, kind: GatePlotKind) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::KindSelected(kind),
-            ));
-        self.request_gate_plot();
-    }
-
-    pub(in crate::app) fn set_gate_axis(self, axis: usize, column: String) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::AxisSelected { axis, column },
-            ));
-        self.request_gate_plot();
-    }
-
-    pub(in crate::app) fn set_gate_color(self, column: String) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::ColorSelected((!column.is_empty()).then_some(column)),
-            ));
-        self.request_gate_plot();
-    }
-
-    pub(in crate::app) fn set_gate_lut(self, lut: MeasurementLut) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::LutSelected(lut),
-            ));
-    }
-
-    pub(in crate::app) fn set_range_gate(self, endpoint: usize, value: f64, additive: bool) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::RangeSet {
-                    endpoint,
-                    value,
-                    additive,
-                },
-            ));
-        self.schedule_gate_plot();
-    }
-
-    pub(in crate::app) fn set_polygon_gate(self, vertices: Vec<[f64; 2]>, additive: bool) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::PolygonSet { vertices, additive },
-            ));
-        self.schedule_gate_plot();
-    }
-
-    pub(in crate::app) fn remove_gate_clause(self, index: usize) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::ClauseRemoved(index),
-            ));
-        self.schedule_gate_plot();
     }
 
     pub(in crate::app) fn centre_object(self, centroid: [f64; 3]) {
@@ -1415,7 +1267,7 @@ impl Session {
     }
 
     pub(in crate::app) fn inspect_object_id(self, name: String, id: u64) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let layer_id = LayerId::new(name.clone());
@@ -1432,7 +1284,7 @@ impl Session {
         spawn_local(async move {
             match get_route(&target).await {
                 Ok(item)
-                    if self.accepts_workspace_request(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && self
                             .resources
                             .measurements()
@@ -1450,7 +1302,7 @@ impl Session {
                     self.store_selected_object(&name, item)
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("object inspection: {message}"))
                 }
                 Err(_) => {}
@@ -1593,7 +1445,7 @@ impl Session {
         delay_ms: u32,
         plane: Plane,
     ) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let store = self.resources.measurements();
@@ -1643,7 +1495,7 @@ impl Session {
                 gloo_timers::future::TimeoutFuture::new(delay_ms).await;
             }
             let current = || {
-                self.accepts_workspace_request(&identity)
+                self.workspace_requests.accepts(&identity)
                     && store
                         .object_query_generations()
                         .get(&generation_key)
@@ -1692,7 +1544,7 @@ impl Session {
         additive: bool,
     ) {
         let [x, y, z] = xyz;
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -1730,7 +1582,7 @@ impl Session {
             let request_identity = identity.clone();
             spawn_local(async move {
                 let result = get_route(&target).await;
-                if !self.accepts_workspace_request(&request_identity) {
+                if !self.workspace_requests.accepts(&request_identity) {
                     return;
                 }
                 match result {
@@ -1824,7 +1676,7 @@ impl Session {
                 Ok(target) => target,
                 Err(message) => return self.fail(message.to_string()),
             };
-            let Some(identity) = self.workspace_request_identity() else {
+            let Some(identity) = self.workspace_requests.identity() else {
                 return;
             };
             let layer_id = LayerId::new(name.clone());
@@ -1836,7 +1688,7 @@ impl Session {
             spawn_local(async move {
                 match get_route(&target).await {
                     Ok(value)
-                        if self.accepts_workspace_request(&identity)
+                        if self.workspace_requests.accepts(&identity)
                             && self
                                 .resources
                                 .measurements()
@@ -1855,7 +1707,7 @@ impl Session {
                         self.store_selected_object(&name, value);
                     }
                     Ok(_) => {}
-                    Err(message) if self.accepts_workspace_request(&identity) => {
+                    Err(message) if self.workspace_requests.accepts(&identity) => {
                         self.fail(format!("object inspection: {message}"))
                     }
                     Err(_) => {}
@@ -1866,7 +1718,7 @@ impl Session {
 
     pub(in crate::app) fn inspect_hovered_labels(self, plane: Plane, xyz: [u32; 3]) {
         let [x, y, z] = xyz;
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -1891,7 +1743,7 @@ impl Session {
             .dispatch_domain(FeatureDomainCommand::BeginLabelHover { generation });
         spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(60).await;
-            if !self.accepts_workspace_request(&identity)
+            if !self.workspace_requests.accepts(&identity)
                 || features.label_hover_generation() != generation
             {
                 return;
@@ -1920,7 +1772,7 @@ impl Session {
                 let request_identity = identity.clone();
                 spawn_local(async move {
                     let Ok(value) = get_route(&target).await else {
-                        if self.accepts_workspace_request(&request_identity)
+                        if self.workspace_requests.accepts(&request_identity)
                             && features.label_hover_generation() == generation
                         {
                             features.dispatch_domain(FeatureDomainCommand::RemoveHoveredLabel(
@@ -1929,7 +1781,7 @@ impl Session {
                         }
                         return;
                     };
-                    if !self.accepts_workspace_request(&request_identity)
+                    if !self.workspace_requests.accepts(&request_identity)
                         || features.label_hover_generation() != generation
                     {
                         return;
@@ -1948,7 +1800,7 @@ impl Session {
     }
 
     pub(in crate::app) fn open_label_context(self, x: u32, y: u32, z: u32, client: [i32; 2]) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
@@ -1996,7 +1848,7 @@ impl Session {
                 let Ok(label) = get_route(&value_target).await else {
                     return;
                 };
-                if !self.accepts_workspace_request(&request_identity) || label.id == 0 {
+                if !self.workspace_requests.accepts(&request_identity) || label.id == 0 {
                     return;
                 }
                 let proof = has_map.then(|| ProofContext {
@@ -2021,7 +1873,7 @@ impl Session {
                     }
                     .and_then(|value| value.get("toggled").and_then(|value| value.as_bool()))
                     .unwrap_or(true);
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     store.apply(crate::app::MeasurementCommand::ObjectContextOpened(
@@ -2050,7 +1902,7 @@ impl Session {
                     }
                 };
                 match get_route(&target).await {
-                    Ok(item) if self.accepts_workspace_request(&request_identity) => {
+                    Ok(item) if self.workspace_requests.accepts(&request_identity) => {
                         let centroid = [
                             item.get("x")
                                 .and_then(|value| value.as_f64())
@@ -2080,7 +1932,7 @@ impl Session {
                         self.store_selected_object(&objects, item);
                     }
                     Ok(_) => {}
-                    Err(message) if self.accepts_workspace_request(&request_identity) => {
+                    Err(message) if self.workspace_requests.accepts(&request_identity) => {
                         self.fail(format!("label object inspection: {message}"))
                     }
                     Err(_) => {}
@@ -2100,7 +1952,7 @@ impl Session {
         else {
             return;
         };
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let features = self.resources.features();
@@ -2115,11 +1967,11 @@ impl Session {
                 Err(error) => Err(error.into()),
             };
             match result {
-                Ok(rows) if self.accepts_workspace_request(&identity) => {
+                Ok(rows) if self.workspace_requests.accepts(&identity) => {
                     features.dispatch_domain(FeatureDomainCommand::LoadRegionCounts(rows));
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("region counts: {message}"))
                 }
                 Err(_) => {}

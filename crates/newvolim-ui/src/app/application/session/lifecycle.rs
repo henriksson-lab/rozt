@@ -219,8 +219,13 @@ impl Session {
     pub(in crate::app) fn new() -> Self {
         let analysis = AnalysisDomainStore::new();
         let origin = RwSignal::new(String::new());
+        let dataset = RwSignal::new(None);
         let catalog = RwSignal::new(CatalogStore::default());
         let requests = super::requests::SessionRequestAuthority::new();
+        let resources = super::resources::SessionResources::new();
+        let workspace_requests =
+            super::requests::WorkspaceRequestController::new(origin, dataset, requests, resources);
+        let gates = super::gating::GateController::new(workspace_requests, resources);
         let plate = PlateDomainStore::new();
         let status = RwSignal::new("Not connected".into());
         let error = RwSignal::new(None);
@@ -237,14 +242,16 @@ impl Session {
             dataset_locators: RwSignal::new(Vec::new()),
             catalog,
             catalog_view: CatalogViewStore::new(),
-            dataset: RwSignal::new(None),
+            dataset,
             dataset_key: RwSignal::new(None),
             open_datasets: RwSignal::new(saved_open_datasets()),
-            resources: super::resources::SessionResources::new(),
+            resources,
             route,
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
             requests,
+            workspace_requests,
+            gates,
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),

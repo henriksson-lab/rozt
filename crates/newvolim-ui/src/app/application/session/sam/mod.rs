@@ -63,7 +63,7 @@ impl Session {
                 delete_route(&target)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !self.accepts_workspace_request(identity) {
+                if !self.workspace_requests.accepts(identity) {
                     return Err("SAM workspace changed while preparing prompts".into());
                 }
                 segmentation.apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
@@ -106,7 +106,7 @@ impl Session {
                     let _ = delete_route(&target).await;
                 }
             }
-            if !self.accepts_workspace_request(identity) {
+            if !self.workspace_requests.accepts(identity) {
                 return Err("SAM workspace changed while preparing prompts".into());
             }
             segmentation.apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
@@ -129,7 +129,7 @@ impl Session {
                     .await
                     .map_err(|error| error.to_string())?,
             );
-            if !self.accepts_workspace_request(identity) {
+            if !self.workspace_requests.accepts(identity) {
                 return Err("SAM workspace changed while preparing prompts".into());
             }
             segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(
@@ -197,7 +197,7 @@ impl Session {
                 &empty,
             )?;
             match patch_route_binary(&target, encoded).await {
-                Ok(next) if self.accepts_workspace_request(identity) => state = next,
+                Ok(next) if self.workspace_requests.accepts(identity) => state = next,
                 Ok(_) => return Err("SAM workspace changed while preparing prompts".into()),
                 Err(message) => {
                     if segmentation.work_area().get_untracked().is_none() {
@@ -213,7 +213,7 @@ impl Session {
                         ) {
                             let _ = delete_route(&target).await;
                         }
-                        if self.accepts_workspace_request(identity) {
+                        if self.workspace_requests.accepts(identity) {
                             segmentation
                                 .apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
                             segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(
@@ -225,7 +225,7 @@ impl Session {
                 }
             }
         }
-        if !self.accepts_workspace_request(identity) {
+        if !self.workspace_requests.accepts(identity) {
             return Err("SAM workspace changed while preparing prompts".into());
         }
         segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(wanted));

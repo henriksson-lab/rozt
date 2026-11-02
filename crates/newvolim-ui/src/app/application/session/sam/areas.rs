@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 impl Session {
     pub(in crate::app) fn create_sam_training_snapshot(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(dataset) = self.dataset.get_untracked() else {
@@ -96,7 +96,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(snapshot) => {
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     self.set_ui_status(format!(
@@ -106,7 +106,7 @@ impl Session {
                     ));
                     self.refresh_annotation_snapshots(dataset);
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
                 }
                 Err(_) => {}
@@ -185,7 +185,7 @@ impl Session {
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamPositive));
             self.set_ui_status(format!("SAM work area: {}", area.name));
             if area.preview.is_some() {
-                let Some(identity) = self.workspace_request_identity() else {
+                let Some(identity) = self.workspace_requests.identity() else {
                     return;
                 };
                 let segmentation = self.resources.segmentation();
@@ -206,7 +206,7 @@ impl Session {
                         Err(error) => Err(error.into()),
                     } {
                         if let Ok(preview) = decode_sam_preview_binary(&bytes) {
-                            if self.accepts_workspace_request(&identity)
+                            if self.workspace_requests.accepts(&identity)
                                 && segmentation
                                     .work_area()
                                     .get_untracked()
@@ -314,7 +314,7 @@ impl Session {
             .segmentation()
             .apply(crate::app::SegmentationCommand::InferenceChanged(true));
         self.set_ui_status("Creating SAM work area…");
-        let Some(request_identity) = self.workspace_request_identity() else {
+        let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
@@ -333,7 +333,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(area) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
@@ -345,7 +345,7 @@ impl Session {
                     self.select_sam_work_area(Some(area.id));
                 }
                 Err(message) => {
-                    if !self.accepts_workspace_request(&request_identity) {
+                    if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
                     segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
@@ -404,7 +404,7 @@ impl Session {
         self.status
             .set(format!("Deleting SAM work area ‘{}’…", area.name));
         let origin = self.origin.get_untracked();
-        let request_identity = self.workspace_request_identity();
+        let request_identity = self.workspace_requests.identity();
         let annotations = self.resources.annotations();
         let segmentation = self.resources.segmentation();
         spawn_local(async move {
@@ -424,7 +424,7 @@ impl Session {
                 Ok(_) => {
                     if request_identity
                         .as_ref()
-                        .is_none_or(|identity| !self.accepts_workspace_request(identity))
+                        .is_none_or(|identity| !self.workspace_requests.accepts(identity))
                     {
                         return;
                     }
@@ -439,7 +439,7 @@ impl Session {
                 Err(message) => {
                     if request_identity
                         .as_ref()
-                        .is_none_or(|identity| !self.accepts_workspace_request(identity))
+                        .is_none_or(|identity| !self.workspace_requests.accepts(identity))
                     {
                         return;
                     }
@@ -638,7 +638,7 @@ impl Session {
     }
 
     pub(in crate::app) fn save_sam_work_area(self) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let segmentation = self.resources.segmentation();
@@ -678,7 +678,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(mut saved) => {
-                    if !self.accepts_workspace_request(&identity) {
+                    if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
                     segmentation
@@ -702,13 +702,13 @@ impl Session {
                     }
                     true
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => {
+                Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string());
                     false
                 }
                 Err(_) => return,
             };
-            if !self.accepts_workspace_request(&identity) {
+            if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             segmentation.apply(crate::app::SegmentationCommand::AreaSaveInflightChanged(

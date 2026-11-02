@@ -4,6 +4,7 @@ mod annotation_editors;
 mod annotation_placement;
 mod annotations;
 mod capabilities;
+mod gating;
 mod instance_annotations;
 mod instance_overlays;
 mod jobs;
@@ -52,7 +53,7 @@ use crate::app::{
 use crate::session_shell::SessionShellState;
 use capabilities::SessionCapabilities;
 use leptos::prelude::*;
-use requests::SessionRequestAuthority;
+use requests::{SessionRequestAuthority, WorkspaceRequestController};
 use resources::SessionResources;
 
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
@@ -85,6 +86,8 @@ pub struct Session {
     /// Monotonic connection/auth/catalog epochs. Features receive this narrow authority instead
     /// of raw generation signal writers.
     requests: SessionRequestAuthority,
+    pub(in crate::app) workspace_requests: WorkspaceRequestController,
+    pub(in crate::app) gates: gating::GateController,
     pub(in crate::app) job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
     /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
@@ -785,7 +788,7 @@ impl Session {
     /// Apply a feature presentation transition and execute its coalescible render effects in one
     /// place. UI controls must not reproduce this invalidation sequence themselves.
     pub(in crate::app) fn dispatch_feature(self, command: FeatureCommand) {
-        let Some(identity) = self.workspace_request_identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let measurement = self.resources.measurements();
@@ -801,7 +804,7 @@ impl Session {
             // One browser turn coalesces pointer/slider bursts. Render and persistence paths are
             // themselves generation guarded, so only this latest joined state can be published.
             gloo_timers::future::TimeoutFuture::new(0).await;
-            if self.accepts_workspace_metadata(&identity) {
+            if self.workspace_requests.accepts_metadata(&identity) {
                 self.execute_feature_effects(measurement.take_effects());
             } else {
                 measurement.take_effects();
