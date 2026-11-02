@@ -34,8 +34,8 @@ use crate::api::{
     ChannelEdit, ChannelStateInput, CollectionRangePredicate, DatasetImageDescriptor, FrameGate,
     GateClause, GateDefinition, GatePlotKind, GatePlotResponse, ImageInstanceAddRequest,
     ImageInstanceOrderEdit, JobLifecycleState, JobOutputTarget, LabelSummary, LayerChannelSummary,
-    LineProfileResponse, ObjectRef, OrthogonalPlane, PaneTrails, PolygonGate, ProfileSample,
-    RangeGate, ReviewOperation, SavedGateClause, SavedGateDefinition, SavedPanePreset,
+    LineProfileResponse, ObjectRef, OrthogonalPlane, PaneTrails, PersistedUiCapability,
+    PolygonGate, ProfileSample, RangeGate, ReviewOperation, SavedGateClause, SavedGateDefinition,
     SourceChunkValues, TimeSelectionPolicy, TrackGate, TrackStat,
 };
 use crate::catalog::{
@@ -66,6 +66,7 @@ mod features;
 mod services;
 mod view;
 
+use crate::ui_capabilities::{project_persisted, CapabilityProjection};
 use core::{image_group, request_authority, route_store};
 use features::annotations::{
     editors as annotation_editors, instance_annotations, instance_overlays, placement,
@@ -102,7 +103,9 @@ use placement::{effective_placement, PlacementControls};
 use placement_store::{PlacementCommand, PlacementDomainStore};
 use plane_cache::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache, SourcePlanKey};
 use plane_viewport::PlaneViewport;
-use plate_store::{PlateCommand, PlateDisplayMode, PlateDomainStore};
+#[cfg(feature = "ui-page-plates")]
+use plate_store::PlateDisplayMode;
+use plate_store::{PlateCommand, PlateDomainStore};
 use presentation_store::{PresentationCommand, PresentationDomainStore};
 use proofread::{ProofContext, ProofTool, ProofreadState, SeedSide};
 use render_store::{PaneRenderSession, RenderCommand, RenderStore};
@@ -112,9 +115,11 @@ use segmentation_store::{SamPromptEdit, SegmentationCommand, SegmentationDomainS
 use services::PendingJobSubmission;
 use surface_controls::SurfaceControls;
 use tracking_view::{
-    is_identity_column, GateScopeControls, LineagePanel, SeriesMode, SeriesState, TimeSeriesPanel,
-    TrackScope, TrackSelection, TrackingControls, TrailSettings,
+    is_identity_column, GateScopeControls, SeriesMode, SeriesState, TrackScope, TrackSelection,
+    TrackingControls, TrailSettings,
 };
+#[cfg(feature = "ui-pane-tracking")]
+use tracking_view::{LineagePanel, TimeSeriesPanel};
 
 const MAX_FRAME_SIDE: u32 = 4096;
 const MIN_VOLUME_ZOOM: f32 = 0.25;
@@ -1293,37 +1298,69 @@ fn unique_conversion_output_paths(names: &[String], directory: &str) -> bool {
         .all(|name| paths.insert(conversion_output_path(directory, name)))
 }
 
-fn save_pane_preset(preset: PanePreset, mode: ViewMode) -> SavedPanePreset {
-    match (preset, mode) {
-        (PanePreset::VolumeReview, ViewMode::Volume) => SavedPanePreset::Volume,
-        (PanePreset::TwoDReview, ViewMode::Xz) => SavedPanePreset::Xz,
-        (PanePreset::TwoDReview, ViewMode::Yz) => SavedPanePreset::Yz,
-        (PanePreset::VolumeReview, _) => SavedPanePreset::VolumeReview,
-        (PanePreset::VolumeGate, _) => SavedPanePreset::VolumeGate,
-        (PanePreset::VolumeMovie, _) => SavedPanePreset::VolumeMovie,
-        (PanePreset::TwoDReview, _) => SavedPanePreset::TwoDReview,
-        (PanePreset::TwoDGate, _) => SavedPanePreset::TwoDGate,
-        (PanePreset::TwoDProfile, _) => SavedPanePreset::TwoDProfile,
-        (PanePreset::TwoDLineage, _) => SavedPanePreset::TwoDLineage,
-        (PanePreset::TwoDSeries, _) => SavedPanePreset::TwoDSeries,
-        (PanePreset::TwoDMovie, _) => SavedPanePreset::TwoDMovie,
+fn save_pane_preset(
+    preset: PanePreset,
+    mode: ViewMode,
+    restored: Option<PersistedUiCapability>,
+) -> PersistedUiCapability {
+    let spec = capability(UiCapability::Pane(preset));
+    let view_mode = match mode {
+        ViewMode::Grid => "grid",
+        ViewMode::Xy => "xy",
+        ViewMode::Xz => "xz",
+        ViewMode::Yz => "yz",
+        ViewMode::Volume => "volume",
+    };
+    let mut envelope = restored
+        .filter(|saved| saved.id == spec.id && saved.version == spec.version)
+        .unwrap_or_else(|| PersistedUiCapability {
+            id: spec.id.into(),
+            version: spec.version,
+            settings: serde_json::Value::Object(Default::default()),
+        });
+    if !envelope.settings.is_object() {
+        envelope.settings = serde_json::Value::Object(Default::default());
     }
+    let settings = envelope
+        .settings
+        .as_object_mut()
+        .expect("object assigned above");
+    settings.insert(
+        "viewMode".into(),
+        serde_json::Value::String(view_mode.into()),
+    );
+    envelope
 }
 
-fn apply_saved_pane(session: Session, saved: SavedPanePreset) {
-    match saved {
-        SavedPanePreset::Xz => session.set_view_mode(ViewMode::Xz),
-        SavedPanePreset::Yz => session.set_view_mode(ViewMode::Yz),
-        SavedPanePreset::Volume => session.set_view_mode(ViewMode::Volume),
-        SavedPanePreset::VolumeReview => session.set_pane_preset(PanePreset::VolumeReview),
-        SavedPanePreset::VolumeGate => session.set_pane_preset(PanePreset::VolumeGate),
-        SavedPanePreset::VolumeMovie => session.set_pane_preset(PanePreset::VolumeMovie),
-        SavedPanePreset::TwoDReview => session.set_pane_preset(PanePreset::TwoDReview),
-        SavedPanePreset::TwoDGate => session.set_pane_preset(PanePreset::TwoDGate),
-        SavedPanePreset::TwoDProfile => session.set_pane_preset(PanePreset::TwoDProfile),
-        SavedPanePreset::TwoDLineage => session.set_pane_preset(PanePreset::TwoDLineage),
-        SavedPanePreset::TwoDSeries => session.set_pane_preset(PanePreset::TwoDSeries),
-        SavedPanePreset::TwoDMovie => session.set_pane_preset(PanePreset::TwoDMovie),
+fn apply_saved_pane(session: Session, saved: PersistedUiCapability) {
+    match project_persisted(saved.clone()) {
+        CapabilityProjection::Available(spec) => {
+            let UiCapability::Pane(pane) = spec.capability else {
+                return;
+            };
+            session.set_pane_preset(pane);
+            session
+                .presentation_store()
+                .apply(PresentationCommand::RestoredPaneSelected(saved.clone()));
+            let mode = saved
+                .settings
+                .get("viewMode")
+                .and_then(|value| value.as_str());
+            match mode {
+                Some("xz") => session.set_view_mode(ViewMode::Xz),
+                Some("yz") => session.set_view_mode(ViewMode::Yz),
+                Some("volume") => session.set_view_mode(ViewMode::Volume),
+                Some("xy") => session.set_view_mode(ViewMode::Xy),
+                _ => {}
+            }
+        }
+        CapabilityProjection::Unavailable { persisted, .. } => {
+            session
+                .presentation_store()
+                .apply(PresentationCommand::UnavailablePaneSelected(Some(
+                    persisted,
+                )))
+        }
     }
 }
 
@@ -1534,6 +1571,7 @@ use view::app_component;
 
 #[cfg(test)]
 use analysis_components::preserve_analysis_display;
+#[cfg(feature = "ui-page-analysis")]
 use analysis_components::AnalysisPage;
 use analysis_components::RawPlaneSurface;
 use features::analysis::components as analysis_components;
@@ -1770,7 +1808,9 @@ use catalog_components::FrontPage;
 use catalog_components::LoginPage;
 use view::catalog_components;
 
+#[cfg(feature = "ui-page-plates")]
 use features::plates::components as plate_components;
+#[cfg(feature = "ui-page-plates")]
 use plate_components::PlatesPage;
 
 use features::jobs::components as job_components;
@@ -1788,6 +1828,7 @@ use job_components::saved_catalog_expanded_paths;
 use job_components::saved_catalog_source;
 use job_components::saved_metadata_columns;
 use job_components::saved_open_datasets;
+#[cfg(feature = "ui-page-jobs")]
 use job_components::JobsPage;
 
 #[derive(Clone)]
@@ -1995,12 +2036,14 @@ use gating_volume_components::gateable_columns;
 use gating_volume_components::object_point_matches_gate;
 use gating_volume_components::ui_point_in_polygon;
 use gating_volume_components::AxisSliders;
+#[cfg(feature = "ui-pane-gating")]
 use gating_volume_components::GatePanel;
 use gating_volume_components::VolumePane;
 use gating_volume_components::YAxisSlider;
 
 use sidebar_components::BuildPyramidAction;
 use sidebar_components::LayerCard;
+#[cfg(feature = "ui-pane-movies")]
 use sidebar_components::MoviePane;
 use sidebar_components::Sidebar;
 use view::sidebar_components;

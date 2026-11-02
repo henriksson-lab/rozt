@@ -336,8 +336,12 @@ macro_rules! declare_compat_json_route {
             const MARKER: &'static str = stringify!($marker);
             const ACCESS: AccessClass = $access;
             const COMPATIBILITY: Option<CompatibilityPolicy> = Some(CompatibilityPolicy {
-                owner: stringify!($marker),
-                removal_condition: "handler migrated to the named client path DTO",
+                owner: concat!("newvolim-server handler for ", $path),
+                removal_condition: concat!(
+                    "remove only after the ",
+                    $path,
+                    " handler accepts its declared named Path DTO and its route-specific contract test no longer exercises HandlerPath"
+                ),
                 codec_version: 1,
             });
         }
@@ -372,8 +376,12 @@ macro_rules! declare_compat_transport_route {
             const REQUEST_CONTENT: WireContentType = $request_content;
             const RESPONSE_CONTENT: WireContentType = $response_content;
             const COMPATIBILITY: Option<CompatibilityPolicy> = Some(CompatibilityPolicy {
-                owner: stringify!($marker),
-                removal_condition: "handler migrated to the named client path DTO",
+                owner: concat!("newvolim-server handler for ", $path),
+                removal_condition: concat!(
+                    "remove only after the ",
+                    $path,
+                    " handler accepts its declared named Path DTO and its route-specific contract test no longer exercises HandlerPath"
+                ),
                 codec_version: 1,
             });
         }

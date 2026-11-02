@@ -31,6 +31,7 @@ pub use transform_error::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::Path};
 
     #[test]
     fn level_transform_composes_local_then_shared_transforms() {

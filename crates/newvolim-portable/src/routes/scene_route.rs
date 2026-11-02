@@ -33,19 +33,22 @@ struct PortableRendererAdapter {
     scene: SceneRouteExecutor,
 }
 
-const PORTABLE_RENDERER_ADAPTERS: [PortableRendererAdapter; 3] = [
+const PORTABLE_RENDERER_ADAPTERS: &[PortableRendererAdapter] = &[
+    #[cfg(feature = "renderer-demand")]
     PortableRendererAdapter {
         execution: newvolim_render::RendererExecution::PortableDemand,
         renderer: RouteRenderer::Demand,
         direct: None,
         scene: execute_demand_scene,
     },
+    #[cfg(feature = "renderer-static")]
     PortableRendererAdapter {
         execution: newvolim_render::RendererExecution::PortableStatic,
         renderer: RouteRenderer::Palace,
         direct: Some(execute_palace_direct),
         scene: execute_palace_scene,
     },
+    #[cfg(feature = "renderer-wgpu")]
     PortableRendererAdapter {
         execution: newvolim_render::RendererExecution::PortableWgpu,
         renderer: RouteRenderer::Native,
@@ -95,27 +98,6 @@ fn portable_adapter(
         .iter()
         .find(|adapter| adapter.execution == descriptor.execution)
         .ok_or_else(|| format!("{} is not a portable renderer", descriptor.backend.name()))
-}
-
-fn direct_route_candidates(
-    packet: &newvolim_render::NativePortableCameraDrawInput,
-) -> Vec<&'static PortableRendererAdapter> {
-    // Palace's direct page renderer has no projected-annotation input.  Declaring that
-    // capability here prevents an executor from accidentally dropping those records.
-    newvolim_render::RendererRegistry::builtin()
-        .descriptors()
-        .iter()
-        .filter_map(|descriptor| {
-            let adapter = portable_adapter(descriptor).ok()?;
-            adapter.direct?;
-            if adapter.renderer == RouteRenderer::Palace && !packet.draw.annotation_words.is_empty()
-            {
-                None
-            } else {
-                Some(adapter)
-            }
-        })
-        .collect()
 }
 
 /// Build the complete portable fallback order before executing any renderer.  Store-specific
@@ -168,22 +150,70 @@ pub fn direct_route_physical_rays(
 /// and its depth is then the surface on screen. The native recorder's distances are its
 /// voxel-space ray parameter; they are converted per ray to physical here, so the transported
 /// PFM and the pick share one unit, as `newvolim-render`'s `RayDistanceF32` contract requires.
-pub fn direct_route_frame(
+#[cfg(test)]
+pub(super) fn direct_route_frame(
     session: &LocalSession,
     packet: &newvolim_render::NativePortableCameraDrawInput,
     physical_rays: &[crate::session::PalacePhysicalRay],
 ) -> Result<RouteFrame, String> {
+    direct_route_frame_with_receipt(session, packet, physical_rays).map(|(frame, _)| frame)
+}
+
+/// Execute only renderer-core-admitted direct attempts and return proof for the exact backend
+/// that produced the frame. Executor failure advances only within that immutable plan.
+pub fn direct_route_frame_with_receipt(
+    _session: &LocalSession,
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+    physical_rays: &[crate::session::PalacePhysicalRay],
+) -> Result<(RouteFrame, newvolim_render::planner::ExecutedRenderReceipt), String> {
     if physical_rays.len() != packet.rays.len() {
         return Err("direct route rays do not match the packet".into());
     }
+    let registry = newvolim_render::RendererRegistry::builtin();
+    let intent = newvolim_render::planner::RenderIntent {
+        visible_image_layers: 1,
+        enabled_channels: packet.draw.volume.channels.len(),
+        projected_annotations: !packet.draw.annotation_words.is_empty(),
+        wants_depth: true,
+        ..Default::default()
+    };
+    let render_plan = newvolim_render::planner::plan_with_registry(
+        intent,
+        newvolim_render::planner::RenderEnvironment::PORTABLE_ONLY,
+        &registry,
+    );
     let mut failures = Vec::new();
-    for adapter in direct_route_candidates(packet) {
-        let execute = adapter
-            .direct
-            .expect("direct candidates have a registered executor");
-        match execute(session, packet, physical_rays) {
-            Ok(frame) => return Ok(frame),
-            Err(failure) => failures.push(failure),
+    for plan in render_plan.portable_attempts() {
+        let descriptor = registry
+            .by_backend(plan.backend)
+            .map_err(|error| error.to_string())?;
+        let adapter = portable_adapter(descriptor).map_err(|error| error.to_string())?;
+        let Some(execute) = adapter.direct else {
+            failures.push(format!("{} has no direct adapter", plan.backend.name()));
+            continue;
+        };
+        if adapter.renderer == RouteRenderer::Palace && !packet.draw.annotation_words.is_empty() {
+            failures.push(format!(
+                "{} rejected projected annotations",
+                plan.backend.name()
+            ));
+            continue;
+        }
+        match execute(_session, packet, physical_rays) {
+            Ok(frame) => {
+                let mut consumed = newvolim_render::ExecutedComposition::default();
+                if !packet.draw.annotation_words.is_empty() {
+                    consumed.consumed(
+                        newvolim_render::CompositionSemantic::ProjectedAnnotations,
+                        newvolim_render::CompositionOwner::Backend,
+                    );
+                }
+                let receipt = plan
+                    .executed_receipt(&registry, frame.renderer.backend(), consumed)
+                    .map_err(|error| format!("invalid direct execution receipt: {error:?}"))?;
+                return Ok((frame, receipt));
+            }
+            Err(failure) => failures.push(failure.to_string()),
         }
     }
     Err(failures
@@ -212,6 +242,7 @@ fn execute_palace_direct(
     })
 }
 
+#[cfg(feature = "renderer-wgpu")]
 fn execute_wgpu_direct(
     _session: &LocalSession,
     packet: &newvolim_render::NativePortableCameraDrawInput,
@@ -712,6 +743,7 @@ fn execute_palace_scene(
     })
 }
 
+#[cfg(feature = "renderer-wgpu")]
 fn execute_wgpu_scene(
     _session: &LocalSession,
     _request: NativePortableDrawRequest,

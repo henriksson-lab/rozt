@@ -541,7 +541,16 @@ struct PersistedJobBatch {
     definition_version: u32,
     #[serde(default = "committed_batch_admission")]
     admission: BatchAdmissionState,
+    #[serde(default)]
+    cancellation: Option<BatchCancellationIntent>,
     result: JobBatchSubmissionResult,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchCancellationIntent {
+    remaining_job_ids: Vec<String>,
+    requested_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -840,6 +849,25 @@ pub struct DatasetPublication {
     pub root: PathBuf,
     #[serde(default)]
     pub conflict_policy: JobOutputConflictPolicy,
+    #[serde(default)]
+    pub phase: DatasetPublicationPhase,
+}
+
+/// Durable publication is deliberately two-phase: recovery must be able to distinguish an
+/// output that still has to be installed in its configured root from one that is safe for the
+/// catalog to advertise.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DatasetPublicationPhase {
+    Prepared,
+    Installed,
+}
+
+impl Default for DatasetPublicationPhase {
+    // V1 publication records were written only after installation.
+    fn default() -> Self {
+        Self::Installed
+    }
 }
 
 /// Durable acknowledgement that the catalogue has installed a publication.  This record is

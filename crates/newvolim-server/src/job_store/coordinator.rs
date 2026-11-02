@@ -21,6 +21,24 @@ impl JobCoordinator {
         self.store.cancel(id)
     }
 
+    /// Durably request cancellation for every child before dispatching any individual request.
+    /// Progress is checkpointed child-by-child, so replay after a crash is idempotent.
+    pub fn cancel_batch(&self, owner: &str, id: &str) -> Result<(), String> {
+        let remaining = self.store.prepare_batch_cancellation(owner, id)?;
+        for child_id in remaining {
+            if self
+                .store
+                .detail(&child_id)
+                .is_ok_and(|detail| !detail.summary.state.terminal())
+            {
+                self.store.cancel(&child_id)?;
+            }
+            self.store
+                .record_batch_cancellation_dispatched(id, &child_id)?;
+        }
+        Ok(())
+    }
+
     pub fn pause(&self, id: &str) -> Result<JobSummary, String> {
         self.store.pause(id)
     }

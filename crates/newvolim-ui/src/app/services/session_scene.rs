@@ -719,10 +719,17 @@ impl Session {
             instance_overlays: self.instance_overlay_requests(),
             scene: self.current_scientific_scene(),
             workspace: WorkspaceView {
-                pane_preset: save_pane_preset(
-                    self.presentation_store().pane_preset().get_untracked(),
-                    self.presentation_store().view_mode().get_untracked(),
-                ),
+                pane_preset: self
+                    .presentation_store()
+                    .unavailable_pane()
+                    .get_untracked()
+                    .unwrap_or_else(|| {
+                        save_pane_preset(
+                            self.presentation_store().pane_preset().get_untracked(),
+                            self.presentation_store().view_mode().get_untracked(),
+                            self.presentation_store().restored_pane(),
+                        )
+                    }),
                 zoom_2d: {
                     let zoom = self.workspace_store().zoom_2d.get_untracked();
                     [zoom.xy, zoom.xz, zoom.yz]

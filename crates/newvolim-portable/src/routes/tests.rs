@@ -193,6 +193,14 @@ fn chunk_cache_serves_repeat_frames_and_level_choice_skips_levels_that_cannot_fi
         2,
         "session clones share packed pages"
     );
+    session
+        .bind_image_layer_identity(layer_id, "rebound-dataset", "revision-2")
+        .unwrap();
+    assert_eq!(
+        session.page_cache_stats().2,
+        0,
+        "rebinding immutable source identity invalidates packed pages"
+    );
     // The chunk route reads through the same cache.
     let words = layer_chunk_words(&session, layer_id.0, 1, 0, &[Xyz::from([1, 1, 0])]).unwrap();
     assert_eq!(

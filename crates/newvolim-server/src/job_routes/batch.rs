@@ -392,7 +392,7 @@ async fn coordinate_job_batch(
     let mut children = Vec::with_capacity(requests.len());
     for (request, (reserved_job_id, _)) in requests.into_iter().zip(&planned_children) {
         let input = request.input_dataset.clone();
-        let (_, Json(summary)) = match submit_job_impl(
+        let summary = match submit_job_impl(
             state.clone(),
             identity.clone(),
             request,
@@ -508,16 +508,7 @@ pub(crate) async fn cancel_job_batch(
     let owner = identity.0.clone();
     let batch_id = id.clone();
     bounded_storage(move || -> Result<(), String> {
-        let batch = jobs.batch(&owner, &batch_id)?;
-        for child in batch.jobs {
-            if jobs
-                .detail(&child.job_id.0)
-                .is_ok_and(|detail| !detail.summary.state.terminal())
-            {
-                jobs.cancel(&child.job_id.0)?;
-            }
-        }
-        Ok(())
+        jobs.coordinator().cancel_batch(&owner, &batch_id)
     })
     .await
     .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?

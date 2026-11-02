@@ -28,11 +28,28 @@ while IFS=: read -r source line content; do
     case "$source" in
         */tests.rs|*/tests/*) continue ;;
     esac
-    if (( line <= 8 )); then
-        printf '%s:%s: production parent glob import is forbidden: %s\n' \
-            "$source" "$line" "$content" >&2
-        status=1
+    test_start="$(rg -n -m1 '^#\[cfg\(test\)\]' "$source" | cut -d: -f1 || true)"
+    if [[ -n "$test_start" ]] && (( line >= test_start )); then
+        continue
     fi
+    printf '%s:%s: production parent glob import is forbidden: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
 done < <(rg -n '^(pub\([^)]*\)[[:space:]]+)?use super::\*;' crates -g '*.rs' || true)
+
+# A parent module must not recreate a child facade with a glob re-export. Scan complete files and
+# all Rust visibility spellings; limiting this to the prologue previously missed late re-exports.
+while IFS=: read -r source line content; do
+    case "$source" in
+        */tests.rs|*/tests/*) continue ;;
+    esac
+    test_start="$(rg -n -m1 '^#\[cfg\(test\)\]' "$source" | cut -d: -f1 || true)"
+    if [[ -n "$test_start" ]] && (( line >= test_start )); then
+        continue
+    fi
+    printf '%s:%s: production child glob re-export is forbidden: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]]+(self::|super::|crate::)[^;]*::\*;' crates -g '*.rs' || true)
 
 exit "$status"

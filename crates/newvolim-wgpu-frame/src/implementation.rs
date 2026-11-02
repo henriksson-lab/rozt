@@ -9,8 +9,8 @@ use std::{env, fs, path::PathBuf, sync::mpsc, time::Instant};
 
 use newvolim_io::{
     level_transform, read_source_array_info, read_source_dataset_metadata, read_v3_raw_u16_volume,
-    DatasetReadSource, LocalSourcePolicy, LocalZarrStore, RemoteSourcePolicy, RemoteZarrStore,
-    S3SourcePolicy, S3ZarrStore, MAX_REMOTE_ASSET_BYTES,
+    DatasetReadSource, LocalSourcePolicy, RemoteSourcePolicy, S3SourcePolicy, SourceRegistry,
+    MAX_REMOTE_ASSET_BYTES,
 };
 use newvolim_render::{
     NativeLayerDescriptor, NativePortableCameraDrawInput, NativePortableDrawInput,
@@ -1120,19 +1120,45 @@ fn physical_ray_step(
 }
 
 fn open_source(source: &SourceArgument) -> Result<Box<dyn DatasetReadSource>, String> {
-    match source {
-        SourceArgument::Local(root) => open_local_source(root),
-        SourceArgument::Https {
-            root,
-            allowed_hosts,
-        } => open_https_source(root, allowed_hosts),
+    let local_roots = match source {
+        SourceArgument::Local(root) => vec![root
+            .parent()
+            .ok_or_else(|| format!("dataset root {} has no parent directory", root.display()))?
+            .to_path_buf()],
+        _ => Vec::new(),
+    };
+    let allowed_hosts = match source {
+        SourceArgument::Https { allowed_hosts, .. } => allowed_hosts.clone(),
+        _ => Vec::new(),
+    };
+    let local = LocalSourcePolicy::new(local_roots)
+        .map_err(|error| format!("invalid local source policy: {error}"))?;
+    let remote = RemoteSourcePolicy::new(allowed_hosts)
+        .map_err(|error| format!("invalid HTTPS source policy: {error}"))?;
+    let mut registry = SourceRegistry::new(local, remote, MAX_REMOTE_ASSET_BYTES)
+        .map_err(|error| format!("invalid source registry: {error}"))?;
+    if let SourceArgument::S3 {
+        bucket, profile, ..
+    } = source
+    {
+        registry = registry.with_s3_policy(
+            S3SourcePolicy::new(vec![bucket.clone()], vec![profile.clone()])
+                .map_err(|error| format!("invalid S3 source policy: {error}"))?,
+        );
+    }
+    let result = match source {
+        SourceArgument::Local(root) => registry.open_local(root),
+        SourceArgument::Https { root, .. } => registry.open_https(root),
         SourceArgument::S3 {
             bucket,
             prefix,
             profile,
             region,
-        } => open_s3_source(bucket, prefix, profile, region.as_deref()),
-    }
+        } => registry.open_s3(bucket, prefix, profile, region.as_deref()),
+    };
+    result
+        .map(|source| Box::new(source) as Box<dyn DatasetReadSource>)
+        .map_err(|error| format!("dataset source rejected: {error}"))
 }
 
 fn source_description(source: &SourceArgument) -> String {
@@ -1141,48 +1167,6 @@ fn source_description(source: &SourceArgument) -> String {
         SourceArgument::Https { root, .. } => root.clone(),
         SourceArgument::S3 { bucket, prefix, .. } => format!("s3://{bucket}/{prefix}"),
     }
-}
-
-fn open_local_source(root: &PathBuf) -> Result<Box<dyn DatasetReadSource>, String> {
-    let parent = root
-        .parent()
-        .ok_or_else(|| format!("dataset root {} has no parent directory", root.display()))?;
-    let policy = LocalSourcePolicy::new(vec![parent.to_path_buf()])
-        .map_err(|error| format!("invalid local source policy: {error}"))?;
-    LocalZarrStore::open(&policy, root, MAX_REMOTE_ASSET_BYTES)
-        .map(|source| Box::new(source) as Box<dyn DatasetReadSource>)
-        .map_err(|error| format!("local source rejected: {error}"))
-}
-
-fn open_https_source(
-    root: &str,
-    allowed_hosts: &[String],
-) -> Result<Box<dyn DatasetReadSource>, String> {
-    let policy = RemoteSourcePolicy::new(allowed_hosts.iter().cloned())
-        .map_err(|error| format!("invalid HTTPS source policy: {error}"))?;
-    RemoteZarrStore::new(policy, root, MAX_REMOTE_ASSET_BYTES)
-        .map(|source| Box::new(source) as Box<dyn DatasetReadSource>)
-        .map_err(|error| format!("HTTPS source rejected: {error}"))
-}
-
-fn open_s3_source(
-    bucket: &str,
-    prefix: &str,
-    profile: &str,
-    region: Option<&str>,
-) -> Result<Box<dyn DatasetReadSource>, String> {
-    let policy = S3SourcePolicy::new(vec![bucket.to_owned()], vec![profile.to_owned()])
-        .map_err(|error| format!("invalid S3 source policy: {error}"))?;
-    S3ZarrStore::new(
-        policy,
-        bucket,
-        prefix,
-        profile,
-        region,
-        MAX_REMOTE_ASSET_BYTES,
-    )
-    .map(|source| Box::new(source) as Box<dyn DatasetReadSource>)
-    .map_err(|error| format!("S3 source rejected: {error}"))
 }
 
 /// Resolve `--level auto` to the finest declared level whose uncompressed uint16 payload fits

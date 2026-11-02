@@ -198,6 +198,7 @@ fn incomplete_batch_recovery_releases_its_durable_output_reservations() {
             definition_id: BuiltinJobDefinition::BeadLayerDistance.id().into(),
             definition_version: 1,
             admission: BatchAdmissionState::Preparing,
+            cancellation: None,
             result: JobBatchSubmissionResult {
                 batch_id: JobBatchId(batch_id.into()),
                 mode: JobBatchMode::MapEach,
@@ -542,6 +543,7 @@ fn publication_intent_is_durable_before_catalog_acknowledgement() {
         dataset_name: "result".into(),
         root: root.path().join("result.ome.zarr"),
         conflict_policy: JobOutputConflictPolicy::Fail,
+        phase: DatasetPublicationPhase::Installed,
     };
     let path = root.path().join("publication.json");
     write_json_atomic(&path, &expected).unwrap();
@@ -626,6 +628,48 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
 }
 
 #[test]
+fn batch_cancellation_checkpoints_each_dispatched_child() {
+    let root = tempfile::tempdir().unwrap();
+    let store = bead_store(root.path(), false);
+    let batch = store
+        .save_batch(
+            "owner",
+            CONVERT_OMEZARR_DEFINITION,
+            1,
+            JobBatchMode::MapEach,
+            vec![("child-a".into(), None), ("child-b".into(), None)],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store
+            .prepare_batch_cancellation("owner", &batch.batch_id.0)
+            .unwrap(),
+        vec!["child-a".to_owned(), "child-b".to_owned()]
+    );
+    store
+        .record_batch_cancellation_dispatched(&batch.batch_id.0, "child-a")
+        .unwrap();
+    assert_eq!(
+        store
+            .read_batch(&batch.batch_id.0)
+            .unwrap()
+            .cancellation
+            .unwrap()
+            .remaining_job_ids,
+        vec!["child-b".to_owned()]
+    );
+    store
+        .record_batch_cancellation_dispatched(&batch.batch_id.0, "child-b")
+        .unwrap();
+    assert!(store
+        .read_batch(&batch.batch_id.0)
+        .unwrap()
+        .cancellation
+        .is_none());
+}
+
+#[test]
 fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);
@@ -688,6 +732,9 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     assert_eq!(publishing.progress.phase, "publishing");
     assert!(publishing.finished_at_ms.is_none());
     assert!(store.root.join(job_id).join("publication.json").is_file());
+    let publication: DatasetPublication =
+        read_json(&store.root.join(job_id).join("publication.json")).unwrap();
+    assert_eq!(publication.phase, DatasetPublicationPhase::Installed);
     assert_eq!(store.output_reservations.lock().unwrap().len(), 1);
 
     store.publication_coordinator().acknowledge(job_id).unwrap();

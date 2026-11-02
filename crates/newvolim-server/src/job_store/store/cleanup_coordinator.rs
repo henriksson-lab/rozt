@@ -17,7 +17,7 @@ use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 
 impl JobStore {
-    pub fn cancel(&self, id: &str) -> Result<JobSummary, String> {
+    pub(in super::super) fn cancel(&self, id: &str) -> Result<JobSummary, String> {
         let (summary, prepared_review) = self.commit_summary_change(
             id,
             Some("cancelling"),
@@ -198,7 +198,9 @@ impl JobStore {
         }
         publish_sam_review(&review, &working_root, id)?;
         if let Some(output) = &resolved.separate_output {
+            let prepared = self.persist_publication_intent(id, output)?;
             publish_separate_output(self.output_root_for(output)?, output, id)?;
+            self.mark_publication_installed(id, prepared)?;
             let object = result
                 .as_object_mut()
                 .ok_or("job result must be a JSON object")?;
@@ -227,11 +229,9 @@ impl JobStore {
             }
         }
         let awaiting_publication = resolved.separate_output.is_some();
-        let publication = resolved
-            .separate_output
-            .as_ref()
-            .map(|output| self.persist_publication_intent(id, output))
-            .transpose()?;
+        let publication = resolved.separate_output.as_ref().map(|_| {
+            read_json(&self.root.join(id).join("publication.json"))
+        }).transpose()?;
         let mut next = job.summary.clone();
         if awaiting_publication {
             next.state = JobStateMachine::apply(next.state, JobEvent::PublicationStarted)

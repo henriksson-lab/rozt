@@ -49,7 +49,7 @@ mod renderer_context;
 pub use renderer_context::PortableRendererContext;
 
 mod page_cache;
-use page_cache::SessionPageCache;
+use page_cache::{PackedPageKey, SessionPageCache};
 
 mod chunk_io;
 pub use chunk_io::DatasetPixels;
@@ -265,6 +265,29 @@ struct LayerDataset {
 fn default_publication() -> PinnedDatasetVersion {
     PinnedDatasetVersion::try_from(DatasetVersion(1))
         .expect("the compatibility publication is nonzero")
+}
+
+/// Stable-enough local publication identity for callers that have not yet bound catalogue
+/// identity. It changes when either NGFF root metadata document changes and never aliases two
+/// canonical roots; catalogue-backed hosts replace it with their immutable revision.
+fn local_source_identity(root: &Path) -> (String, String) {
+    let dataset_id = root.display().to_string();
+    let mut parts = Vec::new();
+    for name in ["zarr.json", ".zattrs", ".zgroup"] {
+        let path = root.join(name);
+        if let Ok(metadata) = fs::metadata(path) {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            parts.push(format!(
+                "{name}:{}:{}",
+                metadata.len(),
+                modified.map_or(0, |value| value.as_nanos())
+            ));
+        }
+    }
+    (dataset_id, parts.join("|"))
 }
 
 /// Number of times a WGPU device has actually been acquired in this process.

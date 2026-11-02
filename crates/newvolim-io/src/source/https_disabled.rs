@@ -1,4 +1,4 @@
-use super::{DatasetAssetStat, DatasetReadError};
+use super::{DatasetAssetStat, RemoteMetadataError};
 use crate::{ArrayInfo, DatasetMetadata};
 use std::fmt;
 use url::Url;
@@ -51,6 +51,9 @@ impl std::error::Error for RemoteFetchError {}
 pub struct RemoteZarrStore;
 
 impl RemoteZarrStore {
+    pub fn authority(&self) -> String {
+        "https:unavailable".to_owned()
+    }
     pub fn new(
         _policy: RemoteSourcePolicy,
         _root: &str,

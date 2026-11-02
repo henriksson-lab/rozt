@@ -231,7 +231,7 @@ impl ViewerSnapshot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceView {
     #[serde(default)]
-    pub pane_preset: SavedPanePreset,
+    pub pane_preset: PersistedUiCapability,
     #[serde(default = "default_zoom_2d")]
     pub zoom_2d: [f64; 3],
     #[serde(default = "default_split")]
@@ -254,7 +254,7 @@ pub struct WorkspaceView {
 impl Default for WorkspaceView {
     fn default() -> Self {
         Self {
-            pane_preset: SavedPanePreset::default(),
+            pane_preset: PersistedUiCapability::pane_default(),
             zoom_2d: default_zoom_2d(),
             analysis_split_ratio: default_split(),
             grid_split_ratio: default_grid_split(),
@@ -278,22 +278,80 @@ const fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SavedPanePreset {
-    #[default]
-    VolumeReview,
-    VolumeGate,
-    VolumeMovie,
-    TwoDReview,
-    TwoDGate,
-    TwoDProfile,
-    TwoDLineage,
-    TwoDSeries,
-    TwoDMovie,
-    Xz,
-    Yz,
-    Volume,
+/// Stable persistence envelope for a UI capability.
+///
+/// `settings` deliberately remains opaque to the protocol crate. A browser build which does not
+/// know, or did not compile, the capability can therefore load and save a snapshot without
+/// discarding settings owned by a newer or optional adapter.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PersistedUiCapability {
+    pub id: String,
+    pub version: u16,
+    #[serde(default)]
+    pub settings: serde_json::Value,
+}
+
+impl<'de> Deserialize<'de> for PersistedUiCapability {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Envelope {
+            id: String,
+            version: u16,
+            #[serde(default)]
+            settings: serde_json::Value,
+        }
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(legacy) = value.as_str() {
+            let (id, view_mode) = match legacy {
+                "volumeReview" => ("pane.volume-review", "grid"),
+                "volumeGate" => ("pane.volume-gate", "grid"),
+                "volumeMovie" => ("pane.volume-movie", "grid"),
+                "twoDReview" => ("pane.2d-review", "xy"),
+                "twoDGate" => ("pane.2d-gate", "xy"),
+                "twoDProfile" => ("pane.2d-profile", "xy"),
+                "twoDLineage" => ("pane.2d-lineage", "xy"),
+                "twoDSeries" => ("pane.2d-series", "xy"),
+                "twoDMovie" => ("pane.2d-movie", "xy"),
+                "xz" => ("pane.2d-review", "xz"),
+                "yz" => ("pane.2d-review", "yz"),
+                "volume" => ("pane.volume-review", "volume"),
+                _ => return Err(serde::de::Error::custom("unknown legacy pane preset")),
+            };
+            return Ok(Self {
+                id: id.into(),
+                version: 1,
+                settings: serde_json::json!({ "viewMode": view_mode }),
+            });
+        }
+        let envelope: Envelope = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: envelope.id,
+            version: envelope.version,
+            settings: envelope.settings,
+        })
+    }
+}
+
+impl PersistedUiCapability {
+    pub fn pane_default() -> Self {
+        Self {
+            id: "pane.volume-review".into(),
+            version: 1,
+            settings: serde_json::json!({ "viewMode": "grid" }),
+        }
+    }
+}
+
+impl Default for PersistedUiCapability {
+    fn default() -> Self {
+        Self::pane_default()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -556,5 +614,22 @@ mod tests {
         let mut invalid = peer;
         invalid.translation_xyz[0] = f64::NAN;
         assert!(snapshot(vec![invalid]).validate().is_err());
+    }
+
+    #[test]
+    fn pane_capability_envelope_preserves_unknown_settings_and_migrates_legacy_values() {
+        let value = serde_json::json!({
+            "id": "pane.future-comparison",
+            "version": 7,
+            "settings": { "future": [1, 2, 3], "nested": { "kept": true } }
+        });
+        let envelope: PersistedUiCapability = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(envelope).unwrap(), value);
+
+        let migrated: PersistedUiCapability =
+            serde_json::from_value(serde_json::json!("xz")).unwrap();
+        assert_eq!(migrated.id, "pane.2d-review");
+        assert_eq!(migrated.version, 1);
+        assert_eq!(migrated.settings["viewMode"], "xz");
     }
 }

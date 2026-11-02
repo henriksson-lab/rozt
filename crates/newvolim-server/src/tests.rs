@@ -16,7 +16,7 @@ fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
         );
     }
 
-    let bootstrap = include_str!("main.rs");
+    let bootstrap = include_str!("bootstrap.rs");
     for forbidden in ["rescan_datasets_impl(", "publish_catalog_path_transaction("] {
         assert!(
             !bootstrap.contains(forbidden),
@@ -2279,17 +2279,15 @@ fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_ab
 
 #[test]
 fn every_backend_exit_path_transfers_terminalization_to_the_live_retry_owner() {
-    let source = include_str!("job_store/store.rs");
-    let reconcile = &source[source
-        .find("pub(super) async fn reconcile_backend")
-        .unwrap()..];
+    let source = include_str!("job_store/store/recovery.rs");
+    let reconcile = &source[source.find("async fn reconcile_backend").unwrap()..];
     let supervise = &reconcile[reconcile.find("async fn supervise_cancellation").unwrap()..];
     assert!(
         reconcile[..reconcile.find("async fn supervise_cancellation").unwrap()]
             .contains("retry_terminal_projection(&id, projection).await")
     );
     assert!(
-        supervise[..supervise.find("pub(super) fn finish_lost").unwrap()]
+        supervise[..supervise.find("fn finish_lost").unwrap()]
             .contains("retry_terminal_projection(&id, TerminalProjection::Cancelled)")
     );
 }

@@ -1,6 +1,23 @@
 use super::{PortableScalarType, SessionError};
 use std::{collections::HashMap, path::PathBuf};
 
+/// Complete immutable identity of packed scalar pages. Mutable display state is deliberately
+/// absent; every source/publication/array/scalar field that can change page bytes is present.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct PackedPageKey {
+    pub root: PathBuf,
+    pub layer_id: u64,
+    pub instance_id: String,
+    pub dataset_id: String,
+    pub publication: u64,
+    pub source_revision: String,
+    pub array_path: String,
+    pub dtype: String,
+    pub level: u32,
+    pub timepoint: u32,
+    pub channel: u32,
+}
+
 #[derive(Debug)]
 pub(super) struct SessionPageCache {
     /// Several camera working sets may exist for the same source channel. Keeping the plan in
@@ -8,12 +25,12 @@ pub(super) struct SessionPageCache {
     /// re-uploading it; the previous map keyed only by source silently replaced that set on every
     /// camera change.
     pub(super) entries: std::collections::VecDeque<(
-        (PathBuf, u64, u32, u32, u32),
+        PackedPageKey,
         palace_core::gpu::PortableChunkPlan,
         Vec<palace_core::gpu::PortableTensorPage>,
         blockflow::budget::Lease,
     )>,
-    pub(super) scalar_ranges: HashMap<((PathBuf, u64, u32, u32, u32), u32), [f32; 2]>,
+    pub(super) scalar_ranges: HashMap<(PackedPageKey, u32), [f32; 2]>,
     pub(super) total_words: usize,
     pub(super) hits: u64,
     pub(super) misses: u64,
@@ -24,7 +41,7 @@ impl SessionPageCache {
 
     pub(super) fn get(
         &mut self,
-        key: &(PathBuf, u64, u32, u32, u32),
+        key: &PackedPageKey,
         plan: &palace_core::gpu::PortableChunkPlan,
     ) -> Option<Vec<palace_core::gpu::PortableTensorPage>> {
         let index = self
@@ -45,7 +62,7 @@ impl SessionPageCache {
 
     pub(super) fn most_recent_plan(
         &self,
-        key: &(PathBuf, u64, u32, u32, u32),
+        key: &PackedPageKey,
     ) -> Option<palace_core::gpu::PortableChunkPlan> {
         self.entries
             .iter()
@@ -56,7 +73,7 @@ impl SessionPageCache {
 
     pub(super) fn insert(
         &mut self,
-        key: (PathBuf, u64, u32, u32, u32),
+        key: PackedPageKey,
         plan: &palace_core::gpu::PortableChunkPlan,
         pages: &[palace_core::gpu::PortableTensorPage],
         lease: blockflow::budget::Lease,
@@ -73,11 +90,27 @@ impl SessionPageCache {
         self.entries
             .push_back((key, plan.clone(), pages.to_vec(), lease));
         while self.total_words > Self::BUDGET_WORDS && self.entries.len() > 1 {
-            let Some((_, _, oldest, _)) = self.entries.pop_front() else {
+            let Some((oldest_key, _, oldest, _)) = self.entries.pop_front() else {
                 break;
             };
             self.total_words -= oldest.iter().map(|page| page.words().len()).sum::<usize>();
+            if !self.entries.iter().any(|(key, _, _, _)| key == &oldest_key) {
+                self.scalar_ranges.retain(|(key, _), _| key != &oldest_key);
+            }
         }
+    }
+
+    pub(super) fn invalidate_layer(&mut self, layer_id: u64) {
+        self.entries.retain(|(key, _, pages, _)| {
+            if key.layer_id == layer_id {
+                self.total_words -= pages.iter().map(|page| page.words().len()).sum::<usize>();
+                false
+            } else {
+                true
+            }
+        });
+        self.scalar_ranges
+            .retain(|(key, _), _| key.layer_id != layer_id);
     }
 
     pub(super) fn stats(&self) -> (u64, u64, usize, usize) {
@@ -86,7 +119,7 @@ impl SessionPageCache {
 
     pub(super) fn scalar_ranges_for_plan(
         &mut self,
-        key: &(PathBuf, u64, u32, u32, u32),
+        key: &PackedPageKey,
         plan: &palace_core::gpu::PortableChunkPlan,
         pages: &[palace_core::gpu::PortableTensorPage],
         scalar_type: PortableScalarType,
@@ -145,5 +178,36 @@ impl Default for SessionPageCache {
             hits: 0,
             misses: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(layer_id: u64) -> PackedPageKey {
+        PackedPageKey {
+            root: PathBuf::from("/immutable/source"),
+            layer_id,
+            instance_id: "instance".into(),
+            dataset_id: "dataset".into(),
+            publication: 7,
+            source_revision: "etag-1".into(),
+            array_path: "0".into(),
+            dtype: "uint16".into(),
+            level: 0,
+            timepoint: 0,
+            channel: 0,
+        }
+    }
+
+    #[test]
+    fn layer_invalidation_co_evicts_scalar_ranges() {
+        let mut cache = SessionPageCache::default();
+        cache.scalar_ranges.insert((key(3), 4), [1.0, 2.0]);
+        cache.scalar_ranges.insert((key(8), 4), [3.0, 4.0]);
+        cache.invalidate_layer(3);
+        assert!(!cache.scalar_ranges.contains_key(&(key(3), 4)));
+        assert_eq!(cache.scalar_ranges.get(&(key(8), 4)), Some(&[3.0, 4.0]));
     }
 }

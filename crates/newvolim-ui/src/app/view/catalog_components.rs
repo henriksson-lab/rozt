@@ -626,15 +626,14 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             created_components.push(name.clone());
                             let origin=session.origin.get_untracked();
                             let connection_generation=session.connection_generation.get_value();
-                            let request_generation=session.catalog_refresh_generation.get_value().wrapping_add(1).max(1);
-                            session.catalog_refresh_generation.set_value(request_generation);
+                            let request_generation=session.begin_catalog_refresh_request();
                             organizing.set(true);
                             session.dispatch_ui(crate::app::SessionUiCommand::ErrorCleared);
                             spawn_local(async move {
                                 let target=api::route_target::<newvolim_api_contracts::endpoints::CatalogCreateDirectory>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
                                 let result=match target { Ok(target) => post_route(&target,&CatalogCreateDirectoryRequest{source_id:source_id.clone(),parent,name:name.clone()}).await, Err(error) => Err(error.into()) };
                                 match result {
-                                    Ok(list) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_generation.get_value()==request_generation=>{
+                                    Ok(list) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_request_is_current(request_generation)=>{
                                         let path=Some(created_components.join("/"));
                                         session.catalog_view.apply(crate::app::CatalogViewCommand::DirectoriesLoaded(list.directories));
                                         if let Some(path)=path {session.catalog_view.apply(crate::app::CatalogViewCommand::AncestorsExpanded { source: source_id.clone(), path });save_catalog_expanded_paths(&session.catalog_view.expanded_paths.get_untracked());}
@@ -642,7 +641,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                         session.dispatch_ui(crate::app::SessionUiCommand::StatusChanged(format!("Created folder {name}")));
                                     }
                                     Ok(_)=>{}
-                                    Err(message) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_generation.get_value()==request_generation=>session.fail(message.to_string()),
+                                    Err(message) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_request_is_current(request_generation)=>session.fail(message.to_string()),
                                     Err(_)=>{}
                                 }
                                 organizing.set(false);

@@ -240,6 +240,27 @@ remain non-optional: the current Leptos application and shared rendering/service
 coherent browser unit, so optionalizing them now would introduce stubs or duplicate service
 semantics rather than remove a genuinely feature-owned dependency.
 
+UI round-one remediation (2026-11-02): `WorkspaceView` now stores its pane as the protocol-owned
+`PersistedUiCapability { id, version, settings }` envelope. Unknown settings round-trip unchanged;
+the old closed pane strings are accepted only by the migration decoder. Restore projects through
+the canonical registry, and unknown, version-mismatched, or feature-off panes mount a single
+unavailable placeholder without invoking their implementation. Page, ribbon, and pane mount
+adapters are compile-time gated at their mount seams; duplicate page/ribbon adapter tables and raw
+job-form string dispatch were removed. Catalogue request epochs are held by a private authority
+type rather than a view-writable `StoredValue`. The complete-file architecture guard now catches
+parent glob imports and re-exports at any location and visibility spelling. Full module/dependency
+elision remains open where feature presentation and shared application services still coexist in
+the historical `app.rs` facade; closing that item requires extracting those shared owners first,
+not feature-off stubs.
+
+UI Phase-F follow-up boundary: child views still import a broad set of types through the parent
+`app` composition module because pane/layout types remain declared there. Move those types into an
+inward `workspace_presentation` module before enforcing the no-parent-facade import guard. Live UI
+route callers also still name `Legacy*` endpoint markers. Their compatibility policies now name
+the concrete route owner and route-specific HandlerPath removal condition, but marker renaming and
+tuple-path removal must be done together with each server handler adapter to avoid two competing
+contracts; do that route family by route family after the server authority batch lands.
+
 ## Phase F — remove compatibility scaffolding
 
 - [ ] Old hardcoded match/dispatch paths are removed.
@@ -267,6 +288,18 @@ request-lifetime ownership crosses sibling modules; `PHASE_F_REMEDIATION.md` rec
 and precise narrowing conditions.
 
 ## Final verification
+
+Server round-one audit remediation (2026-11-02): publication now persists a `Prepared` intent
+before installing a separate output and advances it to `Installed` before catalogue notification;
+startup idempotently completes either phase for ordinary and reviewed jobs. Persisted jobs whose
+compute backend is absent remain in their durable lifecycle with an explicit unavailable
+projection instead of becoming `Lost`. Batch cancellation is a coordinator-owned, child-
+checkpointed durable transaction resumed at startup, and the store's single-job cancellation
+transition is no longer route-visible. Catalogue scans retain partial-source errors; managed-root
+generation markers use retained descriptor-relative atomic writes; catalogue/job route adapters
+now pass typed command inputs/results rather than reconstructing Axum extractors inside services.
+Source-architecture guards follow the extracted bootstrap/recovery owners. Focused release
+verification is recorded with the final audit batch.
 
 - [ ] All definition-of-done items in `MODULAR_CAPABILITY_ARCHITECTURE.md` are satisfied.
 - [ ] Full targeted invariant suite and release build matrix pass.

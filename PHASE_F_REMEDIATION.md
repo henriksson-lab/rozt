@@ -144,6 +144,26 @@ The remaining visibility bridges are intentional and have explicit removal condi
   for the full request lifetime; it can narrow only when that request owner moves behind the job
   store's lease API.
 
+## Render/data-path round-one remediation
+
+- WGPU frame dependencies no longer activate IO/render defaults. Source features are explicit and
+  forwarded through portable/server manifests, so minimal builds cannot advertise hidden transports.
+- Source descriptors own a typed authorized-open adapter and reject kind/adapter disagreement.
+  The WGPU executable now opens local, HTTPS, and S3 inputs only through `SourceRegistry`.
+- Provider-neutral reads expose canonical authority and per-asset revision (local mtime+length,
+  HTTP ETag/Last-Modified, S3 ETag). Packed pages require immutable dataset/publication/source
+  identity and additionally key instance, array path, dtype, level, time, and channel. Identity
+  rebinding invalidates the layer, and scalar-range entries are co-evicted with their page keys.
+- Renderer registries reject execution/backend mismatch; overlay registries reject loader/semantic
+  mismatch. The feature-store loader uses a registry narrowed to marker/mask semantics rather than
+  advertising session-owned projected/world annotation loading.
+- Direct rendering consumes the renderer-core admission order and creates an exact successful
+  execution receipt. A failed executor may only advance to the next admitted descriptor.
+- Render HTTP/WebSocket boundaries return machine-readable `unavailableCapability` when no renderer
+  is compiled, instead of entering the route and surfacing an internal error.
+
+Focused release evidence is recorded after the minimal/default/selected matrix below completes.
+
 ## Completion verification
 
 - [x] Minimal/default/all/selected release feature matrices pass for server, IO/render, and UI WASM.

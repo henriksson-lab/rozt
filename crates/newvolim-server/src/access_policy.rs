@@ -141,7 +141,7 @@ mod tests {
     /// `(method, path)` of every route `app_router` registers, read from its source so a route
     /// added there without a policy entry fails here rather than only at run time.
     fn router_routes() -> BTreeSet<(String, String)> {
-        let source = include_str!("main.rs");
+        let source = include_str!("bootstrap.rs");
         let start = source.find("fn app_router(").expect("app_router exists");
         let end = start
             + source[start..]

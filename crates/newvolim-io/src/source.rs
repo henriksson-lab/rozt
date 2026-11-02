@@ -349,6 +349,29 @@ pub struct SourceRegistry {
     remote_asset_byte_limit: u64,
 }
 
+/// Authorized-open input. Its variant fixes the provider kind before descriptor lookup; a
+/// provider adapter cannot reinterpret an HTTPS/S3 request as a local path.
+pub enum DatasetSourceOpenRequest<'a> {
+    Local(&'a Path),
+    Https(&'a str),
+    S3 {
+        bucket: &'a str,
+        prefix: &'a str,
+        profile: &'a str,
+        region: Option<&'a str>,
+    },
+}
+
+impl DatasetSourceOpenRequest<'_> {
+    pub const fn kind(&self) -> DatasetSourceKind {
+        match self {
+            Self::Local(_) => DatasetSourceKind::Local,
+            Self::Https(_) => DatasetSourceKind::Https,
+            Self::S3 { .. } => DatasetSourceKind::S3,
+        }
+    }
+}
+
 impl SourceRegistry {
     pub fn new(
         local: LocalSourcePolicy,
@@ -382,22 +405,11 @@ impl SourceRegistry {
     }
 
     pub fn open_local(&self, root: impl AsRef<Path>) -> Result<DatasetSource, SourceRegistryError> {
-        self.providers
-            .by_kind(DatasetSourceKind::Local)
-            .map_err(SourceRegistryError::Provider)?;
-        self.local
-            .authorize(root)
-            .map(DatasetSource::Local)
-            .map_err(SourceRegistryError::Local)
+        self.open(DatasetSourceOpenRequest::Local(root.as_ref()))
     }
 
     pub fn open_https(&self, root: &str) -> Result<DatasetSource, SourceRegistryError> {
-        self.providers
-            .by_kind(DatasetSourceKind::Https)
-            .map_err(SourceRegistryError::Provider)?;
-        RemoteZarrStore::new(self.remote.clone(), root, self.remote_asset_byte_limit)
-            .map(DatasetSource::Https)
-            .map_err(SourceRegistryError::Remote)
+        self.open(DatasetSourceOpenRequest::Https(root))
     }
 
     /// Add an explicit S3 capability policy. Keeping it on the registry means a caller cannot
@@ -414,19 +426,55 @@ impl SourceRegistry {
         profile: &str,
         region: Option<&str>,
     ) -> Result<DatasetSource, SourceRegistryError> {
-        self.providers
-            .by_kind(DatasetSourceKind::S3)
-            .map_err(SourceRegistryError::Provider)?;
-        S3ZarrStore::new(
-            self.s3.clone(),
+        self.open(DatasetSourceOpenRequest::S3 {
             bucket,
             prefix,
             profile,
             region,
-            self.remote_asset_byte_limit,
-        )
-        .map(DatasetSource::S3)
-        .map_err(SourceRegistryError::S3)
+        })
+    }
+
+    pub fn open(
+        &self,
+        request: DatasetSourceOpenRequest<'_>,
+    ) -> Result<DatasetSource, SourceRegistryError> {
+        let provider = self
+            .providers
+            .by_kind(request.kind())
+            .map_err(SourceRegistryError::Provider)?;
+        match (provider.open_adapter, request) {
+            (DatasetSourceOpenAdapter::Local, DatasetSourceOpenRequest::Local(root)) => self
+                .local
+                .authorize(root)
+                .map(DatasetSource::Local)
+                .map_err(SourceRegistryError::Local),
+            (DatasetSourceOpenAdapter::Https, DatasetSourceOpenRequest::Https(root)) => {
+                RemoteZarrStore::new(self.remote.clone(), root, self.remote_asset_byte_limit)
+                    .map(DatasetSource::Https)
+                    .map_err(SourceRegistryError::Remote)
+            }
+            (
+                DatasetSourceOpenAdapter::S3,
+                DatasetSourceOpenRequest::S3 {
+                    bucket,
+                    prefix,
+                    profile,
+                    region,
+                },
+            ) => S3ZarrStore::new(
+                self.s3.clone(),
+                bucket,
+                prefix,
+                profile,
+                region,
+                self.remote_asset_byte_limit,
+            )
+            .map(DatasetSource::S3)
+            .map_err(SourceRegistryError::S3),
+            _ => Err(SourceRegistryError::Provider(
+                SourceProviderRegistryError::AdapterKindMismatch(provider.id),
+            )),
+        }
     }
 }
 

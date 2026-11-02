@@ -1,15 +1,44 @@
 //! Workspace composition views.
 
 use crate::app::view::Ribbon;
+#[cfg(feature = "ui-pane-gating")]
+use crate::app::GatePanel;
+#[cfg(feature = "ui-pane-movies")]
+use crate::app::MoviePane;
 use crate::app::{
-    color_hex, normalize_profile_channels, AxisSliders, GatePanel, LayerId, LineProfileResponse,
-    LineagePanel, MeasurementCommand, MeasurementLut, MoviePane, OrthoPaneLeaf, PaneContent,
-    PaneLayout, PanePreset, PaneSplitId, PresentationCommand, ProfileSample, ProfileTransition,
-    ProofreadTransition, ReviewOperation, SegmentationCommand, Session, SplitAxis, TimeSeriesPanel,
-    VolumePane, YAxisSlider,
+    color_hex, normalize_profile_channels, AxisSliders, LayerId, LineProfileResponse,
+    MeasurementCommand, MeasurementLut, OrthoPaneLeaf, PaneContent, PaneLayout, PanePreset,
+    PaneSplitId, PresentationCommand, ProfileSample, ProfileTransition, ProofreadTransition,
+    ReviewOperation, SegmentationCommand, Session, SplitAxis, VolumePane, YAxisSlider,
 };
+#[cfg(feature = "ui-pane-tracking")]
+use crate::app::{LineagePanel, TimeSeriesPanel};
+use crate::ui_capabilities::{capability, PaneCapability, UiCapability};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
+
+fn unavailable_pane_view(id: &str, reason: &str) -> AnyView {
+    view! {
+        <section class="pane capability-unavailable">
+            <div class="pane-empty">
+                <strong>"Pane unavailable"</strong>
+                <span>{format!("{id} · {reason}")}</span>
+            </div>
+        </section>
+    }
+    .into_any()
+}
+
+fn pane_content_capability(content: PaneContent) -> Option<PaneCapability> {
+    match content {
+        PaneContent::GateEditor => Some(PaneCapability::TwoDGate),
+        PaneContent::LineProfile => Some(PaneCapability::TwoDProfile),
+        PaneContent::Lineage => Some(PaneCapability::TwoDLineage),
+        PaneContent::TimeSeries => Some(PaneCapability::TwoDSeries),
+        PaneContent::MovieEditor => Some(PaneCapability::TwoDMovie),
+        PaneContent::Slice(_) | PaneContent::Volume3D | PaneContent::Empty => None,
+    }
+}
 
 #[component]
 fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
@@ -95,17 +124,15 @@ fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
 fn pane_layout_view(layout: PaneLayout) -> AnyView {
     match layout {
         PaneLayout::Leaf { id, content } => {
-            let content = match content {
-                PaneContent::Slice(plane) => {
-                    view! { <OrthoPaneLeaf plane=plane pane_id=id/> }.into_any()
+            let content = if let Some(pane) = pane_content_capability(content) {
+                let spec = capability(UiCapability::Pane(pane));
+                if !spec.compiled() {
+                    unavailable_pane_view(spec.id, "not included in this build")
+                } else {
+                    pane_content_view(id, content)
                 }
-                PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),
-                PaneContent::GateEditor => view! { <GatePanel/> }.into_any(),
-                PaneContent::LineProfile => view! { <LineProfilePanel/> }.into_any(),
-                PaneContent::Lineage => view! { <LineagePanel/> }.into_any(),
-                PaneContent::TimeSeries => view! { <TimeSeriesPanel/> }.into_any(),
-                PaneContent::MovieEditor => view! { <MoviePane/> }.into_any(),
-                PaneContent::Empty => view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }.into_any(),
+            } else {
+                pane_content_view(id, content)
             };
             view! { <div class="pane-leaf" data-pane-id=id.0>{content}</div> }.into_any()
         }
@@ -129,6 +156,34 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
     }
 }
 
+fn pane_content_view(id: crate::app::PaneId, content: PaneContent) -> AnyView {
+    match content {
+        PaneContent::Slice(plane) => view! { <OrthoPaneLeaf plane=plane pane_id=id/> }.into_any(),
+        PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),
+        PaneContent::Empty => {
+            view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }
+                .into_any()
+        }
+        #[cfg(feature = "ui-pane-gating")]
+        PaneContent::GateEditor => view! { <GatePanel/> }.into_any(),
+        #[cfg(feature = "ui-pane-profile")]
+        PaneContent::LineProfile => view! { <LineProfilePanel/> }.into_any(),
+        #[cfg(feature = "ui-pane-tracking")]
+        PaneContent::Lineage => view! { <LineagePanel/> }.into_any(),
+        #[cfg(feature = "ui-pane-tracking")]
+        PaneContent::TimeSeries => view! { <TimeSeriesPanel/> }.into_any(),
+        #[cfg(feature = "ui-pane-movies")]
+        PaneContent::MovieEditor => view! { <MoviePane/> }.into_any(),
+        #[allow(unreachable_patterns)]
+        other => {
+            let id = pane_content_capability(other)
+                .map(|pane| capability(UiCapability::Pane(pane)).id)
+                .unwrap_or("pane.unknown");
+            unavailable_pane_view(id, "not included in this build")
+        }
+    }
+}
+
 #[component]
 pub(in crate::app) fn ViewerShell() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -148,7 +203,17 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                 <div
                     class="viewer-area"
                 >
-                    <div class="pane-layout">{move||pane_layout_view(session.pane_layout())}</div>
+                    <div class="pane-layout">{move||{
+                        if let Some(saved) = session.presentation_store().unavailable_pane().get() {
+                            let reason = match crate::ui_capabilities::project_persisted(saved.clone()) {
+                                crate::ui_capabilities::CapabilityProjection::Unavailable { reason, .. } => format!("{reason:?}"),
+                                crate::ui_capabilities::CapabilityProjection::Available(_) => "adapter unavailable".into(),
+                            };
+                            unavailable_pane_view(&saved.id, &reason)
+                        } else {
+                            pane_layout_view(session.pane_layout())
+                        }
+                    }}</div>
                     <ObjectContextMenuView/>
                     <SamAreaContextMenuView/>
                 </div>

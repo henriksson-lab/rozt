@@ -1,6 +1,42 @@
-use super::{LayerId, LocalSession, PortableScalarType, SessionError};
+use super::{LayerId, LocalSession, PackedPageKey, PortableScalarType, SessionError};
 
 impl LocalSession {
+    fn packed_page_key(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+        channel: u32,
+    ) -> Result<PackedPageKey, SessionError> {
+        let source = self.layer_sources.get(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("image layer {} has no admitted source", layer_id.0))
+        })?;
+        let dataset = self.layer_datasets.get(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!(
+                "image layer {} has no dataset identity",
+                layer_id.0
+            ))
+        })?;
+        if dataset.dataset_id.is_empty() || dataset.source_revision.is_empty() {
+            return Err(SessionError::LayerSource(format!(
+                "image layer {} lacks immutable dataset/source identity",
+                layer_id.0
+            )));
+        }
+        Ok(PackedPageKey {
+            root: dataset.root.clone(),
+            layer_id: layer_id.0,
+            instance_id: dataset.instance_id.clone(),
+            dataset_id: dataset.dataset_id.clone(),
+            publication: dataset.publication.get(),
+            source_revision: dataset.source_revision.clone(),
+            array_path: source.array_path.clone(),
+            dtype: source.dtype.clone(),
+            level,
+            timepoint: source.timepoint,
+            channel,
+        })
+    }
+
     /// The chunk cache's `(hits, misses, chunks, words)`.
     pub fn chunk_cache_stats(&self) -> (u64, u64, usize, usize) {
         let stats = self.pixels.cache.stats();
@@ -19,17 +55,7 @@ impl LocalSession {
         channel: u32,
         plan: &palace_core::gpu::PortableChunkPlan,
     ) -> Result<Option<Vec<palace_core::gpu::PortableTensorPage>>, SessionError> {
-        let timepoint = self
-            .layer_sources
-            .get(&layer_id)
-            .map_or(0, |source| source.timepoint);
-        let key = (
-            self.layer_dataset(layer_id)?.0.to_path_buf(),
-            layer_id.0,
-            level,
-            timepoint,
-            channel,
-        );
+        let key = self.packed_page_key(layer_id, level, channel)?;
         self.packed_pages
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
@@ -42,17 +68,7 @@ impl LocalSession {
         level: u32,
         channel: u32,
     ) -> Result<Option<palace_core::gpu::PortableChunkPlan>, SessionError> {
-        let timepoint = self
-            .layer_sources
-            .get(&layer_id)
-            .map_or(0, |source| source.timepoint);
-        let key = (
-            self.layer_dataset(layer_id)?.0.to_path_buf(),
-            layer_id.0,
-            level,
-            timepoint,
-            channel,
-        );
+        let key = self.packed_page_key(layer_id, level, channel)?;
         self.packed_pages
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
@@ -68,17 +84,7 @@ impl LocalSession {
         pages: &[palace_core::gpu::PortableTensorPage],
         scalar_type: PortableScalarType,
     ) -> Result<Vec<Option<[f32; 2]>>, SessionError> {
-        let timepoint = self
-            .layer_sources
-            .get(&layer_id)
-            .map_or(0, |source| source.timepoint);
-        let key = (
-            self.layer_dataset(layer_id)?.0.to_path_buf(),
-            layer_id.0,
-            level,
-            timepoint,
-            channel,
-        );
+        let key = self.packed_page_key(layer_id, level, channel)?;
         self.packed_pages
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?
@@ -93,17 +99,7 @@ impl LocalSession {
         plan: &palace_core::gpu::PortableChunkPlan,
         pages: &[palace_core::gpu::PortableTensorPage],
     ) -> Result<(), SessionError> {
-        let timepoint = self
-            .layer_sources
-            .get(&layer_id)
-            .map_or(0, |source| source.timepoint);
-        let key = (
-            self.layer_dataset(layer_id)?.0.to_path_buf(),
-            layer_id.0,
-            level,
-            timepoint,
-            channel,
-        );
+        let key = self.packed_page_key(layer_id, level, channel)?;
         let mut cache = self
             .packed_pages
             .lock()

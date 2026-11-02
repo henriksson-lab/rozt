@@ -280,4 +280,45 @@ mod tests {
             "feature modules must use their real nested filesystem ownership"
         );
     }
+
+    #[test]
+    fn catalogue_request_epoch_is_owned_not_a_public_signal() {
+        let session = include_str!("app/services/session.rs");
+        assert!(session.contains("struct CatalogRefreshAuthority(StoredValue<u64>)"));
+        assert!(!session.contains("catalog_refresh_generation:"));
+        let catalog = include_str!("app/view/catalog_components.rs");
+        for bypass in [
+            "catalog_refresh.0",
+            "catalog_refresh.set_value",
+            "catalog_refresh.update_value",
+            "catalog_refresh_generation",
+        ] {
+            assert!(
+                !catalog.contains(bypass),
+                "catalog view bypassed its request authority via {bypass}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_ui_files_do_not_expose_raw_store_writers() {
+        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+        let mut sources = Vec::new();
+        rust_sources_below(&app.join("view"), &mut sources);
+        rust_sources_below(&app.join("features"), &mut sources);
+        for source in sources {
+            for line in source.lines().map(str::trim) {
+                let exported = line.starts_with("pub ")
+                    || line.starts_with("pub(")
+                    || line.starts_with("pub(crate)")
+                    || line.starts_with("pub(super)");
+                assert!(
+                    !exported
+                        || line.contains(" fn ")
+                        || (!line.contains(": RwSignal<") && !line.contains(": StoredValue<")),
+                    "UI adapter exposed a raw writer: {line}"
+                );
+            }
+        }
+    }
 }

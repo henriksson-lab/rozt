@@ -8,8 +8,8 @@ use std::{env, path::PathBuf};
 
 use newvolim_io::{
     level_transform, read_source_array_info, read_source_dataset_metadata, read_v3_raw_u16_volume,
-    write_v3_raw_u16_pyramid_with_origin, LocalSourcePolicy, LocalZarrStore,
-    MAX_REMOTE_ASSET_BYTES,
+    write_v3_raw_u16_pyramid_with_origin, DatasetSource, LocalSourcePolicy, RemoteSourcePolicy,
+    SourceRegistry, MAX_REMOTE_ASSET_BYTES,
 };
 
 struct Arguments {
@@ -152,14 +152,21 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<Argume
     })
 }
 
-fn open_local_source(root: &PathBuf) -> Result<LocalZarrStore, String> {
+fn open_local_source(root: &PathBuf) -> Result<DatasetSource, String> {
     let parent = root
         .parent()
         .ok_or_else(|| format!("input root {} has no parent directory", root.display()))?;
     let policy = LocalSourcePolicy::new(vec![parent.to_path_buf()])
         .map_err(|error| format!("invalid local source policy: {error}"))?;
-    LocalZarrStore::open(&policy, root, MAX_REMOTE_ASSET_BYTES)
-        .map_err(|error| format!("local source rejected: {error}"))
+    SourceRegistry::new(
+        policy,
+        RemoteSourcePolicy::new(std::iter::empty::<String>())
+            .map_err(|error| format!("invalid remote source policy: {error}"))?,
+        MAX_REMOTE_ASSET_BYTES,
+    )
+    .map_err(|error| format!("invalid source registry: {error}"))?
+    .open_local(root)
+    .map_err(|error| format!("local source rejected: {error}"))
 }
 
 #[cfg(test)]

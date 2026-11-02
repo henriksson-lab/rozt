@@ -4,7 +4,8 @@
 //! different concern of loading scientific render payloads from an already selected dataset.
 
 use newvolim_render::{
-    planner::RenderIntent, OverlayLoadContext, OverlayLoadFailure, OverlayRegistry,
+    planner::RenderIntent, CompositionSemantic, OverlayLoadContext, OverlayLoadFailure,
+    OverlayRegistry,
 };
 use newvolim_residency::points::{MarkerPoint, MarkerSegment, MarkerSet, MaskVolume};
 
@@ -66,7 +67,26 @@ pub(super) fn load_marker_payloads(mut source: MarkerSet) -> Result<MarkerSet, S
         segments: Some(std::mem::take(&mut source.segments)),
         masks: Some(std::mem::take(&mut source.masks)),
     };
-    let payloads = OverlayRegistry::builtin()
+    // This feature-store adapter owns only marker/table/mask payloads. Projected and world
+    // annotations are session-owned and intentionally absent from this narrowed registry, so its
+    // descriptors never advertise loader operations this context cannot perform.
+    let installed = OverlayRegistry::builtin();
+    let marker_registry = OverlayRegistry::new(
+        installed
+            .descriptors()
+            .iter()
+            .copied()
+            .filter(|descriptor| {
+                matches!(
+                    descriptor.semantic,
+                    CompositionSemantic::MarkerPoints
+                        | CompositionSemantic::MarkerSegments
+                        | CompositionSemantic::MaskVolumes
+                )
+            }),
+    )
+    .map_err(|error| error.to_string())?;
+    let payloads = marker_registry
         .load_requested(intent, &mut context)
         .map_err(|error| match error {
             OverlayLoadFailure::Unavailable(semantics) => {

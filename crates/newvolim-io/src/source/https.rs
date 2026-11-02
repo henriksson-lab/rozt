@@ -262,6 +262,10 @@ impl RemoteZarrStore {
         &self.root
     }
 
+    pub fn authority(&self) -> String {
+        self.root.to_string()
+    }
+
     pub fn asset_url(&self, asset: &str) -> Result<Url, RemoteStoreError> {
         if !is_normal_asset_path(asset) {
             return Err(RemoteStoreError::InvalidAssetPath(asset.to_owned()));
@@ -284,7 +288,13 @@ impl RemoteZarrStore {
         if byte_len > self.max_asset_bytes {
             return Err(RemoteStoreError::TooLarge);
         }
-        Ok(DatasetAssetStat { byte_len })
+        let revision = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .or_else(|| response.headers().get(reqwest::header::LAST_MODIFIED))
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok(DatasetAssetStat { byte_len, revision })
     }
 
     pub fn read_asset_range(

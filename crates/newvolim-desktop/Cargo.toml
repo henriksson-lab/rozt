@@ -14,7 +14,7 @@ base64 = "0.22"
 newvolim-io = { path = "../newvolim-io" }
 newvolim-portable = { path = "../newvolim-portable" }
 newvolim-render = { path = "../newvolim-render" }
-newvolim-wgpu-frame = { path = "../newvolim-wgpu-frame" }
+newvolim-wgpu-frame = { path = "../newvolim-wgpu-frame", default-features = false }
 newvolim-scene = { path = "../newvolim-scene" }
 palace-frame = { path = "../../palace-dev/palace-frame" }
 palace-core = { path = "../../palace-dev/palace-core" }

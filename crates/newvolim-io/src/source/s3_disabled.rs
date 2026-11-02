@@ -1,4 +1,4 @@
-use super::{DatasetAssetEntry, DatasetAssetStat, DatasetReadError};
+use super::{DatasetAssetEntry, DatasetAssetStat};
 use crate::{ArrayInfo, DatasetMetadata};
 use std::fmt;
 
@@ -31,6 +31,9 @@ impl std::error::Error for S3SourcePolicyError {}
 pub struct S3ZarrStore;
 
 impl S3ZarrStore {
+    pub fn authority(&self) -> String {
+        "s3:unavailable".to_owned()
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         _policy: S3SourcePolicy,

@@ -4,7 +4,7 @@
 //! stores and services; persisted layouts retain the stable id and version rather than a Rust
 //! enum discriminant or a presentation label.
 
-use serde::{Deserialize, Serialize};
+pub use newvolim_protocol::PersistedUiCapability;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum WorkspacePageCapability {
@@ -798,13 +798,6 @@ pub fn job_form_available<'a>(
                 .any(|id| entry.job_definitions.contains(&id)))
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PersistedUiCapability {
-    pub id: String,
-    pub version: u16,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnavailableCapabilityReason {
     Unknown,
@@ -813,7 +806,7 @@ pub enum UnavailableCapabilityReason {
     MissingServerDefinition,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CapabilityProjection {
     Available(&'static UiCapabilitySpec),
     Unavailable {
@@ -869,10 +862,11 @@ pub fn project_persisted_with_server<'a>(
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UnavailableCapabilityCard {
     pub id: String,
     pub version: u16,
+    pub settings: serde_json::Value,
     pub label: Option<&'static str>,
     pub reason: UnavailableCapabilityReason,
 }
@@ -884,6 +878,7 @@ impl CapabilityProjection {
             Self::Unavailable { persisted, reason } => Some(UnavailableCapabilityCard {
                 id: persisted.id.clone(),
                 version: persisted.version,
+                settings: persisted.settings.clone(),
                 label: UI_CAPABILITIES
                     .iter()
                     .find(|entry| entry.id == persisted.id)
@@ -1042,6 +1037,7 @@ mod tests {
         let unknown = PersistedUiCapability {
             id: "tool.removed".into(),
             version: 1,
+            settings: serde_json::json!({"futureSetting": 17}),
         };
         assert!(matches!(
             project_persisted(unknown.clone()),
@@ -1054,6 +1050,7 @@ mod tests {
             project_persisted(PersistedUiCapability {
                 id: "tool.pan".into(),
                 version: 99,
+                settings: serde_json::Value::Null,
             }),
             CapabilityProjection::Unavailable {
                 reason: UnavailableCapabilityReason::VersionMismatch { available: 1 },
@@ -1077,6 +1074,7 @@ mod tests {
         let persisted = PersistedUiCapability {
             id: "job-form.measure".into(),
             version: 1,
+            settings: serde_json::Value::Null,
         };
         let projection = project_persisted_with_server(persisted, ["unrelated.job"]);
         if cfg!(feature = "ui-job-analysis") {

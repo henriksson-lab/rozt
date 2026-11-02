@@ -9,12 +9,15 @@ use crate::app::{
     ViewMode,
 };
 use leptos::prelude::*;
+use newvolim_protocol::PersistedUiCapability;
 
 #[derive(Clone)]
 pub(in crate::app) enum PresentationCommand {
     CameraChanged(Camera),
     ViewSelected(ViewMode),
     PaneLayoutSelected(PanePreset),
+    RestoredPaneSelected(PersistedUiCapability),
+    UnavailablePaneSelected(Option<PersistedUiCapability>),
     PreviousPaneRemembered(Option<PanePreset>),
     AnalysisSplitResized(f64),
     GridSplitResized([f64; 2]),
@@ -44,6 +47,8 @@ pub(in crate::app) struct PresentationDomainStore {
     camera: RwSignal<Camera>,
     view_mode: RwSignal<ViewMode>,
     pane_preset: RwSignal<PanePreset>,
+    restored_pane: StoredValue<Option<PersistedUiCapability>>,
+    unavailable_pane: RwSignal<Option<PersistedUiCapability>>,
     previous_preset: StoredValue<Option<PanePreset>>,
     analysis_split_ratio: RwSignal<f64>,
     grid_split_ratio: RwSignal<[f64; 2]>,
@@ -71,7 +76,7 @@ pub(in crate::app) struct PresentationDomainStore {
 macro_rules! read_signal { ($($name:ident : $ty:ty),+ $(,)?) => {$(pub(in crate::app) fn $name(self) -> ReadSignal<$ty> { self.$name.read_only() })+}; }
 
 impl PresentationDomainStore {
-    read_signal!(camera: Camera, view_mode: ViewMode, pane_preset: PanePreset, analysis_split_ratio: f64,
+    read_signal!(camera: Camera, view_mode: ViewMode, pane_preset: PanePreset, unavailable_pane: Option<PersistedUiCapability>, analysis_split_ratio: f64,
         grid_split_ratio: [f64; 2], centered_2d_zoom: bool, volume_focus: [f64; 3], volume_center_locked: bool,
         image_volume_visible: bool, lossy_interactive_volume: bool, renderer: Renderer, movies: Vec<MovieProjectSummary>,
         bookmarks: Vec<BookmarkSummary>, shared_views: Vec<SharedViewSummary>, active_bookmark: Option<Bookmark>,
@@ -79,6 +84,9 @@ impl PresentationDomainStore {
         layer_card_expanded: HashMap<u64, bool>, sam_card_expanded: HashMap<String, bool>);
     pub(in crate::app) fn previous_preset(self) -> Option<PanePreset> {
         self.previous_preset.get_value()
+    }
+    pub(in crate::app) fn restored_pane(self) -> Option<PersistedUiCapability> {
+        self.restored_pane.get_value()
     }
     pub(in crate::app) fn pending_shared_view(self) -> Option<SharedView> {
         self.pending_shared_view.get_value()
@@ -93,7 +101,16 @@ impl PresentationDomainStore {
         match command {
             PresentationCommand::CameraChanged(v) => self.camera.set(v),
             PresentationCommand::ViewSelected(v) => self.view_mode.set(v),
-            PresentationCommand::PaneLayoutSelected(v) => self.pane_preset.set(v),
+            PresentationCommand::PaneLayoutSelected(v) => {
+                self.unavailable_pane.set(None);
+                self.restored_pane.set_value(None);
+                self.pane_preset.set(v);
+            }
+            PresentationCommand::RestoredPaneSelected(v) => {
+                self.unavailable_pane.set(None);
+                self.restored_pane.set_value(Some(v));
+            }
+            PresentationCommand::UnavailablePaneSelected(v) => self.unavailable_pane.set(v),
             PresentationCommand::PreviousPaneRemembered(v) => self.previous_preset.set_value(v),
             PresentationCommand::AnalysisSplitResized(v) => self.analysis_split_ratio.set(v),
             PresentationCommand::GridSplitResized(v) => self.grid_split_ratio.set(v),
@@ -138,6 +155,8 @@ impl PresentationDomainStore {
             camera: RwSignal::new(Camera::default()),
             view_mode: RwSignal::new(ViewMode::Grid),
             pane_preset: RwSignal::new(PanePreset::VolumeReview),
+            restored_pane: StoredValue::new(None),
+            unavailable_pane: RwSignal::new(None),
             previous_preset: StoredValue::new(None),
             analysis_split_ratio: RwSignal::new(saved_analysis_split_ratio()),
             grid_split_ratio: RwSignal::new(saved_grid_split_ratio()),

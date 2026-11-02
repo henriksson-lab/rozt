@@ -515,7 +515,9 @@ pub struct RouteBackendFailure {
 mod scene_route;
 pub use scene_route::composite_palace_scene_annotations;
 pub use scene_route::composite_scene_overlays;
-pub use scene_route::direct_route_frame;
+#[cfg(test)]
+use scene_route::direct_route_frame;
+pub use scene_route::direct_route_frame_with_receipt;
 pub use scene_route::direct_route_physical_rays;
 pub use scene_route::execute_portable_render_plan;
 pub use scene_route::execute_scene_route_frame_for_display_with_markers;
@@ -1910,7 +1912,7 @@ pub fn pick_native_portable_annotation_for_session(
     // The same frame the render command displays for this packet — same renderer choice, same
     // physical distances, same rays — so selection is occluded by exactly what is on screen.
     let physical_rays = direct_route_physical_rays(session, &packet)?;
-    let frame = direct_route_frame(session, &packet, &physical_rays)?;
+    let (frame, _receipt) = direct_route_frame_with_receipt(session, &packet, &physical_rays)?;
     pick_in_route_frame(&frame, index, session.annotations())
 }
 

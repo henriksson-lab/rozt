@@ -11,14 +11,14 @@ default = [
     "renderer-empty", "renderer-palace", "renderer-demand", "renderer-static", "renderer-wgpu",
     "overlay-projected", "overlay-world", "overlay-markers", "overlay-masks",
 ]
-source-local = ["newvolim-io/source-local"]
-source-http = ["newvolim-io/source-http"]
-source-s3 = ["newvolim-io/source-s3"]
+source-local = ["newvolim-io/source-local", "newvolim-wgpu-frame?/source-local"]
+source-http = ["newvolim-io/source-http", "newvolim-wgpu-frame?/source-http"]
+source-s3 = ["newvolim-io/source-s3", "newvolim-wgpu-frame?/source-s3"]
 renderer-empty = ["newvolim-render/renderer-empty"]
 renderer-palace = ["newvolim-render/renderer-palace"]
 renderer-demand = ["newvolim-render/renderer-demand"]
 renderer-static = ["newvolim-render/renderer-static"]
-renderer-wgpu = ["newvolim-render/renderer-wgpu"]
+renderer-wgpu = ["newvolim-render/renderer-wgpu", "dep:newvolim-wgpu-frame"]
 overlay-projected = ["newvolim-render/overlay-projected"]
 overlay-world = ["newvolim-render/overlay-world"]
 overlay-markers = ["newvolim-render/overlay-markers"]
@@ -31,7 +31,7 @@ newvolim-io = { path = "../newvolim-io", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-render = { path = "../newvolim-render", default-features = false }
 newvolim-residency = { path = "../newvolim-residency" }
-newvolim-wgpu-frame = { path = "../newvolim-wgpu-frame" }
+newvolim-wgpu-frame = { path = "../newvolim-wgpu-frame", default-features = false, optional = true }
 newvolim-scene = { path = "../newvolim-scene" }
 palace-frame = { path = "../../palace-dev/palace-frame" }
 palace-core = { path = "../../palace-dev/palace-core" }

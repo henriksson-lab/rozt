@@ -15,6 +15,54 @@ pub(super) struct CatalogService {
     state: AppState,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CatalogCommandErrorKind {
+    Invalid,
+    NotFound,
+    Conflict,
+    Unavailable,
+    Internal,
+}
+
+#[derive(Debug)]
+pub(super) struct CatalogCommandError {
+    kind: CatalogCommandErrorKind,
+    message: String,
+}
+
+impl CatalogCommandError {
+    pub(super) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl From<CanonicalApiError> for CatalogCommandError {
+    fn from(error: CanonicalApiError) -> Self {
+        let (status, message) = error.into_parts();
+        let kind = match status {
+            StatusCode::BAD_REQUEST => CatalogCommandErrorKind::Invalid,
+            StatusCode::NOT_FOUND => CatalogCommandErrorKind::NotFound,
+            StatusCode::CONFLICT => CatalogCommandErrorKind::Conflict,
+            StatusCode::SERVICE_UNAVAILABLE => CatalogCommandErrorKind::Unavailable,
+            _ => CatalogCommandErrorKind::Internal,
+        };
+        Self { kind, message }
+    }
+}
+
+impl From<CatalogCommandError> for CanonicalApiError {
+    fn from(error: CatalogCommandError) -> Self {
+        let status = match error.kind {
+            CatalogCommandErrorKind::Invalid => StatusCode::BAD_REQUEST,
+            CatalogCommandErrorKind::NotFound => StatusCode::NOT_FOUND,
+            CatalogCommandErrorKind::Conflict => StatusCode::CONFLICT,
+            CatalogCommandErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogCommandErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, error.message)
+    }
+}
+
 impl CatalogService {
     pub(super) fn new(state: AppState) -> Self {
         Self { state }
@@ -23,15 +71,19 @@ impl CatalogService {
     async fn create_directory(
         self,
         request: CatalogCreateDirectoryRequest,
-    ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
-        create_catalog_directory_transaction(State(self.state), Json(request)).await
+    ) -> Result<CatalogDirectoryList, CatalogCommandError> {
+        create_catalog_directory_transaction(self.state, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn move_datasets(
         self,
         request: CatalogMoveDatasetsRequest,
-    ) -> Result<Json<DatasetList>, CanonicalApiError> {
-        move_catalog_datasets_transaction(State(self.state), Json(request)).await
+    ) -> Result<DatasetList, CatalogCommandError> {
+        move_catalog_datasets_transaction(self.state, request)
+            .await
+            .map_err(Into::into)
     }
 
     pub(super) async fn rescan_now(
@@ -39,15 +91,19 @@ impl CatalogService {
         invalidate_features: bool,
         full_audit: bool,
         mode: CatalogScanMode,
-    ) -> Result<CatalogScanStatus, CanonicalApiError> {
-        rescan_datasets_impl(self.state, invalidate_features, full_audit, mode).await
+    ) -> Result<CatalogScanStatus, CatalogCommandError> {
+        rescan_datasets_impl(self.state, invalidate_features, full_audit, mode)
+            .await
+            .map_err(Into::into)
     }
 
     pub(super) async fn publish(
         self,
         publication: DatasetPublication,
-    ) -> Result<CatalogScanStatus, CanonicalApiError> {
-        publish_catalog_path_transaction(self.state, publication).await
+    ) -> Result<CatalogScanStatus, CatalogCommandError> {
+        publish_catalog_path_transaction(self.state, publication)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -145,7 +201,8 @@ pub(super) fn mark_managed_catalog_generation(
         .iter()
         .filter(|source| source.writable)
         .filter_map(|source| source.root.as_ref())
-        .find(|root| dataset_root.starts_with(root));
+        .filter(|root| dataset_root.starts_with(root))
+        .max_by_key(|root| root.components().count());
     let Some(root) = root else { return Ok(()) };
     let relative = dataset_root
         .strip_prefix(root)
@@ -153,13 +210,12 @@ pub(super) fn mark_managed_catalog_generation(
     let Some(first) = relative.components().next() else {
         return Ok(());
     };
-    let child = root.join(first.as_os_str());
-    let marker = child.join(".rozt-generation");
-    let temporary = child.join(format!(".rozt-generation.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, format!("{}\n", unix_now_ms()))
-        .map_err(|error| format!("write managed catalog generation: {error}"))?;
-    std::fs::rename(&temporary, &marker)
-        .map_err(|error| format!("publish managed catalog generation: {error}"))
+    let root = crate::filesystem_capability::RetainedDirectory::open(root)?;
+    let child = root.descendant(Path::new(first.as_os_str()), false)?;
+    child.write_child_atomic(
+        std::ffi::OsStr::new(".rozt-generation"),
+        format!("{}\n", unix_now_ms()).as_bytes(),
+    )
 }
 pub(super) async fn list_datasets(
     State(state): State<AppState>,
@@ -387,13 +443,17 @@ pub(super) async fn create_catalog_directory(
     State(state): State<AppState>,
     Json(request): Json<CatalogCreateDirectoryRequest>,
 ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
-    CatalogService::new(state).create_directory(request).await
+    CatalogService::new(state)
+        .create_directory(request)
+        .await
+        .map(Json)
+        .map_err(Into::into)
 }
 
 async fn create_catalog_directory_transaction(
-    State(state): State<AppState>,
-    Json(request): Json<CatalogCreateDirectoryRequest>,
-) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
+    state: AppState,
+    request: CatalogCreateDirectoryRequest,
+) -> Result<CatalogDirectoryList, CanonicalApiError> {
     validate_catalog_components(std::slice::from_ref(&request.name))?;
     let root = catalog_source_root(&state, &request.source_id, true)?;
     let parent = catalog_directory(&root, &request.parent)?;
@@ -430,10 +490,10 @@ async fn create_catalog_directory_transaction(
         })?;
     let directories = catalog_directories(&root)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    Ok(Json(CatalogDirectoryList {
+    Ok(CatalogDirectoryList {
         source_id: request.source_id,
         directories,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -784,13 +844,17 @@ pub(super) async fn move_catalog_datasets(
     State(state): State<AppState>,
     Json(request): Json<CatalogMoveDatasetsRequest>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
-    CatalogService::new(state).move_datasets(request).await
+    CatalogService::new(state)
+        .move_datasets(request)
+        .await
+        .map(Json)
+        .map_err(Into::into)
 }
 
 async fn move_catalog_datasets_transaction(
-    State(state): State<AppState>,
-    Json(request): Json<CatalogMoveDatasetsRequest>,
-) -> Result<Json<DatasetList>, CanonicalApiError> {
+    state: AppState,
+    request: CatalogMoveDatasetsRequest,
+) -> Result<DatasetList, CanonicalApiError> {
     if request.datasets.is_empty() || request.datasets.len() > 10_000 {
         return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
@@ -941,7 +1005,7 @@ async fn move_catalog_datasets_transaction(
             CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message.to_string())
         })?
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    state.dataset_list().map(Json).map_err(Into::into)
+    state.dataset_list().map_err(Into::into)
 }
 
 pub(super) async fn refresh_dataset_metadata_catalog(
@@ -1416,7 +1480,6 @@ pub(super) async fn rescan_datasets_impl(
             CatalogScanMode::Incremental => completed.authoritative = false,
             CatalogScanMode::Publication => {}
         }
-        completed.error = None;
         *scan_state.catalog_scan.status.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -5,9 +5,15 @@ edition = "2021"
 license = "MPL-2.0"
 description = "Native WGPU raw-OME-Zarr frame proof for newvolim"
 
+[features]
+default = ["source-local", "source-http", "source-s3"]
+source-local = ["newvolim-io/source-local"]
+source-http = ["newvolim-io/source-http"]
+source-s3 = ["newvolim-io/source-s3"]
+
 [dependencies]
-newvolim-io = { path = "../newvolim-io" }
-newvolim-render = { path = "../newvolim-render" }
+newvolim-io = { path = "../newvolim-io", default-features = false }
+newvolim-render = { path = "../newvolim-render", default-features = false }
 newvolim-scene = { path = "../newvolim-scene" }
 pollster = "1"
 wgpu = "30"

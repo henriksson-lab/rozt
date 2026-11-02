@@ -1,4 +1,5 @@
 //! Dataset/session lifecycle service operations.
+use super::session::CatalogRefreshAuthority;
 use crate::api::{DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability};
 use crate::app::http_client::{delete_route, post_route};
 use crate::app::services::JobStore;
@@ -200,7 +201,7 @@ impl Session {
             auth_checked: RwSignal::new(false),
             connection_generation: StoredValue::new(0),
             auth_request_generation: StoredValue::new(0),
-            catalog_refresh_generation: StoredValue::new(0),
+            catalog_refresh: CatalogRefreshAuthority::new(),
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
@@ -510,13 +511,7 @@ impl Session {
     pub(in crate::app) fn refresh_catalog_metadata(self) {
         let origin = self.origin.get_untracked();
         let connection = self.connection_generation.get_value();
-        let request_generation = self
-            .catalog_refresh_generation
-            .get_value()
-            .wrapping_add(1)
-            .max(1);
-        self.catalog_refresh_generation
-            .set_value(request_generation);
+        let request_generation = self.begin_catalog_refresh_request();
         self.status.set("Refreshing image metadata…".into());
         spawn_local(async move {
             let target = api::route_target::<
@@ -532,14 +527,14 @@ impl Session {
             } {
                 Ok(list)
                     if self.accepts_connection(connection, &origin)
-                        && self.catalog_refresh_generation.get_value() == request_generation =>
+                        && self.catalog_refresh_request_is_current(request_generation) =>
                 {
                     self.apply_dataset_list(list);
                     self.status.set("Image metadata refreshed".into());
                 }
                 Err(message)
                     if self.accepts_connection(connection, &origin)
-                        && self.catalog_refresh_generation.get_value() == request_generation =>
+                        && self.catalog_refresh_request_is_current(request_generation) =>
                 {
                     self.fail(message.to_string())
                 }

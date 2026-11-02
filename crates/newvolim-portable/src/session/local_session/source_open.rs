@@ -1,9 +1,10 @@
 use super::{
-    default_publication, image_layer_for_dataset, layer_timeline, portable_axis_aligned_transform,
-    read_array_info, read_dataset_metadata, scene_time_in_layer_units, scene_unit_conversion,
-    select_timeline_index, Arc, DatasetMetadata, DepthScale, LayerDataset, LayerId,
-    LocalOmeZarrSource, LocalSession, MetadataError, Mutex, Path, PathBuf, PinnedDatasetVersion,
-    Scene, SessionError, SessionPageCache, SessionSummary, TimeSelectionPolicy,
+    default_publication, image_layer_for_dataset, layer_timeline, local_source_identity,
+    portable_axis_aligned_transform, read_array_info, read_dataset_metadata,
+    scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Arc, DatasetMetadata,
+    DepthScale, LayerDataset, LayerId, LocalOmeZarrSource, LocalSession, MetadataError, Mutex,
+    Path, PathBuf, PinnedDatasetVersion, Scene, SessionError, SessionPageCache, SessionSummary,
+    TimeSelectionPolicy,
 };
 
 impl LocalSession {
@@ -48,15 +49,16 @@ impl LocalSession {
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         self.layer_sources.insert(layer_id, source.clone());
+        let (dataset_id, source_revision) = local_source_identity(&root);
         self.layer_datasets.insert(
             layer_id,
             LayerDataset {
                 root,
                 metadata,
                 instance_id: "primary".into(),
-                dataset_id: String::new(),
+                dataset_id,
                 publication: default_publication(),
-                source_revision: String::new(),
+                source_revision,
                 source_transform,
                 scene_unit_scale: [1.; 3],
                 timeline,
@@ -90,12 +92,30 @@ impl LocalSession {
         publication: PinnedDatasetVersion,
         source_revision: impl Into<String>,
     ) -> Result<(), SessionError> {
+        let dataset_id = dataset_id.into();
+        let source_revision = source_revision.into();
+        if dataset_id.trim().is_empty() || source_revision.trim().is_empty() {
+            return Err(SessionError::LayerSource(
+                "image-layer cache identity requires non-empty dataset and source revision".into(),
+            ));
+        }
+        if !self.layer_datasets.contains_key(&layer_id) {
+            return Err(SessionError::LayerSource(format!(
+                "scene has no image layer {}",
+                layer_id.0
+            )));
+        }
+        let mut page_cache = self
+            .packed_pages
+            .lock()
+            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?;
         let source = self.layer_datasets.get_mut(&layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
         })?;
-        source.dataset_id = dataset_id.into();
+        source.dataset_id = dataset_id;
         source.publication = publication;
-        source.source_revision = source_revision.into();
+        source.source_revision = source_revision;
+        page_cache.invalidate_layer(layer_id.0);
         Ok(())
     }
 
@@ -158,6 +178,17 @@ impl LocalSession {
             return Err(SessionError::NotDirectory(root));
         }
         let metadata = read_dataset_metadata(&root)?;
+        let (fallback_dataset_id, fallback_source_revision) = local_source_identity(&root);
+        let dataset_id = if dataset_id.is_empty() {
+            fallback_dataset_id
+        } else {
+            dataset_id
+        };
+        let source_revision = if source_revision.is_empty() {
+            fallback_source_revision
+        } else {
+            source_revision
+        };
         let layer_id = LayerId(self.next_layer_id.max(1));
         let instance_id = if requested_instance_id.trim().is_empty() {
             format!("image-{}", layer_id.0)

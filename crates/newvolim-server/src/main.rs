@@ -1930,6 +1930,16 @@ impl CanonicalApiError {
     fn into_parts(self) -> (StatusCode, String) {
         (self.status, self.problem.message)
     }
+
+    fn unavailable_capability(capability: &str) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            problem: newvolim_protocol::ApiProblem::new(
+                "unavailableCapability",
+                format!("server capability `{capability}` is not installed"),
+            ),
+        }
+    }
 }
 
 impl From<(StatusCode, String)> for CanonicalApiError {

@@ -238,6 +238,7 @@ impl DefinitionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_store::{DEFINITION_REGISTRY, REGISTERED_DEFINITIONS};
 
     #[test]
     fn installed_registry_has_unique_identity_and_dispatch_parity() {

@@ -48,6 +48,18 @@ pub enum RendererExecution {
     PortableWgpu,
 }
 
+impl RendererExecution {
+    pub const fn backend(self) -> RenderBackend {
+        match self {
+            Self::Empty => RenderBackend::EmptyScene,
+            Self::PalaceNative => RenderBackend::PalaceNativeScene,
+            Self::PortableDemand => RenderBackend::PortableDemandScene,
+            Self::PortableStatic => RenderBackend::PortableStaticScene,
+            Self::PortableWgpu => RenderBackend::PortableWgpuScene,
+        }
+    }
+}
+
 impl RendererDescriptor {
     pub const fn for_backend(backend: RenderBackend) -> Self {
         Self {
@@ -93,6 +105,9 @@ impl RendererRegistry {
             }
             if descriptor.capabilities != descriptor.backend.capabilities() {
                 return Err(RenderRegistryError::CapabilityMismatch(descriptor.id));
+            }
+            if descriptor.execution.backend() != descriptor.backend {
+                return Err(RenderRegistryError::ExecutionBackendMismatch(descriptor.id));
             }
         }
         Ok(Self { descriptors })
@@ -206,6 +221,10 @@ impl OverlayLoaderAdapter {
         }
     }
 
+    pub const fn semantic(self) -> CompositionSemantic {
+        self.discovery().semantic()
+    }
+
     pub fn load<C: OverlayLoadContext>(self, context: &mut C) -> Result<C::Payload, C::Error> {
         match self {
             Self::ProjectedAnnotations => context.load_projected_annotations(),
@@ -300,6 +319,11 @@ impl OverlayRegistry {
             if !semantics.insert(descriptor.semantic) {
                 return Err(RenderRegistryError::DuplicateOverlaySemantic(
                     descriptor.semantic,
+                ));
+            }
+            if descriptor.loader.semantic() != descriptor.semantic {
+                return Err(RenderRegistryError::OverlayLoaderSemanticMismatch(
+                    descriptor.id,
                 ));
             }
         }
@@ -428,11 +452,13 @@ pub enum RenderRegistryError {
     DuplicateRendererId(RendererId),
     DuplicateBackend(RenderBackend),
     CapabilityMismatch(RendererId),
+    ExecutionBackendMismatch(RendererId),
     RendererNotInstalled(RendererId),
     BackendNotInstalled(RenderBackend),
     EmptyOverlayId,
     DuplicateOverlayId(OverlayPluginId),
     DuplicateOverlaySemantic(CompositionSemantic),
+    OverlayLoaderSemanticMismatch(OverlayPluginId),
     OverlayNotInstalled(OverlayPluginId),
     OverlaySemanticNotInstalled(CompositionSemantic),
 }
@@ -494,6 +520,14 @@ mod tests {
             ]),
             Err(RenderRegistryError::DuplicateRendererId(_))
         ));
+        let mismatched = RendererDescriptor {
+            execution: RendererExecution::PortableWgpu,
+            ..RendererDescriptor::for_backend(RenderBackend::PortableStaticScene)
+        };
+        assert_eq!(
+            RendererRegistry::new([mismatched]),
+            Err(RenderRegistryError::ExecutionBackendMismatch(mismatched.id))
+        );
 
         let intent = crate::planner::RenderIntent {
             visible_image_layers: 1,
@@ -540,6 +574,16 @@ mod tests {
             OverlayRegistry::new([BUILTIN_OVERLAYS[1], duplicate]),
             Err(RenderRegistryError::DuplicateOverlaySemantic(
                 CompositionSemantic::WorldAnnotations
+            ))
+        );
+        let mismatched = OverlayDescriptor {
+            loader: OverlayLoaderAdapter::MarkerPoints,
+            ..BUILTIN_OVERLAYS[1]
+        };
+        assert_eq!(
+            OverlayRegistry::new([mismatched]),
+            Err(RenderRegistryError::OverlayLoaderSemanticMismatch(
+                mismatched.id
             ))
         );
 

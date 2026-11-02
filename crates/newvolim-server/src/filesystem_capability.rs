@@ -194,6 +194,66 @@ impl RetainedDirectory {
         Ok(bytes)
     }
 
+    /// Atomically replace a direct regular-file child while retaining directory authority for
+    /// creation, synchronization and rename. Neither the destination nor temporary name may be a
+    /// symlink, and no pathname re-resolution of the selected directory is performed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_child_atomic(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let target = Self::child_name(name)?;
+        let temporary_name = format!(".rozt-write-{}-{}.tmp", std::process::id(), uuid::Uuid::new_v4());
+        let temporary = Self::child_name(std::ffi::OsStr::new(&temporary_name))?;
+        let fd = unsafe {
+            libc::openat(
+                self.file.as_raw_fd(),
+                temporary.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd < 0 {
+            return Err(format!("create capability temporary file: {}", std::io::Error::last_os_error()));
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let result = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| format!("write capability child: {error}"));
+        drop(file);
+        if let Err(error) = result {
+            unsafe { libc::unlinkat(self.file.as_raw_fd(), temporary.as_ptr(), 0) };
+            return Err(error);
+        }
+        if unsafe {
+            libc::renameat(
+                self.file.as_raw_fd(),
+                temporary.as_ptr(),
+                self.file.as_raw_fd(),
+                target.as_ptr(),
+            )
+        } != 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::unlinkat(self.file.as_raw_fd(), temporary.as_ptr(), 0) };
+            return Err(format!("publish capability child: {error}"));
+        }
+        self.file
+            .sync_all()
+            .map_err(|error| format!("sync capability directory: {error}"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn write_child_atomic(
+        &self,
+        _name: &std::ffi::OsStr,
+        _bytes: &[u8],
+    ) -> Result<(), String> {
+        Err("secure fd-relative atomic writes are unsupported on this platform".into())
+    }
+
     #[cfg(not(unix))]
     pub(crate) fn read_child(&self, _name: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
         Err("secure fd-relative reads are unsupported on this platform".into())

@@ -26,10 +26,28 @@ use axum::response::IntoResponse;
 #[cfg(test)]
 use newvolim_io::{read_array_info, read_dataset_metadata};
 
+fn volume_renderer_available() -> bool {
+    newvolim_render::RendererRegistry::builtin()
+        .descriptors()
+        .iter()
+        .any(|descriptor| {
+            descriptor.backend != newvolim_render::planner::RenderBackend::EmptyScene
+        })
+}
+
+#[cfg(all(test, not(any(feature = "renderer-native", feature = "renderer-portable"))))]
+#[test]
+fn feature_minimal_server_reports_volume_renderer_unavailable() {
+    assert!(!volume_renderer_available());
+}
+
 pub(super) async fn render_frame(
     State(state): State<AppState>,
     Json(request): Json<FrameRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::RenderFrame>, CanonicalApiError> {
+    if !volume_renderer_available() {
+        return Err(CanonicalApiError::unavailable_capability("volume-renderer"));
+    }
     if request.view != RenderView::Volume {
         return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
@@ -366,6 +384,16 @@ pub(super) async fn frame_socket(
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> Response {
+    if !volume_renderer_available() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(newvolim_protocol::ApiProblem::new(
+                "unavailableCapability",
+                "server capability `volume-renderer` is not installed",
+            )),
+        )
+            .into_response();
+    }
     let session_id = SessionId::Socket(state.next_session_id.fetch_add(1, Ordering::Relaxed));
     let Some(scope) = current_view_scope() else {
         return (

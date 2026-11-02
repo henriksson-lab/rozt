@@ -15,9 +15,12 @@ use std::{
 };
 
 /// Provider-neutral information about one bounded dataset asset.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DatasetAssetStat {
     pub byte_len: u64,
+    /// Provider revision (mtime/ETag/version) when available. Cache publication requires this or
+    /// a separately pinned immutable source revision.
+    pub revision: Option<String>,
 }
 
 /// One provider-neutral list result. Paths are always normal, root-relative Zarr paths.
@@ -33,6 +36,11 @@ pub struct DatasetAssetEntry {
 /// `Unsupported` rather than silently switching transports or broadening authority.
 pub trait DatasetReadSource {
     fn plugin(&self) -> &'static DatasetSourcePlugin;
+
+    /// Canonical authority/root identity; credentials are deliberately excluded.
+    fn authority(&self) -> String {
+        self.plugin().id.as_str().to_owned()
+    }
 
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError>;
 
@@ -102,17 +110,24 @@ impl DatasetReadSource for LocalZarrStore {
         &LOCAL_SOURCE_PLUGIN
     }
 
+    fn authority(&self) -> String {
+        self.root.display().to_string()
+    }
+
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
-        let byte_len = fs::metadata(local_path(&self.root, asset)?)
-            .map_err(|error| DatasetReadError::Backend(error.to_string()))?
-            .len();
+        let metadata = fs::metadata(local_path(&self.root, asset)?)
+            .map_err(|error| DatasetReadError::Backend(error.to_string()))?;
+        let byte_len = metadata.len();
         if byte_len > self.max_asset_bytes {
             return Err(DatasetReadError::TooLarge {
                 requested: byte_len,
                 limit: self.max_asset_bytes,
             });
         }
-        Ok(DatasetAssetStat { byte_len })
+        Ok(DatasetAssetStat {
+            byte_len,
+            revision: local_metadata_revision(&metadata),
+        })
     }
 
     fn read_range(
@@ -266,6 +281,15 @@ fn local_path(root: &Path, asset: &str) -> Result<std::path::PathBuf, DatasetRea
     Ok(path)
 }
 
+fn local_metadata_revision(metadata: &fs::Metadata) -> Option<String> {
+    metadata.modified().ok().and_then(|modified| {
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|age| format!("mtime-ns:{};len:{}", age.as_nanos(), metadata.len()))
+    })
+}
+
 impl DatasetReadSource for DatasetSource {
     fn plugin(&self) -> &'static DatasetSourcePlugin {
         match self {
@@ -275,11 +299,20 @@ impl DatasetReadSource for DatasetSource {
         }
     }
 
+    fn authority(&self) -> String {
+        match self {
+            Self::Local(root) => root.display().to_string(),
+            Self::Https(store) => store.authority(),
+            Self::S3(store) => store.authority(),
+        }
+    }
+
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         match self {
             Self::Local(root) => fs::metadata(local_path(root, asset)?)
                 .map(|metadata| DatasetAssetStat {
                     byte_len: metadata.len(),
+                    revision: local_metadata_revision(&metadata),
                 })
                 .map_err(|error| DatasetReadError::Backend(error.to_string())),
             Self::Https(store) => store.stat(asset),
@@ -332,6 +365,10 @@ impl DatasetReadSource for RemoteZarrStore {
         &HTTPS_SOURCE_PLUGIN
     }
 
+    fn authority(&self) -> String {
+        self.authority()
+    }
+
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         self.stat_asset(asset).map_err(remote_error)
     }
@@ -362,6 +399,10 @@ impl DatasetReadSource for RemoteZarrStore {
 impl DatasetReadSource for S3ZarrStore {
     fn plugin(&self) -> &'static DatasetSourcePlugin {
         &S3_SOURCE_PLUGIN
+    }
+
+    fn authority(&self) -> String {
+        self.authority()
     }
 
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
@@ -530,6 +571,7 @@ mod tests {
                 .get(asset)
                 .map(|bytes| DatasetAssetStat {
                     byte_len: bytes.len() as u64,
+                    revision: None,
                 })
                 .ok_or_else(|| DatasetReadError::NotFound(asset.to_owned()))
         }

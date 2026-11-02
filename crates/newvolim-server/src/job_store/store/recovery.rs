@@ -7,8 +7,9 @@ use super::{
     BackendCancellationIntent, BackendHandle, BackendState, BatchAdmissionState, DatasetChangeHook,
     DatasetId, DatasetVersionValidator, DurableClearIntent, DurableClearPhase,
     DurableOutputReservation, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
-    JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, PersistedJobBatch,
-    ResolvedJobInput, StoredJob, TerminalProjection, Value, MANIFEST_SCHEMA_VERSION,
+    DatasetPublication, DatasetPublicationPhase, JobOutputTarget, JobStateMachine, JobStore,
+    JobSummary, Mutex, PersistedJobBatch, ResolvedJobInput, StoredJob, TerminalProjection, Value,
+    MANIFEST_SCHEMA_VERSION, publish_separate_output,
     OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
 use crate::batch_backend::JobExecutionBackend;
@@ -143,6 +144,19 @@ impl JobStore {
                     (manifest, summary)
                 }
             };
+            let publication_path = directory.join("publication.json");
+            if publication_path.is_file() {
+                let publication: DatasetPublication = read_json(&publication_path)?;
+                if publication.phase == DatasetPublicationPhase::Prepared {
+                    let resolved: ResolvedJobInput =
+                        read_json(&directory.join("launch/input.json"))?;
+                    let output = resolved.separate_output.ok_or_else(|| {
+                        "prepared publication has no immutable separate-output plan".to_owned()
+                    })?;
+                    publish_separate_output(self.output_root_for(&output)?, &output, &summary.id)?;
+                    self.mark_publication_installed(&summary.id, publication)?;
+                }
+            }
             if directory.join("publication-finalization.json").is_file() {
                 if summary.state != JobLifecycleState::Succeeded {
                     summary.finished_at_ms = None;
@@ -209,11 +223,40 @@ impl JobStore {
                     {
                         recover_succeeded.push(summary.id.clone());
                     } else if let Ok(handle) = handle {
-                        match self
-                            .backend_for_handle(&handle)
-                            .and_then(|backend| backend.reconcile(&handle))
-                        {
+                        let backend = match self.backend_for_handle(&handle) {
+                            Ok(backend) => Some(backend),
+                            Err(error) => {
+                                // Availability is a property of this server incarnation, not a
+                                // terminal fact about the persisted job. Keep its lifecycle and
+                                // durable handle intact so installing the backend can reconcile it
+                                // on a later restart.
+                                let cancellation = summary.state == JobLifecycleState::Cancelling;
+                                let phase = if cancellation {
+                                    "cancellationUnavailable"
+                                } else {
+                                    "unavailableBackend"
+                                };
+                                let message = format!(
+                                    "Persisted backend is unavailable; reconciliation deferred: {error}"
+                                );
+                                summary.progress.phase = phase.into();
+                                summary.progress.message = message.clone();
+                                summary.error = Some(message.clone());
+                                commit_projection_transition(
+                                    &self.root,
+                                    &summary,
+                                    Some(phase),
+                                    Some(&message),
+                                    None,
+                                )?;
+                                None
+                            }
+                        };
+                        if let Some(backend) = backend {
+                        match backend.reconcile(&handle) {
                             Ok(BackendState::Running) => {
+                                summary.error = None;
+                                summary.progress.phase = "running".into();
                                 summary.progress.message =
                                     "Reattached to running backend job".into();
                                 commit_projection_transition(
@@ -252,6 +295,7 @@ impl JobStore {
                                 &mut summary,
                                 &format!("Backend reconciliation failed: {error}"),
                             )?,
+                        }
                         }
                     } else if matches!(
                         self.backends
@@ -337,6 +381,7 @@ impl JobStore {
             );
         }
         drop(jobs);
+        self.recover_batch_cancellations()?;
         // A crash may happen after committing a terminal projection but before releasing its
         // upload lease. Recovery makes that release idempotent before accepting new deletions.
         if let Ok(jobs) = self.lock() {
@@ -586,6 +631,35 @@ impl JobStore {
         }
         sync_directory(&directory)?;
         sync_directory(&self.root)
+    }
+
+    fn recover_batch_cancellations(&self) -> Result<(), String> {
+        let directory = self.root.join("launch-batches");
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Ok(());
+        };
+        let pending = entries
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|value| value.to_str()) == Some("json"))
+            .filter_map(|entry| read_json::<PersistedJobBatch>(&entry.path()).ok())
+            .filter_map(|batch| {
+                batch
+                    .cancellation
+                    .map(|intent| (batch.result.batch_id.0, intent.remaining_job_ids))
+            })
+            .collect::<Vec<_>>();
+        for (batch_id, children) in pending {
+            for child_id in children {
+                if self
+                    .detail(&child_id)
+                    .is_ok_and(|detail| !detail.summary.state.terminal())
+                {
+                    self.cancel(&child_id)?;
+                }
+                self.record_batch_cancellation_dispatched(&batch_id, &child_id)?;
+            }
+        }
+        Ok(())
     }
 
     pub(in super::super) async fn reconcile_backend(&self, id: String, handle: BackendHandle) {

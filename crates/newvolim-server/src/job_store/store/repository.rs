@@ -1,7 +1,8 @@
 use super::{
     commit_projection_transition, decode_legacy_result, definition_descriptor, fs, now_ms,
     read_json, read_log_slice, remove_file_durable, validate_store_id, viewer_links,
-    write_json_atomic, BatchAdmissionState, CreateJobLaunchDraftRequest, DatasetId, File, HashMap,
+    write_json_atomic, BatchAdmissionState, BatchCancellationIntent, CreateJobLaunchDraftRequest,
+    DatasetId, File, HashMap,
     HashSet, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
     JobBatchSummary, JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail,
     JobEvent, JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState,
@@ -185,6 +186,7 @@ impl JobStore {
             definition_id: definition_id.to_owned(),
             definition_version,
             admission: BatchAdmissionState::Committed,
+            cancellation: None,
             result: result.clone(),
         };
         let directory = self.root.join("launch-batches");
@@ -227,6 +229,7 @@ impl JobStore {
             definition_id: definition_id.to_owned(),
             definition_version,
             admission: BatchAdmissionState::Preparing,
+            cancellation: None,
             result: result.clone(),
         };
         let directory = self.root.join("launch-batches");
@@ -263,6 +266,65 @@ impl JobStore {
 
     pub fn batch(&self, owner: &str, id: &str) -> Result<JobBatchSubmissionResult, String> {
         self.batch_record(owner, id).map(|(_, _, result)| result)
+    }
+
+    pub(in super::super) fn prepare_batch_cancellation(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Vec<String>, String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
+        let mut stored = self.read_batch(id)?;
+        if stored.owner != owner || stored.admission != BatchAdmissionState::Committed {
+            return Err("job batch does not exist".into());
+        }
+        if stored.cancellation.is_none() {
+            stored.cancellation = Some(BatchCancellationIntent {
+                remaining_job_ids: stored
+                    .result
+                    .jobs
+                    .iter()
+                    .map(|child| child.job_id.0.clone())
+                    .collect(),
+                requested_at_ms: now_ms(),
+            });
+            write_json_atomic(
+                &self.root.join("launch-batches").join(format!("{id}.json")),
+                &stored,
+            )?;
+        }
+        Ok(stored
+            .cancellation
+            .map(|intent| intent.remaining_job_ids)
+            .unwrap_or_default())
+    }
+
+    pub(in super::super) fn record_batch_cancellation_dispatched(
+        &self,
+        id: &str,
+        child_id: &str,
+    ) -> Result<(), String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
+        let mut stored = self.read_batch(id)?;
+        if let Some(intent) = &mut stored.cancellation {
+            intent.remaining_job_ids.retain(|candidate| candidate != child_id);
+            if intent.remaining_job_ids.is_empty() {
+                stored.cancellation = None;
+            }
+            write_json_atomic(
+                &self.root.join("launch-batches").join(format!("{id}.json")),
+                &stored,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn discard_batch(&self, owner: &str, id: &str) -> Result<(), String> {

@@ -164,6 +164,10 @@ impl S3ZarrStore {
         &self.prefix
     }
 
+    pub fn authority(&self) -> String {
+        format!("s3://{}/{}", self.bucket, self.prefix)
+    }
+
     pub fn fetch_asset(&self, asset: &str) -> Result<Vec<u8>, S3StoreError> {
         if !is_normal_asset_path(asset) {
             return Err(S3StoreError::InvalidAssetPath(asset.to_owned()));
@@ -197,6 +201,7 @@ impl S3ZarrStore {
         }
         Ok(DatasetAssetStat {
             byte_len: metadata.content_length(),
+            revision: metadata.etag().map(str::to_owned),
         })
     }
 

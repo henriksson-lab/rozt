@@ -52,7 +52,7 @@ pub struct Session {
     /// Identifies the currently authoritative connect attempt, including A -> B -> A races.
     pub(in crate::app) connection_generation: StoredValue<u64>,
     pub(in crate::app) auth_request_generation: StoredValue<u64>,
-    pub(in crate::app) catalog_refresh_generation: StoredValue<u64>,
+    pub(in crate::app) catalog_refresh: CatalogRefreshAuthority,
     pub(in crate::app) job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
     /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
@@ -79,6 +79,27 @@ pub struct Session {
     pub(in crate::app) busy: RwSignal<bool>,
 }
 
+/// Latest-only authority for catalogue mutations. The generation signal is deliberately private:
+/// components can start a request or validate a reply, but cannot manufacture or rewind epochs.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct CatalogRefreshAuthority(StoredValue<u64>);
+
+impl CatalogRefreshAuthority {
+    pub(in crate::app) fn new() -> Self {
+        Self(StoredValue::new(0))
+    }
+
+    fn begin(self) -> u64 {
+        let generation = self.0.get_value().wrapping_add(1).max(1);
+        self.0.set_value(generation);
+        generation
+    }
+
+    fn is_current(self, generation: u64) -> bool {
+        self.0.get_value() == generation
+    }
+}
+
 /// Presentation-shell commands are the only write boundary exposed to Leptos views. Scientific
 /// state uses its domain stores; these commands cover only shell text/disclosure/input state.
 pub(in crate::app) enum SessionUiCommand {
@@ -90,6 +111,13 @@ pub(in crate::app) enum SessionUiCommand {
 }
 
 impl Session {
+    pub(in crate::app) fn begin_catalog_refresh_request(self) -> u64 {
+        self.catalog_refresh.begin()
+    }
+
+    pub(in crate::app) fn catalog_refresh_request_is_current(self, generation: u64) -> bool {
+        self.catalog_refresh.is_current(generation)
+    }
     pub(in crate::app) fn dispatch_ui(self, command: SessionUiCommand) {
         match command {
             SessionUiCommand::TogglePanel => self.panel_open.update(|open| *open = !*open),
@@ -351,13 +379,7 @@ impl Session {
     pub fn rescan_datasets(self, full: bool) {
         let origin = self.origin.get_untracked();
         let connection_generation = self.connection_generation.get_value();
-        let request_generation = self
-            .catalog_refresh_generation
-            .get_value()
-            .wrapping_add(1)
-            .max(1);
-        self.catalog_refresh_generation
-            .set_value(request_generation);
+        let request_generation = self.begin_catalog_refresh_request();
         self.status.set(if full {
             "Starting full catalog audit…".into()
         } else {
@@ -378,7 +400,7 @@ impl Session {
                 Ok(mut scan) => {
                     while scan.running {
                         if !self.accepts_connection(connection_generation, &origin)
-                            || self.catalog_refresh_generation.get_value() != request_generation
+                            || !self.catalog_refresh_request_is_current(request_generation)
                         {
                             return;
                         }
@@ -393,15 +415,15 @@ impl Session {
                         } {
                             Ok(next)
                                 if self.accepts_connection(connection_generation, &origin)
-                                    && self.catalog_refresh_generation.get_value()
-                                        == request_generation =>
+                                    && self
+                                        .catalog_refresh_request_is_current(request_generation) =>
                             {
                                 scan = next
                             }
                             Ok(_) | Err(_)
                                 if !self.accepts_connection(connection_generation, &origin)
-                                    || self.catalog_refresh_generation.get_value()
-                                        != request_generation =>
+                                    || !self
+                                        .catalog_refresh_request_is_current(request_generation) =>
                             {
                                 return;
                             }
@@ -421,8 +443,7 @@ impl Session {
                     } {
                         Ok(list)
                             if self.accepts_connection(connection_generation, &origin)
-                                && self.catalog_refresh_generation.get_value()
-                                    == request_generation =>
+                                && self.catalog_refresh_request_is_current(request_generation) =>
                         {
                             let count = list.entries.len();
                             self.apply_dataset_list(list);
@@ -435,15 +456,15 @@ impl Session {
                         }
                         Ok(_) | Err(_)
                             if !self.accepts_connection(connection_generation, &origin)
-                                || self.catalog_refresh_generation.get_value()
-                                    != request_generation => {}
+                                || !self.catalog_refresh_request_is_current(request_generation) => {
+                        }
                         Ok(_) => {}
                         Err(message) => self.fail(message.to_string()),
                     }
                 }
                 Err(message)
                     if self.accepts_connection(connection_generation, &origin)
-                        && self.catalog_refresh_generation.get_value() == request_generation =>
+                        && self.catalog_refresh_request_is_current(request_generation) =>
                 {
                     self.fail(message.to_string())
                 }

@@ -46,6 +46,25 @@ pub struct DatasetSourcePlugin {
     pub version: SourceProviderVersion,
     pub kind: DatasetSourceKind,
     pub capabilities: DatasetSourceCapabilities,
+    /// Typed constructor identity. The descriptor, not each caller, owns transport dispatch.
+    pub open_adapter: DatasetSourceOpenAdapter,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DatasetSourceOpenAdapter {
+    Local,
+    Https,
+    S3,
+}
+
+impl DatasetSourceOpenAdapter {
+    pub const fn kind(self) -> DatasetSourceKind {
+        match self {
+            Self::Local => DatasetSourceKind::Local,
+            Self::Https => DatasetSourceKind::Https,
+            Self::S3 => DatasetSourceKind::S3,
+        }
+    }
 }
 
 pub const LOCAL_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
@@ -58,6 +77,7 @@ pub const LOCAL_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
         list: true,
         mutation: false,
     },
+    open_adapter: DatasetSourceOpenAdapter::Local,
 };
 pub const HTTPS_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
     id: DatasetSourceProviderId::new("rozt.source.https"),
@@ -69,6 +89,7 @@ pub const HTTPS_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
         list: false,
         mutation: false,
     },
+    open_adapter: DatasetSourceOpenAdapter::Https,
 };
 pub const S3_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
     id: DatasetSourceProviderId::new("rozt.source.s3"),
@@ -80,6 +101,7 @@ pub const S3_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
         list: true,
         mutation: false,
     },
+    open_adapter: DatasetSourceOpenAdapter::S3,
 };
 
 /// Canonical source-provider catalogue. Entries are sorted by stable ID, making discovery
@@ -107,6 +129,11 @@ impl DatasetSourceProviderRegistry {
             }
             if !kinds.insert(descriptor.kind) {
                 return Err(SourceProviderRegistryError::DuplicateKind(descriptor.kind));
+            }
+            if descriptor.open_adapter.kind() != descriptor.kind {
+                return Err(SourceProviderRegistryError::AdapterKindMismatch(
+                    descriptor.id,
+                ));
             }
         }
         Ok(Self { descriptors })
@@ -156,6 +183,7 @@ pub enum SourceProviderRegistryError {
     EmptyId,
     NotInstalled(DatasetSourceProviderId),
     KindNotInstalled(DatasetSourceKind),
+    AdapterKindMismatch(DatasetSourceProviderId),
 }
 
 impl fmt::Display for SourceProviderRegistryError {
@@ -178,6 +206,11 @@ impl fmt::Display for SourceProviderRegistryError {
             Self::KindNotInstalled(kind) => write!(
                 formatter,
                 "dataset source provider kind {kind:?} is not installed"
+            ),
+            Self::AdapterKindMismatch(id) => write!(
+                formatter,
+                "dataset source provider {} has an adapter for a different source kind",
+                id.as_str()
             ),
         }
     }
@@ -229,6 +262,16 @@ mod tests {
                 LOCAL_SOURCE_PLUGIN.id
             ))
         );
+        let mismatched = DatasetSourcePlugin {
+            open_adapter: DatasetSourceOpenAdapter::Https,
+            ..LOCAL_SOURCE_PLUGIN
+        };
+        assert_eq!(
+            DatasetSourceProviderRegistry::new([mismatched]),
+            Err(SourceProviderRegistryError::AdapterKindMismatch(
+                mismatched.id
+            ))
+        );
         let local = DatasetSourceProviderRegistry::new([LOCAL_SOURCE_PLUGIN]).unwrap();
         assert_eq!(
             local.by_kind(DatasetSourceKind::Https),
@@ -275,7 +318,11 @@ mod tests {
         for source in sources {
             let advertised = registry.providers.by_kind(source.provider_kind()).unwrap();
             assert_eq!(advertised.id, source.provider_id());
+            assert!(!source.authority().is_empty());
         }
+        std::fs::write(dataset.join("zarr.json"), b"{}").unwrap();
+        let local = registry.open_local(&dataset).unwrap();
+        assert!(local.stat("zarr.json").unwrap().revision.is_some());
     }
 
     #[test]

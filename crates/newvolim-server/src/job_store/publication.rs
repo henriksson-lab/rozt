@@ -1,8 +1,8 @@
 use super::{
     broadcast, commit_projection_transition, now_ms, quarantine_corrupt_record, read_json,
     release_upload_lease, remove_file_durable, validate_store_id, write_json_atomic,
-    DatasetPublication, JobEvent, JobLifecycleState, JobProgress, JobStateMachine, JobStore,
-    PublicationFinalization, ResolvedJobInput, ResolvedSeparateOutput,
+    DatasetPublication, DatasetPublicationPhase, JobEvent, JobLifecycleState, JobProgress,
+    JobStateMachine, JobStore, PublicationFinalization, ResolvedJobInput, ResolvedSeparateOutput,
 };
 use std::fs;
 
@@ -54,8 +54,11 @@ impl JobStore {
             {
                 continue;
             }
-            match read_json(&directory.join("publication.json")) {
-                Ok(publication) => publications.push(publication),
+            match read_json::<DatasetPublication>(&directory.join("publication.json")) {
+                Ok(publication) if publication.phase == DatasetPublicationPhase::Installed => {
+                    publications.push(publication)
+                }
+                Ok(_) => {}
                 Err(error) => corrupt.push((id, error)),
             }
         }
@@ -202,7 +205,18 @@ impl JobStore {
             dataset_name: output.dataset_name.clone(),
             root: output.destination_root.clone(),
             conflict_policy: output.conflict_policy,
+            phase: DatasetPublicationPhase::Prepared,
         };
+        write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
+        Ok(publication)
+    }
+
+    pub(super) fn mark_publication_installed(
+        &self,
+        id: &str,
+        mut publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        publication.phase = DatasetPublicationPhase::Installed;
         write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
         Ok(publication)
     }

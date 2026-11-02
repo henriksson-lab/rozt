@@ -979,6 +979,7 @@ pub(super) async fn submit_job(
 ) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {
     submit_job_impl(state, identity, request, false, None)
         .await
+        .map(|summary| (StatusCode::ACCEPTED, Json(summary)))
         .map_err(Into::into)
 }
 
@@ -995,6 +996,102 @@ struct ResolvedSubmission {
     movie_annotations: Option<Vec<AnnotationLayer>>,
     compatibility: JobCompatibilityResult,
     digest: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum JobAdmissionErrorKind {
+    Invalid,
+    Conflict,
+    Unavailable,
+    Internal,
+}
+
+#[derive(Debug)]
+struct JobAdmissionError {
+    kind: JobAdmissionErrorKind,
+    message: String,
+}
+
+impl From<CanonicalApiError> for JobAdmissionError {
+    fn from(error: CanonicalApiError) -> Self {
+        let (status, message) = error.into_parts();
+        let kind = match status {
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => JobAdmissionErrorKind::Invalid,
+            StatusCode::CONFLICT => JobAdmissionErrorKind::Conflict,
+            StatusCode::SERVICE_UNAVAILABLE => JobAdmissionErrorKind::Unavailable,
+            _ => JobAdmissionErrorKind::Internal,
+        };
+        Self { kind, message }
+    }
+}
+
+impl From<JobAdmissionError> for CanonicalApiError {
+    fn from(error: JobAdmissionError) -> Self {
+        let status = match error.kind {
+            JobAdmissionErrorKind::Invalid => StatusCode::BAD_REQUEST,
+            JobAdmissionErrorKind::Conflict => StatusCode::CONFLICT,
+            JobAdmissionErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            JobAdmissionErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, error.message)
+    }
+}
+
+#[derive(Clone)]
+struct JobAdmissionService {
+    state: AppState,
+}
+
+impl JobAdmissionService {
+    fn new(state: AppState) -> Self {
+        Self { state }
+    }
+
+    async fn admit(
+        self,
+        identity: Identity,
+        request: JobSubmission,
+        deferred: bool,
+        reserved_job_id: Option<String>,
+    ) -> Result<JobSummary, JobAdmissionError> {
+        let resolved = resolve_submission(self.state.clone(), &identity, request)
+            .await
+            .map_err(JobAdmissionError::from)?;
+        let _admission_evidence = (
+            &resolved.compatibility.compatibility_token,
+            &resolved.digest,
+        );
+        let actor = identity.0;
+        let jobs = self.state.jobs.clone();
+        let persisted_actor = actor.clone();
+        let job = bounded_storage(move || {
+            jobs.coordinator().submit_resolved(
+                resolved.request,
+                resolved.input_root,
+                resolved.feature_root,
+                resolved.additional_input_roots,
+                resolved.additional_inputs,
+                resolved.movie_annotations,
+                persisted_actor,
+                None,
+                deferred,
+                reserved_job_id,
+            )
+        })
+        .await
+        .map_err(|message| JobAdmissionError {
+            kind: JobAdmissionErrorKind::Unavailable,
+            message,
+        })?
+        .map_err(|message| JobAdmissionError {
+            kind: JobAdmissionErrorKind::Invalid,
+            message,
+        })?;
+        if let Err(message) = self.state.auth.audit(&actor, "job.submit", &job.id) {
+            eprintln!("job submit audit failed after commit: {message}");
+        }
+        Ok(job)
+    }
 }
 
 async fn resolve_submission(
@@ -1638,40 +1735,10 @@ async fn submit_job_impl(
     request: JobSubmission,
     deferred: bool,
     reserved_job_id: Option<String>,
-) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {
-    let resolved = resolve_submission(state.clone(), &identity, request).await?;
-    // Reading these fields here is deliberate: they are admission evidence and must stay bound to
-    // the exact immutable value passed to persistence, even when no external draft token exists.
-    let _admission_evidence = (
-        &resolved.compatibility.compatibility_token,
-        &resolved.digest,
-    );
-    let actor = identity.0;
-    let jobs = state.jobs.clone();
-    let persisted_actor = actor.clone();
-    let job = bounded_storage(move || {
-        jobs.coordinator().submit_resolved(
-            resolved.request,
-            resolved.input_root,
-            resolved.feature_root,
-            resolved.additional_input_roots,
-            resolved.additional_inputs,
-            resolved.movie_annotations,
-            persisted_actor,
-            None,
-            deferred,
-            reserved_job_id,
-        )
-    })
-    .await
-    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    // The job is durably committed at this point. Audit failure must not make a client retry an
-    // already accepted operation under false pre-commit semantics.
-    if let Err(message) = state.auth.audit(&actor, "job.submit", &job.id) {
-        eprintln!("job submit audit failed after commit: {message}");
-    }
-    Ok((StatusCode::ACCEPTED, Json(job)))
+) -> Result<JobSummary, JobAdmissionError> {
+    JobAdmissionService::new(state)
+        .admit(identity, request, deferred, reserved_job_id)
+        .await
 }
 
 pub(super) async fn job_detail(

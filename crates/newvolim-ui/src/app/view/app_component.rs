@@ -1,68 +1,23 @@
 //! Top-level Leptos composition view.
 
+#[cfg(feature = "ui-page-analysis")]
+use crate::app::AnalysisPage;
+#[cfg(feature = "ui-page-jobs")]
+use crate::app::JobsPage;
+#[cfg(feature = "ui-page-plates")]
+use crate::app::PlatesPage;
 use crate::app::{
     auth_blocked, capability, dataset_refused, dataset_tab_identity, is_sam_brush_tool,
-    is_sam_tool, keyboard_event_edits_field, update_workspace_url, AnalysisPage, AnnotationCommand,
-    AnnotationTool, BuildPyramidAction, FrontPage, JobLifecycleState, JobsPage, LoginPage,
-    MeasurementCommand, PlatesPage, RouteCommand, SegmentationCommand, Session, Sidebar,
-    UiCapability, ViewerShell, WorkspacePage, WorkspaceRoute,
+    is_sam_tool, keyboard_event_edits_field, update_workspace_url, AnnotationCommand,
+    AnnotationTool, BuildPyramidAction, FrontPage, JobLifecycleState, LoginPage,
+    MeasurementCommand, RouteCommand, SegmentationCommand, Session, Sidebar, UiCapability,
+    ViewerShell, WorkspacePage, WorkspaceRoute,
 };
 use leptos::prelude::*;
 
 fn page_is_compiled(page: WorkspacePage) -> bool {
     capability(UiCapability::WorkspacePage(page)).compiled()
 }
-
-#[derive(Clone, Copy)]
-struct WorkspacePageAdapter {
-    page: WorkspacePage,
-    mount: fn() -> AnyView,
-}
-
-fn mount_datasets_page() -> AnyView {
-    view! { <FrontPage/> }.into_any()
-}
-
-fn mount_plates_page() -> AnyView {
-    view! { <PlatesPage/> }.into_any()
-}
-
-fn mount_analysis_page() -> AnyView {
-    view! { <AnalysisPage/> }.into_any()
-}
-
-fn mount_jobs_page() -> AnyView {
-    view! { <JobsPage/> }.into_any()
-}
-
-fn mount_dataset_page() -> AnyView {
-    view! { <DatasetPage/> }.into_any()
-}
-
-/// The sole DOM adapter registry for workspace pages. Stable identity and feature availability
-/// remain owned by `ui_capabilities`; this table supplies exactly one mount function per page.
-const WORKSPACE_PAGE_ADAPTERS: [WorkspacePageAdapter; 5] = [
-    WorkspacePageAdapter {
-        page: WorkspacePage::Datasets,
-        mount: mount_datasets_page,
-    },
-    WorkspacePageAdapter {
-        page: WorkspacePage::Plates,
-        mount: mount_plates_page,
-    },
-    WorkspacePageAdapter {
-        page: WorkspacePage::Analysis,
-        mount: mount_analysis_page,
-    },
-    WorkspacePageAdapter {
-        page: WorkspacePage::Jobs,
-        mount: mount_jobs_page,
-    },
-    WorkspacePageAdapter {
-        page: WorkspacePage::Dataset,
-        mount: mount_dataset_page,
-    },
-];
 
 fn mount_workspace_page(page: WorkspacePage) -> AnyView {
     let spec = capability(UiCapability::WorkspacePage(page));
@@ -76,14 +31,20 @@ fn mount_workspace_page(page: WorkspacePage) -> AnyView {
         }
         .into_any();
     }
-    WORKSPACE_PAGE_ADAPTERS
-        .iter()
-        .find(|adapter| adapter.page == page)
-        .map(|adapter| (adapter.mount)())
-        .unwrap_or_else(|| {
-            view! { <div class="capability-unavailable">"Page adapter is unavailable"</div> }
-                .into_any()
-        })
+    match spec.capability {
+        UiCapability::WorkspacePage(WorkspacePage::Datasets) => view! { <FrontPage/> }.into_any(),
+        #[cfg(feature = "ui-page-plates")]
+        UiCapability::WorkspacePage(WorkspacePage::Plates) => view! { <PlatesPage/> }.into_any(),
+        #[cfg(feature = "ui-page-analysis")]
+        UiCapability::WorkspacePage(WorkspacePage::Analysis) => {
+            view! { <AnalysisPage/> }.into_any()
+        }
+        #[cfg(feature = "ui-page-jobs")]
+        UiCapability::WorkspacePage(WorkspacePage::Jobs) => view! { <JobsPage/> }.into_any(),
+        UiCapability::WorkspacePage(WorkspacePage::Dataset) => view! { <DatasetPage/> }.into_any(),
+        _ => view! { <div class="capability-unavailable">"Page adapter is unavailable"</div> }
+            .into_any(),
+    }
 }
 
 #[component]
