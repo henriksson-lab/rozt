@@ -62,7 +62,7 @@ use crate::{
         },
         imaging::{dataset_plane_profile, dataset_thumbnail, read_zarr_asset},
         labels::{dataset_features, dataset_label_plane_ids, dataset_label_value, dataset_objects},
-        metadata::{
+        metadata::routes::{
             dataset_channels, dataset_image_descriptor, dataset_image_metadata,
             patch_dataset_metadata, replace_dataset_image_metadata,
         },

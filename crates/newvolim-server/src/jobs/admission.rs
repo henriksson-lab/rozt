@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::annotation_store::AnnotationLayer;
 use crate::app_state::AppState;
-use crate::dataset::metadata::{protocol_metadata_document, resolved_image_group};
+use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
 use crate::http::error::CanonicalApiError;
 use crate::jobs::application::compatibility::compatibility_for;
 use crate::jobs::store::JobStore;

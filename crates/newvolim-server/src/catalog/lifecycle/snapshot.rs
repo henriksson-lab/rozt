@@ -106,6 +106,13 @@ pub(crate) fn persist_catalog_generation(
     state: &CatalogContext,
     live: &LiveCatalogSnapshot,
 ) -> Result<(), String> {
+    persist_catalog_generation_to_index(&state.registry_config.catalog_index, live)
+}
+
+pub(crate) fn persist_catalog_generation_to_index(
+    index: &crate::catalog::index::CatalogIndex,
+    live: &LiveCatalogSnapshot,
+) -> Result<(), String> {
     let manifests = live.collections.manifest_paths()?;
     let snapshot = persisted_catalog_snapshot(
         &live.datasets,
@@ -114,8 +121,5 @@ pub(crate) fn persist_catalog_generation(
         &live.plates,
         &manifests,
     );
-    state
-        .registry_config
-        .catalog_index
-        .save_snapshot(live.revision, unix_now_ms(), &snapshot)
+    index.save_snapshot(live.revision, unix_now_ms(), &snapshot)
 }

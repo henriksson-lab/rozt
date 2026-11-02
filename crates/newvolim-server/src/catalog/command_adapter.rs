@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     clock::unix_now_ms,
-    dataset::metadata::{protocol_metadata_document, resolved_image_group},
+    dataset::metadata::document::{protocol_metadata_document, resolved_image_group},
     jobs::store::model::DatasetPublication,
     plates::detail::plate_detail,
     server_services::scoped_blocking,
