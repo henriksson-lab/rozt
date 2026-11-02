@@ -1,6 +1,7 @@
 //! Authority-bound controller for the lineage panel's asynchronous projections.
 
-use crate::api::{core::route_target, tracking};
+use crate::api::core::route_target;
+use crate::api::tracking;
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;

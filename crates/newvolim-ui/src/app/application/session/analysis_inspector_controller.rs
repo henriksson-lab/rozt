@@ -1,8 +1,5 @@
 //! Request authority and display state for the analysis source-object inspector.
 
-use crate::api::{
-    DatasetImageDescriptor, EmbeddingPoint, LabelSummary, LayerChannelSummary, ObjectRef,
-};
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
@@ -13,6 +10,9 @@ use crate::app::services::http_client::get_route_abortable;
 use crate::catalog::CatalogStore;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    DatasetImageDescriptor, EmbeddingPoint, LabelSummary, LayerChannelSummary, ObjectRef,
+};
 use std::collections::HashMap;
 
 pub(in crate::app) enum AnalysisInspectorCommand {

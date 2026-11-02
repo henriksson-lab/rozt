@@ -1,6 +1,5 @@
 //! Per-pane raw-plane request lifecycle and progressive scheduling.
 
-use crate::api::{OrthogonalPlane as Plane, SourceChunkValues};
 use crate::app::services::http_client::retire_source_stream;
 use crate::app::services::raw_plane_pipeline::{
     build_raw_plane_tiles, progressive_raw_plane_tiles, raw_plane_display_key,
@@ -12,6 +11,7 @@ use crate::plane_loading::RawChunkKey;
 use crate::resource_cache::PinGuard;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{OrthogonalPlane as Plane, SourceChunkValues};
 use std::rc::Rc;
 use std::sync::Arc;
 

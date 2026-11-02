@@ -3,16 +3,16 @@
 //! Views emit typed commands and render these projections. Route construction, transport,
 //! cancellation, stale-response admission, and catalog refresh stay behind this boundary.
 
-use crate::api::{
-    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, DatasetImageMetadata,
-    ReplaceImageMetadataRequest,
-};
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::http_client::{get_route_abortable, patch_route, put_route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, DatasetImageMetadata,
+    ReplaceImageMetadataRequest,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum MetadataRequestKey {

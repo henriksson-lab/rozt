@@ -3,7 +3,6 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::{LabelInspection, OrthogonalPlane as Plane};
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::features::labels::proofread::ProofContext;
 use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
@@ -12,6 +11,7 @@ use crate::app::services::http_client::get_route;
 use crate::app::services::measurement_store::MeasurementCommand;
 use leptos::prelude::{Callable, Callback, GetUntracked};
 use leptos::task::spawn_local;
+use newvolim_protocol::{LabelInspection, OrthogonalPlane as Plane};
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct LabelInspectionController {

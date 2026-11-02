@@ -4,14 +4,14 @@ use super::gating::GateController;
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::{
-    GateEvaluateRequest, GateReviewMutation, GateReviewOperation, ReviewMutation, ReviewOperation,
-};
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::app::services::http_client::{get_route, patch_route, post_route};
 use crate::app::services::measurement_store::MeasurementCommand;
 use leptos::prelude::{window, Callable, Callback, GetUntracked};
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    GateEvaluateRequest, GateReviewMutation, GateReviewOperation, ReviewMutation, ReviewOperation,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ReviewSync {

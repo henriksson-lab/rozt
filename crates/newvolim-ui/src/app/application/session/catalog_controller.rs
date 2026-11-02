@@ -1,9 +1,5 @@
 //! Authority-bound controller for front-page catalog requests.
 
-use crate::api::{
-    CatalogCreateDirectoryRequest, CatalogMoveDatasetsRequest, CompatibleJobDefinitionsRequest,
-    CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
-};
 use crate::app::application::session::{Session, SessionUiCommand};
 use crate::app::core::browser_error::js_error;
 use crate::app::core::catalog_persistence::save_catalog_expanded_paths;
@@ -16,6 +12,10 @@ use crate::catalog_choices::{catalog_job_definition, job_kind_for_definition};
 use crate::workspace_route::{open_jobs_launch_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    CatalogCreateDirectoryRequest, CatalogMoveDatasetsRequest, CompatibleJobDefinitionsRequest,
+    CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum OrganizeKey {

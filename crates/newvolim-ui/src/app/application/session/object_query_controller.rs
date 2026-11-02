@@ -3,13 +3,13 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::OrthogonalPlane as Plane;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::app::services::http_client::get_route;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::measurement_gate::ObjectDisplayMode;
 use leptos::prelude::{Callable, Callback, GetUntracked};
 use leptos::task::spawn_local;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy)]

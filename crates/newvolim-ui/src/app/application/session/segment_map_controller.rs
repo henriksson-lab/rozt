@@ -3,12 +3,12 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::{SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest};
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::app::services::http_client::{get_route, post_route};
 use leptos::prelude::{Callable, Callback};
 use leptos::task::spawn_local;
+use newvolim_protocol::{SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest};
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SegmentMapController {

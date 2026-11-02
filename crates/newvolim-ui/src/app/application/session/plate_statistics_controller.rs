@@ -1,12 +1,14 @@
 //! Authority-bound controller for per-well measurement statistics.
 
-use crate::api::{GateDefinition, GatePlotKind, GatePlotRequest, GatePlotResponse, PlateDetail};
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
 use crate::app::services::http_client::{get_route_abortable, post_route_abortable};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    GateDefinition, GatePlotKind, GatePlotRequest, GatePlotResponse, PlateDetail,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

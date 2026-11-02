@@ -4,10 +4,7 @@ use super::annotation_controller::AnnotationController;
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::{
-    AnnotationLayer, AnnotationLayerCreateRequest, AnnotationLayerKind, Axis3,
-    LandmarkCoordinateSpace, LandmarkCoordinateSystem,
-};
+use crate::api::annotations::AnnotationLayer;
 use crate::app::services::annotation_store::{
     AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
 };
@@ -18,6 +15,10 @@ use crate::overlay_colors::assign_distinct_colors;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked, RwSignal};
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    AnnotationLayerCreateRequest, AnnotationLayerKind, Axis3, LandmarkCoordinateSpace,
+    LandmarkCoordinateSystem,
+};
 use newvolim_scene::qupath::{Annotation, Geometry};
 use std::collections::HashMap;
 
