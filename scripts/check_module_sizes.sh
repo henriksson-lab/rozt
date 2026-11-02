@@ -3,6 +3,7 @@ set -euo pipefail
 
 max_lines="${1:-5000}"
 soft_lines="${MODULE_SOFT_LIMIT:-4500}"
+ui_design_limit="${UI_MODULE_DESIGN_LIMIT:-2000}"
 status=0
 
 while IFS= read -r -d '' source; do
@@ -10,7 +11,11 @@ while IFS= read -r -d '' source; do
         continue
     fi
     lines="$(wc -l < "$source")"
-    if (( lines > max_lines )); then
+    if [[ "$source" == crates/newvolim-ui/src/* ]] && (( lines > ui_design_limit )); then
+        printf '%s: %d lines (UI architecture design limit %d)\n' \
+            "$source" "$lines" "$ui_design_limit" >&2
+        status=1
+    elif (( lines > max_lines )); then
         printf '%s: %d lines (maximum %d)\n' "$source" "$lines" "$max_lines" >&2
         status=1
     elif (( lines > soft_lines )); then

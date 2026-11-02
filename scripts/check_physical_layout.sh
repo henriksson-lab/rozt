@@ -5,6 +5,22 @@ cd "$(dirname "$0")/.."
 
 status=0
 
+# Raw-plane values are a durable model boundary shared by the orthogonal and analysis panes.
+# Keeping them in the transport/planning implementation would let either pane grow another tile
+# model and would turn the service back into one mixed physical file.
+if [[ -e crates/newvolim-ui/src/app/services/raw_plane_pipeline.rs ]]; then
+    echo 'raw-plane pipeline must remain a module family, not a mixed flat file' >&2
+    status=1
+fi
+for owner in \
+    crates/newvolim-ui/src/app/services/raw_plane_pipeline/mod.rs \
+    crates/newvolim-ui/src/app/services/raw_plane_pipeline/model.rs; do
+    if [[ ! -f "$owner" ]]; then
+        echo "missing canonical raw-plane owner: $owner" >&2
+        status=1
+    fi
+done
+
 # Empty Rust files make a completed move look like a live owner and are invisible to ordinary
 # module-coupling checks. Production placeholders must either contain the reviewed module owner or
 # be removed; generated output is not stored below `crates/*/src`.

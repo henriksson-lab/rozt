@@ -1,9 +1,15 @@
 //! Shared raw-plane planning, cache, and transport pipeline.
+mod model;
+
+use model::{PlaneChannelDisplayKey, PlaneLabelDisplayKey};
+pub(in crate::app) use model::{
+    PlaneDisplayKey, RawLabelLayer, RawPlaneState, RawPlaneTile, RawTextureKey, RawTextureValues,
+};
+
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::services::chunk_transport::CHUNKS_PER_REQUEST;
 use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
 use crate::app::services::plane_viewport::PlaneViewport;
-use crate::dataset_workspace::DatasetTabId;
 use crate::lifecycle::CancellationToken;
 use crate::plane_loading::{RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey};
 use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
@@ -15,132 +21,11 @@ use futures::StreamExt;
 use newvolim_cache::{FetchFailure, FetchFailureKind, FetchOutcome};
 use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
 use newvolim_protocol::OrthogonalPlane as Plane;
-use newvolim_protocol::{
-    LabelSummary, LayerChannelSummary, SourceChunkValues, SourcePlaneChunksRequest,
-    TileDisplayRecipe,
-};
+use newvolim_protocol::{SourcePlaneChunksRequest, TileDisplayRecipe};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::app) struct PlaneDisplayKey {
-    pub(in crate::app) channels: Vec<PlaneChannelDisplayKey>,
-    pub(in crate::app) labels: Vec<PlaneLabelDisplayKey>,
-    pub(in crate::app) label_content_revision: u64,
-    pub(in crate::app) label_presentation_revision: u64,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::app) struct PlaneChannelDisplayKey {
-    layer_id: u64,
-    instance_id: String,
-    dataset_id: String,
-    publication: newvolim_protocol::PinnedDatasetVersion,
-    source_revision: String,
-    source_index: u32,
-    visible: bool,
-    enabled: bool,
-    color: [u8; 3],
-    window: [u64; 2],
-    opacity: u32,
-    inverted: bool,
-    rotation: [u64; 4],
-    translation: [u64; 3],
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::app) struct PlaneLabelDisplayKey {
-    name: String,
-    opacity: u32,
-    outline: bool,
-    isolate: bool,
-    selected: Vec<u64>,
-    hovered: Vec<u64>,
-    color_domain: Option<crate::label_map_compat::DomainId>,
-    identity_generation: Vec<(String, u64)>,
-}
-
-#[derive(Clone)]
-pub(in crate::app) enum RawTextureValues {
-    Source(Arc<SourceChunkValues>),
-    Label(Option<Arc<[u32]>>),
-}
-
-#[derive(Clone)]
-pub(in crate::app) struct RawPlaneTile {
-    pub(in crate::app) key: RawTextureKey,
-    pub(in crate::app) values: RawTextureValues,
-    pub(in crate::app) width: u32,
-    pub(in crate::app) height: u32,
-    pub(in crate::app) world_frame: [f64; 6],
-    pub(in crate::app) screen_frame: [f32; 6],
-    pub(in crate::app) window: [f32; 2],
-    pub(in crate::app) color: [f32; 3],
-    pub(in crate::app) opacity: f32,
-    pub(in crate::app) inverted: bool,
-    pub(in crate::app) uv_rect: [f32; 4],
-    pub(in crate::app) outline: bool,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::app) enum RawTextureKey {
-    Source {
-        chunk: RawChunkKey,
-        local_cut: u32,
-    },
-    Label {
-        tile: RawLabelTileKey,
-        presentation_revision: u64,
-    },
-}
-
-impl RawTextureKey {
-    pub(in crate::app) fn webgl_key(&self) -> String {
-        format!("{self:?}")
-    }
-}
-
-#[derive(Clone)]
-pub(in crate::app) struct RawPlaneState {
-    pub(in crate::app) tab_id: DatasetTabId,
-    pub(in crate::app) origin: String,
-    pub(in crate::app) dataset: String,
-    pub(in crate::app) canonical_dataset_id: newvolim_protocol::CanonicalDatasetId,
-    pub(in crate::app) publication: newvolim_protocol::PinnedDatasetVersion,
-    pub(in crate::app) source_revision: String,
-    pub(in crate::app) render_client: newvolim_protocol::RenderClientId,
-    pub(in crate::app) label_content_revision: u64,
-    pub(in crate::app) label_presentation_revision: u64,
-    pub(in crate::app) shape_xyz: [u32; 3],
-    pub(in crate::app) pyramid_shapes_xyz: Vec<[u32; 3]>,
-    pub(in crate::app) spacing_xyz: [f64; 3],
-    pub(in crate::app) layers: Vec<LayerChannelSummary>,
-    pub(in crate::app) windows: HashMap<(u64, u32), [f64; 2]>,
-    pub(in crate::app) focus: [f64; 3],
-    pub(in crate::app) zoom: f64,
-    pub(in crate::app) timepoint: u32,
-    pub(in crate::app) batch_generation: u64,
-    pub(in crate::app) render_stream: newvolim_protocol::RenderStreamId,
-    pub(in crate::app) owner_token: Option<CancellationToken>,
-    pub(in crate::app) cache: RawChunkCache,
-    pub(in crate::app) labels: Vec<RawLabelLayer>,
-    pub(in crate::app) label_cache: RawLabelTileCache,
-    pub(in crate::app) source_plan_cache: RawSourcePlanCache,
-}
-
-#[derive(Clone)]
-pub(in crate::app) struct RawLabelLayer {
-    pub(in crate::app) summary: LabelSummary,
-    pub(in crate::app) opacity: f32,
-    pub(in crate::app) outline: bool,
-    pub(in crate::app) isolate: bool,
-    pub(in crate::app) selected: HashSet<u64>,
-    pub(in crate::app) hovered: HashSet<u64>,
-    pub(in crate::app) color_domain: Option<crate::label_map_compat::DomainId>,
-    pub(in crate::app) identity_generation: Option<crate::label_map_compat::Generation>,
-}
 
 /// Shared centre-first policy for intensity chunks and label tiles. Payload planning/decoding
 /// remains format-specific; batching and concurrency do not.
