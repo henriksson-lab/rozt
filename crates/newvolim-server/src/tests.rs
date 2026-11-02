@@ -1,8 +1,7 @@
 // rust-refactor: test-only
-use super::*;
 use crate::catalog::{
     identity_index::CatalogIdentityIndex,
-    model::{NgffNodeClassifier, NgffNodeKind},
+    model::{is_dataset_name, NgffNodeClassifier, NgffNodeKind},
 };
 use crate::http::limits::MAX_ZARR_ASSET_BYTES;
 use crate::render::context::REQUEST_VIEW_SCOPE;
@@ -10,8 +9,94 @@ use crate::render::frame::service::render_volume_frame;
 use crate::render::model::{
     FrameAdmission, FrameJob, FrameRenderRequest, FrameSceneAuthority, RenderResult,
 };
+use crate::{
+    annotation_snapshot_store::AnnotationSnapshotStore,
+    annotation_store::{AnnotationLayer, AnnotationStore},
+    app_state::AppState,
+    auth_store::{self, AuthStore},
+    bootstrap::app_router,
+    catalog::{
+        self,
+        coordinator::CatalogScanCoordinator,
+        directories::{catalog_directories, catalog_directory, validate_catalog_components},
+        discovery::{
+            build_incremental_registry, dataset_list_entries, discover_catalog_source,
+            parse_dataset_registry, with_overlay_entries, zarr_asset_path,
+        },
+        index::CatalogIndex,
+        lifecycle::scan::dataset_publication_changed,
+        storage::move_catalog_paths,
+    },
+    config::{CatalogSourceConfig, LiveCatalogSnapshot, RegistryConfig},
+    dataset::{
+        annotations::{
+            add_annotation, annotation_dataset, create_annotation_layer, save_annotation_layer,
+        },
+        image_group::restore_image_comparison,
+        imaging::parse_profile_channels,
+        scene::{parse_focus_query, parse_orientation_query},
+    },
+    dataset_identity,
+    dataset_revision::zarr_metadata_revision,
+    features::{self, store::FeatureStore},
+    jobs::store::{model::JobOutputRoot, JobStore},
+    model_catalog::ModelCatalog,
+    movie_store::MovieStore,
+    physical_object_store,
+    plates::{detail::plate_detail, model::PlateCatalog},
+    render::{
+        completion::RenderStageRelease,
+        dispatcher::{
+            pending::{
+                PendingJobs, MAX_PENDING_SESSIONS, PENDING_SESSION_LIMIT_MESSAGE,
+                SESSION_CLOSED_MESSAGE, SUPERSEDED_MESSAGE,
+            },
+            service::{close_render_session, render_dispatcher},
+        },
+        frame::prepared_scene::PreparedSceneBuilder,
+        model::{RenderOutput, SessionId, VolumeImageCodec, VolumeRenderWork},
+        native::service::{PalaceNativeConfig, PalaceNativeService},
+        routes::{enqueue_render, request_crosshair, resolve_frame_dataset},
+        validation::{dataset_xyz_extent, validate_frame_extent, validate_render_extent},
+    },
+    sam_mask_store::SamMaskStore,
+    session_store::SessionStore,
+    upload_store::UploadStore,
+    view_store::ViewStore,
+};
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    Json, Router,
+};
+use newvolim_api_contracts::endpoints;
+use newvolim_io::LocalSourcePolicy;
 use newvolim_portable::routes::palace_annotation_primitives;
+use newvolim_portable::{
+    routes::{
+        planned_scene_route_frame, ChannelStateInput, ChannelStateInputExt,
+        NativePortableDrawRequest,
+    },
+    session::LocalSession,
+};
+use newvolim_protocol::{
+    AnnotationLayerCreateRequest, CatalogScanStatus, DatasetList, DatasetListEntry, FrameRequest,
+    FrameSocketRequest as SocketRequest, OperationPolicy, RenderView, VolumeRenderIntent,
+};
+use newvolim_residency::points::MarkerSet;
+use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
 use palace_frame::render_local_zarr_with_camera_attachments;
+use palace_frame::{CameraControls, FrameSize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
 
 #[test]
 fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
