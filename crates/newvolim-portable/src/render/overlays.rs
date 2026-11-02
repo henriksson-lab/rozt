@@ -1,15 +1,19 @@
 use super::geometry::layer_world_box;
+#[cfg(test)]
+use super::model::ANNOTATION_PICK_STYLE;
 use super::model::{
     desktop_frame_size, AnnotationPickPayload, AnnotationPlacement, NativePortableDrawRequest,
-    ANNOTATION_PICK_STYLE, LANDMARK_MIN_SCREEN_RADIUS,
+    LANDMARK_MIN_SCREEN_RADIUS,
 };
 use super::projector::FittedAnnotationProjector;
 use super::rays::fitted_session_basis;
 use crate::session::LocalSession;
+#[cfg(test)]
+use newvolim_render::{annotation_overlay, pick_annotation_overlays};
 use newvolim_render::{
-    annotation_overlay, pick_annotation_overlays, pick_annotation_primitive_batch,
-    project_annotation_primitive_span_into, PhysicalExtent,
+    pick_annotation_primitive_batch, project_annotation_primitive_span_into, PhysicalExtent,
 };
+#[cfg(test)]
 use newvolim_scene::Annotation;
 use palace_frame::{camera_ray_for_local_zarr, CameraControls, FrameSize};
 use std::{collections::HashMap, path::Path};
@@ -379,6 +383,7 @@ pub(crate) fn embedded_graph_ribbons(
     output
 }
 
+#[cfg(test)]
 pub fn depth_aware_annotation_pick(
     annotations: &[Annotation],
     ray: newvolim_render::PickRay,

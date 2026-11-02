@@ -54,10 +54,12 @@ pub use crate::render::model::{
     PortableXyCrop, RouteBackendFailure, RouteFrame, RouteRenderer, ANNOTATION_PICK_STYLE,
     DEMAND_SCENE_MAX_ITERATIONS, LANDMARK_MIN_SCREEN_RADIUS, MAX_DESKTOP_FRAME_PIXELS,
 };
+#[cfg(test)]
+pub use crate::render::overlays::depth_aware_annotation_pick;
 pub use crate::render::overlays::{
-    annotation_placements, depth_aware_annotation_pick, empty_scene_frame,
-    palace_annotation_primitives, pick_local_dataset_annotation,
-    project_session_annotation_records, project_session_annotation_words, session_marker_camera,
+    annotation_placements, empty_scene_frame, palace_annotation_primitives,
+    pick_local_dataset_annotation, project_session_annotation_records,
+    project_session_annotation_words, session_marker_camera,
 };
 pub use crate::render::palace::{
     palace_demand_scene_feedback_on_adapter, palace_demand_scene_on_adapter,
