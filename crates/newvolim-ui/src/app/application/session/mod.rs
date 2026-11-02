@@ -19,6 +19,7 @@ mod lifecycle;
 mod measurements;
 pub(in crate::app) mod metadata_controller;
 mod movies;
+mod object_query_controller;
 #[cfg(feature = "ui-page-plates")]
 pub(in crate::app) mod plate_statistics_controller;
 mod proofread;
@@ -130,6 +131,7 @@ pub(in crate::app) struct Session {
     pub(in crate::app) workspace_requests: WorkspaceRequestController,
     pub(in crate::app) gates: gating::GateController,
     reviews: review_controller::ReviewController,
+    object_queries: object_query_controller::ObjectQueryController,
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
     annotation_mutations: annotation_mutation_controller::AnnotationMutationController,

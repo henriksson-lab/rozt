@@ -940,96 +940,22 @@ impl Session {
         delay_ms: u32,
         plane: Plane,
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let store = self.resources.measurements();
-        let features = self.resources.features();
-        let Some(layer) = store
+        let tracking_filter = self
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
             .find(|layer| layer.visible && layer.summary.name == name)
-        else {
-            return;
-        };
-        let generation_key = format!("{name}#{}", plane.route_token());
-        let generation = store
-            .object_query_generations()
-            .get(&generation_key)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        store.apply(
-            crate::app::services::measurement_store::MeasurementCommand::ObjectQueryStarted {
-                key: generation_key.clone(),
-                generation,
-            },
-        );
-        let gate = (layer.display_mode == ObjectDisplayMode::Gated)
-            .then(|| store.gate_editor().get_untracked())
-            .flatten()
-            .filter(|editor| editor.object_name == name)
-            .map(|editor| editor.gate);
-        let target = match crate::api::annotations::objects_target(
-            &identity.origin,
-            &identity.route_name,
-            &name,
+            .and_then(|layer| self.tracking_point_filter(&name, &layer.summary.columns));
+        self.object_queries.load(
+            name,
             bounds,
-            layer.display_mode == ObjectDisplayMode::Toggled,
-            gate.as_ref(),
-            layer
-                .summary
-                .timepoints
-                .map(|_| self.resources.workspace().timepoint.get_untracked()),
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        let columns = layer.summary.columns.clone();
-        spawn_local(async move {
-            if delay_ms > 0 {
-                gloo_timers::future::TimeoutFuture::new(delay_ms).await;
-            }
-            let current = || {
-                self.workspace_requests.accepts(&identity)
-                    && store
-                        .object_query_generations()
-                        .get(&generation_key)
-                        .copied()
-                        == Some(generation)
-            };
-            if !current() {
-                return;
-            }
-            match get_route(&target).await {
-                Ok(mut result) if current() => {
-                    if let Some((index, ids)) = self.tracking_point_filter(&name, &columns) {
-                        result.points.retain(|p| {
-                            p.values
-                                .get(index)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|v| ids.contains(&(v as u64)))
-                        });
-                    }
-                    if features.trail_settings().get_untracked().selected_only {
-                        result.total = result.points.len();
-                    }
-                    self.dispatch_feature(FeatureCommand::SetObjectPlaneData {
-                        layer: LayerId::new(name.clone()),
-                        plane,
-                        points: result.points,
-                        total: result.total,
-                        too_dense: result.too_dense,
-                        decimated: result.decimated,
-                    });
-                }
-                Ok(_) => {}
-                Err(message) if current() => self.fail(format!("objects {name}: {message}")),
-                Err(_) => {}
-            }
-        });
+            delay_ms,
+            plane,
+            tracking_filter,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
     }
 
     pub(in crate::app) fn inspect_features(

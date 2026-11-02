@@ -246,6 +246,11 @@ impl Session {
             gates,
             shell,
         );
+        let object_queries = super::object_query_controller::ObjectQueryController::new(
+            resources,
+            workspace_requests,
+            shell,
+        );
         let annotation_mutations =
             super::annotation_mutation_controller::AnnotationMutationController::new(
                 dataset,
@@ -287,6 +292,7 @@ impl Session {
             workspace_requests,
             gates,
             reviews,
+            object_queries,
             render_lifecycle,
             annotations,
             annotation_mutations,
