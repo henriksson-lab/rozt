@@ -9,7 +9,7 @@ ownership.
 - [x] Break the portable render parent/child cycle. `newvolim-portable/src/routes/mod.rs` is now an
       explicit stable facade; contracts and algorithms have canonical render owners, internal
       children do not import the facade, and the former render SCC is empty.
-- [ ] Split `LocalSession` into owned `DatasetSourceState`, `LayerSceneState`,
+- [x] Split `LocalSession` into owned `DatasetSourceState`, `LayerSceneState`,
       `AnnotationSceneState`, and `ChunkRuntime` (names may change after review). Move behavior onto
       those owners, retain only orchestration on `LocalSession`, and enforce one canonical inherent
       implementation owner.
@@ -19,16 +19,24 @@ ownership.
 - [ ] Give protocol contracts canonical owners. Move the remaining mixed root declarations into
       `common`, `coordinates`, `sources`, `labels`, `sam`, `objects`, `tracking`, and `render`;
       remove child-to-root imports and wildcard re-export chains.
+      Progress: problem/query, axis vectors, immutable source authority, and landmark/picking
+      contracts now have canonical owners; protocol SCC references fell from 135 to 120.
 
 ## P1
 
-- [ ] Split SAM HTTP adapters from preview, propagation, acceptance/publication, geometry, and mask
+- [x] Split SAM HTTP adapters from preview, propagation, acceptance/publication, geometry, and mask
       codec application logic. Domain errors must not depend on Axum status types.
 - [ ] Break the I/O array/source cycle. Introduce a low-level dataset-read port, move raw V3
       decoding/layout to the array owner, separate source model/registry/provider adapters, and
       remove wildcard facades.
+      Progress: the provider-neutral bounded `DatasetReadPort`, asset records/errors, provider ID,
+      and allocation limits now live below both families; array decoding no longer depends on
+      source construction. Raw V3 decoding and facade cleanup remain.
 - [ ] Replace scattered `JobStore` implementations with repository, recovery, execution, cleanup,
       and publication collaborators. Keep one canonical composition implementation.
+      Progress: `JobRepository` now owns durable records, locking, and projections; `JobExecution`
+      owns all six execution operations; `JobRecovery` owns recovery and reconciliation. Cleanup
+      and publication remain.
 - [ ] Replace scattered `FeatureStore` implementations with label, tracking, segment-map, and query
       collaborators. Keep one canonical composition implementation.
 - [x] Move job compatibility, batch admission, and operation use cases out of `jobs/routes` into
@@ -42,9 +50,10 @@ ownership.
 
 - [ ] Split residency point rasterization into mask, segment, marker, composite, and shared-math
       owners; break camera-parent cycles.
-- [ ] Delete stale empty directories left by completed moves.
-- [ ] Normalize the one-child annotation store family by either making it a real owner directory or
-      flattening it.
+- [x] Delete stale empty directories left by completed moves.
+- [x] Normalize the one-child annotation store family by either making it a real owner directory or
+      flattening it. The store is now the real `annotation_store/mod.rs` owner beside its AnnData
+      adapter.
 - [ ] Remove server proxy re-exports of protocol contracts and child services; migrate consumers to
       canonical paths and tighten visibility.
 
@@ -72,10 +81,12 @@ ownership.
       commands and consume projections; controllers own admission, cancellation, and transport.
 - [x] Semantically decompose `OrthoPane` into gesture state, projection, tile surface, and overlay
       composition without duplicating or partitioning shared cache owners.
-- [ ] Semantically decompose `JobsPage` into typed draft owners/components, one launch coordinator,
+- [x] Semantically decompose `JobsPage` into typed draft owners/components, one launch coordinator,
       and a job-detail projection; eliminate its 62 unrelated local signals.
 - [ ] Split `MeasurementDomainStore`, `RenderStore`, and UI `JobStore` by domain state, request/
       transport lifecycle, presentation cache, DOM handles, and GPU resource ownership.
+      Progress: `MeasurementDomainStore` and `RenderStore` are decomposed into real typed owners;
+      the shared chunk cache remains explicitly shared. UI `JobStore` remains.
 - [ ] Continue moving feature request/mutation workflows off Session while retaining dataset/tab
       lifecycle and genuine cross-capability coordination.
 - [ ] Complete typed shell ownership for notice, busy, layout, status, and error; remove raw writable
