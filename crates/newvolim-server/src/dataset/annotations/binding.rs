@@ -15,7 +15,7 @@ pub(super) fn scene_layer_transform(
     newvolim_scene::LayerTransform {
         scale: value.scale,
         translation: value.translation,
-        placement: value.placement,
+        placement: value.placement.into(),
     }
 }
 pub(crate) fn bind_instance_annotations(

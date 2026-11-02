@@ -1,5 +1,4 @@
-use crate::{error::SceneError, identity::PhysicalVec3};
-use newvolim_protocol::RigidPlacement;
+use crate::{error::SceneError, identity::PhysicalVec3, RigidPlacement};
 use serde::{Deserialize, Serialize};
 
 /// Per-layer mapping from voxel coordinates to physical coordinates.

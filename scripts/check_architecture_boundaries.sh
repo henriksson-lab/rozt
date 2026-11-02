@@ -1523,6 +1523,13 @@ if rg -n '^use[[:space:]]+crate::(Annotation|AnnotationGeometry|AnnotationId|Cha
     echo 'scene internals must import canonical owner modules rather than crate-root reexports' >&2
     status=1
 fi
+# A rigid placement is validated physical scene state. Protocol keeps a concrete DTO with the
+# same wire shape, but scene code must never regain the old feature/alias-dependent Rust identity.
+if rg -n 'pub use newvolim_protocol::RigidPlacement|use newvolim_protocol::RigidPlacement' \
+    crates/newvolim-scene/src --glob '*.rs' >/dev/null; then
+    echo 'RigidPlacement scientific identity belongs to scene; protocol is a converted wire DTO' >&2
+    status=1
+fi
 
 # Chunk decode scheduling/memory and durability blocking capacity are server-instance authorities.
 # Hidden OnceLock instances make tests and multiple in-process servers share unconfigured state.

@@ -3,7 +3,8 @@
 //! Coordinates are always ordered `[x, y, z]` in physical space.  In particular, `z` is not
 //! assumed to have the same scale as `x` and `y`.
 
-pub use newvolim_protocol::RigidPlacement;
+mod rigid_placement;
+pub use rigid_placement::RigidPlacement;
 
 /// Backend-neutral vector annotations shared by authoring tools and interchange adapters.
 pub mod authoring;

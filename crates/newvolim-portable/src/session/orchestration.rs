@@ -932,7 +932,7 @@ impl LocalSession {
         let transform = |value: LayerTransform| newvolim_protocol::LayerTransformValue {
             scale: value.scale,
             translation: value.translation,
-            placement: value.placement,
+            placement: value.placement.into(),
         };
         self.annotation_scene
             .scene
@@ -1123,15 +1123,18 @@ impl LocalSession {
 
     /// Apply proper physical placement after the immutable source calibration.
     /// Unlike the legacy translation setter, this never rewrites the authored origin.
-    pub fn set_image_layer_placement(
+    pub fn set_image_layer_placement<P>(
         &mut self,
         layer_id: LayerId,
-        placement: newvolim_scene::RigidPlacement,
-    ) -> Result<(), SessionError> {
+        placement: P,
+    ) -> Result<(), SessionError>
+    where
+        P: Into<newvolim_scene::RigidPlacement>,
+    {
         self.layer_scene.set_image_layer_placement(
             &mut self.annotation_scene.scene,
             layer_id,
-            placement,
+            placement.into(),
         )
     }
 
