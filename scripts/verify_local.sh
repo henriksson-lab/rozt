@@ -6,6 +6,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 scripts/check_module_sizes.sh
+scripts/check_physical_layout.sh
 scripts/check_architecture_boundaries.sh
 cargo fmt --check
 scripts/check_actionable_lints.sh
