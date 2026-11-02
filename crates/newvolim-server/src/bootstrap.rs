@@ -8,7 +8,7 @@ use crate::scientific_session_registry;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{self, owner::AnnotationStore},
-    app_state::AppState,
+    app_state::{AppState, CatalogRouteState},
     auth_store::{self, AuthStore},
     batch_backend::SlurmBackendConfig,
     catalog::{
@@ -702,12 +702,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             status.phase = "queued".into();
             status.started_at_ms = Some(unix_now_ms());
         }
-        if let Err(error) = catalog_service(registry_state.clone())
+        if let Err(error) = catalog_service(CatalogRouteState::from(&registry_state))
             .rescan_now(false, false, CatalogScanMode::Incremental)
             .await
         {
             mark_catalog_scan_failed(
-                &CatalogContext::from_state(&registry_state),
+                &CatalogContext::from_state(&CatalogRouteState::from(&registry_state)),
                 error.into_message(),
             );
         } else {
@@ -746,12 +746,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         status.phase = "queued".into();
                         status.started_at_ms = Some(unix_now_ms());
                     }
-                    if let Err(error) = catalog_service(registry_state.clone())
+                    if let Err(error) = catalog_service(CatalogRouteState::from(&registry_state))
                         .rescan_now(true, true, CatalogScanMode::FullAudit)
                         .await
                     {
                         mark_catalog_scan_failed(
-                            &CatalogContext::from_state(&registry_state),
+                            &CatalogContext::from_state(&CatalogRouteState::from(&registry_state)),
                             error.into_message(),
                         );
                     }
@@ -777,7 +777,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     status.started_at_ms = Some(unix_now_ms());
                 }
                 let publication_id = publication.publication_id.clone();
-                match catalog_service(registry_state.clone())
+                match catalog_service(CatalogRouteState::from(&registry_state))
                     .publish(publication)
                     .await
                 {
@@ -790,13 +790,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .acknowledge(&publication_id)
                         {
                             mark_catalog_scan_failed(
-                                &CatalogContext::from_state(&registry_state),
+                                &CatalogContext::from_state(&CatalogRouteState::from(
+                                    &registry_state,
+                                )),
                                 message,
                             );
                         }
                     }
                     Err(error) => mark_catalog_scan_failed(
-                        &CatalogContext::from_state(&registry_state),
+                        &CatalogContext::from_state(&CatalogRouteState::from(&registry_state)),
                         error.into_message(),
                     ),
                 }

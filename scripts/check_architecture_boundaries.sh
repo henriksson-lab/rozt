@@ -732,6 +732,9 @@ if rg -n 'State<AppState>' crates/newvolim-server/src/views/auth.rs \
     crates/newvolim-server/src/views/models.rs \
     crates/newvolim-server/src/views/saved_views.rs \
     crates/newvolim-server/src/views/annotation_snapshots.rs \
+    crates/newvolim-server/src/catalog/routes.rs \
+    crates/newvolim-server/src/catalog/directories.rs \
+    crates/newvolim-server/src/catalog/move_transaction.rs \
     crates/newvolim-server/src/collections/routes.rs >/dev/null; then
     echo 'migrated route families must use their narrow substates, not AppState' >&2
     status=1

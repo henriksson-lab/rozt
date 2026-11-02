@@ -180,7 +180,7 @@ pub(crate) async fn revoke_shared_view(
 }
 
 fn require_movie_placement_support(
-    state: &AppState,
+    state: &SavedViewRouteState,
     dataset: &str,
 ) -> Result<(), CanonicalApiError> {
     let root = state.resolve_dataset(dataset)?;
@@ -432,7 +432,7 @@ pub(crate) async fn update_movie(
 }
 
 fn hydrate_movie_scene_revisions(
-    state: &AppState,
+    state: &SavedViewRouteState,
     primary_dataset: &str,
     scene: &mut newvolim_protocol::SceneSnapshot,
 ) -> Result<(), CanonicalApiError> {

@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::app_state::CatalogRouteState;
 use crate::http::error::CanonicalApiError;
 use crate::server_services::scoped_blocking;
 use axum::{
@@ -11,7 +11,7 @@ use newvolim_protocol::{CatalogCreateDirectoryRequest, CatalogDirectoryList};
 use std::path::{Path, PathBuf};
 
 pub(super) fn catalog_source_root(
-    state: &AppState,
+    state: &CatalogRouteState,
     source_id: &str,
     require_writable: bool,
 ) -> Result<PathBuf, CanonicalApiError> {
@@ -192,7 +192,7 @@ fn catalog_directory_branch(
 }
 
 pub(crate) async fn list_catalog_directories(
-    State(state): State<AppState>,
+    State(state): State<CatalogRouteState>,
     AxumPath(endpoints::CatalogSourcePath { source }): AxumPath<endpoints::CatalogSourcePath>,
 ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
     let root = catalog_source_root(&state, &source, false)?;
@@ -212,7 +212,7 @@ pub(crate) async fn list_catalog_directories(
 }
 
 pub(crate) async fn create_catalog_directory(
-    State(state): State<AppState>,
+    State(state): State<CatalogRouteState>,
     Json(request): Json<CatalogCreateDirectoryRequest>,
 ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
     create_catalog_directory_transaction(state, request)
@@ -221,7 +221,7 @@ pub(crate) async fn create_catalog_directory(
 }
 
 pub(super) async fn create_catalog_directory_transaction(
-    state: AppState,
+    state: CatalogRouteState,
     request: CatalogCreateDirectoryRequest,
 ) -> Result<CatalogDirectoryList, CanonicalApiError> {
     validate_catalog_components(std::slice::from_ref(&request.name))?;

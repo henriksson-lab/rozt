@@ -53,6 +53,63 @@ pub(super) struct AppState {
     pub(super) next_session_id: Arc<AtomicU64>,
 }
 
+/// Authority available to catalog transports and catalog lifecycle commands.
+///
+/// This deliberately contains no jobs, uploads, authentication, model, SAM, movie, view, or
+/// render authority. Catalog mutation needs annotation and feature stores only to reconcile
+/// dataset-scoped sidecars when the immutable catalog generation changes.
+#[derive(Clone)]
+pub(super) struct CatalogRouteState {
+    pub(super) catalog: CatalogSnapshotStore,
+    pub(super) catalog_scan: CatalogScanCoordinator,
+    pub(super) registry_config: RegistryConfig,
+    pub(super) sessions: SessionStore,
+    pub(super) annotations: AnnotationStore,
+    pub(super) features: FeatureStore,
+}
+
+impl axum::extract::FromRef<AppState> for CatalogRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self::from(state)
+    }
+}
+
+impl From<&AppState> for CatalogRouteState {
+    fn from(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+            annotations: state.annotations.clone(),
+            features: state.features.clone(),
+        }
+    }
+}
+
+impl CatalogRouteState {
+    fn catalog_access(&self) -> CatalogAccess<'_> {
+        CatalogAccess::new(
+            &self.catalog,
+            &self.catalog_scan,
+            &self.registry_config,
+            &self.sessions,
+        )
+    }
+
+    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+        self.catalog_access().snapshot()
+    }
+
+    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CanonicalApiError> {
+        self.catalog_access().collections()
+    }
+
+    pub(super) fn dataset_list(&self) -> Result<newvolim_protocol::DatasetList, CanonicalApiError> {
+        self.catalog_access().dataset_list()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct AuthRouteState {
     pub(super) auth: AuthStore,

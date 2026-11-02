@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::app_state::CatalogRouteState;
 use crate::catalog::directories::{catalog_directory, catalog_source_root, is_zarr_container};
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::scan::rescan_datasets_impl;
@@ -11,7 +11,11 @@ use axum::{extract::State, http::StatusCode, Json};
 use newvolim_protocol::{CatalogMoveDatasetsRequest, CatalogScanMode, DatasetList};
 use std::{collections::HashSet, path::PathBuf};
 
-fn spawn_catalog_move_reconciliation(state: AppState, root: PathBuf, journal_path: PathBuf) {
+fn spawn_catalog_move_reconciliation(
+    state: CatalogRouteState,
+    root: PathBuf,
+    journal_path: PathBuf,
+) {
     tokio::spawn(async move {
         let mut attempts = 0_u32;
         loop {
@@ -54,7 +58,7 @@ fn spawn_catalog_move_reconciliation(state: AppState, root: PathBuf, journal_pat
 }
 
 pub(crate) async fn move_catalog_datasets(
-    State(state): State<AppState>,
+    State(state): State<CatalogRouteState>,
     Json(request): Json<CatalogMoveDatasetsRequest>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
     move_catalog_datasets_transaction(state, request)
@@ -63,7 +67,7 @@ pub(crate) async fn move_catalog_datasets(
 }
 
 pub(super) async fn move_catalog_datasets_transaction(
-    state: AppState,
+    state: CatalogRouteState,
     request: CatalogMoveDatasetsRequest,
 ) -> Result<DatasetList, CanonicalApiError> {
     if request.datasets.is_empty() || request.datasets.len() > 10_000 {
