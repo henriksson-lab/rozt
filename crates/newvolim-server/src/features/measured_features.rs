@@ -3,49 +3,14 @@
 //! gates and population series) sees the same values. Never join on track ID or row position.
 use super::{
     model::{ColumnValues, DatasetFeatures},
-    table_region,
+    table_metadata::{measurement_binding, table_region},
 };
-use newvolim_protocol::FeatureMetadata;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
 };
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Binding {
-    version: u32,
-    objects: String,
-    identity_column: String,
-    /// Dataset-relative level-zero mask array. Its digest binds values to these exact masks.
-    masks: String,
-    masks_sha256: String,
-    columns: BTreeMap<String, FeatureMetadata>,
-}
-
-pub(super) fn binding(group: &Path) -> Result<Option<Binding>, String> {
-    let path = if group.join("zarr.json").is_file() {
-        group.join("zarr.json")
-    } else {
-        group.join(".zattrs")
-    };
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let json: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    let attrs = json.get("attributes").unwrap_or(&json);
-    attrs
-        .get("rozt_features")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("invalid feature binding {}: {e}", group.display()))
-}
 
 /// SHA256 over sorted relative UTF-8 paths and file contents. Each path and content is prefixed
 /// with its byte length as little-endian u64. Array metadata and absent/present chunks are bound.
@@ -89,7 +54,7 @@ pub(super) fn mask_digest(array: &Path) -> Result<String, String> {
 pub(super) fn attach(root: &Path, data: &mut DatasetFeatures) -> Result<(), String> {
     let mut digests = HashMap::new();
     for features in &data.tables {
-        let Some(binding) = binding(&root.join("tables").join(&features.name))? else {
+        let Some(binding) = measurement_binding(&root.join("tables").join(&features.name))? else {
             continue;
         };
         if binding.version != 1 {

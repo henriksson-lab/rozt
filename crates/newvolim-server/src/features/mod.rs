@@ -16,6 +16,7 @@ use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 mod dense_label_edits;
 mod measured_features;
 mod overlay_loader;
+mod table_metadata;
 use store::segment_map;
 
 #[cfg(test)]
@@ -149,7 +150,6 @@ mod object_io;
 use object_io::read_csv_table_with_identity;
 #[cfg(test)]
 use object_io::read_object_cache;
-use object_io::table_region;
 
 #[cfg(test)]
 fn read_csv_table(path: &Path, name: String) -> Result<ObjectTable, String> {

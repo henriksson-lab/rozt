@@ -13,6 +13,9 @@ use ngff_label_map::{
 };
 use serde::Deserialize;
 
+pub(super) use super::table_metadata::length_unit_meters;
+#[cfg(test)]
+pub(super) use super::table_metadata::physical_column_unit;
 use super::{
     measured_features,
     model::{AtlasEntry, DatasetFeatures, LabelLayer, ObjectGrid, ObjectTable},
@@ -21,6 +24,7 @@ use super::{
         read_native_object_table, read_parquet_table_with_identity,
     },
     segment_map,
+    table_metadata::measurement_binding,
 };
 
 pub(super) fn discover(root: &Path) -> Result<DatasetFeatures, String> {
@@ -51,7 +55,7 @@ pub(super) fn discover(root: &Path) -> Result<DatasetFeatures, String> {
                 path.clone()
             };
             let parquet = path.join("table.parquet");
-            if measured_features::binding(&path)?.is_some() {
+            if measurement_binding(&path)?.is_some() {
                 let table = if parquet.is_file() {
                     read_measurement_parquet(&parquet, name, &path)?
                 } else {
@@ -594,36 +598,6 @@ fn build_tracking(
     }
     set.names = names;
     Ok((set, tracks_name, links_name))
-}
-
-/// The length unit a coordinate column name declares by its suffix (`x_um`, `centroid_x_µm`,
-/// `x_micrometer`), or `None` for the default of level-zero voxel indices.
-pub(super) fn physical_column_unit(name: &str) -> Option<&'static str> {
-    let lower = name.to_lowercase();
-    [
-        "_um",
-        "_µm",
-        "_μm",
-        "_micrometer",
-        "_micrometre",
-        "_micron",
-        "_microns",
-    ]
-    .iter()
-    .any(|suffix| lower.ends_with(suffix))
-    .then_some("micrometer")
-}
-
-/// Metres per one of a declared length unit; `None` for anything that is not a length.
-pub(super) fn length_unit_meters(unit: &str) -> Option<f64> {
-    Some(match unit.trim().to_lowercase().as_str() {
-        "m" | "meter" | "metre" => 1.0,
-        "mm" | "millimeter" | "millimetre" => 1e-3,
-        "um" | "µm" | "μm" | "micrometer" | "micrometre" | "micron" | "microns" => 1e-6,
-        "nm" | "nanometer" | "nanometre" => 1e-9,
-        "pm" | "picometer" | "picometre" => 1e-12,
-        _ => return None,
-    })
 }
 
 /// Level-zero voxel = (physical − translation) / scale, per XYZ axis, from the dataset's NGFF

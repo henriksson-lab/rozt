@@ -60,6 +60,9 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let read_context = include_str!("store/read_context.rs");
     let label_service = include_str!("store/labels/mod.rs");
     let tracking_service = include_str!("store/tracking/mod.rs");
+    let table_metadata = include_str!("table_metadata.rs");
+    let object_io = include_str!("object_io.rs");
+    let measurements = include_str!("measured_features.rs");
     let segmentation_summary = include_str!("segmentation_summary.rs");
     let root = include_str!("mod.rs");
     assert!(!model.contains("use super::*"));
@@ -90,6 +93,12 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!tracking_service.contains("FeatureStore"));
     assert!(!label_service.contains("self.store"));
     assert!(!tracking_service.contains("self.store"));
+    assert!(table_metadata.contains("struct MeasurementBinding"));
+    assert!(table_metadata.contains("fn table_region"));
+    assert!(table_metadata.contains("fn length_unit_meters"));
+    assert!(!object_io.contains("discovery::"));
+    assert!(!object_io.contains("measured_features"));
+    assert!(!measurements.contains("object_io::"));
     assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
     assert!(!segmentation_summary.contains("use super::*"));
     assert!(!root.contains("LabelIdentityResolver"));

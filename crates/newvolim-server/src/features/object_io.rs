@@ -1,7 +1,6 @@
-use super::discovery::{length_unit_meters, physical_column_unit};
 use super::{
-    measured_features,
     model::{AtlasEntry, ColumnValues, MeasurementTable, ObjectGrid, ObjectTable},
+    table_metadata::{length_unit_meters, measurement_binding, physical_column_unit, table_region},
     NativeDType, NativeTableReader,
 };
 use ngff_label_map::{IdentityGraph, IdentityGraphMetadata};
@@ -558,7 +557,7 @@ fn read_measurement_bytes(
         .ok_or("measurement table has no label ID column")?;
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
-    let bound = measured_features::binding(group)?.is_some();
+    let bound = measurement_binding(group)?.is_some();
     let mut raw = vec![Vec::<Option<f64>>::new(); headers.len()];
     for record in reader.records() {
         let record = record.map_err(|e| e.to_string())?;
@@ -593,24 +592,6 @@ fn read_measurement_bytes(
         rows_by_id,
         columns,
     })
-}
-
-pub(super) fn table_region(group: &Path) -> Option<String> {
-    let path = if group.join("zarr.json").is_file() {
-        group.join("zarr.json")
-    } else {
-        group.join(".zattrs")
-    };
-    let bytes = fs::read(path).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let attrs = json.get("attributes").unwrap_or(&json);
-    let path = attrs
-        .pointer("/region/path")
-        .or_else(|| attrs.get("region"))
-        .and_then(|v| v.as_str())?;
-    Path::new(path)
-        .file_name()
-        .map(|v| v.to_string_lossy().into_owned())
 }
 
 pub(super) fn read_parquet_table_with_identity(
