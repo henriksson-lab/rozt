@@ -1,5 +1,6 @@
 // rust-refactor: test-only
 use super::*;
+use crate::planner::BACKEND_ORDER;
 
 #[test]
 fn renderer_registry_is_ordered_unique_and_dispatch_complete() {
@@ -26,6 +27,64 @@ fn renderer_registry_is_ordered_unique_and_dispatch_complete() {
         assert_eq!(registry.by_id(descriptor.id).unwrap(), descriptor);
         assert_eq!(registry.by_backend(descriptor.backend).unwrap(), descriptor);
     }
+}
+
+#[test]
+fn builtin_host_extensions_reuse_one_immutable_descriptor_allocation() {
+    let first = RenderExtensions::builtin();
+    let second = RenderExtensions::builtin();
+    assert!(std::ptr::eq(first, second));
+    assert_eq!(
+        first.renderers().descriptors().as_ptr(),
+        second.renderers().descriptors().as_ptr()
+    );
+    assert_eq!(
+        first.overlays().descriptors().as_ptr(),
+        second.overlays().descriptors().as_ptr()
+    );
+}
+
+#[test]
+fn planning_uses_the_overlay_registry_from_the_same_host_extension_set() {
+    let renderers =
+        RendererRegistry::new([RendererDescriptor::for_backend(RenderBackend::EmptyScene)])
+            .unwrap();
+    let missing = RenderExtensions::new(renderers.clone(), OverlayRegistry::new([]).unwrap());
+    let intent = RenderIntent {
+        projected_annotations: true,
+        ..RenderIntent::default()
+    };
+    let rejected = crate::planner::plan_with_extensions(
+        intent,
+        crate::planner::RenderEnvironment::ALL,
+        &missing,
+    );
+    assert!(rejected.attempts.is_empty());
+    assert_eq!(
+        rejected.unavailable_overlays,
+        [CompositionSemantic::ProjectedAnnotations]
+    );
+
+    let installed = RenderExtensions::new(
+        renderers,
+        OverlayRegistry::new([BUILTIN_OVERLAYS[0]]).unwrap(),
+    );
+    let admitted = crate::planner::plan_with_extensions(
+        intent,
+        crate::planner::RenderEnvironment::ALL,
+        &installed,
+    );
+    let attempt = admitted
+        .attempt(RenderBackend::EmptyScene)
+        .expect("the same installed overlay descriptor admits the renderer");
+    assert_eq!(
+        attempt.composition.entries(),
+        &[CompositionEntry {
+            semantic: CompositionSemantic::ProjectedAnnotations,
+            owner: CompositionOwner::FinalCompositor,
+            depth_mode: CompositionDepthMode::Projected,
+        }]
+    );
 }
 
 #[test]
@@ -60,10 +119,11 @@ fn renderer_lookup_does_not_fallback_and_duplicates_are_rejected() {
         enabled_channels: 1,
         ..crate::planner::RenderIntent::default()
     };
-    let plan = crate::planner::plan_with_registry(
+    let extensions = RenderExtensions::new(only_empty, OverlayRegistry::builtin());
+    let plan = crate::planner::plan_with_extensions(
         intent,
         crate::planner::RenderEnvironment::ALL,
-        &only_empty,
+        &extensions,
     );
     assert!(plan.attempts.is_empty());
     assert_eq!(plan.rejections.len(), 1);
@@ -92,6 +152,11 @@ fn overlay_registry_has_one_dispatch_entry_per_composition_semantic() {
             descriptor
         );
     }
+    assert!(BUILTIN_OVERLAYS[0].accepts_primitives(AnnotationPrimitiveCapabilities::ALL));
+    assert!(BUILTIN_OVERLAYS[2].accepts_primitives(AnnotationPrimitiveCapabilities::POINTS));
+    assert!(!BUILTIN_OVERLAYS[2].accepts_primitives(AnnotationPrimitiveCapabilities::SEGMENTS));
+    assert!(BUILTIN_OVERLAYS[4].accepts_primitives(AnnotationPrimitiveCapabilities::NONE));
+    assert!(!BUILTIN_OVERLAYS[4].accepts_primitives(AnnotationPrimitiveCapabilities::POINTS));
     let duplicate = OverlayDescriptor {
         id: OverlayPluginId::new("rozt.overlay.duplicate-world"),
         ..BUILTIN_OVERLAYS[1]

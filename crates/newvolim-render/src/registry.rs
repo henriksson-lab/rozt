@@ -1,7 +1,11 @@
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use crate::{
-    planner::backend::{BackendCapabilities, RenderBackend, RenderIntent, BACKEND_ORDER},
+    planner::backend::{BackendCapabilities, RenderBackend, RenderIntent},
     CompositionDepthMode, CompositionEntry, CompositionOwner, CompositionSemantic,
 };
 
@@ -83,7 +87,7 @@ impl RendererDescriptor {
 /// record each admission failure, as the planner does.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RendererRegistry {
-    descriptors: Vec<RendererDescriptor>,
+    descriptors: Arc<[RendererDescriptor]>,
 }
 
 impl RendererRegistry {
@@ -110,25 +114,19 @@ impl RendererRegistry {
                 return Err(RenderRegistryError::ExecutionBackendMismatch(descriptor.id));
             }
         }
-        Ok(Self { descriptors })
+        Ok(Self {
+            descriptors: descriptors.into(),
+        })
     }
 
     pub fn builtin() -> Self {
-        let mut descriptors = Vec::new();
-        for backend in BACKEND_ORDER {
-            let enabled = match backend {
-                RenderBackend::EmptyScene => cfg!(feature = "renderer-empty"),
-                RenderBackend::PalaceNativeScene => cfg!(feature = "renderer-palace"),
-                RenderBackend::PortableDemandScene => cfg!(feature = "renderer-demand"),
-                RenderBackend::PortableStaticScene => cfg!(feature = "renderer-static"),
-                RenderBackend::PortableWgpuScene => cfg!(feature = "renderer-wgpu"),
-            };
-            if enabled {
-                descriptors.push(RendererDescriptor::for_backend(backend));
-            }
-        }
-        Self::new(descriptors)
-            .expect("built-in renderer IDs, backends, and capabilities are unique")
+        static BUILTIN: OnceLock<RendererRegistry> = OnceLock::new();
+        BUILTIN
+            .get_or_init(|| {
+                Self::new(BUILTIN_RENDERERS.iter().copied())
+                    .expect("built-in renderer IDs, backends, and capabilities are unique")
+            })
+            .clone()
     }
 
     pub fn descriptors(&self) -> &[RendererDescriptor] {
@@ -153,6 +151,21 @@ impl RendererRegistry {
     }
 }
 
+/// Compile-time host renderer catalogue. Feature selection changes this slice at build time;
+/// planning clones only its shared `Arc`, never reconstructing capability records per frame.
+pub const BUILTIN_RENDERERS: &[RendererDescriptor] = &[
+    #[cfg(feature = "renderer-empty")]
+    RendererDescriptor::for_backend(RenderBackend::EmptyScene),
+    #[cfg(feature = "renderer-palace")]
+    RendererDescriptor::for_backend(RenderBackend::PalaceNativeScene),
+    #[cfg(feature = "renderer-demand")]
+    RendererDescriptor::for_backend(RenderBackend::PortableDemandScene),
+    #[cfg(feature = "renderer-static")]
+    RendererDescriptor::for_backend(RenderBackend::PortableStaticScene),
+    #[cfg(feature = "renderer-wgpu")]
+    RendererDescriptor::for_backend(RenderBackend::PortableWgpuScene),
+];
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OverlayPluginId(&'static str);
 
@@ -172,7 +185,52 @@ pub struct OverlayDescriptor {
     pub version: CapabilityVersion,
     pub semantic: CompositionSemantic,
     pub depth_mode: CompositionDepthMode,
+    /// Exhaustive backend-neutral geometry this extension may emit. Scientific annotation kinds
+    /// register against these capabilities instead of adding renderer-specific variants.
+    pub primitives: AnnotationPrimitiveCapabilities,
     pub loader: OverlayLoaderAdapter,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnnotationPrimitiveCapabilities {
+    pub points: bool,
+    pub segments: bool,
+    pub triangles: bool,
+}
+
+impl AnnotationPrimitiveCapabilities {
+    pub const NONE: Self = Self {
+        points: false,
+        segments: false,
+        triangles: false,
+    };
+    pub const ALL: Self = Self {
+        points: true,
+        segments: true,
+        triangles: true,
+    };
+    pub const POINTS: Self = Self {
+        points: true,
+        segments: false,
+        triangles: false,
+    };
+    pub const SEGMENTS: Self = Self {
+        points: false,
+        segments: true,
+        triangles: false,
+    };
+
+    pub const fn contains(self, required: Self) -> bool {
+        (!required.points || self.points)
+            && (!required.segments || self.segments)
+            && (!required.triangles || self.triangles)
+    }
+}
+
+impl OverlayDescriptor {
+    pub const fn accepts_primitives(self, required: AnnotationPrimitiveCapabilities) -> bool {
+        self.primitives.contains(required)
+    }
 }
 
 /// Renderer-neutral discovery lane. It identifies the typed data contract without owning server
@@ -264,6 +322,7 @@ pub const BUILTIN_OVERLAYS: [OverlayDescriptor; 5] = [
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::ProjectedAnnotations,
         depth_mode: CompositionDepthMode::Projected,
+        primitives: AnnotationPrimitiveCapabilities::ALL,
         loader: OverlayLoaderAdapter::ProjectedAnnotations,
     },
     OverlayDescriptor {
@@ -271,6 +330,7 @@ pub const BUILTIN_OVERLAYS: [OverlayDescriptor; 5] = [
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::WorldAnnotations,
         depth_mode: CompositionDepthMode::DepthTested,
+        primitives: AnnotationPrimitiveCapabilities::ALL,
         loader: OverlayLoaderAdapter::WorldAnnotations,
     },
     OverlayDescriptor {
@@ -278,6 +338,7 @@ pub const BUILTIN_OVERLAYS: [OverlayDescriptor; 5] = [
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::MarkerPoints,
         depth_mode: CompositionDepthMode::DepthTested,
+        primitives: AnnotationPrimitiveCapabilities::POINTS,
         loader: OverlayLoaderAdapter::MarkerPoints,
     },
     OverlayDescriptor {
@@ -285,6 +346,7 @@ pub const BUILTIN_OVERLAYS: [OverlayDescriptor; 5] = [
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::MarkerSegments,
         depth_mode: CompositionDepthMode::DepthTested,
+        primitives: AnnotationPrimitiveCapabilities::SEGMENTS,
         loader: OverlayLoaderAdapter::MarkerSegments,
     },
     OverlayDescriptor {
@@ -292,13 +354,14 @@ pub const BUILTIN_OVERLAYS: [OverlayDescriptor; 5] = [
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::MaskVolumes,
         depth_mode: CompositionDepthMode::IntegratedVolume,
+        primitives: AnnotationPrimitiveCapabilities::NONE,
         loader: OverlayLoaderAdapter::MaskVolumes,
     },
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OverlayRegistry {
-    descriptors: Vec<OverlayDescriptor>,
+    descriptors: Arc<[OverlayDescriptor]>,
 }
 
 impl OverlayRegistry {
@@ -327,24 +390,30 @@ impl OverlayRegistry {
                 ));
             }
         }
-        Ok(Self { descriptors })
+        Ok(Self {
+            descriptors: descriptors.into(),
+        })
     }
 
     pub fn builtin() -> Self {
-        let descriptors =
-            BUILTIN_OVERLAYS
-                .into_iter()
-                .filter(|descriptor| match descriptor.semantic {
-                    CompositionSemantic::ProjectedAnnotations => {
-                        cfg!(feature = "overlay-projected")
-                    }
-                    CompositionSemantic::WorldAnnotations => cfg!(feature = "overlay-world"),
-                    CompositionSemantic::MarkerPoints | CompositionSemantic::MarkerSegments => {
-                        cfg!(feature = "overlay-markers")
-                    }
-                    CompositionSemantic::MaskVolumes => cfg!(feature = "overlay-masks"),
-                });
-        Self::new(descriptors).expect("built-in overlay IDs and semantics are unique")
+        static BUILTIN: OnceLock<OverlayRegistry> = OnceLock::new();
+        BUILTIN
+            .get_or_init(|| {
+                Self::new(BUILTIN_OVERLAYS.into_iter().filter(
+                    |descriptor| match descriptor.semantic {
+                        CompositionSemantic::ProjectedAnnotations => {
+                            cfg!(feature = "overlay-projected")
+                        }
+                        CompositionSemantic::WorldAnnotations => cfg!(feature = "overlay-world"),
+                        CompositionSemantic::MarkerPoints | CompositionSemantic::MarkerSegments => {
+                            cfg!(feature = "overlay-markers")
+                        }
+                        CompositionSemantic::MaskVolumes => cfg!(feature = "overlay-masks"),
+                    },
+                ))
+                .expect("built-in overlay IDs and semantics are unique")
+            })
+            .clone()
     }
 
     pub fn descriptors(&self) -> &[OverlayDescriptor] {
@@ -437,6 +506,37 @@ impl OverlayRegistry {
                 depth_mode: descriptor.depth_mode,
             })
             .collect()
+    }
+}
+
+/// One immutable host composition boundary. A planner, loader and executor receive registries
+/// from the same value, so a custom renderer catalogue cannot accidentally plan against the
+/// process-wide built-in overlay set (or vice versa).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenderExtensions {
+    renderers: RendererRegistry,
+    overlays: OverlayRegistry,
+}
+
+impl RenderExtensions {
+    pub fn new(renderers: RendererRegistry, overlays: OverlayRegistry) -> Self {
+        Self {
+            renderers,
+            overlays,
+        }
+    }
+
+    pub fn builtin() -> &'static Self {
+        static BUILTIN: OnceLock<RenderExtensions> = OnceLock::new();
+        BUILTIN.get_or_init(|| Self::new(RendererRegistry::builtin(), OverlayRegistry::builtin()))
+    }
+
+    pub const fn renderers(&self) -> &RendererRegistry {
+        &self.renderers
+    }
+
+    pub const fn overlays(&self) -> &OverlayRegistry {
+        &self.overlays
     }
 }
 

@@ -74,8 +74,7 @@ impl OverlayPlan {
     }
 }
 
-fn composition_plan(overlays: OverlayPlan) -> CompositionPlan {
-    let registry = crate::OverlayRegistry::builtin();
+fn composition_plan(overlays: OverlayPlan, registry: &crate::OverlayRegistry) -> CompositionPlan {
     CompositionPlan::new(registry.composition_entries(|semantic| overlays.owner(semantic)))
         .expect("one entry is declared for each scientific composition semantic")
 }
@@ -239,6 +238,7 @@ impl fmt::Display for BackendRejection {
 fn admit(
     backend: RenderBackend,
     semantics: RenderSemantics,
+    overlays_registry: &crate::OverlayRegistry,
 ) -> Result<PlannedRender, BackendRejection> {
     let mut reasons = Vec::new();
     let capabilities = backend.capabilities();
@@ -319,7 +319,7 @@ fn admit(
             },
         },
     };
-    let composition = composition_plan(overlays);
+    let composition = composition_plan(overlays, overlays_registry);
     Ok(PlannedRender {
         backend,
         intent: semantics,
@@ -361,24 +361,25 @@ pub fn plan(intent: RenderIntent) -> RenderPlan {
 }
 
 pub fn plan_in_environment(intent: RenderIntent, environment: RenderEnvironment) -> RenderPlan {
-    plan_with_registry(intent, environment, &crate::RendererRegistry::builtin())
+    plan_with_extensions(intent, environment, crate::RenderExtensions::builtin())
 }
 
-/// Registry-explicit planner entry point. Only registered descriptors are considered and their
-/// order is the complete fallback order; an executor must never invent an unregistered attempt.
-pub fn plan_with_registry(
+/// Host-extension-explicit planner entry point. Only descriptors installed in this exact host
+/// composition are considered. Renderer admission, overlay availability and final composition
+/// therefore cannot consult different registries.
+pub fn plan_with_extensions(
     intent: RenderIntent,
     environment: RenderEnvironment,
-    registry: &crate::RendererRegistry,
+    extensions: &crate::RenderExtensions,
 ) -> RenderPlan {
     let mut attempts = Vec::new();
     let mut rejections = Vec::new();
-    let overlay_registry = crate::OverlayRegistry::builtin();
-    let unavailable_overlays = overlay_registry
+    let unavailable_overlays = extensions
+        .overlays()
         .discovery_for(intent)
         .err()
         .unwrap_or_default();
-    for descriptor in registry.descriptors() {
+    for descriptor in extensions.renderers().descriptors() {
         let backend = descriptor.backend;
         if !unavailable_overlays.is_empty() {
             rejections.push(BackendRejection {
@@ -394,7 +395,7 @@ pub fn plan_with_registry(
             });
             continue;
         }
-        match admit(backend, intent) {
+        match admit(backend, intent, extensions.overlays()) {
             Ok(attempt) => attempts.push(attempt),
             Err(rejection) => rejections.push(rejection),
         }

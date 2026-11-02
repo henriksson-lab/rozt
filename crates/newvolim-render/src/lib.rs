@@ -8,9 +8,10 @@ pub mod planner;
 pub mod registry;
 
 pub use registry::{
-    CapabilityVersion, OverlayDescriptor, OverlayDiscovery, OverlayLoadContext, OverlayLoadFailure,
-    OverlayLoaderAdapter, OverlayPluginId, OverlayRegistry, RenderRegistryError,
-    RendererDescriptor, RendererExecution, RendererId, RendererRegistry, BUILTIN_OVERLAYS,
+    AnnotationPrimitiveCapabilities, CapabilityVersion, OverlayDescriptor, OverlayDiscovery,
+    OverlayLoadContext, OverlayLoadFailure, OverlayLoaderAdapter, OverlayPluginId, OverlayRegistry,
+    RenderExtensions, RenderRegistryError, RendererDescriptor, RendererExecution, RendererId,
+    RendererRegistry, BUILTIN_OVERLAYS, BUILTIN_RENDERERS,
 };
 
 mod composition;

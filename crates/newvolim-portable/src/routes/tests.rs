@@ -4,7 +4,8 @@ use palace_frame::render_local_zarr_with_camera_attachments;
 
 #[test]
 fn portable_scene_fallback_order_is_an_explicit_plan() {
-    let order = newvolim_render::RendererRegistry::builtin()
+    let order = newvolim_render::RenderExtensions::builtin()
+        .renderers()
         .descriptors()
         .iter()
         .filter_map(|descriptor| match descriptor.execution {

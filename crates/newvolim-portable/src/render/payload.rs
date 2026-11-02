@@ -72,7 +72,7 @@ mod adapter_registry_tests {
 
     #[test]
     fn every_installed_portable_renderer_has_one_exact_executor_adapter() {
-        let registry = newvolim_render::RendererRegistry::builtin();
+        let registry = newvolim_render::RenderExtensions::builtin().renderers();
         for descriptor in registry.descriptors() {
             let matching = PORTABLE_RENDERER_ADAPTERS
                 .iter()
@@ -188,7 +188,8 @@ pub fn direct_route_frame_with_receipt(
     if physical_rays.len() != packet.rays.len() {
         return Err("direct route rays do not match the packet".into());
     }
-    let registry = newvolim_render::RendererRegistry::builtin();
+    let extensions = newvolim_render::RenderExtensions::builtin();
+    let registry = extensions.renderers();
     let intent = newvolim_render::planner::RenderIntent {
         visible_image_layers: 1,
         enabled_channels: packet.draw.volume.channels.len(),
@@ -196,10 +197,10 @@ pub fn direct_route_frame_with_receipt(
         wants_depth: true,
         ..Default::default()
     };
-    let render_plan = newvolim_render::planner::plan_with_registry(
+    let render_plan = newvolim_render::planner::plan_with_extensions(
         intent,
         newvolim_render::planner::RenderEnvironment::PORTABLE_ONLY,
-        &registry,
+        extensions,
     );
     let mut failures = Vec::new();
     for plan in render_plan.portable_attempts() {
@@ -228,7 +229,7 @@ pub fn direct_route_frame_with_receipt(
                     );
                 }
                 let receipt = plan
-                    .executed_receipt(&registry, frame.renderer.backend(), consumed)
+                    .executed_receipt(registry, frame.renderer.backend(), consumed)
                     .map_err(|error| format!("invalid direct execution receipt: {error:?}"))?;
                 return Ok((frame, receipt));
             }
@@ -394,7 +395,7 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     markers: &newvolim_residency::points::MarkerSet,
     plan: &newvolim_render::planner::PlannedRender,
 ) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
-    let registry = newvolim_render::RendererRegistry::builtin();
+    let registry = newvolim_render::RenderExtensions::builtin().renderers();
     let descriptor = registry
         .by_backend(plan.backend)
         .map_err(|error| RouteBackendFailure {
@@ -429,7 +430,7 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     let frame = execute_scene_route_backend_planned(&prepared_session, request, false, adapter)?;
     let backend_composition = backend_composition(session, markers, &frame.attachments);
     let execution = plan
-        .executed_receipt(&registry, renderer.backend(), backend_composition.clone())
+        .executed_receipt(registry, renderer.backend(), backend_composition.clone())
         .map_err(|error| RouteBackendFailure {
             renderer,
             message: format!("invalid renderer execution receipt: {error:?}"),
@@ -452,12 +453,12 @@ fn receipt_for_renderer(
     renderer: RouteRenderer,
     composition: &newvolim_render::ExecutedComposition,
 ) -> Result<newvolim_render::planner::ExecutedRenderReceipt, String> {
-    let registry = newvolim_render::RendererRegistry::builtin();
+    let registry = newvolim_render::RenderExtensions::builtin().renderers();
     let plan = scene_render_plan(session, markers, true, true, false)
         .attempt(renderer.backend())
         .cloned()
         .ok_or_else(|| format!("{} is not admitted", renderer.backend().name()))?;
-    plan.executed_receipt(&registry, renderer.backend(), composition.clone())
+    plan.executed_receipt(registry, renderer.backend(), composition.clone())
         .map_err(|error| format!("invalid renderer execution receipt: {error:?}"))
 }
 
@@ -645,7 +646,7 @@ fn scene_route_frame_inner(
         true,
         false,
     );
-    let renderer_registry = newvolim_render::RendererRegistry::builtin();
+    let renderer_registry = newvolim_render::RenderExtensions::builtin().renderers();
     for attempt in render_plan.portable_attempts() {
         let descriptor = renderer_registry
             .by_backend(attempt.backend)

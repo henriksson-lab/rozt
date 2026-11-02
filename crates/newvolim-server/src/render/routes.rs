@@ -54,7 +54,8 @@ impl axum::extract::FromRef<crate::app_state::AppState> for RenderRouteState {
 }
 
 fn volume_renderer_available() -> bool {
-    newvolim_render::RendererRegistry::builtin()
+    newvolim_render::RenderExtensions::builtin()
+        .renderers()
         .descriptors()
         .iter()
         .any(|descriptor| descriptor.backend != newvolim_render::planner::RenderBackend::EmptyScene)
