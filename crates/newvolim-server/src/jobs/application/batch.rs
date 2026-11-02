@@ -199,50 +199,26 @@ fn batch_requests(
                 })
             })
             .collect::<Result<Vec<_>, BatchError>>()?,
-        JobBatchMode::Reduce
-            if crate::jobs::definitions::DEFINITION_REGISTRY
-                .submission_policy(&definition.id)
-                .is_ok_and(|policy| {
-                    policy == crate::jobs::definitions::model::SubmissionPolicy::Registration
-                }) =>
-        {
-            let first = datasets.first().ok_or_else(|| {
-                (
-                    BatchErrorKind::Invalid,
-                    "registration needs a fixed dataset".into(),
-                )
-            })?;
-            let mut payload = submission.payload.clone();
-            let object = payload.as_object_mut().ok_or_else(|| {
-                (
-                    BatchErrorKind::Invalid,
-                    "registration payload must be an object".into(),
-                )
-            })?;
-            object.insert(
-                "movingDatasets".into(),
-                serde_json::to_value(
-                    datasets
-                        .iter()
-                        .skip(1)
-                        .map(|dataset| dataset.dataset_id.0.clone())
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
+        JobBatchMode::Reduce => {
+            let callback = crate::jobs::definitions::DEFINITION_REGISTRY
+                .reduce_batch_callback(&definition.id)
+                .map_err(|message| BatchError::new(BatchErrorKind::Invalid, message))?
+                .ok_or_else(|| {
+                    BatchError::new(
+                        BatchErrorKind::Unsupported,
+                        "this reduce job still requires its definition-specific V1 payload",
+                    )
+                })?;
+            let (first, payload) = callback(submission.payload.clone(), &datasets)
+                .map_err(|message| BatchError::new(BatchErrorKind::Invalid, message))?;
+            let output = batch_output_target(&output_placement, &first.dataset_id.0, false)?;
             vec![JobSubmission {
                 definition_id: definition.id,
-                input_dataset: first.dataset_id.clone(),
+                input_dataset: first.dataset_id,
                 input_dataset_version: first.expected_version,
                 payload,
-                output: batch_output_target(&output_placement, &first.dataset_id.0, false)?,
+                output,
             }]
-        }
-        JobBatchMode::Reduce => {
-            return Err(BatchError::from((
-                BatchErrorKind::Unsupported,
-                "this reduce job still requires its definition-specific V1 payload".into(),
-            )));
         }
         JobBatchMode::CoupledMap | JobBatchMode::Single => {
             return Err(BatchError::from((

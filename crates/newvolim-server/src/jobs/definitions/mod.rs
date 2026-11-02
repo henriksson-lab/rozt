@@ -12,6 +12,7 @@ use serde_json::Value;
 pub(crate) mod catalog;
 pub(crate) mod model;
 pub(crate) mod registry;
+pub(crate) mod resolution;
 
 use crate::jobs::repository::{
     artifact_identity,
@@ -20,9 +21,9 @@ use crate::jobs::repository::{
 };
 use model::{
     ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,
-    ExternalExecution, JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback,
-    ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback,
-    ResultDecoderCallback, SubmissionPolicy, ValidationCallback,
+    ExternalExecution, JobDefinitionDescriptor, JobExecutionClass, JobResolutionCallbacks,
+    LaunchValidationCallback, ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback,
+    ResolvePayloadCallback, ResultDecoderCallback, ValidationCallback,
 };
 use registry::{DefinitionRegistry, RegisteredDefinition};
 
@@ -228,7 +229,7 @@ pub(crate) trait ServerJobDefinition: TypedJobDefinition + Sized {
     const EXECUTE_EMBEDDED: Option<EmbeddedExecution> = None;
     const CATALOG_ADVERTISED: bool = true;
     const RESOLVE_PAYLOAD: ResolvePayloadCallback = identity_resolve_payload;
-    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Standard;
+    const RESOLUTION: JobResolutionCallbacks = resolution::STANDARD_RESOLUTION;
     const MODEL_ARTIFACTS: ModelArtifactCallback = no_model_artifacts;
     const PAYLOAD_BINDINGS: PayloadBindingsCallback = no_payload_bindings;
 }
@@ -321,7 +322,7 @@ const fn registered<D: ServerJobDefinition>() -> RegisteredDefinition {
         execute_external: external_execution::<D>(),
         catalog_advertised: D::CATALOG_ADVERTISED,
         resolve_payload: D::RESOLVE_PAYLOAD,
-        submission_policy: D::SUBMISSION_POLICY,
+        resolution: D::RESOLUTION,
         model_artifacts: D::MODEL_ARTIFACTS,
         payload_bindings: D::PAYLOAD_BINDINGS,
     }

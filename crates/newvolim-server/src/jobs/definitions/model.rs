@@ -1,6 +1,11 @@
 //! Definition metadata shared by the registry, admission and execution layers.
 
-use std::{ffi::OsString, future::Future, path::Path, pin::Pin};
+use std::{
+    ffi::OsString,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 use newvolim_protocol::{
     BuiltinJobDefinition, CleanupContract, DatasetAccess, DatasetCompatibility, JobArtifact,
@@ -82,6 +87,84 @@ pub(crate) type ModelArtifactCallback =
         &Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>;
 pub(crate) type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHints, String>;
+
+/// The read-only authority a definition may use while turning a launch request into scientific
+/// inputs.  Durable job storage, leasing, publication and cleanup are deliberately absent.
+pub(crate) trait JobResolutionPort: Send + Sync {
+    fn datasets(&self) -> &crate::jobs::application::context::DatasetResolverContext;
+    fn compatibility(&self) -> &crate::jobs::application::context::JobCompatibilityContext;
+    fn completed_upload_root(&self, id: &str, owner: &str) -> Result<PathBuf, String>;
+    fn annotation_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<newvolim_protocol::AnnotationSnapshot, String>;
+    fn model_revision(
+        &self,
+        id: &str,
+    ) -> Result<Option<newvolim_protocol::SegmentationModelRevision>, String>;
+    fn movie_project(
+        &self,
+        owner: &str,
+        dataset: &str,
+        id: &str,
+    ) -> Result<newvolim_protocol::MovieProject, String>;
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolvedPrimaryInput {
+    pub(crate) root: PathBuf,
+    pub(crate) is_upload: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedAdditionalInputs {
+    pub(crate) roots: Vec<PathBuf>,
+    pub(crate) dataset_ids: Vec<String>,
+}
+
+pub(crate) type HydrateSubmissionCallback =
+    fn(
+        &dyn JobResolutionPort,
+        &str,
+        &mut newvolim_protocol::JobSubmission,
+    ) -> Result<(), crate::jobs::admission::service::JobAdmissionError>;
+pub(crate) type ResolvePrimaryInputCallback =
+    fn(
+        &dyn JobResolutionPort,
+        &str,
+        &mut newvolim_protocol::JobSubmission,
+    ) -> Result<ResolvedPrimaryInput, crate::jobs::admission::service::JobAdmissionError>;
+pub(crate) type ResolveAdditionalInputsCallback =
+    fn(
+        &dyn JobResolutionPort,
+        &mut newvolim_protocol::JobSubmission,
+    ) -> Result<ResolvedAdditionalInputs, crate::jobs::admission::service::JobAdmissionError>;
+pub(crate) type ResolveAnnotationsCallback = fn(
+    &dyn JobResolutionPort,
+    &newvolim_protocol::JobSubmission,
+    &Path,
+) -> Result<
+    Option<Vec<crate::annotation_store::layer::AnnotationLayer>>,
+    crate::jobs::admission::service::JobAdmissionError,
+>;
+
+/// Definition-owned scientific resolution callbacks.  The generic admission service invokes
+/// this immutable bundle without matching on a definition id or scientific job category.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JobResolutionCallbacks {
+    pub(crate) hydrate: HydrateSubmissionCallback,
+    pub(crate) primary: ResolvePrimaryInputCallback,
+    pub(crate) additional: ResolveAdditionalInputsCallback,
+    pub(crate) annotations: ResolveAnnotationsCallback,
+    pub(crate) preview_output: fn() -> JobOutputTarget,
+    pub(crate) reduce_batch: Option<ReduceBatchCallback>,
+}
+
+pub(crate) type ReduceBatchCallback =
+    fn(
+        Value,
+        &[newvolim_protocol::DatasetInputRef],
+    ) -> Result<(newvolim_protocol::DatasetInputRef, Value), String>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum JobExecutionClass {
@@ -211,14 +294,4 @@ pub struct PayloadBindingHints {
     pub timepoint: Option<usize>,
     pub label: Option<String>,
     pub named_channel: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmissionPolicy {
-    Standard,
-    Movie,
-    Training,
-    Collection,
-    Conversion,
-    Registration,
 }

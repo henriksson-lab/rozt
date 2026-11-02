@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::model::{
     DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
     JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
-    PayloadBindingHints, SeparateOutputStaging, SubmissionPolicy,
+    PayloadBindingHints, SeparateOutputStaging,
 };
 #[cfg(feature = "job-bead")]
 use crate::jobs::definitions::catalog::BeadLayerDistanceJob;
@@ -93,7 +93,8 @@ impl ServerJobDefinition for RegisterMergeJob {
     const DECODE_RESULT: ResultDecoderCallback = decode_registration;
     const ENVIRONMENT: EnvironmentCallback = registration_definition_environment;
     const RESOLVE_PAYLOAD: ResolvePayloadCallback = registration_resolve_payload;
-    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Registration;
+    const RESOLUTION: super::model::JobResolutionCallbacks =
+        super::resolution::REGISTRATION_RESOLUTION;
     const PAYLOAD_BINDINGS: PayloadBindingsCallback = registration_payload_bindings;
 }
 

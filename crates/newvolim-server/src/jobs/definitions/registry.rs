@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use super::model::{
     ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,
-    ExternalExecution, JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback,
-    ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback,
-    ResultDecoderCallback, SubmissionPolicy, ValidationCallback,
+    ExternalExecution, JobDefinitionDescriptor, JobExecutionClass, JobResolutionCallbacks,
+    LaunchValidationCallback, ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback,
+    ResolvePayloadCallback, ResultDecoderCallback, ValidationCallback,
 };
 use crate::jobs::repository::domain::{OwnedArtifactInventory, ResolvedJobInput};
 
@@ -30,7 +30,7 @@ pub(crate) struct RegisteredDefinition {
     pub(crate) execute_external: Option<ExternalExecution>,
     pub(crate) catalog_advertised: bool,
     pub(crate) resolve_payload: ResolvePayloadCallback,
-    pub(crate) submission_policy: SubmissionPolicy,
+    pub(crate) resolution: JobResolutionCallbacks,
     pub(crate) model_artifacts: ModelArtifactCallback,
     pub(crate) payload_bindings: PayloadBindingsCallback,
 }
@@ -131,8 +131,15 @@ impl DefinitionRegistry {
         Ok(self.entry(id)?.catalog_advertised)
     }
 
-    pub fn submission_policy(self, id: &str) -> Result<SubmissionPolicy, String> {
-        Ok(self.entry(id)?.submission_policy)
+    pub(crate) fn resolution(self, id: &str) -> Result<JobResolutionCallbacks, String> {
+        Ok(self.entry(id)?.resolution)
+    }
+
+    pub(crate) fn reduce_batch_callback(
+        self,
+        id: &str,
+    ) -> Result<Option<super::model::ReduceBatchCallback>, String> {
+        Ok(self.entry(id)?.resolution.reduce_batch)
     }
 
     pub(crate) fn model_artifacts(
@@ -266,5 +273,66 @@ mod tests {
             }
             JobPluginResolution::Installed(_) => panic!("missing plugin was guessed"),
         }
+    }
+
+    #[test]
+    fn scientific_resolution_is_selected_by_registered_definitions() {
+        crate::jobs::definitions::validate_definition_registry().unwrap();
+        for entry in crate::jobs::definitions::DEFINITION_REGISTRY.entries {
+            let id = entry.descriptor.kind.id();
+            let installed = crate::jobs::definitions::DEFINITION_REGISTRY
+                .resolution(id)
+                .unwrap();
+            assert_eq!(
+                installed.hydrate as usize,
+                entry.resolution.hydrate as usize
+            );
+            assert_eq!(
+                installed.primary as usize,
+                entry.resolution.primary as usize
+            );
+            assert_eq!(
+                installed.additional as usize,
+                entry.resolution.additional as usize
+            );
+        }
+    }
+
+    #[test]
+    fn admission_orchestration_has_no_scientific_definition_switch() {
+        let admission = include_str!("../admission/service.rs");
+        let compatibility = include_str!("../application/resolution.rs");
+        let batch = include_str!("../application/batch.rs");
+        for source in [admission, compatibility, batch] {
+            assert!(!source.contains("SubmissionPolicy"));
+            assert!(!source.contains("BuiltinJobDefinition::"));
+        }
+    }
+
+    #[cfg(feature = "job-registration")]
+    #[test]
+    fn registration_definition_preserves_every_ordered_batch_input() {
+        use newvolim_protocol::{DatasetId, DatasetInputRef, InputRole};
+
+        let selected = ["fixed", "moving-a", "moving-b"]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, id)| DatasetInputRef {
+                dataset_id: DatasetId(id.into()),
+                expected_version: None,
+                role: InputRole(if ordinal == 0 { "fixed" } else { "moving" }.into()),
+                ordinal: ordinal as u32,
+            })
+            .collect::<Vec<_>>();
+        let callback = crate::jobs::definitions::DEFINITION_REGISTRY
+            .reduce_batch_callback(BuiltinJobDefinition::RegisterMerge.id())
+            .unwrap()
+            .unwrap();
+        let (primary, payload) = callback(serde_json::json!({}), &selected).unwrap();
+        assert_eq!(primary.dataset_id.0, "fixed");
+        assert_eq!(
+            payload["movingDatasets"],
+            serde_json::json!(["moving-a", "moving-b"])
+        );
     }
 }

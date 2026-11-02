@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::model::{
     DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
     JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
-    PayloadBindingHints, SeparateOutputStaging, SubmissionPolicy,
+    PayloadBindingHints, SeparateOutputStaging,
 };
 use super::{
     decode_job_payload, decode_labels, descriptor, push_owned, validate_training_payload,
@@ -93,7 +93,7 @@ impl ServerJobDefinition for TrainSamDecoderJob {
     const DECODE_RESULT: ResultDecoderCallback = decode_training;
     const ENVIRONMENT: EnvironmentCallback = training_definition_environment;
     const CATALOG_ADVERTISED: bool = false;
-    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Training;
+    const RESOLUTION: super::model::JobResolutionCallbacks = super::resolution::TRAINING_RESOLUTION;
     const MODEL_ARTIFACTS: ModelArtifactCallback = training_model_artifacts;
 }
 
@@ -131,7 +131,7 @@ impl ServerJobDefinition for LegacyTrainSam2DecoderJob {
     const DECODE_RESULT: ResultDecoderCallback = decode_training;
     const ENVIRONMENT: EnvironmentCallback = training_definition_environment;
     const CATALOG_ADVERTISED: bool = false;
-    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Training;
+    const RESOLUTION: super::model::JobResolutionCallbacks = super::resolution::TRAINING_RESOLUTION;
     const MODEL_ARTIFACTS: ModelArtifactCallback = training_model_artifacts;
 }
 

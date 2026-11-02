@@ -3,7 +3,7 @@ use std::path::{Component, Path};
 use super::model::{
     EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
-    JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging, SubmissionPolicy,
+    JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
 };
 use crate::jobs::repository::domain::ResolvedJobInput;
 use crate::jobs::repository::legacy_result::legacy_string;
@@ -80,7 +80,8 @@ impl ServerJobDefinition for ConvertOmeZarrJob {
     const DECODE_RESULT: ResultDecoderCallback = decode_convert;
     const EXECUTE_EMBEDDED: Option<EmbeddedExecution> = Some(execute_conversion);
     const CATALOG_ADVERTISED: bool = false;
-    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Conversion;
+    const RESOLUTION: super::model::JobResolutionCallbacks =
+        super::resolution::CONVERSION_RESOLUTION;
 }
 
 fn decode_convert(value: Value) -> Result<JobResultDocument, String> {

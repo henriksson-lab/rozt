@@ -4,7 +4,6 @@ use super::model::{
     DefinitionRuntime, EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort,
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
-    SubmissionPolicy,
 };
 use crate::jobs::repository::domain::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use crate::jobs::repository::legacy_result::{legacy_string, legacy_u64, legacy_viewer_links};
@@ -55,7 +54,8 @@ impl ServerJobDefinition for BuildCollectionJob {
     const DECODE_RESULT: ResultDecoderCallback = decode_collection;
     const ENVIRONMENT: EnvironmentCallback = collection_definition_environment;
     const CATALOG_ADVERTISED: bool = false;
-    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Collection;
+    const RESOLUTION: super::model::JobResolutionCallbacks =
+        super::resolution::COLLECTION_RESOLUTION;
 }
 
 #[cfg(feature = "job-movie")]
@@ -91,7 +91,7 @@ impl ServerJobDefinition for RenderMovieJob {
     const DECODE_RESULT: ResultDecoderCallback = decode_movie;
     const EXECUTE_EMBEDDED: Option<EmbeddedExecution> = Some(execute_movie);
     const CATALOG_ADVERTISED: bool = false;
-    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Movie;
+    const RESOLUTION: super::model::JobResolutionCallbacks = super::resolution::MOVIE_RESOLUTION;
 }
 
 #[cfg(feature = "job-pyramid")]

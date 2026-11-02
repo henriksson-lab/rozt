@@ -1,10 +1,8 @@
 //! Stateful compatibility resolution shared by preview and admission.
 
 use newvolim_protocol::{
-    JobCompatibilityRequest, JobCompatibilityResult, JobInputSelection, JobOutputTarget,
-    JobSubmission,
+    JobCompatibilityRequest, JobCompatibilityResult, JobInputSelection, JobSubmission,
 };
-use sha2::{Digest, Sha256};
 
 use super::compatibility::{compatibility_for, CompatibilityError, CompatibilityErrorKind};
 use crate::jobs::admission::service::resolve_submission;
@@ -25,8 +23,8 @@ fn compatibility_submission(
             "job definition version changed",
         ));
     }
-    let policy = crate::jobs::definitions::DEFINITION_REGISTRY
-        .submission_policy(&definition.id)
+    let resolution = crate::jobs::definitions::DEFINITION_REGISTRY
+        .resolution(&definition.id)
         .map_err(CompatibilityError::invalid)?;
     let (input_dataset, input_dataset_version) = match &request.inputs {
         JobInputSelection::Datasets { datasets } => {
@@ -53,18 +51,7 @@ fn compatibility_submission(
     // Compatibility resolution must exercise every scientific/stateful admission check, while
     // output reservation remains a launch-only side effect. Definitions which require a separate
     // output only inspect the variant during resolution, so use a non-reservable sentinel target.
-    let output = match policy {
-        crate::jobs::definitions::model::SubmissionPolicy::Collection
-        | crate::jobs::definitions::model::SubmissionPolicy::Conversion
-        | crate::jobs::definitions::model::SubmissionPolicy::Registration => {
-            JobOutputTarget::SeparateDataset {
-                configured_root_id: "__compatibility_preview__".into(),
-                relative_name: "__compatibility_preview__".into(),
-                conflict_policy: newvolim_protocol::JobOutputConflictPolicy::Fail,
-            }
-        }
-        _ => JobOutputTarget::default(),
-    };
+    let output = (resolution.preview_output)();
     Ok(JobSubmission {
         definition_id: definition.id,
         input_dataset,
@@ -81,23 +68,6 @@ pub(crate) async fn resolve_compatibility(
 ) -> Result<JobCompatibilityResult, CompatibilityError> {
     let basic = compatibility_for(state.compatibility(), request);
     if !basic.compatible {
-        return Ok(basic);
-    }
-    let policy = crate::jobs::definitions::DEFINITION_REGISTRY
-        .submission_policy(&request.definition_id.0)
-        .map_err(CompatibilityError::invalid)?;
-    if !matches!(
-        policy,
-        crate::jobs::definitions::model::SubmissionPolicy::Movie
-            | crate::jobs::definitions::model::SubmissionPolicy::Training
-            | crate::jobs::definitions::model::SubmissionPolicy::Collection
-            | crate::jobs::definitions::model::SubmissionPolicy::Conversion
-            | crate::jobs::definitions::model::SubmissionPolicy::Registration
-    ) {
-        let mut basic = basic;
-        let actor_token = serde_json::to_vec(&(actor, &basic.compatibility_token))
-            .expect("identity and compatibility digest are serializable");
-        basic.compatibility_token = format!("sha256:{:x}", Sha256::digest(actor_token));
         return Ok(basic);
     }
     let submission = compatibility_submission(&state, request)?;
