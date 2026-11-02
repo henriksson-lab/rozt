@@ -72,7 +72,7 @@ mod composition_regression_tests {
     }
 
     fn channel(
-        index: usize,
+        index: u32,
         label: Option<&str>,
         color: [u8; 3],
         window: [f64; 2],
