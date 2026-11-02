@@ -1,0 +1,101 @@
+//! In-memory and durable reservation authority for separate dataset outputs.
+
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::persistence::{now_ms, read_json};
+
+pub(super) const ORPHAN_GRACE_MS: u64 = 24 * 60 * 60 * 1_000;
+
+pub(super) struct OutputReservationGuard {
+    pub(super) reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
+    pub(super) path: Option<PathBuf>,
+    pub(super) reservation_file: Option<PathBuf>,
+    pub(super) job_id: String,
+    pub(super) committed: bool,
+}
+
+impl OutputReservationGuard {
+    pub(super) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OutputReservationGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let (Some(path), Ok(mut reservations)) = (&self.path, self.reservations.lock()) {
+            if reservations.get(path) == Some(&self.job_id) {
+                reservations.remove(path);
+            }
+        }
+        if let Some(file) = &self.reservation_file {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DurableOutputReservation {
+    pub(super) job_id: String,
+    pub(super) destination: PathBuf,
+    #[serde(default)]
+    pub(super) created_at_ms: u64,
+}
+
+pub(super) fn durable_reservation_path(root: &Path, destination: &Path) -> PathBuf {
+    let mut digest = Sha256::new();
+    digest.update(destination.as_os_str().as_encoded_bytes());
+    root.join(format!("{:x}.json", digest.finalize()))
+}
+
+pub(super) fn create_durable_reservation(
+    root: &Path,
+    destination: &Path,
+    job_id: &str,
+) -> Result<(PathBuf, bool), String> {
+    fs::create_dir_all(root)
+        .map_err(|error| format!("create output reservation directory: {error}"))?;
+    let path = durable_reservation_path(root, destination);
+    let document = DurableOutputReservation {
+        job_id: job_id.to_owned(),
+        destination: destination.to_owned(),
+        created_at_ms: now_ms(),
+    };
+    match OpenOptions::new().create_new(true).write(true).open(&path) {
+        Ok(mut file) => {
+            if let Err(error) = serde_json::to_writer(&mut file, &document)
+                .map_err(|error| error.to_string())
+                .and_then(|()| file.sync_all().map_err(|error| error.to_string()))
+            {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+            Ok((path, false))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let current: DurableOutputReservation = read_json(&path)?;
+            if current.job_id == job_id && current.destination == destination {
+                Ok((path, true))
+            } else {
+                Err(format!(
+                    "output {} is already reserved by job {}",
+                    destination.display(),
+                    current.job_id
+                ))
+            }
+        }
+        Err(error) => Err(format!("reserve output {}: {error}", destination.display())),
+    }
+}

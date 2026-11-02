@@ -1,3 +1,7 @@
+use super::definition_model::{
+    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
+    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
+};
 use super::model::ResolvedJobInput;
 use newvolim_protocol::{
     BuiltinJobDefinition, InspectDatasetJob, InspectDatasetProcessJob, JobResultDocument,
@@ -7,9 +11,7 @@ use serde_json::{json, Value};
 
 use super::{
     canonical_payload, descriptor, legacy_u64, EmbeddedExecution, EmbeddedExecutionFuture,
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, JobStore, MutationContract,
-    ResultDecoderCallback, SeparateOutputStaging, ServerJobDefinition, ValidationCallback,
+    JobStore, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 fn execute_inspection<'a>(

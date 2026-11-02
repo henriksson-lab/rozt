@@ -5,9 +5,10 @@ use super::model::{
 use super::persistence::{
     now_ms, read_json, remove_file_durable, validate_store_id, write_json_atomic,
 };
+use super::upload_lease::release_upload_lease;
 use super::{
-    broadcast, commit_projection_transition, quarantine_corrupt_record, release_upload_lease,
-    JobEvent, JobLifecycleState, JobProgress, JobStateMachine, JobStore,
+    broadcast, commit_projection_transition, quarantine_corrupt_record, JobEvent,
+    JobLifecycleState, JobProgress, JobStateMachine, JobStore,
 };
 use std::fs;
 use std::ops::Deref;

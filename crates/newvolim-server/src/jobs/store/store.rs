@@ -1,39 +1,41 @@
+use super::definition_model::{
+    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
+    JobResourcePolicy,
+};
+use super::definition_registry::{definition_descriptor, DEFINITION_REGISTRY};
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
     ResolvedJobInput, ResolvedSeparateOutput,
 };
+use super::output_reservation::OutputReservationGuard;
 use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
+use super::upload_lease::{acquire_upload_lease, release_upload_lease};
 pub(super) mod repository_model;
 use super::{
-    acquire_upload_lease, add_job_scratch_artifacts, append_lifecycle_transition, broadcast,
-    capability_child_path, cleanup_model_segmentation_attempt, cleanup_model_training_attempt,
-    cleanup_sam_label_attempt, cleanup_sam_object_table_attempt, cleanup_separate_output,
-    clone_dataset_for_output, commit_projection_transition, compiled_in_server_artifact,
-    create_durable_reservation, decode_legacy_result, definition_descriptor,
-    durable_reservation_path, executable_artifact, json, lost_summary_from_manifest,
-    mark_summary_lost, marker_owned_by_job, memory_permits, payload_schema, prepare_bead_overlay,
-    publish_sam_review, publish_separate_output, quarantine_corrupt_record, read_backend_handle,
-    rebase_sam_review, recover_projection_transition, recovery_manifest_from_summary,
-    release_upload_lease, remove_owned_tree, stable_output_dataset_name, validate_output_paths,
-    verify_attempt_owner, viewer_links, Arc, BackendHandle, BackendLaunch, BackendState,
-    BatchBackend, BuiltinJobDefinition, ComputeBackendId, ComputeBackendRegistry,
-    CreateJobLaunchDraftRequest, DatasetId, DatasetLeaseManager, DurableOutputReservation, HashMap,
-    HashSet, InspectDatasetJobPayload, JobArtifact, JobAvailability, JobBatchChild, JobBatchId,
-    JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
-    JobCompatibilityResult, JobCoordinator, JobDefinitionDescriptor, JobDefinitionId,
+    add_job_scratch_artifacts, append_lifecycle_transition, broadcast, capability_child_path,
+    cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
+    cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
+    commit_projection_transition, compiled_in_server_artifact, decode_legacy_result,
+    executable_artifact, json, lost_summary_from_manifest, mark_summary_lost, marker_owned_by_job,
+    memory_permits, payload_schema, prepare_bead_overlay, publish_sam_review,
+    publish_separate_output, quarantine_corrupt_record, read_backend_handle, rebase_sam_review,
+    recover_projection_transition, recovery_manifest_from_summary, remove_owned_tree,
+    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, viewer_links, Arc,
+    BackendHandle, BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition,
+    ComputeBackendId, ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId,
+    DatasetLeaseManager, HashMap, HashSet, InspectDatasetJobPayload, JobArtifact, JobBatchChild,
+    JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary,
+    JobCleanupStatus, JobCompatibilityResult, JobCoordinator, JobDefinitionId,
     JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
-    JobExecutionBackend, JobExecutionClass, JobId, JobImplementationPolicy, JobLaunchDraft,
-    JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest, JobMonitor,
-    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
-    JobPreviewPolicy, JobProgress, JobProgressTile, JobProjectionEvent, JobResourcePolicy,
-    JobResources, JobRetryPolicy, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
-    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
-    OsString, OutputReservationGuard, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path,
-    PathBuf, PinnedDatasetInput, PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload,
-    Semaphore, SeparateOutputStaging, SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig,
-    TypedJobDefinition, Uuid, Value, DEFINITION_REGISTRY, LAUNCH_DRAFT_LIFETIME_MS,
-    MANIFEST_SCHEMA_VERSION, OUTPUT_OWNER_FILE, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
-    SAM_REVIEW_SCHEMA_VERSION,
+    JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
+    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent, JobResources,
+    JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend,
+    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, OsString, OwnedSemaphorePermit,
+    PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput, PinnedDatasetLocator,
+    SamJobReview, SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
+    SlurmBackendConfig, TypedJobDefinition, Uuid, Value, LAUNCH_DRAFT_LIFETIME_MS,
+    MANIFEST_SCHEMA_VERSION, OUTPUT_OWNER_FILE, SAM_REVIEW_SCHEMA_VERSION,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};

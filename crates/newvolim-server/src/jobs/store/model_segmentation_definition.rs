@@ -1,5 +1,10 @@
 use std::ffi::OsString;
 
+use super::definition_model::{
+    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
+    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
+    SeparateOutputStaging,
+};
 use super::model::{ModelJobConfig, OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use newvolim_protocol::{
     BuiltinJobDefinition, CellposeJob, CellposeJobPayload, JobArtifact,
@@ -10,11 +15,8 @@ use serde_json::Value;
 
 use super::{
     decode_job_payload, decode_labels, descriptor, model_artifact, push_owned,
-    validate_model_payload, ArtifactCallback, EnvironmentCallback, JobAvailability,
-    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
-    JobResourcePolicy, JobRetryPolicy, JobStore, ModelArtifactCallback, MutationContract,
-    PayloadBindingHints, PayloadBindingsCallback, ResultDecoderCallback, SeparateOutputStaging,
-    ServerJobDefinition, ValidationCallback,
+    validate_model_payload, ArtifactCallback, EnvironmentCallback, JobStore, ModelArtifactCallback,
+    PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 #[cfg(feature = "job-cellpose")]

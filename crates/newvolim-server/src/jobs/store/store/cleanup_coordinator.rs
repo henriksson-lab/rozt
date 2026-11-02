@@ -3,12 +3,13 @@ use super::{
     cleanup_model_training_attempt, cleanup_sam_label_attempt, cleanup_sam_object_table_attempt,
     cleanup_separate_output, commit_projection_transition, decode_legacy_result, fs,
     marker_owned_by_job, publish_sam_review, publish_separate_output, read_backend_handle,
-    rebase_sam_review, release_upload_lease, JobCleanupStatus, JobDetail, JobEvent,
-    JobLifecycleState, JobPreviewPolicy, JobProgress, JobRetryPolicy, JobStateMachine, JobStore,
-    JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput, SamJobReview,
-    SamWholeImageJobPayload, Uuid, Value, DEFINITION_REGISTRY, OUTPUT_OWNER_FILE,
+    rebase_sam_review, JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress,
+    JobStateMachine, JobStore, JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf,
+    PinnedDatasetInput, SamJobReview, SamWholeImageJobPayload, Uuid, Value, OUTPUT_OWNER_FILE,
     SAM_REVIEW_SCHEMA_VERSION,
 };
+use crate::jobs::store::definition_model::{JobPreviewPolicy, JobRetryPolicy};
+use crate::jobs::store::definition_registry::DEFINITION_REGISTRY;
 use crate::jobs::store::model::{
     BackendCancellationIntent, DurableClearIntent, DurableClearPhase, FailureCleanupIntent,
     OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput,
@@ -17,6 +18,7 @@ use crate::jobs::store::persistence::{
     append_text, now_ms, read_json, remove_file_durable, sync_directory, validate_store_id,
     write_json_atomic,
 };
+use crate::jobs::store::upload_lease::release_upload_lease;
 use crate::{batch_backend::JobExecutionBackend, jobs::store::model::lifecycle_state_name};
 use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;

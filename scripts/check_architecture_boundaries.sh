@@ -292,6 +292,31 @@ while IFS=: read -r source line content; do
 done < <(rg -n '(crate|super)::(source|array|metadata)' \
     crates/newvolim-io/src/asset.rs || true)
 
+# Raw V3 interpretation belongs to the array family and consumes only DatasetReadPort. Source
+# modules construct/provider-wrap transports but may not own decoders or rebuild wildcard facades.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-io/src/array/raw_v3.rs) continue ;;
+    esac
+    printf '%s:%s: raw V3 decoder declaration is outside array/raw_v3.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^(pub )?(struct|enum|fn) (RawV3U16Volume|RawV3U16VolumeError|read_v3_raw_u16_volume)\b' \
+    crates/newvolim-io/src -g '*.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: newvolim-io wildcard facade hides canonical ownership: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]].*::\*;' \
+    crates/newvolim-io/src -g '*.rs' || true)
+
+if rg -n '^[[:space:]]*impl[[:space:]]+DatasetRead(Source|Port)[[:space:]]+for[[:space:]]+DatasetSource\b' \
+    crates/newvolim-io/src/source -g '*.rs' -g '!model.rs' >/dev/null; then
+    echo 'DatasetSource transport delegation must remain owned by source/model.rs' >&2
+    status=1
+fi
+
 while IFS=: read -r source line content; do
     printf '%s:%s: protocol contract must be declared in its canonical child module: %s\n' \
         "$source" "$line" "$content" >&2
@@ -432,6 +457,228 @@ done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]]+newvolim_
 if rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]]+(store::FeatureStore|object_io::trail_event_color)' \
     crates/newvolim-server/src/features/mod.rs >/dev/null; then
     echo 'feature consumers must import canonical child service owners directly' >&2
+    status=1
+fi
+
+# FeatureStore is only the feature composition root. Label, segment-map, and tracking behavior
+# belongs to typed borrowed services under their canonical owner families; no sibling module may
+# grow another inherent FeatureStore surface.
+while IFS=: read -r source line content; do
+    printf '%s:%s: scattered FeatureStore impl outside canonical store.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*impl[[:space:]]+FeatureStore' \
+    crates/newvolim-server/src/features -g '*.rs' -g '!store.rs' || true)
+
+for owner in \
+    crates/newvolim-server/src/features/store/catalog.rs \
+    crates/newvolim-server/src/features/store/labels/state.rs \
+    crates/newvolim-server/src/features/store/labels/segment_map.rs \
+    crates/newvolim-server/src/features/store/tracking/state.rs \
+    crates/newvolim-server/src/features/store/query_store.rs; do
+    if [[ ! -f "$owner" ]]; then
+        echo "missing canonical feature owner: $owner" >&2
+        status=1
+    fi
+done
+
+# The crate root is an external composition/export surface, not an internal owner. Durable clock
+# policy and endpoint-specific query types must remain with their service/contract owners so leaf
+# modules cannot create a dependency back into `lib.rs`.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/clock.rs) continue ;;
+    esac
+    printf '%s:%s: unix_now_ms escaped the clock owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn unix_now_ms\b' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
+if rg -n '^type (LabelValueQuery|RegionQuery|ThumbnailQuery|PlaneProfileQuery)\b' \
+    crates/newvolim-server/src/lib.rs >/dev/null; then
+    echo 'endpoint query contracts must not be redeclared by the server crate root' >&2
+    status=1
+fi
+
+# UI application modules consume native cache/state owners directly. Compatibility files which
+# merely re-export those owners recreate an app-root prelude and obscure dependency direction.
+for facade in \
+    crates/newvolim-ui/src/app/services/plane_cache.rs \
+    crates/newvolim-ui/src/app/services/scene_mutation.rs; do
+    if [[ -e "$facade" ]]; then
+        echo "removed UI compatibility facade returned: $facade" >&2
+        status=1
+    fi
+done
+
+if rg -n 'use[[:space:]]+crate::api::(\*|\{[[:space:]]*self[[:space:]]*,[[:space:]]*\*)' \
+    crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'UI implementation imports the public API facade as a wildcard' >&2
+    status=1
+fi
+
+if rg -n '^use[[:space:]]+crate::api;|use[[:space:]]+crate::api::\{[^}]*self[[:space:]]+as[[:space:]]+api' \
+    crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'UI implementation aliases the public API facade instead of naming its canonical owner' >&2
+    status=1
+fi
+
+if rg -n 'pub\(in crate::app\)[[:space:]]+use[[:space:]]+crate::tracking_state[[:space:]]+as[[:space:]]+state' \
+    crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'tracking state must be imported from its canonical crate owner' >&2
+    status=1
+fi
+
+if rg -n '^pub\(crate\)[[:space:]]+use[[:space:]]+(annotations|core)::' \
+    crates/newvolim-ui/src/api.rs >/dev/null; then
+    echo 'private typed API targets must not be proxied through the public api facade' >&2
+    status=1
+fi
+
+if rg -n '(crate::)?api::(route_target|route_path|websocket_target|RouteTarget|JsonRoute|decode_websocket_binary|decode_websocket_text|encode_websocket_binary|WebSocketBinaryDecode|WebSocketBinaryEncode)' \
+    crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'UI implementation imports typed transport primitives through api.rs instead of api/core.rs' >&2
+    status=1
+fi
+
+if rg -n 'crate::app::(feature_store|http_client|measurement_store|dataset_tab_session|request_authority|tracking_state|instance_overlays|proofread)(::|;)' \
+    crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
+    echo 'UI implementation imports a canonical child owner through the app.rs prelude' >&2
+    status=1
+fi
+
+if rg -n '^(struct (ClipboardViewPosition|CachedVolumeFrame|VolumeRequestStart|VolumeInteractionTelemetry|VolumeInteractionProfile|DatasetResourceKey)|enum VolumeFramePresentation|async fn (write_browser_clipboard|read_view_position_text|dispatch_on_gpu)|fn (write_legacy_browser_clipboard|install_shader|projected_annotations_from_words|should_present_server_volume_frame|unrenderable_text))\b' \
+    crates/newvolim-ui/src/app.rs >/dev/null; then
+    echo 'browser/render/resource implementation must not return to the UI composition root' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-ui/src/app/services/chunk_transport.rs) continue ;;
+    esac
+    printf '%s:%s: shared chunk transport escaped its canonical service: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?async fn (fetch_chunks|fetch_chunk_requests)\b' \
+    crates/newvolim-ui/src/app -g '*.rs' || true)
+
+if rg -n '^fn (save_pane_preset|save_gate|load_gate)\b' crates/newvolim-ui/src/app.rs >/dev/null; then
+    echo 'pane/gate persistence codecs must not return to the UI composition root' >&2
+    status=1
+fi
+
+# Catalog summaries and process-wide session publication each have one lower-level owner. Keeping
+# these below AppState/routes prevents the former app-state/metadata and service/session cycles.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/catalog/metadata_summary.rs) continue ;;
+    esac
+    printf '%s:%s: metadata_key_summaries escaped its catalog owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn metadata_key_summaries\b' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
+if rg -n 'server_services' crates/newvolim-server/src/session_store.rs >/dev/null; then
+    echo 'SessionStore must not depend on route/service adapters' >&2
+    status=1
+fi
+
+if rg -n 'SessionStore|SCIENTIFIC_SESSION_STORE' \
+    crates/newvolim-server/src/render/context.rs >/dev/null; then
+    echo 'render request context must not own the scientific session registry' >&2
+    status=1
+fi
+
+# The portable session root is a composition/export boundary. Dataset opening, chunk IO, cache,
+# annotation persistence, and session state have canonical child owners; importing the parent as
+# a prelude recreates a cycle and makes cache/source identity changes impossible to audit.
+if [[ $(wc -l < crates/newvolim-portable/src/session/mod.rs) -gt 250 ]]; then
+    echo 'portable session root grew beyond its composition/export responsibility' >&2
+    status=1
+fi
+
+if rg -n 'use[[:space:]]+super::super::(\*|\{)' \
+    crates/newvolim-portable/src/session/{model,open,chunks,annotations,cache} -g '*.rs' \
+    -g '!tests.rs' >/dev/null; then
+    echo 'portable session child imports its parent as a prelude' >&2
+    status=1
+fi
+
+if rg -n '^(pub(\([^)]*\))?[[:space:]]+)?(struct|enum|fn)[[:space:]]+(SessionError|LayerDataset|LocalArrayFetcher|LocalOmeZarrSource|image_layer_for_dataset|portable_axis_aligned_transform)\b' \
+    crates/newvolim-portable/src/session/mod.rs >/dev/null; then
+    echo 'portable session implementation escaped its canonical child owner' >&2
+    status=1
+fi
+
+# Catalog routes adapt transactions; domain transactions must never call back through route
+# services. Stateful job compatibility orchestration similarly sits above admission and the pure
+# compatibility evaluator instead of making those two lower owners mutually dependent.
+if rg -n 'catalog::routes' \
+    crates/newvolim-server/src/catalog/directories.rs \
+    crates/newvolim-server/src/catalog/move_transaction.rs >/dev/null; then
+    echo 'catalog transactions must not depend on route adapters' >&2
+    status=1
+fi
+
+if rg -n 'jobs::admission' \
+    crates/newvolim-server/src/jobs/application/compatibility.rs >/dev/null; then
+    echo 'pure compatibility evaluation must not depend on job admission' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/jobs/application/resolution.rs) continue ;;
+    esac
+    printf '%s:%s: resolve_compatibility escaped its orchestration owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub\(crate\)[[:space:]]+async fn resolve_compatibility\b' \
+    crates/newvolim-server/src/jobs -g '*.rs' || true)
+
+# Durable job IO and repository records have canonical lower owners. Reintroducing either in the
+# store root recreates the high-fanout parent/child cycle that previously coupled every job plugin
+# to persistence and recovery internals.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/jobs/store/persistence.rs) continue ;;
+    esac
+    printf '%s:%s: durable job IO escaped persistence.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn[[:space:]]+(now_ms|persist_summary|write_json_atomic|sync_directory|remove_file_durable|validate_store_id|append_jsonl|append_text|read_json|read_log_slice)\b' \
+    crates/newvolim-server/src/jobs/store -g '*.rs' || true)
+
+if rg -n '^(struct|enum)[[:space:]]+(PersistedLaunchDraft|PersistedJobBatch|BatchCancellationIntent|BatchAdmissionState|StoredJob)\b' \
+    crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
+    echo 'job repository records must remain in store/repository_model.rs' >&2
+    status=1
+fi
+
+if rg -n '^(pub(\([^)]*\))?[[:space:]]+)?(struct|enum)[[:space:]]+(DatasetPublication|DatasetPublicationPhase|ResolvedJobInput|ResolvedSeparateOutput|OwnedArtifactInventory|OwnedArtifact|DurableClearIntent)\b' \
+    crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
+    echo 'shared job records must remain in store/model.rs' >&2
+    status=1
+fi
+
+if rg -n '^(pub(\([^)]*\))?[[:space:]]+)?(struct|enum)[[:space:]]+(JobDefinitionDescriptor|MutationContract|JobRetryPolicy|JobPreviewPolicy|SeparateOutputStaging|SubmissionPolicy|OutputReservationGuard|DurableOutputReservation|UploadLeaseGuard)\b' \
+    crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
+    echo 'definition and output-ownership types must remain in their canonical lower owners' >&2
+    status=1
+fi
+
+if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn[[:space:]]+(acquire_upload_lease|release_upload_lease|create_durable_reservation|durable_reservation_path)\b' \
+    crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
+    echo 'upload leases and output reservations must not return to the job-store root' >&2
+    status=1
+fi
+
+if rg -n 'crate::jobs::store::(DEFINITION_REGISTRY|SubmissionPolicy)' \
+    crates/newvolim-server/src/jobs -g '*.rs' >/dev/null; then
+    echo 'job consumers must import definition authority from its canonical child module' >&2
     status=1
 fi
 

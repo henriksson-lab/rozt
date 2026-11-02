@@ -1,23 +1,27 @@
 use super::repository_model::{BatchAdmissionState, PersistedJobBatch, StoredJob};
 use super::{
-    canonical_reservation_record, cleanup_separate_output, commit_projection_transition,
-    create_durable_reservation, fs, lost_summary_from_manifest, mark_summary_lost,
-    publish_separate_output, quarantine_corrupt_record, quarantine_output_reservation,
-    read_backend_handle, recover_projection_transition, recovery_manifest_from_summary,
-    release_upload_lease, Arc, AtomicBool, BackendHandle, BackendState, DatasetId,
-    DurableOutputReservation, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
+    canonical_reservation_record, cleanup_separate_output, commit_projection_transition, fs,
+    lost_summary_from_manifest, mark_summary_lost, publish_separate_output,
+    quarantine_corrupt_record, quarantine_output_reservation, read_backend_handle,
+    recover_projection_transition, recovery_manifest_from_summary, Arc, AtomicBool, BackendHandle,
+    BackendState, DatasetId, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
     JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, TerminalProjection, Value,
-    MANIFEST_SCHEMA_VERSION, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    MANIFEST_SCHEMA_VERSION,
 };
 use crate::batch_backend::JobExecutionBackend;
 use crate::jobs::store::model::{
     BackendCancellationIntent, DatasetChangeHook, DatasetPublication, DatasetPublicationPhase,
     DatasetVersionValidator, DurableClearIntent, DurableClearPhase, ResolvedJobInput,
 };
+use crate::jobs::store::output_reservation::{
+    create_durable_reservation, DurableOutputReservation,
+    ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+};
 use crate::jobs::store::persistence::{
     append_text, now_ms, read_json, remove_file_durable, sync_directory, validate_store_id,
     write_json_atomic,
 };
+use crate::jobs::store::upload_lease::release_upload_lease;
 
 pub(super) struct JobRecovery;
 

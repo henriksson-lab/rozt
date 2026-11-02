@@ -1,9 +1,11 @@
+use super::definition_model::{
+    JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints, SubmissionPolicy,
+};
 use super::model::{OwnedArtifactInventory, ResolvedJobInput};
 use super::{
     BuiltinJobDefinition, DatasetCompatibility, EmbeddedExecution, ExternalExecution, JobArtifact,
-    JobBatchMode, JobDefinitionDescriptor, JobDefinitionSummary, JobDefinitionVersion,
-    JobExecutionClass, JobInputContract, JobManifest, JobOutputContract, JobResultDocument,
-    JobStore, PayloadBindingHints, RegisteredDefinition, SubmissionPolicy, Value,
+    JobBatchMode, JobDefinitionSummary, JobDefinitionVersion, JobInputContract, JobManifest,
+    JobOutputContract, JobResultDocument, JobStore, RegisteredDefinition, Value,
 };
 use std::{collections::HashSet, ffi::OsString};
 
@@ -21,6 +23,14 @@ pub enum JobPluginResolution {
 #[derive(Clone, Copy, Debug)]
 pub struct DefinitionRegistry {
     pub(super) entries: &'static [RegisteredDefinition],
+}
+
+pub(crate) static DEFINITION_REGISTRY: DefinitionRegistry = DefinitionRegistry {
+    entries: super::REGISTERED_DEFINITIONS,
+};
+
+pub(super) fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
+    DEFINITION_REGISTRY.descriptor(id)
 }
 
 impl DefinitionRegistry {
@@ -237,8 +247,9 @@ impl DefinitionRegistry {
 
 #[cfg(test)]
 mod tests {
+    use super::DEFINITION_REGISTRY;
     use super::*;
-    use crate::jobs::store::{DEFINITION_REGISTRY, REGISTERED_DEFINITIONS};
+    use crate::jobs::store::REGISTERED_DEFINITIONS;
 
     #[test]
     fn installed_registry_has_unique_identity_and_dispatch_parity() {

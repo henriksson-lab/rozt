@@ -3,7 +3,11 @@ use super::model::{
     DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, JobOutputRoot,
     ResolvedJobInput, ResolvedSeparateOutput,
 };
+use super::output_reservation::{
+    create_durable_reservation, durable_reservation_path, DurableOutputReservation,
+};
 use super::store::repository_model::{BatchAdmissionState, PersistedJobBatch};
+use super::upload_lease::acquire_upload_lease;
 use super::*;
 
 #[test]

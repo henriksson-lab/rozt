@@ -1,13 +1,15 @@
 use super::{
-    capability_child_path, clone_dataset_for_output, definition_descriptor, fs, json,
-    prepare_bead_overlay, remove_owned_tree, validate_output_paths, verify_attempt_owner, Arc,
-    AtomicU64, BackendLaunch, InspectDatasetJobPayload, JobEvent, JobExecutionBackend,
-    JobOutputConflictPolicy, JobStore, MovieRenderJobPayload, Ordering, OsString, Path, PathBuf,
-    PinnedDatasetLocator, SeparateOutputStaging, DEFINITION_REGISTRY, OUTPUT_OWNER_FILE,
+    capability_child_path, clone_dataset_for_output, fs, json, prepare_bead_overlay,
+    remove_owned_tree, validate_output_paths, verify_attempt_owner, Arc, AtomicU64, BackendLaunch,
+    InspectDatasetJobPayload, JobEvent, JobExecutionBackend, JobOutputConflictPolicy, JobStore,
+    MovieRenderJobPayload, Ordering, OsString, Path, PathBuf, PinnedDatasetLocator,
+    OUTPUT_OWNER_FILE,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
 use crate::jobs::store::{
+    definition_model::SeparateOutputStaging,
+    definition_registry::{definition_descriptor, DEFINITION_REGISTRY},
     model::ResolvedJobInput,
     persistence::{append_text, now_ms, write_json_atomic},
     ComputeBackendId,

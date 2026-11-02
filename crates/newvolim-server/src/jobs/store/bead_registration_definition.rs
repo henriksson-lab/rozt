@@ -7,6 +7,11 @@ use newvolim_protocol::{
 };
 use serde_json::{json, Value};
 
+use super::definition_model::{
+    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
+    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
+    SeparateOutputStaging, SubmissionPolicy,
+};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 #[cfg(feature = "job-bead")]
 use crate::jobs::definition_catalog::BeadLayerDistanceJob;
@@ -14,11 +19,8 @@ use crate::jobs::definition_catalog::BeadLayerDistanceJob;
 use super::{
     contract_result, dataset_input_contract, decode_job_payload, descriptor, legacy_dataset,
     legacy_string, legacy_viewer_links, push_owned, ArtifactCallback, ContractCallback,
-    EnvironmentCallback, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
-    JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, JobStore,
-    LaunchValidationCallback, MutationContract, PayloadBindingHints, PayloadBindingsCallback,
-    ResolvePayloadCallback, ResultDecoderCallback, SeparateOutputStaging, ServerJobDefinition,
-    SubmissionPolicy, ValidationCallback,
+    EnvironmentCallback, JobStore, LaunchValidationCallback, PayloadBindingsCallback,
+    ResolvePayloadCallback, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 #[cfg(feature = "job-bead")]

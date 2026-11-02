@@ -1,5 +1,10 @@
 use std::ffi::OsString;
 
+use super::definition_model::{
+    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
+    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
+    SubmissionPolicy,
+};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use newvolim_protocol::{
     BuildCollectionJob, BuildCollectionJobPayload, BuildPyramidJob, BuiltinJobDefinition,
@@ -12,10 +17,8 @@ use serde_json::{json, Value};
 use super::{
     contract_result, dataset_input_contract, decode_job_payload, descriptor, legacy_string,
     legacy_u64, legacy_viewer_links, push_owned, ArtifactCallback, ContractCallback,
-    EmbeddedExecution, EmbeddedExecutionFuture, EnvironmentCallback, JobAvailability,
-    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
-    JobResourcePolicy, JobRetryPolicy, JobStore, MutationContract, ResultDecoderCallback,
-    SeparateOutputStaging, ServerJobDefinition, SubmissionPolicy, ValidationCallback,
+    EmbeddedExecution, EmbeddedExecutionFuture, EnvironmentCallback, JobStore,
+    ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 #[cfg(feature = "job-collection")]

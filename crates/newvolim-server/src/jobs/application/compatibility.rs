@@ -75,7 +75,7 @@ pub(crate) fn pin_current_dataset_versions(
 pub(crate) fn job_contracts(
     definition_id: &str,
 ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), CompatibilityError> {
-    crate::jobs::store::DEFINITION_REGISTRY
+    crate::jobs::store::definition_registry::DEFINITION_REGISTRY
         .contracts(definition_id)
         .map_err(CompatibilityError::invalid)
 }
@@ -315,7 +315,7 @@ fn resolve_payload_bindings(
     };
     let channel_count = session.summary().channel_count;
     let timepoint_count = session.timepoint_count();
-    let Ok(bindings) = crate::jobs::store::DEFINITION_REGISTRY
+    let Ok(bindings) = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
         .payload_bindings(&request.definition_id.0, &request.payload)
     else {
         return;
@@ -408,17 +408,19 @@ fn compatibility_for_request(
         });
     }
     if definition.is_some() && validate_payload {
-        if let Err(message) = crate::jobs::store::DEFINITION_REGISTRY.validate_launch_payload(
-            &request.definition_id.0,
-            request.definition_version,
-            request.payload.clone(),
-        ) {
+        if let Err(message) = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
+            .validate_launch_payload(
+                &request.definition_id.0,
+                request.definition_version,
+                request.payload.clone(),
+            )
+        {
             group_issues.push(CompatibilityIssue::IncompatibleGroup { message });
         }
     }
     let input_contract = definition
         .and_then(|definition| {
-            crate::jobs::store::DEFINITION_REGISTRY
+            crate::jobs::store::definition_registry::DEFINITION_REGISTRY
                 .contracts(&definition.id)
                 .ok()
         })
@@ -509,11 +511,12 @@ fn compatibility_for_request(
         })
         .collect::<Vec<_>>();
     let canonical_payload = if validate_payload {
-        match crate::jobs::store::DEFINITION_REGISTRY.resolve_submission_payload(
-            &request.definition_id.0,
-            request.payload.clone(),
-            &datasets,
-        ) {
+        match crate::jobs::store::definition_registry::DEFINITION_REGISTRY
+            .resolve_submission_payload(
+                &request.definition_id.0,
+                request.payload.clone(),
+                &datasets,
+            ) {
             Ok(payload) => Some(payload),
             Err(message) => {
                 group_issues.push(CompatibilityIssue::IncompatibleGroup { message });
@@ -580,7 +583,7 @@ pub(crate) fn compatible_job_definitions(
             let Ok((input, output, mode)) = job_contracts(&summary.id) else {
                 return None;
             };
-            let catalog_advertised = crate::jobs::store::DEFINITION_REGISTRY
+            let catalog_advertised = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
                 .catalog_advertised(&summary.id)
                 .unwrap_or(false);
             if !catalog_advertised {

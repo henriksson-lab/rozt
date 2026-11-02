@@ -2,9 +2,10 @@
 
 use super::repository_model::StoredJob;
 use super::{
-    broadcast, definition_descriptor, write_json_atomic, Arc, AtomicU64, HashMap, JobId,
-    JobProjectionEvent, JobSummary, Mutex, Ordering, Path, PathBuf,
+    broadcast, write_json_atomic, Arc, AtomicU64, HashMap, JobId, JobProjectionEvent, JobSummary,
+    Mutex, Ordering, Path, PathBuf,
 };
+use crate::jobs::store::definition_registry::definition_descriptor;
 
 #[derive(Clone)]
 pub(super) struct JobRepository {

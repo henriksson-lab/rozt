@@ -199,10 +199,10 @@ fn batch_requests(
             })
             .collect::<Result<Vec<_>, BatchError>>()?,
         JobBatchMode::Reduce
-            if crate::jobs::store::DEFINITION_REGISTRY
+            if crate::jobs::store::definition_registry::DEFINITION_REGISTRY
                 .submission_policy(&definition.id)
                 .is_ok_and(|policy| {
-                    policy == crate::jobs::store::SubmissionPolicy::Registration
+                    policy == crate::jobs::store::definition_model::SubmissionPolicy::Registration
                 }) =>
         {
             let first = datasets.first().ok_or_else(|| {

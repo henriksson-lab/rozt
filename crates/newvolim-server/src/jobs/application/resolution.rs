@@ -25,7 +25,7 @@ fn compatibility_submission(
             "job definition version changed",
         ));
     }
-    let policy = crate::jobs::store::DEFINITION_REGISTRY
+    let policy = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
         .submission_policy(&definition.id)
         .map_err(CompatibilityError::invalid)?;
     let (input_dataset, input_dataset_version) = match &request.inputs {
@@ -54,13 +54,15 @@ fn compatibility_submission(
     // output reservation remains a launch-only side effect. Definitions which require a separate
     // output only inspect the variant during resolution, so use a non-reservable sentinel target.
     let output = match policy {
-        crate::jobs::store::SubmissionPolicy::Collection
-        | crate::jobs::store::SubmissionPolicy::Conversion
-        | crate::jobs::store::SubmissionPolicy::Registration => JobOutputTarget::SeparateDataset {
-            configured_root_id: "__compatibility_preview__".into(),
-            relative_name: "__compatibility_preview__".into(),
-            conflict_policy: newvolim_protocol::JobOutputConflictPolicy::Fail,
-        },
+        crate::jobs::store::definition_model::SubmissionPolicy::Collection
+        | crate::jobs::store::definition_model::SubmissionPolicy::Conversion
+        | crate::jobs::store::definition_model::SubmissionPolicy::Registration => {
+            JobOutputTarget::SeparateDataset {
+                configured_root_id: "__compatibility_preview__".into(),
+                relative_name: "__compatibility_preview__".into(),
+                conflict_policy: newvolim_protocol::JobOutputConflictPolicy::Fail,
+            }
+        }
         _ => JobOutputTarget::default(),
     };
     Ok(JobSubmission {
@@ -81,16 +83,16 @@ pub(crate) async fn resolve_compatibility(
     if !basic.compatible {
         return Ok(basic);
     }
-    let policy = crate::jobs::store::DEFINITION_REGISTRY
+    let policy = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
         .submission_policy(&request.definition_id.0)
         .map_err(CompatibilityError::invalid)?;
     if !matches!(
         policy,
-        crate::jobs::store::SubmissionPolicy::Movie
-            | crate::jobs::store::SubmissionPolicy::Training
-            | crate::jobs::store::SubmissionPolicy::Collection
-            | crate::jobs::store::SubmissionPolicy::Conversion
-            | crate::jobs::store::SubmissionPolicy::Registration
+        crate::jobs::store::definition_model::SubmissionPolicy::Movie
+            | crate::jobs::store::definition_model::SubmissionPolicy::Training
+            | crate::jobs::store::definition_model::SubmissionPolicy::Collection
+            | crate::jobs::store::definition_model::SubmissionPolicy::Conversion
+            | crate::jobs::store::definition_model::SubmissionPolicy::Registration
     ) {
         let mut basic = basic;
         let actor_token = serde_json::to_vec(&(actor, &basic.compatibility_token))

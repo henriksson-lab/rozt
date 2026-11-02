@@ -8,12 +8,11 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use fs2::FileExt;
 use newvolim_protocol::{
-    BuiltinJobDefinition, ChannelRequirement, CleanupContract, ConvertOmeZarrJobPayload,
-    CountRange, CreateJobLaunchDraftRequest, DatasetAccess, DatasetCardinality,
-    DatasetCompatibility, DatasetId, DatasetKind, DatasetRequirements, DatasetRoleContract,
-    InputRole, InspectDatasetJobPayload, JobArtifact, JobArtifactKind, JobBatchChild, JobBatchId,
+    BuiltinJobDefinition, ChannelRequirement, ConvertOmeZarrJobPayload, CountRange,
+    CreateJobLaunchDraftRequest, DatasetAccess, DatasetCardinality, DatasetCompatibility,
+    DatasetId, DatasetKind, DatasetRequirements, DatasetRoleContract, InputRole,
+    InspectDatasetJobPayload, JobArtifact, JobArtifactKind, JobBatchChild, JobBatchId,
     JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
     JobCompatibilityResult, JobDefinition as TypedJobDefinition, JobDefinitionId,
     JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
@@ -26,7 +25,6 @@ use newvolim_protocol::{
     PublicationMode, RoleSpec, SamWholeImageJobPayload, SequencedJobExecutionEvent,
     TrainSamDecoderJobPayload,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{
@@ -41,17 +39,22 @@ use crate::batch_backend::{
 };
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
+pub(crate) mod definition_model;
 mod lifecycle;
 pub(crate) mod model;
+mod output_reservation;
 mod persistence;
 mod publication;
+mod upload_lease;
+use definition_model::{
+    JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints, SubmissionPolicy,
+};
 use lifecycle::{
     append_lifecycle_transition, commit_projection_transition, lost_summary_from_manifest,
     mark_summary_lost, quarantine_corrupt_record, recover_projection_transition,
     recovery_manifest_from_summary,
 };
 use model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
-use persistence::{now_ms, read_json, remove_file_durable, sync_directory, write_json_atomic};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 2;
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
@@ -60,122 +63,6 @@ pub const CONVERT_OMEZARR_DEFINITION: &str = BuiltinJobDefinition::ConvertOmeZar
 pub const BEAD_LAYER_DEFINITION: &str = BuiltinJobDefinition::BeadLayerDistance.id();
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
 const LAUNCH_DRAFT_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
-const OUTPUT_RESERVATION_ORPHAN_GRACE_MS: u64 = 24 * 60 * 60 * 1_000;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JobExecutionClass {
-    Embedded,
-    Batch,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JobAvailability {
-    Always,
-    BeadExecutable,
-    RegistrationExecutable,
-    SamAutomatic,
-    SamTraining,
-    Cellpose,
-    Stardist,
-    LegacyOnly,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JobResourcePolicy {
-    Default,
-    EmbeddedShort,
-    BeadCpu,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JobImplementationPolicy {
-    None,
-    Bead,
-    Registration,
-    Cellpose,
-    Stardist,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum JobRetryPolicy {
-    Never,
-    TerminalFailure,
-}
-
-/// The one definition-owned declaration of scientific mutation and publication behavior. Runtime
-/// invalidation, leases, output contracts and cleanup all derive from this value rather than from
-/// independent job-id lists.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MutationContract {
-    pub in_place_namespaces: &'static [&'static str],
-    pub separate_output_publication: PublicationMode,
-    pub cleanup: CleanupContract,
-}
-
-impl MutationContract {
-    const fn new(
-        in_place_namespaces: &'static [&'static str],
-        separate_output_publication: PublicationMode,
-    ) -> Self {
-        Self {
-            in_place_namespaces,
-            separate_output_publication,
-            cleanup: CleanupContract::UnpublishedOwnedOutputs,
-        }
-    }
-
-    fn access_for(self, output: &JobOutputTarget) -> DatasetAccess {
-        if matches!(output, JobOutputTarget::InInputDataset { .. })
-            && !self.in_place_namespaces.is_empty()
-        {
-            DatasetAccess::Write {
-                namespaces: self
-                    .in_place_namespaces
-                    .iter()
-                    .map(|namespace| (*namespace).to_owned())
-                    .collect(),
-            }
-        } else {
-            DatasetAccess::Read
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct JobDefinitionDescriptor {
-    pub kind: BuiltinJobDefinition,
-    pub version: u32,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub supports_pause: bool,
-    execution: JobExecutionClass,
-    availability: JobAvailability,
-    resources: JobResourcePolicy,
-    implementation: JobImplementationPolicy,
-    pub mutation: MutationContract,
-    pub retry_policy: JobRetryPolicy,
-    pub pins_catalog_input: bool,
-    pub publishes_viewer_output: bool,
-    pub allows_separate_output: bool,
-    pub separate_output_suffix: &'static str,
-    pub separate_output_staging: SeparateOutputStaging,
-    pub preview: JobPreviewPolicy,
-    pub retry_definition: Option<&'static str>,
-    pub owns_artifacts_directory: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SeparateOutputStaging {
-    CloneInput,
-    Empty,
-    BeadOverlay,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum JobPreviewPolicy {
-    None,
-    SamLabel,
-}
 
 impl JobDefinitionDescriptor {
     #[cfg(test)]
@@ -184,14 +71,6 @@ impl JobDefinitionDescriptor {
             .entry_for_kind(kind)
             .expect("every built-in job definition is registered")
             .descriptor
-    }
-
-    fn access_for(self, output: &JobOutputTarget) -> DatasetAccess {
-        self.mutation.access_for(output)
-    }
-
-    fn mutates_input(self, output: &JobOutputTarget) -> bool {
-        matches!(self.access_for(output), DatasetAccess::Write { .. })
     }
 }
 
@@ -224,14 +103,6 @@ struct RegisteredDefinition {
     payload_bindings: fn(&Value) -> Result<PayloadBindingHints, String>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct PayloadBindingHints {
-    pub channel: Option<u32>,
-    pub timepoint: Option<usize>,
-    pub label: Option<String>,
-    pub named_channel: Option<String>,
-}
-
 fn no_payload_bindings(_payload: &Value) -> Result<PayloadBindingHints, String> {
     Ok(PayloadBindingHints::default())
 }
@@ -259,16 +130,6 @@ mod model_segmentation_definition;
 
 #[cfg(any(feature = "job-bead", feature = "job-registration"))]
 mod bead_registration_definition;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmissionPolicy {
-    Standard,
-    Movie,
-    Training,
-    Collection,
-    Conversion,
-    Registration,
-}
 
 type EmbeddedExecutionFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 type EmbeddedExecution =
@@ -525,18 +386,12 @@ macro_rules! registered_definitions {
 static REGISTERED_DEFINITIONS: &[RegisteredDefinition] =
     crate::jobs::definition_catalog::for_each_job_definition!(registered_definitions);
 
-mod definition_registry;
-pub use definition_registry::DefinitionRegistry;
+pub(crate) mod definition_registry;
+use definition_registry::DEFINITION_REGISTRY;
 mod coordinator;
 pub use coordinator::JobCoordinator;
 
-pub static DEFINITION_REGISTRY: DefinitionRegistry = DefinitionRegistry {
-    entries: REGISTERED_DEFINITIONS,
-};
-
-fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
-    DEFINITION_REGISTRY.descriptor(id)
-}
+use definition_registry::definition_descriptor;
 
 fn viewer_links(summary: &JobSummary, result: Option<&JobResultDocument>) -> Vec<JobViewerLink> {
     let emitted = result
@@ -604,178 +459,6 @@ fn legacy_viewer_links(value: &Value) -> Result<Vec<JobViewerLink>, String> {
 
 mod dataset_lease_manager;
 use dataset_lease_manager::DatasetLeaseManager;
-
-struct OutputReservationGuard {
-    reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
-    path: Option<PathBuf>,
-    reservation_file: Option<PathBuf>,
-    job_id: String,
-    committed: bool,
-}
-
-struct UploadLeaseGuard {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl UploadLeaseGuard {
-    fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for UploadLeaseGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn acquire_upload_lease(input_root: &Path, job_id: &str) -> Result<UploadLeaseGuard, String> {
-    if input_root.file_name().and_then(|name| name.to_str()) != Some("data") {
-        return Err("conversion upload root is not an upload session data directory".into());
-    }
-    let session = input_root
-        .parent()
-        .ok_or("conversion upload root has no session directory")?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(session.join("manifest.lock"))
-        .map_err(|error| format!("open upload session lock: {error}"))?;
-    lock.lock_exclusive()
-        .map_err(|error| format!("lock upload session for job admission: {error}"))?;
-    // The lock file lives inside the directory that upload deletion atomically renames. A waiter
-    // may have opened the old inode before deletion acquired the lock, then wake after the whole
-    // session was retired. Revalidate the namespace while holding the lock before creating a
-    // lease, otherwise admission would recreate an empty session path after deletion committed.
-    let manifest_path = session.join("manifest.json");
-    let manifest = fs::symlink_metadata(session)
-        .ok()
-        .filter(|metadata| metadata.file_type().is_dir())
-        .and_then(|_| fs::read(&manifest_path).ok())
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    if manifest
-        .as_ref()
-        .and_then(|manifest| manifest.get("complete"))
-        .and_then(Value::as_bool)
-        != Some(true)
-        || manifest
-            .as_ref()
-            .and_then(|manifest| manifest.get("id"))
-            .and_then(Value::as_str)
-            != session.file_name().and_then(|name| name.to_str())
-        || !input_root.is_dir()
-    {
-        return Err("upload session was deleted or changed before job admission".into());
-    }
-    let leases = session.join("leases");
-    fs::create_dir_all(&leases).map_err(|error| format!("create upload leases: {error}"))?;
-    let path = leases.join(format!("{job_id}.json"));
-    let lease = serde_json::json!({"jobId": job_id, "createdAtMs": now_ms()});
-    write_json_atomic(&path, &lease)?;
-    sync_directory(&leases)?;
-    Ok(UploadLeaseGuard {
-        path,
-        committed: false,
-    })
-}
-
-fn release_upload_lease(input_root: &Path, job_id: &str) {
-    let Some(session) = input_root.parent() else {
-        return;
-    };
-    let path = session.join("leases").join(format!("{job_id}.json"));
-    if path.is_file() {
-        if let Err(error) = remove_file_durable(&path) {
-            eprintln!(
-                "could not release durable upload lease {}: {error}; startup reconciliation will retry",
-                path.display()
-            );
-        }
-    }
-}
-
-impl OutputReservationGuard {
-    fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for OutputReservationGuard {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        if let (Some(path), Ok(mut reservations)) = (&self.path, self.reservations.lock()) {
-            if reservations.get(path) == Some(&self.job_id) {
-                reservations.remove(path);
-            }
-        }
-        if let Some(file) = &self.reservation_file {
-            let _ = fs::remove_file(file);
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DurableOutputReservation {
-    job_id: String,
-    destination: PathBuf,
-    #[serde(default)]
-    created_at_ms: u64,
-}
-
-fn durable_reservation_path(root: &Path, destination: &Path) -> PathBuf {
-    let mut digest = Sha256::new();
-    digest.update(destination.as_os_str().as_encoded_bytes());
-    root.join(format!("{:x}.json", digest.finalize()))
-}
-
-fn create_durable_reservation(
-    root: &Path,
-    destination: &Path,
-    job_id: &str,
-) -> Result<(PathBuf, bool), String> {
-    fs::create_dir_all(root)
-        .map_err(|error| format!("create output reservation directory: {error}"))?;
-    let path = durable_reservation_path(root, destination);
-    let document = DurableOutputReservation {
-        job_id: job_id.to_owned(),
-        destination: destination.to_owned(),
-        created_at_ms: now_ms(),
-    };
-    match OpenOptions::new().create_new(true).write(true).open(&path) {
-        Ok(mut file) => {
-            if let Err(error) = serde_json::to_writer(&mut file, &document)
-                .map_err(|error| error.to_string())
-                .and_then(|()| file.sync_all().map_err(|error| error.to_string()))
-            {
-                drop(file);
-                let _ = fs::remove_file(&path);
-                return Err(error);
-            }
-            Ok((path, false))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let current: DurableOutputReservation = read_json(&path)?;
-            if current.job_id == job_id && current.destination == destination {
-                Ok((path, true))
-            } else {
-                Err(format!(
-                    "output {} is already reserved by job {}",
-                    destination.display(),
-                    current.job_id
-                ))
-            }
-        }
-        Err(error) => Err(format!("reserve output {}: {error}", destination.display())),
-    }
-}
 
 pub(crate) enum DatasetLeaseGuard {
     Read { _guard: OwnedRwLockReadGuard<()> },
