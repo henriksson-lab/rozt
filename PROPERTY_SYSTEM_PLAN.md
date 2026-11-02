@@ -235,9 +235,9 @@ exist, otherwise users could corrupt operational attributes.
       types with validation and serde tests.
 - [ ] Add compatibility projections for existing representations; remove duplicated formatting and
       conversion code without changing storage.
-- [ ] Add the narrow schema, resolver, query and mutation traits plus typed errors. Document which
+- [x] Add the narrow schema, resolver, query and mutation traits plus typed errors. Document which
       domains implement each capability.
-- [ ] Adapt tracking/lineage first, preserving its wire/storage contract; add division/link subjects
+- [x] Adapt tracking/lineage first, preserving its wire/storage contract; add division/link subjects
       and focused remap/invalidation rules.
 - [ ] Add shared pure UI drafts, inputs, chips and column descriptors; replace duplicated track and
       lineage property editors.

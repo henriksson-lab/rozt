@@ -29,9 +29,9 @@ Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
 
 - [x] Add canonical concrete property key/value/schema/provenance/subject/scope/patch/predicate
       contracts with validation and legacy wire fixtures.
-- [ ] Add narrow schema, subject-resolution, query and mutation ports; domains implement only the
+- [x] Add narrow schema, subject-resolution, query and mutation ports; domains implement only the
       capabilities they support.
-- [ ] Adapt tracking/lineage first, including division/link subjects, while retaining dedicated
+- [x] Adapt tracking/lineage first, including division/link subjects, while retaining dedicated
       daughter-outcome and topology commands.
 - [ ] Reuse one typed versioned-document/CAS primitive where tracking and metadata genuinely share
       atomic persistence semantics.
