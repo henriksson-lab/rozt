@@ -3,10 +3,10 @@
 use super::context::CatalogContext;
 
 use crate::catalog::identity_index::CatalogIdentityIndex;
+use crate::clock::unix_now_ms;
 use crate::{
-    is_dataset_name, unix_now_ms, BTreeMap, DatasetListEntry, HashMap, HashSet,
-    LiveCatalogSnapshot, LocalSourcePolicy, PathBuf, PersistedCatalogSnapshot,
-    PersistedDatasetIdentity, PlateCatalog,
+    is_dataset_name, BTreeMap, DatasetListEntry, HashMap, HashSet, LiveCatalogSnapshot,
+    LocalSourcePolicy, PathBuf, PersistedCatalogSnapshot, PersistedDatasetIdentity, PlateCatalog,
 };
 
 type RestoredCatalog = (

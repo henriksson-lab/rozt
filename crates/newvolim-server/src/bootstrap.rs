@@ -51,7 +51,7 @@ use super::{
     set_dataset_image_display_state, set_dataset_layer_placement, set_dataset_layer_transform,
     set_dataset_layer_visibility, set_dataset_settings, set_model_alias, set_model_archived,
     share_bookmark, share_current_view, split_dataset_segment, submit_job, submit_job_batch,
-    trash_dataset_segmentation, undo_dataset_segment_map, unique_catalog_source_id, unix_now_ms,
+    trash_dataset_segmentation, undo_dataset_segment_map, unique_catalog_source_id,
     update_annotation, update_bookmark, update_movie, update_sam_work_area, vessel_tracing,
     with_overlay_entries, AnnotationSnapshotStore, AnnotationStore, AppState, Arc, Args, AtomicU64,
     AuthMode, AuthStore, BaseModelRuntime, CatalogIndex, CatalogScanCoordinator, CatalogScanMode,
@@ -67,6 +67,7 @@ use super::{
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::scan::mark_catalog_scan_failed;
+use crate::clock::unix_now_ms;
 use crate::http::contract::ContractRouterExt;
 use crate::render::context::SCIENTIFIC_SESSION_STORE;
 use axum::middleware;

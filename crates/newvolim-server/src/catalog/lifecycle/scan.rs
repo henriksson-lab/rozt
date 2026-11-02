@@ -5,9 +5,10 @@ use super::snapshot::persisted_catalog_snapshot;
 
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
 use crate::catalog::identity_index::CatalogIdentityIndex;
+use crate::clock::unix_now_ms;
 use crate::{
     build_incremental_registry, dataset_list_entries, hydrate_dataset_metadata, scoped_blocking,
-    unix_now_ms, with_overlay_entries, zarr_metadata_revision, CatalogScanMode, CatalogScanStatus,
+    with_overlay_entries, zarr_metadata_revision, CatalogScanMode, CatalogScanStatus,
     DatasetVersion, HashMap, HashSet, LiveCatalogSnapshot, PathBuf,
 };
 

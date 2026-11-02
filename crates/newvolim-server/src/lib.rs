@@ -20,6 +20,7 @@ mod annotation_store;
 mod auth_store;
 mod batch_backend;
 
+mod clock;
 mod collection_store;
 mod dataset_identity;
 mod dataset_version_store;
@@ -169,14 +170,6 @@ use app_state::{AppState, PersistedCatalogSnapshot, PersistedDatasetIdentity};
 mod filesystem_capability;
 
 use catalog::coordinator::CatalogScanCoordinator;
-
-fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-        })
-}
 
 mod session_store;
 use session_store::SessionStore;
@@ -375,11 +368,6 @@ use dataset::tracking::{
     dataset_tracking_series_batch, dataset_tracking_track, dataset_tracking_trails,
     mutate_dataset_lineage_annotations, mutate_dataset_tracking,
 };
-
-type LabelValueQuery = endpoints::LabelValueQuery;
-type RegionQuery = endpoints::RegionQuery;
-type ThumbnailQuery = endpoints::ThumbnailQuery;
-type PlaneProfileQuery = endpoints::PlaneProfileQuery;
 
 use catalog::discovery::build_incremental_registry;
 use catalog::discovery::dataset_list_entries;

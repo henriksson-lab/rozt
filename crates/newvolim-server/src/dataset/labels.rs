@@ -1,7 +1,7 @@
 use crate::{
     endpoints, header, scoped_blocking, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError,
-    HeaderName, HeaderValue, Instant, Json, LabelTileQuery, LabelValueQuery, ObjectsQuery,
-    OrthogonalPlane, Query, State, StatusCode,
+    HeaderName, HeaderValue, Instant, Json, LabelTileQuery, ObjectsQuery, OrthogonalPlane, Query,
+    State, StatusCode,
 };
 use newvolim_protocol as features;
 
@@ -141,7 +141,7 @@ pub(crate) async fn dataset_label_plane_ids(
 pub(crate) async fn dataset_label_value(
     State(state): State<AppState>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
-    Query(query): Query<LabelValueQuery>,
+    Query(query): Query<endpoints::LabelValueQuery>,
 ) -> Result<Json<features::LabelInspection>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();

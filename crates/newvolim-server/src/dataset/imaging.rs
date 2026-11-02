@@ -2,8 +2,7 @@ use crate::http::limits::MAX_ZARR_ASSET_BYTES;
 use crate::{
     endpoints, header, portable_plane_line_profile, portable_xy_crop_rgba, scoped_blocking,
     zarr_asset_path, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, HashSet,
-    HeaderValue, Json, LocalSession, OrthogonalPlane, PlaneProfileQuery, Query, State, StatusCode,
-    ThumbnailQuery, TileDisplayRecipe,
+    HeaderValue, Json, LocalSession, OrthogonalPlane, Query, State, StatusCode, TileDisplayRecipe,
 };
 use newvolim_portable::routes::ChannelStateInputExt;
 
@@ -80,7 +79,7 @@ pub(crate) fn apply_tile_recipe(
 pub(crate) async fn dataset_thumbnail(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
-    Query(query): Query<ThumbnailQuery>,
+    Query(query): Query<endpoints::ThumbnailQuery>,
 ) -> Result<BinaryRouteResponse<endpoints::DatasetsThumbnail>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
@@ -143,7 +142,7 @@ pub(crate) fn parse_profile_channels(encoded: &str) -> Result<Vec<usize>, String
 pub(crate) async fn dataset_plane_profile(
     State(state): State<AppState>,
     AxumPath((dataset, plane)): AxumPath<(String, String)>,
-    Query(query): Query<PlaneProfileQuery>,
+    Query(query): Query<endpoints::PlaneProfileQuery>,
 ) -> Result<Json<newvolim_protocol::LineProfile>, CanonicalApiError> {
     let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
         (

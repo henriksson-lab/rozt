@@ -10,12 +10,12 @@ use crate::catalog::lifecycle::scan::{
 };
 use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
 use crate::catalog::move_transaction::move_catalog_datasets_transaction;
+use crate::clock::unix_now_ms;
 use crate::{
-    endpoints, hydrate_dataset_metadata, scoped_blocking, unix_now_ms, AppState, AxumPath,
-    CanonicalApiError, CatalogCreateDirectoryRequest, CatalogDirectoryList,
-    CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus, DatasetList,
-    DatasetPublication, DatasetVersion, HashSet, Json, PlateDetail, PlateListEntry, Query, State,
-    StatusCode,
+    endpoints, hydrate_dataset_metadata, scoped_blocking, AppState, AxumPath, CanonicalApiError,
+    CatalogCreateDirectoryRequest, CatalogDirectoryList, CatalogMoveDatasetsRequest,
+    CatalogScanMode, CatalogScanStatus, DatasetList, DatasetPublication, DatasetVersion, HashSet,
+    Json, PlateDetail, PlateListEntry, Query, State, StatusCode,
 };
 
 #[derive(Clone)]

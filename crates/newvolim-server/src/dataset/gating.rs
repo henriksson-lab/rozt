@@ -1,6 +1,6 @@
 use crate::{
     endpoints, header, scoped_blocking, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError,
-    HeaderMap, HeaderValue, Json, Query, RegionQuery, State, StatusCode,
+    HeaderMap, HeaderValue, Json, Query, State, StatusCode,
 };
 use axum::response::IntoResponse;
 use newvolim_protocol as features;
@@ -178,7 +178,7 @@ pub(crate) async fn restore_dataset_segmentation(
 pub(crate) async fn dataset_region_counts(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
-    Query(query): Query<RegionQuery>,
+    Query(query): Query<endpoints::RegionQuery>,
 ) -> Result<Json<Vec<features::RegionCount>>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
