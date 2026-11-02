@@ -77,7 +77,7 @@ impl InstanceManifestController {
             return;
         };
         let key = InstanceManifestKey {
-            origin: self.session.origin.get_untracked(),
+            origin: self.session.identity.origin().get_untracked(),
             connection_generation: self.session.request_authority().connection_generation(),
             dataset: source.dataset_id,
             instance_id: source.instance_id,

@@ -13,7 +13,7 @@ use crate::app::services::plate_store::PlateDomainStore;
 use crate::catalog::CatalogStore;
 use crate::segmentation_state::PromptEdit as SamPromptEdit;
 use crate::tracking_state::{SeriesMode, TrackScope};
-use crate::workspace_route::{WorkspacePage, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::RwSignal;
 use newvolim_protocol::{ObjectColumn, OrthogonalPlane as Plane, ReviewOperation};
 use newvolim_protocol::{ObjectOverlayRequest, TrailOverlay};

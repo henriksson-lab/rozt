@@ -163,7 +163,7 @@ impl CatalogRequestController {
         self.session
             .catalog_view
             .apply(CatalogViewCommand::DirectoriesLoading);
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let ticket = match self.directory_request.issue(source.clone()) {
             Ok(ticket) => ticket,
@@ -214,7 +214,7 @@ impl CatalogRequestController {
             return;
         }
         self.compatible_jobs_loading.set(true);
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let ticket = match self.compatibility_request.issue(dataset_ids.clone()) {
             Ok(ticket) => ticket,
@@ -271,7 +271,7 @@ impl CatalogRequestController {
 
     fn create_launch_draft(self, request: CreateJobLaunchDraftRequest) {
         self.launch_status.set(Some("Preparing job…".into()));
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let ticket = match self.launch_request.issue(request.definition_id.0.clone()) {
             Ok(ticket) => ticket,
@@ -333,7 +333,7 @@ impl CatalogRequestController {
         self.organizing.set(true);
         self.session
             .dispatch_ui(SessionShellCommand::ErrorChanged(None));
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CatalogCreateDirectory,
@@ -408,7 +408,7 @@ impl CatalogRequestController {
                 datasets.len(),
                 if datasets.len() == 1 { "" } else { "s" }
             )));
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let target =
             crate::transport::core::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(

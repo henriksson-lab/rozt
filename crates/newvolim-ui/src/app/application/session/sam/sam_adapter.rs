@@ -71,10 +71,10 @@ impl Session {
         };
         let segmentation = self.resources.segmentation();
         if let (Some(dataset), Some(area)) = (
-            self.dataset.get_untracked(),
+            self.identity.dataset().get_untracked(),
             segmentation.work_area().get_untracked(),
         ) {
-            let origin = self.origin.get_untracked();
+            let origin = self.identity.origin().get_untracked();
             let annotations = self.resources.annotations();
             spawn_local(async move {
                 let empty = newvolim_protocol::NoParameters {};
@@ -157,10 +157,11 @@ impl Session {
                 HashMap::new(),
             ),
         );
-        let (Some(session), Some(dataset)) = (session, self.dataset.get_untracked()) else {
+        let (Some(session), Some(dataset)) = (session, self.identity.dataset().get_untracked())
+        else {
             return;
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             if let Ok(target) = crate::transport::core::route_target::<
@@ -201,8 +202,10 @@ impl Session {
             return;
         };
         let segmentation = self.resources.segmentation();
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let (Some(dataset), origin) = (
+            self.identity.dataset().get_untracked(),
+            self.identity.origin().get_untracked(),
+        ) else {
             return;
         };
         let Some(area) = segmentation.work_area().get_untracked() else {
@@ -672,12 +675,12 @@ impl Session {
         };
         let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(current)) = (
-            self.dataset.get_untracked(),
+            self.identity.dataset().get_untracked(),
             segmentation.propagation().get_untracked(),
         ) else {
             return;
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationGenerationAdvanced);
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -722,12 +725,12 @@ impl Session {
         };
         let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(current)) = (
-            self.dataset.get_untracked(),
+            self.identity.dataset().get_untracked(),
             segmentation.propagation().get_untracked(),
         ) else {
             return;
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let request = SamPropagationCommitRequest {
             expected_revision: current.revision,
             result_name: segmentation.result_name().get_untracked(),
@@ -788,12 +791,12 @@ impl Session {
         };
         let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(preview)) = (
-            self.dataset.get_untracked(),
+            self.identity.dataset().get_untracked(),
             segmentation.preview().get_untracked(),
         ) else {
             return;
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let prompts = segmentation.prompts().get_untracked();
         let prompt_revision = prompts.revision;
         let candidate = segmentation.candidate().get_untracked();
@@ -940,8 +943,10 @@ impl Session {
             return;
         };
         let segmentation = self.resources.segmentation();
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let (Some(dataset), origin) = (
+            self.identity.dataset().get_untracked(),
+            self.identity.origin().get_untracked(),
+        ) else {
             return;
         };
         let generation = segmentation.work_areas_generation().wrapping_add(1);

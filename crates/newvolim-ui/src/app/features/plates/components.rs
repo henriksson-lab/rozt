@@ -1,11 +1,11 @@
 //! Plate feature views.
-use crate::app::application::session::Session;
 use crate::app::application::session::plate_statistics_controller::{
     PlateStatisticsCommand, PlateStatisticsController,
 };
+use crate::app::application::session::Session;
 use crate::plate_domain::PlateDisplayMode;
 use crate::transport::collections::dataset_thumbnail_url;
-use crate::workspace_route::{WorkspacePage, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use newvolim_protocol::{GatePlotResponse, PlateDetail, PlateWell};
 use std::collections::HashMap;
@@ -45,7 +45,7 @@ fn PlateThumbnail(dataset: String, size: u32) -> impl IntoView {
     let session = expect_context::<Session>();
     let loaded = RwSignal::new(false);
     let failed = RwSignal::new(false);
-    let source = dataset_thumbnail_url(&session.origin.get_untracked(), &dataset, size);
+    let source = dataset_thumbnail_url(&session.identity.origin().get_untracked(), &dataset, size);
     view! {
         <span class="plate-thumbnail">
             <Show when=move || !loaded.get() && !failed.get()>
@@ -76,11 +76,11 @@ pub(in crate::app) fn PlatesPage() -> impl IntoView {
                     <div><h1>"Plates"</h1><p>"Open a plate to inspect its layout. Image data is loaded only when miniature view is selected."</p></div>
                     <button class="plain-button" on:click=move |_| session.plate_actions.show_plates()>"Refresh list"</button>
                 </div>
-                <Show when=move || session.catalog.get().plates.is_empty()>
+                <Show when=move || session.identity.catalog().get().plates.is_empty()>
                     <div class="plates-empty">"No OME-Zarr plates were found under the configured roots."</div>
                 </Show>
                 <div class="plate-catalog">
-                    <For each=move || session.catalog.get().plates key=|plate| plate.id.clone() children=move |plate| {
+                    <For each=move || session.identity.catalog().get().plates key=|plate| plate.id.clone() children=move |plate| {
                         let id = plate.id.clone();
                         let fields = plate.maximum_field_count.map(|count| format!(" · up to {count} fields/well")).unwrap_or_default();
                         view! {

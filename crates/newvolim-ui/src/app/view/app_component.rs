@@ -125,7 +125,7 @@ fn mount_workspace_page(page: WorkspacePage) -> AnyView {
 fn DatasetPage() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
-        <Show when=move || session.dataset.get().is_some() fallback=move || view! { <FrontPage/> }>
+        <Show when=move || session.identity.dataset().get().is_some() fallback=move || view! { <FrontPage/> }>
             <div class="app-container" class:probing=move || !session.resources.runtime().layout_ready().get()>
                 <ViewerShell/>
                 <button
@@ -157,9 +157,9 @@ fn DatasetPage() -> impl IntoView {
                                 .collect_view()
                         }}
                         <Show when=move || dataset_refused(session)>
-                            {move || session.dataset.get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                            {move || session.identity.dataset().get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
                             <button class="plain-button" on:click=move |_| {
-                                if let Some(key) = session.dataset_key.get_untracked() { session.close_tab(key); }
+                                if let Some(key) = session.identity.dataset_key().get_untracked() { session.close_tab(key); }
                             }>"Close dataset"</button>
                         </Show>
                     </div>
@@ -187,7 +187,7 @@ pub fn App() -> impl IntoView {
     });
     Effect::new(move |_| {
         let _ = session.resources.measurements().feature_generation().get();
-        if session.dataset.get_untracked().is_some()
+        if session.identity.dataset().get_untracked().is_some()
             && session
                 .resources
                 .measurements()
@@ -203,7 +203,7 @@ pub fn App() -> impl IntoView {
     // the bounded recovery path for changes made by another browser while this one was hidden;
     // never keep every dataset tab alive with an unconditional polling loop.
     window_event_listener(leptos::ev::focus, move |_| {
-        if session.dataset.get_untracked().is_some() {
+        if session.identity.dataset().get_untracked().is_some() {
             session.refresh_object_reviews();
             session.refresh_label_reviews();
             session.refresh_segment_maps(true);
@@ -211,7 +211,7 @@ pub fn App() -> impl IntoView {
     });
     window_event_listener(leptos::ev::resize, move |_| {
         session.dispatch_ui(crate::session_shell::SessionShellCommand::LayoutChanged);
-        if session.dataset.get_untracked().is_some() {
+        if session.identity.dataset().get_untracked().is_some() {
             session.request_volume();
         }
     });
@@ -232,7 +232,7 @@ pub fn App() -> impl IntoView {
             return;
         }
         if session.route.page.get_untracked() == WorkspacePage::Dataset
-            && session.dataset.get_untracked().is_some()
+            && session.identity.dataset().get_untracked().is_some()
             && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key())
             && matches!(
                 ev.key().to_ascii_lowercase().as_str(),
@@ -443,7 +443,7 @@ pub fn App() -> impl IntoView {
                 }>"ROZT"</button>
                 <Show when=move || page_is_compiled(WorkspacePage::Plates)>
                     <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Plates on:click=move |_| session.plate_actions.show_plates()>
-                        {move || format!("{} ({})", capability(UiCapability::WorkspacePage(WorkspacePage::Plates)).label, session.catalog.get().plates.len())}
+                        {move || format!("{} ({})", capability(UiCapability::WorkspacePage(WorkspacePage::Plates)).label, session.identity.catalog().get().plates.len())}
                     </button>
                 </Show>
                 <Show when=move || page_is_compiled(WorkspacePage::Analysis)>
@@ -465,7 +465,7 @@ pub fn App() -> impl IntoView {
                     </button>
                 </Show>
                 <For
-                    each=move || session.open_datasets.get()
+                    each=move || session.identity.open_datasets().get()
                     key=|dataset| dataset.clone()
                     children=move |dataset| {
                         let open_id = dataset.route_token();
@@ -475,23 +475,23 @@ pub fn App() -> impl IntoView {
                         let title_key = dataset.clone();
                         view! {
                             <span class="tab"
-                                title=move || { let catalog = session.catalog.get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &title_key).1 }
-                                class:active=move || session.dataset_key.get().as_ref() == Some(&active_key) && session.route.page.get() == WorkspacePage::Dataset
+                                title=move || { let catalog = session.identity.catalog().get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &title_key).1 }
+                                class:active=move || session.identity.dataset_key().get().as_ref() == Some(&active_key) && session.route.page.get() == WorkspacePage::Dataset
                                 on:click=move |_| session.open(open_id.clone())>
-                                <span class="tab-name">{move || { let catalog = session.catalog.get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &label_key).0 }}</span>
+                                <span class="tab-name">{move || { let catalog = session.identity.catalog().get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &label_key).0 }}</span>
                                 <button class="tab-close" title="Close dataset" on:click=move |ev| { ev.stop_propagation(); session.close_tab(close_key.clone()); }>"✕"</button>
                             </span>
                         }
                     }
                 />
                 <span class="spacer"></span>
-                <Show when=move || session.auth_session.get().is_some_and(|auth| auth.required && auth.authenticated)>
+                <Show when=move || session.identity.auth_session().get().is_some_and(|auth| auth.required && auth.authenticated)>
                     <Show when=move || session.readonly()>
                         <span class="readonly-badge" title="This account can view data but not change it or run jobs">"read-only"</span>
                     </Show>
-                    <button class="plain-button" title="Sign out" on:click=move |_| session.logout()>{move || session.auth_session.get().and_then(|auth| auth.username).unwrap_or_default()}</button>
+                    <button class="plain-button" title="Sign out" on:click=move |_| session.logout()>{move || session.identity.auth_session().get().and_then(|auth| auth.username).unwrap_or_default()}</button>
                 </Show>
-                <span class="origin">{move || session.origin.get()}</span>
+                <span class="origin">{move || session.identity.origin().get()}</span>
             </nav>
             {move || mount_workspace_page(session.route.page.get())}
         </div>

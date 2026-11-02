@@ -14,8 +14,8 @@ pub(in crate::app) fn SurfaceControls() -> impl IntoView {
     let expanded = RwSignal::new(false);
     let selected = RwSignal::new(None::<u64>);
     Effect::new(move || {
-        let _ = session.dataset.get();
-        let _ = session.origin.get();
+        let _ = session.identity.dataset().get();
+        let _ = session.identity.origin().get();
         selected.set(None);
         controller.dispatch(SurfaceCommand::Load);
     });

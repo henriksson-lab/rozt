@@ -204,8 +204,9 @@ fn indexed_strings(values: Vec<String>) -> Vec<(usize, String)> {
 #[component]
 pub(in crate::app) fn JobsPage() -> impl IntoView {
     let session = expect_context::<Session>();
-    let initial_choices = image_dataset_choices(&session.catalog.get_untracked().entries);
-    let current_dataset = session.dataset.get_untracked();
+    let initial_choices =
+        image_dataset_choices(&session.identity.catalog().get_untracked().entries);
+    let current_dataset = session.identity.dataset().get_untracked();
     let initial_dataset = current_dataset
         .filter(|current| {
             initial_choices
@@ -290,7 +291,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
     if let Some(launch_id) =
         WorkspaceRoute::parse(&window().location().search().unwrap_or_default()).launch
     {
-        let origin = session.origin.get_untracked();
+        let origin = session.identity.origin().get_untracked();
         launch.load(origin.clone(), launch_id, move |draft| {
             let dataset_ids = dataset_ids_from_inputs(&draft.inputs);
             if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
@@ -469,11 +470,11 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                     if new_job_kind.get_untracked() == Some(JobFormCapability::Register) {
                                         let mut datasets = vec![dataset];
                                         datasets.extend(registration_moving.get_untracked());
-                                        registration_discovery.refresh(session.origin.get_untracked(), datasets);
+                                        registration_discovery.refresh(session.identity.origin().get_untracked(), datasets);
                                     }
                                 }>
                                     <option value="" prop:selected=move || selected_dataset.get().is_empty()>"Select dataset…"</option>
-                                    <For each=move || image_dataset_choices(&session.catalog.get().entries) key=|choice| choice.dataset_id.clone() children=move |choice| {
+                                    <For each=move || image_dataset_choices(&session.identity.catalog().get().entries) key=|choice| choice.dataset_id.clone() children=move |choice| {
                                         let selected_name = choice.dataset_id.clone();
                                         view! { <option value=choice.dataset_id prop:selected=move || selected_dataset.get() == selected_name>{choice.label}</option> }
                                     }/>
@@ -485,7 +486,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         let dataset_id = StoredValue::new(dataset.clone());
                                         view! {
                                             <span class="job-input-chip">
-                                                {move || image_dataset_choices(&session.catalog.get().entries).into_iter()
+                                                {move || image_dataset_choices(&session.identity.catalog().get().entries).into_iter()
                                                     .find(|choice| choice.dataset_id == dataset_id.get_value())
                                                     .map(|choice| choice.label).unwrap_or_else(|| dataset_id.get_value())}
                                                 <button type="button" title="Remove input" on:click=move |_| {
@@ -561,7 +562,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                     let root = output_root.get_untracked();
                                     let directory = output_name.get_untracked();
                                     let replace = output_replace.get_untracked();
-                                    let origin = session.origin.get_untracked();
+                                    let origin = session.identity.origin().get_untracked();
                                     conversion_busy.set(true);
                                     conversion_progress.set("Starting upload…".into());
                                     spawn_local(async move {
@@ -622,7 +623,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         view! { <div class="job-round-row collection-source-row">
                                             <label>"Dataset"<select on:change=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.dataset = event_target_value(&ev); })>
                                                 <option value="">"Select dataset…"</option>
-                                                <For each=move || image_dataset_choices(&session.catalog.get().entries) key=|choice| choice.dataset_id.clone() children={ let chosen=source.dataset.clone(); move |choice| { let selected=choice.dataset_id==chosen; view!{<option value=choice.dataset_id prop:selected=selected>{choice.label}</option>} } }/>
+                                                <For each=move || image_dataset_choices(&session.identity.catalog().get().entries) key=|choice| choice.dataset_id.clone() children={ let chosen=source.dataset.clone(); move |choice| { let selected=choice.dataset_id==chosen; view!{<option value=choice.dataset_id prop:selected=selected>{choice.label}</option>} } }/>
                                             </select></label>
                                             <label>"Object table"<input placeholder="cells" prop:value=source.table.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.table = event_target_value(&ev); })/></label>
                                             <label>"Identity domain"<input placeholder="labels/cells" prop:value=source.identity_domain.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.identity_domain = event_target_value(&ev); })/></label>
@@ -768,10 +769,10 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                 registration_moving.update(|rounds| if let Some(round) = rounds.get_mut(index) { *round = value; });
                                                 let mut datasets = vec![selected_dataset.get_untracked()];
                                                 datasets.extend(registration_moving.get_untracked());
-                                                registration_discovery.refresh(session.origin.get_untracked(), datasets);
+                                                registration_discovery.refresh(session.identity.origin().get_untracked(), datasets);
                                             }>
                                                 <option value="" prop:selected=selected.is_empty()>"Select dataset…"</option>
-                                                <For each=move || image_dataset_choices(&session.catalog.get().entries) key=|choice| choice.dataset_id.clone() children={
+                                                <For each=move || image_dataset_choices(&session.identity.catalog().get().entries) key=|choice| choice.dataset_id.clone() children={
                                                     let selected = selected.clone();
                                                     move |choice| { let chosen = choice.dataset_id == selected; view! { <option value=choice.dataset_id prop:selected=chosen>{choice.label}</option> } }
                                                 }/>
@@ -780,7 +781,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                 registration_moving.update(|rounds| { if index < rounds.len() { rounds.remove(index); } });
                                                 let mut datasets = vec![selected_dataset.get_untracked()];
                                                 datasets.extend(registration_moving.get_untracked());
-                                                registration_discovery.refresh(session.origin.get_untracked(), datasets);
+                                                registration_discovery.refresh(session.identity.origin().get_untracked(), datasets);
                                             }>"Remove"</button>
                                         </div> }
                                     }/>
@@ -827,7 +828,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                     </Show>
                     <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Review)><h2>"Active learning queue"</h2>
                         <Show
-                            when=move || session.dataset.get().as_ref() == Some(&selected_dataset.get())
+                            when=move || session.identity.dataset().get().as_ref() == Some(&selected_dataset.get())
                             fallback=move || view! { <div class="hint">"Open this dataset to build its review queue from durable SAM work areas."</div> }
                         >
                             <div class="active-learning-list">
@@ -851,7 +852,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                     session.select_sam_work_area(Some(area_id.clone()));
                                                     session.set_view_mode(view);
                                                     session.route.apply(crate::app::core::route_store::RouteCommand::PageOpened(WorkspacePage::Dataset));
-                                                    if let Some(dataset) = session.dataset.get_untracked() {
+                                                    if let Some(dataset) = session.identity.dataset().get_untracked() {
                                                         update_workspace_url(WorkspacePage::Dataset, Some(&dataset), None);
                                                     }
                                                 }>"Review"</button>
@@ -911,7 +912,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 on:click=move |_| {
                                     let dataset = match selected_dataset.get_untracked() {
                                         value if !value.is_empty() => value,
-                                        _ => session.dataset.get_untracked().unwrap_or_default(),
+                                        _ => session.identity.dataset().get_untracked().unwrap_or_default(),
                                     };
                                     if !dataset.is_empty() {
                                         session.train_sam_decoder_job(dataset, form.training.payload());
@@ -939,12 +940,12 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <label><input type="checkbox" prop:checked=move || sam_review_before_publish.get()
                                     on:change=move |ev| sam_review_before_publish.set(event_target_checked(&ev))/>" Review before publishing"</label>
                             </div>
-                            <button class="accent-button" disabled=move || session.readonly() || session.dataset_locators.get().is_empty() || session.resources.segmentation().result_name().get().trim().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.identity.dataset_locators().get().is_empty() || session.resources.segmentation().result_name().get().trim().is_empty()
                                 || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                                 on:click=move |_| {
                                     let dataset = match selected_dataset.get_untracked() {
                                         value if !value.is_empty() => value,
-                                        _ => session.dataset_locators.get_untracked().into_iter().next().unwrap_or_default(),
+                                        _ => session.identity.dataset_locators().get_untracked().into_iter().next().unwrap_or_default(),
                                     };
                                     if !dataset.is_empty() { session.whole_image_sam_job(dataset,
                                         form.sam.payload(session.resources.segmentation().result_name().get_untracked()),
@@ -961,11 +962,11 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <label>"Channel"<input type="number" min="0" prop:value=move || cellpose_channel.get().to_string()
                                     on:change=move |ev| set_u32_signal(cellpose_channel, &ev)/></label>
                             </div>
-                            <button class="accent-button" disabled=move || session.readonly() || session.dataset_locators.get().is_empty() || cellpose_result.get().trim().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.identity.dataset_locators().get().is_empty() || cellpose_result.get().trim().is_empty()
                                 || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                                 on:click=move |_| {
                                     let dataset = match selected_dataset.get_untracked() { value if !value.is_empty() => value,
-                                        _ => session.dataset_locators.get_untracked().into_iter().next().unwrap_or_default() };
+                                        _ => session.identity.dataset_locators().get_untracked().into_iter().next().unwrap_or_default() };
                                     if !dataset.is_empty() { session.cellpose_job(dataset,
                                         form.segmentation.cellpose_payload(), form.output.target()); }
                                 }>"Run Cellpose"</button>
@@ -980,11 +981,11 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <label>"Channel"<input type="number" min="0" prop:value=move || stardist_channel.get().to_string()
                                     on:change=move |ev| set_u32_signal(stardist_channel, &ev)/></label>
                             </div>
-                            <button class="accent-button" disabled=move || session.readonly() || session.dataset_locators.get().is_empty() || stardist_result.get().trim().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.identity.dataset_locators().get().is_empty() || stardist_result.get().trim().is_empty()
                                 || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                                 on:click=move |_| {
                                     let dataset = match selected_dataset.get_untracked() { value if !value.is_empty() => value,
-                                        _ => session.dataset_locators.get_untracked().into_iter().next().unwrap_or_default() };
+                                        _ => session.identity.dataset_locators().get_untracked().into_iter().next().unwrap_or_default() };
                                     if !dataset.is_empty() { session.stardist_job(dataset,
                                         form.segmentation.stardist_payload(), form.output.target()); }
                                 }>"Run StarDist"</button>
@@ -1117,15 +1118,15 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                         let can_open_result = has_result && detail.summary.state == JobLifecycleState::Succeeded && detail.summary.definition_id != "movie.render";
                         let bead_downloads = (succeeded && detail.summary.definition_id == "analysis.bead-layer-distance").then(|| {
                             ["beads.csv", "distance_summary.csv", "large_af488_objects.csv", "qc_xz.png", "qc_xz_objects.png", "job-provenance.json"]
-                                .into_iter().map(|name| (name, job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, name))).collect::<Vec<_>>()
+                                .into_iter().map(|name| (name, job_artifact_url(&session.identity.origin().get_untracked(), &detail.summary.id, name))).collect::<Vec<_>>()
                         });
                         let movie_artifact = (detail.summary.definition_id == "movie.render" && detail.summary.state == JobLifecycleState::Succeeded)
                             .then(|| detail.result.as_ref()?.artifact()?.strip_prefix("artifacts/").map(str::to_owned)).flatten();
-                        let movie_download = movie_artifact.as_ref().map(|name| job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, name));
-                        let movie_manifest = movie_artifact.as_ref().map(|_| job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, "movie.json"));
-                        let movie_poster = movie_artifact.as_ref().map(|_| job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, "poster.png"));
+                        let movie_download = movie_artifact.as_ref().map(|name| job_artifact_url(&session.identity.origin().get_untracked(), &detail.summary.id, name));
+                        let movie_manifest = movie_artifact.as_ref().map(|_| job_artifact_url(&session.identity.origin().get_untracked(), &detail.summary.id, "movie.json"));
+                        let movie_poster = movie_artifact.as_ref().map(|_| job_artifact_url(&session.identity.origin().get_untracked(), &detail.summary.id, "poster.png"));
                         let movie_live_preview = (detail.summary.definition_id == "movie.render" && !terminal).then(|| {
-                            format!("{}?v={}", job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, "preview.png"), detail.summary.progress.completed)
+                            format!("{}?v={}", job_artifact_url(&session.identity.origin().get_untracked(), &detail.summary.id, "preview.png"), detail.summary.progress.completed)
                         });
                         let result_text = detail.result.as_ref().map(|result| serde_json::to_string_pretty(result).unwrap_or_default());
                         let has_result_text = result_text.is_some();

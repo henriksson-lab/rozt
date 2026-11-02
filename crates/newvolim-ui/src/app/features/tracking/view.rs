@@ -211,7 +211,7 @@ pub fn LineagePanel() -> impl IntoView {
     let lineage_property_key = RwSignal::new(String::new());
     let lineage_property_value = RwSignal::new(String::new());
     let source = Memo::new(move |_| {
-        session.dataset.get().zip(
+        session.identity.dataset().get().zip(
             session
                 .resources
                 .features()

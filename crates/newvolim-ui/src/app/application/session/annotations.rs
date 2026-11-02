@@ -416,7 +416,7 @@ impl Session {
         let pose_key = self
             .render_lifecycle
             .presentation_key(self.current_scientific_scene());
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.identity.dataset().get_untracked() else {
             return;
         };
         let Some(landmark_layer) = self
@@ -498,7 +498,7 @@ impl Session {
             )),
             targets,
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
@@ -526,7 +526,7 @@ impl Session {
             }
             annotations.change_landmark_pick_state(false);
             if annotations.instance.get_untracked() != owner_instance
-                || self.dataset.get_untracked().as_ref() != Some(&dataset)
+                || self.identity.dataset().get_untracked().as_ref() != Some(&dataset)
                 || self
                     .render_lifecycle
                     .presentation_key(self.current_scientific_scene())

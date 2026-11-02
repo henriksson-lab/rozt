@@ -158,7 +158,7 @@ impl PlateStatisticsController {
         }
         self.catalog_loading.set(true);
         self.error.set(None);
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection_generation = self.session.request_authority().connection_generation();
         let key = PlateStatisticCatalogKey {
             origin: origin.clone(),
@@ -266,7 +266,7 @@ impl PlateStatisticsController {
         self.plots.set(HashMap::new());
         self.loading.set(true);
         self.error.set(None);
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection_generation = self.session.request_authority().connection_generation();
         let sources = self.sources.get_value();
         let catalog = PlateStatisticCatalogKey {

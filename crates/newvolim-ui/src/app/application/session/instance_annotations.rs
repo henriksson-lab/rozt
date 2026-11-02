@@ -34,7 +34,7 @@ impl Session {
     pub(in crate::app) fn annotation_dataset_id(self) -> Option<String> {
         self.annotation_image()
             .map(|l| l.dataset_id)
-            .or_else(|| self.dataset.get_untracked())
+            .or_else(|| self.identity.dataset().get_untracked())
     }
     pub(in crate::app) fn refresh_peer_annotations(self) {
         self.annotation_mutations.refresh_peers();

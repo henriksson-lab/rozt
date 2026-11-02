@@ -12,9 +12,9 @@ use newvolim_protocol::{
 impl Session {
     fn job_controller(self) -> JobController {
         JobController::new(
-            self.origin,
-            self.dataset,
-            self.auth_session,
+            self.identity.origin(),
+            self.identity.dataset(),
+            self.identity.auth_session(),
             self.request_authority(),
             self.resources,
             self.job_store,

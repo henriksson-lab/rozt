@@ -373,7 +373,7 @@ impl Session {
             .voxel_shape
             .get_untracked()
             .map(|shape| normalized_focus_xyz(self.render_lifecycle.effective_focus(), shape));
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let presentation_key = self
             .render_lifecycle
             .presentation_key(self.current_scientific_scene());

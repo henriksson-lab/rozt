@@ -54,7 +54,7 @@ pub(in crate::app) fn RawPlaneCanvas(
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let source = Signal::derive_local(move || {
-        let dataset = session.dataset.get()?;
+        let dataset = session.identity.dataset().get()?;
         let shape_xyz = session.resources.workspace().voxel_shape.get()?;
         let current_label_layers = session.resources.features().label_layers().get();
         let current_hovered_labels = session.resources.features().hovered_labels().get();
@@ -70,7 +70,7 @@ pub(in crate::app) fn RawPlaneCanvas(
         Some((
             RawPlaneState {
                 tab_id: owner.id.clone(),
-                origin: session.origin.get(),
+                origin: session.identity.origin().get(),
                 dataset,
                 canonical_dataset_id: owner.id.authority.dataset_id.clone(),
                 publication: workspace_identity.publication,

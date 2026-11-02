@@ -371,7 +371,7 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
     // becomes a real server canvas, converge them: repaint a matching frame that arrived early,
     // or ensure a request exists. Camera interaction must never be the recovery mechanism.
     Effect::new(move |_| {
-        let dataset = session.dataset.get();
+        let dataset = session.identity.dataset().get();
         let shows_volume = session
             .resources
             .presentation()
@@ -541,7 +541,7 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
                 _ if session.resources.runtime().volume_unrenderable().get().is_some() => view! {
                     <div class="pane-empty pane-unrenderable">
                         <div class="error">{session.resources.runtime().volume_unrenderable().get().unwrap_or_default()}</div>
-                        {session.dataset.get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                        {session.identity.dataset().get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
                     </div>
                 }.into_any(),
                 (Renderer::Server, Some(_)) => view! { <span></span> }.into_any(),

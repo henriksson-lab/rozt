@@ -1128,7 +1128,7 @@ impl Session {
         let Some(shared) = self.resources.presentation().pending_shared_view() else {
             return;
         };
-        if self.dataset.get_untracked().as_deref() != Some(shared.dataset_id.as_str()) {
+        if self.identity.dataset().get_untracked().as_deref() != Some(shared.dataset_id.as_str()) {
             return;
         }
         self.resources.presentation().apply(

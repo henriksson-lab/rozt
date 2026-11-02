@@ -75,7 +75,7 @@ impl Session {
         let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::VesselTracingPreview,
         >(
-            &self.origin.get_untracked(),
+            &self.identity.origin().get_untracked(),
             &newvolim_api_contracts::endpoints::DatasetPath {
                 dataset: state.dataset.clone(),
             },

@@ -64,7 +64,7 @@ pub(in crate::app) fn Sidebar() -> impl IntoView {
                 <div class="row add-image-instance">
                     <select aria-label="Dataset to superimpose" on:change=move |ev| add_choice.set(event_target_value(&ev))>
                         <option value="">"Add image…"</option>
-                        {move || session.dataset_locators.get().into_iter().map(|name| { let value = name.clone(); view! { <option value=value>{name}</option> } }).collect_view()}
+                        {move || session.identity.dataset_locators().get().into_iter().map(|name| { let value = name.clone(); view! { <option value=value>{name}</option> } }).collect_view()}
                     </select>
                     <button class="accent-button" disabled=move || add_choice.get().is_empty()
                         title="Superimpose this dataset in the shared 2D and 3D views"

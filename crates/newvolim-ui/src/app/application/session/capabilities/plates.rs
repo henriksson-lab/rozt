@@ -1,7 +1,7 @@
 //! Plate feature operations.
 use super::PlateActions;
 use crate::app::services::http_client::get_route;
-use crate::workspace_route::{WorkspacePage, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 

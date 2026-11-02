@@ -9,14 +9,14 @@ use leptos::task::spawn_local;
 use newvolim_protocol::PerPlane;
 impl Session {
     pub(in crate::app) fn refresh_layers(self) {
-        let Some(dataset) = self.dataset.get() else {
+        let Some(dataset) = self.identity.dataset().get() else {
             return;
         };
         let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
-        let origin = self.origin.get();
+        let origin = self.identity.origin().get();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = crate::transport::core::route_target::<

@@ -9,7 +9,7 @@ impl Session {
     pub(in crate::app) fn placement_key(self, instance: &str) -> String {
         format!(
             "{}:{instance}",
-            self.dataset.get_untracked().unwrap_or_default()
+            self.identity.dataset().get_untracked().unwrap_or_default()
         )
     }
 

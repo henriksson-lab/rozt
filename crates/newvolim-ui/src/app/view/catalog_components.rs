@@ -41,7 +41,7 @@ pub(in crate::app) fn dataset_refused(session: Session) -> bool {
 }
 
 pub(in crate::app) fn auth_blocked(session: Session) -> bool {
-    session.auth_checked.get()
+    session.identity.auth_checked().get()
         && session
             .auth_session
             .get()
@@ -59,7 +59,7 @@ pub(in crate::app) fn LoginPage() -> impl IntoView {
             <form class="login-card" on:submit=move |ev| { ev.prevent_default(); submit(); }>
                 <h1>"ROZT"</h1>
                 <div class="subtitle">"Sign in to this server"</div>
-                <Show when=move || session.auth_session.get().is_some_and(|auth| auth.no_accounts)>
+                <Show when=move || session.identity.auth_session().get().is_some_and(|auth| auth.no_accounts)>
                     <div class="login-warning" role="alert">
                         <strong>"No accounts exist on this server yet."</strong>
                         " Nobody can sign in until an administrator adds one on the server with "
@@ -71,7 +71,7 @@ pub(in crate::app) fn LoginPage() -> impl IntoView {
                 <label>"User"<input autocomplete="username" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/></label>
                 <label>"Password"<input type="password" autocomplete="current-password" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
                 <button type="submit" class="accent-button">"Sign in"</button>
-                <Show when=move || session.auth_session.get().is_some_and(|auth| auth.guest_available)>
+                <Show when=move || session.identity.auth_session().get().is_some_and(|auth| auth.guest_available)>
                     <div class="login-or">"or"</div>
                     <button type="button" class="plain-button guest-button" title="No password needed. The guest account may be read-only."
                         on:click=move |_| session.login_guest()>"Continue as guest"</button>
@@ -133,7 +133,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
         let Some(source) = active_source.get() else {
             return CatalogProjection::default();
         };
-        let catalog = session.catalog.get();
+        let catalog = session.identity.catalog().get();
         let tree = CatalogTreeState {
             expanded: session
                 .catalog_view
@@ -164,7 +164,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
             .displayed_metadata_columns(&visible_columns.get())
     });
     Effect::new(move |_| {
-        let sources = session.catalog.get().sources;
+        let sources = session.identity.catalog().get().sources;
         let current = active_source.get();
         let next = if sources
             .iter()
@@ -247,7 +247,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
             <div class="front-browser">
                 <h1>"ROZT"</h1>
                 <div class="catalog-source-tabs" role="tablist" aria-label="Dataset sources">
-                    <For each=move || session.catalog.get().sources key=|source| source.id.clone() children=move |source| {
+                    <For each=move || session.identity.catalog().get().sources key=|source| source.id.clone() children=move |source| {
                         let source_id = StoredValue::new(source.id.clone());
                         let count_id = source.id.clone();
                         view! {
@@ -256,7 +256,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                 title=source.error.clone().unwrap_or_else(|| format!("{} source", match source.kind { CatalogSourceKind::Local => "Local", CatalogSourceKind::S3 => "S3", CatalogSourceKind::RemoteCatalog => "Remote catalog" }))
                                 on:click=move |_| session.catalog_view.apply(crate::app::services::catalog_view_store::CatalogViewCommand::SourceSelected(Some(source_id.get_value())))>
                                 <span>{source.display_name}</span>
-                                <small>{move || session.catalog.get().entries.iter().filter(|entry| entry.source_id == count_id && entry.overlay_of.is_none()).count()}</small>
+                                <small>{move || session.identity.catalog().get().entries.iter().filter(|entry| entry.source_id == count_id && entry.overlay_of.is_none()).count()}</small>
                             </button>
                         }
                     }/>
@@ -265,7 +265,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                     <input class="catalog-search" type="search" placeholder="Search names and paths" prop:value=move || search.get() on:input=move |event| session.catalog_view.apply(crate::app::services::catalog_view_store::CatalogViewCommand::SearchEntered(event_target_value(&event)))/>
                     <select prop:value=move || filter_key.get() on:change=move |event| session.catalog_view.apply(crate::app::services::catalog_view_store::CatalogViewCommand::DraftFilterKeyChosen(event_target_value(&event)))>
                         <option value="">"Metadata key"</option>
-                        {move || session.catalog.get().metadata_keys.into_iter().map(|summary| view! { <option value=summary.key.clone()>{summary.key.clone()}</option> }).collect_view()}
+                        {move || session.identity.catalog().get().metadata_keys.into_iter().map(|summary| view! { <option value=summary.key.clone()>{summary.key.clone()}</option> }).collect_view()}
                     </select>
                     <select prop:value=move || filter_mode.get() on:change=move |event| session.catalog_view.apply(crate::app::services::catalog_view_store::CatalogViewCommand::DraftFilterModeChosen(event_target_value(&event)))>
                         <option value="has">"is present"</option>
@@ -274,7 +274,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                     </select>
                     <Show when=move || filter_mode.get() == "equals">
                         <input class="catalog-filter-value" list="metadata-filter-values" placeholder="value" prop:value=move || filter_value.get() on:input=move |event| session.catalog_view.apply(crate::app::services::catalog_view_store::CatalogViewCommand::DraftFilterValueEntered(event_target_value(&event)))/>
-                        <datalist id="metadata-filter-values">{move || session.catalog.get().metadata_keys.into_iter().find(|summary| summary.key == filter_key.get()).map(|summary| summary.values.into_iter().map(|value| view! { <option value=value/> }).collect_view())}</datalist>
+                        <datalist id="metadata-filter-values">{move || session.identity.catalog().get().metadata_keys.into_iter().find(|summary| summary.key == filter_key.get()).map(|summary| summary.values.into_iter().map(|value| view! { <option value=value/> }).collect_view())}</datalist>
                     </Show>
                     <button class="plain-button" disabled=move || filter_key.get().is_empty() on:click=move |_| {
                         let key = filter_key.get_untracked();
@@ -290,7 +290,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                     <details class="catalog-columns">
                         <summary>"Columns"</summary>
                         <div class="catalog-column-menu">
-                            {move || session.catalog.get().metadata_keys.into_iter().map(|summary| {
+                            {move || session.identity.catalog().get().metadata_keys.into_iter().map(|summary| {
                                 let key = StoredValue::new(summary.key.clone());
                                 view! { <label><input type="checkbox" prop:checked=move || visible_columns.get().contains(&key.get_value()) on:change=move |_| {
                                     let key = key.get_value();
@@ -311,7 +311,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                 <div class="catalog-selection-bar">
                     <span>{move || {
                         let source = active_source.get();
-                        let source_entries = session.catalog.get().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
+                        let source_entries = session.identity.catalog().get().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
                         let total = source_entries.iter().filter(|entry| entry.overlay_of.is_none()).count();
                         let visible = catalog_rows.get().matching_images.len();
                         let selected_count = source_entries.iter().filter(|entry| selected.get().contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).count();
@@ -324,7 +324,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                     <Show when=move || { active_selection_count.get() > 0 }>
                         <button class="plain-button" on:click=move |_| {
                             let source = active_source.get_untracked();
-                            let datasets = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| crate::catalog::CatalogDatasetKey::from_entry(&entry)).collect::<Vec<_>>();
+                            let datasets = session.identity.catalog().get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| crate::catalog::CatalogDatasetKey::from_entry(&entry)).collect::<Vec<_>>();
                             session.catalog_view.apply(crate::app::services::catalog_view_store::CatalogViewCommand::SelectionRemoved(datasets));
                         }>"Clear selection"</button>
                     </Show>
@@ -336,7 +336,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             if definition_id.is_empty() { return; }
                             let Some(definition) = compatible_jobs.get_untracked().into_iter().find(|definition| definition.id.0 == definition_id) else { return; };
                             let source = active_source.get_untracked();
-                            let entries = session.catalog.get_untracked().entries.into_iter()
+                            let entries = session.identity.catalog().get_untracked().entries.into_iter()
                                 .filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
                             let dataset_ids = selected_image_dataset_ids(&entries, &selected.get_untracked());
                             if dataset_ids.is_empty() { return; }
@@ -363,13 +363,13 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                         <button class="accent-button catalog-metadata-action" disabled=move || session.readonly() on:click=move |_| {
                             let source = active_source.get_untracked();
                             let selected = selected.get_untracked();
-                            let active = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).map(|entry| entry.name).collect();
+                            let active = session.identity.catalog().get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).map(|entry| entry.name).collect();
                             bulk_selected.set(active);
                             bulk_open.set(true);
                         }>{move || format!("Edit metadata ({})", active_selection_count.get())}</button>
                     </Show>
                     <button class="plain-button" disabled=move || {
-                        session.readonly() || organizing.get() || !active_source.get().and_then(|id|session.catalog.get().source(&id).cloned()).is_some_and(|source|source.capabilities.organize)
+                        session.readonly() || organizing.get() || !active_source.get().and_then(|id|session.identity.catalog().get().source(&id).cloned()).is_some_and(|source|source.capabilities.organize)
                     } on:click=move |_| {
                         create_directory_parent.set(String::new());
                         create_directory_name.set(String::new());
@@ -379,7 +379,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                         <button class="plain-button" disabled=move || {
                             let source=active_source.get();
                             session.readonly() || organizing.get()
-                                || !source.as_ref().and_then(|id|session.catalog.get().source(id).cloned()).is_some_and(|catalog|catalog.capabilities.organize)
+                                || !source.as_ref().and_then(|id|session.identity.catalog().get().source(id).cloned()).is_some_and(|catalog|catalog.capabilities.organize)
                         } on:click=move |_| {
                             move_destination.set(String::new());
                             move_open.set(true);
@@ -413,12 +413,12 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                     <div class="browser-folder catalog-row" class:plate-catalog-folder=direct_plate class:no-metadata=columns.is_empty() style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
                                         <input type="checkbox" title="Select all images in folder" prop:checked=move || {
                                             let source = active_source.get();
-                                            let descendants = source.as_ref().map(|source| session.catalog.get().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
+                                            let descendants = source.as_ref().map(|source| session.identity.catalog().get().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
                                             !descendants.is_empty() && descendants.iter().all(|dataset| selected.get().contains(dataset))
                                         } on:change=move |event| {
                                             let checked = event_target_checked(&event);
                                             let source = active_source.get_untracked();
-                                            let descendants = source.as_ref().map(|source| session.catalog.get_untracked().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
+                                            let descendants = source.as_ref().map(|source| session.identity.catalog().get_untracked().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
                                             session.catalog_view.apply(crate::app::services::catalog_view_store::CatalogViewCommand::DescendantsToggled { datasets: descendants, selected: checked });
                                         }/>
                                         <button class="browser-folder-main" on:click=move |_| {
@@ -534,7 +534,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             event.prevent_default();
                             let Some(source_id)=active_source.get_untracked() else {return};
                             let selected=selected.get_untracked();
-                            let datasets=session.catalog.get_untracked().entries.into_iter().filter(|entry|entry.source_id==source_id&&selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))&&entry.overlay_of.is_none()).map(|entry|entry.name).collect::<Vec<_>>();
+                            let datasets=session.identity.catalog().get_untracked().entries.into_iter().filter(|entry|entry.source_id==source_id&&selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))&&entry.overlay_of.is_none()).map(|entry|entry.name).collect::<Vec<_>>();
                             if datasets.is_empty(){return;}
                             let destination=move_destination.get_untracked().split('/').filter(|part|!part.is_empty()).map(str::to_owned).collect();
                             request_controller.dispatch(CatalogRequestCommand::MoveDatasets {
@@ -543,7 +543,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                 destination,
                             });
                         }>
-                        <header><h3>{move||{let source=active_source.get();let selected=selected.get();let count=session.catalog.get().entries.iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>
+                        <header><h3>{move||{let source=active_source.get();let selected=selected.get();let count=session.identity.catalog().get().entries.iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>
                         <label>"Destination folder"<select prop:value=move||move_destination.get() on:change=move|event|move_destination.set(event_target_value(&event))>
                             <option value="">"/ (source root)"</option>
                             {move||catalog_directories.get().into_iter().map(|path|{let value=path.join("/");view!{<option value=value.clone()>{value.clone()}</option>}}).collect_view()}

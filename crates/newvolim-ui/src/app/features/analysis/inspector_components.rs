@@ -115,7 +115,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
     let label_summaries = image.label_summaries();
     let label_preferences = image.label_preferences();
     let authority = crate::dataset_workspace::DatasetAuthority {
-        origin: session.origin.get_untracked(),
+        origin: session.identity.origin().get_untracked(),
         source_id: descriptor.source_id.clone(),
         dataset_id: newvolim_protocol::CanonicalDatasetId::new(descriptor.dataset_id.clone())
             .expect("descriptor dataset id is canonical"),
@@ -161,7 +161,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                     tab_generation: std::num::NonZeroU64::new(pane_generation.max(1))
                         .expect("analysis pane generation is nonzero"),
                 },
-                origin: session.origin.get_untracked(),
+                origin: session.identity.origin().get_untracked(),
                 dataset: dataset_route.clone(),
                 canonical_dataset_id: newvolim_protocol::CanonicalDatasetId::new(
                     descriptor.dataset_id.clone(),
@@ -324,8 +324,8 @@ pub(super) fn source_object_pane() -> impl IntoView {
     on_cleanup(move || inspector.dispatch(AnalysisInspectorCommand::Retire));
     Effect::new(move |_| {
         let _ = session.analysis.selected_object.get();
-        let _ = session.origin.get();
-        let _ = session.catalog.get();
+        let _ = session.identity.origin().get();
+        let _ = session.identity.catalog().get();
         inspector.dispatch(AnalysisInspectorCommand::Synchronize);
     });
 
@@ -524,7 +524,7 @@ pub(super) fn source_object_pane() -> impl IntoView {
                             <div><For each=move || { session.analysis.selected_objects.get().into_iter().take(24).collect::<Vec<_>>() } key=|point| point.object.clone() children=move |point| {
                                 let object = point.object.clone();
                                 let label = format!("{} · {}", object.dataset_id.0, object.object_id);
-                                let url = collection_object_crop_url(&session.origin.get_untracked(), &gallery_collection_id.get_value(), collection_created_at_ms, &object, &point.source_revision, 256, [0.0, 1.0], false);
+                                let url = collection_object_crop_url(&session.identity.origin().get_untracked(), &gallery_collection_id.get_value(), collection_created_at_ms, &object, &point.source_revision, 256, [0.0, 1.0], false);
                                 view! { <button title=label on:click=move |_| session.analysis_actions.select_analysis_point(point.clone(), false)><img src=url alt="Selected object crop"/></button> }
                             }/></div>
                         </div>

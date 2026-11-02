@@ -154,12 +154,12 @@ impl AnalysisInspectorController {
             self.fitted_object.set_value(None);
             return;
         };
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let request_key = match analysis_image_request_key(
             origin,
             self.session.request_authority().connection_generation(),
             &point.object,
-            &self.session.catalog.get_untracked(),
+            &self.session.identity.catalog().get_untracked(),
         ) {
             Ok(key) => key,
             Err(message) => {

@@ -118,7 +118,7 @@ pub(super) fn MovieControls(#[prop(optional)] initially_expanded: bool) -> impl 
                     let duration=project.duration_seconds;
                     let movie_id=project.id.clone();
                     let movie_revision=project.revision;
-                    let movie_origin=session.origin.get_untracked();
+                    let movie_origin=session.identity.origin().get_untracked();
                     let movie_dataset=project.dataset_id.clone();
                     let overlays=project.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();
                     view!{

@@ -246,7 +246,7 @@ pub(super) fn AnnotationControls() -> impl IntoView {
                 <button class="plain-button" on:click=move |_| session.annotation_action("renest".into())>"Renest"</button>
                 <a class="plain-button" href=move || {
                     let (Some(dataset), Some(layer)) = (session.annotation_dataset_id(), session.editor_target(false).layer) else { return "#".into() };
-                    format!("{}/geojson", annotation_layer_url(&session.origin.get(), &dataset, layer))
+                    format!("{}/geojson", annotation_layer_url(&session.identity.origin().get(), &dataset, layer))
                 } download="annotations.geojson">"Export GeoJSON"</a>
             </div>
             <button class="plain-button" title="Save physical bounding boxes in an ngio CSV ROI table. Non-box shapes are flattened and counted in the status line."

@@ -18,7 +18,7 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.identity.dataset().get_untracked() else {
             return;
         };
         let schema = self.resources.segmentation().label_schema().get_untracked();
@@ -79,7 +79,7 @@ impl Session {
             split_seed: 0,
             selection_query: Some("all accepted named SAM results in the current schema".into()),
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         self.set_ui_status("Creating immutable training set…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -253,7 +253,7 @@ impl Session {
 
     pub(in crate::app) fn create_sam_work_area(self, plane: Plane, points: [[f64; 2]; 2]) {
         let (Some(dataset), Some(shape)) = (
-            self.dataset.get_untracked(),
+            self.identity.dataset().get_untracked(),
             self.resources.workspace().voxel_shape.get_untracked(),
         ) else {
             return;
@@ -315,7 +315,7 @@ impl Session {
                     .get_untracked(),
             ),
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         self.resources.segmentation().apply(
             crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(true),
         );
@@ -366,7 +366,7 @@ impl Session {
 
     pub(in crate::app) fn delete_sam_work_area_by_id(self, id: String) {
         let (Some(dataset), Some(area)) = (
-            self.dataset.get_untracked(),
+            self.identity.dataset().get_untracked(),
             self.resources
                 .segmentation()
                 .work_areas()
@@ -411,7 +411,7 @@ impl Session {
         }
         self.shell
             .status(format!("Deleting SAM work area ‘{}’…", area.name));
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let request_identity = self.workspace_requests.identity();
         let annotations = self.resources.annotations();
         let segmentation = self.resources.segmentation();
@@ -665,7 +665,7 @@ impl Session {
         };
         let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(area)) = (
-            self.dataset.get_untracked(),
+            self.identity.dataset().get_untracked(),
             segmentation.work_area().get_untracked(),
         ) else {
             return;
@@ -690,7 +690,7 @@ impl Session {
             label_schema: Some(segmentation.label_schema().get_untracked()),
             active_class_id: Some(segmentation.active_class_id().get_untracked()),
         };
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = crate::transport::core::route_target::<

@@ -20,7 +20,7 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
     Effect::new(move |_| {
         let is_open = open.get();
         let _ = session.resources.workspace().layers.get();
-        let _ = session.origin.get();
+        let _ = session.identity.origin().get();
         controller.dispatch(InstanceManifestCommand::DisclosureChanged(is_open));
     });
     view! { <details on:toggle=move |e:web_sys::Event| {open.set(e.target().and_then(|t|t.dyn_into::<web_sys::Element>().ok()).is_some_and(|e|e.has_attribute("open")));}>

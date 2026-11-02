@@ -97,7 +97,7 @@ impl MetadataController {
         self.snapshot.set(None);
         self.error.set(None);
         self.saved_revision.set(0);
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let ticket = match self
             .requests
@@ -134,7 +134,7 @@ impl MetadataController {
 
     fn replace(self, dataset: String, request: ReplaceImageMetadataRequest) {
         self.error.set(None);
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let ticket = match self
             .requests
@@ -181,7 +181,7 @@ impl MetadataController {
     fn bulk_patch(self, request: BulkImageMetadataPatchRequest) {
         self.bulk_busy.set(true);
         self.bulk_result.set(None);
-        let origin = self.session.origin.get_untracked();
+        let origin = self.session.identity.origin().get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let ticket = match self.requests.issue(MetadataRequestKey::BulkPatch) {
             Ok(ticket) => ticket,

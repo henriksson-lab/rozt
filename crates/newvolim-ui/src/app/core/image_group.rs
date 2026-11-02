@@ -20,8 +20,8 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
     let loading = StoredValue::new(false);
     let attempted = StoredValue::new(HashSet::<String>::new());
     Effect::new(move |_| {
-        let dataset = session.dataset.get();
-        let origin = session.origin.get();
+        let dataset = session.identity.dataset().get();
+        let origin = session.identity.origin().get();
         let ticket = generation.get_value().wrapping_add(1);
         generation.set_value(ticket);
         loading.set_value(false);
@@ -56,7 +56,7 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
     // Wait for the primary image descriptor. Loading companions before it arrives would let an
     // older one-layer descriptor overwrite their channel controls.
     Effect::new(move |_| {
-        let dataset = session.dataset.get();
+        let dataset = session.identity.dataset().get();
         let layers = session.resources.workspace().layers.get();
         let peers = images.get();
         let Some(dataset) = dataset else { return };

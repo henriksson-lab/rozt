@@ -1,5 +1,5 @@
 //! Dataset/session lifecycle service operations.
-use super::Session;
+use super::{Session, SessionIdentityCommand};
 use crate::app::core::catalog_persistence::{
     save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
 };
@@ -10,7 +10,6 @@ use crate::app::services::http_client::{delete_route, post_route};
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::job_store::JobStore;
 use crate::app::services::plate_store::PlateDomainStore;
-use crate::catalog::CatalogStore;
 use crate::dataset_workspace::{DatasetAuthority, DatasetCommand};
 use crate::lifecycle::ResourcePhase;
 use crate::navigation::VoxelFocus;
@@ -42,7 +41,7 @@ impl Session {
     }
 
     pub(in crate::app) fn open_from_image_view(self, view: PendingImageView) {
-        let available = self.catalog.with_untracked(|catalog| {
+        let available = self.identity.catalog().with_untracked(|catalog| {
             catalog.record(&view.dataset).is_some_and(|record| {
                 DatasetAuthority::from_record(view.authority.origin.clone(), record)
                     == view.authority
@@ -79,7 +78,7 @@ impl Session {
         let Some(view) = self.pending_image_view.get_value() else {
             return;
         };
-        if self.dataset_key.get_untracked().as_ref() != Some(&view.dataset) {
+        if self.identity.dataset_key().get_untracked().as_ref() != Some(&view.dataset) {
             return;
         }
         if !self
@@ -226,9 +225,10 @@ impl Session {
 
     pub(in crate::app) fn new() -> Self {
         let analysis = AnalysisDomainStore::new();
-        let origin = RwSignal::new(String::new());
-        let dataset = RwSignal::new(None);
-        let catalog = RwSignal::new(CatalogStore::default());
+        let identity = super::identity_store::SessionIdentityStore::new(saved_open_datasets());
+        let origin = identity.origin_signal();
+        let dataset = identity.dataset_signal();
+        let catalog = identity.catalog_signal();
         let requests = super::requests::SessionRequestAuthority::new();
         let resources = super::resources::SessionResources::new();
         let workspace_requests =
@@ -332,17 +332,10 @@ impl Session {
             )))]
             tracking_capability: super::capabilities::TrackingCapability,
             analysis,
-            origin,
-            dataset_locators: RwSignal::new(Vec::new()),
-            catalog,
+            identity,
             catalog_view: CatalogViewStore::new(),
-            dataset,
-            dataset_key: RwSignal::new(None),
-            open_datasets: RwSignal::new(saved_open_datasets()),
             resources,
             route,
-            auth_session: RwSignal::new(None),
-            auth_checked: RwSignal::new(false),
             requests,
             workspace_requests,
             gates,
@@ -421,13 +414,14 @@ impl Session {
     }
 
     fn begin_auth_request(self) -> (String, u64, u64) {
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let (connection, request) = self.requests.begin_auth();
         (origin, connection, request)
     }
 
     fn accepts_auth_request(self, origin: &str, connection: u64, request: u64) -> bool {
-        self.origin.get_untracked() == origin && self.requests.accepts_auth(connection, request)
+        self.identity.origin().get_untracked() == origin
+            && self.requests.accepts_auth(connection, request)
     }
 
     pub(in crate::app) fn login(self, username: String, password: String) {
@@ -448,7 +442,8 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
-                    self.auth_session.set(Some(auth));
+                    self.identity
+                        .dispatch(SessionIdentityCommand::AuthenticationResolved(auth));
                     self.connect();
                 }
                 Err(message)
@@ -479,7 +474,8 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
-                    self.auth_session.set(Some(auth));
+                    self.identity
+                        .dispatch(SessionIdentityCommand::AuthenticationResolved(auth));
                     self.connect();
                 }
                 Err(message)
@@ -495,7 +491,10 @@ impl Session {
     /// The signed-in account may view but not change data or run jobs; the server refuses
     /// those operations anyway, this only disables their controls.
     pub(crate) fn readonly(self) -> bool {
-        self.auth_session.get().is_some_and(|auth| auth.readonly)
+        self.identity
+            .auth_session()
+            .get()
+            .is_some_and(|auth| auth.readonly)
     }
 
     pub(in crate::app) fn logout(self) {
@@ -520,10 +519,11 @@ impl Session {
                 Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
                     self.close_inner(true);
                     self.resources.clear_tabs();
-                    self.open_datasets.set(Vec::new());
                     save_open_datasets(&[]);
-                    self.auth_session.set(Some(auth));
-                    self.dataset_locators.set(Vec::new());
+                    self.identity
+                        .dispatch(SessionIdentityCommand::WorkspaceCleared);
+                    self.identity
+                        .dispatch(SessionIdentityCommand::AuthenticationResolved(auth));
                     self.analysis.apply(
                         crate::app::services::analysis_store::AnalysisCommand::CollectionsLoaded(
                             Vec::new(),
@@ -544,7 +544,6 @@ impl Session {
                             None,
                         ),
                     );
-                    self.catalog.update(CatalogStore::clear);
                     self.route
                         .apply(crate::app::core::route_store::RouteCommand::PageOpened(
                             WorkspacePage::Datasets,
@@ -566,22 +565,24 @@ impl Session {
             .iter()
             .map(|entry| entry.name.clone())
             .collect::<Vec<_>>();
-        self.catalog.update(|catalog| catalog.apply_list(list));
+        self.identity
+            .dispatch(SessionIdentityCommand::CatalogLoaded(list));
         let available = self
-            .catalog
+            .identity
+            .catalog()
             .get_untracked()
             .entries
             .iter()
             .map(crate::catalog::CatalogDatasetKey::from_entry)
             .collect::<HashSet<_>>();
-        let origin = self.origin.get_untracked();
-        let active_catalog_key = self.dataset_key.get_untracked();
+        let origin = self.identity.origin().get_untracked();
+        let active_catalog_key = self.identity.dataset_key().get_untracked();
         let owners = self.resources.catalog_tabs(&origin);
         let mut retain_unavailable = HashSet::new();
         let mut active_recovered = false;
         for owner in owners {
             let key = owner.key.clone();
-            let replacement = self.catalog.with_untracked(|catalog| {
+            let replacement = self.identity.catalog().with_untracked(|catalog| {
                 catalog
                     .record(&key)
                     .map(|record| DatasetAuthority::from_record(origin.clone(), record))
@@ -615,25 +616,35 @@ impl Session {
                 self.resources.close_catalog(&origin, &key);
             }
         }
-        self.open_datasets.update(|open| {
-            open.retain(|key| available.contains(key) || retain_unavailable.contains(key))
-        });
-        self.dataset_locators.set(dataset_names);
+        let mut open_datasets = self.identity.open_datasets().get_untracked();
+        open_datasets.retain(|key| available.contains(key) || retain_unavailable.contains(key));
+        self.identity
+            .dispatch(SessionIdentityCommand::OpenDatasetsChanged(open_datasets));
+        self.identity
+            .dispatch(SessionIdentityCommand::DatasetLocatorsChanged(
+                dataset_names,
+            ));
         self.catalog_view
             .apply(CatalogViewCommand::ExpandedPathsReconciled(
-                self.catalog.get_untracked().available_folder_paths(),
+                self.identity
+                    .catalog()
+                    .get_untracked()
+                    .available_folder_paths(),
             ));
         let mut active_removed = false;
         let mut active_replaced = false;
-        if let Some(active_key) = self.dataset_key.get_untracked() {
+        if let Some(active_key) = self.identity.dataset_key().get_untracked() {
             let replacement = self
-                .catalog
+                .identity
+                .catalog()
                 .with_untracked(|catalog| catalog.record(&active_key).cloned());
             let route_name = self
-                .catalog
+                .identity
+                .catalog()
                 .with_untracked(|catalog| catalog.route_name(&active_key));
             if let Some(route_name) = route_name {
-                self.dataset.set(Some(route_name));
+                self.identity
+                    .dispatch(SessionIdentityCommand::ActiveRouteChanged(route_name));
             }
             let current_owner = self.resources.catalog_tab(&origin, &active_key);
             if let Some(authority) = replacement.as_ref().and_then(|record| {
@@ -648,20 +659,21 @@ impl Session {
                 }
             } else if replacement.is_none() && !retain_unavailable.contains(&active_key) {
                 active_removed = true;
-                self.dataset.set(None);
-                self.dataset_key.set(None);
+                self.identity
+                    .dispatch(SessionIdentityCommand::ActiveDatasetCleared);
             }
         }
-        save_open_datasets(&self.open_datasets.get_untracked());
+        save_open_datasets(&self.identity.open_datasets().get_untracked());
         if active_replaced {
-            let route_name = self.dataset.get_untracked().unwrap_or_default();
+            let route_name = self.identity.dataset().get_untracked().unwrap_or_default();
             self.bootstrap_active_dataset(route_name, false);
         } else if active_recovered {
-            let route_name = self.dataset.get_untracked().unwrap_or_default();
+            let route_name = self.identity.dataset().get_untracked().unwrap_or_default();
             self.bootstrap_active_dataset(route_name, true);
         } else if active_removed {
             if let Some(next) = self
-                .open_datasets
+                .identity
+                .open_datasets()
                 .get_untracked()
                 .iter()
                 .rev()
@@ -681,7 +693,7 @@ impl Session {
     }
 
     pub(in crate::app) fn refresh_catalog_metadata(self) {
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let connection = self.request_authority().connection_generation();
         let request_generation = self.begin_catalog_refresh_request();
         self.shell.status("Refreshing image metadata…");
@@ -749,8 +761,8 @@ impl Session {
             ),
         );
         let mask_session = self.resources.segmentation().mask_session().get_untracked();
-        let mask_dataset = self.dataset.get_untracked();
-        let mask_origin = self.origin.get_untracked();
+        let mask_dataset = self.identity.dataset().get_untracked();
+        let mask_origin = self.identity.origin().get_untracked();
         let delete_mask_session = self
             .resources
             .segmentation()
@@ -787,8 +799,8 @@ impl Session {
                 });
             }
         }
-        self.dataset.set(None);
-        self.dataset_key.set(None);
+        self.identity
+            .dispatch(SessionIdentityCommand::ActiveDatasetCleared);
         self.job_store.presentation().clear_label_preview();
         self.resources
             .runtime()

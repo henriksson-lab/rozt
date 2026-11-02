@@ -11,6 +11,7 @@ mod capabilities;
 pub(in crate::app) mod catalog_controller;
 mod feature_manifest_controller;
 mod gating;
+mod identity_store;
 mod instance_annotations;
 pub(in crate::app) mod instance_overlays;
 mod job_controller;
@@ -89,7 +90,6 @@ use crate::app::services::{
     render_store::{RenderCommand, RenderStore, VolumeInteractionProfile, VolumeRequestStart},
     segmentation_store::{SegmentationCommand, SegmentationDomainStore},
 };
-use crate::catalog::CatalogStore;
 use crate::dataset_workspace::DatasetCommand;
 use crate::navigation::{VoxelFocus, VoxelIndex};
 use crate::plane_mapping::{drag_orientation, normalized_focus_xyz, roll_orientation};
@@ -101,11 +101,12 @@ use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use capabilities::{AnalysisActions, PlateActions, SamCapability, TrackingCapability};
+use identity_store::{SessionIdentityCommand, SessionIdentityStore};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
-    AuthSession, BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene,
-    BuildPyramidJob, ChannelEdit, ChannelStateInput, FrameSocketBinaryCommand,
+    BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene, BuildPyramidJob,
+    ChannelEdit, ChannelStateInput, FrameSocketBinaryCommand,
     ImageInstanceAddRequest, ImageInstanceOrderEdit, JobLifecycleState, JobOutputTarget,
     TimeSelectionPolicy, VolumeScene,
 };
@@ -131,25 +132,15 @@ pub(in crate::app) struct Session {
     /// Active-tab scientific state is owned by domain stores. Components address these owners
     /// directly; the composition root does not mirror their projections as compatibility fields.
     pub(in crate::app) analysis: AnalysisDomainStore,
-    pub(in crate::app) origin: RwSignal<String>,
-    /// Legacy route locators offered to job forms. They are never used as catalogue identity.
-    pub(in crate::app) dataset_locators: RwSignal<Vec<String>>,
-    /// Authoritative catalog ownership and tree expansion state. DOM components consume pure
-    /// projections rather than independently rebuilding directory and overlay relationships.
-    pub(in crate::app) catalog: RwSignal<CatalogStore>,
+    /// Connection, catalogue, authentication, and active-dataset identity have one transition
+    /// owner. Presentation receives only read projections through this handle.
+    pub(in crate::app) identity: SessionIdentityStore,
     /// Catalog-page state survives route changes and consumes the same authoritative catalog.
     pub(in crate::app) catalog_view: CatalogViewStore,
-    /// Current route locator, retained for canonical browser URL construction only.
-    pub(in crate::app) dataset: RwSignal<Option<String>>,
-    /// Stable catalogue identity for the current route and all open tabs.
-    pub(in crate::app) dataset_key: RwSignal<Option<crate::catalog::CatalogDatasetKey>>,
-    pub(in crate::app) open_datasets: RwSignal<Vec<crate::catalog::CatalogDatasetKey>>,
     /// Live per-tab owners. The legacy snapshot store remains only while domain call sites are
     /// migrated; new request scopes are always attached to these owners.
     pub(in crate::app) resources: SessionResources,
     pub(in crate::app) route: RouteStore,
-    pub(in crate::app) auth_session: RwSignal<Option<AuthSession>>,
-    pub(in crate::app) auth_checked: RwSignal<bool>,
     /// Monotonic connection/auth/catalog epochs. Features receive this narrow authority instead
     /// of raw generation signal writers.
     requests: SessionRequestAuthority,
@@ -217,7 +208,8 @@ impl Session {
         self.dispatch_ui(SessionShellCommand::LayoutChanged);
     }
     pub(in crate::app) fn accepts_connection(self, generation: u64, origin: &str) -> bool {
-        self.requests.accepts_connection(generation) && self.origin.get_untracked() == origin
+        self.requests.accepts_connection(generation)
+            && self.identity.origin().get_untracked() == origin
     }
 
     pub(in crate::app) fn confirm_discard_all_dirty(self, message: &str) -> bool {
@@ -238,7 +230,7 @@ impl Session {
             Ok(origin) => origin,
             Err(message) => return self.fail(message.to_string()),
         };
-        let previous_origin = self.origin.get_untracked();
+        let previous_origin = self.identity.origin().get_untracked();
         let authority_changed = !previous_origin.is_empty() && previous_origin != origin;
         if authority_changed {
             if !self.confirm_discard_all_dirty(
@@ -249,9 +241,9 @@ impl Session {
             self.close_inner(true);
             self.resources.clear_tabs();
             self.pending_image_view.set_value(None);
-            self.open_datasets.set(Vec::new());
             self.resources.render().reset_authority();
-            self.auth_session.set(None);
+            self.identity
+                .dispatch(SessionIdentityCommand::AuthorityCleared);
             self.resources
                 .segmentation()
                 .apply(SegmentationCommand::ModelsLoaded(Vec::new()));
@@ -266,9 +258,11 @@ impl Session {
         // replacement connection.
         self.resources.rotate_connection_epoch();
         self.analysis.retire_requests();
-        self.origin.set(origin.clone());
+        self.identity
+            .dispatch(SessionIdentityCommand::ConnectionChanged(origin.clone()));
         self.shell.clear_error();
-        self.auth_checked.set(false);
+        self.identity
+            .dispatch(SessionIdentityCommand::AuthenticationStarted);
         self.shell.status(format!("Connecting to {origin}…"));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -283,7 +277,8 @@ impl Session {
                 Ok(auth) if self.accepts_connection(connection_generation, &origin) => auth,
                 Ok(_) => return,
                 Err(message) if self.accepts_connection(connection_generation, &origin) => {
-                    self.auth_checked.set(true);
+                    self.identity
+                        .dispatch(SessionIdentityCommand::AuthenticationChecked);
                     return self.fail(message.to_string());
                 }
                 Err(_) => return,
@@ -291,8 +286,8 @@ impl Session {
             crate::transport::render::install_view_scope(&auth.view_session);
             crate::transport::render::install_render_client(auth.render_client);
             self.resources.install_render_client(auth.render_client);
-            self.auth_session.set(Some(auth.clone()));
-            self.auth_checked.set(true);
+            self.identity
+                .dispatch(SessionIdentityCommand::AuthenticationResolved(auth.clone()));
             if auth.required && !auth.authenticated {
                 self.shell.status("Login required");
                 return;
@@ -380,9 +375,10 @@ impl Session {
                             Ok(shared)
                                 if self.accepts_connection(connection_generation, &origin) =>
                             {
-                                let dataset_key = self.catalog.with_untracked(|catalog| {
-                                    catalog.key_for_route(&shared.dataset_id)
-                                });
+                                let dataset_key =
+                                    self.identity.catalog().with_untracked(|catalog| {
+                                        catalog.key_for_route(&shared.dataset_id)
+                                    });
                                 if let Some(dataset_key) = dataset_key {
                                     self.resources
                                         .presentation()
@@ -405,7 +401,8 @@ impl Session {
                     } else {
                         let valid_route = if wanted_route.page == WorkspacePage::Dataset
                             && !wanted_route.dataset.as_ref().is_some_and(|name| {
-                                self.catalog
+                                self.identity
+                                    .catalog()
                                     .with_untracked(|catalog| catalog.key_for_route(name).is_some())
                             }) {
                             WorkspaceRoute::default()
@@ -425,7 +422,7 @@ impl Session {
     }
 
     pub fn rescan_datasets(self, full: bool) {
-        let origin = self.origin.get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let connection_generation = self.request_authority().connection_generation();
         let request_generation = self.begin_catalog_refresh_request();
         self.shell.status(if full {
@@ -524,7 +521,7 @@ impl Session {
     }
 
     pub fn open(self, name: String) {
-        let resolved = self.catalog.with_untracked(|catalog| {
+        let resolved = self.identity.catalog().with_untracked(|catalog| {
             let key = catalog.key_for_route(&name)?;
             let record = catalog.record(&key)?.clone();
             let route_name = catalog.route_name(&key)?;
@@ -537,7 +534,7 @@ impl Session {
             return;
         };
         let route_token = dataset_key.route_token();
-        if self.dataset_key.get_untracked().as_ref() == Some(&dataset_key) {
+        if self.identity.dataset_key().get_untracked().as_ref() == Some(&dataset_key) {
             let remount = self.route.page.get_untracked() != WorkspacePage::Dataset;
             self.route
                 .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
@@ -558,23 +555,27 @@ impl Session {
         if !self.close_preserving_tab() {
             return;
         }
-        self.open_datasets.update(|datasets| {
-            if !datasets.contains(&dataset_key) {
-                datasets.push(dataset_key.clone());
-            }
-        });
-        save_open_datasets(&self.open_datasets.get_untracked());
+        let mut open_datasets = self.identity.open_datasets().get_untracked();
+        if !open_datasets.contains(&dataset_key) {
+            open_datasets.push(dataset_key.clone());
+        }
+        self.identity
+            .dispatch(SessionIdentityCommand::OpenDatasetsChanged(open_datasets));
+        save_open_datasets(&self.identity.open_datasets().get_untracked());
         self.route
             .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
         let authority = crate::dataset_workspace::DatasetAuthority::from_record(
-            self.origin.get_untracked(),
+            self.identity.origin().get_untracked(),
             &record,
         );
         if !self.activate_dataset_authority(authority) {
             return;
         }
-        self.dataset.set(Some(route_name.clone()));
-        self.dataset_key.set(Some(dataset_key));
+        self.identity
+            .dispatch(SessionIdentityCommand::ActiveDatasetChanged {
+                route_name: route_name.clone(),
+                key: dataset_key,
+            });
         let had_cached = self
             .resources
             .workspace()
@@ -698,12 +699,12 @@ impl Session {
     }
 
     pub fn close_tab(self, key: crate::catalog::CatalogDatasetKey) {
-        let active = self.dataset_key.get_untracked().as_ref() == Some(&key);
+        let active = self.identity.dataset_key().get_untracked().as_ref() == Some(&key);
         if active && !self.close() {
             return;
         }
         if !active {
-            let origin = self.origin.get_untracked();
+            let origin = self.identity.origin().get_untracked();
             let dirty = self
                 .resources
                 .catalog_tab(&origin, &key)
@@ -717,13 +718,22 @@ impl Session {
             }
             self.resources.close_catalog(&origin, &key);
         }
-        self.open_datasets
-            .update(|datasets| datasets.retain(|dataset| dataset != &key));
-        save_open_datasets(&self.open_datasets.get_untracked());
+        let mut open_datasets = self.identity.open_datasets().get_untracked();
+        open_datasets.retain(|dataset| dataset != &key);
+        self.identity
+            .dispatch(SessionIdentityCommand::OpenDatasetsChanged(open_datasets));
+        save_open_datasets(&self.identity.open_datasets().get_untracked());
         if active {
-            if let Some(next) = self.open_datasets.get_untracked().last().cloned() {
+            if let Some(next) = self
+                .identity
+                .open_datasets()
+                .get_untracked()
+                .last()
+                .cloned()
+            {
                 let route = self
-                    .catalog
+                    .identity
+                    .catalog()
                     .with_untracked(|catalog| catalog.record(&next).map(|_| next.route_token()));
                 if let Some(route) = route {
                     self.open(route);
@@ -756,7 +766,7 @@ impl Session {
 
     /// Reopen the current dataset from scratch: layers, pyramid shapes, tiles and both views.
     pub fn reload_dataset(self) {
-        let Some(name) = self.dataset.get_untracked() else {
+        let Some(name) = self.identity.dataset().get_untracked() else {
             return;
         };
         if self.close() {
@@ -905,7 +915,7 @@ impl Session {
         {
             return;
         }
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.identity.dataset().get_untracked() else {
             return;
         };
         if !self

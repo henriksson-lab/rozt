@@ -321,7 +321,7 @@ pub(in crate::app) fn BulkMetadataEditor(
                         let key = row.get().key.trim().to_owned();
                         if key.is_empty() { return "Choose a key to inspect the selection.".to_owned(); }
                         let selection = selected.get();
-                        let entries = session.catalog.get().entries;
+                        let entries = session.identity.catalog().get().entries;
                         let targets = entries.iter().filter(|entry| selection.contains(&entry.name)).collect::<Vec<_>>();
                         let present = targets.iter().filter(|entry| entry.metadata.as_ref().is_some_and(|metadata| metadata.properties.contains_key(&key))).count();
                         let unavailable = targets.iter().filter(|entry| entry.metadata.as_ref().is_none_or(|metadata| !metadata.writable || metadata.error.is_some())).count();
@@ -339,7 +339,7 @@ pub(in crate::app) fn BulkMetadataEditor(
                             };
                             let operation = match operation { Ok(operation) => operation, Err(error) => { message.set(Some(error.to_string())); return; } };
                             let ids = selected.get_untracked().into_iter().collect::<Vec<_>>();
-                            let entries = session.catalog.get_untracked().entries;
+                            let entries = session.identity.catalog().get_untracked().entries;
                             let affected = entries.iter().filter(|entry| ids.contains(&entry.name)).filter(|entry| {
                                 let existing = entry.metadata.as_ref().and_then(|metadata| metadata.properties.get(draft.key.trim()));
                                 match &operation {
