@@ -37,9 +37,7 @@ while IFS= read -r -d '' directory; do
         crates/newvolim-portable/src/routes/tests/render_invariants | \
         crates/newvolim-render/src/annotations | \
         crates/newvolim-render/src/planner | \
-        crates/newvolim-render/src/registry | \
-        crates/newvolim-scene/src/trace_graph | \
-        crates/newvolim-ui/src/app/view/raw_plane_components)
+        crates/newvolim-render/src/registry)
             ;;
         *)
             printf '%s: unowned one-child directory; flatten it or add a documented owner exception\n' \
