@@ -247,11 +247,12 @@ mod tests {
             include_str!("app/services/job_store.rs"),
         ] {
             let facts = RustFacts::parse(source);
-            let closure_payload = ["Box<dyn ", "Fn", "Once"].concat();
-            assert!(
-                !source.contains(&closure_payload),
-                "domain command carried an arbitrary mutation closure"
-            );
+            for closure_trait in ["Fn", "FnMut", "FnOnce"] {
+                assert!(
+                    !facts.contains_type(closure_trait),
+                    "domain command carried an arbitrary {closure_trait} mutation closure"
+                );
+            }
             for writable in ["RwSignal", "StoredValue"] {
                 assert!(
                     !facts.has_exported_field_type(writable),
@@ -260,16 +261,16 @@ mod tests {
             }
         }
 
-        let segmentation = include_str!("app/services/segmentation_store.rs");
-        let closure_payload = ["Box<dyn ", "Fn", "Once"].concat();
-        assert!(
-            !segmentation.contains(&closure_payload),
-            "SegmentationCommand must not carry arbitrary mutation closures"
-        );
-        for prefix in ["Replace", "Edit"] {
-            let field_shaped_command = ["SegmentationCommand::", prefix].concat();
+        let segmentation = RustFacts::parse(include_str!("app/services/segmentation_store.rs"));
+        for closure_trait in ["Fn", "FnMut", "FnOnce"] {
             assert!(
-                !segmentation.contains(&field_shaped_command),
+                !segmentation.contains_type(closure_trait),
+                "SegmentationCommand must not carry arbitrary {closure_trait} mutation closures"
+            );
+        }
+        for prefix in ["Replace", "Edit"] {
+            assert!(
+                !segmentation.enum_has_variant_prefix("SegmentationCommand", prefix),
                 "SegmentationCommand reintroduced field-shaped {prefix} commands"
             );
         }
@@ -283,44 +284,37 @@ mod tests {
         rust_sources_below(&app.join("features"), &mut sources);
 
         for source in &sources {
-            let imports_parent_facade = source.lines().any(|line| {
-                let line = line.trim();
-                let Some(path) = line.strip_prefix("use crate::app::") else {
-                    return false;
-                };
-                path == "*;"
-                    || path.starts_with('{')
-                    || (!path.contains("::") && path.ends_with(';'))
-            });
+            let facts = RustFacts::parse(source);
             assert!(
-                !source.contains("use super::*") && !imports_parent_facade,
+                !facts.imports_module_facade(&["super"])
+                    && !facts.imports_module_facade(&["crate", "app"]),
                 "production UI module imported the crate::app parent facade instead of its inward owner"
             );
-            for writer in [
-                "session.origin_entry.set(",
-                "session.layout_tick.update(",
-                "session.status.set(",
-                "session.error.set(",
-                "session.notice.set(",
-                "session.panel_open.update(",
-                "session.busy.set(",
-                "self.origin_entry.set(",
-                "self.layout_tick.update(",
-                "self.layout_tick.set(",
-                "self.status.set(",
-                "self.status.update(",
-                "self.error.set(",
-                "self.error.update(",
-                "self.notice.set(",
-                "self.notice.update(",
-                "self.panel_open.update(",
-                "self.panel_open.set(",
-                "self.busy.set(",
-                "self.busy.update(",
+            for (owner, field, method) in [
+                ("session", "origin_entry", "set"),
+                ("session", "layout_tick", "update"),
+                ("session", "status", "set"),
+                ("session", "error", "set"),
+                ("session", "notice", "set"),
+                ("session", "panel_open", "update"),
+                ("session", "busy", "set"),
+                ("self", "origin_entry", "set"),
+                ("self", "layout_tick", "update"),
+                ("self", "layout_tick", "set"),
+                ("self", "status", "set"),
+                ("self", "status", "update"),
+                ("self", "error", "set"),
+                ("self", "error", "update"),
+                ("self", "notice", "set"),
+                ("self", "notice", "update"),
+                ("self", "panel_open", "update"),
+                ("self", "panel_open", "set"),
+                ("self", "busy", "set"),
+                ("self", "busy", "update"),
             ] {
                 assert!(
-                    !source.contains(writer),
-                    "view or feature bypassed SessionUiCommand with {writer}"
+                    !facts.has_receiver_method_call(&[owner, field], method),
+                    "view or feature bypassed SessionUiCommand with {owner}.{field}.{method}"
                 );
             }
         }
@@ -334,7 +328,7 @@ mod tests {
 
         assert!(sources
             .iter()
-            .all(|source| !source.contains("use crate::app::{")));
+            .all(|source| { !RustFacts::parse(source).imports_module_facade(&["crate", "app"]) }));
     }
 
     #[test]
@@ -370,20 +364,28 @@ mod tests {
 
     #[test]
     fn catalogue_request_epoch_is_owned_not_a_public_signal() {
-        let requests = include_str!("app/application/session/requests.rs");
-        assert!(requests.contains("catalog: StoredValue<u64"));
-        assert!(requests.contains("fn begin_catalog"));
-        assert!(!requests.contains("pub catalog:"));
-        let catalog = include_str!("app/view/catalog_components.rs");
-        for bypass in [
-            "catalog_refresh.0",
-            "catalog_refresh.set_value",
-            "catalog_refresh.update_value",
-            "catalog_refresh_generation",
-        ] {
+        let requests = RustFacts::parse(include_str!("app/application/session/requests.rs"));
+        assert!(requests.struct_has_field("SessionRequestAuthority", "catalog"));
+        assert!(requests.struct_field_type_contains(
+            "SessionRequestAuthority",
+            "catalog",
+            "LatestRequestAuthority"
+        ));
+        assert!(!requests.struct_has_public_field("SessionRequestAuthority", "catalog"));
+        assert!(requests.has_impl_method("SessionRequestAuthority", "begin_catalog"));
+        let catalog = RustFacts::parse(include_str!("app/view/catalog_components.rs"));
+        assert!(
+            !catalog.references_identifier("catalog_refresh_generation"),
+            "catalog view bypassed its request authority via catalog_refresh_generation"
+        );
+        assert!(
+            !catalog.references_receiver_path(&["catalog_refresh", "0"]),
+            "catalog view bypassed its request authority via catalog_refresh.0"
+        );
+        for method in ["set_value", "update_value"] {
             assert!(
-                !catalog.contains(bypass),
-                "catalog view bypassed its request authority via {bypass}"
+                !catalog.has_receiver_method_call(&["catalog_refresh"], method),
+                "catalog view bypassed its request authority via catalog_refresh.{method}"
             );
         }
     }

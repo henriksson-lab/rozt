@@ -116,11 +116,12 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       validation and typed submission instead of branches in one component.
 - [x] Further reduce `Session`/lifecycle catch-alls into connection/authentication, activation,
       navigation and feature-effect coordinators while keeping Session as composition root.
-- [ ] Consolidate latest-request admission primitives where semantics match; keep richer resource
+- [x] Consolidate latest-request admission primitives where semantics match; keep richer resource
       lifecycle/render state machines separate.
-- [ ] Replace brittle source-text ownership tests with AST/resolution-based guards, preferably
-      through `rust_refactor`, while retaining behavioral tests.
-- [ ] Split large physical files only after their authority boundaries are established.
+- [x] Replace brittle source-text ownership tests with shared `syn`-based structural guards for
+      types, calls, imports, visibility and exact writer receivers while retaining behavioral tests.
+- [x] Split large physical files only after their authority boundaries are established; enforce a
+      2,000-line UI ceiling and the reviewed physical layout (commits `89fdb6e`, `d784370`).
 
 ## F. Workspace contracts, render extensions and ownership
 
@@ -139,7 +140,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       Base64/data-URL/IPC encoding and extra copies are removed from interactive paths.
 - [x] Split API endpoint contracts by domain and retire unused compatibility tuple/constants only
       after external-consumer evidence.
-- [ ] Clarify scene versus protocol ownership: scientific scene/domain types should not be owned by
+- [x] Clarify scene versus protocol ownership: scientific scene/domain types should not be owned by
       transport merely because both serialize them.
 - [x] Remove the remaining portable route forwarding facade, move WGPU image encoders to the CLI,
       feature-gate unnecessary IO, and physically split `LocalSession` orchestration after semantic

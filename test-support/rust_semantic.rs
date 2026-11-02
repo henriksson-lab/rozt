@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use syn::{
     visit::{self, Visit},
-    ExprCall, ExprMethodCall, File, ImplItem, Item, ItemFn, ItemImpl, ItemStruct, Macro, Path,
-    Type, TypePath, UseTree,
+    Expr, ExprCall, ExprMethodCall, File, ImplItem, Item, ItemFn, ItemImpl, ItemStruct, Macro,
+    Member, Path, Type, TypePath, UseTree,
 };
 
 pub(crate) struct RustFacts {
@@ -121,6 +121,16 @@ impl RustFacts {
             .any(|item| matches!(item, Item::Enum(item) if item.ident == name))
     }
 
+    pub(crate) fn enum_has_variant_prefix(&self, owner: &str, prefix: &str) -> bool {
+        self.file.items.iter().any(|item| match item {
+            Item::Enum(item) if item.ident == owner => item
+                .variants
+                .iter()
+                .any(|variant| variant.ident.to_string().starts_with(prefix)),
+            _ => false,
+        })
+    }
+
     pub(crate) fn has_exported_method_prefix(&self, prefix: &str) -> bool {
         self.file.items.iter().any(|item| match item {
             Item::Impl(item) => item.items.iter().any(|candidate| {
@@ -151,6 +161,38 @@ impl RustFacts {
             Item::Use(item) => use_tree_contains(&item.tree, expected, &mut Vec::new()),
             _ => false,
         })
+    }
+
+    /// Returns whether a `use` imports a module facade itself rather than a more specific child.
+    ///
+    /// This deliberately treats a glob or brace group at the boundary as a facade import. It is
+    /// stricter than `uses_path`, which also matches ordinary imports below the requested path.
+    pub(crate) fn imports_module_facade(&self, expected: &[&str]) -> bool {
+        self.file.items.iter().any(|item| match item {
+            Item::Use(item) => use_tree_imports_facade(&item.tree, expected, &mut Vec::new()),
+            _ => false,
+        })
+    }
+
+    /// Returns whether a method is invoked on an exact field receiver such as
+    /// `session.status.set(...)` or `self.layout_tick.update(...)`.
+    pub(crate) fn has_receiver_method_call(&self, receiver: &[&str], method: &str) -> bool {
+        let mut visitor = ReceiverMethodCallVisitor {
+            receiver,
+            method,
+            found: false,
+        };
+        visitor.visit_file(&self.file);
+        visitor.found
+    }
+
+    pub(crate) fn references_receiver_path(&self, receiver: &[&str]) -> bool {
+        let mut visitor = ReceiverPathVisitor {
+            receiver,
+            found: false,
+        };
+        visitor.visit_file(&self.file);
+        visitor.found
     }
 
     pub(crate) fn references_identifier(&self, name: &str) -> bool {
@@ -258,6 +300,108 @@ fn use_tree_contains(tree: &UseTree, expected: &[&str], prefix: &mut Vec<String>
             .items
             .iter()
             .any(|tree| use_tree_contains(tree, expected, prefix)),
+    }
+}
+
+fn use_tree_imports_facade(tree: &UseTree, expected: &[&str], prefix: &mut Vec<String>) -> bool {
+    match tree {
+        UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            let found = if prefix.len() == expected.len()
+                && prefix
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual == expected)
+            {
+                matches!(path.tree.as_ref(), UseTree::Glob(_) | UseTree::Group(_))
+                    || matches!(path.tree.as_ref(), UseTree::Name(name) if name.ident == "self")
+            } else {
+                use_tree_imports_facade(&path.tree, expected, prefix)
+            };
+            prefix.pop();
+            found
+        }
+        UseTree::Name(name) => {
+            prefix.push(name.ident.to_string());
+            let found = prefix.len() == expected.len()
+                && prefix
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual == expected);
+            prefix.pop();
+            found
+        }
+        UseTree::Rename(rename) => {
+            prefix.push(rename.ident.to_string());
+            let found = prefix.len() == expected.len()
+                && prefix
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual == expected);
+            prefix.pop();
+            found
+        }
+        UseTree::Glob(_) | UseTree::Group(_) => false,
+    }
+}
+
+fn expression_receiver_path(expression: &Expr) -> Option<Vec<String>> {
+    match expression {
+        Expr::Path(path) if path.qself.is_none() => Some(
+            path.path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect(),
+        ),
+        Expr::Field(field) => {
+            let mut path = expression_receiver_path(&field.base)?;
+            path.push(match &field.member {
+                Member::Named(name) => name.to_string(),
+                Member::Unnamed(index) => index.index.to_string(),
+            });
+            Some(path)
+        }
+        Expr::Paren(parenthesized) => expression_receiver_path(&parenthesized.expr),
+        _ => None,
+    }
+}
+
+struct ReceiverMethodCallVisitor<'a> {
+    receiver: &'a [&'a str],
+    method: &'a str,
+    found: bool,
+}
+
+struct ReceiverPathVisitor<'a> {
+    receiver: &'a [&'a str],
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for ReceiverPathVisitor<'_> {
+    fn visit_expr(&mut self, node: &'ast Expr) {
+        self.found |= expression_receiver_path(node).is_some_and(|actual| {
+            actual.len() == self.receiver.len()
+                && actual
+                    .iter()
+                    .zip(self.receiver)
+                    .all(|(actual, expected)| actual == expected)
+        });
+        visit::visit_expr(self, node);
+    }
+}
+
+impl<'ast> Visit<'ast> for ReceiverMethodCallVisitor<'_> {
+    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+        self.found |= node.method == self.method
+            && expression_receiver_path(&node.receiver).is_some_and(|actual| {
+                actual.len() == self.receiver.len()
+                    && actual
+                        .iter()
+                        .zip(self.receiver)
+                        .all(|(actual, expected)| actual == expected)
+            });
+        visit::visit_expr_method_call(self, node);
     }
 }
 
@@ -416,5 +560,29 @@ mod tests {
         assert!(!facts.public_struct_field_type_contains("Owner", "private", "RwSignal"));
         assert!(facts.has_attribute("component"));
         assert!(facts.has_macro_invocation("view"));
+        assert!(!facts.enum_has_variant_prefix("Missing", "Set"));
+    }
+
+    #[test]
+    fn facade_imports_and_exact_writer_receivers_ignore_textual_decoys() {
+        let facts = RustFacts::parse(
+            r#"
+            use crate::app::view::Panel;
+            use crate::domain::{Command, Query};
+            const DECOY: &str = "use super::*; session.status.set(value)";
+            fn update(session: &Session) {
+                session.status.set("ready");
+                session.other.set("unrelated");
+            }
+            "#,
+        );
+        assert!(!facts.imports_module_facade(&["crate", "app"]));
+        assert!(facts.imports_module_facade(&["crate", "domain"]));
+        assert!(!facts.imports_module_facade(&["super"]));
+        assert!(facts.has_receiver_method_call(&["session", "status"], "set"));
+        assert!(!facts.has_receiver_method_call(&["self", "status"], "set"));
+        assert!(!facts.has_receiver_method_call(&["session", "status"], "update"));
+        assert!(facts.references_receiver_path(&["session", "status"]));
+        assert!(!facts.references_receiver_path(&["session", "missing"]));
     }
 }
