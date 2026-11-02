@@ -1,3 +1,4 @@
+use super::config::JobStoreConfig;
 use super::resources::{
     JobAdmissionResources, JobDefinitionResources, JobExecutionResources, JobPublicationResources,
 };
@@ -7,7 +8,7 @@ use crate::batch_backend::LocalProcessBackend;
 #[cfg(feature = "backend-slurm")]
 use crate::batch_backend::SlurmBackend;
 use crate::batch_backend::{
-    executable_artifact, BatchBackend, ComputeBackendId, ComputeBackendRegistry, SlurmBackendConfig,
+    executable_artifact, BatchBackend, ComputeBackendId, ComputeBackendRegistry,
 };
 use crate::jobs::admission::leases::DatasetLeaseGuard;
 use crate::jobs::definitions::model::{
@@ -17,7 +18,6 @@ use crate::jobs::definitions::model::{
 use crate::jobs::definitions::registry::DefinitionRegistry;
 use crate::jobs::repository::{
     artifact_identity::compiled_in_server_artifact,
-    domain::{JobOutputRoot, ModelJobConfig},
     owner::{JobRepository, RepositoryDefinitionAuthority},
     persistence::{now_ms, read_json, write_json_atomic},
 };
@@ -61,28 +61,38 @@ impl JobStore {
     }
     pub(crate) fn open_with_registry(
         definition_registry: &'static DefinitionRegistry,
-        mut root: PathBuf,
-        maximum_memory_per_node: u64,
-        cpus_per_node: u32,
-        gpus_per_node: u32,
-        gpu_kind: Option<String>,
-        wall_time_seconds: u64,
-        scratch_bytes: u64,
-        local_concurrency: usize,
-        local_total_memory: u64,
-        local_gpu_capacity: u32,
-        sam_checkpoint: Option<PathBuf>,
-        sam2_small_checkpoint: Option<PathBuf>,
-        sam2_base_plus_checkpoint: Option<PathBuf>,
-        sam2_large_checkpoint: Option<PathBuf>,
-        sam1_checkpoint: Option<PathBuf>,
-        cellpose: Option<ModelJobConfig>,
-        stardist: Option<ModelJobConfig>,
-        registration_executable: Option<PathBuf>,
-        bead_executable: Option<PathBuf>,
-        slurm: Option<SlurmBackendConfig>,
-        output_roots: Vec<JobOutputRoot>,
+        config: JobStoreConfig,
     ) -> Result<Self, String> {
+        let JobStoreConfig {
+            mut root,
+            compute,
+            models,
+            workflows,
+            output_roots,
+        } = config;
+        let super::config::JobComputeProfile {
+            maximum_memory_per_node,
+            cpus_per_node,
+            gpus_per_node,
+            gpu_kind,
+            wall_time_seconds,
+            scratch_bytes,
+            local_concurrency,
+            local_total_memory,
+            local_gpu_capacity,
+            slurm,
+        } = compute;
+        let super::config::SegmentationModels {
+            sam_checkpoint,
+            sam2_small_checkpoint,
+            sam2_base_plus_checkpoint,
+            sam2_large_checkpoint,
+            sam1_checkpoint,
+            cellpose,
+            stardist,
+        } = models;
+        let registration_executable = workflows.registration;
+        let bead_executable = workflows.bead;
         if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err(format!(
                 "job directory must not be a symlink: {}",

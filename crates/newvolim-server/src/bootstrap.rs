@@ -516,34 +516,42 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             poll_interval_ms: args.slurm_poll_interval_ms,
         }),
     };
-    let jobs = crate::jobs::store::open_job_store(
-        args.job_dir
+    let jobs = crate::jobs::store::open_job_store(crate::jobs::store::config::JobStoreConfig {
+        root: args
+            .job_dir
             .or_else(default_job_dir)
             .ok_or("no writable job directory")?,
-        maximum_memory,
-        args.job_cpus_per_node,
-        args.job_gpus_per_node,
-        args.job_gpu_kind,
-        args.job_wall_time_seconds,
-        args.job_scratch_bytes,
-        args.job_local_concurrency,
-        args.job_local_total_memory.unwrap_or_else(|| {
-            maximum_memory.saturating_mul(args.job_local_concurrency.max(1) as u64)
-        }),
-        args.job_local_gpu_capacity
-            .unwrap_or(args.job_gpus_per_node),
-        sam_checkpoint,
-        args.sam2_small_checkpoint.clone(),
-        args.sam2_base_plus_checkpoint.clone(),
-        args.sam2_large_checkpoint.clone(),
-        args.sam1_checkpoint.clone(),
-        cellpose,
-        stardist,
-        args.registration_job_executable.clone(),
-        args.bead_job_executable.clone(),
-        slurm,
+        compute: crate::jobs::store::config::JobComputeProfile {
+            maximum_memory_per_node: maximum_memory,
+            cpus_per_node: args.job_cpus_per_node,
+            gpus_per_node: args.job_gpus_per_node,
+            gpu_kind: args.job_gpu_kind,
+            wall_time_seconds: args.job_wall_time_seconds,
+            scratch_bytes: args.job_scratch_bytes,
+            local_concurrency: args.job_local_concurrency,
+            local_total_memory: args.job_local_total_memory.unwrap_or_else(|| {
+                maximum_memory.saturating_mul(args.job_local_concurrency.max(1) as u64)
+            }),
+            local_gpu_capacity: args
+                .job_local_gpu_capacity
+                .unwrap_or(args.job_gpus_per_node),
+            slurm,
+        },
+        models: crate::jobs::store::config::SegmentationModels {
+            sam_checkpoint,
+            sam2_small_checkpoint: args.sam2_small_checkpoint.clone(),
+            sam2_base_plus_checkpoint: args.sam2_base_plus_checkpoint.clone(),
+            sam2_large_checkpoint: args.sam2_large_checkpoint.clone(),
+            sam1_checkpoint: args.sam1_checkpoint.clone(),
+            cellpose,
+            stardist,
+        },
+        workflows: crate::jobs::store::config::WorkflowExecutables {
+            registration: args.registration_job_executable.clone(),
+            bead: args.bead_job_executable.clone(),
+        },
         output_roots,
-    )?;
+    })?;
     let model_catalog = ModelCatalog::new(models, jobs.model_registry_root());
     let mut output_publications =
         crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
