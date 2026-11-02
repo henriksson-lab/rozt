@@ -7,10 +7,40 @@ use crate::app::features::labels::proofread::ProofTool;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::LayerId;
-use crate::app::services::http_client::get_route;
+use crate::app::services::http_client::{get_route, post_route};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
-use leptos::prelude::{GetUntracked, WithUntracked};
+use leptos::prelude::{Callable, GetUntracked, WithUntracked};
 use leptos::task::spawn_local;
+
+macro_rules! post_proofread_edit {
+    ($owner:expr, $label:expr, $body:expr, $done:expr, $route:ty) => {{
+        let owner = $owner;
+        let Some(context) = owner.requests.context() else {
+            return;
+        };
+        let target = crate::transport::core::route_target::<$route>(
+            context.origin(),
+            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                dataset: context.dataset().to_owned(),
+                label: $label,
+            },
+            &newvolim_protocol::NoParameters {},
+        );
+        let body = $body;
+        let done = $done;
+        spawn_local(async move {
+            let result = match target {
+                Ok(target) => post_route(&target, &body)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
+            if context.accepts() {
+                done.run(result);
+            }
+        });
+    }};
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct ProofreadController {
@@ -156,5 +186,76 @@ impl ProofreadController {
                 Err(_) => {}
             }
         });
+    }
+
+    pub(in crate::app) fn merge(
+        self,
+        label: String,
+        request: newvolim_protocol::SegmentMergeRequest,
+        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentMapEditResponse, String>>,
+    ) {
+        post_proofread_edit!(
+            self,
+            label,
+            request,
+            done,
+            newvolim_api_contracts::endpoints::SegmentMapMerge
+        );
+    }
+
+    pub(in crate::app) fn split(
+        self,
+        label: String,
+        request: newvolim_protocol::SegmentSplitRequest,
+        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentSplitResponse, String>>,
+    ) {
+        post_proofread_edit!(
+            self,
+            label,
+            request,
+            done,
+            newvolim_api_contracts::endpoints::SegmentMapSplit
+        );
+    }
+
+    pub(in crate::app) fn detach(
+        self,
+        label: String,
+        request: newvolim_protocol::SegmentDetachRequest,
+        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentMapEditResponse, String>>,
+    ) {
+        post_proofread_edit!(
+            self,
+            label,
+            request,
+            done,
+            newvolim_api_contracts::endpoints::SegmentMapDetach
+        );
+    }
+
+    pub(in crate::app) fn history(
+        self,
+        label: String,
+        redo: bool,
+        request: newvolim_protocol::SegmentUndoRequest,
+        done: leptos::prelude::Callback<Result<newvolim_protocol::SegmentMapEditResponse, String>>,
+    ) {
+        if redo {
+            post_proofread_edit!(
+                self,
+                label,
+                request,
+                done,
+                newvolim_api_contracts::endpoints::SegmentMapRedo
+            );
+        } else {
+            post_proofread_edit!(
+                self,
+                label,
+                request,
+                done,
+                newvolim_api_contracts::endpoints::SegmentMapUndo
+            );
+        }
     }
 }

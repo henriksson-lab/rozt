@@ -10,7 +10,7 @@ use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, 
 use crate::app::services::http_client::{get_route, patch_route};
 use crate::label_presentation::Label3dMode;
 use crate::tracking_lineage::{
-    LineageMutationSnapshot, accepts_completion as accepts_lineage_completion,
+    accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
 use crate::transport::tracking::{self, PaneTrails};
 use newvolim_protocol::{
@@ -457,52 +457,14 @@ impl Session {
         id: u64,
         operation: ReviewOperation,
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let resolve = match tracking::tracking_resolve_target(
-            &identity.origin,
-            &identity.route_name,
-            &objects,
+        self.tracking_requests.review_track(
+            objects,
             id,
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            let Ok(resolved) = get_route(&resolve).await else {
-                if self.workspace_requests.accepts(&identity) {
-                    self.fail("track lookup failed");
-                }
-                return;
-            };
-            if !self.workspace_requests.accepts(&identity) {
-                return;
-            }
-            let target = match tracking::tracking_track_target(
-                &identity.origin,
-                &identity.route_name,
-                &objects,
-                resolved.track_id,
-            ) {
-                Ok(target) => target,
-                Err(message) => {
-                    self.fail(message.to_string());
-                    return;
-                }
-            };
-            match get_route(&target).await {
-                Ok(detail) if self.workspace_requests.accepts(&identity) => {
-                    let ids = detail.detections.iter().filter_map(|d| d.id).collect();
-                    self.mutate_object_review(objects, ids, operation);
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("track {}: {message}", resolved.track_id))
-                }
-                Err(_) => {}
-            }
-        });
+            operation,
+            Callback::new(move |(objects, ids, operation)| {
+                self.mutate_object_review(objects, ids, operation)
+            }),
+        );
     }
 
     /// Scope the open gate to the current timepoint (`true`) or to every timepoint.

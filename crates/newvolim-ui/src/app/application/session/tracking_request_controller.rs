@@ -11,7 +11,7 @@ use crate::transport::core::RouteTarget;
 use crate::transport::tracking::{self, PaneTrails};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use newvolim_protocol::{BandResponse, OrthogonalPlane as Plane, TrackSeries};
+use newvolim_protocol::{BandResponse, OrthogonalPlane as Plane, ReviewOperation, TrackSeries};
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct TrackingRequestController {
@@ -118,6 +118,60 @@ impl TrackingRequestController {
                 {
                     commit.run(FeatureDomainCommand::TrackLineageLoaded(lineage));
                 }
+            }
+        });
+    }
+
+    pub(in crate::app) fn review_track(
+        self,
+        objects: String,
+        detection: u64,
+        operation: ReviewOperation,
+        mutate: Callback<(String, Vec<u64>, ReviewOperation)>,
+    ) {
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let resolve = match tracking::tracking_resolve_target(
+            context.origin(),
+            context.dataset(),
+            &objects,
+            detection,
+        ) {
+            Ok(target) => target,
+            Err(error) => return self.shell.fail(error.to_string()),
+        };
+        spawn_local(async move {
+            let resolved = match get_route(&resolve).await {
+                Ok(resolved) if context.accepts() => resolved,
+                Ok(_) => return,
+                Err(_) if context.accepts() => return self.shell.fail("track lookup failed"),
+                Err(_) => return,
+            };
+            let target = match tracking::tracking_track_target(
+                context.origin(),
+                context.dataset(),
+                &objects,
+                resolved.track_id,
+            ) {
+                Ok(target) => target,
+                Err(error) => return self.shell.fail(error.to_string()),
+            };
+            match get_route(&target).await {
+                Ok(detail) if context.accepts() => mutate.run((
+                    objects,
+                    detail
+                        .detections
+                        .iter()
+                        .filter_map(|point| point.id)
+                        .collect(),
+                    operation,
+                )),
+                Ok(_) => {}
+                Err(error) if context.accepts() => self
+                    .shell
+                    .fail(format!("track {}: {error}", resolved.track_id)),
+                Err(_) => {}
             }
         });
     }

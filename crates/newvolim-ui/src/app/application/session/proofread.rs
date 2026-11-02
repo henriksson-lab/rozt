@@ -281,21 +281,8 @@ impl Session {
     }
 
     pub(in crate::app) fn proof_merge(self, name: String, a: u64, b: u64) {
-        let Some(context) = self.workspace_requests.context() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
-        };
-        let target = match crate::transport::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentMapMerge,
-        >(
-            context.origin(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: context.dataset().to_owned(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.proofread.message(message),
         };
         let request = SegmentMergeRequest {
             expected_revision: self.proofread.revision(&name),
@@ -309,24 +296,22 @@ impl Session {
                 ),
             ),
         );
-        spawn_local(async move {
-            match post_route(&target, &request).await {
-                Ok(response) if context.accepts() => {
+        self.proofread.merge(
+            name.clone(),
+            request,
+            Callback::new(move |result| match result {
+                Ok(response) => {
                     let survivor = response.edit.segments.first().copied().unwrap_or(a);
-                    if !self.commit_segment_map_status(context.identity(), &name, response.status) {
+                    if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
                     }
                     self.proofread
                         .message(format!("Merged {a} and {b} into {survivor}"));
                     self.select_proof_segment(name, survivor);
                 }
-                Ok(_) => {}
-                Err(message) if context.accepts() => {
-                    self.proof_failed(&name, &format!("Merge {a} + {b}"), message.to_string());
-                }
-                Err(_) => {}
-            }
-        });
+                Err(message) => self.proof_failed(&name, &format!("Merge {a} + {b}"), message),
+            }),
+        );
     }
 
     /// Merge segment `id` into the selected segment.
@@ -339,7 +324,7 @@ impl Session {
     }
 
     pub(in crate::app) fn apply_split(self) {
-        let Some(context) = self.workspace_requests.context() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer) = self.proofread.layer() else {
@@ -362,19 +347,6 @@ impl Session {
                 .message("A split needs at least one A seed and one B seed");
             return;
         }
-        let target = match crate::transport::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentMapSplit,
-        >(
-            context.origin(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: context.dataset().to_owned(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.proofread.message(message),
-        };
         let zyx = |seeds: Vec<[u32; 3]>| {
             seeds
                 .into_iter()
@@ -395,11 +367,11 @@ impl Session {
                 ),
             ),
         );
-        spawn_local(async move {
-            match post_route(&target, &request).await {
-                Ok(response) if context.accepts() => {
+        self.proofread.split(name.clone(), request, Callback::new(move |result| {
+            match result {
+                Ok(response) => {
                     if !self.commit_segment_map_status(
-                        context.identity(),
+                        &identity,
                         &name,
                         response.status.clone(),
                     ) {
@@ -420,31 +392,14 @@ impl Session {
                     ));
                     self.select_proof_segment(name, response.segment_a);
                 }
-                Ok(_) => {}
-                Err(message) if context.accepts() => {
-                    self.proof_failed(&name, "Split", message.to_string());
-                }
-                Err(_) => {}
+                Err(message) => self.proof_failed(&name, "Split", message),
             }
-        });
+        }));
     }
 
     pub(in crate::app) fn proof_detach(self, name: String, [x, y, z]: [u32; 3]) {
-        let Some(context) = self.workspace_requests.context() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
-        };
-        let target = match crate::transport::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentMapDetach,
-        >(
-            context.origin(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: context.dataset().to_owned(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.proofread.message(message),
         };
         let request = SegmentDetachRequest {
             expected_revision: self.proofread.revision(&name),
@@ -459,24 +414,22 @@ impl Session {
                 ),
             ),
         );
-        spawn_local(async move {
-            match post_route(&target, &request).await {
-                Ok(response) if context.accepts() => {
+        self.proofread.detach(
+            name.clone(),
+            request,
+            Callback::new(move |result| match result {
+                Ok(response) => {
                     let new_id = response.edit.segments.first().copied().unwrap_or(0);
-                    if !self.commit_segment_map_status(context.identity(), &name, response.status) {
+                    if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
                     }
                     self.proofread
                         .message(format!("Detached the fragment into segment {new_id}"));
                     self.select_proof_segment(name, new_id);
                 }
-                Ok(_) => {}
-                Err(message) if context.accepts() => {
-                    self.proof_failed(&name, "Detach", message.to_string());
-                }
-                Err(_) => {}
-            }
-        });
+                Err(message) => self.proof_failed(&name, "Detach", message),
+            }),
+        );
     }
 
     /// Commit a whole pick-and-paint drag as one revision. Target sampling is authoritative on the
@@ -488,7 +441,7 @@ impl Session {
         diameter_level_zero: f64,
         sample_xyz: [u32; 3],
     ) {
-        let Some(context) = self.workspace_requests.context() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let Some(layer) = self.proofread.layer() else {
@@ -646,33 +599,13 @@ impl Session {
                 ),
             ),
         );
-        let origin = context.origin().to_owned();
-        let path = newvolim_api_contracts::endpoints::DatasetLabelPath {
-            dataset: context.dataset().to_owned(),
-            label: name.clone(),
-        };
-        spawn_local(async move {
-            let empty = newvolim_protocol::NoParameters {};
-            let response = if redo {
-                match crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::SegmentMapRedo,
-                >(&origin, &path, &empty)
-                {
-                    Ok(target) => post_route(&target, &request).await,
-                    Err(error) => Err(error.into()),
-                }
-            } else {
-                match crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::SegmentMapUndo,
-                >(&origin, &path, &empty)
-                {
-                    Ok(target) => post_route(&target, &request).await,
-                    Err(error) => Err(error.into()),
-                }
-            };
-            match response {
-                Ok(response) if context.accepts() => {
-                    if !self.commit_segment_map_status(context.identity(), &name, response.status) {
+        self.proofread.history(
+            name.clone(),
+            redo,
+            request,
+            Callback::new(move |result| match result {
+                Ok(response) => {
+                    if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
                     }
                     let op = format!("{:?}", response.edit.segments);
@@ -683,13 +616,9 @@ impl Session {
                         self.select_proof_segment(name, selected);
                     }
                 }
-                Ok(_) => {}
-                Err(message) if context.accepts() => {
-                    self.proof_failed(&name, action, message.to_string());
-                }
-                Err(_) => {}
-            }
-        });
+                Err(message) => self.proof_failed(&name, action, message),
+            }),
+        );
     }
 
     /// Keyboard shortcuts of the Proofread tab; returns whether the key was handled.
