@@ -106,7 +106,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       `TrackingActions` and future capability ports.
 - [x] Replace controller-held `SessionResources` service locators with immutable authority-bound
       label, annotation, measurement, render and tracking contexts captured per active tab.
-- [ ] Split the cross-domain `FeatureCommand`/`FeatureEffects` reducer into label, object,
+- [x] Split the cross-domain `FeatureCommand`/`FeatureEffects` reducer into label, object,
       measurement/gating, tracking, vessel and proofreading owners with typed invalidations.
 - [x] Move image-group HTTP/request admission and orchestration out of `core` into a controller;
       keep only the Leptos presentation under the sidebar/view owner.
