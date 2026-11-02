@@ -109,6 +109,7 @@ mod recovery;
 use recovery::JobRecovery;
 
 mod cleanup_coordinator;
+use cleanup_coordinator::JobCleanup;
 
 mod publication_coordinator;
 
@@ -1096,5 +1097,135 @@ impl JobStore {
             .ok_or("job disappeared")?
             .cancel
             .load(Ordering::Acquire))
+    }
+}
+impl JobStore {
+    pub(in super::super) fn cancel(&self, id: &str) -> Result<JobSummary, String> {
+        JobCleanup::cancel(self, id)
+    }
+
+    pub fn pause(&self, id: &str) -> Result<JobSummary, String> {
+        JobCleanup::pause(self, id)
+    }
+
+    pub fn resume(&self, id: &str) -> Result<JobSummary, String> {
+        JobCleanup::resume(self, id)
+    }
+
+    pub fn approve_review(&self, id: &str) -> Result<JobSummary, String> {
+        JobCleanup::approve_review(self, id)
+    }
+
+    pub fn review_label_staging(&self, id: &str) -> Result<(PathBuf, String), String> {
+        JobCleanup::review_label_staging(self, id)
+    }
+
+    pub fn reject_review(&self, id: &str) -> Result<JobSummary, String> {
+        JobCleanup::reject_review(self, id)
+    }
+
+    pub fn retry_cleanup(&self, id: &str) -> Result<JobSummary, String> {
+        JobCleanup::retry_cleanup(self, id)
+    }
+
+    pub(in super::super) fn resume_failed_cleanup(&self, id: &str) -> Result<(), String> {
+        JobCleanup::resume_failed_cleanup(self, id)
+    }
+
+    pub fn retry_request(
+        &self,
+        id: &str,
+    ) -> Result<(JobSubmission, String, Vec<PinnedDatasetInput>), String> {
+        JobCleanup::retry_request(self, id)
+    }
+
+    pub(in crate::jobs::store) fn completed_details_for_clear(
+        &self,
+    ) -> Result<Vec<JobDetail>, String> {
+        JobCleanup::completed_details_for_clear(self)
+    }
+
+    pub(in crate::jobs::store) fn prepare_clear(
+        &self,
+        expected: &[JobDetail],
+    ) -> Result<String, String> {
+        JobCleanup::prepare_clear(self, expected)
+    }
+
+    pub(in crate::jobs::store) fn abort_prepared_clear(
+        &self,
+        clear_id: &str,
+    ) -> Result<(), String> {
+        JobCleanup::abort_prepared_clear(self, clear_id)
+    }
+
+    pub(in crate::jobs::store) fn commit_prepared_clear(
+        &self,
+        clear_id: &str,
+        expected: &[JobDetail],
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
+        JobCleanup::commit_prepared_clear(self, clear_id, expected)
+    }
+
+    pub(in crate::jobs::store) fn prepared_clear_intents(
+        &self,
+    ) -> Result<Vec<(String, Vec<String>)>, String> {
+        JobCleanup::prepared_clear_intents(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_prepared_clear_fixture(
+        &self,
+        clear_id: &str,
+        job_ids: Vec<String>,
+    ) -> Result<(), String> {
+        JobCleanup::install_prepared_clear_fixture(self, clear_id, job_ids)
+    }
+
+    pub(in crate::jobs::store) fn resume_prepared_clear(
+        &self,
+        clear_id: &str,
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
+        JobCleanup::resume_prepared_clear(self, clear_id)
+    }
+
+    pub(in crate::jobs::store) fn finish_clear(
+        &self,
+        clear_id: &str,
+        retired: &[PathBuf],
+    ) -> Result<(), String> {
+        JobCleanup::finish_clear(self, clear_id, retired)
+    }
+
+    pub(in super::super) fn finish_cancelled(&self, id: &str) -> Result<(), String> {
+        JobCleanup::finish_cancelled(self, id)
+    }
+
+    pub(in super::super) fn complete_cancellation(&self, id: &str) -> Result<(), String> {
+        JobCleanup::complete_cancellation(self, id)
+    }
+
+    pub(in super::super) fn finish_cleanup_failed(
+        &self,
+        id: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        JobCleanup::finish_cleanup_failed(self, id, message)
+    }
+
+    pub(in super::super) fn cleanup_cancelled_outputs(&self, id: &str) -> Result<(), String> {
+        JobCleanup::cleanup_cancelled_outputs(self, id)
+    }
+
+    pub(in super::super) fn complete_failed_attempt(
+        &self,
+        id: &str,
+        message: String,
+    ) -> Result<(), String> {
+        JobCleanup::complete_failed_attempt(self, id, message)
+    }
+
+    pub(in super::super) fn finish_failed(&self, id: &str, message: String) -> Result<(), String> {
+        JobCleanup::finish_failed(self, id, message)
     }
 }

@@ -16,9 +16,11 @@ use crate::{batch_backend::JobExecutionBackend, jobs::store::lifecycle_state_nam
 use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 
-impl JobStore {
-    pub(in super::super) fn cancel(&self, id: &str) -> Result<JobSummary, String> {
-        let (summary, prepared_review) = self.commit_summary_change(
+pub(super) struct JobCleanup;
+
+impl JobCleanup {
+    pub(in super::super) fn cancel(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+        let (summary, prepared_review) = store.commit_summary_change(
             id,
             Some("cancelling"),
             Some("Cancellation requested"),
@@ -50,13 +52,13 @@ impl JobStore {
                 Ok((next.clone(), prepared_review))
             },
         )?;
-        if let Some(job) = self.lock()?.get(id) {
+        if let Some(job) = store.lock()?.get(id) {
             job.cancel.store(true, Ordering::Release);
         }
         if !prepared_review {
-            let handle_path = self.root().join(id).join("launch/backend.json");
+            let handle_path = store.root().join(id).join("launch/backend.json");
             if let Ok(handle) = read_backend_handle(&handle_path) {
-                let first_error = self
+                let first_error = store
                     .backend_for_handle(&handle)
                     .and_then(|backend| backend.cancel(&handle))
                     .err();
@@ -64,19 +66,19 @@ impl JobStore {
                     // Cancellation intent is already durable. Keep it authoritative and let the
                     // runner/recovery path retry or clean up when the backend exits.
                     append_text(
-                        &self.root().join(id).join("stderr.log"),
+                        &store.root().join(id).join("stderr.log"),
                         &format!("backend cancellation will be retried: {error}\n"),
                     )?;
                 }
                 write_json_atomic(
-                    &self.root().join(id).join("cleanup/cancel-intent.json"),
+                    &store.root().join(id).join("cleanup/cancel-intent.json"),
                     &BackendCancellationIntent {
                         attempts: 1,
                         last_error: first_error,
                         updated_at_ms: now_ms(),
                     },
                 )?;
-                let store = self.clone();
+                let store = store.clone();
                 let job_id = id.to_owned();
                 tokio::spawn(async move {
                     store.supervise_cancellation(job_id, handle).await;
@@ -84,8 +86,9 @@ impl JobStore {
             }
         }
         if prepared_review {
-            self.complete_cancellation(id)?;
-            self.lock()?
+            store.complete_cancellation(id)?;
+            store
+                .lock()?
                 .get(id)
                 .map(|job| job.summary.clone())
                 .ok_or_else(|| "job disappeared".into())
@@ -94,9 +97,9 @@ impl JobStore {
         }
     }
 
-    pub fn pause(&self, id: &str) -> Result<JobSummary, String> {
+    pub fn pause(store: &JobStore, id: &str) -> Result<JobSummary, String> {
         {
-            let jobs = self.lock()?;
+            let jobs = store.lock()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
@@ -104,23 +107,24 @@ impl JobStore {
                 return Err("only a running job can be paused".into());
             }
             if matches!(
-                self.backends
+                store
+                    .backends
                     .resolve_execution(&job.manifest.backend, job.manifest.backend_version,),
                 Ok(JobExecutionBackend::Embedded(_))
             ) {
                 return Err("this job definition does not support pause".into());
             }
         }
-        let handle = read_backend_handle(&self.root().join(id).join("launch/backend.json"))?;
-        self.backend_for_handle(&handle)?.pause(&handle)?;
-        let summary = self.commit_summary_change(
+        let handle = read_backend_handle(&store.root().join(id).join("launch/backend.json"))?;
+        store.backend_for_handle(&handle)?.pause(&handle)?;
+        let summary = store.commit_summary_change(
             id,
             Some("paused"),
             Some("Execution paused"),
             None,
             |_, next| {
                 if next.state != JobLifecycleState::Running {
-                    let _ = self.backend_for_handle(&handle)?.resume(&handle);
+                    let _ = store.backend_for_handle(&handle)?.resume(&handle);
                     return Err("job state changed while it was being paused".into());
                 }
                 next.state =
@@ -134,9 +138,9 @@ impl JobStore {
         Ok(summary)
     }
 
-    pub fn resume(&self, id: &str) -> Result<JobSummary, String> {
+    pub fn resume(store: &JobStore, id: &str) -> Result<JobSummary, String> {
         {
-            let jobs = self.lock()?;
+            let jobs = store.lock()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
@@ -144,10 +148,10 @@ impl JobStore {
                 return Err("only a paused job can be resumed".into());
             }
         }
-        let handle = read_backend_handle(&self.root().join(id).join("launch/backend.json"))?;
-        let backend = self.backend_for_handle(&handle)?;
+        let handle = read_backend_handle(&store.root().join(id).join("launch/backend.json"))?;
+        let backend = store.backend_for_handle(&handle)?;
         backend.resume(&handle)?;
-        let summary = self.commit_summary_change(
+        let summary = store.commit_summary_change(
             id,
             Some("running"),
             Some("Execution resumed"),
@@ -170,8 +174,8 @@ impl JobStore {
         Ok(summary)
     }
 
-    pub fn approve_review(&self, id: &str) -> Result<JobSummary, String> {
-        let directory = self.root().join(id);
+    pub fn approve_review(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+        let directory = store.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let mut review: SamJobReview = read_json(&directory.join("review/artifacts.json"))?;
         let result_path = directory.join("result.json");
@@ -189,7 +193,7 @@ impl JobStore {
         } else {
             resolved.input_root.clone()
         };
-        let mut jobs = self.lock()?;
+        let mut jobs = store.lock()?;
         let job = jobs
             .get_mut(id)
             .ok_or_else(|| "job does not exist".to_owned())?;
@@ -198,9 +202,9 @@ impl JobStore {
         }
         publish_sam_review(&review, &working_root, id)?;
         if let Some(output) = &resolved.separate_output {
-            let prepared = self.persist_publication_intent(id, output)?;
-            publish_separate_output(self.output_root_for(output)?, output, id)?;
-            self.mark_publication_installed(id, prepared)?;
+            let prepared = store.persist_publication_intent(id, output)?;
+            publish_separate_output(store.output_root_for(output)?, output, id)?;
+            store.mark_publication_installed(id, prepared)?;
             let object = result
                 .as_object_mut()
                 .ok_or("job result must be a JSON object")?;
@@ -223,7 +227,11 @@ impl JobStore {
             // The publication gate is shared with ordinary completion: invalidate the old
             // dataset epoch before a terminal success can be observed.
             let dataset = job.summary.input_dataset.clone();
-            let hooks = self.dataset_change_hooks.get().cloned().unwrap_or_default();
+            let hooks = store
+                .dataset_change_hooks
+                .get()
+                .cloned()
+                .unwrap_or_default();
             for hook in hooks {
                 hook(&dataset, &resolved.input_root)?;
             }
@@ -264,7 +272,7 @@ impl JobStore {
             "Reviewed result published"
         };
         commit_projection_transition(
-            &self.root(),
+            &store.root(),
             &next,
             Some(lifecycle_phase),
             Some(lifecycle_message),
@@ -274,22 +282,22 @@ impl JobStore {
         let summary = next;
         drop(jobs);
         let publication = if awaiting_publication {
-            let installed = read_json(&self.root().join(id).join("publication.json"))?;
-            Some(self.mark_publication_ready(id, installed)?)
+            let installed = read_json(&store.root().join(id).join("publication.json"))?;
+            Some(store.mark_publication_ready(id, installed)?)
         } else {
             None
         };
         if let Some(publication) = publication {
-            self.notify_publication(publication);
+            store.notify_publication(publication);
         }
-        self.notify();
+        store.notify();
         Ok(summary)
     }
 
     /// Resolve a running or review-pending job's hidden label without exposing its filesystem path.
-    pub fn review_label_staging(&self, id: &str) -> Result<(PathBuf, String), String> {
+    pub fn review_label_staging(store: &JobStore, id: &str) -> Result<(PathBuf, String), String> {
         let (input_dataset, state, result_name) = {
-            let jobs = self.lock()?;
+            let jobs = store.lock()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
@@ -321,7 +329,7 @@ impl JobStore {
                 payload.result_name.trim().to_owned(),
             )
         };
-        let directory = self.root().join(id);
+        let directory = store.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let working_root = resolved
             .separate_output
@@ -372,8 +380,8 @@ impl JobStore {
         Ok((staging, input_dataset.0))
     }
 
-    pub fn reject_review(&self, id: &str) -> Result<JobSummary, String> {
-        if self
+    pub fn reject_review(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+        if store
             .lock()?
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?
@@ -383,14 +391,14 @@ impl JobStore {
         {
             return Err("only a result awaiting review can be rejected".into());
         }
-        self.cancel(id)
+        store.cancel(id)
     }
 
-    pub fn retry_cleanup(&self, id: &str) -> Result<JobSummary, String> {
-        read_json::<ResolvedJobInput>(&self.root().join(id).join("launch/input.json"))
+    pub fn retry_cleanup(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+        read_json::<ResolvedJobInput>(&store.root().join(id).join("launch/input.json"))
             .map_err(|error| format!("cancelled job input is unavailable: {error}"))?;
         {
-            let jobs = self.lock()?;
+            let jobs = store.lock()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
@@ -398,13 +406,14 @@ impl JobStore {
                 return Err("cleanup can only be retried for a cleanup-failed job".into());
             }
         }
-        let failure_marker = self.root().join(id).join("cleanup/failure.json");
+        let failure_marker = store.root().join(id).join("cleanup/failure.json");
         if failure_marker.is_file() {
-            self.resume_failed_cleanup(id)?;
+            store.resume_failed_cleanup(id)?;
         } else {
-            self.complete_cancellation(id)?;
+            store.complete_cancellation(id)?;
         }
-        self.lock()?
+        store
+            .lock()?
             .get(id)
             .map(|job| job.summary.clone())
             .ok_or_else(|| "job disappeared".into())
@@ -413,17 +422,20 @@ impl JobStore {
     /// Resume cleanup of an unsuccessful attempt after either an explicit retry or a crash while
     /// cleanup was already in progress. The durable failure marker disambiguates this path from
     /// cancellation cleanup; recovery must not require a transient CleanupFailed transition.
-    pub(in super::super) fn resume_failed_cleanup(&self, id: &str) -> Result<(), String> {
-        let failure_marker = self.root().join(id).join("cleanup/failure.json");
+    pub(in super::super) fn resume_failed_cleanup(
+        store: &JobStore,
+        id: &str,
+    ) -> Result<(), String> {
+        let failure_marker = store.root().join(id).join("cleanup/failure.json");
         let failure: FailureCleanupIntent = read_json(&failure_marker)?;
-        let state = self
+        let state = store
             .lock()?
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?
             .summary
             .state;
         match state {
-            JobLifecycleState::CleanupFailed => self.update(
+            JobLifecycleState::CleanupFailed => store.update(
                 id,
                 JobEvent::CleanupRetried,
                 "cleaning",
@@ -434,22 +446,22 @@ impl JobStore {
             JobLifecycleState::Cleaning => {}
             _ => return Err("failed-attempt cleanup is not pending".into()),
         }
-        match self.cleanup_cancelled_outputs(id) {
+        match store.cleanup_cancelled_outputs(id) {
             Ok(()) => {
                 let _ = fs::remove_file(failure_marker);
-                self.finish_failed(id, failure.message)?;
-                self.release_output_reservation(id)?;
+                store.finish_failed(id, failure.message)?;
+                store.release_output_reservation(id)?;
             }
-            Err(error) => self.finish_cleanup_failed(id, &error)?,
+            Err(error) => store.finish_cleanup_failed(id, &error)?,
         }
         Ok(())
     }
 
     pub fn retry_request(
-        &self,
+        store: &JobStore,
         id: &str,
     ) -> Result<(JobSubmission, String, Vec<PinnedDatasetInput>), String> {
-        let jobs = self.lock()?;
+        let jobs = store.lock()?;
         let job = jobs
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?;
@@ -491,9 +503,9 @@ impl JobStore {
     /// reading logs and lifecycle history here made bulk clearing proportional to all retained
     /// diagnostic output.
     pub(in crate::jobs::store) fn completed_details_for_clear(
-        &self,
+        store: &JobStore,
     ) -> Result<Vec<JobDetail>, String> {
-        let candidates = self
+        let candidates = store
             .lock()?
             .values()
             .filter(|job| job.summary.state.terminal())
@@ -501,7 +513,7 @@ impl JobStore {
             .collect::<Vec<_>>();
         let mut details = Vec::with_capacity(candidates.len());
         for job in candidates {
-            let directory = self.root().join(&job.summary.id);
+            let directory = store.root().join(&job.summary.id);
             let result_path = directory.join("result.json");
             let result = result_path
                 .is_file()
@@ -528,14 +540,14 @@ impl JobStore {
     /// may now commit tombstones bearing this ID, after which `commit_prepared_clear` makes the
     /// jobs invisible. Recovery compares both durable stores by the same ID.
     pub(in crate::jobs::store) fn prepare_clear(
-        &self,
+        store: &JobStore,
         expected: &[JobDetail],
     ) -> Result<String, String> {
         if expected.is_empty() {
             return Ok(String::new());
         }
         {
-            let jobs = self.lock()?;
+            let jobs = store.lock()?;
             for detail in expected {
                 let current = jobs
                     .get(&detail.summary.id)
@@ -549,7 +561,7 @@ impl JobStore {
             }
         }
 
-        let clear_intents = self.root().join("clear-intents");
+        let clear_intents = store.root().join("clear-intents");
         fs::create_dir_all(&clear_intents)
             .map_err(|error| format!("create clear-intent directory: {error}"))?;
         let clear_id = Uuid::new_v4().to_string();
@@ -568,11 +580,11 @@ impl JobStore {
     }
 
     pub(in crate::jobs::store) fn abort_prepared_clear(
-        &self,
+        store: &JobStore,
         clear_id: &str,
     ) -> Result<(), String> {
         validate_store_id(clear_id)?;
-        let path = self
+        let path = store
             .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
@@ -584,7 +596,7 @@ impl JobStore {
     }
 
     pub(in crate::jobs::store) fn commit_prepared_clear(
-        &self,
+        store: &JobStore,
         clear_id: &str,
         expected: &[JobDetail],
     ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
@@ -592,7 +604,7 @@ impl JobStore {
             return Ok((String::new(), Vec::new(), Vec::new()));
         }
         validate_store_id(clear_id)?;
-        let clear_intent_path = self
+        let clear_intent_path = store
             .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
@@ -605,7 +617,7 @@ impl JobStore {
             return Err("prepared clear does not match the requested jobs".into());
         }
         {
-            let jobs = self.lock()?;
+            let jobs = store.lock()?;
             for detail in expected {
                 let current = jobs
                     .get(&detail.summary.id)
@@ -630,7 +642,7 @@ impl JobStore {
         // Keep the authoritative live projection locked across retirement. Once Retired is
         // durable there must be no fallible lock acquisition that could tempt a filesystem
         // rollback into disagreement with the journal.
-        let mut jobs = self.lock()?;
+        let mut jobs = store.lock()?;
         for detail in expected {
             let current = jobs.get(&detail.summary.id).ok_or_else(|| {
                 format!("job {} disappeared before retirement", detail.summary.id)
@@ -643,7 +655,7 @@ impl JobStore {
             }
         }
 
-        let retired_root = self.root().join(".cleared");
+        let retired_root = store.root().join(".cleared");
         fs::create_dir_all(&retired_root)
             .map_err(|error| format!("create retired job directory: {error}"))?;
         #[cfg(unix)]
@@ -657,7 +669,7 @@ impl JobStore {
         let mut retired = Vec::with_capacity(expected.len());
         for detail in expected {
             let id = detail.summary.id.clone();
-            let directory = self.root().join(&id);
+            let directory = store.root().join(&id);
             let retired_directory = retired_root.join(&id);
             if let Err(error) = fs::rename(&directory, &retired_directory) {
                 for (original, staged) in retired.iter().rev() {
@@ -672,7 +684,7 @@ impl JobStore {
             cleared.push(detail.clone());
         }
         sync_directory(&retired_root)?;
-        sync_directory(&self.root())?;
+        sync_directory(&store.root())?;
         clear_intent.phase = DurableClearPhase::Retired;
         write_json_atomic(&clear_intent_path, &clear_intent)?;
 
@@ -680,7 +692,7 @@ impl JobStore {
             jobs.remove(&detail.summary.id);
         }
         drop(jobs);
-        self.notify();
+        store.notify();
         Ok((
             clear_intent.id,
             cleared,
@@ -689,9 +701,9 @@ impl JobStore {
     }
 
     pub(in crate::jobs::store) fn prepared_clear_intents(
-        &self,
+        store: &JobStore,
     ) -> Result<Vec<(String, Vec<String>)>, String> {
-        let directory = self.root().join("clear-intents");
+        let directory = store.root().join("clear-intents");
         let Ok(entries) = fs::read_dir(directory) else {
             return Ok(Vec::new());
         };
@@ -709,12 +721,12 @@ impl JobStore {
 
     #[cfg(test)]
     pub(crate) fn install_prepared_clear_fixture(
-        &self,
+        store: &JobStore,
         clear_id: &str,
         job_ids: Vec<String>,
     ) -> Result<(), String> {
         validate_store_id(clear_id)?;
-        let path = self
+        let path = store
             .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
@@ -730,10 +742,10 @@ impl JobStore {
     }
 
     pub(in crate::jobs::store) fn resume_prepared_clear(
-        &self,
+        store: &JobStore,
         clear_id: &str,
     ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
-        let intent_path = self
+        let intent_path = store
             .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
@@ -745,27 +757,27 @@ impl JobStore {
                 intent
                     .job_ids
                     .iter()
-                    .map(|id| self.root().join(".cleared").join(id))
+                    .map(|id| store.root().join(".cleared").join(id))
                     .collect(),
             ));
         }
         let mut expected = Vec::with_capacity(intent.job_ids.len());
         for id in &intent.job_ids {
-            expected.push(self.detail(id)?);
+            expected.push(store.detail(id)?);
         }
-        self.commit_prepared_clear(clear_id, &expected)
+        store.commit_prepared_clear(clear_id, &expected)
     }
 
     /// Complete the asynchronous purge half of a clear transaction. Retired directories are
     /// already invisible; failures deliberately leave the Retired intent for live/restart
     /// reconciliation instead of turning an acknowledged clear back into a visible job.
     pub(in crate::jobs::store) fn finish_clear(
-        &self,
+        store: &JobStore,
         clear_id: &str,
         retired: &[PathBuf],
     ) -> Result<(), String> {
         validate_store_id(clear_id)?;
-        let intent_path = self
+        let intent_path = store
             .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
@@ -774,7 +786,7 @@ impl JobStore {
             return Err("clear intent is not ready for purge".into());
         }
         for path in retired {
-            if path.parent() != Some(self.root().join(".cleared").as_path()) {
+            if path.parent() != Some(store.root().join(".cleared").as_path()) {
                 return Err("retired job path escapes the clear directory".into());
             }
             if path.exists() {
@@ -782,40 +794,43 @@ impl JobStore {
                     .map_err(|error| format!("purge retired job {}: {error}", path.display()))?;
             }
         }
-        sync_directory(&self.root().join(".cleared"))?;
+        sync_directory(&store.root().join(".cleared"))?;
         intent.phase = DurableClearPhase::Purged;
         write_json_atomic(&intent_path, &intent)?;
         remove_file_durable(&intent_path)
             .map_err(|error| format!("remove completed clear intent: {error}"))
     }
 
-    pub(in super::super) fn finish_cancelled(&self, id: &str) -> Result<(), String> {
-        self.update(id, JobEvent::Cancelled, "cancelled", 0, 1, "Cancelled")?;
-        self.release_output_reservation(id)?;
+    pub(in super::super) fn finish_cancelled(store: &JobStore, id: &str) -> Result<(), String> {
+        store.update(id, JobEvent::Cancelled, "cancelled", 0, 1, "Cancelled")?;
+        store.release_output_reservation(id)?;
         if let Ok(input) =
-            read_json::<ResolvedJobInput>(&self.root().join(id).join("launch/input.json"))
+            read_json::<ResolvedJobInput>(&store.root().join(id).join("launch/input.json"))
         {
             release_upload_lease(&input.input_root, id);
         }
-        let intent = self.root().join(id).join("cleanup/cancel-intent.json");
+        let intent = store.root().join(id).join("cleanup/cancel-intent.json");
         if intent.is_file() {
             let _ = remove_file_durable(&intent);
         }
         Ok(())
     }
 
-    pub(in super::super) fn complete_cancellation(&self, id: &str) -> Result<(), String> {
+    pub(in super::super) fn complete_cancellation(
+        store: &JobStore,
+        id: &str,
+    ) -> Result<(), String> {
         let cleanup_lock = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(self.root().join(id).join("cleanup/operation.lock"))
+            .open(store.root().join(id).join("cleanup/operation.lock"))
             .map_err(|error| format!("open cancellation cleanup lock: {error}"))?;
         cleanup_lock
             .lock_exclusive()
             .map_err(|error| format!("lock cancellation cleanup: {error}"))?;
-        let state = self
+        let state = store
             .lock()?
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?
@@ -830,7 +845,7 @@ impl JobStore {
             } else {
                 JobEvent::CleanupStarted
             };
-            self.update(
+            store.update(
                 id,
                 cleanup_event,
                 "cleaning",
@@ -839,21 +854,21 @@ impl JobStore {
                 "Removing output created by this job attempt",
             )?;
         }
-        match self.cleanup_cancelled_outputs(id) {
-            Ok(()) => self.finish_cancelled(id),
+        match store.cleanup_cancelled_outputs(id) {
+            Ok(()) => store.finish_cancelled(id),
             Err(error) => {
-                self.finish_cleanup_failed(id, &error)?;
+                store.finish_cleanup_failed(id, &error)?;
                 Ok(())
             }
         }
     }
 
     pub(in super::super) fn finish_cleanup_failed(
-        &self,
+        store: &JobStore,
         id: &str,
         message: &str,
     ) -> Result<(), String> {
-        let directory = self.root().join(id);
+        let directory = store.root().join(id);
         let status_path = directory.join("cleanup/status.json");
         if !status_path.is_file() {
             let owned_artifacts =
@@ -881,7 +896,7 @@ impl JobStore {
             &directory.join("stderr.log"),
             &format!("cleanup failed: {message}\n"),
         )?;
-        self.commit_summary_change(id, Some("cleanupFailed"), Some(message), None, |_, next| {
+        store.commit_summary_change(id, Some("cleanupFailed"), Some(message), None, |_, next| {
             next.state = JobStateMachine::apply(next.state, JobEvent::CleanupFailed)
                 .map_err(str::to_owned)?;
             next.finished_at_ms = None;
@@ -896,15 +911,18 @@ impl JobStore {
         })
     }
 
-    pub(in super::super) fn cleanup_cancelled_outputs(&self, id: &str) -> Result<(), String> {
-        let manifest = self
+    pub(in super::super) fn cleanup_cancelled_outputs(
+        store: &JobStore,
+        id: &str,
+    ) -> Result<(), String> {
+        let manifest = store
             .lock()?
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared")?;
         let descriptor = DEFINITION_REGISTRY
             .persisted_descriptor(&manifest.definition_id, manifest.definition_version)?;
-        let directory = self.root().join(id);
+        let directory = store.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let cleanup_root =
             resolved
@@ -993,7 +1011,7 @@ impl JobStore {
                         "separate-output cleanup ownership does not match resolved paths".into()
                     })
                     .and_then(|output| {
-                        cleanup_separate_output(self.output_root_for(output)?, output, id)
+                        cleanup_separate_output(store.output_root_for(output)?, output, id)
                     }),
                 OwnedArtifact::SamLabelAttempt { result_name } => {
                     cleanup_sam_label_attempt(&manifest, cleanup_root, result_name, id).map(|_| ())
@@ -1008,7 +1026,7 @@ impl JobStore {
                     cleanup_model_segmentation_attempt(cleanup_root, result_name, id)
                 }
                 OwnedArtifact::ModelTrainingAttempt { model_id } => {
-                    cleanup_model_training_attempt(&self.model_registry_root, model_id, id)
+                    cleanup_model_training_attempt(&store.model_registry_root, model_id, id)
                 }
                 // Unlisted level directories and the lock of an in-place pyramid build, as
                 // recorded in the job's own `launch/pyramid-attempt.json`.
@@ -1052,18 +1070,18 @@ impl JobStore {
     }
 
     pub(in super::super) fn complete_failed_attempt(
-        &self,
+        store: &JobStore,
         id: &str,
         message: String,
     ) -> Result<(), String> {
-        let marker = self.root().join(id).join("cleanup/failure.json");
+        let marker = store.root().join(id).join("cleanup/failure.json");
         write_json_atomic(
             &marker,
             &FailureCleanupIntent {
                 message: message.clone(),
             },
         )?;
-        self.update(
+        store.update(
             id,
             JobEvent::FailureCleanupStarted,
             "cleaning",
@@ -1071,14 +1089,14 @@ impl JobStore {
             1,
             "Removing output from the failed attempt",
         )?;
-        match self.cleanup_cancelled_outputs(id) {
+        match store.cleanup_cancelled_outputs(id) {
             Ok(()) => {
                 let _ = fs::remove_file(marker);
-                self.finish_failed(id, message)?;
-                self.release_output_reservation(id)?;
+                store.finish_failed(id, message)?;
+                store.release_output_reservation(id)?;
             }
             Err(cleanup) => {
-                self.finish_cleanup_failed(
+                store.finish_cleanup_failed(
                     id,
                     &format!("job failed: {message}; cleanup failed: {cleanup}"),
                 )?;
@@ -1087,13 +1105,17 @@ impl JobStore {
         Ok(())
     }
 
-    pub(in super::super) fn finish_failed(&self, id: &str, message: String) -> Result<(), String> {
+    pub(in super::super) fn finish_failed(
+        store: &JobStore,
+        id: &str,
+        message: String,
+    ) -> Result<(), String> {
         if message == "cancelled" {
             return Ok(());
         }
-        let directory = self.root().join(id);
+        let directory = store.root().join(id);
         append_text(&directory.join("stderr.log"), &(message.clone() + "\n"))?;
-        self.commit_summary_change(id, Some("failed"), Some(&message), None, |_, next| {
+        store.commit_summary_change(id, Some("failed"), Some(&message), None, |_, next| {
             next.state =
                 JobStateMachine::apply(next.state, JobEvent::Failed).map_err(str::to_owned)?;
             next.finished_at_ms = Some(now_ms());
