@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! ROZT server composition root.
 //!
 //! Application, storage, rendering, and HTTP behavior live in their canonical child owners.
