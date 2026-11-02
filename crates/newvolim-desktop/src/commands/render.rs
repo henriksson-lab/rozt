@@ -1,6 +1,6 @@
 //! Native desktop host. The UI remains the CSR bundle; this crate never renders Leptos SSR.
 
-use std::{path::Path, sync::Mutex};
+use std::sync::Mutex;
 
 use newvolim_portable::routes::{
     annotation_placements, cache_pickable_depth, desktop_frame_size,
@@ -10,22 +10,18 @@ use newvolim_portable::routes::{
     palace_slice_aspect_ratios, palace_slice_payload, pick_local_dataset_annotation,
     pick_native_portable_annotation_for_session, pick_native_portable_scene_annotation_for_session,
     project_session_annotation_words, render_native_portable_scene_camera_draw_for_session,
-    AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement, ChannelStateInput,
-    ChannelStateInputExt, FramePayload, NativeLayerAdmission, NativePortableDrawRequest,
-    NativePortablePickRequest, NativePortableScenePickRequest, OrthogonalPayload,
-    PickableDepthCache,
+    AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement, FramePayload,
+    NativePortableDrawRequest, NativePortablePickRequest, NativePortableScenePickRequest,
+    OrthogonalPayload, PickableDepthCache,
 };
-use newvolim_portable::session::{
-    LoadedLocalChunk, LocalLayerChunkPlan, LocalLayerRenderRequest, LocalSession, SessionSummary,
-    SpatialChunkRegion,
-};
-use newvolim_render::{LayerRenderLimits, LayerRenderPlan};
+use newvolim_portable::session::{LocalSession, SpatialChunkRegion};
+use newvolim_render::LayerRenderLimits;
 use newvolim_scene::Annotation;
 use palace_frame::{
     render_local_zarr_attachments, render_local_zarr_orthogonal_at_png,
     render_local_zarr_orthogonal_png, render_local_zarr_with_camera_attachments,
     render_synthetic_orthogonal_at_png, render_synthetic_orthogonal_png, render_synthetic_png,
-    CameraControls, FrameSize,
+    CameraControls,
 };
 
 #[tauri::command]
