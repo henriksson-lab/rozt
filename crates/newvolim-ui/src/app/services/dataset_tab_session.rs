@@ -244,21 +244,21 @@ impl DatasetTabRegistry {
             .entry(key.clone())
             .or_insert_with(|| {
                 let owner = DatasetTabOwner::new(id);
-                owner
-                    .segmentation
-                    .apply(crate::app::SegmentationCommand::ModelsLoaded(
+                owner.segmentation.apply(
+                    crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
                         source.segmentation.models().get_untracked(),
-                    ));
-                owner
-                    .segmentation
-                    .apply(crate::app::SegmentationCommand::ModelSelected(
+                    ),
+                );
+                owner.segmentation.apply(
+                    crate::app::services::segmentation_store::SegmentationCommand::ModelSelected(
                         source.segmentation.model_revision_id().get_untracked(),
-                    ));
-                owner
-                    .presentation
-                    .apply(crate::app::PresentationCommand::SharedViewStaged(
+                    ),
+                );
+                owner.presentation.apply(
+                    crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(
                         source.presentation.pending_shared_view(),
-                    ));
+                    ),
+                );
                 Rc::new(owner)
             })
             .clone();

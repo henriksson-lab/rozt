@@ -11,10 +11,12 @@ impl SessionCapabilities {
     pub(in crate::app) fn show_plates(self) {
         self.plates
             .route
-            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Plates));
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                WorkspacePage::Plates,
+            ));
         self.plates
             .store
-            .apply(crate::app::PlateCommand::ErrorCleared);
+            .apply(crate::app::services::plate_store::PlateCommand::ErrorCleared);
         update_workspace_url(WorkspacePage::Plates, None, None);
         let origin = self.plates.origin.get_untracked();
         let connection_generation = self.plates.requests.connection_generation();
@@ -51,9 +53,11 @@ impl SessionCapabilities {
                             message.to_string(),
                         ) =>
                 {
-                    self.plates
-                        .store
-                        .apply(crate::app::PlateCommand::OpenFailed(message.to_string()))
+                    self.plates.store.apply(
+                        crate::app::services::plate_store::PlateCommand::OpenFailed(
+                            message.to_string(),
+                        ),
+                    )
                 }
                 Err(_) => {}
             }
@@ -63,10 +67,12 @@ impl SessionCapabilities {
     pub(in crate::app) fn open_plate(self, id: String) {
         self.plates
             .route
-            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Plates));
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                WorkspacePage::Plates,
+            ));
         self.plates
             .store
-            .apply(crate::app::PlateCommand::OpenStarted);
+            .apply(crate::app::services::plate_store::PlateCommand::OpenStarted);
         update_workspace_url(WorkspacePage::Plates, Some(&id), None);
         let origin = self.plates.origin.get_untracked();
         let connection_generation = self.plates.requests.connection_generation();
@@ -94,7 +100,7 @@ impl SessionCapabilities {
                 {
                     self.plates
                         .store
-                        .apply(crate::app::PlateCommand::PlateLoaded(plate));
+                        .apply(crate::app::services::plate_store::PlateCommand::PlateLoaded(plate));
                 }
                 Ok(_) => return,
                 Err(message)
@@ -108,9 +114,11 @@ impl SessionCapabilities {
                         message.to_string(),
                     );
                     if accepted {
-                        self.plates
-                            .store
-                            .apply(crate::app::PlateCommand::OpenFailed(message.to_string()));
+                        self.plates.store.apply(
+                            crate::app::services::plate_store::PlateCommand::OpenFailed(
+                                message.to_string(),
+                            ),
+                        );
                     } else {
                         return;
                     }
@@ -119,7 +127,7 @@ impl SessionCapabilities {
             }
             self.plates
                 .store
-                .apply(crate::app::PlateCommand::LoadingFinished);
+                .apply(crate::app::services::plate_store::PlateCommand::LoadingFinished);
         });
     }
 
@@ -176,9 +184,9 @@ impl SessionCapabilities {
             })
             .min_by_key(|(distance, _, _)| *distance);
         if let Some((_, row, column)) = next {
-            self.plates
-                .store
-                .apply(crate::app::PlateCommand::WellSelected(Some((row, column))));
+            self.plates.store.apply(
+                crate::app::services::plate_store::PlateCommand::WellSelected(Some((row, column))),
+            );
             request_animation_frame(|| {
                 if let Ok(Some(cell)) = document().query_selector(".plate-well.selected") {
                     cell.scroll_into_view();
@@ -193,14 +201,18 @@ impl SessionCapabilities {
     pub(in crate::app) fn show_plates(self) {
         self.plates
             .route
-            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Plates));
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                WorkspacePage::Plates,
+            ));
         update_workspace_url(WorkspacePage::Plates, None, None);
     }
 
     pub(in crate::app) fn open_plate(self, id: String) {
         self.plates
             .route
-            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Plates));
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                WorkspacePage::Plates,
+            ));
         update_workspace_url(WorkspacePage::Plates, Some(&id), None);
     }
 

@@ -302,14 +302,14 @@ pub(in crate::app) fn GatePanel() -> impl IntoView {
                             on:pointerdown=move|ev|{ev.stop_propagation();vertex_drag.set_value(Some(index));if let Some(target)=ev.current_target().and_then(|target|target.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}/>}
                     }).collect_view();
                     view! { <div class="gate-plot">
-                        <div class="gate-tools"><button class:active=move||tool.get()=="rectangle" on:click=move|_|{tool.set("rectangle".into());session.resources.measurements().apply(crate::app::MeasurementCommand::GateDraftCleared)}>"Rectangle"</button><button class:active=move||tool.get()=="polygon" on:click=move|_|{tool.set("polygon".into());session.resources.measurements().apply(crate::app::MeasurementCommand::GateDraftCleared)}>"Polygon"</button><button disabled=move||polygon_draft.get().len()<3 on:click=move|_|{session.gates.set_polygon(polygon_draft.get_untracked(),gate_additive.get_value());session.resources.measurements().apply(crate::app::MeasurementCommand::GateDraftCleared)}>"Finish polygon"</button></div>
+                        <div class="gate-tools"><button class:active=move||tool.get()=="rectangle" on:click=move|_|{tool.set("rectangle".into());session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::GateDraftCleared)}>"Rectangle"</button><button class:active=move||tool.get()=="polygon" on:click=move|_|{tool.set("polygon".into());session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::GateDraftCleared)}>"Polygon"</button><button disabled=move||polygon_draft.get().len()<3 on:click=move|_|{session.gates.set_polygon(polygon_draft.get_untracked(),gate_additive.get_value());session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::GateDraftCleared)}>"Finish polygon"</button></div>
                         <div class="gate-scatter-stack"
                             on:click=move |ev| if tool.get_untracked() == "rectangle" && !drag_moved.get_value() {
                                 if let Some(response) = click_response.as_ref() {
                                     select_nearest_gate_point(session, &ev, response, &click_object_name, x_range, y_range);
                                 }
                             }
-                            on:pointerdown=move|ev|if tool.get_untracked()=="rectangle"{gate_additive.set_value(ev.shift_key());drag_moved.set_value(false);drag_start.set_value(gate_pointer_value(&ev,x_range,y_range))}else if let Some(point)=gate_pointer_value(&ev,x_range,y_range){if polygon_draft.get_untracked().is_empty(){gate_additive.set_value(ev.shift_key())}session.resources.measurements().apply(crate::app::MeasurementCommand::GateDraftPointAdded(point))}
+                            on:pointerdown=move|ev|if tool.get_untracked()=="rectangle"{gate_additive.set_value(ev.shift_key());drag_moved.set_value(false);drag_start.set_value(gate_pointer_value(&ev,x_range,y_range))}else if let Some(point)=gate_pointer_value(&ev,x_range,y_range){if polygon_draft.get_untracked().is_empty(){gate_additive.set_value(ev.shift_key())}session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::GateDraftPointAdded(point))}
                             on:pointermove=move|ev|if let(Some(index),Some(point))=(vertex_drag.get_value(),gate_pointer_value(&ev,x_range,y_range)){let mut vertices=session.resources.measurements().gate_editor().get_untracked().map(|editor|current_polygon_vertices(&editor)).unwrap_or_default();if let Some(vertex)=vertices.get_mut(index){*vertex=point;session.gates.set_polygon(vertices,true)}}else if let(Some(start),Some(point))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if start!=point{drag_moved.set_value(true)}}
                             on:pointerup=move|ev|if vertex_drag.get_value().is_some(){vertex_drag.set_value(None)}else if tool.get_untracked()=="rectangle"{if let(Some(start),Some(end))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if drag_moved.get_value(){session.gates.set_polygon(vec![[start[0],start[1]],[end[0],start[1]],[end[0],end[1]],[start[0],end[1]]],gate_additive.get_value())}}drag_start.set_value(None)}
                             on:pointercancel=move|_|{vertex_drag.set_value(None);drag_start.set_value(None)}>
@@ -614,15 +614,15 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
                     <label title="Show intensity image volumes while retaining segmentation and object overlays">
                         <input type="checkbox" prop:checked=move || session.resources.presentation().image_volume_visible().get()
                             on:change=move |ev| {
-                                session.resources.presentation().apply(crate::app::PresentationCommand::ImageVolumeVisibilityChanged(event_target_checked(&ev)));
-                                session.resources.measurements().apply(crate::app::MeasurementCommand::ObjectMarkerCacheUpdated(None));
+                                session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::ImageVolumeVisibilityChanged(event_target_checked(&ev)));
+                                session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerCacheUpdated(None));
                                 session.request_volume();
                             }/>
                         " Show image volumes"
                     </label>
                     <label title="Use smaller lossy WebP frames only while the camera is moving. This can help on slow links but costs more server CPU; settled frames remain lossless.">
                         <input type="checkbox" prop:checked=move || session.resources.presentation().lossy_interactive_volume().get()
-                            on:change=move |ev| session.resources.presentation().apply(crate::app::PresentationCommand::InteractiveCompressionChanged(event_target_checked(&ev)))/>
+                            on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::InteractiveCompressionChanged(event_target_checked(&ev)))/>
                         " Lossy motion frames"
                     </label>
                     <label class="volume-depth-control"

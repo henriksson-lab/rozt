@@ -128,12 +128,12 @@ impl Session {
         self.resources
             .workspace()
             .slice_windows_restored(view.windows);
-        self.resources
-            .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
-        self.resources
-            .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::NavigationSeeded,
+        );
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
+        );
     }
 
     pub(in crate::app) fn sam_tool_supported(self, tool: AnnotationTool) -> bool {
@@ -198,17 +198,21 @@ impl Session {
             _ => None,
         };
         if let Some(preset) = replacement {
-            self.resources
-                .presentation()
-                .apply(crate::app::PresentationCommand::PaneLayoutSelected(preset));
+            self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::PaneLayoutSelected(
+                    preset,
+                ),
+            );
         }
         if matches!(
             self.resources.presentation().view_mode().get_untracked(),
             ViewMode::Grid | ViewMode::Xz | ViewMode::Yz | ViewMode::Volume
         ) {
-            self.resources
-                .presentation()
-                .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy));
+            self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                    ViewMode::Xy,
+                ),
+            );
         }
     }
 
@@ -433,18 +437,31 @@ impl Session {
                     save_open_datasets(&[]);
                     self.auth_session.set(Some(auth));
                     self.dataset_locators.set(Vec::new());
-                    self.analysis
-                        .apply(crate::app::AnalysisCommand::CollectionsLoaded(Vec::new()));
-                    self.analysis
-                        .apply(crate::app::AnalysisCommand::DisplayCollection(None));
-                    self.analysis
-                        .apply(crate::app::AnalysisCommand::DisplayEmbedding(None));
-                    self.analysis
-                        .apply(crate::app::AnalysisCommand::FocusPrimaryObject(None));
+                    self.analysis.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::CollectionsLoaded(
+                            Vec::new(),
+                        ),
+                    );
+                    self.analysis.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::DisplayCollection(
+                            None,
+                        ),
+                    );
+                    self.analysis.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::DisplayEmbedding(
+                            None,
+                        ),
+                    );
+                    self.analysis.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::FocusPrimaryObject(
+                            None,
+                        ),
+                    );
                     self.catalog.update(CatalogStore::clear);
-                    self.route.apply(crate::app::RouteCommand::PageOpened(
-                        WorkspacePage::Datasets,
-                    ));
+                    self.route
+                        .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                            WorkspacePage::Datasets,
+                        ));
                 }
                 Err(message)
                     if self.accepts_auth_request(&origin, connection, request_generation) =>
@@ -573,9 +590,10 @@ impl Session {
             {
                 self.open(next.route_token());
             } else {
-                self.route.apply(crate::app::RouteCommand::PageOpened(
-                    WorkspacePage::Datasets,
-                ));
+                self.route
+                    .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                        WorkspacePage::Datasets,
+                    ));
                 update_workspace_url(WorkspacePage::Datasets, None, None);
             }
         }
@@ -645,9 +663,11 @@ impl Session {
         // Stop the active owner's transport before switching the registry to the staging owner.
         // Its decoded caches and presentation signals remain owned by the inactive tab.
         let closing_render = self.resources.render();
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::DefaultViewPending(false));
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::DefaultViewPending(
+                false,
+            ),
+        );
         let mask_session = self.resources.segmentation().mask_session().get_untracked();
         let mask_dataset = self.dataset.get_untracked();
         let mask_origin = self.origin.get_untracked();
@@ -661,8 +681,8 @@ impl Session {
         if let Some(socket) = closing_render.transport().socket() {
             let _ = socket.borrow().ws.close();
         }
-        closing_render.apply(crate::app::RenderCommand::SocketDetached);
-        closing_render.apply(crate::app::RenderCommand::SocketSceneCleared);
+        closing_render.apply(crate::app::services::render_store::RenderCommand::SocketDetached);
+        closing_render.apply(crate::app::services::render_store::RenderCommand::SocketSceneCleared);
         if preserve_tab {
             self.resources.update_tabs(|owners| owners.deactivate());
         } else if let Some(key) = closing_tab.as_ref() {
@@ -692,12 +712,12 @@ impl Session {
         self.job_store.presentation().clear_label_preview();
         self.resources
             .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(
+            .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::LayoutReadinessChanged(
                 false,
             ));
-        self.resources
-            .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::NavigationSeedCleared);
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::NavigationSeedCleared,
+        );
         self.update_busy();
         true
     }
@@ -705,7 +725,9 @@ impl Session {
     pub(in crate::app) fn show_jobs(self) {
         self.job_store.presentation().close_form();
         self.route
-            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                WorkspacePage::Jobs,
+            ));
         let selected = self
             .job_store
             .presentation()
@@ -724,16 +746,20 @@ impl Session {
     pub(in crate::app) fn restore_workspace_route(self, route: WorkspaceRoute) {
         self.route.restore(route.clone());
         match route.page {
-            WorkspacePage::Datasets => self.route.apply(crate::app::RouteCommand::PageOpened(
-                WorkspacePage::Datasets,
-            )),
+            WorkspacePage::Datasets => {
+                self.route
+                    .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                        WorkspacePage::Datasets,
+                    ))
+            }
             WorkspacePage::Dataset => {
                 if let Some(dataset) = route.dataset {
                     self.open(dataset);
                 } else {
-                    self.route.apply(crate::app::RouteCommand::PageOpened(
-                        WorkspacePage::Datasets,
-                    ));
+                    self.route
+                        .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                            WorkspacePage::Datasets,
+                        ));
                 }
             }
             WorkspacePage::Jobs => {
@@ -748,7 +774,8 @@ impl Session {
                 if let Some(plate) = route.plate {
                     self.open_plate(plate);
                 } else {
-                    self.plate.apply(crate::app::PlateCommand::Closed);
+                    self.plate
+                        .apply(crate::app::services::plate_store::PlateCommand::Closed);
                 }
             }
             WorkspacePage::Analysis => {
@@ -756,8 +783,11 @@ impl Session {
                 if let Some(collection) = route.collection {
                     self.open_collection(collection);
                 } else {
-                    self.analysis
-                        .apply(crate::app::AnalysisCommand::DisplayCollection(None));
+                    self.analysis.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::DisplayCollection(
+                            None,
+                        ),
+                    );
                 }
             }
         }
@@ -769,7 +799,9 @@ impl Session {
             .select_form(crate::ui_capabilities::JobFormCapability::Convert);
         self.job_store.clear_selection();
         self.route
-            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                WorkspacePage::Jobs,
+            ));
         update_workspace_url(WorkspacePage::Jobs, None, None);
         self.refresh_jobs();
     }

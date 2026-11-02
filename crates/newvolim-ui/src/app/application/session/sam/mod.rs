@@ -67,10 +67,12 @@ impl Session {
                 if !self.workspace_requests.accepts(identity) {
                     return Err("SAM workspace changed while preparing prompts".into());
                 }
-                segmentation.apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
-                segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(
-                    HashMap::new(),
-                ));
+                segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::MaskSessionChanged(None));
+                segmentation.apply(
+                    crate::app::services::segmentation_store::SegmentationCommand::MaskTilesLoaded(
+                        HashMap::new(),
+                    ),
+                );
             }
             prompts.mask_session = None;
             return Ok(prompts);
@@ -110,10 +112,16 @@ impl Session {
             if !self.workspace_requests.accepts(identity) {
                 return Err("SAM workspace changed while preparing prompts".into());
             }
-            segmentation.apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
-            segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(
-                HashMap::new(),
-            ));
+            segmentation.apply(
+                crate::app::services::segmentation_store::SegmentationCommand::MaskSessionChanged(
+                    None,
+                ),
+            );
+            segmentation.apply(
+                crate::app::services::segmentation_store::SegmentationCommand::MaskTilesLoaded(
+                    HashMap::new(),
+                ),
+            );
         }
         if state.is_none() {
             let empty = newvolim_protocol::NoParameters {};
@@ -134,9 +142,11 @@ impl Session {
             if !self.workspace_requests.accepts(identity) {
                 return Err("SAM workspace changed while preparing prompts".into());
             }
-            segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(
-                HashMap::new(),
-            ));
+            segmentation.apply(
+                crate::app::services::segmentation_store::SegmentationCommand::MaskTilesLoaded(
+                    HashMap::new(),
+                ),
+            );
         }
         let mut state = state.expect("SAM mask session was created");
         let previous = segmentation.mask_tiles();
@@ -219,8 +229,8 @@ impl Session {
                         }
                         if self.workspace_requests.accepts(identity) {
                             segmentation
-                                .apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
-                            segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(
+                                .apply(crate::app::services::segmentation_store::SegmentationCommand::MaskSessionChanged(None));
+                            segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::MaskTilesLoaded(
                                 HashMap::new(),
                             ));
                         }
@@ -232,28 +242,40 @@ impl Session {
         if !self.workspace_requests.accepts(identity) {
             return Err("SAM workspace changed while preparing prompts".into());
         }
-        segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(wanted));
-        segmentation.apply(crate::app::SegmentationCommand::MaskSessionChanged(Some(
-            state.clone(),
-        )));
+        segmentation.apply(
+            crate::app::services::segmentation_store::SegmentationCommand::MaskTilesLoaded(wanted),
+        );
+        segmentation.apply(
+            crate::app::services::segmentation_store::SegmentationCommand::MaskSessionChanged(
+                Some(state.clone()),
+            ),
+        );
         prompts.mask_session = Some(SamMaskSessionRef {
             id: state.id.clone(),
             revision: state.revision,
         });
-        segmentation.apply(crate::app::SegmentationCommand::PromptMaskSessionChanged(
-            Some(SamMaskSessionRef {
-                id: state.id.clone(),
-                revision: state.revision,
-            }),
-        ));
+        segmentation.apply(
+            crate::app::services::segmentation_store::SegmentationCommand::PromptMaskSessionChanged(
+                Some(SamMaskSessionRef {
+                    id: state.id.clone(),
+                    revision: state.revision,
+                }),
+            ),
+        );
         if let Some(mut area) = segmentation.work_area().get_untracked() {
-            segmentation.apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
+            segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::WorkAreasGenerationAdvanced);
             area.mask = state.clone();
             area.prompts.mask_session = segmentation.prompts().get_untracked().mask_session;
-            segmentation.apply(crate::app::SegmentationCommand::WorkAreaActivated(Some(
-                area.clone(),
-            )));
-            segmentation.apply(crate::app::SegmentationCommand::WorkAreaUpserted(area));
+            segmentation.apply(
+                crate::app::services::segmentation_store::SegmentationCommand::WorkAreaActivated(
+                    Some(area.clone()),
+                ),
+            );
+            segmentation.apply(
+                crate::app::services::segmentation_store::SegmentationCommand::WorkAreaUpserted(
+                    area,
+                ),
+            );
         }
         prompts.mask_strokes.clear();
         Ok(prompts)

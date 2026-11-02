@@ -125,7 +125,7 @@ pub(in crate::app) fn BuildPyramidAction(dataset: String) -> impl IntoView {
                                     <button class="plain-button" on:click={
                                         let id = id.clone();
                                         move |_| {
-                                            session.route.apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));
+                                            session.route.apply(crate::app::core::route_store::RouteCommand::PageOpened(WorkspacePage::Jobs));
                                             session.select_job(id.clone());
                                         }
                                     }>"Show job"</button>
@@ -200,7 +200,7 @@ pub(in crate::app) fn LayerCard(
             <div class="card-header">
                 <button class="card-disclosure" aria-label="Show or hide image layer settings"
                     aria-expanded=move || expanded().to_string()
-                    on:click=move |_| { let next=!expanded(); session.resources.presentation().apply(crate::app::PresentationCommand::LayerCardDisclosure { id: layer_id, expanded: next }); }>
+                    on:click=move |_| { let next=!expanded(); session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::LayerCardDisclosure { id: layer_id, expanded: next }); }>
                     {move || if expanded() { "▼" } else { "▶" }}
                 </button>
                 <label class="card-title" title=format!("{}\n{}\n{}", display_name, source_path, source_revision)>

@@ -845,7 +845,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                         .unwrap_or(ViewMode::Xy);
                                                     session.select_sam_work_area(Some(area_id.clone()));
                                                     session.set_view_mode(view);
-                                                    session.route.apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Dataset));
+                                                    session.route.apply(crate::app::core::route_store::RouteCommand::PageOpened(WorkspacePage::Dataset));
                                                     if let Some(dataset) = session.dataset.get_untracked() {
                                                         update_workspace_url(WorkspacePage::Dataset, Some(&dataset), None);
                                                     }
@@ -919,7 +919,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             <p class="job-form-intro">"Segment a channel across a Z range with overlapping windows. Review keeps the result private until it is accepted."</p>
                             <div class="job-submit-grid">
                                 <h3 class="job-grid-heading">"Image and result"</h3>
-                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.resources.segmentation().result_name().get() on:input=move |ev| session.resources.segmentation().apply(crate::app::SegmentationCommand::ResultNamed(event_target_value(&ev)))/></label>
+                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.resources.segmentation().result_name().get() on:input=move |ev| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::ResultNamed(event_target_value(&ev)))/></label>
                                 <label>"Channel"<input type="number" min="0" prop:value=move || sam_channel.get().to_string() on:change=move |ev| set_u32_signal(sam_channel, &ev)/></label>
                                 <label>"Time"<input type="number" min="0" prop:value=move || sam_timepoint.get().to_string() on:change=move |ev| set_u32_signal(sam_timepoint, &ev)/></label>
                                 <h3 class="job-grid-heading">"Sampling"</h3>

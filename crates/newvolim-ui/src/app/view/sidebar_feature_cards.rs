@@ -168,12 +168,12 @@ pub(super) fn SamObjectControls() -> impl IntoView {
                         disabled=move || session.resources.segmentation().models().get().is_empty()
                         on:change=move |ev| {
                             let revision = event_target_value(&ev);
-                            session.resources.segmentation().apply(crate::app::SegmentationCommand::ModelSelected((!revision.is_empty()).then_some(revision)));
-                            session.resources.segmentation().apply(crate::app::SegmentationCommand::PreviewChanged(None));
-                            session.resources.segmentation().apply(crate::app::SegmentationCommand::CorrectionsLoaded(Vec::new()));
-                            session.resources.segmentation().apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
+                            session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::ModelSelected((!revision.is_empty()).then_some(revision)));
+                            session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(None));
+                            session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+                            session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
                             session.queue_sam_work_area_save();
-                            session.dispatch_ui(crate::app::SessionUiCommand::StatusChanged("Segmentation model changed; run Preview again".into()));
+                            session.dispatch_ui(crate::app::application::session::SessionUiCommand::StatusChanged("Segmentation model changed; run Preview again".into()));
                         }>
                         <Show when=move || !session.resources.segmentation().models().get().is_empty()
                             fallback=|| view! { <option value="">"Development predictor"</option> }>
@@ -229,7 +229,7 @@ pub(super) fn SamObjectControls() -> impl IntoView {
                             disclosure_label="Show or hide SAM objects"
                             on_toggle=Callback::new(move |_| {
                                 let next = !session.resources.presentation().sam_card_expanded().get_untracked().get(&disclosure_id).copied().unwrap_or(false);
-                                session.resources.presentation().apply(crate::app::PresentationCommand::SamCardDisclosure { id: disclosure_id.clone(), expanded: next });
+                                session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::SamCardDisclosure { id: disclosure_id.clone(), expanded: next });
                             })
                             header=Box::new(move || view! {
                                 <button class="card-title sam-area-title" class:active=active

@@ -163,7 +163,7 @@ fn AnalysisControls() -> impl IntoView {
                     <label>"Color:"
                         <select on:change=move |event| {
                             let value = event_target_value(&event);
-                            session.analysis.apply(crate::app::AnalysisCommand::ColorColumnChosen((!value.is_empty()).then_some(value)));
+                            session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ColorColumnChosen((!value.is_empty()).then_some(value)));
                             session.refresh_analysis_split_histograms();
                             session.refresh_analysis_query();
                             session.save_analysis_workspace();
@@ -197,7 +197,7 @@ fn AnalysisControls() -> impl IntoView {
                 view! {
                     <label title=title>"Histogram:"
                         <select on:change=move |ev| {
-                            session.analysis.apply(crate::app::AnalysisCommand::HistogramModeChosen(AnalysisHistogramMode::from_id(&event_target_value(&ev))));
+                            session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::HistogramModeChosen(AnalysisHistogramMode::from_id(&event_target_value(&ev))));
                             session.refresh_analysis_split_histograms();
                         }>
                             <option value="single" prop:selected=move || session.analysis.histogram_mode.get() == AnalysisHistogramMode::Single>"Single histogram"</option>
@@ -246,7 +246,7 @@ fn AnalysisControls() -> impl IntoView {
                         <code>{format!("{} [{:.4}, {:.4}]", predicate.column, predicate.minimum, predicate.maximum)}</code>
                     }/>
                     <button class="plain-button" on:click=move |_| {
-                        session.analysis.apply(crate::app::AnalysisCommand::CommitGates(Vec::new()));
+                        session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::CommitGates(Vec::new()));
                         session.refresh_analysis_query();
                         if let Some(column) = session.analysis.histogram_column.get_untracked() { session.load_analysis_histogram(column); }
                         session.save_analysis_workspace();

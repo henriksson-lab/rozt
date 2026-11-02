@@ -65,7 +65,7 @@ impl Session {
         };
         self.resources
             .measurements()
-            .apply(crate::app::MeasurementCommand::FeatureLoadStarted);
+            .apply(crate::app::services::measurement_store::MeasurementCommand::FeatureLoadStarted);
         self.update_busy();
         spawn_local(async move {
             match get_route(&target).await {
@@ -277,7 +277,7 @@ impl Session {
                         })
                         .collect();
                     self.resources.measurements().apply(
-                        crate::app::MeasurementCommand::ObjectsDiscovered {
+                        crate::app::services::measurement_store::MeasurementCommand::ObjectsDiscovered {
                             layers: object_layers,
                             tables: measurement_tables,
                             changed: objects_changed,
@@ -285,7 +285,7 @@ impl Session {
                     );
                     self.resources
                         .measurements()
-                        .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
+                        .apply(crate::app::services::measurement_store::MeasurementCommand::FeatureGenerationChanged);
                     if measurements_enabled {
                         self.refresh_object_reviews();
                     }
@@ -304,7 +304,7 @@ impl Session {
                         {
                             self.resources
                                 .measurements()
-                                .apply(crate::app::MeasurementCommand::FeatureLoadFinished);
+                                .apply(crate::app::services::measurement_store::MeasurementCommand::FeatureLoadFinished);
                             self.update_busy();
                             self.try_apply_pending_shared_view();
                         }
@@ -320,7 +320,7 @@ impl Session {
                     {
                         self.resources
                             .measurements()
-                            .apply(crate::app::MeasurementCommand::FeatureLoadFinished);
+                            .apply(crate::app::services::measurement_store::MeasurementCommand::FeatureLoadFinished);
                         self.update_busy();
                         self.fail(format!("feature layers: {message}"));
                     }
@@ -851,7 +851,7 @@ impl Session {
                     self.reload_object_layer(name.clone());
                     if let Some(id) = deleted_id {
                         self.resources.measurements().apply(
-                            crate::app::MeasurementCommand::ReviewUndoOffered {
+                            crate::app::services::measurement_store::MeasurementCommand::ReviewUndoOffered {
                                 layer: name.clone(),
                                 object_id: id,
                             },
@@ -859,7 +859,7 @@ impl Session {
                     } else if operation == ReviewOperation::Restore {
                         self.resources
                             .measurements()
-                            .apply(crate::app::MeasurementCommand::ReviewUndoDismissed);
+                            .apply(crate::app::services::measurement_store::MeasurementCommand::ReviewUndoDismissed);
                     }
                 }
                 Ok(_) => {}
@@ -1026,27 +1026,27 @@ impl Session {
         };
         self.resources
             .measurements()
-            .apply(crate::app::MeasurementCommand::GateDraftCleared);
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::Open(GateEditorState {
+            .apply(crate::app::services::measurement_store::MeasurementCommand::GateDraftCleared);
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::Open(GateEditorState {
                     object_name: name,
-                    plot: crate::app::GatePlotSpec::Histogram { x },
+                    plot: crate::measurement_gate::GatePlotSpec::Histogram { x },
                     lut: MeasurementLut::default(),
                     gate: GateDefinition::default(),
                     response: None,
                     loading: true,
                     error: None,
                 }),
-            ));
+            ),
+        );
         let current_preset = self.resources.presentation().pane_preset().get_untracked();
         if !matches!(
             current_preset,
             PanePreset::VolumeGate | PanePreset::TwoDGate
         ) {
             self.resources.presentation().apply(
-                crate::app::PresentationCommand::PreviousPaneRemembered(Some(current_preset)),
+                crate::app::services::presentation_store::PresentationCommand::PreviousPaneRemembered(Some(current_preset)),
             );
             if self
                 .resources
@@ -1055,20 +1055,22 @@ impl Session {
                 .get_untracked()
                 .is_some_and(|shape| shape[2] > 1)
             {
-                self.resources
-                    .presentation()
-                    .apply(crate::app::PresentationCommand::ViewSelected(
-                        ViewMode::Grid,
-                    ));
                 self.resources.presentation().apply(
-                    crate::app::PresentationCommand::PaneLayoutSelected(PanePreset::VolumeGate),
+                    crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                        ViewMode::Grid,
+                    ),
+                );
+                self.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::PaneLayoutSelected(PanePreset::VolumeGate),
                 );
             } else {
-                self.resources
-                    .presentation()
-                    .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy));
                 self.resources.presentation().apply(
-                    crate::app::PresentationCommand::PaneLayoutSelected(PanePreset::TwoDGate),
+                    crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                        ViewMode::Xy,
+                    ),
+                );
+                self.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::PaneLayoutSelected(PanePreset::TwoDGate),
                 );
             }
         }
@@ -1077,11 +1079,11 @@ impl Session {
     }
 
     pub(in crate::app) fn close_gate_editor(self) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::Close,
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::Close,
+            ),
+        );
         for layer in self
             .resources
             .measurements()
@@ -1113,7 +1115,9 @@ impl Session {
                 .unwrap_or(fallback),
         );
         self.resources.presentation().apply(
-            crate::app::PresentationCommand::PreviousPaneRemembered(None),
+            crate::app::services::presentation_store::PresentationCommand::PreviousPaneRemembered(
+                None,
+            ),
         );
     }
 
@@ -1266,9 +1270,9 @@ impl Session {
     pub(in crate::app) fn centre_object(self, centroid: [f64; 3]) {
         self.set_focus(centroid);
         if self.uses_plane_tile_cache() {
-            self.resources
-                .runtime()
-                .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+            self.resources.runtime().apply(
+                crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
+            );
         }
     }
 
@@ -1398,9 +1402,12 @@ impl Session {
     }
 
     pub(in crate::app) fn load_plane_objects(self, plane: Plane, bounds: [f64; 6]) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::PlaneBoundsObserved { plane, bounds });
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::PlaneBoundsObserved {
+                plane,
+                bounds,
+            },
+        );
         let tracking_enabled =
             crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
                 crate::ui_capabilities::OverlayCapability::Tracking,
@@ -1435,17 +1442,19 @@ impl Session {
                 .get_untracked(),
         ));
         if self.resources.measurements().last_overlay_key() != key {
-            self.resources
-                .measurements()
-                .apply(crate::app::MeasurementCommand::OverlayRequestChanged(key));
+            self.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::OverlayRequestChanged(
+                    key,
+                ),
+            );
             self.request_volume();
         }
     }
 
     pub(in crate::app) fn reload_object_layer(self, name: String) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::ObjectContentChanged);
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::ObjectContentChanged,
+        );
         for (plane, bounds) in self
             .resources
             .measurements()
@@ -1485,10 +1494,12 @@ impl Session {
             .copied()
             .unwrap_or(0)
             .wrapping_add(1);
-        store.apply(crate::app::MeasurementCommand::ObjectQueryStarted {
-            key: generation_key.clone(),
-            generation,
-        });
+        store.apply(
+            crate::app::services::measurement_store::MeasurementCommand::ObjectQueryStarted {
+                key: generation_key.clone(),
+                generation,
+            },
+        );
         let gate = (layer.display_mode == ObjectDisplayMode::Gated)
             .then(|| store.gate_editor().get_untracked())
             .flatten()
@@ -1899,7 +1910,7 @@ impl Session {
                     if !self.workspace_requests.accepts(&request_identity) {
                         return;
                     }
-                    store.apply(crate::app::MeasurementCommand::ObjectContextOpened(
+                    store.apply(crate::app::services::measurement_store::MeasurementCommand::ObjectContextOpened(
                         ObjectContextMenu {
                             client,
                             object_name: label_name,
@@ -1941,7 +1952,7 @@ impl Session {
                             .get("toggled")
                             .and_then(|value| value.as_bool())
                             .unwrap_or(true);
-                        store.apply(crate::app::MeasurementCommand::ObjectContextOpened(
+                        store.apply(crate::app::services::measurement_store::MeasurementCommand::ObjectContextOpened(
                             ObjectContextMenu {
                                 client,
                                 object_name: objects.clone(),

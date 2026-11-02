@@ -45,10 +45,10 @@ pub(super) fn AnalysisProjectionControls() -> impl IntoView {
             view! {
                 <div class="analysis-projection-controls">
                     <div class="analysis-view-buttons">
-                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(false, None, None); }>"2D"</button>
-                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(true, None, None); }>"3D"</button>
+                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(false, None, None); }>"2D"</button>
+                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(true, None, None); }>"3D"</button>
                         <Show when=move || has_diagnostics>
-                            <button class:active=move || session.analysis.scree_open.get() on:click=move |_|session.analysis.apply(crate::app::AnalysisCommand::ShowScree(true))>"Scree"</button>
+                            <button class:active=move || session.analysis.scree_open.get() on:click=move |_|session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(true))>"Scree"</button>
                         </Show>
                     </div>
                     <For each=move || {
@@ -62,7 +62,7 @@ pub(super) fn AnalysisProjectionControls() -> impl IntoView {
                         </select></label> }
                     }}/>
                     <Show when=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get()>
-                        <button class="plain-button" on:click=move |_|session.analysis.apply(crate::app::AnalysisCommand::MoveCamera([0.65,-0.45,1.0]))>"Reset view"</button>
+                        <button class="plain-button" on:click=move |_|session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::MoveCamera([0.65,-0.45,1.0]))>"Reset view"</button>
                     </Show>
                 </div>
             }

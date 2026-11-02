@@ -17,10 +17,10 @@ impl Session {
                 value: None,
             });
         }
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::SelectionCleared,
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::SelectionCleared,
+            ),
+        );
     }
 }

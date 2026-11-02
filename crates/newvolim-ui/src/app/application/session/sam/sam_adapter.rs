@@ -26,9 +26,9 @@ impl Session {
             .unwrap_or_else(|| {
                 self.resources.workspace().crosshair.get_untracked()[Axis3::Z.index()]
             });
-        self.resources
-            .segmentation()
-            .apply(crate::app::SegmentationCommand::PromptEdited { z, edit });
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::PromptEdited { z, edit },
+        );
         self.queue_sam_work_area_save();
         self.set_ui_status("SAM prompts changed; saving…");
     }
@@ -43,7 +43,7 @@ impl Session {
         {
             self.resources
                 .segmentation()
-                .apply(crate::app::SegmentationCommand::PromptUndo);
+                .apply(crate::app::services::segmentation_store::SegmentationCommand::PromptUndo);
             self.queue_sam_work_area_save();
             self.set_ui_status("SAM prompts changed; press Preview");
         }
@@ -59,7 +59,7 @@ impl Session {
         {
             self.resources
                 .segmentation()
-                .apply(crate::app::SegmentationCommand::PromptRedo);
+                .apply(crate::app::services::segmentation_store::SegmentationCommand::PromptRedo);
             self.queue_sam_work_area_save();
             self.set_ui_status("SAM prompts changed; press Preview");
         }
@@ -97,22 +97,22 @@ impl Session {
                             return;
                         }
                         segmentation
-                            .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
-                        segmentation.apply(crate::app::SegmentationCommand::PromptsRestored(
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::WorkAreasGenerationAdvanced);
+                        segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PromptsRestored(
                             cleared.prompts.clone(),
                         ));
-                        segmentation.apply(crate::app::SegmentationCommand::MaskSessionChanged(
+                        segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::MaskSessionChanged(
                             Some(cleared.mask.clone()),
                         ));
-                        segmentation.apply(crate::app::SegmentationCommand::MaskTilesLoaded(
+                        segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::MaskTilesLoaded(
                             HashMap::new(),
                         ));
-                        segmentation.apply(crate::app::SegmentationCommand::PreviewChanged(None));
-                        segmentation.apply(crate::app::SegmentationCommand::WorkAreaActivated(
+                        segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(None));
+                        segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::WorkAreaActivated(
                             Some(cleared.clone()),
                         ));
                         segmentation
-                            .apply(crate::app::SegmentationCommand::WorkAreaUpserted(cleared));
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::WorkAreaUpserted(cleared));
                         annotations.dispatch(AnnotationCommand::ClearDraft);
                         self.set_ui_status("SAM work area cleared");
                     }
@@ -149,14 +149,14 @@ impl Session {
 
     pub(in crate::app) fn discard_sam_mask_session(self) {
         let session = self.resources.segmentation().mask_session().get_untracked();
-        self.resources
-            .segmentation()
-            .apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
-        self.resources
-            .segmentation()
-            .apply(crate::app::SegmentationCommand::MaskTilesLoaded(
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::MaskSessionChanged(None),
+        );
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::MaskTilesLoaded(
                 HashMap::new(),
-            ));
+            ),
+        );
         let (Some(session), Some(dataset)) = (session, self.dataset.get_untracked()) else {
             return;
         };
@@ -216,14 +216,18 @@ impl Session {
             || segmentation.area_save_dirty().get_untracked()
             || local_state_not_acknowledged
         {
-            segmentation.apply(crate::app::SegmentationCommand::PreviewAfterSaveChanged(
+            segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PreviewAfterSaveChanged(
                 true,
             ));
-            segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(true));
+            segmentation.apply(
+                crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(
+                    true,
+                ),
+            );
             self.status
                 .set("Saving SAM prompts, then updating the preview…".into());
             if !segmentation.area_save_inflight().get_untracked() {
-                segmentation.apply(crate::app::SegmentationCommand::AreaSaveDirtyChanged(true));
+                segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::AreaSaveDirtyChanged(true));
                 self.save_sam_work_area();
             }
             return;
@@ -251,7 +255,9 @@ impl Session {
         let plane = area.plane;
         let model_revision_id = segmentation.model_revision_id().get_untracked();
         let work_area_id = Some(area.id.clone());
-        segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(true));
+        segmentation.apply(
+            crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(true),
+        );
         self.set_ui_status("Updating SAM preview…");
         spawn_local(async move {
             let prompts = match self
@@ -264,7 +270,7 @@ impl Session {
                         && revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
-                            .apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                         self.fail(message.to_string());
                     }
                     return;
@@ -297,13 +303,13 @@ impl Session {
                         && response.prompt_revision
                             == segmentation.prompts().get_untracked().revision =>
                 {
-                    segmentation.apply(crate::app::SegmentationCommand::CandidateSelected(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::CandidateSelected(
                         response.selected_candidate,
                     ));
-                    segmentation.apply(crate::app::SegmentationCommand::PreviewChanged(Some(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(Some(
                         response,
                     )));
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     self.set_ui_status("SAM preview ready");
                     self.refresh_sam_work_areas();
                 }
@@ -312,7 +318,7 @@ impl Session {
                         && revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
-                            .apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     }
                 }
                 Err(message) => {
@@ -320,7 +326,7 @@ impl Session {
                         && revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
-                            .apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                         self.fail(message.to_string());
                     }
                 }
@@ -349,16 +355,20 @@ impl Session {
             .propagation_generation()
             .wrapping_add(1);
         self.resources.segmentation().apply(
-            crate::app::SegmentationCommand::PropagationGenerationSet(generation),
-        );
-        self.resources
-            .segmentation()
-            .apply(crate::app::SegmentationCommand::InferenceChanged(true));
-        self.resources.segmentation().apply(
-            crate::app::SegmentationCommand::PropagationPreviewSelected(None),
+            crate::app::services::segmentation_store::SegmentationCommand::PropagationGenerationSet(
+                generation,
+            ),
         );
         self.resources.segmentation().apply(
-            crate::app::SegmentationCommand::PropagationMasksLoaded(Vec::new()),
+            crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(true),
+        );
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::PropagationPreviewSelected(None),
+        );
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::PropagationMasksLoaded(
+                Vec::new(),
+            ),
         );
         self.set_ui_status("Preparing SAM z propagation…");
         spawn_local(async move {
@@ -381,7 +391,7 @@ impl Session {
                 Err(message) => {
                     if self.workspace_requests.accepts(&identity) {
                         segmentation
-                            .apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                         self.fail(message.to_string());
                     }
                     return;
@@ -391,9 +401,11 @@ impl Session {
                 return;
             }
             let id = status.id.clone();
-            segmentation.apply(crate::app::SegmentationCommand::PropagationChanged(Some(
-                status.clone(),
-            )));
+            segmentation.apply(
+                crate::app::services::segmentation_store::SegmentationCommand::PropagationChanged(
+                    Some(status.clone()),
+                ),
+            );
             loop {
                 if !self.workspace_requests.accepts(&identity)
                     || segmentation.propagation_generation() != generation
@@ -450,7 +462,7 @@ impl Session {
                                 .and_then(|candidate| candidate.mask.clone())
                             {
                                 segmentation.apply(
-                                    crate::app::SegmentationCommand::PropagationMaskRecorded((
+                                    crate::app::services::segmentation_store::SegmentationCommand::PropagationMaskRecorded((
                                         status.revision,
                                         z,
                                         mask,
@@ -459,15 +471,15 @@ impl Session {
                             }
                             if z == current_z {
                                 segmentation.apply(
-                                    crate::app::SegmentationCommand::CandidateSelected(
+                                    crate::app::services::segmentation_store::SegmentationCommand::CandidateSelected(
                                         preview.selected_candidate,
                                     ),
                                 );
                                 segmentation.apply(
-                                    crate::app::SegmentationCommand::PreviewChanged(Some(preview)),
+                                    crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(Some(preview)),
                                 );
                                 segmentation.apply(
-                                    crate::app::SegmentationCommand::PropagationPreviewSelected(
+                                    crate::app::services::segmentation_store::SegmentationCommand::PropagationPreviewSelected(
                                         Some(z),
                                     ),
                                 );
@@ -476,7 +488,7 @@ impl Session {
                         Err(message) => self.set_ui_status(message.to_string()),
                     }
                 }
-                segmentation.apply(crate::app::SegmentationCommand::PropagationChanged(Some(
+                segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationChanged(Some(
                     status.clone(),
                 )));
                 self.set_ui_status(format!(
@@ -490,7 +502,7 @@ impl Session {
                         )
                     });
                 if status.state.terminal() && all_previews_loaded {
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     if let Some(message) = status.error.clone() {
                         self.fail(message.to_string());
                     }
@@ -521,7 +533,7 @@ impl Session {
                     Err(message) => {
                         if self.workspace_requests.accepts(&identity) {
                             segmentation
-                                .apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                                .apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                             self.fail(message.to_string());
                         }
                         return;
@@ -545,11 +557,11 @@ impl Session {
             prompts: self.resources.segmentation().prompts().get_untracked(),
             direction: self.resources.segmentation().direction().get_untracked(),
         };
-        self.resources
-            .segmentation()
-            .apply(crate::app::SegmentationCommand::InferenceChanged(true));
         self.resources.segmentation().apply(
-            crate::app::SegmentationCommand::PropagationPreviewSelected(None),
+            crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(true),
+        );
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::PropagationPreviewSelected(None),
         );
         let generation = self
             .resources
@@ -557,7 +569,9 @@ impl Session {
             .propagation_generation()
             .wrapping_add(1);
         self.resources.segmentation().apply(
-            crate::app::SegmentationCommand::PropagationGenerationSet(generation),
+            crate::app::services::segmentation_store::SegmentationCommand::PropagationGenerationSet(
+                generation,
+            ),
         );
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -579,7 +593,7 @@ impl Session {
                     // Keep the previous volume preview visible and replace its slices as the
                     // corrected revision arrives. The current slice is fetched first.
                     let current_z = workspace.crosshair.get_untracked()[2];
-                    segmentation.apply(crate::app::SegmentationCommand::PropagationChanged(Some(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationChanged(Some(
                         status.clone(),
                     )));
                     let mut slices = status.available_z.clone();
@@ -619,7 +633,7 @@ impl Session {
                                 .and_then(|candidate| candidate.mask.clone())
                             {
                                 segmentation.apply(
-                                    crate::app::SegmentationCommand::PropagationMaskRecorded((
+                                    crate::app::services::segmentation_store::SegmentationCommand::PropagationMaskRecorded((
                                         status.revision,
                                         z,
                                         mask,
@@ -628,22 +642,22 @@ impl Session {
                             }
                             if z == current_z {
                                 segmentation.apply(
-                                    crate::app::SegmentationCommand::PreviewChanged(Some(preview)),
+                                    crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(Some(preview)),
                                 );
                                 segmentation.apply(
-                                    crate::app::SegmentationCommand::PropagationPreviewSelected(
+                                    crate::app::services::segmentation_store::SegmentationCommand::PropagationPreviewSelected(
                                         Some(z),
                                     ),
                                 );
                             }
                         }
                     }
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     self.set_ui_status("SAM z correction ready");
                 }
                 Ok(_) => {}
                 Err(message) if self.workspace_requests.accepts(&identity) => {
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     self.fail(message.to_string());
                 }
                 Err(_) => {}
@@ -663,7 +677,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        segmentation.apply(crate::app::SegmentationCommand::PropagationGenerationAdvanced);
+        segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationGenerationAdvanced);
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = crate::api::core::route_target::<
@@ -684,13 +698,13 @@ impl Session {
                     if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
-                    segmentation.apply(crate::app::SegmentationCommand::PropagationChanged(Some(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationChanged(Some(
                         status,
                     )));
-                    segmentation.apply(crate::app::SegmentationCommand::PropagationMasksLoaded(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationMasksLoaded(
                         Vec::new(),
                     ));
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     self.set_ui_status("SAM z propagation cancelled");
                 }
                 Err(message) if self.workspace_requests.accepts(&identity) => {
@@ -718,7 +732,9 @@ impl Session {
             result_name: segmentation.result_name().get_untracked(),
             label_id: segmentation.label_id().get_untracked(),
         };
-        segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(true));
+        segmentation.apply(
+            crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(true),
+        );
         self.set_ui_status("Publishing propagated SAM volume…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -740,15 +756,15 @@ impl Session {
                     if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
-                    segmentation.apply(crate::app::SegmentationCommand::PropagationChanged(None));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationChanged(None));
                     segmentation.apply(
-                        crate::app::SegmentationCommand::PropagationPreviewSelected(None),
+                        crate::app::services::segmentation_store::SegmentationCommand::PropagationPreviewSelected(None),
                     );
-                    segmentation.apply(crate::app::SegmentationCommand::PropagationMasksLoaded(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationMasksLoaded(
                         Vec::new(),
                     ));
-                    segmentation.apply(crate::app::SegmentationCommand::PreviewChanged(None));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(None));
                     self.clear_sam_prompts();
                     self.set_ui_status(format!(
                         "Published {} as a 3D object ({} foreground voxels)",
@@ -757,7 +773,7 @@ impl Session {
                     self.refresh_features();
                 }
                 Err(message) if self.workspace_requests.accepts(&identity) => {
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     self.fail(message.to_string());
                 }
                 Err(_) => {}
@@ -801,7 +817,9 @@ impl Session {
         let work_area_id = segmentation.work_area().get_untracked().map(|area| area.id);
         let model_revision_id = segmentation.model_revision_id().get_untracked();
         let corrections = segmentation.corrections().get_untracked();
-        segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(true));
+        segmentation.apply(
+            crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(true),
+        );
         self.set_ui_status("Publishing SAM label…");
         spawn_local(async move {
             let prompts = match self
@@ -814,7 +832,7 @@ impl Session {
                         && prompt_revision == segmentation.prompts().get_untracked().revision
                     {
                         segmentation
-                            .apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                         self.fail(message.to_string());
                     }
                     return;
@@ -853,12 +871,12 @@ impl Session {
                     if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
-                    segmentation.apply(crate::app::SegmentationCommand::PreviewChanged(None));
-                    segmentation.apply(crate::app::SegmentationCommand::CorrectionsLoaded(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(None));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionsLoaded(
                         Vec::new(),
                     ));
-                    segmentation.apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionRedoLoaded(
                         Vec::new(),
                     ));
                     self.clear_sam_prompts();
@@ -869,7 +887,7 @@ impl Session {
                     self.refresh_features();
                 }
                 Err(message) if self.workspace_requests.accepts(&identity) => {
-                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::InferenceChanged(false));
                     self.fail(message.to_string());
                 }
                 Err(_) => {}
@@ -925,9 +943,11 @@ impl Session {
             return;
         };
         let generation = segmentation.work_areas_generation().wrapping_add(1);
-        segmentation.apply(crate::app::SegmentationCommand::WorkAreasGenerationSet(
-            generation,
-        ));
+        segmentation.apply(
+            crate::app::services::segmentation_store::SegmentationCommand::WorkAreasGenerationSet(
+                generation,
+            ),
+        );
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = crate::api::core::route_target::<
@@ -948,7 +968,7 @@ impl Session {
                         && segmentation.work_areas_generation() == generation =>
                 {
                     let sole_area = (areas.len() == 1).then(|| areas[0].id.clone());
-                    segmentation.apply(crate::app::SegmentationCommand::WorkAreasLoaded(areas));
+                    segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::WorkAreasLoaded(areas));
                     // A persisted work area being visible in the sidebar while every prompt tool
                     // is disabled looks like a broken editor. With no choice to resolve, make the
                     // sole area active immediately. Multiple areas still require an explicit

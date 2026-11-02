@@ -258,7 +258,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             draw_object_overlay(&canvas, &[], viewport, None, &overlay)
         };
         session.resources.measurements().apply(
-            crate::app::MeasurementCommand::ObjectDrawCountsObserved {
+            crate::app::services::measurement_store::MeasurementCommand::ObjectDrawCountsObserved {
                 plane: pane_index,
                 counts,
             },
@@ -864,258 +864,259 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         let focus = viewport.focus_after_pan([(x - lx) as f64, (y - ly) as f64]);
         session.set_focus(focus);
     };
-    let on_up =
-        move |ev: web_sys::PointerEvent| {
-            let Some(finished) = gestures.finish(ev.pointer_id()) else {
-                return;
-            };
-            ev.prevent_default();
-            if let Some(pending) = finished.click {
-                if !finished.was_panning {
-                    match pending.tool {
-                        AnnotationTool::Point => session.add_annotation(Annotation {
-                            geometry: Geometry::Point(pending.at),
-                            plane: AnnotationPlane::at(
-                                session.resources.workspace().crosshair.get_untracked()
-                                    [plane.axes().2] as i32,
-                                session.resources.workspace().timepoint.get_untracked() as i32,
-                            ),
-                            orthogonal_plane: plane,
-                            ..Annotation::default()
-                        }),
-                        AnnotationTool::LandmarkPlace => session.add_landmark(plane, pending.at),
-                        AnnotationTool::LandmarkRelocate => {
-                            session.relocate_selected_landmark(plane, pending.at);
-                            session.resources.annotations().dispatch(
-                                AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect),
+    let on_up = move |ev: web_sys::PointerEvent| {
+        let Some(finished) = gestures.finish(ev.pointer_id()) else {
+            return;
+        };
+        ev.prevent_default();
+        if let Some(pending) = finished.click {
+            if !finished.was_panning {
+                match pending.tool {
+                    AnnotationTool::Point => session.add_annotation(Annotation {
+                        geometry: Geometry::Point(pending.at),
+                        plane: AnnotationPlane::at(
+                            session.resources.workspace().crosshair.get_untracked()[plane.axes().2]
+                                as i32,
+                            session.resources.workspace().timepoint.get_untracked() as i32,
+                        ),
+                        orthogonal_plane: plane,
+                        ..Annotation::default()
+                    }),
+                    AnnotationTool::LandmarkPlace => session.add_landmark(plane, pending.at),
+                    AnnotationTool::LandmarkRelocate => {
+                        session.relocate_selected_landmark(plane, pending.at);
+                        session
+                            .resources
+                            .annotations()
+                            .dispatch(AnnotationCommand::SelectTool(
+                                AnnotationTool::LandmarkSelect,
+                            ));
+                    }
+                    AnnotationTool::LandmarkSelect => {
+                        if let Some(layer) = pending.annotation_layer {
+                            session.annotations.select_layer(Some(layer));
+                        }
+                        session
+                            .resources
+                            .annotations()
+                            .dispatch(AnnotationCommand::SelectObject(pending.annotation));
+                    }
+                    AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
+                        session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddPoint(
+                            SamPointPrompt {
+                                xy: pending.at,
+                                positive: pending.tool == AnnotationTool::SamPositive,
+                            },
+                        ));
+                    }
+                    AnnotationTool::Select => {
+                        session
+                            .resources
+                            .annotations()
+                            .dispatch(AnnotationCommand::SelectObject(pending.annotation));
+                        if pending.annotation.is_none() {
+                            let cut_axis = plane.axes().2;
+                            let xyz = plane.frame().plane_to_xyz(
+                                [
+                                    pending.at[0].max(0.0).floor() as u32,
+                                    pending.at[1].max(0.0).floor() as u32,
+                                ],
+                                session.resources.workspace().crosshair.get_untracked()[cut_axis],
                             );
-                        }
-                        AnnotationTool::LandmarkSelect => {
-                            if let Some(layer) = pending.annotation_layer {
-                                session.annotations.select_layer(Some(layer));
-                            }
-                            session
-                                .resources
-                                .annotations()
-                                .dispatch(AnnotationCommand::SelectObject(pending.annotation));
-                        }
-                        AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
-                            session.edit_sam_prompts(
-                                crate::segmentation_state::PromptEdit::AddPoint(SamPointPrompt {
-                                    xy: pending.at,
-                                    positive: pending.tool == AnnotationTool::SamPositive,
-                                }),
+                            let radius = world_at(&ev)
+                                .map(|(_, viewport)| viewport.isotropic_pixel_radius(1.0))
+                                .unwrap_or(1.0);
+                            session.inspect_features(
+                                xyz,
+                                plane,
+                                pending.at,
+                                radius,
+                                pending.additive,
                             );
-                        }
-                        AnnotationTool::Select => {
-                            session
-                                .resources
-                                .annotations()
-                                .dispatch(AnnotationCommand::SelectObject(pending.annotation));
-                            if pending.annotation.is_none() {
-                                let cut_axis = plane.axes().2;
-                                let xyz = plane.frame().plane_to_xyz(
-                                    [
-                                        pending.at[0].max(0.0).floor() as u32,
-                                        pending.at[1].max(0.0).floor() as u32,
-                                    ],
-                                    session.resources.workspace().crosshair.get_untracked()
-                                        [cut_axis],
-                                );
-                                let radius = world_at(&ev)
-                                    .map(|(_, viewport)| viewport.isotropic_pixel_radius(1.0))
-                                    .unwrap_or(1.0);
-                                session.inspect_features(
-                                    xyz,
-                                    plane,
-                                    pending.at,
-                                    radius,
-                                    pending.additive,
-                                );
-                            }
-                        }
-                        _ => {
-                            unreachable!("only click tools and selection create click-pan gestures")
                         }
                     }
+                    _ => {
+                        unreachable!("only click tools and selection create click-pan gestures")
+                    }
                 }
-                return;
             }
-            if finished.was_panning {
-                return;
-            }
-            let tool = session.resources.annotations().tool.get_untracked();
-            if tool == AnnotationTool::Select
-                && session
+            return;
+        }
+        if finished.was_panning {
+            return;
+        }
+        let tool = session.resources.annotations().tool.get_untracked();
+        if tool == AnnotationTool::Select
+            && session
+                .resources
+                .measurements()
+                .proofread()
+                .with_untracked(|state| state.tool)
+                == Some(proofread::ProofTool::Paint)
+        {
+            let points = session.resources.annotations().draft.get_untracked();
+            session
+                .resources
+                .annotations()
+                .dispatch(AnnotationCommand::ClearDraft);
+            if let Some(first) = points.first().copied() {
+                let radius = world_at(&ev)
+                    .map(|(_, viewport)| viewport.isotropic_pixel_radius(1.0))
+                    .unwrap_or(1.0);
+                let diameter = session
                     .resources
                     .measurements()
                     .proofread()
-                    .with_untracked(|state| state.tool)
-                    == Some(proofread::ProofTool::Paint)
-            {
-                let points = session.resources.annotations().draft.get_untracked();
-                session
-                    .resources
-                    .annotations()
-                    .dispatch(AnnotationCommand::ClearDraft);
-                if let Some(first) = points.first().copied() {
-                    let radius = world_at(&ev)
-                        .map(|(_, viewport)| viewport.isotropic_pixel_radius(1.0))
-                        .unwrap_or(1.0);
-                    let diameter = session
-                        .resources
-                        .measurements()
-                        .proofread()
-                        .with_untracked(|state| state.paint_diameter)
-                        * radius;
-                    let cut_axis = plane.axes().2;
-                    let sample_xyz = plane.frame().plane_to_xyz(
-                        [
-                            first[0].floor().max(0.0) as u32,
-                            first[1].floor().max(0.0) as u32,
-                        ],
-                        session.resources.workspace().crosshair.get_untracked()[cut_axis],
-                    );
-                    session.paint_label_stroke(plane, points, diameter, sample_xyz);
-                }
-                return;
+                    .with_untracked(|state| state.paint_diameter)
+                    * radius;
+                let cut_axis = plane.axes().2;
+                let sample_xyz = plane.frame().plane_to_xyz(
+                    [
+                        first[0].floor().max(0.0) as u32,
+                        first[1].floor().max(0.0) as u32,
+                    ],
+                    session.resources.workspace().crosshair.get_untracked()[cut_axis],
+                );
+                session.paint_label_stroke(plane, points, diameter, sample_xyz);
             }
-            if tool == AnnotationTool::Select {
-                if let Some(drag) = gestures.annotation_drag() {
-                    gestures.set_annotation_drag(None);
-                    if let Some((at, _)) = world_at(&ev) {
-                        if (at[0] - drag.start[0]).hypot(at[1] - drag.start[1]) > 1e-6 {
-                            session.update_annotation(move_annotation_drag(&drag, at));
-                        }
+            return;
+        }
+        if tool == AnnotationTool::Select {
+            if let Some(drag) = gestures.annotation_drag() {
+                gestures.set_annotation_drag(None);
+                if let Some((at, _)) = world_at(&ev) {
+                    if (at[0] - drag.start[0]).hypot(at[1] - drag.start[1]) > 1e-6 {
+                        session.update_annotation(move_annotation_drag(&drag, at));
                     }
                 }
-            } else if tool == AnnotationTool::Profile {
-                let points = session.resources.annotations().draft.get_untracked();
-                if points.len() == 2
-                    && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
-                {
-                    let level = projection()
-                        .filter(|_| {
-                            !session
+            }
+        } else if tool == AnnotationTool::Profile {
+            let points = session.resources.annotations().draft.get_untracked();
+            if points.len() == 2
+                && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
+            {
+                let level = projection()
+                    .filter(|_| {
+                        !session
+                            .resources
+                            .workspace()
+                            .pyramid_shapes_xyz
+                            .get_untracked()
+                            .is_empty()
+                    })
+                    .map(|projection| {
+                        projection.pyramid_level(
+                            &session
                                 .resources
                                 .workspace()
                                 .pyramid_shapes_xyz
-                                .get_untracked()
-                                .is_empty()
-                        })
-                        .map(|projection| {
-                            projection.pyramid_level(
-                                &session
-                                    .resources
-                                    .workspace()
-                                    .pyramid_shapes_xyz
-                                    .get_untracked(),
-                            )
-                        })
-                        .unwrap_or(0);
-                    session.request_line_profile(plane, [points[0], points[1]], level);
-                    session
-                        .resources
-                        .annotations()
-                        .dispatch(AnnotationCommand::ClearDraft);
-                }
-            } else if matches!(
-                tool,
-                AnnotationTool::Rectangle
-                    | AnnotationTool::Ellipse
-                    | AnnotationTool::FreehandRegion
-                    | AnnotationTool::FreehandLine
-            ) {
-                if session.resources.annotations().draft.get_untracked().len() > 1 {
-                    session.finish_annotation_draft();
-                }
-            } else if tool == AnnotationTool::SamArea {
-                let points = session.resources.annotations().draft.get_untracked();
-                if points.len() == 2
-                    && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
-                {
-                    session.create_sam_work_area(plane, [points[0], points[1]]);
-                } else {
-                    session
-                        .resources
-                        .annotations()
-                        .dispatch(AnnotationCommand::ClearDraft);
-                }
-            } else if tool == AnnotationTool::SamBox {
-                let points = session.resources.annotations().draft.get_untracked();
-                if points.len() == 2
-                    && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
-                {
-                    let min_xy = [
-                        points[0][0].min(points[1][0]),
-                        points[0][1].min(points[1][1]),
-                    ];
-                    let max_xy = [
-                        points[0][0].max(points[1][0]),
-                        points[0][1].max(points[1][1]),
-                    ];
-                    session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddBox(
-                        SamBoxPrompt { min_xy, max_xy },
-                    ));
-                }
+                                .get_untracked(),
+                        )
+                    })
+                    .unwrap_or(0);
+                session.request_line_profile(plane, [points[0], points[1]], level);
                 session
                     .resources
                     .annotations()
                     .dispatch(AnnotationCommand::ClearDraft);
-            } else if tool.is_sam_brush() {
-                let points = session.resources.annotations().draft.get_untracked();
-                if !points.is_empty() {
-                    let mode = match tool {
-                        AnnotationTool::SamBrushAdd | AnnotationTool::SamCorrectionAdd => {
-                            SamMaskMode::Add
-                        }
-                        AnnotationTool::SamBrushSubtract | AnnotationTool::SamCorrectionRemove => {
-                            SamMaskMode::Subtract
-                        }
-                        AnnotationTool::SamCorrectionPick => {
-                            gestures.sam_pick_mode().unwrap_or(SamMaskMode::Subtract)
-                        }
-                        _ => SamMaskMode::Erase,
-                    };
-                    let pixel_radius = world_at(&ev)
-                        .map(|(_, viewport)| viewport.isotropic_pixel_radius(1.0))
-                        .unwrap_or(1.0);
-                    let radius_level_zero = session
-                        .resources
-                        .segmentation()
-                        .brush_diameter()
-                        .get_untracked()
-                        * 0.5
-                        * pixel_radius;
-                    let stroke = SamMaskStroke {
-                        mode,
-                        shape: SamMaskShape::Brush,
-                        radius_level_zero,
-                        points,
-                    };
-                    if matches!(
-                        tool,
-                        AnnotationTool::SamCorrectionAdd
-                            | AnnotationTool::SamCorrectionRemove
-                            | AnnotationTool::SamCorrectionPick
-                    ) {
-                        session
+            }
+        } else if matches!(
+            tool,
+            AnnotationTool::Rectangle
+                | AnnotationTool::Ellipse
+                | AnnotationTool::FreehandRegion
+                | AnnotationTool::FreehandLine
+        ) {
+            if session.resources.annotations().draft.get_untracked().len() > 1 {
+                session.finish_annotation_draft();
+            }
+        } else if tool == AnnotationTool::SamArea {
+            let points = session.resources.annotations().draft.get_untracked();
+            if points.len() == 2
+                && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
+            {
+                session.create_sam_work_area(plane, [points[0], points[1]]);
+            } else {
+                session
+                    .resources
+                    .annotations()
+                    .dispatch(AnnotationCommand::ClearDraft);
+            }
+        } else if tool == AnnotationTool::SamBox {
+            let points = session.resources.annotations().draft.get_untracked();
+            if points.len() == 2
+                && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
+            {
+                let min_xy = [
+                    points[0][0].min(points[1][0]),
+                    points[0][1].min(points[1][1]),
+                ];
+                let max_xy = [
+                    points[0][0].max(points[1][0]),
+                    points[0][1].max(points[1][1]),
+                ];
+                session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddBox(
+                    SamBoxPrompt { min_xy, max_xy },
+                ));
+            }
+            session
+                .resources
+                .annotations()
+                .dispatch(AnnotationCommand::ClearDraft);
+        } else if tool.is_sam_brush() {
+            let points = session.resources.annotations().draft.get_untracked();
+            if !points.is_empty() {
+                let mode = match tool {
+                    AnnotationTool::SamBrushAdd | AnnotationTool::SamCorrectionAdd => {
+                        SamMaskMode::Add
+                    }
+                    AnnotationTool::SamBrushSubtract | AnnotationTool::SamCorrectionRemove => {
+                        SamMaskMode::Subtract
+                    }
+                    AnnotationTool::SamCorrectionPick => {
+                        gestures.sam_pick_mode().unwrap_or(SamMaskMode::Subtract)
+                    }
+                    _ => SamMaskMode::Erase,
+                };
+                let pixel_radius = world_at(&ev)
+                    .map(|(_, viewport)| viewport.isotropic_pixel_radius(1.0))
+                    .unwrap_or(1.0);
+                let radius_level_zero = session
+                    .resources
+                    .segmentation()
+                    .brush_diameter()
+                    .get_untracked()
+                    * 0.5
+                    * pixel_radius;
+                let stroke = SamMaskStroke {
+                    mode,
+                    shape: SamMaskShape::Brush,
+                    radius_level_zero,
+                    points,
+                };
+                if matches!(
+                    tool,
+                    AnnotationTool::SamCorrectionAdd
+                        | AnnotationTool::SamCorrectionRemove
+                        | AnnotationTool::SamCorrectionPick
+                ) {
+                    session
                             .resources
                             .segmentation()
-                            .apply(crate::app::SegmentationCommand::CorrectionAdded(stroke));
-                    } else {
-                        session.edit_sam_prompts(
-                            crate::segmentation_state::PromptEdit::AddMaskStroke(stroke),
-                        );
-                    }
+                            .apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionAdded(stroke));
+                } else {
+                    session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddMaskStroke(
+                        stroke,
+                    ));
                 }
-                session
-                    .resources
-                    .annotations()
-                    .dispatch(AnnotationCommand::ClearDraft);
-                gestures.set_sam_pick_mode(None);
             }
-        };
+            session
+                .resources
+                .annotations()
+                .dispatch(AnnotationCommand::ClearDraft);
+            gestures.set_sam_pick_mode(None);
+        }
+    };
     let on_cancel = move |ev: web_sys::PointerEvent| {
         if !gestures.cancel(ev.pointer_id()) {
             return;
@@ -1160,12 +1161,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .measurements()
                 .proofread()
                 .with_untracked(|state| state.paint_diameter * factor);
-            session
-                .resources
-                .measurements()
-                .apply(crate::app::MeasurementCommand::Proofread(
-                    crate::app::ProofreadTransition::BrushDiameterSet(diameter),
-                ));
+            session.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                    crate::app::services::measurement_store::ProofreadTransition::BrushDiameterSet(
+                        diameter,
+                    ),
+                ),
+            );
             return;
         }
         if ev.shift_key()
@@ -1177,10 +1179,11 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .is_sam_brush()
         {
             let factor = (-ev.delta_y() * 0.002).exp();
-            session
-                .resources
-                .segmentation()
-                .apply(crate::app::SegmentationCommand::BrushDiameterScaled(factor));
+            session.resources.segmentation().apply(
+                crate::app::services::segmentation_store::SegmentationCommand::BrushDiameterScaled(
+                    factor,
+                ),
+            );
             return;
         }
         let Some(projection) = projection() else {
@@ -1260,9 +1263,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 session
                     .resources
                     .measurements()
-                    .apply(crate::app::MeasurementCommand::ObjectContextClosed);
+                    .apply(crate::app::services::measurement_store::MeasurementCommand::ObjectContextClosed);
                 session.resources.segmentation().apply(
-                    crate::app::SegmentationCommand::AreaContextMenuChanged(Some(
+                    crate::app::services::segmentation_store::SegmentationCommand::AreaContextMenuChanged(Some(
                         SamAreaContextMenu {
                             client: [ev.client_x(), ev.client_y()],
                             id: area.id.clone(),
@@ -1298,9 +1301,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 session
                     .resources
                     .measurements()
-                    .apply(crate::app::MeasurementCommand::ObjectContextClosed);
+                    .apply(crate::app::services::measurement_store::MeasurementCommand::ObjectContextClosed);
                 session.resources.segmentation().apply(
-                    crate::app::SegmentationCommand::AreaContextMenuChanged(Some(
+                    crate::app::services::segmentation_store::SegmentationCommand::AreaContextMenuChanged(Some(
                         SamAreaContextMenu {
                             client: [ev.client_x(), ev.client_y()],
                             id: area.id,
@@ -1313,7 +1316,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             }
         }
         session.resources.segmentation().apply(
-            crate::app::SegmentationCommand::AreaContextMenuChanged(None),
+            crate::app::services::segmentation_store::SegmentationCommand::AreaContextMenuChanged(
+                None,
+            ),
         );
         let mut nearest = None::<(f64, ObjectContextMenu)>;
         for layer in measurements_enabled
@@ -1355,12 +1360,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         if let Some((_, menu)) = nearest {
             ev.prevent_default();
             session.resources.segmentation().apply(
-                crate::app::SegmentationCommand::AreaContextMenuChanged(None),
+                crate::app::services::segmentation_store::SegmentationCommand::AreaContextMenuChanged(None),
             );
-            session
-                .resources
-                .measurements()
-                .apply(crate::app::MeasurementCommand::ObjectContextOpened(menu));
+            session.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::ObjectContextOpened(
+                    menu,
+                ),
+            );
         } else if labels_enabled && at[0] >= 0.0 && at[1] >= 0.0 {
             ev.prevent_default();
             let cut_axis = plane.axes().2;
@@ -1709,7 +1715,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     <span>{plane_position}</span>
                     <label title="Keep the shared crosshair fixed while zooming linked planes">
                         <input type="checkbox" prop:checked=move || session.resources.presentation().centered_2d_zoom().get()
-                            on:change=move |ev| session.resources.presentation().apply(crate::app::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
+                            on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
                         " Zoom around centre"
                     </label>
                     <div class="pane-menu-actions">

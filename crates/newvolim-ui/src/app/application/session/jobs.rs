@@ -113,9 +113,11 @@ impl Session {
                     self.job_store
                         .domain()
                         .catalog_loaded(definitions, output_roots);
-                    self.resources
-                        .segmentation()
-                        .apply(crate::app::SegmentationCommand::ModelsLoaded(models));
+                    self.resources.segmentation().apply(
+                        crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
+                            models,
+                        ),
+                    );
                     self.apply_dataset_list(datasets);
                     if let Some(id) = active_preview {
                         if matches!(
@@ -148,7 +150,7 @@ impl Session {
                             }
                             self.resources
                                 .runtime()
-                                .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+                                .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                         } else {
                             self.job_store.presentation().clear_label_preview();
                         }
@@ -287,10 +289,11 @@ impl Session {
                 Ok(target) => post_route(&target, &ModelAliasRequest { alias, revision_id }).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(models) => self
-                    .resources
-                    .segmentation()
-                    .apply(crate::app::SegmentationCommand::ModelsLoaded(models)),
+                Ok(models) => self.resources.segmentation().apply(
+                    crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
+                        models,
+                    ),
+                ),
                 Err(message) => self.fail(message.to_string()),
             }
         });
@@ -320,10 +323,11 @@ impl Session {
                 Ok(target) => post_route(&target, &ModelArchiveRequest { archived }).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(models) => self
-                    .resources
-                    .segmentation()
-                    .apply(crate::app::SegmentationCommand::ModelsLoaded(models)),
+                Ok(models) => self.resources.segmentation().apply(
+                    crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
+                        models,
+                    ),
+                ),
                 Err(message) => self.fail(message.to_string()),
             }
         });
@@ -908,7 +912,7 @@ impl Session {
                     self.job_store.presentation().label_preview_opened(preview);
                     self.resources
                         .runtime()
-                        .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+                        .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                     self.set_ui_status(if level_zero_tiles > 64 {
                         "SAM preview opened; zoom in to load completed regions (at most 64 live tiles at once)"
                     } else {
@@ -1002,7 +1006,7 @@ impl Session {
                         self.job_store.presentation().clear_label_preview();
                         self.resources
                             .runtime()
-                            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+                            .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                     }
                     self.job_store.clear_selection();
                     self.refresh_jobs();
@@ -1080,9 +1084,9 @@ impl Session {
             .is_some_and(|preview| completed.contains(&preview.job_id));
         if preview_was_cleared {
             self.job_store.presentation().clear_label_preview();
-            self.resources
-                .runtime()
-                .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+            self.resources.runtime().apply(
+                crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
+            );
         }
         self.clear_ui_error();
         self.status

@@ -33,15 +33,15 @@ impl Session {
                     && (layer.summary.has_segment_map
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::TargetSelected {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::TargetSelected {
                     layer: LayerId::new(name.clone()),
                     id: (id != 0).then_some(id),
                     has_map,
                 },
-            ));
+            ),
+        );
         if id == 0 {
             self.dispatch_feature(FeatureCommand::ClearLabelSelection {
                 layer: LayerId::new(name.clone()),
@@ -144,8 +144,8 @@ impl Session {
                 {
                     self.resources
                         .measurements()
-                        .apply(crate::app::MeasurementCommand::Proofread(
-                            crate::app::ProofreadTransition::FragmentCountResolved {
+                        .apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                            crate::app::services::measurement_store::ProofreadTransition::FragmentCountResolved {
                                 layer: layer_id,
                                 id: info.segment,
                                 count: info.fragment_count,
@@ -175,15 +175,15 @@ impl Session {
                     && (layer.summary.has_segment_map
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::TargetSelected {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::TargetSelected {
                     layer: LayerId::new(name),
                     id,
                     has_map,
                 },
-            ));
+            ),
+        );
         self.shell.status(match id {
             None => "No label selected".into(),
             Some(id) if has_map => format!("Selected {name} · segment {id}"),
@@ -245,16 +245,16 @@ impl Session {
                 {
                     None => {
                         self.resources.measurements().apply(
-                            crate::app::MeasurementCommand::Proofread(
-                                crate::app::ProofreadTransition::MergeSourceSelected(id),
+                            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                                crate::app::services::measurement_store::ProofreadTransition::MergeSourceSelected(id),
                             ),
                         );
                         self.select_proof_segment(name.to_owned(), id);
                     }
                     Some(first) if first != id => {
                         self.resources.measurements().apply(
-                            crate::app::MeasurementCommand::Proofread(
-                                crate::app::ProofreadTransition::MergeSourceCleared,
+                            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                                crate::app::services::measurement_store::ProofreadTransition::MergeSourceCleared,
                             ),
                         );
                         self.proof_merge(name.to_owned(), first, id);
@@ -292,15 +292,15 @@ impl Session {
             return;
         }
         let first = segment.is_none();
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::SplitSeedAdded {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::SplitSeedAdded {
                     segment: id,
                     xyz,
                     first,
                 },
-            ));
+            ),
+        );
         if first {
             self.select_proof_segment(name.to_owned(), id);
         }
@@ -308,30 +308,32 @@ impl Session {
 
     /// Start split mode with the point `xyz` of segment `id` as the first A seed.
     pub(in crate::app) fn start_split_at(self, name: String, id: u64, xyz: [u32; 3]) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::LayerSelected {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::LayerSelected {
                     layer: LayerId::new(name.clone()),
                 },
-            ));
+            ),
+        );
         self.proofread.set_tool(Some(ProofTool::Split));
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::SplitReset { message: None },
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::SplitReset {
+                    message: None,
+                },
+            ),
+        );
         self.add_split_seed(&name, id, xyz);
     }
 
     pub(in crate::app) fn cancel_split(self) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::SplitReset {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::SplitReset {
                     message: Some("Cancelled".into()),
                 },
-            ));
+            ),
+        );
     }
 
     pub(in crate::app) fn proof_merge(self, name: String, a: u64, b: u64) {
@@ -356,11 +358,13 @@ impl Session {
             a,
             b,
         };
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::OperationStarted(None),
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::OperationStarted(
+                    None,
+                ),
+            ),
+        );
         spawn_local(async move {
             match post_route(&target, &request).await {
                 Ok(response) if context.accepts() => {
@@ -440,11 +444,13 @@ impl Session {
             seeds_b: zyx(seeds_b),
             t: self.resources.workspace().timepoint.get_untracked(),
         };
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::OperationStarted(Some("Splitting…".into())),
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::OperationStarted(
+                    Some("Splitting…".into()),
+                ),
+            ),
+        );
         spawn_local(async move {
             match post_route(&target, &request).await {
                 Ok(response) if context.accepts() => {
@@ -457,8 +463,8 @@ impl Session {
                     }
                     self.resources
                         .measurements()
-                        .apply(crate::app::MeasurementCommand::Proofread(
-                            crate::app::ProofreadTransition::SplitReset { message: None },
+                        .apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                            crate::app::services::measurement_store::ProofreadTransition::SplitReset { message: None },
                         ));
                     self.proofread.message(format!(
                         "Split: {} keeps {} fragment(s), new segment {} has {} ({} faces cut)",
@@ -502,11 +508,13 @@ impl Session {
             point: Some([z, y, x]),
             t: self.resources.workspace().timepoint.get_untracked(),
         };
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::OperationStarted(None),
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::OperationStarted(
+                    None,
+                ),
+            ),
+        );
         spawn_local(async move {
             match post_route(&target, &request).await {
                 Ok(response) if context.accepts() => {
@@ -593,11 +601,13 @@ impl Session {
                 Ok(target) => target,
                 Err(message) => return self.proofread.message(message),
             };
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::OperationStarted(Some("Painting label…".into())),
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::OperationStarted(
+                    Some("Painting label…".into()),
+                ),
+            ),
+        );
         spawn_local(async move {
             match post_route(&target, &request).await {
                 Ok(response) if context.accepts() => {
@@ -684,11 +694,13 @@ impl Session {
             expected_revision: self.proofread.revision(&name),
         };
         let action = if redo { "Redo" } else { "Undo" };
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::OperationStarted(None),
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::OperationStarted(
+                    None,
+                ),
+            ),
+        );
         let origin = context.origin().to_owned();
         let path = newvolim_api_contracts::endpoints::DatasetLabelPath {
             dataset: context.dataset().to_owned(),
@@ -783,16 +795,16 @@ impl Session {
                 "a" | "A" => {
                     self.resources
                         .measurements()
-                        .apply(crate::app::MeasurementCommand::Proofread(
-                            crate::app::ProofreadTransition::SideSelected(SeedSide::A),
+                        .apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                            crate::app::services::measurement_store::ProofreadTransition::SideSelected(SeedSide::A),
                         ));
                     return true;
                 }
                 "b" | "B" => {
                     self.resources
                         .measurements()
-                        .apply(crate::app::MeasurementCommand::Proofread(
-                            crate::app::ProofreadTransition::SideSelected(SeedSide::B),
+                        .apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                            crate::app::services::measurement_store::ProofreadTransition::SideSelected(SeedSide::B),
                         ));
                     return true;
                 }

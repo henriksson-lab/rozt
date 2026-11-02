@@ -92,9 +92,11 @@ impl SessionCapabilities {
                         .analysis
                         .accepts_connection(connection_generation, &origin) =>
                 {
-                    self.analysis
-                        .store
-                        .apply(crate::app::AnalysisCommand::CollectionsLoaded(collections))
+                    self.analysis.store.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::CollectionsLoaded(
+                            collections,
+                        ),
+                    )
                 }
                 Err(message)
                     if self
@@ -110,21 +112,21 @@ impl SessionCapabilities {
 
     pub(in crate::app) fn close_analysis_collection(self) {
         self.analysis.store.retire_requests();
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(false),
+        );
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(false));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::DisplayCollection(None));
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::DisplayCollection(None));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::DisplayEmbedding(None));
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::DisplayEmbedding(None));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::FocusPrimaryObject(None));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::ResolveLocatedObject(None));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::FocusPrimaryObject(None));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::ResolveLocatedObject(None),
+        );
     }
 
     pub(in crate::app) fn begin_analysis_request(self, key: AnalysisQueryKey) -> RequestToken {
@@ -171,81 +173,83 @@ impl SessionCapabilities {
         self.analysis.set_status(format!("Opening analysis {id}…"));
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::DisplayEmbedding(None));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::DisplayEmbedding(None));
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::FocusPrimaryObject(None));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::FocusPrimaryObject(None));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::ResolveLocatedObject(None),
+        );
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::ResolveLocatedObject(None));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::CommitObjectSelection(
+            .apply(crate::app::services::analysis_store::AnalysisCommand::CommitObjectSelection(
                 Vec::new(),
             ));
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::CommitGates(Vec::new()));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::CommitGates(Vec::new()));
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::PresentHistogram(None));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::PresentHistogram(None));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::GroupedPresentHistogram(None),
+        );
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::HistogramColumnChosen(None),
+        );
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::GroupedPresentHistogram(None));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::HistogramColumnChosen(None));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::ColorColumnChosen(None));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::RestorePendingSelection(
+            .apply(crate::app::services::analysis_store::AnalysisCommand::ColorColumnChosen(None));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::RestorePendingSelection(
                 Vec::new(),
-            ));
+            ),
+        );
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::ChooseAxes(Vec::new()));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::ChooseAxes(Vec::new()));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::ChooseProjectionMode(false),
+        );
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::MoveCamera([0.65, -0.45, 1.0]),
+        );
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::ChooseProjectionMode(false));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::MoveCamera([0.65, -0.45, 1.0]));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::ShowScree(false));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(false));
         if let Some(cache) = load_analysis_workspace_cache(&id) {
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::CommitGates(cache.predicates));
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::ColorColumnChosen(
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::CommitGates(
+                    cache.predicates,
+                ),
+            );
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::ColorColumnChosen(
                     cache.color_column,
-                ));
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::HistogramColumnChosen(
+                ),
+            );
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::HistogramColumnChosen(
                     cache.histogram_column,
-                ));
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::RestorePendingSelection(
+                ),
+            );
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::RestorePendingSelection(
                     cache.selected_objects,
-                ));
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::ChooseAxes(cache.axes));
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::ChooseProjectionMode(
+                ),
+            );
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::ChooseAxes(cache.axes),
+            );
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::ChooseProjectionMode(
                     cache.view_3d,
-                ));
+                ),
+            );
         }
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(true));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(true),
+        );
         let origin = self.analysis.origin.get_untracked();
         let request_key = AnalysisQueryKey::collection(
             self.analysis_connection_authority(),
@@ -285,7 +289,7 @@ impl SessionCapabilities {
                         .is_none()
                     {
                         self.analysis.store.apply(
-                            crate::app::AnalysisCommand::HistogramColumnChosen(
+                            crate::app::services::analysis_store::AnalysisCommand::HistogramColumnChosen(
                                 first_measurement.clone(),
                             ),
                         );
@@ -310,16 +314,18 @@ impl SessionCapabilities {
                     if axes.len() < 3 {
                         self.analysis
                             .store
-                            .apply(crate::app::AnalysisCommand::ChooseProjectionMode(false));
+                            .apply(crate::app::services::analysis_store::AnalysisCommand::ChooseProjectionMode(false));
                     }
-                    self.analysis
-                        .store
-                        .apply(crate::app::AnalysisCommand::ChooseAxes(axes.clone()));
-                    self.analysis
-                        .store
-                        .apply(crate::app::AnalysisCommand::DisplayCollection(Some(
-                            manifest,
-                        )));
+                    self.analysis.store.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::ChooseAxes(
+                            axes.clone(),
+                        ),
+                    );
+                    self.analysis.store.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::DisplayCollection(
+                            Some(manifest),
+                        ),
+                    );
                     if let Some(embedding) = embedding {
                         let request = CollectionEmbeddingQuery {
                             embedding_id: EmbeddingId(embedding),
@@ -357,15 +363,15 @@ impl SessionCapabilities {
                                     .cloned()
                                     .collect::<Vec<_>>();
                                 self.analysis.store.apply(
-                                    crate::app::AnalysisCommand::FocusPrimaryObject(
+                                    crate::app::services::analysis_store::AnalysisCommand::FocusPrimaryObject(
                                         selected.last().cloned(),
                                     ),
                                 );
                                 self.analysis.store.apply(
-                                    crate::app::AnalysisCommand::CommitObjectSelection(selected),
+                                    crate::app::services::analysis_store::AnalysisCommand::CommitObjectSelection(selected),
                                 );
                                 self.analysis.store.apply(
-                                    crate::app::AnalysisCommand::DisplayEmbedding(Some(Arc::new(
+                                    crate::app::services::analysis_store::AnalysisCommand::DisplayEmbedding(Some(Arc::new(
                                         sample,
                                     ))),
                                 );
@@ -377,7 +383,7 @@ impl SessionCapabilities {
                                     message.to_string(),
                                 ) {
                                     self.analysis.store.apply(
-                                        crate::app::AnalysisCommand::MarkEmbeddingLoading(false),
+                                        crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(false),
                                     );
                                 }
                                 return;
@@ -398,15 +404,17 @@ impl SessionCapabilities {
                     {
                         self.analysis
                             .store
-                            .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(false));
+                            .apply(crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(false));
                     }
                     return;
                 }
             }
             if self.finish_analysis_request(request_token, &request_key) {
-                self.analysis
-                    .store
-                    .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(false));
+                self.analysis.store.apply(
+                    crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(
+                        false,
+                    ),
+                );
             }
         });
     }
@@ -441,9 +449,9 @@ impl SessionCapabilities {
             &newvolim_protocol::NoParameters {},
         );
         let request_token = self.begin_analysis_request(request_key.clone());
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(true));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(true),
+        );
         spawn_local(async move {
             match match target {
                 Ok(target) => post_route(&target, &request).await,
@@ -466,34 +474,36 @@ impl SessionCapabilities {
                         .filter(|point| selected_objects.contains(&point.object))
                         .cloned()
                         .collect::<Vec<_>>();
-                    self.analysis
-                        .store
-                        .apply(crate::app::AnalysisCommand::FocusPrimaryObject(
+                    self.analysis.store.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::FocusPrimaryObject(
                             selected.last().cloned(),
-                        ));
+                        ),
+                    );
                     self.analysis
                         .store
-                        .apply(crate::app::AnalysisCommand::CommitObjectSelection(selected));
-                    self.analysis
-                        .store
-                        .apply(crate::app::AnalysisCommand::DisplayEmbedding(Some(
-                            Arc::new(sample),
-                        )));
+                        .apply(crate::app::services::analysis_store::AnalysisCommand::CommitObjectSelection(selected));
+                    self.analysis.store.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::DisplayEmbedding(
+                            Some(Arc::new(sample)),
+                        ),
+                    );
                 }
                 Err(message) => {
                     if self.fail_analysis_request(request_token, &request_key, message.to_string())
                     {
                         self.analysis
                             .store
-                            .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(false));
+                            .apply(crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(false));
                     }
                     return;
                 }
             }
             if self.finish_analysis_request(request_token, &request_key) {
-                self.analysis
-                    .store
-                    .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(false));
+                self.analysis.store.apply(
+                    crate::app::services::analysis_store::AnalysisCommand::MarkEmbeddingLoading(
+                        false,
+                    ),
+                );
             }
         });
     }
@@ -539,17 +549,17 @@ impl SessionCapabilities {
                 axes[index] = axis;
             }
         }
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::ChooseProjectionMode(
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::ChooseProjectionMode(
                 wanted == 3,
-            ));
+            ),
+        );
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::ChooseAxes(axes));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::MoveCamera([0.65, -0.45, 1.0]));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::ChooseAxes(axes));
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::MoveCamera([0.65, -0.45, 1.0]),
+        );
         self.refresh_analysis_query();
         self.save_analysis_workspace();
     }
@@ -580,11 +590,11 @@ impl SessionCapabilities {
                     if !self.finish_analysis_request(request_token, &request_key) {
                         return;
                     }
-                    self.analysis
-                        .store
-                        .apply(crate::app::AnalysisCommand::DisplayCollection(Some(
-                            manifest,
-                        )));
+                    self.analysis.store.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::DisplayCollection(
+                            Some(manifest),
+                        ),
+                    );
                     self.analysis.set_status("Image metadata refreshed");
                     self.refresh_analysis_query();
                 }
@@ -599,11 +609,11 @@ impl SessionCapabilities {
         let Some(collection) = self.analysis.store.selected_collection.get_untracked() else {
             return;
         };
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::HistogramColumnChosen(Some(
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::HistogramColumnChosen(Some(
                 column.clone(),
-            )));
+            )),
+        );
         self.refresh_analysis_split_histograms();
         let histogram_column = column.clone();
         let request = CollectionHistogramRequest {
@@ -639,11 +649,13 @@ impl SessionCapabilities {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => self
-                    .analysis
-                    .apply(crate::app::AnalysisCommand::PresentHistogram(Some(
-                        histogram,
-                    ))),
+                Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => {
+                    self.analysis.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::PresentHistogram(
+                            Some(histogram),
+                        ),
+                    )
+                }
                 Ok(_) => {}
                 Err(message) => {
                     self.fail_analysis_request(request_token, &request_key, message.to_string());
@@ -686,9 +698,11 @@ impl SessionCapabilities {
         {
             self.load_analysis_grouped_histogram();
         } else {
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::GroupedPresentHistogram(None));
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::GroupedPresentHistogram(
+                    None,
+                ),
+            );
         }
     }
 
@@ -728,14 +742,14 @@ impl SessionCapabilities {
             &newvolim_protocol::NoParameters {},
         );
         let request_token = self.begin_analysis_request(request_key.clone());
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::MarkGroupedHistogramLoading(
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::MarkGroupedHistogramLoading(
                 true,
-            ));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::GroupedPresentHistogram(None));
+            ),
+        );
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::GroupedPresentHistogram(None),
+        );
         spawn_local(async move {
             match match target {
                 Ok(target) => post_route(&target, &request).await,
@@ -743,7 +757,7 @@ impl SessionCapabilities {
             } {
                 Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => self
                     .analysis
-                    .apply(crate::app::AnalysisCommand::GroupedPresentHistogram(Some(
+                    .apply(crate::app::services::analysis_store::AnalysisCommand::GroupedPresentHistogram(Some(
                         histogram,
                     ))),
                 Ok(_) => return,
@@ -751,7 +765,7 @@ impl SessionCapabilities {
                     if self.fail_analysis_request(request_token, &request_key, message.to_string())
                     {
                         self.analysis.store.apply(
-                            crate::app::AnalysisCommand::MarkGroupedHistogramLoading(false),
+                            crate::app::services::analysis_store::AnalysisCommand::MarkGroupedHistogramLoading(false),
                         );
                     }
                     return;
@@ -759,7 +773,7 @@ impl SessionCapabilities {
             }
             if self.accepts_analysis_request(request_token, &request_key) {
                 self.analysis.store.apply(
-                    crate::app::AnalysisCommand::MarkGroupedHistogramLoading(false),
+                    crate::app::services::analysis_store::AnalysisCommand::MarkGroupedHistogramLoading(false),
                 );
             }
         });
@@ -777,7 +791,7 @@ impl SessionCapabilities {
         }
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::CommitGates(predicates));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::CommitGates(predicates));
         self.refresh_analysis_query();
         self.load_analysis_histogram(column);
         self.save_analysis_workspace();
@@ -808,7 +822,7 @@ impl SessionCapabilities {
         });
         self.analysis
             .store
-            .apply(crate::app::AnalysisCommand::CommitGates(predicates));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::CommitGates(predicates));
         self.refresh_analysis_query();
         if let Some(column) = self.analysis.store.histogram_column.get_untracked() {
             self.load_analysis_histogram(column);
@@ -827,15 +841,17 @@ impl SessionCapabilities {
             } else {
                 selected.push(point.clone());
             }
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::CommitObjectSelection(selected));
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::CommitObjectSelection(
+                    selected,
+                ),
+            );
         } else {
-            self.analysis
-                .store
-                .apply(crate::app::AnalysisCommand::CommitObjectSelection(vec![
+            self.analysis.store.apply(
+                crate::app::services::analysis_store::AnalysisCommand::CommitObjectSelection(vec![
                     point.clone(),
-                ]));
+                ]),
+            );
         }
         let primary = self
             .analysis
@@ -843,14 +859,14 @@ impl SessionCapabilities {
             .get_untracked()
             .last()
             .cloned();
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::FocusPrimaryObject(
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::FocusPrimaryObject(
                 primary.clone(),
-            ));
-        self.analysis
-            .store
-            .apply(crate::app::AnalysisCommand::ResolveLocatedObject(None));
+            ),
+        );
+        self.analysis.store.apply(
+            crate::app::services::analysis_store::AnalysisCommand::ResolveLocatedObject(None),
+        );
         self.save_analysis_workspace();
         let (Some(primary), Some(collection)) = (
             primary,
@@ -883,11 +899,11 @@ impl SessionCapabilities {
                 Err(error) => Err(error.into()),
             } {
                 Ok(located) if self.finish_analysis_request(request_token, &request_key) => {
-                    self.analysis
-                        .store
-                        .apply(crate::app::AnalysisCommand::ResolveLocatedObject(
+                    self.analysis.store.apply(
+                        crate::app::services::analysis_store::AnalysisCommand::ResolveLocatedObject(
                             located.into_iter().next(),
-                        ));
+                        ),
+                    );
                 }
                 Ok(_) => {}
                 Err(message) => {
@@ -930,7 +946,7 @@ impl SessionCapabilities {
     pub(in crate::app) fn show_analysis(self) {
         self.analysis
             .route
-            .apply(crate::app::RouteCommand::PageOpened(
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
                 WorkspacePage::Analysis,
             ));
         update_workspace_url(WorkspacePage::Analysis, None, None);
@@ -939,7 +955,7 @@ impl SessionCapabilities {
     pub(in crate::app) fn open_collection(self, id: String) {
         self.analysis
             .route
-            .apply(crate::app::RouteCommand::PageOpened(
+            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
                 WorkspacePage::Analysis,
             ));
         update_workspace_url(WorkspacePage::Analysis, Some(&id), None);

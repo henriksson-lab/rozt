@@ -37,7 +37,7 @@ fn update(
         return;
     }
     rows.set(value.annotations);
-    session.dispatch_ui(crate::app::SessionUiCommand::ErrorChanged(None));
+    session.dispatch_ui(crate::app::application::session::SessionUiCommand::ErrorChanged(None));
     session.request_volume();
 }
 fn fail(session: Session, target: &Target, message: String) {

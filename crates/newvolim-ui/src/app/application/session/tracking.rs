@@ -258,12 +258,12 @@ impl Session {
             }
         }
         self.sync_tracking_isolation();
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
-        self.resources
-            .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::FeatureGenerationChanged,
+        );
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
+        );
     }
 
     /// Everything time-dependent the tracking views own, after a timepoint change.
@@ -287,11 +287,11 @@ impl Session {
                     })
                 });
         if changed {
-            self.resources
-                .measurements()
-                .apply(crate::app::MeasurementCommand::Gate(
-                    crate::app::GateTransition::FrameAdvanced(t),
-                ));
+            self.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::Gate(
+                    crate::app::services::measurement_store::GateTransition::FrameAdvanced(t),
+                ),
+            );
             self.gates.request_plot();
         }
     }
@@ -776,14 +776,14 @@ impl Session {
     /// Scope the open gate to the current timepoint (`true`) or to every timepoint.
     pub(in crate::app) fn set_gate_frame_scope(self, current_frame: bool) {
         let t = self.resources.workspace().timepoint.get_untracked();
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::FrameScopeSet {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::FrameScopeSet {
                     current: current_frame,
                     timepoint: t,
                 },
-            ));
+            ),
+        );
         self.gates.request_plot();
     }
 
@@ -791,16 +791,16 @@ impl Session {
         let Ok(stat) = serde_json::from_value::<TrackStat>(serde_json::Value::String(stat)) else {
             return;
         };
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Gate(
-                crate::app::GateTransition::TrackGateAdded {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::TrackGateAdded {
                     column,
                     stat,
                     min,
                     max,
                 },
-            ));
+            ),
+        );
         self.gates.request_plot();
     }
 }

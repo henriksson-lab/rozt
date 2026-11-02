@@ -172,7 +172,7 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
     }
 }
 
-fn pane_content_view(id: crate::app::PaneId, content: PaneContent) -> AnyView {
+fn pane_content_view(id: crate::workspace_presentation::PaneId, content: PaneContent) -> AnyView {
     match content {
         PaneContent::Slice(plane) => view! { <OrthoPaneLeaf plane=plane pane_id=id/> }.into_any(),
         PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),

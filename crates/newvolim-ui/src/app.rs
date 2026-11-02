@@ -12,28 +12,6 @@ mod view;
 
 pub use view::app_component::App;
 
-// Transitional qualified names still used by session/view call sites. These are crate-private
-// and should disappear as those call sites move to their canonical owners.
-pub(in crate::app) use crate::dataset_workspace::DatasetTabId;
-pub(in crate::app) use crate::measurement_gate::GatePlotSpec;
-pub(in crate::app) use crate::workspace_presentation::PaneId;
-pub(in crate::app) use application::session::SessionUiCommand;
-pub(in crate::app) use core::route_store::RouteCommand;
-pub(in crate::app) use core::workspace_request::WorkspaceRequestIdentity;
-pub(in crate::app) use features::measurements::object_ui_state::SelectedObjectRecord;
-pub(in crate::app) use services::analysis_store::AnalysisCommand;
-pub(in crate::app) use services::catalog_view_store::CatalogViewCommand;
-pub(in crate::app) use services::dataset_tab_session::DatasetRuntimeCommand;
-pub(in crate::app) use services::dataset_workspace::DatasetWorkspace;
-pub(in crate::app) use services::measurement_store::{
-    GateTransition, MeasurementCommand, ProfileTransition, ProofreadTransition,
-};
-pub(in crate::app) use services::placement_store::{PlacementCommand, PlacementDomainStore};
-pub(in crate::app) use services::plate_store::PlateCommand;
-pub(in crate::app) use services::presentation_store::PresentationCommand;
-pub(in crate::app) use services::render_store::{RenderCommand, RenderStore};
-pub(in crate::app) use services::segmentation_store::SegmentationCommand;
-
 #[cfg(test)]
 mod composition_regression_tests {
     use super::core::render_policy::should_present_server_volume_frame;

@@ -96,7 +96,7 @@ pub(in crate::app) fn PlacementControls(layer: LayerChannelSummary) -> impl Into
         <details class="image-placement" open=move || session.resources.placement().open().get().contains(&open_key.get_value())
             on:toggle=move |event: web_sys::Event| {
                 let open = event.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|e| e.has_attribute("open"));
-                session.resources.placement().apply(crate::app::PlacementCommand::DisclosureChanged { key: open_key.get_value(), open });
+                session.resources.placement().apply(crate::app::services::placement_store::PlacementCommand::DisclosureChanged { key: open_key.get_value(), open });
             }>
             <summary>"Placement"</summary>
             <div class="hint">{if fixed { "Reference image (fixed)" } else { "Proper rigid placement · Z/contact not fitted" }}</div>
@@ -123,8 +123,8 @@ pub(in crate::app) fn PlacementControls(layer: LayerChannelSummary) -> impl Into
                     }>"Undo"</button>
                     <button class="plain-button" on:click=move |_| session.set_image_placement(layer_id, RigidPlacement::IDENTITY, true)>"Reset"</button>
                 </div>
-                <label>"Rotation step (degrees)"<input type="number" step="any" prop:value=move || degrees.get() on:input=move |e| {let value=event_target_value(&e);degrees.set(value.clone());session.resources.placement().apply(crate::app::PlacementCommand::PreferenceChanged { key: preference_key.get_value(), degrees: value, pivot_landmark: pivot_landmark.get_untracked() });}/></label>
-                <label><input type="checkbox" prop:checked=move || pivot_landmark.get() on:change=move |e| {let value=event_target_checked(&e);pivot_landmark.set(value);session.resources.placement().apply(crate::app::PlacementCommand::PreferenceChanged { key: preference_key.get_value(), degrees: degrees.get_untracked(), pivot_landmark: value });}/>
+                <label>"Rotation step (degrees)"<input type="number" step="any" prop:value=move || degrees.get() on:input=move |e| {let value=event_target_value(&e);degrees.set(value.clone());session.resources.placement().apply(crate::app::services::placement_store::PlacementCommand::PreferenceChanged { key: preference_key.get_value(), degrees: value, pivot_landmark: pivot_landmark.get_untracked() });}/></label>
+                <label><input type="checkbox" prop:checked=move || pivot_landmark.get() on:change=move |e| {let value=event_target_checked(&e);pivot_landmark.set(value);session.resources.placement().apply(crate::app::services::placement_store::PlacementCommand::PreferenceChanged { key: preference_key.get_value(), degrees: degrees.get_untracked(), pivot_landmark: value });}/>
                     " Pivot at selected landmark (otherwise image centre)"</label>
                 <div class="row">
                     {["X", "Y", "Z"].into_iter().enumerate().flat_map(|(axis, name)| [-1., 1.].into_iter().map(move |sign| view! {

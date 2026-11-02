@@ -55,19 +55,21 @@ impl ProofreadController {
                 .annotations()
                 .dispatch(AnnotationCommand::ClearDraft);
         }
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::ToolSelected(tool),
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::ToolSelected(tool),
+            ),
+        );
     }
 
     pub(in crate::app) fn message(self, message: impl Into<String>) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::MessageFinished(message.into()),
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                crate::app::services::measurement_store::ProofreadTransition::MessageFinished(
+                    message.into(),
+                ),
+            ),
+        );
     }
 
     pub(in crate::app) fn revision(self, name: &str) -> u64 {

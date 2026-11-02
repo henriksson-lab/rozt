@@ -74,22 +74,22 @@ impl Session {
                             .zoom_restored(PerPlane::from_fn(|_| 1.0));
                         self.resources
                             .runtime()
-                            .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
+                            .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::NavigationSeeded);
                         let z = self.resources.workspace().crosshair.get_untracked()[2];
                         self.resources.segmentation().apply(
-                            crate::app::SegmentationCommand::PropagationRangeStart(
+                            crate::app::services::segmentation_store::SegmentationCommand::PropagationRangeStart(
                                 z.saturating_sub(16),
                             ),
                         );
                         self.resources.segmentation().apply(
-                            crate::app::SegmentationCommand::PropagationRangeEnd(
+                            crate::app::services::segmentation_store::SegmentationCommand::PropagationRangeEnd(
                                 z.saturating_add(16)
                                     .min(descriptor.voxel_shape_xyz[2].saturating_sub(1)),
                             ),
                         );
                         if descriptor.voxel_shape_xyz[2] > 1 {
                             self.resources.presentation().apply(
-                                crate::app::PresentationCommand::PaneLayoutSelected(
+                                crate::app::services::presentation_store::PresentationCommand::PaneLayoutSelected(
                                     PanePreset::VolumeReview,
                                 ),
                             );
@@ -101,7 +101,7 @@ impl Session {
                             }
                             self.mark_layout_changed();
                             self.resources.runtime().apply(
-                                crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(true),
+                                crate::app::services::dataset_tab_session::DatasetRuntimeCommand::LayoutReadinessChanged(true),
                             );
                             self.request_volume();
                         });

@@ -110,9 +110,11 @@ impl Session {
             }
             .await;
             match result {
-                Ok(snapshots) if self.workspace_requests.accepts(&identity) => {
-                    segmentation.apply(crate::app::SegmentationCommand::SnapshotsLoaded(snapshots))
-                }
+                Ok(snapshots) if self.workspace_requests.accepts(&identity) => segmentation.apply(
+                    crate::app::services::segmentation_store::SegmentationCommand::SnapshotsLoaded(
+                        snapshots,
+                    ),
+                ),
                 Ok(_) => {}
                 Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
@@ -336,35 +338,37 @@ impl Session {
         if movie_preview
             && self.resources.presentation().renderer().get_untracked() == Renderer::Browser
         {
-            self.resources
-                .presentation()
-                .apply(crate::app::PresentationCommand::RendererSelected(
+            self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::RendererSelected(
                     Renderer::Server,
-                ));
+                ),
+            );
             self.notice.set(Some(
                 "Movie preview uses the deterministic server renderer".into(),
             ));
         }
         if movie_preview {
             self.resources.presentation().apply(
-                crate::app::PresentationCommand::MovieFrameEvaluated(Some(scene.clone())),
+                crate::app::services::presentation_store::PresentationCommand::MovieFrameEvaluated(
+                    Some(scene.clone()),
+                ),
             );
         }
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::CameraChanged(Camera {
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::CameraChanged(Camera {
                 orientation: scene.camera.orientation,
                 zoom: scene.camera.zoom,
                 roll_degrees: 0.0,
-            }));
+            }),
+        );
         self.resources
             .workspace()
             .commands()
             .dispatch(DatasetCommand::FocusMoved(scene.camera.focus_xyz));
         // Explicit saved focus must survive the first image-shape response.
-        self.resources
-            .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::NavigationSeeded,
+        );
         self.resources
             .workspace()
             .commands()
@@ -374,11 +378,11 @@ impl Session {
                     .focus_xyz
                     .map(|value| value.max(0.0).floor() as u32),
             ));
-        self.resources
-            .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::DepthScaleChanged(
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::DepthScaleChanged(
                 scene.depth_scale,
-            ));
+            ),
+        );
         self.resources
             .workspace()
             .commands()
@@ -604,12 +608,12 @@ impl Session {
                     .change_layer_visibility(layer.id, state.visible);
             }
         }
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
-        self.resources
-            .runtime()
-            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::FeatureGenerationChanged,
+        );
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
+        );
         if movie_preview {
             self.request_volume();
         } else {
@@ -685,9 +689,11 @@ impl Session {
             }
             .await;
             match result {
-                Ok(movies) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::PresentationCommand::MoviesLoaded(movies))
-                }
+                Ok(movies) if self.workspace_requests.accepts(&identity) => presentation.apply(
+                    crate::app::services::presentation_store::PresentationCommand::MoviesLoaded(
+                        movies,
+                    ),
+                ),
                 Ok(_) => {}
                 Err(message) if self.workspace_requests.accepts(&identity) => {
                     self.fail(message.to_string())
@@ -717,10 +723,10 @@ impl Session {
                     .get_untracked()
                     .map(|editor| {
                         let (plot, x, y, color) = match editor.plot {
-                            crate::app::GatePlotSpec::Histogram { x } => {
+                            crate::measurement_gate::GatePlotSpec::Histogram { x } => {
                                 (SavedGatePlot::Histogram, x, None, None)
                             }
-                            crate::app::GatePlotSpec::Scatter { x, y, color } => {
+                            crate::measurement_gate::GatePlotSpec::Scatter { x, y, color } => {
                                 (SavedGatePlot::Scatter, x, Some(y), color)
                             }
                         };
@@ -838,9 +844,8 @@ impl Session {
             self.reconcile_viewer_snapshot_images(snapshot);
             return;
         }
-        self.resources
-            .placement()
-            .apply(crate::app::PlacementCommand::OverlaySelectionsLoaded(
+        self.resources.placement().apply(
+            crate::app::services::placement_store::PlacementCommand::OverlaySelectionsLoaded(
                 snapshot
                     .instance_overlays
                     .iter()
@@ -860,10 +865,11 @@ impl Session {
                         )
                     })
                     .collect(),
-            ));
-        self.resources
-            .placement()
-            .apply(crate::app::PlacementCommand::OverlayRevisionAdvanced);
+            ),
+        );
+        self.resources.placement().apply(
+            crate::app::services::placement_store::PlacementCommand::OverlayRevisionAdvanced,
+        );
         let available_channels = self
             .resources
             .workspace()
@@ -926,31 +932,31 @@ impl Session {
             xz: snapshot.workspace.zoom_2d[1],
             yz: snapshot.workspace.zoom_2d[2],
         });
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::AnalysisSplitResized(
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::AnalysisSplitResized(
                 snapshot.workspace.analysis_split_ratio.clamp(0.2, 0.8),
-            ));
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::GridSplitResized(
+            ),
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::GridSplitResized(
                 snapshot
                     .workspace
                     .grid_split_ratio
                     .map(|v| v.clamp(0.2, 0.8)),
-            ));
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::CenteredZoomChanged(
-                snapshot.workspace.centered_2d_zoom,
-            ));
+            ),
+        );
         self.resources.presentation().apply(
-            crate::app::PresentationCommand::ImageVolumeVisibilityChanged(
+            crate::app::services::presentation_store::PresentationCommand::CenteredZoomChanged(
+                snapshot.workspace.centered_2d_zoom,
+            ),
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::ImageVolumeVisibilityChanged(
                 snapshot.workspace.image_volume_visible,
             ),
         );
         self.resources.runtime().apply(
-            crate::app::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
                 snapshot.workspace.time_selection_policy,
             ),
         );
@@ -990,8 +996,8 @@ impl Session {
                 )) {
                     self.resources
                         .measurements()
-                        .apply(crate::app::MeasurementCommand::Profile(
-                            crate::app::ProfileTransition::NormalizeSet(normalize),
+                        .apply(crate::app::services::measurement_store::MeasurementCommand::Profile(
+                            crate::app::services::measurement_store::ProfileTransition::NormalizeSet(normalize),
                         ));
                     self.request_line_profile(plane, line, level);
                 } else {
@@ -1020,25 +1026,29 @@ impl Session {
                     .any(|layer| layer.summary.name == object_table)
                 {
                     let plot = match plot {
-                        SavedGatePlot::Histogram => Some(crate::app::GatePlotSpec::Histogram { x }),
-                        SavedGatePlot::Scatter => {
-                            y.map(|y| crate::app::GatePlotSpec::Scatter { x, y, color })
+                        SavedGatePlot::Histogram => {
+                            Some(crate::measurement_gate::GatePlotSpec::Histogram { x })
                         }
+                        SavedGatePlot::Scatter => y.map(|y| {
+                            crate::measurement_gate::GatePlotSpec::Scatter { x, y, color }
+                        }),
                     };
                     if let Some(plot) = plot {
-                        self.resources
-                            .measurements()
-                            .apply(crate::app::MeasurementCommand::Gate(
-                                crate::app::GateTransition::Open(GateEditorState {
-                                    object_name: object_table,
-                                    plot,
-                                    lut: MeasurementLut::default(),
-                                    gate: decode_gate(gate),
-                                    response: None,
-                                    loading: true,
-                                    error: None,
-                                }),
-                            ));
+                        self.resources.measurements().apply(
+                            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                                crate::app::services::measurement_store::GateTransition::Open(
+                                    GateEditorState {
+                                        object_name: object_table,
+                                        plot,
+                                        lut: MeasurementLut::default(),
+                                        gate: decode_gate(gate),
+                                        response: None,
+                                        loading: true,
+                                        error: None,
+                                    },
+                                ),
+                            ),
+                        );
                         self.gates.request_plot();
                     } else {
                         warnings.push("saved scatter gate has no Y axis".into());
@@ -1068,7 +1078,7 @@ impl Session {
                     .is_some_and(|identity| self.workspace_requests.accepts(identity))
                 {
                     self.layout_tick.update(|tick| *tick += 1);
-                    runtime.apply(crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(
+                    runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::LayoutReadinessChanged(
                         true,
                     ));
                 }
@@ -1154,12 +1164,14 @@ impl Session {
         if self.dataset.get_untracked().as_deref() != Some(shared.dataset_id.as_str()) {
             return;
         }
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::SharedViewStaged(None));
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::DefaultViewPending(false));
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(None),
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::DefaultViewPending(
+                false,
+            ),
+        );
         self.apply_viewer_snapshot(shared.snapshot);
     }
 }

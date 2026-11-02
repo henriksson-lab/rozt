@@ -408,7 +408,7 @@ impl Session {
                 != PanePreset::TwoDProfile
         {
             self.resources.presentation().apply(
-                crate::app::PresentationCommand::PreviousPaneRemembered(Some(
+                crate::app::services::presentation_store::PresentationCommand::PreviousPaneRemembered(Some(
                     self.resources.presentation().pane_preset().get_untracked(),
                 )),
             );
@@ -421,35 +421,39 @@ impl Session {
             .map(|channel| channel.source_index)
             .collect::<Vec<_>>();
         if channels.is_empty() {
-            self.resources
-                .measurements()
-                .apply(crate::app::MeasurementCommand::Profile(
-                    crate::app::ProfileTransition::Open(LineProfileView {
-                        plane,
-                        line,
-                        level,
-                        response: None,
-                        loading: false,
-                        error: Some("No enabled image channels to sample".into()),
-                    }),
-                ));
+            self.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::Profile(
+                    crate::app::services::measurement_store::ProfileTransition::Open(
+                        LineProfileView {
+                            plane,
+                            line,
+                            level,
+                            response: None,
+                            loading: false,
+                            error: Some("No enabled image channels to sample".into()),
+                        },
+                    ),
+                ),
+            );
             return;
         }
         let measurements = self.resources.measurements();
         let generation = measurements.profile_generation().wrapping_add(1);
-        measurements.apply(crate::app::MeasurementCommand::Profile(
-            crate::app::ProfileTransition::RequestStarted {
-                generation,
-                view: LineProfileView {
-                    plane,
-                    line,
-                    level,
-                    response: None,
-                    loading: true,
-                    error: None,
+        measurements.apply(
+            crate::app::services::measurement_store::MeasurementCommand::Profile(
+                crate::app::services::measurement_store::ProfileTransition::RequestStarted {
+                    generation,
+                    view: LineProfileView {
+                        plane,
+                        line,
+                        level,
+                        response: None,
+                        loading: true,
+                        error: None,
+                    },
                 },
-            },
-        ));
+            ),
+        );
         let path = newvolim_api_contracts::endpoints::DatasetPlanePath {
             dataset: context.dataset().to_owned(),
             plane: plane.route_token().into(),
@@ -478,21 +482,23 @@ impl Session {
             if !context.accepts() || measurements.profile_generation() != generation {
                 return;
             }
-            measurements.apply(crate::app::MeasurementCommand::Profile(
-                crate::app::ProfileTransition::RequestFinished {
-                    generation,
-                    result: result.map_err(|message| message.to_string()),
-                },
-            ));
+            measurements.apply(
+                crate::app::services::measurement_store::MeasurementCommand::Profile(
+                    crate::app::services::measurement_store::ProfileTransition::RequestFinished {
+                        generation,
+                        result: result.map_err(|message| message.to_string()),
+                    },
+                ),
+            );
         });
     }
 
     pub(in crate::app) fn close_line_profile(self) {
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Profile(
-                crate::app::ProfileTransition::Close,
-            ));
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Profile(
+                crate::app::services::measurement_store::ProfileTransition::Close,
+            ),
+        );
         self.resources
             .annotations()
             .dispatch(AnnotationCommand::ClearDraft);
@@ -504,7 +510,7 @@ impl Session {
                     .unwrap_or(PanePreset::TwoDReview),
             );
             self.resources.presentation().apply(
-                crate::app::PresentationCommand::PreviousPaneRemembered(None),
+                crate::app::services::presentation_store::PresentationCommand::PreviousPaneRemembered(None),
             );
         }
     }

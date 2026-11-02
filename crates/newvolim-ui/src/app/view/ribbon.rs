@@ -200,8 +200,8 @@ pub fn Ribbon() -> impl IntoView {
                         session.proofread.set_tool(Some(crate::app::features::labels::proofread::ProofTool::Select));
                         if let Some(layer) = session.proofread.layer() {
                             let name = layer.summary.name;
-                            session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(
-                                crate::app::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
+                            session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                                crate::app::services::measurement_store::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
                             ));
                             session.dispatch_feature(FeatureCommand::SetVisible {
                                 layer: LayerId::new(name), value: true,
@@ -368,7 +368,7 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
         <RibbonGroup label="Navigation">
             <label class="ribbon-check" title="Keep the shared crosshair fixed while wheel zooming linked orthogonal panes">
                 <input type="checkbox" prop:checked=move || session.resources.presentation().centered_2d_zoom().get()
-                    on:change=move |ev| session.resources.presentation().apply(crate::app::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
+                    on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
                 "Centre zoom"
             </label>
         </RibbonGroup>
@@ -378,7 +378,7 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                 {renderer_button(Renderer::Browser, "WebGPU", "Volume rendered in this browser: it plans residency itself and fetches only the chunks it misses")}
             </RibbonGroup>
             <RibbonGroup label="Camera">
-                <button class="tool-button" title="Reset only the 3D camera" on:click=move |_| { session.resources.presentation().apply(crate::app::PresentationCommand::CameraChanged(Camera::default())); session.request_volume(); }>"Reset 3D camera"</button>
+                <button class="tool-button" title="Reset only the 3D camera" on:click=move |_| { session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::CameraChanged(Camera::default())); session.request_volume(); }>"Reset 3D camera"</button>
             </RibbonGroup>
         </Show>
     }
@@ -468,10 +468,10 @@ fn SamTab() -> impl IntoView {
                 <label class="sam-brush-size" title="Brush diameter in screen pixels; [ and ] or Shift+wheel resize it">"Size"
                     <input type="range" min="2" max="256" step="1" aria-label="SAM brush diameter"
                         prop:value=move || session.resources.segmentation().brush_diameter().get().to_string()
-                        on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.resources.segmentation().apply(crate::app::SegmentationCommand::BrushDiameterSet(value.clamp(2.0,512.0))); } }/>
+                        on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::BrushDiameterSet(value.clamp(2.0,512.0))); } }/>
                     <input class="sam-brush-number" type="number" min="2" max="512" step="1" aria-label="SAM brush diameter in screen pixels"
                         prop:value=move || format!("{:.0}", session.resources.segmentation().brush_diameter().get())
-                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.resources.segmentation().apply(crate::app::SegmentationCommand::BrushDiameterSet(value.clamp(2.0,512.0))); } }/>
+                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::BrushDiameterSet(value.clamp(2.0,512.0))); } }/>
                     <span>"px"</span>
                 </label>
             </RibbonGroup>
@@ -490,13 +490,13 @@ fn SamTab() -> impl IntoView {
                     }).collect_view()}
                 <button class="tool-button" disabled=move || session.resources.segmentation().corrections().get().is_empty()
                     title="Undo the last direct label correction"
-                    on:click=move |_| session.resources.segmentation().apply(crate::app::SegmentationCommand::CorrectionUndo)>"↶"</button>
+                    on:click=move |_| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionUndo)>"↶"</button>
                 <button class="tool-button" disabled=move || session.resources.segmentation().correction_redo().get().is_empty()
                     title="Redo the last direct label correction"
-                    on:click=move |_| session.resources.segmentation().apply(crate::app::SegmentationCommand::CorrectionRedo)>"↷"</button>
+                    on:click=move |_| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionRedo)>"↷"</button>
                 <button class="tool-button" disabled=move || session.resources.segmentation().corrections().get().is_empty()
                     title="Remove every direct correction and reveal the model proposal"
-                    on:click=move |_| session.resources.segmentation().apply(crate::app::SegmentationCommand::CorrectionsCleared)>"Clear"</button>
+                    on:click=move |_| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionsCleared)>"Clear"</button>
             </RibbonGroup>
             <RibbonGroup label="Preview · Save label">
                 <button class="tool-button primary" disabled=move || session.resources.segmentation().inference().get()
@@ -514,7 +514,7 @@ fn SamTab() -> impl IntoView {
                             view! {
                                 <button class="tool-button" class:active=move || session.resources.segmentation().candidate().get() == id
                                     title=format!("Candidate {} score {:.3}",id+1,score)
-                                    on:click=move |_| session.resources.segmentation().apply(crate::app::SegmentationCommand::CandidateSelected(id))>{format!("{score:.2}")}</button>
+                                    on:click=move |_| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CandidateSelected(id))>{format!("{score:.2}")}</button>
                             }
                         }).collect_view()}
                     </span>
@@ -528,13 +528,13 @@ fn SamTab() -> impl IntoView {
                                 "subtract" => SamAcceptMode::Subtract,
                                 _ => SamAcceptMode::NewResult,
                             };
-                            session.resources.segmentation().apply(crate::app::SegmentationCommand::AcceptModeSelected(mode));
+                            session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::AcceptModeSelected(mode));
                             if mode != SamAcceptMode::NewResult {
                                 let current = session.resources.segmentation().result_name().get_untracked();
                                 let labels = session.resources.features().label_layers().get_untracked();
                                 if !labels.iter().any(|label| label.summary.name == current) {
                                     if let Some(label) = labels.first() {
-                                        session.resources.segmentation().apply(crate::app::SegmentationCommand::ResultNamed(label.summary.name.clone()));
+                                        session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::ResultNamed(label.summary.name.clone()));
                                     }
                                 }
                             }
@@ -547,7 +547,7 @@ fn SamTab() -> impl IntoView {
                     <Show when=move || session.resources.segmentation().accept_mode().get() == SamAcceptMode::NewResult
                         fallback=move || view! {
                             <select class="sam-result-name" aria-label="Existing label result"
-                                on:change=move |ev| session.resources.segmentation().apply(crate::app::SegmentationCommand::ResultNamed(event_target_value(&ev)))>
+                                on:change=move |ev| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::ResultNamed(event_target_value(&ev)))>
                                 {move || session.resources.features().label_layers().get().into_iter().map(|label| {
                                     let name = label.summary.name;
                                     view! { <option value=name.clone() prop:selected=move || session.resources.segmentation().result_name().get() == name>{name.clone()}</option> }
@@ -555,12 +555,12 @@ fn SamTab() -> impl IntoView {
                             </select>
                             <label class="sam-label-id" title="Nonzero label ID to edit">"ID"
                                 <input type="number" min="1" step="1" prop:value=move || session.resources.segmentation().label_id().get().to_string()
-                                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.resources.segmentation().apply(crate::app::SegmentationCommand::LabelIdSelected(value.max(1))); } }/>
+                                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::LabelIdSelected(value.max(1))); } }/>
                             </label>
                         }>
                         <input class="sam-result-name" aria-label="SAM result name" title="New label result name"
                             prop:value=move || session.resources.segmentation().result_name().get()
-                            on:input=move |ev| session.resources.segmentation().apply(crate::app::SegmentationCommand::ResultNamed(event_target_value(&ev)))/>
+                            on:input=move |ev| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::ResultNamed(event_target_value(&ev)))/>
                     </Show>
                     <button class="tool-button primary" disabled=move || session.resources.segmentation().inference().get() || session.resources.segmentation().result_name().get().trim().is_empty()
                         title="Write the displayed label to the chosen label layer"
@@ -576,14 +576,14 @@ fn SamTab() -> impl IntoView {
                 <label class="sam-z-range" title="Inclusive z range for SAM propagation">"z"
                     <input type="number" min="0" aria-label="SAM propagation first z"
                         prop:value=move || session.resources.segmentation().z_start().get().to_string()
-                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.resources.segmentation().apply(crate::app::SegmentationCommand::PropagationRangeStart(value)); } }/>
+                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationRangeStart(value)); } }/>
                     <span>"–"</span>
                     <input type="number" min="0" aria-label="SAM propagation last z"
                         prop:value=move || session.resources.segmentation().z_end().get().to_string()
-                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.resources.segmentation().apply(crate::app::SegmentationCommand::PropagationRangeEnd(value)); } }/>
+                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationRangeEnd(value)); } }/>
                 </label>
                 <select aria-label="SAM propagation direction" title="Direction from the prompted slice"
-                    on:change=move |ev| session.resources.segmentation().apply(crate::app::SegmentationCommand::PropagationDirectionSelected(match event_target_value(&ev).as_str() {
+                    on:change=move |ev| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationDirectionSelected(match event_target_value(&ev).as_str() {
                         "forward" => SamPropagationDirection::Forward,
                         "reverse" => SamPropagationDirection::Reverse,
                         _ => SamPropagationDirection::Both,
@@ -598,10 +598,10 @@ fn SamTab() -> impl IntoView {
                 <Show when=move || session.resources.segmentation().propagation().get().is_some_and(|status| status.state == SamPropagationState::Ready)>
                     <input class="sam-result-name" aria-label="Propagated SAM result name"
                         title="New 3D label result name" prop:value=move || session.resources.segmentation().result_name().get()
-                        on:input=move |ev| session.resources.segmentation().apply(crate::app::SegmentationCommand::ResultNamed(event_target_value(&ev)))/>
+                        on:input=move |ev| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::ResultNamed(event_target_value(&ev)))/>
                     <label class="sam-label-id" title="Nonzero label ID for the propagated object">"ID"
                         <input type="number" min="1" step="1" prop:value=move || session.resources.segmentation().label_id().get().to_string()
-                            on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.resources.segmentation().apply(crate::app::SegmentationCommand::LabelIdSelected(value.max(1))); } }/>
+                            on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::LabelIdSelected(value.max(1))); } }/>
                     </label>
                     <button class="tool-button" disabled=move || session.resources.segmentation().inference().get()
                         title="Correct the propagated object from prompts on this slice"

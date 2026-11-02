@@ -94,9 +94,9 @@ impl Session {
         };
         let requests = self.instance_overlay_requests();
         if requests.is_empty() {
-            self.resources
-                .placement()
-                .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
+            self.resources.placement().apply(
+                crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared,
+            );
             return;
         }
         let key = InstanceOverlayKey(requests.clone());
@@ -111,7 +111,7 @@ impl Session {
         }
         self.resources
             .placement()
-            .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
+            .apply(crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared);
         let target = crate::api::core::route_target::<
             newvolim_api_contracts::endpoints::DisplayInstanceOverlays,
         >(
@@ -135,7 +135,7 @@ impl Session {
             match result {
                 Ok(markers) => {
                     self.resources.placement().apply(
-                        crate::app::PlacementCommand::DisplayMarkersLoaded {
+                        crate::app::services::placement_store::PlacementCommand::DisplayMarkersLoaded {
                             key,
                             markers: Arc::new(markers),
                         },
@@ -170,15 +170,15 @@ impl Session {
         if enabled {
             list.push(name);
         }
-        self.resources
-            .placement()
-            .apply(crate::app::PlacementCommand::OverlaySelectionChanged {
+        self.resources.placement().apply(
+            crate::app::services::placement_store::PlacementCommand::OverlaySelectionChanged {
                 source: instance.to_owned(),
                 selection: Some(state),
-            });
-        self.resources
-            .placement()
-            .apply(crate::app::PlacementCommand::OverlayRevisionAdvanced);
+            },
+        );
+        self.resources.placement().apply(
+            crate::app::services::placement_store::PlacementCommand::OverlayRevisionAdvanced,
+        );
         self.request_volume();
     }
 }

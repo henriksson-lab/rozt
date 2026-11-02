@@ -236,7 +236,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         let _ = session.layout_tick.get();
         Some((
             RawPlaneState {
-                tab_id: crate::app::DatasetTabId {
+                tab_id: crate::dataset_workspace::DatasetTabId {
                     authority: authority.clone(),
                     tab_generation: std::num::NonZeroU64::new(pane_generation.max(1))
                         .expect("analysis pane generation is nonzero"),
@@ -566,7 +566,7 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                 return;
                             }
                             session.analysis.apply(
-                                crate::app::AnalysisCommand::ImageDescriptorCached {
+                                crate::app::services::analysis_store::AnalysisCommand::ImageDescriptorCached {
                                     key: descriptor_key,
                                     descriptor: image.clone(),
                                 },

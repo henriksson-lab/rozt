@@ -357,13 +357,13 @@ pub(super) fn EmbeddingCanvas() -> impl IntoView {
             let Some(current) = pointer_position(&event) else {
                 return;
             };
-            session
-                .analysis
-                .apply(crate::app::AnalysisCommand::MoveCamera([
+            session.analysis.apply(
+                crate::app::services::analysis_store::AnalysisCommand::MoveCamera([
                     initial[0] + (current[0] - start[0]) * 0.008,
                     (initial[1] + (current[1] - start[1]) * 0.008).clamp(-1.5, 1.5),
                     initial[2],
-                ]));
+                ]),
+            );
             drag_current.set(Some(current));
             return;
         }
@@ -474,7 +474,7 @@ pub(super) fn EmbeddingCanvas() -> impl IntoView {
         camera[2] = (camera[2] * factor).clamp(0.15, 12.0);
         session
             .analysis
-            .apply(crate::app::AnalysisCommand::MoveCamera(camera));
+            .apply(crate::app::services::analysis_store::AnalysisCommand::MoveCamera(camera));
     };
     view! {
         <div class="embedding-canvas-wrap">

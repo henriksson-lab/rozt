@@ -90,9 +90,9 @@ impl Session {
                                 .map(|bookmark| bookmark.id.clone())
                         })
                         .flatten();
-                    presentation.apply(crate::app::PresentationCommand::DefaultViewPending(false));
-                    presentation.apply(crate::app::PresentationCommand::BookmarksLoaded(bookmarks));
-                    presentation.apply(crate::app::PresentationCommand::SharedViewsLoaded(shares));
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::DefaultViewPending(false));
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarksLoaded(bookmarks));
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::SharedViewsLoaded(shares));
                     if let Some(id) = default {
                         self.set_ui_status("Opening default view…");
                         self.open_bookmark(id);
@@ -123,7 +123,7 @@ impl Session {
             .await;
             match result {
                 Ok(value) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::PresentationCommand::BookmarkActivated(Some(
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(Some(
                         value,
                     )));
                     self.refresh_bookmarks();
@@ -155,7 +155,7 @@ impl Session {
             match result {
                 Ok(value) if self.workspace_requests.accepts(&identity) => {
                     self.apply_viewer_snapshot(value.snapshot.clone());
-                    presentation.apply(crate::app::PresentationCommand::BookmarkActivated(Some(
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(Some(
                         value,
                     )));
                 }
@@ -195,7 +195,7 @@ impl Session {
             .await;
             match result {
                 Ok(value) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::PresentationCommand::BookmarkActivated(Some(
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(Some(
                         value,
                     )));
                     self.refresh_bookmarks();
@@ -231,7 +231,7 @@ impl Session {
                         .is_some_and(|v| v.id == id)
                     {
                         presentation
-                            .apply(crate::app::PresentationCommand::BookmarkActivated(None));
+                            .apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(None));
                     }
                     self.refresh_bookmarks();
                 }
@@ -370,13 +370,15 @@ impl Session {
             .await;
             match result {
                 Ok(project) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::PresentationCommand::MovieLoaded(Some(
-                        project.clone(),
-                    )));
+                    presentation.apply(
+                        crate::app::services::presentation_store::PresentationCommand::MovieLoaded(
+                            Some(project.clone()),
+                        ),
+                    );
                     if let Ok(scene) = project.evaluate(0.0) {
                         self.apply_movie_scene(scene);
                     }
-                    presentation.apply(crate::app::PresentationCommand::MovieTimeChanged(0.0));
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::MovieTimeChanged(0.0));
                     self.refresh_movies();
                 }
                 Ok(_) => {}
@@ -405,10 +407,12 @@ impl Session {
             .await;
             match result {
                 Ok(project) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::PresentationCommand::MovieTimeChanged(0.0));
-                    presentation.apply(crate::app::PresentationCommand::MovieLoaded(Some(
-                        project.clone(),
-                    )));
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::MovieTimeChanged(0.0));
+                    presentation.apply(
+                        crate::app::services::presentation_store::PresentationCommand::MovieLoaded(
+                            Some(project.clone()),
+                        ),
+                    );
                     if let Ok(scene) = project.evaluate(0.0) {
                         self.apply_movie_scene(scene);
                     }
@@ -447,7 +451,11 @@ impl Session {
                 .await;
             match result {
                 Ok(project) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::PresentationCommand::MovieLoaded(Some(project)));
+                    presentation.apply(
+                        crate::app::services::presentation_store::PresentationCommand::MovieLoaded(
+                            Some(project),
+                        ),
+                    );
                     self.refresh_movies();
                 }
                 Ok(_) => {}
@@ -963,9 +971,11 @@ impl Session {
             return;
         };
         let seconds = seconds.clamp(0.0, project.duration_seconds);
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::MovieTimeChanged(seconds));
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::MovieTimeChanged(
+                seconds,
+            ),
+        );
         match project.evaluate(seconds) {
             Ok(scene) => self.apply_movie_scene(scene),
             Err(error) => self.fail(error.to_string()),
@@ -981,8 +991,14 @@ impl Session {
             return;
         };
         let generation = presentation.preview_generation().wrapping_add(1);
-        presentation.apply(crate::app::PresentationCommand::PreviewInvalidated);
-        presentation.apply(crate::app::PresentationCommand::MoviePlaybackChanged(true));
+        presentation.apply(
+            crate::app::services::presentation_store::PresentationCommand::PreviewInvalidated,
+        );
+        presentation.apply(
+            crate::app::services::presentation_store::PresentationCommand::MoviePlaybackChanged(
+                true,
+            ),
+        );
         let start = js_sys::Date::now();
         spawn_local(async move {
             loop {
@@ -1000,18 +1016,20 @@ impl Session {
                 gloo_timers::future::TimeoutFuture::new(33).await;
             }
             if presentation.preview_generation() == generation {
-                presentation.apply(crate::app::PresentationCommand::MoviePlaybackChanged(false));
+                presentation.apply(crate::app::services::presentation_store::PresentationCommand::MoviePlaybackChanged(false));
             }
         });
     }
 
     pub(in crate::app) fn stop_movie_preview(self) {
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::PreviewInvalidated);
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::MoviePlaybackChanged(false));
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::PreviewInvalidated,
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::MoviePlaybackChanged(
+                false,
+            ),
+        );
     }
 
     pub(in crate::app) fn delete_movie(self, id: String) {
@@ -1035,9 +1053,9 @@ impl Session {
                         .get_untracked()
                         .is_some_and(|movie| movie.id == id)
                     {
-                        presentation.apply(crate::app::PresentationCommand::MovieLoaded(None));
+                        presentation.apply(crate::app::services::presentation_store::PresentationCommand::MovieLoaded(None));
                         presentation
-                            .apply(crate::app::PresentationCommand::MovieFrameEvaluated(None));
+                            .apply(crate::app::services::presentation_store::PresentationCommand::MovieFrameEvaluated(None));
                     }
                     self.refresh_movies();
                 }

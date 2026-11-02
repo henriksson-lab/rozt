@@ -219,8 +219,8 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Layer">
                 <select aria-label="Label layer" on:change=move |ev| {
                     let name = event_target_value(&ev);
-                    session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(
-                        crate::app::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
+                    session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
+                        crate::app::services::measurement_store::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
                     ));
                     session.dispatch_feature(FeatureCommand::SetVisible { layer: LayerId::new(name), value: true });
                 }>
@@ -246,21 +246,21 @@ pub fn ProofreadTab() -> impl IntoView {
                     <input type="range" min="2" max="256" step="1"
                         prop:value=move || state.with(|s| s.paint_diameter.to_string())
                         on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
-                            session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::BrushDiameterSet(value)));
+                            session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(crate::app::services::measurement_store::ProofreadTransition::BrushDiameterSet(value)));
                         } }/>
                     <input class="sam-brush-number" type="number" min="2" max="512" step="1"
                         prop:value=move || format!("{:.0}", state.with(|s| s.paint_diameter))
                         on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
-                            session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::BrushDiameterSet(value)));
+                            session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(crate::app::services::measurement_store::ProofreadTransition::BrushDiameterSet(value)));
                         } }/>
                 </label>
                 <label title="Keep painting the selected label when a stroke starts elsewhere">
                     <input type="checkbox" prop:checked=move || state.with(|s| s.paint_lock_target)
-                        on:change=move |ev| session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::PaintLockSet(event_target_checked(&ev))))/>
+                        on:change=move |ev| session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(crate::app::services::measurement_store::ProofreadTransition::PaintLockSet(event_target_checked(&ev))))/>
                     "Lock target"
                 </label>
                 <select aria-label="Paint overlap policy" title="What happens when the brush crosses another label"
-                    on:change=move |ev| session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::PaintConflictSet(if event_target_value(&ev) == "preserve" {
+                    on:change=move |ev| session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(crate::app::services::measurement_store::ProofreadTransition::PaintConflictSet(if event_target_value(&ev) == "preserve" {
                         LabelPaintConflictPolicy::PreserveExisting
                     } else { LabelPaintConflictPolicy::Overwrite })))>
                     <option value="overwrite" prop:selected=move || state.with(|s| s.paint_conflict == LabelPaintConflictPolicy::Overwrite)>"Overwrite"</option>
@@ -272,11 +272,11 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Split">
                 <button class="tool-button proof-seed-a" title="Clicks add part A seeds (A)"
                     class:active=move || state.with(|s| s.side == SeedSide::A)
-                    on:click=move |_| session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::SideSelected(SeedSide::A)))>
+                    on:click=move |_| session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(crate::app::services::measurement_store::ProofreadTransition::SideSelected(SeedSide::A)))>
                     {move || format!("A ({})", state.with(|s| s.seeds_a.len()))}</button>
                 <button class="tool-button proof-seed-b" title="Clicks add part B seeds (B)"
                     class:active=move || state.with(|s| s.side == SeedSide::B)
-                    on:click=move |_| session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::SideSelected(SeedSide::B)))>
+                    on:click=move |_| session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(crate::app::services::measurement_store::ProofreadTransition::SideSelected(SeedSide::B)))>
                     {move || format!("B ({})", state.with(|s| s.seeds_b.len()))}</button>
                 <button class="tool-button" title="Split the segment between the A and B seeds (Enter)"
                     disabled=move || state.with(|s| s.busy || s.seeds_a.is_empty() || s.seeds_b.is_empty())

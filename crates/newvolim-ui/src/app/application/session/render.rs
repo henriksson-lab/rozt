@@ -158,7 +158,7 @@ impl Session {
             .await;
             match result {
                 Ok(settings) if self.workspace_requests.accepts(&identity) => {
-                    runtime.apply(crate::app::DatasetRuntimeCommand::DepthScaleChanged(
+                    runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::DepthScaleChanged(
                         settings.depth_scale,
                     ));
                     commands
@@ -166,7 +166,7 @@ impl Session {
                         .dispatch(DatasetCommand::TimepointSelected(settings.timepoint));
                     commands.dispatch(DatasetCommand::TimeAxisLoaded(settings.timepoint_count));
                     runtime.apply(
-                        crate::app::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
+                        crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
                             settings.time_selection_policy,
                         ),
                     );
@@ -226,7 +226,8 @@ impl Session {
         let settings = self.current_settings();
         let render = self.resources.render();
         if render.invalidation().settings_inflight() {
-            render.apply(crate::app::RenderCommand::SettingsQueued(settings));
+            render
+                .apply(crate::app::services::render_store::RenderCommand::SettingsQueued(settings));
             return;
         }
         self.post_settings(settings);
@@ -244,13 +245,13 @@ impl Session {
 
     fn post_settings_for_owner(
         self,
-        identity: crate::app::WorkspaceRequestIdentity,
-        workspace: crate::app::DatasetWorkspace,
+        identity: crate::app::core::workspace_request::WorkspaceRequestIdentity,
+        workspace: crate::app::services::dataset_workspace::DatasetWorkspace,
         runtime: crate::app::services::dataset_tab_session::DatasetRuntimeStore,
-        render: crate::app::RenderStore,
+        render: crate::app::services::render_store::RenderStore,
         wanted: SceneSettings,
     ) {
-        render.apply(crate::app::RenderCommand::SettingsWriteStarted);
+        render.apply(crate::app::services::render_store::RenderCommand::SettingsWriteStarted);
         self.update_busy();
         spawn_local(async move {
             let result = async {
@@ -270,7 +271,7 @@ impl Session {
             match result {
                 Ok(settings) => {
                     if render.invalidation().settings_dirty().is_none() {
-                        runtime.apply(crate::app::DatasetRuntimeCommand::DepthScaleChanged(
+                        runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::DepthScaleChanged(
                             settings.depth_scale,
                         ));
                         workspace
@@ -281,7 +282,7 @@ impl Session {
                             .commands()
                             .dispatch(DatasetCommand::TimeAxisLoaded(settings.timepoint_count));
                         runtime.apply(
-                            crate::app::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
+                            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
                                 settings.time_selection_policy,
                             ),
                         );
@@ -295,13 +296,14 @@ impl Session {
             }
             // Terminal bookkeeping belongs to the owner which started the write. Tab switches
             // may suppress presentation, but can never strand that owner's state machine.
-            render.apply(crate::app::RenderCommand::SettingsWriteFinished);
+            render.apply(crate::app::services::render_store::RenderCommand::SettingsWriteFinished);
             self.update_busy();
             if let Some(next) = render.invalidation().settings_dirty() {
-                render.apply(crate::app::RenderCommand::SettingsQueueDrained);
+                render
+                    .apply(crate::app::services::render_store::RenderCommand::SettingsQueueDrained);
                 self.post_settings_for_owner(identity, workspace, runtime, render, next);
             } else if active {
-                render.apply(crate::app::RenderCommand::OrthoSynchronized);
+                render.apply(crate::app::services::render_store::RenderCommand::OrthoSynchronized);
                 self.request_volume();
                 self.refresh_line_profile();
             }
@@ -317,7 +319,7 @@ impl Session {
         // The server's immutable scene map belongs to one WebSocket connection. Never carry the
         // client's "installed" memo across a replacement socket, even when the dataset and scene
         // happen to be byte-for-byte identical.
-        render.apply(crate::app::RenderCommand::SocketSceneCleared);
+        render.apply(crate::app::services::render_store::RenderCommand::SocketSceneCleared);
         let url = frames_socket_url(&self.origin.get());
         let ws = match web_sys::WebSocket::new(&url) {
             Ok(ws) => ws,
@@ -391,12 +393,15 @@ impl Session {
             if render.transport().generation() != generation {
                 return;
             }
-            render.apply(crate::app::RenderCommand::SocketDetached);
-            render.apply(crate::app::RenderCommand::SocketSceneCleared);
-            render.apply(crate::app::RenderCommand::LifecycleReset);
-            render.apply(crate::app::RenderCommand::BrowserRequestFinished);
-            render.apply(crate::app::RenderCommand::RequestTrackingFinished);
-            render.apply(crate::app::RenderCommand::PresentedRequestAdvanced(0));
+            render.apply(crate::app::services::render_store::RenderCommand::SocketDetached);
+            render.apply(crate::app::services::render_store::RenderCommand::SocketSceneCleared);
+            render.apply(crate::app::services::render_store::RenderCommand::LifecycleReset);
+            render.apply(crate::app::services::render_store::RenderCommand::BrowserRequestFinished);
+            render
+                .apply(crate::app::services::render_store::RenderCommand::RequestTrackingFinished);
+            render.apply(
+                crate::app::services::render_store::RenderCommand::PresentedRequestAdvanced(0),
+            );
             if !self.workspace_requests.accepts(&close_identity) {
                 return;
             }
@@ -431,7 +436,7 @@ impl Session {
         closures.push(on_error);
 
         socket.borrow_mut()._closures = closures;
-        render.apply(crate::app::RenderCommand::SocketAttached(socket));
+        render.apply(crate::app::services::render_store::RenderCommand::SocketAttached(socket));
     }
 
     /// Latency learned for one renderer/scene class must not make an unrelated class inherit its
@@ -637,7 +642,7 @@ impl Session {
         {
             self.resources
                 .render()
-                .apply(crate::app::RenderCommand::BrowserInvalidated);
+                .apply(crate::app::services::render_store::RenderCommand::BrowserInvalidated);
             return;
         }
         let Some(canvas) = self
@@ -686,10 +691,12 @@ impl Session {
         let lifecycle_token = render
             .transport()
             .request(presentation_key.clone(), "webgpu");
-        render.apply(crate::app::RenderCommand::BrowserRequestStarted(
-            lifecycle_token,
-            presentation_key.clone(),
-        ));
+        render.apply(
+            crate::app::services::render_store::RenderCommand::BrowserRequestStarted(
+                lifecycle_token,
+                presentation_key.clone(),
+            ),
+        );
         self.update_busy();
         spawn_local(async move {
             let canvas: web_sys::HtmlCanvasElement = canvas.clone();
@@ -715,16 +722,18 @@ impl Session {
             if !owned {
                 return;
             }
-            render.apply(crate::app::RenderCommand::BrowserRequestFinished);
+            render.apply(crate::app::services::render_store::RenderCommand::BrowserRequestFinished);
             if !self.workspace_requests.accepts(&identity) {
                 return;
             }
             match outcome {
                 Ok(summary) => {
-                    render.apply(crate::app::RenderCommand::LifecyclePresenting(
-                        lifecycle_token,
-                        presentation_key.clone(),
-                    ));
+                    render.apply(
+                        crate::app::services::render_store::RenderCommand::LifecyclePresenting(
+                            lifecycle_token,
+                            presentation_key.clone(),
+                        ),
+                    );
                     self.update_busy();
                     self.error.set(None);
                     self.status.set(summary);
@@ -733,27 +742,29 @@ impl Session {
                     }
                 }
                 Err(message) if is_unrenderable_message(&message) => {
-                    render.apply(crate::app::RenderCommand::LifecycleFailed(
-                        lifecycle_token,
-                        presentation_key.clone(),
-                        message.clone(),
-                    ));
+                    render.apply(
+                        crate::app::services::render_store::RenderCommand::LifecycleFailed(
+                            lifecycle_token,
+                            presentation_key.clone(),
+                            message.clone(),
+                        ),
+                    );
                     self.update_busy();
                     // The server's frames would fail the same way: show why, do not fall back.
                     self.resources.runtime().apply(
-                        crate::app::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
+                        crate::app::services::dataset_tab_session::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
                             unrenderable_text(&message),
                         )),
                     );
                 }
                 Err(message) => {
-                    self.resources
-                        .render()
-                        .apply(crate::app::RenderCommand::LifecycleFailed(
+                    self.resources.render().apply(
+                        crate::app::services::render_store::RenderCommand::LifecycleFailed(
                             lifecycle_token,
                             presentation_key.clone(),
                             message.clone(),
-                        ));
+                        ),
+                    );
                     self.update_busy();
                     // No WebGPU, or a failed pass: say so and go back to server frames rather
                     // than leave the 3D pane empty.
@@ -762,7 +773,7 @@ impl Session {
                         "WebGPU render failed: {message}. Showing server frames."
                     )));
                     self.resources.presentation().apply(
-                        crate::app::PresentationCommand::RendererSelected(Renderer::Server),
+                        crate::app::services::presentation_store::PresentationCommand::RendererSelected(Renderer::Server),
                     );
                     self.request_volume();
                 }
@@ -1071,7 +1082,7 @@ impl Session {
         let mut status = String::new();
         if overlays.is_empty() && selected_labels.is_empty() {
             self.resources.measurements().apply(
-                crate::app::MeasurementCommand::ObjectMarkerStatsUpdated(None),
+                crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerStatsUpdated(None),
             );
         } else {
             let presentation_revision = self
@@ -1122,7 +1133,7 @@ impl Session {
                     let markers =
                         std::sync::Arc::new(newvolim_residency::points::MarkerSet::decode(&bytes)?);
                     self.resources.measurements().apply(
-                        crate::app::MeasurementCommand::ObjectMarkerCacheUpdated(Some((
+                        crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerCacheUpdated(Some((
                             marker_key,
                             markers.clone(),
                         ))),
@@ -1142,7 +1153,7 @@ impl Session {
             )?;
             let (shown, total) = (markers.shown(), markers.total());
             self.resources.measurements().apply(
-                crate::app::MeasurementCommand::ObjectMarkerStatsUpdated(Some((shown, total))),
+                crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerStatsUpdated(Some((shown, total))),
             );
             let masks = markers.masks.len();
             let contents = match (masks, total) {
@@ -1362,15 +1373,19 @@ impl Session {
             .await;
             match result {
                 Ok(VolumeFramePresentation::Drawn { decode_ms, draw_ms }) => {
-                    render.apply(crate::app::RenderCommand::PresentedKeyChanged(Some(
-                        frame.presentation_key.clone(),
-                    )));
-                    measurements.apply(crate::app::MeasurementCommand::ObjectMarkerStatsUpdated(
+                    render.apply(
+                        crate::app::services::render_store::RenderCommand::PresentedKeyChanged(
+                            Some(frame.presentation_key.clone()),
+                        ),
+                    );
+                    measurements.apply(crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerStatsUpdated(
                         frame.markers,
                     ));
-                    render.apply(crate::app::RenderCommand::CachedFrameChanged(Some(
-                        frame.clone(),
-                    )));
+                    render.apply(
+                        crate::app::services::render_store::RenderCommand::CachedFrameChanged(
+                            Some(frame.clone()),
+                        ),
+                    );
                     if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
@@ -1380,7 +1395,11 @@ impl Session {
                         .interaction()
                         .last_presented_ms()
                         .map(|previous| 1_000.0 / (presented_ms - previous).max(1.0));
-                    render.apply(crate::app::RenderCommand::FramePresentedAt(presented_ms));
+                    render.apply(
+                        crate::app::services::render_store::RenderCommand::FramePresentedAt(
+                            presented_ms,
+                        ),
+                    );
                     let (visible_ms, delivery_ms) = request_start
                         .as_ref()
                         .map(|start| {
@@ -1403,11 +1422,15 @@ impl Session {
                         );
                     });
                 }
-                Ok(VolumeFramePresentation::Superseded) => {
-                    render.apply(crate::app::RenderCommand::SupersededFrameObserved)
-                }
+                Ok(VolumeFramePresentation::Superseded) => render.apply(
+                    crate::app::services::render_store::RenderCommand::SupersededFrameObserved,
+                ),
                 Ok(VolumeFramePresentation::CanvasPending) => {
-                    render.apply(crate::app::RenderCommand::CachedFrameChanged(Some(frame)));
+                    render.apply(
+                        crate::app::services::render_store::RenderCommand::CachedFrameChanged(
+                            Some(frame),
+                        ),
+                    );
                 }
                 Err(error) if self.workspace_requests.accepts(&identity) => {
                     self.fail(format!("server frame presentation failed: {error}"))
@@ -1447,14 +1470,12 @@ impl Session {
         {
             self.resources
                 .render()
-                .apply(crate::app::RenderCommand::SupersededFrameObserved);
+                .apply(crate::app::services::render_store::RenderCommand::SupersededFrameObserved);
             return;
         }
-        self.resources
-            .render()
-            .apply(crate::app::RenderCommand::PresentedRequestAdvanced(
-                request_id,
-            ));
+        self.resources.render().apply(
+            crate::app::services::render_store::RenderCommand::PresentedRequestAdvanced(request_id),
+        );
         let timings = frame.timings;
         let render_ms = f64::from(timings.render_ms);
         let refinement_ms = f64::from(timings.refinement_ms);
@@ -1513,9 +1534,8 @@ impl Session {
                 delivery_ms,
                 scale: sample_scale,
             };
-            self.resources
-                .render()
-                .apply(crate::app::RenderCommand::InteractionProfileSampled {
+            self.resources.render().apply(
+                crate::app::services::render_store::RenderCommand::InteractionProfileSampled {
                     key: profile_key,
                     profile: VolumeInteractionProfile {
                         scale,
@@ -1524,30 +1544,31 @@ impl Session {
                     },
                     scale,
                     telemetry,
-                });
+                },
+            );
         }
         let server_refining =
             latest_request && frame.progress == newvolim_protocol::FrameProgress::Refining;
         if frame.progress == newvolim_protocol::FrameProgress::Final {
             if let Some(start) = request_start.as_ref().filter(|start| !start.interactive) {
                 let wall_ms = (received_ms - start.started_ms).max(server_ms).max(0.1);
-                self.resources
-                    .render()
-                    .apply(crate::app::RenderCommand::SettledProfileSampled {
+                self.resources.render().apply(
+                    crate::app::services::render_store::RenderCommand::SettledProfileSampled {
                         key: start.profile_key.clone(),
                         wall_ms,
-                    });
+                    },
+                );
             }
         }
         if latest_request {
             if let Some(start) = request_start.as_ref() {
                 let transition = if server_refining {
-                    crate::app::RenderCommand::LifecycleRefining(
+                    crate::app::services::render_store::RenderCommand::LifecycleRefining(
                         start.lifecycle_token,
                         start.presentation_key.clone(),
                     )
                 } else {
-                    crate::app::RenderCommand::LifecyclePresenting(
+                    crate::app::services::render_store::RenderCommand::LifecyclePresenting(
                         start.lifecycle_token,
                         start.presentation_key.clone(),
                     )
@@ -1555,9 +1576,9 @@ impl Session {
                 self.resources.render().apply(transition);
             }
             if !server_refining {
-                self.resources
-                    .render()
-                    .apply(crate::app::RenderCommand::RequestTrackingFinished);
+                self.resources.render().apply(
+                    crate::app::services::render_store::RenderCommand::RequestTrackingFinished,
+                );
             }
         }
         let presentation_key = self
@@ -1710,9 +1731,9 @@ impl Session {
                 code,
             } => {
                 if code.as_deref() == Some("superseded") {
-                    self.resources
-                        .render()
-                        .apply(crate::app::RenderCommand::SupersededFrameObserved);
+                    self.resources.render().apply(
+                        crate::app::services::render_store::RenderCommand::SupersededFrameObserved,
+                    );
                     return;
                 }
                 let start = self
@@ -1727,21 +1748,21 @@ impl Session {
                 let volume = start.is_some();
                 if volume {
                     let start = start.as_ref().expect("volume request was matched");
-                    self.resources
-                        .render()
-                        .apply(crate::app::RenderCommand::LifecycleFailed(
+                    self.resources.render().apply(
+                        crate::app::services::render_store::RenderCommand::LifecycleFailed(
                             start.lifecycle_token,
                             start.presentation_key.clone(),
                             message.clone(),
-                        ));
-                    self.resources
-                        .render()
-                        .apply(crate::app::RenderCommand::RequestTrackingFinished);
+                        ),
+                    );
+                    self.resources.render().apply(
+                        crate::app::services::render_store::RenderCommand::RequestTrackingFinished,
+                    );
                 }
                 self.update_busy();
                 if code.as_deref() == Some("unrenderable") && volume {
                     self.resources.runtime().apply(
-                        crate::app::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
+                        crate::app::services::dataset_tab_session::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
                             message.clone(),
                         )),
                     );
@@ -1767,9 +1788,8 @@ impl Session {
         else {
             return;
         };
-        self.resources
-            .segmentation()
-            .apply(crate::app::SegmentationCommand::PreviewChanged(Some(
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(Some(
                 SamPreviewResponse {
                     prompt_revision: status.prompt_revision,
                     image_recipe_revision: self
@@ -1786,12 +1806,13 @@ impl Session {
                     selected_candidate: 0,
                     predictor: "blockflow-sam2.1-video".into(),
                 },
-            )));
-        self.resources
-            .segmentation()
-            .apply(crate::app::SegmentationCommand::CandidateSelected(0));
+            )),
+        );
         self.resources.segmentation().apply(
-            crate::app::SegmentationCommand::PropagationPreviewSelected(Some(z)),
+            crate::app::services::segmentation_store::SegmentationCommand::CandidateSelected(0),
+        );
+        self.resources.segmentation().apply(
+            crate::app::services::segmentation_store::SegmentationCommand::PropagationPreviewSelected(Some(z)),
         );
     }
 
@@ -1931,11 +1952,11 @@ impl Session {
                         return;
                     }
                     self.set_timepoint(timepoint);
-                    presentation.apply(crate::app::PresentationCommand::VolumeFocusChanged(focus));
-                    presentation.apply(crate::app::PresentationCommand::VolumeCenterLockChanged(
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::VolumeFocusChanged(focus));
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::VolumeCenterLockChanged(
                         false,
                     ));
-                    presentation.apply(crate::app::PresentationCommand::CameraChanged(Camera {
+                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::CameraChanged(Camera {
                         orientation: orientation.map(|value| value / norm),
                         zoom: zoom.max(MIN_VOLUME_ZOOM),
                         roll_degrees: roll_degrees.clamp(-180.0, 180.0),
@@ -1971,10 +1992,14 @@ impl Session {
         // sustain interactive rates. Pointer events are coalesced per browser paint; the socket
         // and global render queue then discard superseded poses and retain the newest one.
         if !render.presentation().interactive_raf_pending() {
-            render.apply(crate::app::RenderCommand::InteractiveFrameScheduled);
+            render.apply(
+                crate::app::services::render_store::RenderCommand::InteractiveFrameScheduled,
+            );
             let frame_identity = identity.clone();
             request_animation_frame(move || {
-                render.apply(crate::app::RenderCommand::InteractiveFrameDispatched);
+                render.apply(
+                    crate::app::services::render_store::RenderCommand::InteractiveFrameDispatched,
+                );
                 if self.workspace_requests.accepts(&frame_identity) {
                     self.request_volume();
                 }
@@ -1994,7 +2019,9 @@ impl Session {
             if render.presentation().preview_generation() == generation
                 && self.workspace_requests.accepts(&identity)
             {
-                render.apply(crate::app::RenderCommand::InteractivePreviewFinished);
+                render.apply(
+                    crate::app::services::render_store::RenderCommand::InteractivePreviewFinished,
+                );
                 self.request_volume();
             }
         });
@@ -2038,35 +2065,38 @@ impl Session {
     }
 
     pub(in crate::app) fn set_pane_preset(self, preset: PanePreset) {
-        self.resources
-            .presentation()
-            .apply(crate::app::PresentationCommand::PaneLayoutSelected(preset));
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::PaneLayoutSelected(
+                preset,
+            ),
+        );
         match preset {
-            PanePreset::VolumeReview | PanePreset::VolumeGate => self
-                .resources
-                .presentation()
-                .apply(crate::app::PresentationCommand::ViewSelected(
-                    ViewMode::Grid,
-                )),
-            PanePreset::VolumeMovie => {
-                self.resources
-                    .presentation()
-                    .apply(crate::app::PresentationCommand::ViewSelected(
-                        ViewMode::Volume,
-                    ))
+            PanePreset::VolumeReview | PanePreset::VolumeGate => {
+                self.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                        ViewMode::Grid,
+                    ),
+                )
             }
+            PanePreset::VolumeMovie => self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                    ViewMode::Volume,
+                ),
+            ),
             PanePreset::TwoDReview
             | PanePreset::TwoDGate
             | PanePreset::TwoDProfile
             | PanePreset::TwoDLineage
-            | PanePreset::TwoDSeries => self
-                .resources
-                .presentation()
-                .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy)),
-            PanePreset::TwoDMovie => self
-                .resources
-                .presentation()
-                .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy)),
+            | PanePreset::TwoDSeries => self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                    ViewMode::Xy,
+                ),
+            ),
+            PanePreset::TwoDMovie => self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                    ViewMode::Xy,
+                ),
+            ),
         }
         self.relayout();
     }
@@ -2099,11 +2129,11 @@ impl Session {
 
     fn execute_scene_mutation_for_owner(
         self,
-        identity: crate::app::WorkspaceRequestIdentity,
-        render: crate::app::RenderStore,
-        workspace: crate::app::DatasetWorkspace,
+        identity: crate::app::core::workspace_request::WorkspaceRequestIdentity,
+        render: crate::app::services::render_store::RenderStore,
+        workspace: crate::app::services::dataset_workspace::DatasetWorkspace,
         runtime: crate::app::services::dataset_tab_session::DatasetRuntimeStore,
-        placement_store: crate::app::PlacementDomainStore,
+        placement_store: crate::app::services::placement_store::PlacementDomainStore,
         ticket: SceneMutationTicket,
     ) {
         self.update_busy();
@@ -2127,7 +2157,7 @@ impl Session {
                         ..
                     } = &ticket.mutation
                     {
-                        placement_store.apply(crate::app::PlacementCommand::RememberPlacement {
+                        placement_store.apply(crate::app::services::placement_store::PlacementCommand::RememberPlacement {
                             key: key.clone(),
                             placement: *placement,
                         });
@@ -2145,9 +2175,9 @@ impl Session {
                         workspace.slice_windows_retained(&held);
                         workspace.image_layers_loaded(layers);
                         runtime.apply(
-                            crate::app::DatasetRuntimeCommand::VolumeAvailabilityChanged(None),
+                            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::VolumeAvailabilityChanged(None),
                         );
-                        runtime.apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+                        runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                         if active {
                             self.refresh_peer_annotations();
                             self.status.set(ticket.mutation.success_status().into());
@@ -2180,8 +2210,10 @@ impl Session {
                 return;
             }
             if render.invalidation().channel_tile_dirty() {
-                render.apply(crate::app::RenderCommand::ChannelTilesSynchronized);
-                runtime.apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+                render.apply(
+                    crate::app::services::render_store::RenderCommand::ChannelTilesSynchronized,
+                );
+                runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                 if active {
                     self.queue_sam_work_area_save();
                 }

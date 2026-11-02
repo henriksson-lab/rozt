@@ -441,7 +441,7 @@ pub(in crate::app) enum FeatureCommand {
     },
     SetObjectSelection {
         layer: LayerId,
-        value: Option<crate::app::SelectedObjectRecord>,
+        value: Option<crate::app::features::measurements::object_ui_state::SelectedObjectRecord>,
     },
     SetObjectReview {
         layer: LayerId,

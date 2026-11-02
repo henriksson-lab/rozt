@@ -348,12 +348,12 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
         <div class="plate-workspace">
             <header class="plate-workspace-header">
                 <button class="plain-button" on:click=move |_| {
-                    session.plate.apply(crate::app::PlateCommand::Closed);
+                    session.plate.apply(crate::app::services::plate_store::PlateCommand::Closed);
                     update_workspace_url(WorkspacePage::Plates, None, None);
                 }>"← All plates"</button>
                 <div class="plate-heading"><h1>{plate.name.clone()}</h1><span>{plate.path.join("/")}</span></div>
                 <label>"Display"
-                    <select on:change=move |ev| session.plate.apply(crate::app::PlateCommand::DisplayChosen(match event_target_value(&ev).as_str() {
+                    <select on:change=move |ev| session.plate.apply(crate::app::services::plate_store::PlateCommand::DisplayChosen(match event_target_value(&ev).as_str() {
                         "none" => PlateDisplayMode::None,
                         "layout" => PlateDisplayMode::Layout,
                         "miniatures" => PlateDisplayMode::Miniatures,
@@ -443,7 +443,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                                         }
                                     } style=metric_style>
                                         <button title=title on:click=move |event: web_sys::MouseEvent| {
-                                            session.plate.apply(crate::app::PlateCommand::WellSelected(Some((select_row.clone(), select_column.clone()))));
+                                            session.plate.apply(crate::app::services::plate_store::PlateCommand::WellSelected(Some((select_row.clone(), select_column.clone()))));
                                             if session.plate.display.get_untracked() == PlateDisplayMode::Statistics {
                                                 statistic_selected_wells.update(|selected| {
                                                     if event.shift_key() {
