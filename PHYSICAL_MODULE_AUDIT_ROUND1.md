@@ -6,17 +6,16 @@ ownership.
 
 ## P0
 
-- [ ] Break the portable render parent/child cycle. `newvolim-portable/src/routes/mod.rs` remains a
-      type bag, algorithm owner, and forwarding facade for `routes/render/*`. Move contracts to a
-      canonical render model, move algorithms to child services, migrate callers to canonical
-      paths, and forbid render children from importing their parent facade.
+- [x] Break the portable render parent/child cycle. `newvolim-portable/src/routes/mod.rs` is now an
+      explicit stable facade; contracts and algorithms have canonical render owners, internal
+      children do not import the facade, and the former render SCC is empty.
 - [ ] Split `LocalSession` into owned `DatasetSourceState`, `LayerSceneState`,
       `AnnotationSceneState`, and `ChunkRuntime` (names may change after review). Move behavior onto
       those owners, retain only orchestration on `LocalSession`, and enforce one canonical inherent
       implementation owner.
-- [ ] Remove the remaining server-root application authority. Move frame rendering, global render
-      state, session/view-scope authority, constants, and helpers from `newvolim-server/src/lib.rs`
-      to explicit render/application owners. Restrict root contents and imports structurally.
+- [x] Remove the remaining server-root application authority. Frame rendering, process render
+      context, view-scope authority, and request limits now have explicit owners, and structural
+      guards prevent their return to `newvolim-server/src/lib.rs`.
 - [ ] Give protocol contracts canonical owners. Move the remaining mixed root declarations into
       `common`, `coordinates`, `sources`, `labels`, `sam`, `objects`, `tracking`, and `render`;
       remove child-to-root imports and wildcard re-export chains.
@@ -32,9 +31,9 @@ ownership.
       and publication collaborators. Keep one canonical composition implementation.
 - [ ] Replace scattered `FeatureStore` implementations with label, tracking, segment-map, and query
       collaborators. Keep one canonical composition implementation.
-- [ ] Move job compatibility, batch admission, and operation use cases out of `jobs/routes` into
+- [x] Move job compatibility, batch admission, and operation use cases out of `jobs/routes` into
       application services returning typed domain errors.
-- [ ] Move catalog rescan, publication-change processing, restore, and snapshot persistence out of
+- [x] Move catalog rescan, publication-change processing, restore, and snapshot persistence out of
       route adapters. Pass a narrow catalog context rather than full `AppState`.
 - [ ] Review `FrameJob` and `RenderedFrame` field clusters. Extract request/scene authorities and
       payload/telemetry substructures where they prevent inconsistent states.
@@ -60,17 +59,18 @@ ownership.
 
 ## UI findings
 
-- [ ] Fix `RawLabelTileKey` to contain the full `DatasetAuthority`, including `source_id`, and add a
+- [x] Fix `RawLabelTileKey` to contain the full `DatasetAuthority`, including `source_id`, and add a
       cross-source collision regression while preserving the shared aggregate cache.
 - [ ] Migrate annotation, SAM, measurement, movie, tracking, and render requests from raw Session
       identity/admission calls to `DatasetRequestContext` plus narrow owner/effect handles. Add a
       corresponding connection/origin request context for non-dataset jobs.
-- [ ] Break the UI's 61-module dependency cycle. Move pure plane/annotation helpers out of view
-      modules, replace the broad `app` prelude with canonical imports, and enforce
+- [ ] Break the UI's 61-module dependency cycle. Pure plane/annotation/SAM helpers no longer create
+      application-to-view dependencies, and a guard enforces that direction. Continue replacing
+      broad `app`-prelude imports with canonical owners and enforce
       `core/domain <- services <- application <- view`.
 - [ ] Remove direct HTTP/request lifecycle ownership from presentation modules. Views emit typed
       commands and consume projections; controllers own admission, cancellation, and transport.
-- [ ] Semantically decompose `OrthoPane` into gesture state, projection, tile surface, and overlay
+- [x] Semantically decompose `OrthoPane` into gesture state, projection, tile surface, and overlay
       composition without duplicating or partitioning shared cache owners.
 - [ ] Semantically decompose `JobsPage` into typed draft owners/components, one launch coordinator,
       and a job-detail projection; eliminate its 62 unrelated local signals.
