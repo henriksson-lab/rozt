@@ -4,23 +4,36 @@ use axum::{
     Json,
 };
 use newvolim_protocol::{
-    CreateJobLaunchDraftRequest, JobCompatibilityRequest, JobInputSelection, JobLaunchDraft,
+    CreateJobLaunchDraftRequest, JobCompatibilityRequest, JobLaunchDraft,
     PatchJobLaunchDraftRequest,
 };
 
 use crate::{auth_store::Identity, bounded_storage, http::error::CanonicalApiError, AppState};
 
-use super::compatibility::resolve_compatibility;
+use crate::jobs::application::compatibility::{
+    pin_current_dataset_versions, resolve_compatibility, CompatibilityError, CompatibilityErrorKind,
+};
+
+fn compatibility_error_to_api(error: CompatibilityError) -> CanonicalApiError {
+    let status = match error.kind {
+        CompatibilityErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        CompatibilityErrorKind::Conflict => StatusCode::CONFLICT,
+        CompatibilityErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        CompatibilityErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    CanonicalApiError::new(status, error.message)
+}
 
 pub(crate) async fn create_job_launch_draft(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     Json(mut request): Json<CreateJobLaunchDraftRequest>,
 ) -> Result<(StatusCode, Json<JobLaunchDraft>), CanonicalApiError> {
-    pin_current_dataset_versions(&state, &mut request.inputs)?;
+    pin_current_dataset_versions(&state, &mut request.inputs)
+        .map_err(compatibility_error_to_api)?;
     let compatibility = resolve_compatibility(
         state.clone(),
-        &identity,
+        &identity.0,
         &JobCompatibilityRequest {
             definition_id: request.definition_id.clone(),
             definition_version: request.definition_version,
@@ -28,7 +41,8 @@ pub(crate) async fn create_job_launch_draft(
             payload: request.payload.clone(),
         },
     )
-    .await?;
+    .await
+    .map_err(compatibility_error_to_api)?;
     let jobs = state.jobs.clone();
     let owner = identity.0;
     bounded_storage(move || jobs.create_launch_draft(&owner, request, compatibility))
@@ -36,31 +50,6 @@ pub(crate) async fn create_job_launch_draft(
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|draft| (StatusCode::CREATED, Json(draft)))
         .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))
-}
-
-/// Zero is a client-side request to resolve the current publication generation. Persist and
-/// submit only concrete versions so a draft cannot silently float to newer pixels.
-pub(super) fn pin_current_dataset_versions(
-    state: &AppState,
-    inputs: &mut JobInputSelection,
-) -> Result<(), CanonicalApiError> {
-    let JobInputSelection::Datasets { datasets } = inputs else {
-        return Ok(());
-    };
-    for input in datasets.iter_mut() {
-        input.dataset_id = state.resolve_dataset_record(&input.dataset_id)?.0;
-    }
-    let versions = state
-        .sessions
-        .dataset_versions
-        .versions_for(datasets.iter().map(|input| input.dataset_id.0.as_str()))
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    for input in datasets {
-        if input.expected_version.is_none() {
-            input.expected_version = Some(versions[&input.dataset_id.0]);
-        }
-    }
-    Ok(())
 }
 
 pub(crate) async fn get_job_launch_draft(
@@ -89,7 +78,7 @@ pub(crate) async fn patch_job_launch_draft(
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let compatibility = resolve_compatibility(
         state.clone(),
-        &identity,
+        &identity.0,
         &JobCompatibilityRequest {
             definition_id: current.definition_id.clone(),
             definition_version: current.definition_version,
@@ -103,7 +92,8 @@ pub(crate) async fn patch_job_launch_draft(
                 .unwrap_or_else(|| current.payload.clone()),
         },
     )
-    .await?;
+    .await
+    .map_err(compatibility_error_to_api)?;
     let jobs = state.jobs.clone();
     let owner = identity.0;
     bounded_storage(move || jobs.patch_launch_draft(&owner, &id, patch, compatibility))

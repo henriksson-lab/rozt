@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::annotation_store::AnnotationLayer;
 use crate::dataset::metadata::{protocol_metadata_document, resolved_image_group};
 use crate::http::error::CanonicalApiError;
-use crate::jobs::routes::compatibility::compatibility_for;
+use crate::jobs::application::compatibility::compatibility_for;
 use crate::jobs::store::JobStore;
 use crate::server_services::bounded_storage;
 use crate::view_routes::object_table_revision;

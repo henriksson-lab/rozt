@@ -103,4 +103,39 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^(pub\(crate\)[[:space:]]+)?const[[:space:]]+(MAX_FRAME_PIXELS|MAX_SOCKET_REQUEST_BYTES|MAX_ZARR_ASSET_BYTES)' \
     crates/newvolim-server/src -g '*.rs' || true)
 
+# Job application services return typed domain errors. Transport types and reverse dependencies
+# on route adapters would collapse the boundary back into the old handler grab-bag.
+while IFS=: read -r source line content; do
+    printf '%s:%s: jobs/application must not depend on HTTP or jobs/routes: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(axum::|CanonicalApiError|jobs::routes|super::routes)' \
+    crates/newvolim-server/src/jobs/application -g '*.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: job route adapter contains application/storage orchestration: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(begin_batch_admission|reserve_batch_outputs|commit_batch_admission|resolve_submission|staged_label_(levels|tile|plane_tile)|\.coordinator\(\)\.(clear_completed|clear_one))' \
+    crates/newvolim-server/src/jobs/routes -g '*.rs' || true)
+
+# Portable render implementations depend on canonical model/algorithm siblings, never on the
+# public `routes` facade or a catch-all `engine` dependency bag.
+while IFS=: read -r source line content; do
+    printf '%s:%s: portable render child depends on routes facade/engine: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*use[[:space:]]+(crate::routes|super::engine)(::|[;{])' \
+    crates/newvolim-portable/src/routes/render -g '*.rs' || true)
+
+# From a direct child of `render`, `super::super` is the routes facade. Nested demand-runtime
+# modules may use the same spelling to reach their render owner, so this check is intentionally
+# limited to direct children.
+while IFS=: read -r source line content; do
+    printf '%s:%s: top-level portable render child imports routes parent: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*use[[:space:]]+super::super(::|[;{])' \
+    crates/newvolim-portable/src/routes/render/*.rs 2>/dev/null || true)
+
 exit "$status"
