@@ -1,4 +1,3 @@
-use crate::catalog::routes::{catalog_command_error_to_api, catalog_service};
 use crate::{
     endpoints, scoped_blocking, AppState, AxumPath, CanonicalApiError,
     CatalogCreateDirectoryRequest, CatalogDirectoryList, Json, Path, PathBuf, State, StatusCode,
@@ -209,11 +208,9 @@ pub(crate) async fn create_catalog_directory(
     State(state): State<AppState>,
     Json(request): Json<CatalogCreateDirectoryRequest>,
 ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
-    catalog_service(state)
-        .create_directory(request)
+    create_catalog_directory_transaction(state, request)
         .await
         .map(Json)
-        .map_err(catalog_command_error_to_api)
 }
 
 pub(super) async fn create_catalog_directory_transaction(

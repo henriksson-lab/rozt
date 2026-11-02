@@ -11,8 +11,9 @@ use newvolim_protocol::{
 use crate::{auth_store::Identity, bounded_storage, http::error::CanonicalApiError, AppState};
 
 use crate::jobs::application::compatibility::{
-    pin_current_dataset_versions, resolve_compatibility, CompatibilityError, CompatibilityErrorKind,
+    pin_current_dataset_versions, CompatibilityError, CompatibilityErrorKind,
 };
+use crate::jobs::application::resolution::resolve_compatibility;
 
 fn compatibility_error_to_api(error: CompatibilityError) -> CanonicalApiError {
     let status = match error.kind {

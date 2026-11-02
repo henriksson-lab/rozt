@@ -1,5 +1,6 @@
 use crate::catalog::directories::{catalog_directory, catalog_source_root, is_zarr_container};
-use crate::catalog::routes::{catalog_command_error_to_api, catalog_service};
+use crate::catalog::lifecycle::context::CatalogContext;
+use crate::catalog::lifecycle::scan::rescan_datasets_impl;
 use crate::catalog::storage::{
     commit_catalog_move, finish_catalog_move_journal, prepare_catalog_move,
 };
@@ -12,9 +13,13 @@ fn spawn_catalog_move_reconciliation(state: AppState, root: PathBuf, journal_pat
     tokio::spawn(async move {
         let mut attempts = 0_u32;
         loop {
-            match catalog_service(state.clone())
-                .rescan_now(true, false, CatalogScanMode::Publication)
-                .await
+            match rescan_datasets_impl(
+                CatalogContext::from_state(&state),
+                true,
+                false,
+                CatalogScanMode::Publication,
+            )
+            .await
             {
                 Ok(_) => {
                     let path = journal_path.clone();
@@ -50,11 +55,9 @@ pub(crate) async fn move_catalog_datasets(
     State(state): State<AppState>,
     Json(request): Json<CatalogMoveDatasetsRequest>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
-    catalog_service(state)
-        .move_datasets(request)
+    move_catalog_datasets_transaction(state, request)
         .await
         .map(Json)
-        .map_err(catalog_command_error_to_api)
 }
 
 pub(super) async fn move_catalog_datasets_transaction(
@@ -192,9 +195,13 @@ pub(super) async fn move_catalog_datasets_transaction(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    if let Err(error) = catalog_service(state.clone())
-        .rescan_now(true, false, CatalogScanMode::Publication)
-        .await
+    if let Err(error) = rescan_datasets_impl(
+        CatalogContext::from_state(&state),
+        true,
+        false,
+        CatalogScanMode::Publication,
+    )
+    .await
     {
         spawn_catalog_move_reconciliation(state.clone(), root.clone(), journal_path.clone());
         return Err(CanonicalApiError::new(

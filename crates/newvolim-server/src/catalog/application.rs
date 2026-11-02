@@ -1,7 +1,4 @@
-use newvolim_protocol::{
-    CatalogCreateDirectoryRequest, CatalogDirectoryList, CatalogMoveDatasetsRequest,
-    CatalogScanMode, CatalogScanStatus, DatasetList,
-};
+use newvolim_protocol::{CatalogScanMode, CatalogScanStatus};
 
 use crate::jobs::store::DatasetPublication;
 
@@ -17,14 +14,6 @@ pub(super) type CatalogCommandFuture<T> = std::pin::Pin<
 /// Application boundary for catalog mutations. Implementations adapt storage and transport
 /// infrastructure, while callers and the service exchange only catalog commands and domain errors.
 pub(super) trait CatalogCommandPort: Send + Sync {
-    fn create_directory(
-        &self,
-        request: CatalogCreateDirectoryRequest,
-    ) -> CatalogCommandFuture<CatalogDirectoryList>;
-    fn move_datasets(
-        &self,
-        request: CatalogMoveDatasetsRequest,
-    ) -> CatalogCommandFuture<DatasetList>;
     fn rescan(
         &self,
         invalidate_features: bool,
@@ -37,9 +26,7 @@ pub(super) trait CatalogCommandPort: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum CatalogCommandErrorKind {
     Invalid,
-    NotFound,
     Conflict,
-    Unavailable,
     Internal,
 }
 
@@ -72,20 +59,6 @@ impl From<(CatalogCommandErrorKind, String)> for CatalogCommandError {
 impl CatalogService {
     pub(super) fn new(commands: std::sync::Arc<dyn CatalogCommandPort>) -> Self {
         Self { commands }
-    }
-
-    pub(crate) async fn create_directory(
-        self,
-        request: CatalogCreateDirectoryRequest,
-    ) -> Result<CatalogDirectoryList, CatalogCommandError> {
-        self.commands.create_directory(request).await
-    }
-
-    pub(crate) async fn move_datasets(
-        self,
-        request: CatalogMoveDatasetsRequest,
-    ) -> Result<DatasetList, CatalogCommandError> {
-        self.commands.move_datasets(request).await
     }
 
     pub(crate) async fn rescan_now(

@@ -2,76 +2,34 @@ use crate::catalog::application::{
     CatalogCommandError, CatalogCommandErrorKind, CatalogCommandFuture, CatalogCommandPort,
     CatalogService,
 };
-use crate::catalog::directories::create_catalog_directory_transaction;
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::publication::publish_catalog_path_transaction;
 use crate::catalog::lifecycle::scan::{
     invalidate_publication_authority, mark_catalog_scan_failed, rescan_datasets_impl,
 };
 use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
-use crate::catalog::move_transaction::move_catalog_datasets_transaction;
 use crate::clock::unix_now_ms;
 use crate::{
     endpoints, hydrate_dataset_metadata, scoped_blocking, AppState, AxumPath, CanonicalApiError,
-    CatalogCreateDirectoryRequest, CatalogDirectoryList, CatalogMoveDatasetsRequest,
     CatalogScanMode, CatalogScanStatus, DatasetList, DatasetPublication, DatasetVersion, HashSet,
     Json, PlateDetail, PlateListEntry, Query, State, StatusCode,
 };
 
 #[derive(Clone)]
 struct AxumCatalogCommandAdapter {
-    state: AppState,
     lifecycle: CatalogContext,
-}
-
-fn catalog_command_error_from_api(error: CanonicalApiError) -> CatalogCommandError {
-    let (status, message) = error.into_parts();
-    let kind = match status {
-        StatusCode::BAD_REQUEST => CatalogCommandErrorKind::Invalid,
-        StatusCode::NOT_FOUND => CatalogCommandErrorKind::NotFound,
-        StatusCode::CONFLICT => CatalogCommandErrorKind::Conflict,
-        StatusCode::SERVICE_UNAVAILABLE => CatalogCommandErrorKind::Unavailable,
-        _ => CatalogCommandErrorKind::Internal,
-    };
-    CatalogCommandError::new(kind, message)
 }
 
 pub(crate) fn catalog_command_error_to_api(error: CatalogCommandError) -> CanonicalApiError {
     let status = match error.kind() {
         CatalogCommandErrorKind::Invalid => StatusCode::BAD_REQUEST,
-        CatalogCommandErrorKind::NotFound => StatusCode::NOT_FOUND,
         CatalogCommandErrorKind::Conflict => StatusCode::CONFLICT,
-        CatalogCommandErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         CatalogCommandErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
     CanonicalApiError::new(status, error.into_message())
 }
 
 impl CatalogCommandPort for AxumCatalogCommandAdapter {
-    fn create_directory(
-        &self,
-        request: CatalogCreateDirectoryRequest,
-    ) -> CatalogCommandFuture<CatalogDirectoryList> {
-        let state = self.state.clone();
-        Box::pin(async move {
-            create_catalog_directory_transaction(state, request)
-                .await
-                .map_err(catalog_command_error_from_api)
-        })
-    }
-
-    fn move_datasets(
-        &self,
-        request: CatalogMoveDatasetsRequest,
-    ) -> CatalogCommandFuture<DatasetList> {
-        let state = self.state.clone();
-        Box::pin(async move {
-            move_catalog_datasets_transaction(state, request)
-                .await
-                .map_err(catalog_command_error_from_api)
-        })
-    }
-
     fn rescan(
         &self,
         invalidate_features: bool,
@@ -92,10 +50,7 @@ impl CatalogCommandPort for AxumCatalogCommandAdapter {
 
 pub(crate) fn catalog_service(state: AppState) -> CatalogService {
     let lifecycle = CatalogContext::from_state(&state);
-    CatalogService::new(std::sync::Arc::new(AxumCatalogCommandAdapter {
-        state,
-        lifecycle,
-    }))
+    CatalogService::new(std::sync::Arc::new(AxumCatalogCommandAdapter { lifecycle }))
 }
 
 pub(crate) async fn list_datasets(

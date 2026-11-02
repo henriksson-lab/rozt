@@ -1,8 +1,9 @@
 //! Transactional multi-job admission and submission.
 use super::compatibility::{
-    compatibility_for, job_contracts, pin_current_dataset_versions, resolve_compatibility,
-    CompatibilityError, CompatibilityErrorKind,
+    compatibility_for, job_contracts, pin_current_dataset_versions, CompatibilityError,
+    CompatibilityErrorKind,
 };
+use super::resolution::resolve_compatibility;
 use crate::jobs::admission::{submit_job_impl, JobAdmissionErrorKind};
 use newvolim_protocol::{
     DatasetInputRef, JobBatchMode, JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary,
