@@ -195,8 +195,8 @@ pub fn Ribbon() -> impl IntoView {
                     collapsed.set(false);
                     if which==RibbonTab::Landmarks {session.activate_annotation_editor(true);} else if which==RibbonTab::Annotate || which==RibbonTab::VesselTrace {session.activate_annotation_editor(false);}
                     if which == RibbonTab::Proofread {
-                        session.set_proof_tool(Some(crate::app::proofread::ProofTool::Select));
-                        if let Some(layer) = session.proof_layer() {
+                        session.proofread.set_tool(Some(crate::app::proofread::ProofTool::Select));
+                        if let Some(layer) = session.proofread.layer() {
                             let name = layer.summary.name;
                             session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(
                                 crate::app::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },

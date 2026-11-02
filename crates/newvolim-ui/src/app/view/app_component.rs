@@ -224,7 +224,7 @@ pub fn App() -> impl IntoView {
                 .proofread()
                 .with_untracked(|s| s.tool.is_some())
         {
-            session.set_proof_tool(None);
+            session.proofread.set_tool(None);
         }
     });
     window_event_listener(leptos::ev::keydown, move |ev| {

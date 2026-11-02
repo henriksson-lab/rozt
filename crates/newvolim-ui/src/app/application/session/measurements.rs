@@ -1593,7 +1593,8 @@ impl Session {
                         self.select_track_from_label(&name, value.id);
                         let selected_id = value.id;
                         let is_active_proof_layer = self
-                            .proof_layer()
+                            .proofread
+                            .layer()
                             .is_some_and(|layer| layer.summary.name == name);
                         let current = features
                             .label_layers()

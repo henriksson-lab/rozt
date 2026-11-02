@@ -6,83 +6,18 @@ use crate::api::{
 use crate::app::features::labels::proofread::{
     conflict_message, typed_display_entity, ProofContext, ProofTool, ProofreadState, SeedSide,
 };
-use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::http_client::{get_route, post_route};
-use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 impl Session {
-    pub(in crate::app) fn proof_selected_id(self) -> Option<u64> {
-        self.proof_layer()?.selected.map(|selection| selection.id)
-    }
-    /// The label layer the Proofread tab acts on.
-    pub(in crate::app) fn proof_layer(self) -> Option<LabelUiState> {
-        let wanted = self
-            .resources
-            .measurements()
-            .proofread()
-            .with_untracked(|state| state.target_layer.clone());
-        Self::pick_proof_layer(
-            &self.resources.features().label_layers().get_untracked(),
-            wanted.as_ref().map(LayerId::as_str),
-        )
-    }
-
-    pub(in crate::app) fn pick_proof_layer(
-        layers: &[LabelUiState],
-        wanted: Option<&str>,
-    ) -> Option<LabelUiState> {
-        wanted
-            .and_then(|name| layers.iter().find(|layer| layer.summary.name == name))
-            .or_else(|| layers.iter().find(|layer| layer.visible))
-            .or_else(|| layers.first())
-            .cloned()
-    }
-
-    pub(in crate::app) fn set_proof_tool(self, tool: Option<ProofTool>) {
-        if tool.is_some() {
-            self.resources
-                .annotations()
-                .dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select));
-            self.resources
-                .annotations()
-                .dispatch(AnnotationCommand::ClearDraft);
-        }
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::ToolSelected(tool),
-            ));
-    }
-
-    fn proof_message(self, message: impl Into<String>) {
-        let message = message.into();
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::MessageFinished(message),
-            ));
-    }
-
     fn proof_failed(self, name: &str, action: &str, message: String) {
         let text = conflict_message(action, &message);
-        self.proof_message(text.clone());
+        self.proofread.message(text.clone());
         self.fail(text);
         let _ = name;
         self.refresh_segment_maps(false);
-    }
-
-    fn proof_revision(self, name: &str) -> u64 {
-        self.resources
-            .features()
-            .label_layers()
-            .get_untracked()
-            .iter()
-            .find(|layer| layer.summary.name == name)
-            .and_then(|layer| layer.segment_map.as_ref().map(|m| m.revision))
-            .unwrap_or(0)
     }
 
     /// Select mask `id`; mapped layers also fetch the segment's fragment count.
@@ -166,7 +101,7 @@ impl Session {
             &newvolim_protocol::NoParameters {},
         ) {
             Ok(target) => target,
-            Err(message) => return self.proof_message(message),
+            Err(message) => return self.proofread.message(message),
         };
         let Some(identity) = self.workspace_requests.identity() else {
             return;
@@ -216,9 +151,9 @@ impl Session {
                         ))
                 }
                 Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.proof_message(format!("Fragment count unavailable: {message}"))
-                }
+                Err(message) if self.workspace_requests.accepts(&identity) => self
+                    .proofread
+                    .message(format!("Fragment count unavailable: {message}")),
                 Err(_) => {}
             }
         });
@@ -282,7 +217,8 @@ impl Session {
         };
         if self.resources.annotations().tool.get_untracked() != AnnotationTool::Select
             || self
-                .proof_layer()
+                .proofread
+                .layer()
                 .is_none_or(|layer| layer.summary.name != name)
         {
             return false;
@@ -337,7 +273,8 @@ impl Session {
     /// Add a seed at `xyz` (in segment `id`) to the active side.
     pub(in crate::app) fn add_split_seed(self, name: &str, id: u64, xyz: [u32; 3]) {
         if id == 0 {
-            self.proof_message("Split seeds must lie inside a segment");
+            self.proofread
+                .message("Split seeds must lie inside a segment");
             return;
         }
         let segment = self
@@ -346,7 +283,7 @@ impl Session {
             .proofread()
             .with_untracked(|state| state.split_segment);
         if segment.is_some_and(|segment| segment != id) {
-            self.proof_message(format!(
+            self.proofread.message(format!(
                 "That point is in segment {id}; the split seeds are in segment {}",
                 segment.unwrap_or(0)
             ));
@@ -376,7 +313,7 @@ impl Session {
                     layer: LayerId::new(name.clone()),
                 },
             ));
-        self.set_proof_tool(Some(ProofTool::Split));
+        self.proofread.set_tool(Some(ProofTool::Split));
         self.resources
             .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
@@ -408,10 +345,10 @@ impl Session {
             &newvolim_protocol::NoParameters {},
         ) {
             Ok(target) => target,
-            Err(message) => return self.proof_message(message),
+            Err(message) => return self.proofread.message(message),
         };
         let request = SegmentMergeRequest {
-            expected_revision: self.proof_revision(&name),
+            expected_revision: self.proofread.revision(&name),
             a,
             b,
         };
@@ -427,7 +364,8 @@ impl Session {
                     if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
                     }
-                    self.proof_message(format!("Merged {a} and {b} into {survivor}"));
+                    self.proofread
+                        .message(format!("Merged {a} and {b} into {survivor}"));
                     self.select_proof_segment(name, survivor);
                 }
                 Ok(_) => {}
@@ -441,10 +379,10 @@ impl Session {
 
     /// Merge segment `id` into the selected segment.
     pub(in crate::app) fn merge_with_selected(self, name: String, id: u64) {
-        match self.proof_selected_id() {
+        match self.proofread.selected_id() {
             Some(selected) if selected != id => self.proof_merge(name, selected, id),
-            Some(_) => self.proof_message("That is the selected segment"),
-            None => self.proof_message("Select a segment first"),
+            Some(_) => self.proofread.message("That is the selected segment"),
+            None => self.proofread.message("Select a segment first"),
         }
     }
 
@@ -452,7 +390,7 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let Some(layer) = self.proof_layer() else {
+        let Some(layer) = self.proofread.layer() else {
             return;
         };
         let name = layer.summary.name.clone();
@@ -468,7 +406,8 @@ impl Session {
                     )
                 });
         if seeds_a.is_empty() || seeds_b.is_empty() {
-            self.proof_message("A split needs at least one A seed and one B seed");
+            self.proofread
+                .message("A split needs at least one A seed and one B seed");
             return;
         }
         let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapSplit>(
@@ -480,7 +419,7 @@ impl Session {
             &newvolim_protocol::NoParameters {},
         ) {
             Ok(target) => target,
-            Err(message) => return self.proof_message(message),
+            Err(message) => return self.proofread.message(message),
         };
         let zyx = |seeds: Vec<[u32; 3]>| {
             seeds
@@ -489,7 +428,7 @@ impl Session {
                 .collect()
         };
         let request = SegmentSplitRequest {
-            expected_revision: self.proof_revision(&name),
+            expected_revision: self.proofread.revision(&name),
             segment,
             seeds_a: zyx(seeds_a),
             seeds_b: zyx(seeds_b),
@@ -511,7 +450,7 @@ impl Session {
                         .apply(crate::app::MeasurementCommand::Proofread(
                             crate::app::ProofreadTransition::SplitReset { message: None },
                         ));
-                    self.proof_message(format!(
+                    self.proofread.message(format!(
                         "Split: {} keeps {} fragment(s), new segment {} has {} ({} faces cut)",
                         response.segment_a,
                         response.fragments_a,
@@ -543,10 +482,10 @@ impl Session {
             &newvolim_protocol::NoParameters {},
         ) {
             Ok(target) => target,
-            Err(message) => return self.proof_message(message),
+            Err(message) => return self.proofread.message(message),
         };
         let request = SegmentDetachRequest {
-            expected_revision: self.proof_revision(&name),
+            expected_revision: self.proofread.revision(&name),
             fragment: None,
             point: Some([z, y, x]),
             t: self.resources.workspace().timepoint.get_untracked(),
@@ -563,7 +502,8 @@ impl Session {
                     if !self.commit_segment_map_status(&identity, &name, response.status) {
                         return;
                     }
-                    self.proof_message(format!("Detached the fragment into segment {new_id}"));
+                    self.proofread
+                        .message(format!("Detached the fragment into segment {new_id}"));
                     self.select_proof_segment(name, new_id);
                 }
                 Ok(_) => {}
@@ -587,8 +527,8 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let Some(layer) = self.proof_layer() else {
-            self.proof_message("Choose a label layer first");
+        let Some(layer) = self.proofread.layer() else {
+            self.proofread.message("Choose a label layer first");
             return;
         };
         let name = layer.summary.name.clone();
@@ -597,10 +537,11 @@ impl Session {
             .measurements()
             .proofread()
             .with_untracked(|state| (state.paint_lock_target, state.paint_conflict));
-        let selected = self.proof_selected_id();
+        let selected = self.proofread.selected_id();
         let target = if locked {
             let Some(id) = selected else {
-                self.proof_message("Select a label before locking the paint target");
+                self.proofread
+                    .message("Select a label before locking the paint target");
                 return;
             };
             let Some(entity) = typed_display_entity(
@@ -608,7 +549,8 @@ impl Session {
                 id,
                 self.resources.workspace().timepoint.get_untracked(),
             ) else {
-                self.proof_message("This layer has no typed display identity to lock");
+                self.proofread
+                    .message("This layer has no typed display identity to lock");
                 return;
             };
             LabelPaintTarget::Entity { entity }
@@ -616,7 +558,7 @@ impl Session {
             LabelPaintTarget::PickAtStart
         };
         let request = LabelPaintRequest {
-            expected_revision: self.proof_revision(&name),
+            expected_revision: self.proofread.revision(&name),
             plane,
             cut: self.resources.workspace().crosshair.get_untracked()[plane.axes().2],
             timepoint: self.resources.workspace().timepoint.get_untracked(),
@@ -636,7 +578,7 @@ impl Session {
             &newvolim_protocol::NoParameters {},
         ) {
             Ok(target) => target,
-            Err(message) => return self.proof_message(message),
+            Err(message) => return self.proofread.message(message),
         };
         self.resources
             .measurements()
@@ -662,7 +604,7 @@ impl Session {
                         layer: LayerId::new(name.clone()),
                         revision: response.revision,
                     });
-                    self.proof_message(format!(
+                    self.proofread.message(format!(
                         "Painted {} fragment(s) as {}",
                         response.changed,
                         if response.target_id == 0 {
@@ -719,12 +661,12 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let Some(layer) = self.proof_layer() else {
+        let Some(layer) = self.proofread.layer() else {
             return;
         };
         let name = layer.summary.name.clone();
         let request = SegmentUndoRequest {
-            expected_revision: self.proof_revision(&name),
+            expected_revision: self.proofread.revision(&name),
         };
         let action = if redo { "Redo" } else { "Undo" };
         self.resources
@@ -760,8 +702,9 @@ impl Session {
                         return;
                     }
                     let op = format!("{:?}", response.edit.segments);
-                    self.proof_message(format!("{action} done (segments {op})"));
-                    let selected = self.proof_selected_id();
+                    self.proofread
+                        .message(format!("{action} done (segments {op})"));
+                    let selected = self.proofread.selected_id();
                     if let Some(selected) = selected {
                         self.select_proof_segment(name, selected);
                     }
@@ -777,7 +720,7 @@ impl Session {
 
     /// Keyboard shortcuts of the Proofread tab; returns whether the key was handled.
     pub(in crate::app) fn proof_shortcut(self, ev: &web_sys::KeyboardEvent) -> bool {
-        if self.proof_layer().is_none() {
+        if self.proofread.layer().is_none() {
             return false;
         }
         let tool = self
@@ -851,7 +794,7 @@ impl Session {
             }
         }
         if key == "Escape" && tool.is_some() {
-            self.set_proof_tool(None);
+            self.proofread.set_tool(None);
             return false;
         }
         for candidate in [
@@ -862,12 +805,12 @@ impl Session {
             ProofTool::Detach,
         ] {
             if key.eq_ignore_ascii_case(candidate.key()) {
-                self.set_proof_tool(Some(candidate));
+                self.proofread.set_tool(Some(candidate));
                 return true;
             }
         }
         if key.eq_ignore_ascii_case("f") {
-            if let Some(name) = self.proof_layer().map(|layer| layer.summary.name) {
+            if let Some(name) = self.proofread.layer().map(|layer| layer.summary.name) {
                 let value = self
                     .resources
                     .features()

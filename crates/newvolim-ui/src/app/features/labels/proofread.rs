@@ -164,7 +164,7 @@ pub fn ProofreadTab() -> impl IntoView {
     let layers = move || session.resources.features().label_layers().get();
     let current = move || {
         let wanted = state.with(|s| s.target_layer.clone());
-        Session::pick_proof_layer(
+        session.proofread.pick_layer(
             &session.resources.features().label_layers().get(),
             wanted.as_ref().map(LayerId::as_str),
         )
@@ -211,7 +211,7 @@ pub fn ProofreadTab() -> impl IntoView {
                     && session.resources.annotations().tool.get() == AnnotationTool::Select
                 on:click=move |_| {
                     let active = state.with_untracked(|s| s.tool == Some(tool));
-                    session.set_proof_tool(if active { None } else { Some(tool) });
+                    session.proofread.set_tool(if active { None } else { Some(tool) });
                 }>{tool.label()}</button>
         }
     };

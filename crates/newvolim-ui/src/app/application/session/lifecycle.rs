@@ -229,6 +229,7 @@ impl Session {
         let render_lifecycle =
             super::render_lifecycle::RenderLifecycleController::new(dataset, resources);
         let annotations = super::annotation_controller::AnnotationController::new(resources);
+        let proofread = super::proofread_controller::ProofreadController::new(resources);
         let plate = PlateDomainStore::new();
         let status = RwSignal::new("Not connected".into());
         let error = RwSignal::new(None);
@@ -257,6 +258,7 @@ impl Session {
             gates,
             render_lifecycle,
             annotations,
+            proofread,
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),

@@ -352,7 +352,7 @@ fn ObjectContextMenuView() -> impl IntoView {
                     <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Exclude whole track"</button>
                 }})}
                 {menu.proof.clone().map(|proof|{
-                    let selected=session.proof_selected_id();
+                    let selected=session.proofread.selected_id();
                     let readonly=session.readonly();
                     let can_split=session.resources.features().label_layers().get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
                     let (p1,p2,p3,p4,p5)=(proof.clone(),proof.clone(),proof.clone(),proof.clone(),proof.clone());
