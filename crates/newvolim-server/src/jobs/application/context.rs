@@ -22,13 +22,27 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct DatasetResolverContext {
-    pub(crate) catalog: CatalogSnapshotStore,
-    pub(crate) catalog_scan: CatalogScanCoordinator,
-    pub(crate) registry_config: RegistryConfig,
-    pub(crate) sessions: SessionStore,
+    catalog: CatalogSnapshotStore,
+    catalog_scan: CatalogScanCoordinator,
+    registry_config: RegistryConfig,
+    sessions: SessionStore,
 }
 
 impl DatasetResolverContext {
+    pub(crate) fn new(
+        catalog: CatalogSnapshotStore,
+        catalog_scan: CatalogScanCoordinator,
+        registry_config: RegistryConfig,
+        sessions: SessionStore,
+    ) -> Self {
+        Self {
+            catalog,
+            catalog_scan,
+            registry_config,
+            sessions,
+        }
+    }
+
     fn access(&self) -> CatalogAccess<'_> {
         CatalogAccess::new(
             &self.catalog,
@@ -75,88 +89,265 @@ impl DatasetResolverContext {
     ) -> Result<PathBuf, CatalogAccessError> {
         self.access().resolve_features(locator)
     }
+
+    pub(crate) fn session_for(
+        &self,
+        dataset: &str,
+        root: &std::path::Path,
+    ) -> Result<newvolim_portable::session::LocalSession, String> {
+        self.sessions.session_for(dataset, root)
+    }
+
+    pub(crate) fn dataset_version(
+        &self,
+        dataset: &str,
+    ) -> Result<newvolim_protocol::DatasetVersion, String> {
+        self.sessions.dataset_versions.version(dataset)
+    }
+
+    pub(crate) fn dataset_versions<'a>(
+        &self,
+        datasets: impl IntoIterator<Item = &'a str>,
+    ) -> Result<std::collections::BTreeMap<String, newvolim_protocol::DatasetVersion>, String> {
+        self.sessions.dataset_versions.versions_for(datasets)
+    }
+
+    pub(crate) fn source_revision(
+        &self,
+        dataset: &str,
+        root: &std::path::Path,
+    ) -> Result<String, String> {
+        self.sessions.revision_for(dataset, root)
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobCompatibilityContext {
-    pub(crate) resolver: DatasetResolverContext,
-    pub(crate) features: FeatureStore,
-    pub(crate) annotations: AnnotationStore,
-    pub(crate) jobs: JobStore,
+    resolver: DatasetResolverContext,
+    features: FeatureStore,
+    annotations: AnnotationStore,
+    jobs: JobStore,
 }
 
-impl std::ops::Deref for JobCompatibilityContext {
-    type Target = DatasetResolverContext;
-    fn deref(&self) -> &Self::Target {
+impl JobCompatibilityContext {
+    pub(crate) fn new(
+        resolver: DatasetResolverContext,
+        features: FeatureStore,
+        annotations: AnnotationStore,
+        jobs: JobStore,
+    ) -> Self {
+        Self {
+            resolver,
+            features,
+            annotations,
+            jobs,
+        }
+    }
+
+    pub(crate) fn resolver(&self) -> &DatasetResolverContext {
         &self.resolver
     }
-}
-
-/// Definition-specific stores are private to this named admission orchestrator; adding a plugin
-/// does not widen unrelated route extraction or lifecycle capabilities.
-#[derive(Clone)]
-pub(crate) struct JobAdmissionContext {
-    pub(crate) compatibility: JobCompatibilityContext,
-    pub(crate) uploads: UploadStore,
-    pub(crate) auth: AuthStore,
-    pub(crate) annotation_snapshots: AnnotationSnapshotStore,
-    pub(crate) model_catalog: ModelCatalog,
-    pub(crate) movies: MovieStore,
-}
-
-impl std::ops::Deref for JobAdmissionContext {
-    type Target = JobCompatibilityContext;
-    fn deref(&self) -> &Self::Target {
-        &self.compatibility
+    pub(crate) fn feature_manifest(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<newvolim_protocol::FeatureManifest, String> {
+        self.features.manifests().read(root)
+    }
+    pub(crate) fn annotation_layers(
+        &self,
+        dataset: &str,
+        root: &std::path::Path,
+    ) -> Result<Vec<crate::annotation_store::layer::AnnotationLayer>, String> {
+        self.annotations.layers(dataset, root)
+    }
+    pub(crate) fn definitions(&self) -> Vec<newvolim_protocol::JobDefinitionSummary> {
+        self.jobs.definitions()
     }
 }
 
-/// Stateful compatibility preview. It may evaluate definition plugins but cannot persist a job.
+/// Read-only scientific resolution authority. Durable job persistence and authentication are
+/// deliberately absent, so compatibility previews cannot submit or mutate jobs by construction.
 #[derive(Clone)]
-pub(crate) struct JobCompatibilityResolutionContext {
-    pub(crate) admission: JobAdmissionContext,
+pub(crate) struct JobResolutionContext {
+    compatibility: JobCompatibilityContext,
+    uploads: UploadStore,
+    annotation_snapshots: AnnotationSnapshotStore,
+    model_catalog: ModelCatalog,
+    movies: MovieStore,
 }
 
-impl std::ops::Deref for JobCompatibilityResolutionContext {
-    type Target = JobAdmissionContext;
-    fn deref(&self) -> &Self::Target {
-        &self.admission
+impl JobResolutionContext {
+    pub(crate) fn new(
+        compatibility: JobCompatibilityContext,
+        uploads: UploadStore,
+        annotation_snapshots: AnnotationSnapshotStore,
+        model_catalog: ModelCatalog,
+        movies: MovieStore,
+    ) -> Self {
+        Self {
+            compatibility,
+            uploads,
+            annotation_snapshots,
+            model_catalog,
+            movies,
+        }
+    }
+
+    pub(crate) fn compatibility(&self) -> &JobCompatibilityContext {
+        &self.compatibility
+    }
+    pub(crate) fn resolver(&self) -> &DatasetResolverContext {
+        self.compatibility.resolver()
+    }
+    pub(crate) fn completed_upload_root(
+        &self,
+        id: &str,
+        owner: &str,
+    ) -> Result<PathBuf, String> {
+        self.uploads.completed_root(id, owner)
+    }
+    pub(crate) fn annotation_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<newvolim_protocol::AnnotationSnapshot, String> {
+        self.annotation_snapshots.get(id)
+    }
+    pub(crate) fn model_revision(
+        &self,
+        id: &str,
+    ) -> Result<Option<newvolim_protocol::SegmentationModelRevision>, String> {
+        self.model_catalog.get(id)
+    }
+    pub(crate) fn movie_project(
+        &self,
+        owner: &str,
+        dataset: &str,
+        id: &str,
+    ) -> Result<newvolim_protocol::MovieProject, String> {
+        self.movies.get(owner, dataset, id)
+    }
+}
+
+/// Admission combines read-only resolution with the two durable authorities required to commit a
+/// job. Unlike the old Deref chain, callers must explicitly consume this exact capability.
+#[derive(Clone)]
+pub(crate) struct JobAdmissionContext {
+    resolution: JobResolutionContext,
+    jobs: JobStore,
+    auth: AuthStore,
+}
+
+impl JobAdmissionContext {
+    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore, auth: AuthStore) -> Self {
+        Self {
+            resolution,
+            jobs,
+            auth,
+        }
+    }
+
+    pub(crate) fn resolution(&self) -> &JobResolutionContext {
+        &self.resolution
+    }
+    pub(crate) fn into_parts(self) -> (JobResolutionContext, JobStore, AuthStore) {
+        (self.resolution, self.jobs, self.auth)
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobBatchContext {
-    pub(crate) admission: JobAdmissionContext,
+    resolution: JobResolutionContext,
+    jobs: JobStore,
+    auth: AuthStore,
 }
 
-impl std::ops::Deref for JobBatchContext {
-    type Target = JobAdmissionContext;
-    fn deref(&self) -> &Self::Target {
-        &self.admission
+impl JobBatchContext {
+    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore, auth: AuthStore) -> Self {
+        Self {
+            resolution,
+            jobs,
+            auth,
+        }
+    }
+
+    pub(crate) fn resolution(&self) -> &JobResolutionContext {
+        &self.resolution
+    }
+    pub(crate) fn compatibility(&self) -> &JobCompatibilityContext {
+        self.resolution.compatibility()
+    }
+    pub(crate) fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
+    pub(crate) fn admission_context(&self) -> JobAdmissionContext {
+        JobAdmissionContext::new(
+            self.resolution.clone(),
+            self.jobs.clone(),
+            self.auth.clone(),
+        )
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobRetryContext {
-    pub(crate) admission: JobAdmissionContext,
+    resolution: JobResolutionContext,
+    jobs: JobStore,
+    auth: AuthStore,
 }
 
-impl std::ops::Deref for JobRetryContext {
-    type Target = JobAdmissionContext;
-    fn deref(&self) -> &Self::Target {
-        &self.admission
+impl JobRetryContext {
+    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore, auth: AuthStore) -> Self {
+        Self {
+            resolution,
+            jobs,
+            auth,
+        }
+    }
+
+    pub(crate) fn resolution(&self) -> &JobResolutionContext {
+        &self.resolution
+    }
+    pub(crate) fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
+    pub(crate) fn auth(&self) -> &AuthStore {
+        &self.auth
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobDraftContext {
-    pub(crate) compatibility: JobCompatibilityResolutionContext,
-    pub(crate) jobs: JobStore,
+    resolution: JobResolutionContext,
+    jobs: JobStore,
+}
+
+impl JobDraftContext {
+    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore) -> Self {
+        Self { resolution, jobs }
+    }
+    pub(crate) fn resolution(&self) -> &JobResolutionContext {
+        &self.resolution
+    }
+    pub(crate) fn compatibility(&self) -> &JobCompatibilityContext {
+        self.resolution.compatibility()
+    }
+    pub(crate) fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobDraftStoreContext {
-    pub(crate) jobs: JobStore,
+    jobs: JobStore,
+}
+
+impl JobDraftStoreContext {
+    pub(crate) fn new(jobs: JobStore) -> Self {
+        Self { jobs }
+    }
+    pub(crate) fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
 }
 
 #[derive(Clone)]

@@ -11,7 +11,7 @@ use crate::auth_store::Identity;
 use crate::jobs::application::compatibility::{
     compatibility_for, compatible_job_definitions as compatible_definitions,
 };
-use crate::jobs::application::context::JobCompatibilityResolutionContext;
+use crate::jobs::application::context::JobResolutionContext;
 use crate::jobs::application::resolution::resolve_compatibility;
 use crate::jobs::routes::context::JobStoreRouteState;
 
@@ -22,14 +22,14 @@ pub(crate) async fn job_definitions(
 }
 
 pub(crate) async fn job_definition_compatibility(
-    State(state): State<JobCompatibilityResolutionContext>,
+    State(state): State<JobResolutionContext>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<JobCompatibilityRequest>,
 ) -> Json<JobCompatibilityResult> {
     let result = match resolve_compatibility(state.clone(), &identity.0, &request).await {
         Ok(result) => result,
         Err(error) => {
-            let mut result = compatibility_for(&state, &request);
+            let mut result = compatibility_for(state.compatibility(), &request);
             result.compatible = false;
             result
                 .group_issues
@@ -44,8 +44,8 @@ pub(crate) async fn job_definition_compatibility(
 }
 
 pub(crate) async fn compatible_job_definitions(
-    State(state): State<JobCompatibilityResolutionContext>,
+    State(state): State<JobResolutionContext>,
     Json(request): Json<CompatibleJobDefinitionsRequest>,
 ) -> Json<CompatibleJobDefinitions> {
-    Json(compatible_definitions(&state, &request))
+    Json(compatible_definitions(state.compatibility(), &request))
 }

@@ -11,7 +11,7 @@ use newvolim_protocol::{
     RequestedOutputPlacement,
 };
 
-use crate::jobs::application::context::{JobBatchContext, JobCompatibilityResolutionContext};
+use crate::jobs::application::context::JobBatchContext;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -122,7 +122,7 @@ fn batch_requests(
     submission: &JobBatchSubmission,
 ) -> Result<(JobBatchMode, Vec<JobSubmission>), BatchError> {
     let definition = state
-        .jobs
+        .jobs()
         .definitions()
         .into_iter()
         .find(|definition| definition.id == submission.definition_id.0)
@@ -145,7 +145,7 @@ fn batch_requests(
         )));
     }
     let compatibility = compatibility_for(
-        state,
+        state.compatibility(),
         &JobCompatibilityRequest {
             definition_id: submission.definition_id.clone(),
             definition_version: submission.definition_version,
@@ -255,9 +255,11 @@ fn batch_requests(
     // Validate every dataset, payload and output location before the first child is admitted.
     for request in &requests {
         let root = state
+            .resolution()
+            .resolver()
             .resolve_dataset(&request.input_dataset)
             .map_err(|error| BatchError::new(BatchErrorKind::Invalid, error.into_message()))?;
-        crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(state.jobs.clone())
+        crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(state.jobs().clone())
             .preflight_submission(request, &root)
             .map_err(|message| BatchError::new(BatchErrorKind::Invalid, message))?;
     }
@@ -272,7 +274,7 @@ pub(crate) async fn submit_job_batch(
     // The coordinator owns every admission capability and journal transition. Disconnecting or
     // timing out the HTTP request drops only this JoinHandle; Tokio continues the owned task to a
     // durable commit or rollback boundary.
-    let recovery = state.jobs.clone();
+    let recovery = state.jobs().clone();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     // The supervisor is independently owned too: dropping the HTTP future drops only the result
     // receiver. It still observes coordinator panic and reconciles its durable journal live.
@@ -310,7 +312,7 @@ async fn coordinate_job_batch(
     actor: String,
     mut submission: JobBatchSubmission,
 ) -> Result<JobBatchSubmissionResult, BatchError> {
-    pin_current_dataset_versions(&state, &mut submission.inputs)?;
+    pin_current_dataset_versions(state.compatibility(), &mut submission.inputs)?;
     if submission.launch_draft_id.is_some() != submission.launch_draft_revision.is_some() {
         return Err(BatchError::from((
             BatchErrorKind::Invalid,
@@ -321,7 +323,7 @@ async fn coordinate_job_batch(
         &submission.launch_draft_id,
         submission.launch_draft_revision,
     ) {
-        let draft = crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
+        let draft = crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
             .launch_draft(&actor, &id.0)
             .map_err(|message| BatchError::new(BatchErrorKind::NotFound, message))?;
         if draft.revision != revision
@@ -337,9 +339,7 @@ async fn coordinate_job_batch(
                 .into());
         }
         let recomputed = resolve_compatibility(
-            JobCompatibilityResolutionContext {
-                admission: state.admission.clone(),
-            },
+            state.resolution().clone(),
             &actor,
             &JobCompatibilityRequest {
                 definition_id: submission.definition_id.clone(),
@@ -371,7 +371,7 @@ async fn coordinate_job_batch(
         .iter()
         .map(|child| child.0.clone())
         .collect::<Vec<_>>();
-    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(state.jobs.clone())
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(state.jobs().clone())
         .claim_batch_capacity(&actor, &planned_child_ids)
         .map_err(|message| BatchError::new(BatchErrorKind::Capacity, message))?;
     struct CapacityRelease {
@@ -385,7 +385,7 @@ async fn coordinate_job_batch(
         }
     }
     let _capacity_release = CapacityRelease {
-        jobs: state.jobs.clone(),
+        jobs: state.jobs().clone(),
         ids: planned_child_ids.clone(),
     };
     let planned_output_reservations = planned_children
@@ -396,6 +396,8 @@ async fn coordinate_job_batch(
                 job_id.clone(),
                 request.clone(),
                 state
+                    .resolution()
+                    .resolver()
                     .resolve_dataset(&request.input_dataset)
                     .map_err(|error| {
                         BatchError::new(BatchErrorKind::Invalid, error.into_message())
@@ -405,7 +407,7 @@ async fn coordinate_job_batch(
         .collect::<Result<Vec<_>, BatchError>>()?;
     // The Preparing journal must precede every durable reservation so live/startup recovery knows
     // the complete owner set for any side effect the coordinator can leave behind.
-    let admission_jobs = state.jobs.clone();
+    let admission_jobs = state.jobs().clone();
     let admission_owner = actor.clone();
     let admission_definition = submission.definition_id.0.clone();
     let admission_version = submission.definition_version.0;
@@ -426,13 +428,13 @@ async fn coordinate_job_batch(
         Ok(admission) => admission,
         Err(message) => {
             let _ = crate::jobs::application::store_service::JobApplicationStore::new(
-                state.jobs.clone(),
+                state.jobs().clone(),
             )
             .release_batch_output_reservations(&planned_child_ids);
             return Err(BatchError::new(BatchErrorKind::Internal, message));
         }
     };
-    let reservation_jobs = state.jobs.clone();
+    let reservation_jobs = state.jobs().clone();
     let reservation_result = match bounded_storage(move || {
         crate::jobs::application::store_service::JobApplicationStore::new(reservation_jobs.clone())
             .reserve_batch_outputs(&planned_output_reservations)
@@ -441,13 +443,13 @@ async fn coordinate_job_batch(
     {
         Ok(result) => result,
         Err(message) => {
-            let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
+            let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
                 .discard_batch(&actor, &admission.batch_id.0);
             return Err(BatchError::new(BatchErrorKind::Unavailable, message));
         }
     };
     if let Err(message) = reservation_result {
-        let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
+        let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
             .discard_batch(&actor, &admission.batch_id.0);
         return Err(BatchError::new(BatchErrorKind::Conflict, message));
     }
@@ -455,7 +457,7 @@ async fn coordinate_job_batch(
     for (request, (reserved_job_id, _)) in requests.into_iter().zip(&planned_children) {
         let input = request.input_dataset.clone();
         let summary = match submit_job_impl(
-            state.admission.clone(),
+            state.admission_context(),
             actor.clone(),
             request,
             true,
@@ -466,7 +468,7 @@ async fn coordinate_job_batch(
             Ok(result) => result,
             Err(error) => {
                 crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(
-                    state.jobs.clone(),
+                    state.jobs().clone(),
                 )
                 .discard_deferred(
                     &children
@@ -475,11 +477,11 @@ async fn coordinate_job_batch(
                         .collect::<Vec<_>>(),
                 );
                 let _ = crate::jobs::application::store_service::JobApplicationStore::new(
-                    state.jobs.clone(),
+                    state.jobs().clone(),
                 )
                 .release_batch_output_reservations(&planned_child_ids);
                 let _ =
-                    crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
+                    crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
                         .discard_batch(&actor, &admission.batch_id.0);
                 let (kind, message) = error.into_parts();
                 let kind = match kind {
@@ -504,7 +506,7 @@ async fn coordinate_job_batch(
             .map(|child| &child.0)
             .collect::<Vec<_>>()
     );
-    let commit_jobs = state.jobs.clone();
+    let commit_jobs = state.jobs().clone();
     let commit_owner = actor.clone();
     let commit_batch = admission.batch_id.0.clone();
     let result = match bounded_storage(move || {
@@ -517,14 +519,14 @@ async fn coordinate_job_batch(
         Ok(result) => result,
         Err(message) => {
             crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(
-                state.jobs.clone(),
+                state.jobs().clone(),
             )
             .discard_deferred(&child_ids);
             let _ = crate::jobs::application::store_service::JobApplicationStore::new(
-                state.jobs.clone(),
+                state.jobs().clone(),
             )
             .release_batch_output_reservations(&planned_child_ids);
-            let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
+            let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
                 .discard_batch(&actor, &admission.batch_id.0);
             return Err(BatchError::new(BatchErrorKind::Internal, message));
         }
@@ -532,7 +534,7 @@ async fn coordinate_job_batch(
     if let (Some(id), Some(revision)) =
         (submission.launch_draft_id, submission.launch_draft_revision)
     {
-        let draft_jobs = state.jobs.clone();
+        let draft_jobs = state.jobs().clone();
         let draft_owner = actor.clone();
         let draft_id = id.0.clone();
         let draft_batch = result.batch_id.clone();
@@ -550,7 +552,7 @@ async fn coordinate_job_batch(
             );
         }
     }
-    let dispatcher = state.jobs.clone();
+    let dispatcher = state.jobs().clone();
     tokio::task::spawn_blocking(move || {
         crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(dispatcher.clone())
             .dispatch_committed_batch(&child_ids)

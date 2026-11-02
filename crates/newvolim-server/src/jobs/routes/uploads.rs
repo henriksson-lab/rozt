@@ -7,77 +7,75 @@ use axum::{
 use newvolim_protocol::{UploadCreateRequest, UploadSessionSummary};
 
 use crate::{
-    auth_store::Identity, http::error::CanonicalApiError, jobs::routes::context::UploadRouteState,
-    server_services::bounded_storage,
+    auth_store::Identity,
+    http::error::CanonicalApiError,
+    jobs::application::uploads::{self, UploadApplicationContext, UploadError, UploadErrorKind},
 };
 
 pub(crate) async fn create_upload(
-    State(UploadRouteState { uploads }): State<UploadRouteState>,
+    State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<UploadCreateRequest>,
 ) -> Result<(StatusCode, Json<UploadSessionSummary>), CanonicalApiError> {
-    let owner = identity.0;
-    bounded_storage(move || uploads.create(&owner, request))
+    uploads::create(state, identity.0, request)
         .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|upload| (StatusCode::CREATED, Json(upload)))
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+        .map_err(upload_error_to_api)
 }
 
 pub(crate) async fn get_upload(
-    State(UploadRouteState { uploads }): State<UploadRouteState>,
+    State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
-    let id = path.id;
-    let owner = identity.0;
-    bounded_storage(move || uploads.status(&id, &owner))
+    uploads::status(state, identity.0, path.id)
         .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
+        .map_err(upload_error_to_api)
 }
 
 pub(crate) async fn append_upload(
-    State(UploadRouteState { uploads }): State<UploadRouteState>,
+    State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadChunkPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::UploadOffsetQuery>,
     bytes: Bytes,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::UploadChunkPath { id, index } = path;
-    let owner = identity.0;
-    bounded_storage(move || uploads.append(&id, &owner, index, query.offset, &bytes))
+    uploads::append(state, identity.0, id, index, query.offset, bytes)
         .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))
+        .map_err(upload_error_to_api)
 }
 
 pub(crate) async fn complete_upload(
-    State(UploadRouteState { uploads }): State<UploadRouteState>,
+    State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
-    let id = path.id;
-    let owner = identity.0;
-    bounded_storage(move || uploads.complete(&id, &owner))
+    uploads::complete(state, identity.0, path.id)
         .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))
+        .map_err(upload_error_to_api)
 }
 
 pub(crate) async fn delete_upload(
-    State(UploadRouteState { uploads }): State<UploadRouteState>,
+    State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
-    let id = path.id;
-    let owner = identity.0;
-    bounded_storage(move || uploads.remove(&id, &owner))
+    uploads::remove(state, identity.0, path.id)
         .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+        .map_err(upload_error_to_api)
+}
+
+fn upload_error_to_api(error: UploadError) -> CanonicalApiError {
+    let status = match error.kind {
+        UploadErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        UploadErrorKind::NotFound => StatusCode::NOT_FOUND,
+        UploadErrorKind::Conflict => StatusCode::CONFLICT,
+        UploadErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    CanonicalApiError::new(status, error.message)
 }

@@ -145,6 +145,13 @@ while IFS=: read -r source line content; do
 done < <(rg -n '(bounded_storage|JobBatchStore|pin_current_dataset_versions)' \
     crates/newvolim-server/src/jobs/routes/drafts.rs || true)
 
+while IFS=: read -r source line content; do
+    printf '%s:%s: upload route contains blocking/durable-store orchestration: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(bounded_storage|UploadStore|\.uploads\.(create|status|append|complete|remove))' \
+    crates/newvolim-server/src/jobs/routes/uploads.rs || true)
+
 # SAM application/domain owners are transport independent. Axum extractors, HTTP statuses, and
 # the route adapter must remain at the boundary rather than becoming hidden application inputs.
 while IFS=: read -r source line content; do

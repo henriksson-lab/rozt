@@ -49,14 +49,27 @@ impl From<CompatibilityError> for DraftError {
     }
 }
 
+fn pin_effective_patch_inputs(
+    patch: &mut PatchJobLaunchDraftRequest,
+    current: &newvolim_protocol::JobInputSelection,
+    pin: impl FnOnce(&mut newvolim_protocol::JobInputSelection) -> Result<(), DraftError>,
+) -> Result<newvolim_protocol::JobInputSelection, DraftError> {
+    let mut inputs = patch.inputs.clone().unwrap_or_else(|| current.clone());
+    pin(&mut inputs)?;
+    // Persist exactly the immutable selection used to compute compatibility, including when the
+    // client omitted inputs and the current selection needed publication pinning.
+    patch.inputs = Some(inputs.clone());
+    Ok(inputs)
+}
+
 pub(crate) async fn create_draft(
     state: JobDraftContext,
     owner: String,
     mut request: CreateJobLaunchDraftRequest,
 ) -> Result<JobLaunchDraft, DraftError> {
-    pin_current_dataset_versions(&state.compatibility, &mut request.inputs)?;
+    pin_current_dataset_versions(state.compatibility(), &mut request.inputs)?;
     let compatibility = resolve_compatibility(
-        state.compatibility,
+        state.resolution().clone(),
         &owner,
         &JobCompatibilityRequest {
             definition_id: request.definition_id.clone(),
@@ -67,7 +80,7 @@ pub(crate) async fn create_draft(
     )
     .await?;
     bounded_storage(move || {
-        JobBatchStore::from_store(&state.jobs).create_launch_draft(&owner, request, compatibility)
+        JobBatchStore::from_store(state.jobs()).create_launch_draft(&owner, request, compatibility)
     })
     .await
     .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
@@ -79,7 +92,7 @@ pub(crate) fn get_draft(
     owner: &str,
     id: &str,
 ) -> Result<JobLaunchDraft, DraftError> {
-    JobBatchStore::from_store(&state.jobs)
+    JobBatchStore::from_store(state.jobs())
         .launch_draft(owner, id)
         .map_err(|message| DraftError::new(DraftErrorKind::NotFound, message))
 }
@@ -88,25 +101,23 @@ pub(crate) async fn patch_draft(
     state: JobDraftContext,
     owner: String,
     id: String,
-    patch: PatchJobLaunchDraftRequest,
+    mut patch: PatchJobLaunchDraftRequest,
 ) -> Result<JobLaunchDraft, DraftError> {
     let current = get_draft(
-        &JobDraftStoreContext {
-            jobs: state.jobs.clone(),
-        },
+        &JobDraftStoreContext::new(state.jobs().clone()),
         &owner,
         &id,
     )?;
+    let effective_inputs = pin_effective_patch_inputs(&mut patch, &current.inputs, |inputs| {
+        pin_current_dataset_versions(state.compatibility(), inputs).map_err(Into::into)
+    })?;
     let compatibility = resolve_compatibility(
-        state.compatibility,
+        state.resolution().clone(),
         &owner,
         &JobCompatibilityRequest {
             definition_id: current.definition_id.clone(),
             definition_version: current.definition_version,
-            inputs: patch
-                .inputs
-                .clone()
-                .unwrap_or_else(|| current.inputs.clone()),
+            inputs: effective_inputs,
             payload: patch
                 .payload
                 .clone()
@@ -115,11 +126,58 @@ pub(crate) async fn patch_draft(
     )
     .await?;
     bounded_storage(move || {
-        JobBatchStore::from_store(&state.jobs).patch_launch_draft(&owner, &id, patch, compatibility)
+        JobBatchStore::from_store(state.jobs()).patch_launch_draft(
+            &owner,
+            &id,
+            patch,
+            compatibility,
+        )
     })
     .await
     .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
     .map_err(|message| DraftError::new(DraftErrorKind::Conflict, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use newvolim_protocol::{
+        DatasetId, DatasetInputRef, DatasetVersion, InputRole, JobInputSelection,
+    };
+
+    #[test]
+    fn patched_dataset_inputs_are_persisted_after_publication_pinning() {
+        let current = JobInputSelection::None;
+        let replacement = JobInputSelection::Datasets {
+            datasets: vec![DatasetInputRef {
+                dataset_id: DatasetId("sample".into()),
+                expected_version: None,
+                role: InputRole("primary".into()),
+                ordinal: 0,
+            }],
+        };
+        let mut patch = PatchJobLaunchDraftRequest {
+            expected_revision: 3,
+            inputs: Some(replacement),
+            payload: None,
+            output: None,
+        };
+
+        let effective = pin_effective_patch_inputs(&mut patch, &current, |inputs| {
+            let JobInputSelection::Datasets { datasets } = inputs else {
+                panic!("replacement inputs must be datasets")
+            };
+            datasets[0].expected_version = Some(DatasetVersion(17));
+            Ok(())
+        })
+        .expect("pinning succeeds");
+
+        assert_eq!(patch.inputs.as_ref(), Some(&effective));
+        let JobInputSelection::Datasets { datasets } = effective else {
+            panic!("effective inputs must remain datasets")
+        };
+        assert_eq!(datasets[0].expected_version, Some(DatasetVersion(17)));
+    }
 }
 
 pub(crate) async fn delete_draft(
@@ -127,8 +185,10 @@ pub(crate) async fn delete_draft(
     owner: String,
     id: String,
 ) -> Result<(), DraftError> {
-    bounded_storage(move || JobBatchStore::from_store(&state.jobs).delete_launch_draft(&owner, &id))
-        .await
-        .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
-        .map_err(|message| DraftError::new(DraftErrorKind::NotFound, message))
+    bounded_storage(move || {
+        JobBatchStore::from_store(state.jobs()).delete_launch_draft(&owner, &id)
+    })
+    .await
+    .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
+    .map_err(|message| DraftError::new(DraftErrorKind::NotFound, message))
 }

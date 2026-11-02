@@ -6,3 +6,4 @@ pub(crate) mod drafts;
 pub(crate) mod operations;
 pub(crate) mod resolution;
 pub(crate) mod store_service;
+pub(crate) mod uploads;

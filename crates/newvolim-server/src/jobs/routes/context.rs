@@ -7,12 +7,12 @@ use crate::{
     jobs::{
         application::context::{
             DatasetResolverContext, JobAdmissionContext, JobBatchContext, JobCompatibilityContext,
-            JobCompatibilityResolutionContext, JobControlContext, JobDraftContext,
-            JobDraftStoreContext, JobPreviewContext, JobRetryContext,
+            JobControlContext, JobDraftContext, JobDraftStoreContext, JobPreviewContext,
+            JobResolutionContext, JobRetryContext,
         },
+        application::uploads::UploadApplicationContext,
         store::owner::JobStore,
     },
-    upload_store::UploadStore,
 };
 
 /// Exact route authority for job-store-only endpoints.
@@ -32,17 +32,9 @@ impl FromRef<AppState> for JobStoreRouteState {
     }
 }
 
-/// Exact route authority for upload-only endpoints.
-#[derive(Clone)]
-pub(crate) struct UploadRouteState {
-    pub(crate) uploads: UploadStore,
-}
-
-impl FromRef<AppState> for UploadRouteState {
+impl FromRef<AppState> for UploadApplicationContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            uploads: state.uploads.clone(),
-        }
+        Self::new(state.uploads.clone())
     }
 }
 
@@ -65,79 +57,65 @@ impl FromRef<AppState> for JobPreviewContext {
 }
 
 fn resolver(state: &AppState) -> DatasetResolverContext {
-    DatasetResolverContext {
-        catalog: state.catalog.clone(),
-        catalog_scan: state.catalog_scan.clone(),
-        registry_config: state.registry_config.clone(),
-        sessions: state.sessions.clone(),
-    }
+    DatasetResolverContext::new(
+        state.catalog.clone(),
+        state.catalog_scan.clone(),
+        state.registry_config.clone(),
+        state.sessions.clone(),
+    )
 }
 
 fn compatibility(state: &AppState) -> JobCompatibilityContext {
-    JobCompatibilityContext {
-        resolver: resolver(state),
-        features: state.features.clone(),
-        annotations: state.annotations.clone(),
-        jobs: state.jobs.clone(),
-    }
+    JobCompatibilityContext::new(
+        resolver(state),
+        state.features.clone(),
+        state.annotations.clone(),
+        state.jobs.clone(),
+    )
 }
 
-fn admission(state: &AppState) -> JobAdmissionContext {
-    JobAdmissionContext {
-        compatibility: compatibility(state),
-        uploads: state.uploads.clone(),
-        auth: state.auth.clone(),
-        annotation_snapshots: state.annotation_snapshots.clone(),
-        model_catalog: state.model_catalog.clone(),
-        movies: state.movies.clone(),
-    }
+fn resolution(state: &AppState) -> JobResolutionContext {
+    JobResolutionContext::new(
+        compatibility(state),
+        state.uploads.clone(),
+        state.annotation_snapshots.clone(),
+        state.model_catalog.clone(),
+        state.movies.clone(),
+    )
 }
 
 impl FromRef<AppState> for JobAdmissionContext {
     fn from_ref(state: &AppState) -> Self {
-        admission(state)
+        JobAdmissionContext::new(resolution(state), state.jobs.clone(), state.auth.clone())
     }
 }
 
-impl FromRef<AppState> for JobCompatibilityResolutionContext {
+impl FromRef<AppState> for JobResolutionContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            admission: admission(state),
-        }
+        resolution(state)
     }
 }
 
 impl FromRef<AppState> for JobBatchContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            admission: admission(state),
-        }
+        JobBatchContext::new(resolution(state), state.jobs.clone(), state.auth.clone())
     }
 }
 
 impl FromRef<AppState> for JobRetryContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            admission: admission(state),
-        }
+        JobRetryContext::new(resolution(state), state.jobs.clone(), state.auth.clone())
     }
 }
 
 impl FromRef<AppState> for JobDraftContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            compatibility: JobCompatibilityResolutionContext {
-                admission: admission(state),
-            },
-            jobs: state.jobs.clone(),
-        }
+        JobDraftContext::new(resolution(state), state.jobs.clone())
     }
 }
 
 impl FromRef<AppState> for JobDraftStoreContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            jobs: state.jobs.clone(),
-        }
+        JobDraftStoreContext::new(state.jobs.clone())
     }
 }

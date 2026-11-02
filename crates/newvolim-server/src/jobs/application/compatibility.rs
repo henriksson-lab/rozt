@@ -52,14 +52,14 @@ pub(crate) fn pin_current_dataset_versions(
     };
     for input in datasets.iter_mut() {
         input.dataset_id = state
+            .resolver()
             .resolve_dataset_record(&input.dataset_id)
             .map_err(|error| CompatibilityError::invalid(error.into_message()))?
             .0;
     }
     let versions = state
-        .sessions
-        .dataset_versions
-        .versions_for(datasets.iter().map(|input| input.dataset_id.0.as_str()))
+        .resolver()
+        .dataset_versions(datasets.iter().map(|input| input.dataset_id.0.as_str()))
         .map_err(|message| CompatibilityError {
             kind: CompatibilityErrorKind::Internal,
             message,
@@ -87,13 +87,17 @@ fn resolve_dataset_bindings(
 ) -> (ResolvedDatasetBindings, Vec<CompatibilityIssue>) {
     let mut resolved = ResolvedDatasetBindings::default();
     let mut issues = Vec::new();
-    let Ok((dataset_id, _name, root)) = state.resolve_dataset_record(&selected.dataset_id) else {
+    let Ok((dataset_id, _name, root)) = state
+        .resolver()
+        .resolve_dataset_record(&selected.dataset_id)
+    else {
         issues.push(CompatibilityIssue::IncompatibleGroup {
             message: "dataset is no longer available".into(),
         });
         return (resolved, issues);
     };
     let feature_root = state
+        .resolver()
         .resolve_features(&dataset_id)
         .unwrap_or_else(|_| root.clone());
     if !requirements.allowed_kinds.is_empty()
@@ -106,7 +110,7 @@ fn resolve_dataset_bindings(
             message: "image datasets are not accepted".into(),
         });
     }
-    let session = match state.sessions.session_for(&dataset_id.0, &root) {
+    let session = match state.resolver().session_for(&dataset_id.0, &root) {
         Ok(session) => session,
         Err(message) => {
             issues.push(CompatibilityIssue::IncompatibleGroup { message });
@@ -197,14 +201,12 @@ fn resolve_dataset_bindings(
     }
 
     if !requirements.required_features.is_empty() {
-        match state.features.manifests().read(&feature_root) {
+        match state.feature_manifest(&feature_root) {
             Ok(manifest) => {
                 for requirement in &requirements.required_features {
                     use newvolim_protocol::FeatureRequirement as R;
                     if let R::AnnotationLayer { name } = requirement {
-                        match state
-                            .annotations
-                            .layers(&selected.dataset_id.0, &feature_root)
+                        match state.annotation_layers(&selected.dataset_id.0, &feature_root)
                         {
                             Ok(layers) => {
                                 let found = name
@@ -304,13 +306,17 @@ fn resolve_payload_bindings(
     resolved: &mut ResolvedDatasetBindings,
     issues: &mut Vec<CompatibilityIssue>,
 ) {
-    let Ok((dataset_id, _name, root)) = state.resolve_dataset_record(&selected.dataset_id) else {
+    let Ok((dataset_id, _name, root)) = state
+        .resolver()
+        .resolve_dataset_record(&selected.dataset_id)
+    else {
         return;
     };
     let feature_root = state
+        .resolver()
         .resolve_features(&dataset_id)
         .unwrap_or_else(|_| root.clone());
-    let Ok(session) = state.sessions.session_for(&dataset_id.0, &root) else {
+    let Ok(session) = state.resolver().session_for(&dataset_id.0, &root) else {
         return;
     };
     let channel_count = session.summary().channel_count;
@@ -339,7 +345,7 @@ fn resolve_payload_bindings(
         }
     }
     if let Some(label) = bindings.label {
-        match state.features.manifests().read(&feature_root) {
+        match state.feature_manifest(&feature_root) {
             Ok(manifest) if manifest.labels.iter().any(|item| item.name == label) => {
                 resolved.features.insert("label".into(), label);
             }
@@ -391,7 +397,7 @@ fn compatibility_for_request(
     request: &JobCompatibilityRequest,
     validate_payload: bool,
 ) -> JobCompatibilityResult {
-    let definitions = state.jobs.definitions();
+    let definitions = state.definitions();
     let definition = definitions
         .iter()
         .find(|definition| definition.id == request.definition_id.0);
@@ -447,11 +453,10 @@ fn compatibility_for_request(
         }
         _ => {}
     }
-    let entries = state.catalog_snapshot().ok();
+    let entries = state.resolver().catalog_snapshot().ok();
     let current_versions = match state
-        .sessions
-        .dataset_versions
-        .versions_for(selected.iter().map(|input| input.dataset_id.0.as_str()))
+        .resolver()
+        .dataset_versions(selected.iter().map(|input| input.dataset_id.0.as_str()))
     {
         Ok(versions) => versions,
         Err(message) => {
@@ -539,9 +544,11 @@ fn compatibility_for_request(
         .iter()
         .map(|input| {
             state
+                .resolver()
                 .resolve_dataset_record(&input.dataset_id)
                 .map(|(id, _, image_root)| {
                     let feature_root = state
+                        .resolver()
                         .resolve_features(&id)
                         .unwrap_or_else(|_| image_root.clone());
                     (id, image_root, feature_root)
@@ -573,7 +580,6 @@ pub(crate) fn compatible_job_definitions(
         JobInputSelection::None => 0,
     };
     let definitions = state
-        .jobs
         .definitions()
         .into_iter()
         .filter_map(|summary| {

@@ -219,16 +219,16 @@ pub(crate) async fn retry_job(
     id: String,
 ) -> Result<JobSummary, OperationsError> {
     let (request, _, _legacy_additional_inputs) =
-        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
+        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs().clone())
             .coordinator()
             .retry_request(&id)
             .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    let resolved = resolve_submission(state.admission.clone(), &actor, request)
+    let resolved = resolve_submission(state.resolution().clone(), &actor, request)
         .await
         .map_err(|error| {
             OperationsError::new(OperationsErrorKind::Invalid, error.into_message())
         })?;
-    let jobs = state.jobs.clone();
+    let jobs = state.jobs().clone();
     let submitter = actor;
     let retry_id = id;
     let job = bounded_storage(move || {
@@ -248,7 +248,7 @@ pub(crate) async fn retry_job(
     .await
     .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
     .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    if let Err(message) = state.auth.audit(&job.submitter, "job.retry", &job.id) {
+    if let Err(message) = state.auth().audit(&job.submitter, "job.retry", &job.id) {
         eprintln!("job retry audit failed after commit: {message}");
     }
     Ok(job)

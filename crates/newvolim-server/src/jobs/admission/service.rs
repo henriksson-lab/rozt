@@ -12,7 +12,7 @@ use crate::catalog::service::{CatalogAccessError, CatalogAccessErrorKind};
 use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
 use crate::features::table_revision::object_table_revision;
 use crate::jobs::application::compatibility::compatibility_for;
-use crate::jobs::application::context::JobAdmissionContext;
+use crate::jobs::application::context::{JobAdmissionContext, JobResolutionContext};
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -135,7 +135,7 @@ impl JobAdmissionService {
 }
 
 pub(crate) async fn resolve_submission(
-    state: JobAdmissionContext,
+    state: JobResolutionContext,
     actor: &str,
     mut request: JobSubmission,
 ) -> Result<ResolvedSubmission, JobAdmissionError> {
@@ -154,8 +154,7 @@ pub(crate) async fn resolve_submission(
             // Retry uses the immutable project embedded at the original admission boundary.
             Some(project) => project,
             None => state
-                .movies
-                .get(actor, request.input_dataset.as_str(), &payload.project_id)
+                .movie_project(actor, request.input_dataset.as_str(), &payload.project_id)
                 .map_err(|message| {
                     JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
                 })?,
@@ -189,8 +188,7 @@ pub(crate) async fn resolve_submission(
             // Persisted retries retain the exact training examples originally admitted.
             Some(snapshot) => snapshot,
             None => state
-                .annotation_snapshots
-                .get(&payload.snapshot_id)
+                .annotation_snapshot(&payload.snapshot_id)
                 .map_err(|message| {
                     JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
                 })?,
@@ -202,8 +200,7 @@ pub(crate) async fn resolve_submission(
             )));
         }
         let parent = state
-            .model_catalog
-            .get(&payload.base_model_revision_id)
+            .model_revision(&payload.base_model_revision_id)
             .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Internal, message))?
             .ok_or_else(|| {
                 (
@@ -256,8 +253,11 @@ pub(crate) async fn resolve_submission(
             )));
         }
         for source in &mut payload.sources {
-            let feature_root = state.resolve_features(&source.dataset_id.0)?;
-            source.dataset_id = state.resolve_dataset_record(&source.dataset_id)?.0;
+            let feature_root = state.resolver().resolve_features(&source.dataset_id.0)?;
+            source.dataset_id = state
+                .resolver()
+                .resolve_dataset_record(&source.dataset_id)?
+                .0;
             let table_root = feature_root.join("tables").join(&source.table_id.0);
             let reader = ngff_object_table::TableReader::open(&table_root).map_err(|error| {
                 (
@@ -337,9 +337,11 @@ pub(crate) async fn resolve_submission(
                     JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                 })?,
             );
-            let (canonical_id, _, canonical_root) =
-                state.resolve_canonical_dataset_record(&source.dataset_id.0)?;
+            let (canonical_id, _, canonical_root) = state
+                .resolver()
+                .resolve_canonical_dataset_record(&source.dataset_id.0)?;
             let record = state
+                .resolver()
                 .dataset_list()?
                 .records
                 .into_iter()
@@ -355,13 +357,13 @@ pub(crate) async fn resolve_submission(
                 dataset_id: record.id,
                 publication: record.publication_version,
                 source_revision: state
-                    .sessions
-                    .revision_for(canonical_id.as_str(), &canonical_root)
+                    .resolver()
+                    .source_revision(canonical_id.as_str(), &canonical_root)
                     .map_err(|message| {
                         JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                     })?,
             });
-            let image_root = state.resolve_dataset(&source.dataset_id.0)?;
+            let image_root = state.resolver().resolve_dataset(&source.dataset_id.0)?;
             let image_group = resolved_image_group(&image_root).map_err(|message| {
                 JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
             })?;
@@ -383,9 +385,9 @@ pub(crate) async fn resolve_submission(
                 .map(|source| source.dataset_id.clone())
                 .collect::<std::collections::BTreeSet<_>>();
             for (index, dataset_id) in source_datasets.into_iter().enumerate() {
-                let image_root = state.resolve_dataset(&dataset_id.0)?;
+                let image_root = state.resolver().resolve_dataset(&dataset_id.0)?;
                 let session = state
-                    .sessions
+                    .resolver()
                     .session_for(&dataset_id.0, &image_root)
                     .map_err(|message| {
                         JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
@@ -459,8 +461,7 @@ pub(crate) async fn resolve_submission(
             }
             Some(
                 state
-                    .uploads
-                    .completed_root(&payload.upload_id, actor)
+                    .completed_upload_root(&payload.upload_id, actor)
                     .map_err(|message| {
                         JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message)
                     })?,
@@ -470,18 +471,20 @@ pub(crate) async fn resolve_submission(
         };
     let conversion_input = conversion_upload.is_some();
     if !conversion_input {
-        request.input_dataset = state.resolve_dataset_record(&request.input_dataset)?.0;
+        request.input_dataset = state
+            .resolver()
+            .resolve_dataset_record(&request.input_dataset)?
+            .0;
     }
     let root = match conversion_upload {
         Some(root) => root,
-        None => state.resolve_dataset(&request.input_dataset)?,
+        None => state.resolver().resolve_dataset(&request.input_dataset)?,
     };
     if !conversion_input && request.input_dataset_version.is_none() {
         request.input_dataset_version = Some(
             state
-                .sessions
-                .dataset_versions
-                .version(request.input_dataset.as_str())
+                .resolver()
+                .dataset_version(request.input_dataset.as_str())
                 .map_err(|message| {
                     JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                 })?,
@@ -506,7 +509,7 @@ pub(crate) async fn resolve_submission(
                 .sources
                 .iter()
                 .skip(1)
-                .map(|source| state.resolve_features(&source.dataset_id.0))
+                .map(|source| state.resolver().resolve_features(&source.dataset_id.0))
                 .collect::<Result<Vec<_>, _>>()?;
             (roots, dataset_ids)
         } else if policy == crate::jobs::definitions::model::SubmissionPolicy::Registration {
@@ -528,6 +531,7 @@ pub(crate) async fn resolve_submission(
                 .iter()
                 .map(|dataset| {
                     state
+                        .resolver()
                         .resolve_dataset_record(dataset)
                         .map(|record| record.0 .0)
                 })
@@ -535,7 +539,7 @@ pub(crate) async fn resolve_submission(
             let roots = payload
                 .moving_datasets
                 .iter()
-                .map(|dataset| state.resolve_dataset(dataset))
+                .map(|dataset| state.resolver().resolve_dataset(dataset))
                 .collect::<Result<Vec<_>, _>>()?;
             // Channel indices are produced once by compatibility evaluation below.  Never scan the
             // sessions again here: doing so was the source of preview/admission contract drift.
@@ -574,6 +578,7 @@ pub(crate) async fn resolve_submission(
                 .iter()
                 .map(|dataset| {
                     state
+                        .resolver()
                         .resolve_dataset_record(dataset)
                         .map(|record| record.0 .0)
                 })
@@ -597,16 +602,15 @@ pub(crate) async fn resolve_submission(
             let dataset_ids = canonical_sources.into_iter().skip(1).collect::<Vec<_>>();
             let roots = dataset_ids
                 .iter()
-                .map(|dataset| state.resolve_dataset(&dataset))
+                .map(|dataset| state.resolver().resolve_dataset(&dataset))
                 .collect::<Result<Vec<_>, _>>()?;
             (roots, dataset_ids)
         } else {
             (Vec::new(), Vec::new())
         };
     let additional_versions = state
-        .sessions
-        .dataset_versions
-        .versions_for(additional_dataset_ids.iter().map(String::as_str))
+        .resolver()
+        .dataset_versions(additional_dataset_ids.iter().map(String::as_str))
         .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Internal, message))?;
     let additional_inputs = additional_dataset_ids
         .into_iter()
@@ -626,13 +630,13 @@ pub(crate) async fn resolve_submission(
     let feature_root = if policy == crate::jobs::definitions::model::SubmissionPolicy::Conversion {
         root.clone()
     } else {
-        state.resolve_features(&request.input_dataset)?
+        state.resolver().resolve_features(&request.input_dataset)?
     };
     let movie_annotations = if policy == crate::jobs::definitions::model::SubmissionPolicy::Movie {
         Some(
             state
-                .annotations
-                .layers(request.input_dataset.as_str(), &feature_root)
+                .compatibility()
+                .annotation_layers(request.input_dataset.as_str(), &feature_root)
                 .map_err(|message| {
                     JobAdmissionError::new(JobAdmissionErrorKind::Internal, message)
                 })?,
@@ -641,7 +645,7 @@ pub(crate) async fn resolve_submission(
         None
     };
     let definition = state
-        .jobs
+        .compatibility()
         .definitions()
         .into_iter()
         .find(|definition| definition.id == request.definition_id)
@@ -687,7 +691,7 @@ pub(crate) async fn resolve_submission(
         JobInputSelection::Datasets { datasets }
     };
     let mut compatibility = compatibility_for(
-        &state,
+        state.compatibility(),
         &JobCompatibilityRequest {
             definition_id: JobDefinitionId(request.definition_id.clone()),
             definition_version: JobDefinitionVersion(definition.version),
@@ -712,7 +716,7 @@ pub(crate) async fn resolve_submission(
     if resolved_payload != request.payload {
         request.payload = resolved_payload;
         compatibility = compatibility_for(
-            &state,
+            state.compatibility(),
             &JobCompatibilityRequest {
                 definition_id: JobDefinitionId(request.definition_id.clone()),
                 definition_version: JobDefinitionVersion(definition.version),
@@ -787,8 +791,9 @@ pub(crate) async fn submit_job_impl(
     deferred: bool,
     reserved_job_id: Option<String>,
 ) -> Result<JobSummary, JobAdmissionError> {
-    let resolved = resolve_submission(state.clone(), &actor, request).await?;
-    JobAdmissionService::new(state.jobs.clone(), state.auth.clone())
+    let resolved = resolve_submission(state.resolution().clone(), &actor, request).await?;
+    let (_, jobs, auth) = state.into_parts();
+    JobAdmissionService::new(jobs, auth)
         .admit(actor, resolved, deferred, reserved_job_id)
         .await
 }
