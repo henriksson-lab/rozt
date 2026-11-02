@@ -5,8 +5,8 @@
 //! something — an absent `isLocked` and a `false` one mean the same thing, and
 //! the smaller file is the one a human can read.
 
-use crate::qupath::Annotation;
 use anyhow::{Context, Result};
+use newvolim_scene::qupath::Annotation;
 use serde_json::{json, Map, Value};
 
 use super::schema::{

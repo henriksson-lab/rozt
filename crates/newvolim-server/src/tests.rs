@@ -1,4 +1,5 @@
 // rust-refactor: test-only
+use crate::annotation_store::interchange::qupath_geojson;
 use crate::catalog::{
     identity_index::CatalogIdentityIndex,
     model::{is_dataset_name, NgffNodeClassifier, NgffNodeKind},
@@ -84,7 +85,7 @@ use newvolim_protocol::{
     FrameSocketRequest as SocketRequest, OperationPolicy, RenderView, VolumeRenderIntent,
 };
 use newvolim_residency::points::MarkerSet;
-use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
+use newvolim_scene::qupath::Annotation as QuPathAnnotation;
 use palace_frame::render_local_zarr_with_camera_attachments;
 use palace_frame::{CameraControls, FrameSize};
 use std::{

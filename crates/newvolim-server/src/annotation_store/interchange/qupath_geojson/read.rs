@@ -6,8 +6,8 @@
 //! live beside the module rather than here: they are a claim about read *and*
 //! write together, and this half cannot make it alone.
 
-use crate::qupath::{Annotation, Geometry, ObjectType, Plane};
 use anyhow::{bail, Context, Result};
+use newvolim_scene::qupath::{Annotation, Geometry, ObjectType, Plane};
 use serde_json::{Map, Value};
 
 use super::schema::{DENSE_REGION, ORTHOGONAL_PLANE, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT};

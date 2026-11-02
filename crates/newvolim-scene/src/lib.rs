@@ -1,4 +1,4 @@
-//! The GPU- and IO-independent vocabulary shared by newvolim components.
+//! The GPU- and IO-independent scene and annotation vocabulary shared by ROZT components.
 //!
 //! Coordinates are always ordered `[x, y, z]` in physical space.  In particular, `z` is not
 //! assumed to have the same scale as `x` and `y`.
@@ -11,8 +11,6 @@ use serde::{Deserialize, Serialize};
 pub mod graph_annotation;
 /// QuPath-compatible vector annotations, shared by the browser editor and server storage.
 pub mod qupath;
-/// Read and write QuPath's GeoJSON FeatureCollection dialect.
-pub mod qupath_geojson;
 
 /// Stable identifier for a layer within one viewing session.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]

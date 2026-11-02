@@ -1,19 +1,19 @@
-//! QuPath GeoJSON reader and writer ported from `omezarr_viewers-rs`.
+//! QuPath GeoJSON interchange adapter.
 
 mod read;
 mod schema;
 mod write;
 
-pub use read::parse;
-pub use write::write;
+pub(crate) use read::parse;
+pub(crate) use write::write;
 
 #[cfg(test)]
 mod tests {
-    use crate::qupath::{Annotation, Geometry, Plane};
     use newvolim_protocol::{
         AnnotationSemantic, Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData,
         LandmarkPosition, OrthogonalPlane,
     };
+    use newvolim_scene::qupath::{Annotation, Geometry, Plane};
 
     #[test]
     fn qupath_geojson_round_trips_holes_classes_and_plane() {

@@ -17,7 +17,7 @@ use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
 use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
 use newvolim_scene::{
     qupath::{containing_parent, Annotation},
-    qupath_geojson, Annotation as SceneAnnotation,
+    Annotation as SceneAnnotation,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use crate::session_store::SessionStore;
 
 mod anndata;
+pub(crate) mod interchange;
 mod roi_model;
+
+use interchange::qupath_geojson;
 
 use roi_model::RoiRow;
 

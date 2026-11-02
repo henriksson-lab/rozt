@@ -3,7 +3,7 @@ name = "newvolim-scene"
 version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
-description = "GPU- and IO-independent session model for newvolim"
+description = "GPU- and IO-independent scene and annotation domain model for ROZT"
 
 [lib]
 path = "src/lib.rs"
@@ -11,5 +11,4 @@ path = "src/lib.rs"
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-anyhow = "1"
 newvolim-protocol = { path = "../newvolim-protocol", default-features = false }

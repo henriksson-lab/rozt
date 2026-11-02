@@ -5444,7 +5444,6 @@ dependencies = [
 name = "newvolim-scene"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "newvolim-protocol",
  "serde",
  "serde_json",
@@ -5454,6 +5453,7 @@ dependencies = [
 name = "newvolim-server"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "argon2",
  "arrow-array",
  "arrow-schema",

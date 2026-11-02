@@ -2,6 +2,7 @@ use super::{
     binding::bind_instance_annotations, error::AnnotationError, model::AnnotationLayerResponse,
     service,
 };
+use crate::annotation_store::interchange::qupath_geojson;
 use crate::{
     annotation_store::AnnotationStore, dataset::imaging::apply_tile_recipe,
     session_store::SessionStore,
@@ -14,7 +15,7 @@ use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
     AnnotationLayerCreateRequest, AnnotationSaveReport, RoiSaveReport, RoiTableSummary,
 };
-use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
+use newvolim_scene::qupath::Annotation as QuPathAnnotation;
 use std::{collections::HashSet, path::Path};
 
 pub(super) struct AnnotationApplication<'a> {
