@@ -10,9 +10,33 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::persistence::{now_ms, read_json};
+use super::persistence::{now_ms, read_json, sync_directory};
 
 pub(super) const ORPHAN_GRACE_MS: u64 = 24 * 60 * 60 * 1_000;
+
+pub(super) fn canonical_reservation_record(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let bytes = name.as_bytes();
+    bytes.len() == 69 && bytes.ends_with(b".json") && bytes[..64].iter().all(u8::is_ascii_hexdigit)
+}
+
+pub(super) fn quarantine_output_reservation(root: &Path, path: &Path) -> Result<(), String> {
+    let quarantine = root.join("quarantine");
+    fs::create_dir_all(&quarantine)
+        .map_err(|error| format!("create output reservation quarantine: {error}"))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("record.json");
+    let target = quarantine.join(format!("{name}.corrupt.{}", now_ms()));
+    fs::rename(path, &target)
+        .map_err(|error| format!("quarantine output reservation {}: {error}", path.display()))?;
+    sync_directory(root)?;
+    sync_directory(&quarantine)?;
+    Ok(())
+}
 
 pub(super) struct OutputReservationGuard {
     pub(super) reservations: Arc<Mutex<HashMap<PathBuf, String>>>,

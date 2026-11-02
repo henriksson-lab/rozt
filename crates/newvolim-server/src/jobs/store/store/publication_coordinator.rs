@@ -1,18 +1,19 @@
 use super::{
-    canonical_reservation_record, cleanup_separate_output, commit_projection_transition, fs,
-    publish_separate_output, quarantine_output_reservation, stable_output_dataset_name,
-    validate_output_paths, HashSet, JobEvent, JobOutputConflictPolicy, JobOutputTarget,
-    JobProgress, JobStateMachine, JobStore, JobSubmission, Ordering, Path, PathBuf, Value,
+    HashSet, JobEvent, JobOutputConflictPolicy, JobOutputTarget, JobProgress, JobStateMachine,
+    JobStore, JobSubmission, Ordering, Path, PathBuf, Value, cleanup_separate_output,
+    commit_projection_transition, fs, publish_separate_output, stable_output_dataset_name,
+    validate_output_paths,
 };
 use crate::jobs::store::definition_model::JobDefinitionDescriptor;
-use crate::jobs::store::definition_registry::{definition_descriptor, DEFINITION_REGISTRY};
+use crate::jobs::store::definition_registry::{DEFINITION_REGISTRY, definition_descriptor};
 use crate::jobs::store::model::{
     DatasetPublication, DatasetPublicationPhase, JobOutputRoot, ResolvedJobInput,
     ResolvedSeparateOutput,
 };
 use crate::jobs::store::output_reservation::{
-    create_durable_reservation, durable_reservation_path, DurableOutputReservation,
-    OutputReservationGuard, ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    DurableOutputReservation, ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    OutputReservationGuard, canonical_reservation_record, create_durable_reservation,
+    durable_reservation_path, quarantine_output_reservation,
 };
 use crate::jobs::store::persistence::{now_ms, read_json, remove_file_durable, write_json_atomic};
 use newvolim_protocol::JobLifecycleState;

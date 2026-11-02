@@ -1,20 +1,19 @@
+use super::recovery_port::RecoveryPort;
 use super::repository_model::{BatchAdmissionState, PersistedJobBatch, StoredJob};
 use super::{
-    canonical_reservation_record, cleanup_separate_output, commit_projection_transition, fs,
-    lost_summary_from_manifest, mark_summary_lost, publish_separate_output,
-    quarantine_corrupt_record, quarantine_output_reservation, read_backend_handle,
-    recover_projection_transition, recovery_manifest_from_summary, Arc, AtomicBool, BackendHandle,
-    BackendState, DatasetId, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
-    JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, TerminalProjection, Value,
+    Arc, AtomicBool, BackendHandle, BackendState, DatasetId, HashSet, JobEvent, JobLifecycleState,
+    JobManifest, JobMonitor, JobOutputTarget, JobStateMachine, JobSummary, Mutex, Value,
+    cleanup_separate_output, commit_projection_transition, fs, lost_summary_from_manifest,
+    mark_summary_lost, publish_separate_output, quarantine_corrupt_record, read_backend_handle,
+    recover_projection_transition, recovery_manifest_from_summary,
 };
-use crate::batch_backend::JobExecutionBackend;
 use crate::jobs::store::model::{
     BackendCancellationIntent, DatasetChangeHook, DatasetPublication, DatasetPublicationPhase,
     DatasetVersionValidator, DurableClearIntent, DurableClearPhase, ResolvedJobInput,
 };
 use crate::jobs::store::output_reservation::{
-    create_durable_reservation, DurableOutputReservation,
-    ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    DurableOutputReservation, ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    canonical_reservation_record, quarantine_output_reservation,
 };
 use crate::jobs::store::persistence::{
     append_text, now_ms, read_json, remove_file_durable, sync_directory, validate_store_id,
@@ -25,28 +24,28 @@ use crate::jobs::store::upload_lease::release_upload_lease;
 
 pub(super) struct JobRecovery;
 
+#[derive(Clone)]
+enum TerminalProjection {
+    Succeeded,
+    Cancelled,
+    Lost(String),
+}
+
 impl JobRecovery {
     /// Load durable jobs and only then restart/reconcile work. Callers must install dataset-change
     /// hooks and the input-version validator before invoking this method.
     pub fn recover(
-        store: &JobStore,
+        store: &impl RecoveryPort,
         validator: DatasetVersionValidator,
         dataset_change_hooks: Vec<DatasetChangeHook>,
     ) -> Result<(), String> {
-        store
-            .input_version_validator
-            .set(validator)
-            .map_err(|_| "job input validator was already installed".to_owned())?;
-        store
-            .dataset_change_hooks
-            .set(dataset_change_hooks)
-            .map_err(|_| "job dataset-change hooks were already installed".to_owned())?;
-        store.recover_incomplete_batch_admissions()?;
-        store.recover_clear_intents()?;
+        store.install_recovery_dependencies(validator, dataset_change_hooks)?;
+        Self::recover_incomplete_batch_admissions(store)?;
+        Self::recover_clear_intents(store)?;
         Self::reap_retired_jobs(store)?;
         let entries = fs::read_dir(store.root())
             .map_err(|error| format!("read job root {}: {error}", store.root().display()))?;
-        let mut jobs = store.lock()?;
+        let mut jobs = store.lock_jobs()?;
         let mut reconcile = Vec::new();
         let mut restart = Vec::new();
         let mut recover_cancelled = Vec::new();
@@ -133,7 +132,7 @@ impl JobRecovery {
                         payload_version: 0,
                         payload: Value::Null,
                         output: JobOutputTarget::default(),
-                        resources: store.profile.clone(),
+                        resources: store.profile(),
                         artifact: None,
                         implementation_artifact: None,
                         model_artifact: None,
@@ -347,10 +346,10 @@ impl JobRecovery {
                                         recover_cancelled.push(summary.id.clone());
                                     } else {
                                         mark_summary_lost(
-                                        &store.root(),
-                                        &mut summary,
-                                        "Cancelled backend ended but its output location is unavailable",
-                                    )?;
+                                            &store.root(),
+                                            &mut summary,
+                                            "Cancelled backend ended but its output location is unavailable",
+                                        )?;
                                     }
                                 }
                                 Ok(BackendState::Exited) => {
@@ -362,8 +361,8 @@ impl JobRecovery {
                                 }
                                 Err(error) => {
                                     let message = format!(
-                                    "Backend status temporarily unavailable; reconciliation will retry: {error}"
-                                );
+                                        "Backend status temporarily unavailable; reconciliation will retry: {error}"
+                                    );
                                     summary.progress.phase = "backendUnavailable".into();
                                     summary.progress.message = message.clone();
                                     summary.error = Some(message.clone());
@@ -378,12 +377,8 @@ impl JobRecovery {
                                 }
                             }
                         }
-                    } else if matches!(
-                        store
-                            .backends
-                            .resolve_execution(&manifest.backend, manifest.backend_version),
-                        Ok(JobExecutionBackend::Embedded(_))
-                    ) && summary.state == JobLifecycleState::Cancelling
+                    } else if store.backend_is_embedded(&manifest)
+                        && summary.state == JobLifecycleState::Cancelling
                     {
                         match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
                             Ok(_) => recover_cancelled.push(summary.id.clone()),
@@ -466,7 +461,7 @@ impl JobRecovery {
         Self::recover_batch_cancellations(store)?;
         // A crash may happen after committing a terminal projection but before releasing its
         // upload lease. Recovery makes that release idempotent before accepting new deletions.
-        if let Ok(jobs) = store.lock() {
+        if let Ok(jobs) = store.lock_jobs() {
             for (id, _job) in jobs.iter().filter(|(_, job)| job.summary.state.terminal()) {
                 if let Ok(input) =
                     read_json::<ResolvedJobInput>(&store.root().join(id).join("launch/input.json"))
@@ -479,13 +474,13 @@ impl JobRecovery {
         // restarting any queued or reattached work so a new submission cannot claim the same
         // destination during recovery.
         {
-            let jobs = store.lock()?;
+            let jobs = store.lock_jobs()?;
             let active_ids = jobs
                 .iter()
                 .filter(|(_, job)| !job.summary.state.terminal())
                 .map(|(id, _)| id.clone())
                 .collect::<HashSet<_>>();
-            if let Ok(entries) = fs::read_dir(store.output_reservation_root.as_ref()) {
+            if let Ok(entries) = fs::read_dir(store.output_reservation_root()) {
                 for entry in entries {
                     let entry =
                         entry.map_err(|error| format!("read output reservation entry: {error}"))?;
@@ -510,7 +505,7 @@ impl JobRecovery {
                         }
                         Err(error) => {
                             quarantine_output_reservation(
-                                &store.output_reservation_root,
+                                store.output_reservation_root(),
                                 &entry.path(),
                             )?;
                             eprintln!(
@@ -526,32 +521,22 @@ impl JobRecovery {
                     }
                 }
             }
-            let mut reservations = store
-                .output_reservations
-                .lock()
-                .map_err(|_| "output reservation lock was poisoned".to_owned())?;
             for (id, _job) in jobs.iter().filter(|(_, job)| !job.summary.state.terminal()) {
                 if let Ok(input) =
                     read_json::<ResolvedJobInput>(&store.root().join(id).join("launch/input.json"))
                 {
                     if let Some(output) = input.separate_output {
-                        create_durable_reservation(
-                            &store.output_reservation_root,
-                            &output.destination_root,
-                            id,
-                        )?;
-                        reservations.insert(output.destination_root, id.clone());
+                        store.restore_output_reservation(output.destination_root, id.clone())?;
                     }
                 }
             }
         }
         for (id, handle) in reconcile {
             let store = store.clone();
-            tokio::spawn(async move { store.reconcile_backend(id, handle).await });
+            tokio::spawn(async move { Self::reconcile_backend(&store, id, handle).await });
         }
         for (id, input) in restart {
-            let store = store.clone();
-            tokio::spawn(async move { store.run_job(id, input).await });
+            store.schedule_job_restart(id, input);
         }
         for id in recover_cancelled {
             if store
@@ -581,7 +566,7 @@ impl JobRecovery {
         Ok(())
     }
 
-    pub(crate) fn recover_clear_intents(store: &JobStore) -> Result<(), String> {
+    pub(crate) fn recover_clear_intents(store: &impl RecoveryPort) -> Result<(), String> {
         let intents = store.root().join("clear-intents");
         let Ok(entries) = fs::read_dir(&intents) else {
             return Ok(());
@@ -663,7 +648,7 @@ impl JobRecovery {
         Ok(())
     }
 
-    fn reap_retired_jobs(store: &JobStore) -> Result<(), String> {
+    fn reap_retired_jobs(store: &impl RecoveryPort) -> Result<(), String> {
         let retired = store.root().join(".cleared");
         let Ok(entries) = fs::read_dir(&retired) else {
             return Ok(());
@@ -682,7 +667,9 @@ impl JobRecovery {
         sync_directory(&retired)
     }
 
-    pub(crate) fn recover_incomplete_batch_admissions(store: &JobStore) -> Result<(), String> {
+    pub(crate) fn recover_incomplete_batch_admissions(
+        store: &impl RecoveryPort,
+    ) -> Result<(), String> {
         let directory = store.root().join("launch-batches");
         let Ok(entries) = fs::read_dir(&directory) else {
             return Ok(());
@@ -720,7 +707,7 @@ impl JobRecovery {
         sync_directory(&store.root())
     }
 
-    fn recover_batch_cancellations(store: &JobStore) -> Result<(), String> {
+    fn recover_batch_cancellations(store: &impl RecoveryPort) -> Result<(), String> {
         let directory = store.root().join("launch-batches");
         let Ok(entries) = fs::read_dir(&directory) else {
             return Ok(());
@@ -752,24 +739,24 @@ impl JobRecovery {
     }
 
     pub(in super::super) async fn reconcile_backend(
-        store: &JobStore,
+        store: &impl RecoveryPort,
         id: String,
         handle: BackendHandle,
     ) {
         let backend = match store.backend_for_handle(&handle) {
             Ok(backend) => backend,
             Err(error) => {
-                let _ = store.finish_lost(&id, &error);
+                let _ = Self::finish_lost(store, &id, &error);
                 return;
             }
         };
         let cancelling_now = store
-            .lock()
+            .lock_jobs()
             .ok()
             .and_then(|jobs| jobs.get(&id).map(|job| job.summary.state))
             == Some(JobLifecycleState::Cancelling);
         if cancelling_now {
-            store.supervise_cancellation(id, handle).await;
+            Self::supervise_cancellation(store, id, handle).await;
             return;
         }
         let mut unavailable_attempts = 0_u32;
@@ -786,7 +773,7 @@ impl JobRecovery {
                         &store.root().join(&id).join("stderr.log"),
                         &format!("{message}\n"),
                     );
-                    if let Ok(mut jobs) = store.lock() {
+                    if let Ok(mut jobs) = store.lock_jobs() {
                         if let Some(job) = jobs.get_mut(&id) {
                             let mut next = job.summary.clone();
                             next.progress.phase = "backendUnavailable".into();
@@ -814,7 +801,7 @@ impl JobRecovery {
         }
         let terminal = read_json::<Value>(&store.root().join(&id).join("launch/terminal.json"));
         let cancelling = store
-            .lock()
+            .lock_jobs()
             .ok()
             .and_then(|jobs| {
                 jobs.get(&id).map(|job| {
@@ -850,7 +837,7 @@ impl JobRecovery {
     /// harmless for the supported backends and closes the gap where one failed signal left a job
     /// in `Cancelling` forever.
     pub(super) async fn supervise_cancellation(
-        store: &JobStore,
+        store: &impl RecoveryPort,
         id: String,
         handle: BackendHandle,
     ) {
@@ -868,7 +855,7 @@ impl JobRecovery {
         let mut intent = read_json::<BackendCancellationIntent>(&intent_path).unwrap_or_default();
         loop {
             let state = store
-                .lock()
+                .lock_jobs()
                 .ok()
                 .and_then(|jobs| jobs.get(&id).map(|job| job.summary.state));
             if state != Some(JobLifecycleState::Cancelling) {
@@ -911,11 +898,15 @@ impl JobRecovery {
     /// Terminal evidence is durable, therefore projection into the in-memory summary must be
     /// retried live until it succeeds or another actor has already made the job terminal.  A
     /// transient filesystem/lock failure can no longer strand a completed backend indefinitely.
-    async fn retry_terminal_projection(store: &JobStore, id: &str, projection: TerminalProjection) {
+    async fn retry_terminal_projection(
+        store: &impl RecoveryPort,
+        id: &str,
+        projection: TerminalProjection,
+    ) {
         let mut attempts = 0_u32;
         loop {
             let already_terminal = store
-                .lock()
+                .lock_jobs()
                 .ok()
                 .and_then(|jobs| jobs.get(id).map(|job| job.summary.state.terminal()))
                 .unwrap_or(true);
@@ -925,7 +916,7 @@ impl JobRecovery {
             let result = match &projection {
                 TerminalProjection::Succeeded => store.finish_succeeded_from_result(id),
                 TerminalProjection::Cancelled => store.complete_cancellation(id),
-                TerminalProjection::Lost(message) => store.finish_lost(id, message),
+                TerminalProjection::Lost(message) => Self::finish_lost(store, id, message),
             };
             match result {
                 Ok(()) => return,
@@ -945,11 +936,11 @@ impl JobRecovery {
     }
 
     pub(in super::super) fn finish_lost(
-        store: &JobStore,
+        store: &impl RecoveryPort,
         id: &str,
         message: &str,
     ) -> Result<(), String> {
-        let mut jobs = store.lock()?;
+        let mut jobs = store.lock_jobs()?;
         let job = jobs.get_mut(id).ok_or("job disappeared")?;
         let mut next = job.summary.clone();
         mark_summary_lost(&store.root(), &mut next, message)?;

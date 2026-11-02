@@ -9,7 +9,7 @@ use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
     ResolvedJobInput, ResolvedSeparateOutput,
 };
-use super::output_reservation::OutputReservationGuard;
+use super::output_reservation::{OutputReservationGuard, create_durable_reservation};
 use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
 use super::store_policy::{MANIFEST_SCHEMA_VERSION, memory_permits};
 use super::upload_lease::{acquire_upload_lease, release_upload_lease};
@@ -46,30 +46,6 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-fn canonical_reservation_record(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let bytes = name.as_bytes();
-    bytes.len() == 69 && bytes.ends_with(b".json") && bytes[..64].iter().all(u8::is_ascii_hexdigit)
-}
-
-fn quarantine_output_reservation(root: &Path, path: &Path) -> Result<(), String> {
-    let quarantine = root.join("quarantine");
-    fs::create_dir_all(&quarantine)
-        .map_err(|error| format!("create output reservation quarantine: {error}"))?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("record.json");
-    let target = quarantine.join(format!("{name}.corrupt.{}", now_ms()));
-    fs::rename(path, &target)
-        .map_err(|error| format!("quarantine output reservation {}: {error}", path.display()))?;
-    sync_directory(root)?;
-    sync_directory(&quarantine)?;
-    Ok(())
-}
-
 #[derive(Clone)]
 pub struct JobStore {
     repository: JobRepository,
@@ -105,13 +81,6 @@ pub struct JobStore {
     batch_capacity_claims: Arc<Mutex<HashMap<String, String>>>,
 }
 
-#[derive(Clone)]
-enum TerminalProjection {
-    Succeeded,
-    Cancelled,
-    Lost(String),
-}
-
 mod recovery;
 use recovery::JobRecovery;
 
@@ -119,6 +88,8 @@ mod cleanup_coordinator;
 use cleanup_coordinator::JobCleanup;
 mod cleanup_port;
 use cleanup_port::CleanupPort;
+mod recovery_port;
+use recovery_port::RecoveryPort;
 
 mod publication_coordinator;
 use super::publication::{JobPublication, JobPublicationCoordinator};
@@ -241,6 +212,128 @@ impl CleanupPort for JobStore {
     }
 }
 
+impl RecoveryPort for JobStore {
+    fn root(&self) -> &Path {
+        self.repository.root()
+    }
+
+    fn profile(&self) -> JobResources {
+        self.profile.clone()
+    }
+
+    fn install_recovery_dependencies(
+        &self,
+        validator: DatasetVersionValidator,
+        hooks: Vec<DatasetChangeHook>,
+    ) -> Result<(), String> {
+        self.input_version_validator
+            .set(validator)
+            .map_err(|_| "job input validator was already installed".to_owned())?;
+        self.dataset_change_hooks
+            .set(hooks)
+            .map_err(|_| "job dataset-change hooks were already installed".to_owned())
+    }
+
+    fn lock_jobs(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {
+        self.repository.lock()
+    }
+
+    fn detail(&self, id: &str) -> Result<JobDetail, String> {
+        self.repository.detail(id)
+    }
+
+    fn notify(&self) {
+        self.repository.notify()
+    }
+
+    fn backend_for_handle(&self, handle: &BackendHandle) -> Result<Arc<dyn BatchBackend>, String> {
+        self.backends.for_handle(handle)
+    }
+
+    fn backend_is_embedded(&self, manifest: &JobManifest) -> bool {
+        matches!(
+            self.backends
+                .resolve_execution(&manifest.backend, manifest.backend_version),
+            Ok(JobExecutionBackend::Embedded(_))
+        )
+    }
+
+    fn schedule_job_restart(&self, id: String, input: ResolvedJobInput) {
+        let store = self.clone();
+        tokio::spawn(async move { store.run_job(id, input).await });
+    }
+
+    fn output_reservation_root(&self) -> &Path {
+        self.output_reservation_root.as_ref()
+    }
+
+    fn restore_output_reservation(&self, destination: PathBuf, id: String) -> Result<(), String> {
+        create_durable_reservation(&self.output_reservation_root, &destination, &id)?;
+        self.output_reservations
+            .lock()
+            .map_err(|_| "output reservation lock was poisoned".to_owned())?
+            .insert(destination, id);
+        Ok(())
+    }
+
+    fn release_batch_output_reservations(&self, ids: &[String]) -> Result<(), String> {
+        JobOutputPublication::new(self).release_batch_output_reservations(ids)
+    }
+
+    fn output_root_for(&self, output: &ResolvedSeparateOutput) -> Result<&JobOutputRoot, String> {
+        JobOutputPublication::new(self).output_root_for(output)
+    }
+
+    fn mark_publication_installed(
+        &self,
+        id: &str,
+        publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).mark_publication_installed(id, publication)
+    }
+
+    fn mark_publication_ready(
+        &self,
+        id: &str,
+        publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).mark_publication_ready(id, publication)
+    }
+
+    fn finalize_acknowledged_publication(&self, id: &str) -> Result<(), String> {
+        JobPublication::new(self).finalize_acknowledged_publication(id)
+    }
+
+    fn cancel(&self, id: &str) -> Result<JobSummary, String> {
+        JobCleanup::cancel(self, id)
+    }
+
+    fn resume_failed_cleanup(&self, id: &str) -> Result<(), String> {
+        JobCleanup::resume_failed_cleanup(self, id)
+    }
+
+    fn complete_cancellation(&self, id: &str) -> Result<(), String> {
+        JobCleanup::complete_cancellation(self, id)
+    }
+
+    fn finish_succeeded_from_result(&self, id: &str) -> Result<(), String> {
+        JobOutputPublication::new(self).finish_succeeded_from_result(id)
+    }
+
+    fn record_batch_cancellation_dispatched(
+        &self,
+        batch_id: &str,
+        child_id: &str,
+    ) -> Result<(), String> {
+        self.repository
+            .record_batch_cancellation_dispatched(batch_id, child_id)
+    }
+
+    fn start_output_reservation_reaper(&self) {
+        JobOutputPublication::new(self).start_output_reservation_reaper()
+    }
+}
+
 impl JobStore {
     const MAX_ACTIVE_JOBS_PER_SUBMITTER: usize = 64;
     const MAX_ACTIVE_JOBS_GLOBAL: usize = 1024;
@@ -302,24 +395,13 @@ impl JobStore {
         JobRecovery::recover(self, validator, dataset_change_hooks)
     }
 
+    #[cfg(test)]
     pub(crate) fn recover_clear_intents(&self) -> Result<(), String> {
         JobRecovery::recover_clear_intents(self)
     }
 
     pub(crate) fn recover_incomplete_batch_admissions(&self) -> Result<(), String> {
         JobRecovery::recover_incomplete_batch_admissions(self)
-    }
-
-    pub(in super::super) async fn reconcile_backend(&self, id: String, handle: BackendHandle) {
-        JobRecovery::reconcile_backend(self, id, handle).await
-    }
-
-    pub(super) async fn supervise_cancellation(&self, id: String, handle: BackendHandle) {
-        JobRecovery::supervise_cancellation(self, id, handle).await
-    }
-
-    pub(in super::super) fn finish_lost(&self, id: &str, message: &str) -> Result<(), String> {
-        JobRecovery::finish_lost(self, id, message)
     }
 
     /// Viewer/source reads participate in the same dataset lease graph as batch jobs. The owned
@@ -704,13 +786,6 @@ impl JobStore {
         payload: &serde_json::Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
         DEFINITION_REGISTRY.model_artifacts(self, descriptor.kind.id(), payload)
-    }
-
-    pub(super) fn backend_for_handle(
-        &self,
-        handle: &BackendHandle,
-    ) -> Result<Arc<dyn BatchBackend>, String> {
-        self.backends.for_handle(handle)
     }
 
     /// Perform the durable store's validation and output admission checks without creating a
@@ -1245,10 +1320,6 @@ impl JobStore {
         JobCleanup::retry_cleanup(self, id)
     }
 
-    pub(in super::super) fn resume_failed_cleanup(&self, id: &str) -> Result<(), String> {
-        JobCleanup::resume_failed_cleanup(self, id)
-    }
-
     pub fn retry_request(
         &self,
         id: &str,
@@ -1344,10 +1415,6 @@ impl JobStore {
         JobPublication::new(self).acknowledge_publication(id)
     }
 
-    pub(super) fn finalize_acknowledged_publication(&self, id: &str) -> Result<(), String> {
-        JobPublication::new(self).finalize_acknowledged_publication(id)
-    }
-
     pub(super) fn persist_publication_intent(
         &self,
         id: &str,
@@ -1417,10 +1484,7 @@ impl JobStore {
         JobOutputPublication::new(self).reap_stale_output_reservations()
     }
 
-    pub(super) fn start_output_reservation_reaper(&self) {
-        JobOutputPublication::new(self).start_output_reservation_reaper()
-    }
-
+    #[cfg(test)]
     pub(in crate::jobs::store) fn output_root_for(
         &self,
         output: &ResolvedSeparateOutput,

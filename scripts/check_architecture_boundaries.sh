@@ -723,4 +723,22 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?trait[[:space:]]+CleanupPort\b' \
     crates/newvolim-server/src/jobs/store -g '*.rs' || true)
 
+# Restart reconciliation owns durable recovery policy but receives only the capabilities needed to
+# rebuild it. A concrete-store dependency here makes recovery and JobStore mutually authoritative.
+if rg -n '\bJobStore\b' \
+    crates/newvolim-server/src/jobs/store/store/recovery.rs >/dev/null; then
+    echo 'job recovery must depend on RecoveryPort, not the concrete JobStore' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/jobs/store/store/recovery_port.rs) continue ;;
+    esac
+    printf '%s:%s: RecoveryPort escaped its canonical lower owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?trait[[:space:]]+RecoveryPort\b' \
+    crates/newvolim-server/src/jobs/store -g '*.rs' || true)
+
 exit "$status"
