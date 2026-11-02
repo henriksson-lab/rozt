@@ -64,6 +64,13 @@ impl SessionResources {
         JobContextAuthority { tabs: self.tabs }
     }
 
+    pub(in crate::app) fn dataset_activation(self) -> DatasetActivationAuthority {
+        DatasetActivationAuthority {
+            tabs: self.tabs,
+            decoded_resources: self.decoded_resources,
+        }
+    }
+
     pub(in crate::app) fn annotations(self) -> AnnotationDomainStore {
         self.tabs
             .with_value(|tabs| tabs.current_domains().annotations)
@@ -147,12 +154,6 @@ impl SessionResources {
             .with_value(|tabs| tabs.install_render_client(client));
     }
 
-    pub(in crate::app) fn activate_authority(self, authority: DatasetAuthority) {
-        self.tabs.update_value(|tabs| {
-            tabs.activate_authority(authority);
-        });
-    }
-
     pub(in crate::app) fn recover_exact_authority(self, authority: &DatasetAuthority) -> bool {
         let mut recovered = false;
         self.tabs
@@ -163,15 +164,6 @@ impl SessionResources {
     pub(in crate::app) fn close_catalog(self, origin: &str, key: &CatalogDatasetKey) {
         self.tabs
             .update_value(|tabs| tabs.close_catalog(origin, key));
-    }
-
-    pub(in crate::app) fn block_catalog_for_publication_conflict(
-        self,
-        origin: &str,
-        key: &CatalogDatasetKey,
-    ) {
-        self.tabs
-            .with_value(|tabs| tabs.block_catalog_for_publication_conflict(origin, key));
     }
 
     pub(in crate::app) fn deactivate_tab(self) {
@@ -200,6 +192,8 @@ impl SessionResources {
             .expect("dataset resource pool is live")
     }
 
+    /// Bind a descriptor for the analysis inspector's independently addressed image owner.
+    /// Main-workspace activation uses [`DatasetActivationAuthority`] instead.
     pub(in crate::app) fn bind_dataset(
         self,
         authority: DatasetAuthority,
@@ -387,6 +381,14 @@ impl WorkspaceContext {
     pub(in crate::app) fn projection(&self) -> &DatasetTabProjection {
         &self.projection
     }
+
+    pub(in crate::app) fn features(&self) -> FeatureDomainStore {
+        self.binding.domains().features
+    }
+
+    pub(in crate::app) fn measurements(&self) -> MeasurementDomainStore {
+        self.binding.domains().measurements
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -416,5 +418,45 @@ impl WorkspaceContextAuthority {
     pub(in crate::app) fn accepts_request(self, kind: &'static str, token: RequestToken) -> bool {
         self.tabs
             .with_value(|tabs| tabs.accepts_resource_request(kind, token))
+    }
+}
+
+/// The only authority allowed to replace the active dataset owner or bind decoded image data.
+/// Lifecycle coordinators hold this narrow handle instead of retaining the session resource
+/// locator, so activation cannot accidentally reach unrelated annotation or render state.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct DatasetActivationAuthority {
+    tabs: StoredValue<DatasetTabRegistry, LocalStorage>,
+    decoded_resources: StoredValue<DatasetResourcePool, LocalStorage>,
+}
+
+impl DatasetActivationAuthority {
+    pub(in crate::app) fn catalog_tab(
+        self,
+        origin: &str,
+        key: &CatalogDatasetKey,
+    ) -> Option<CatalogTabProjection> {
+        self.tabs
+            .with_value(|tabs| tabs.catalog_projection(origin, key))
+    }
+
+    pub(in crate::app) fn activate(self, authority: DatasetAuthority) {
+        self.tabs
+            .update_value(|tabs| tabs.activate_authority(authority));
+    }
+
+    pub(in crate::app) fn block_publication_conflict(self, origin: &str, key: &CatalogDatasetKey) {
+        self.tabs
+            .with_value(|tabs| tabs.block_catalog_for_publication_conflict(origin, key));
+    }
+
+    pub(in crate::app) fn bind_descriptor(
+        self,
+        authority: DatasetAuthority,
+        descriptor: DatasetImageDescriptor,
+    ) -> bool {
+        self.decoded_resources
+            .try_update_value(|pool| pool.bind(authority, descriptor))
+            .unwrap_or(false)
     }
 }

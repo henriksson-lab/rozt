@@ -49,6 +49,21 @@ mod tests {
         for owner in ["analysis:", "resources:", "workspace_requests:"] {
             assert!(declaration.contains(owner), "missing domain owner {owner}");
         }
+        for coordinator in [
+            "connection: ConnectionCoordinator",
+            "dataset_activation: DatasetActivationCoordinator",
+            "navigation: WorkspaceNavigationCoordinator",
+            "feature_effects: FeatureEffectCoordinator",
+        ] {
+            assert!(
+                declaration.contains(coordinator),
+                "Session must compose the lifecycle authority {coordinator}"
+            );
+        }
+        assert!(
+            !declaration.contains("requests: SessionRequestAuthority"),
+            "Session must not retain raw lifecycle generation authority"
+        );
 
         for forbidden in [
             "pub layers:",

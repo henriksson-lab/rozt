@@ -2,7 +2,7 @@
 
 use super::resources::WorkspaceContextAuthority;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
-use crate::lifecycle::RequestToken;
+use crate::lifecycle::{ConnectionRequestGeneration, RequestToken};
 use leptos::prelude::{GetUntracked, GetValue, LocalStorage, ReadSignal, SetValue, StoredValue};
 
 /// Copyable handle to the request epochs owned by one browser session.
@@ -47,7 +47,14 @@ impl SessionRequestAuthority {
     }
 
     pub(in crate::app) fn accepts_auth(self, connection: u64, request: u64) -> bool {
-        self.accepts_connection(connection) && self.auth.get_value() == request
+        ConnectionRequestGeneration {
+            connection: self.connection_generation(),
+            request: self.auth.get_value(),
+        }
+        .is_current(ConnectionRequestGeneration {
+            connection,
+            request,
+        })
     }
 
     pub(in crate::app) fn begin_catalog(self) -> u64 {

@@ -37,7 +37,8 @@ impl Session {
         if !authority.matches_descriptor(&descriptor) {
             return false;
         }
-        self.resources.bind_dataset(authority, descriptor)
+        self.dataset_activation
+            .bind_descriptor(authority, descriptor)
     }
 
     pub(in crate::app) fn open_from_image_view(self, view: PendingImageView) {
@@ -341,6 +342,19 @@ impl Session {
         let route = RouteStore::new(WorkspaceRoute::parse(
             &window().location().search().unwrap_or_default(),
         ));
+        let job_store = JobStore::new();
+        let connection =
+            super::lifecycle_coordinators::ConnectionCoordinator::new(identity, requests);
+        let dataset_activation = super::lifecycle_coordinators::DatasetActivationCoordinator::new(
+            resources.dataset_activation(),
+            shell,
+        );
+        let navigation =
+            super::lifecycle_coordinators::WorkspaceNavigationCoordinator::new(route, job_store);
+        let feature_effects = super::lifecycle_coordinators::FeatureEffectCoordinator::new(
+            workspace_requests,
+            resources.workspace_contexts(),
+        );
         let session = Self {
             analysis_actions: super::capabilities::AnalysisActions::new(
                 route, analysis, origin, requests, shell,
@@ -361,7 +375,10 @@ impl Session {
             catalog_view: CatalogViewStore::new(),
             resources,
             route,
-            requests,
+            connection,
+            dataset_activation,
+            navigation,
+            feature_effects,
             workspace_requests,
             gates,
             feature_manifest,
@@ -389,7 +406,7 @@ impl Session {
             #[cfg(feature = "ui-ribbon-vessel")]
             vessel_tracing,
             shell,
-            job_store: JobStore::new(),
+            job_store,
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
             plate,
@@ -451,19 +468,8 @@ impl Session {
         self.shell.busy(busy);
     }
 
-    fn begin_auth_request(self) -> (String, u64, u64) {
-        let origin = self.identity.origin().get_untracked();
-        let (connection, request) = self.requests.begin_auth();
-        (origin, connection, request)
-    }
-
-    fn accepts_auth_request(self, origin: &str, connection: u64, request: u64) -> bool {
-        self.identity.origin().get_untracked() == origin
-            && self.requests.accepts_auth(connection, request)
-    }
-
     pub(in crate::app) fn login(self, username: String, password: String) {
-        let (origin, connection, request_generation) = self.begin_auth_request();
+        let (origin, connection, request_generation) = self.connection.begin_auth();
         self.shell.clear_error();
         self.shell.status("Signing in…");
         spawn_local(async move {
@@ -479,13 +485,19 @@ impl Session {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
+                Ok(auth)
+                    if self
+                        .connection
+                        .accepts_auth(&origin, connection, request_generation) =>
+                {
                     self.identity
                         .dispatch(SessionIdentityCommand::AuthenticationResolved(auth));
                     self.connect();
                 }
                 Err(message)
-                    if self.accepts_auth_request(&origin, connection, request_generation) =>
+                    if self
+                        .connection
+                        .accepts_auth(&origin, connection, request_generation) =>
                 {
                     self.fail(message.to_string());
                 }
@@ -496,7 +508,7 @@ impl Session {
 
     /// Sign in as the server's passwordless guest.
     pub(in crate::app) fn login_guest(self) {
-        let (origin, connection, request_generation) = self.begin_auth_request();
+        let (origin, connection, request_generation) = self.connection.begin_auth();
         self.shell.clear_error();
         self.shell.status("Signing in as guest…");
         spawn_local(async move {
@@ -511,13 +523,19 @@ impl Session {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
+                Ok(auth)
+                    if self
+                        .connection
+                        .accepts_auth(&origin, connection, request_generation) =>
+                {
                     self.identity
                         .dispatch(SessionIdentityCommand::AuthenticationResolved(auth));
                     self.connect();
                 }
                 Err(message)
-                    if self.accepts_auth_request(&origin, connection, request_generation) =>
+                    if self
+                        .connection
+                        .accepts_auth(&origin, connection, request_generation) =>
                 {
                     self.fail(message.to_string())
                 }
@@ -541,7 +559,7 @@ impl Session {
         ) {
             return;
         }
-        let (origin, connection, request_generation) = self.begin_auth_request();
+        let (origin, connection, request_generation) = self.connection.begin_auth();
         spawn_local(async move {
             let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AuthLogout,
@@ -554,7 +572,11 @@ impl Session {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
+                Ok(auth)
+                    if self
+                        .connection
+                        .accepts_auth(&origin, connection, request_generation) =>
+                {
                     self.close_inner(true);
                     self.resources.clear_tabs();
                     save_open_datasets(&[]);
@@ -588,7 +610,9 @@ impl Session {
                         ));
                 }
                 Err(message)
-                    if self.accepts_auth_request(&origin, connection, request_generation) =>
+                    if self
+                        .connection
+                        .accepts_auth(&origin, connection, request_generation) =>
                 {
                     self.fail(message.to_string())
                 }
@@ -853,18 +877,7 @@ impl Session {
     }
 
     pub(in crate::app) fn show_jobs(self) {
-        self.job_store.presentation().close_form();
-        self.route
-            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
-                WorkspacePage::Jobs,
-            ));
-        let selected = self
-            .job_store
-            .presentation()
-            .selected()
-            .get_untracked()
-            .map(|detail| detail.summary.id);
-        update_workspace_url(WorkspacePage::Jobs, None, selected.as_deref());
+        let selected = self.navigation.show_jobs();
         self.refresh_jobs();
         if let Some(id) = selected {
             self.select_job(id);
@@ -874,7 +887,7 @@ impl Session {
     /// Apply a URL selected by browser history. Navigation methods may call the URL writer, but
     /// it detects that this route is already current and therefore cannot create a history loop.
     pub(in crate::app) fn restore_workspace_route(self, route: WorkspaceRoute) {
-        self.route.restore(route.clone());
+        self.navigation.restore(route.clone());
         match route.page {
             WorkspacePage::Datasets => {
                 self.route
@@ -924,15 +937,7 @@ impl Session {
     }
 
     pub(in crate::app) fn show_upload(self) {
-        self.job_store
-            .presentation()
-            .select_form(crate::ui_capabilities::JobFormCapability::Convert);
-        self.job_store.clear_selection();
-        self.route
-            .apply(crate::app::core::route_store::RouteCommand::PageOpened(
-                WorkspacePage::Jobs,
-            ));
-        update_workspace_url(WorkspacePage::Jobs, None, None);
+        self.navigation.show_upload();
         self.refresh_jobs();
     }
 }

@@ -52,6 +52,22 @@ impl CancellationSource {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestToken(pub u64);
 
+/// A request generation scoped to the connection that created it.
+///
+/// Comparing the pair as one value prevents a reconnect from admitting an old completion merely
+/// because the per-operation counter happens to have the same value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ConnectionRequestGeneration {
+    pub(crate) connection: u64,
+    pub(crate) request: u64,
+}
+
+impl ConnectionRequestGeneration {
+    pub(crate) const fn is_current(self, captured: Self) -> bool {
+        self.connection == captured.connection && self.request == captured.request
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResourcePhase<K> {
     Idle,
@@ -207,5 +223,22 @@ mod tests {
         source.cancel();
         assert!(token.cancelled());
         assert!(token.check().is_err());
+    }
+
+    #[test]
+    fn connection_scoped_generation_rejects_stale_completion_headlessly() {
+        let current = ConnectionRequestGeneration {
+            connection: 5,
+            request: 12,
+        };
+        assert!(current.is_current(current));
+        assert!(!current.is_current(ConnectionRequestGeneration {
+            connection: 5,
+            request: 11,
+        }));
+        assert!(!current.is_current(ConnectionRequestGeneration {
+            connection: 4,
+            request: 12,
+        }));
     }
 }

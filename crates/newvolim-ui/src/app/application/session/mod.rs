@@ -20,6 +20,7 @@ mod label_inspection_controller;
 mod labels;
 mod layer_loader;
 mod lifecycle;
+mod lifecycle_coordinators;
 mod measurement_request_controller;
 mod measurements;
 pub(in crate::app) mod metadata_controller;
@@ -111,6 +112,10 @@ use capabilities::{AnalysisActions, PlateActions};
 use identity_store::{SessionIdentityCommand, SessionIdentityStore};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use lifecycle_coordinators::{
+    ConnectionCoordinator, DatasetActivationCoordinator, FeatureEffectCoordinator,
+    WorkspaceNavigationCoordinator,
+};
 use newvolim_protocol::{
     BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene, BuildPyramidJob,
     ChannelEdit, ChannelStateInput, FrameSocketBinaryCommand, ImageInstanceAddRequest,
@@ -138,9 +143,10 @@ pub(in crate::app) struct Session {
     /// migrated; new request scopes are always attached to these owners.
     pub(in crate::app) resources: SessionResources,
     pub(in crate::app) route: RouteStore,
-    /// Monotonic connection/auth/catalog epochs. Features receive this narrow authority instead
-    /// of raw generation signal writers.
-    requests: SessionRequestAuthority,
+    connection: ConnectionCoordinator,
+    dataset_activation: DatasetActivationCoordinator,
+    navigation: WorkspaceNavigationCoordinator,
+    feature_effects: FeatureEffectCoordinator,
     pub(in crate::app) workspace_requests: WorkspaceRequestController,
     pub(in crate::app) gates: gating::GateController,
     feature_manifest: feature_manifest_controller::FeatureManifestController,
@@ -181,15 +187,15 @@ pub(in crate::app) struct Session {
 
 impl Session {
     pub(in crate::app) fn begin_catalog_refresh_request(self) -> u64 {
-        self.requests.begin_catalog()
+        self.connection.begin_catalog()
     }
 
     pub(in crate::app) fn catalog_refresh_request_is_current(self, generation: u64) -> bool {
-        self.requests.accepts_catalog(generation)
+        self.connection.accepts_catalog(generation)
     }
 
     pub(in crate::app) fn request_authority(self) -> SessionRequestAuthority {
-        self.requests
+        self.connection.request_authority()
     }
 
     pub(in crate::app) fn dispatch_ui(self, command: SessionShellCommand) {
@@ -208,8 +214,7 @@ impl Session {
         self.dispatch_ui(SessionShellCommand::LayoutChanged);
     }
     pub(in crate::app) fn accepts_connection(self, generation: u64, origin: &str) -> bool {
-        self.requests.accepts_connection(generation)
-            && self.identity.origin().get_untracked() == origin
+        self.connection.accepts_connection(generation, origin)
     }
 
     pub(in crate::app) fn confirm_discard_all_dirty(self, message: &str) -> bool {
@@ -252,7 +257,7 @@ impl Session {
                 .apply(SegmentationCommand::ModelSelected(None));
         }
         self.job_store.reset_authority(authority_changed);
-        let connection_generation = self.requests.begin_connection();
+        let connection_generation = self.connection.begin_connection();
         // A reconnect is a new authority epoch even when its URL is unchanged.  Retire the old
         // render client and revoke every dataset request before installing credentials for the
         // replacement connection.
@@ -593,47 +598,7 @@ impl Session {
         self,
         authority: crate::dataset_workspace::DatasetAuthority,
     ) -> bool {
-        let key = crate::catalog::CatalogDatasetKey {
-            source_id: authority.source_id.clone(),
-            dataset_id: authority.dataset_id.clone(),
-        };
-        let existing = self.resources.catalog_tab(&authority.origin, &key);
-        if existing.as_ref().is_some_and(|owner| {
-            owner.id.authority != authority && owner.dirty_annotations
-        }) && !window()
-            .confirm_with_message(
-                "This dataset was republished. Discard its unsaved annotations and load the new publication?",
-            )
-            .unwrap_or(false)
-        {
-            if let Some(owner) = existing {
-                self.resources
-                    .block_catalog_for_publication_conflict(&authority.origin, &key);
-                if let Some(socket) = owner.render.transport().socket() {
-                    let _ = socket.borrow().ws.close();
-                }
-                owner.render.apply(RenderCommand::SocketDetached);
-                owner.render.apply(RenderCommand::SocketSceneCleared);
-            }
-            self.shell.status(
-                "Dataset was republished; cached state is read-only until you reload it",
-            );
-            return false;
-        }
-        if existing
-            .as_ref()
-            .is_some_and(|owner| owner.id.authority != authority)
-        {
-            let render = existing.expect("checked above").render;
-            render.cancel_async_presentations();
-            if let Some(socket) = render.transport().socket() {
-                let _ = socket.borrow().ws.close();
-            }
-            render.apply(RenderCommand::SocketDetached);
-            render.apply(RenderCommand::SocketSceneCleared);
-        }
-        self.resources.activate_authority(authority);
-        true
+        self.dataset_activation.activate(authority)
     }
 
     /// Complete bootstrap for a newly activated owner. Publication reconciliation and ordinary
@@ -827,37 +792,10 @@ impl Session {
     /// Apply a feature presentation transition and execute its coalescible render effects in one
     /// place. UI controls must not reproduce this invalidation sequence themselves.
     pub(in crate::app) fn dispatch_feature(self, command: FeatureCommand) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let measurement = self.resources.measurements();
-        // This is deliberately the only cross-domain orchestration point. Individual reducers
-        // cannot see, much less mutate, unrelated feature state.
-        let effects = match &command {
-            FeatureCommand::Label(command) => self.resources.features().dispatch_label(command),
-            FeatureCommand::Proofread(command) => {
-                self.resources.features().dispatch_proofread(command)
-            }
-            FeatureCommand::Object(command) => measurement.dispatch_object(command),
-            FeatureCommand::Measurement(command) => measurement.dispatch_measurement(command),
-            FeatureCommand::Tracking(command) => {
-                self.resources.features().dispatch_tracking(command)
-            }
-            FeatureCommand::Vessel(command) => self.resources.features().dispatch_vessel(command),
-        };
-        if !measurement.enqueue_effects(effects) {
-            return;
-        }
-        spawn_local(async move {
-            // One browser turn coalesces pointer/slider bursts. Render and persistence paths are
-            // themselves generation guarded, so only this latest joined state can be published.
-            gloo_timers::future::TimeoutFuture::new(0).await;
-            if self.workspace_requests.accepts_metadata(&identity) {
-                self.execute_feature_effects(measurement.take_effects());
-            } else {
-                measurement.take_effects();
-            }
-        });
+        self.feature_effects.dispatch(
+            command,
+            Callback::new(move |effects| self.execute_feature_effects(effects)),
+        );
     }
 
     pub(in crate::app) fn dispatch_label(self, command: LabelCommand) {
