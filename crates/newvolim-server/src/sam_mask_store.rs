@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::versioned_document::next_durable_revision;
+
 const SCHEMA_VERSION: u32 = 1;
 const MAX_SESSIONS: usize = 64;
 const MAX_TILES_PER_SESSION: usize = 2_048;
@@ -429,10 +431,8 @@ impl SamMaskStore {
         area.label_schema = request.label_schema;
         area.active_class_id = request.active_class_id;
         area.preview = None;
-        area.revision = area
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| SamMutationError::invalid("SAM work-area revision overflow"))?;
+        area.revision = next_durable_revision(area.revision)
+            .map_err(|error| SamMutationError::invalid(error.to_string()))?;
         self.persist(id, &candidate)
             .map_err(SamMutationError::invalid)?;
         let result = work_area(id, &candidate).unwrap();
@@ -479,20 +479,16 @@ impl SamMaskStore {
         let mut store = self.lock()?;
         let current = owned_session(&store.sessions, owner, dataset, id)?;
         let mut candidate = current.clone();
-        candidate.revision = candidate
-            .revision
-            .checked_add(1)
-            .ok_or("SAM mask revision overflow")?;
+        candidate.revision =
+            next_durable_revision(candidate.revision).map_err(|error| error.to_string())?;
         candidate.tiles.clear();
         let area = candidate
             .area
             .as_mut()
             .ok_or("SAM work area does not exist")?;
-        area.revision = area
-            .revision
-            .checked_add(1)
-            .ok_or("SAM work-area revision overflow")?;
-        area.prompts.revision = area.prompts.revision.wrapping_add(1);
+        area.revision = next_durable_revision(area.revision).map_err(|error| error.to_string())?;
+        area.prompts.revision =
+            next_durable_revision(area.prompts.revision).map_err(|error| error.to_string())?;
         area.prompts.points.clear();
         area.prompts.boxes.clear();
         area.prompts.mask_strokes.clear();
@@ -669,10 +665,8 @@ impl SamMaskStore {
                 "SAM mask session exceeds its tile limit",
             ));
         }
-        let next_revision = candidate
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| SamMutationError::invalid("SAM mask revision overflow"))?;
+        let next_revision = next_durable_revision(candidate.revision)
+            .map_err(|error| SamMutationError::invalid(error.to_string()))?;
         for (descriptor, planes) in patch.header.tiles.into_iter().zip(patch.planes) {
             let key = (descriptor.tile_x, descriptor.tile_y);
             if planes.foreground.iter().all(|byte| *byte == 0)

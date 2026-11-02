@@ -13,6 +13,7 @@ use crate::catalog::model::LiveCatalogSnapshot;
 use crate::clock::unix_now_ms;
 use crate::dataset_revision::zarr_metadata_revision;
 use crate::server_services::scoped_blocking;
+use crate::versioned_document::next_durable_revision;
 use newvolim_protocol::{CatalogScanMode, CatalogScanStatus, DatasetVersion};
 use std::{
     collections::{HashMap, HashSet},
@@ -186,11 +187,10 @@ pub(crate) async fn rescan_datasets_impl(
                 }
             }
         }
-        let revision = scan_state
-            .catalog_scan
-            .status()
-            .catalog_revision
-            .saturating_add(1);
+        let revision = next_durable_revision(scan_state.catalog_scan.status().catalog_revision)
+            .map_err(|error| {
+                CatalogCommandError::new(CatalogCommandErrorKind::Internal, error.to_string())
+            })?;
         let persisted =
             persisted_catalog_snapshot(&datasets, &overlays, &entries, &plate_catalog, &manifests);
         config

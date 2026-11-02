@@ -22,6 +22,7 @@ use super::{
     },
 };
 use crate::scalar_predicates::{CompiledScalarPredicates, RangeOrder, ScalarRange};
+use crate::versioned_document::next_durable_revision;
 
 /// Owns review, gate, and population-export behavior for discovered feature tables.
 ///
@@ -289,7 +290,8 @@ impl ReviewFeatures {
                     .retain(|existing| *existing != id.local_id);
             }
         }
-        next.revision = next.revision.wrapping_add(1);
+        next.revision = next_durable_revision(next.revision)
+            .map_err(|error| super::FeatureMutationError::invalid(error.to_string()))?;
         self.write_review_zarr(root, &key, &next)?;
         Ok(self.label_review_summary(root, name)?)
     }
@@ -702,7 +704,8 @@ impl ReviewFeatures {
                 }
                 normalize_review_overlay(table, next);
                 rebuild_review_bitsets(table, next);
-                next.revision = next.revision.wrapping_add(1);
+                next.revision =
+                    next_durable_revision(next.revision).map_err(|error| error.to_string())?;
                 Ok(())
             },
             |next| self.write_review_zarr(root, name, next),
@@ -1072,7 +1075,8 @@ impl ReviewFeatures {
                 }
                 normalize_review_overlay(table, next);
                 rebuild_review_bitsets(table, next);
-                next.revision = next.revision.wrapping_add(1);
+                next.revision =
+                    next_durable_revision(next.revision).map_err(|error| error.to_string())?;
                 Ok(())
             },
             |next| self.write_review_zarr(root, name, next),

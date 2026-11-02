@@ -19,6 +19,8 @@ use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 use serde::{Deserialize, Serialize};
 
+use crate::versioned_document::next_durable_revision;
+
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -164,7 +166,13 @@ impl DatasetVersionStore {
                 version
             } else {
                 let version = DatasetVersion(inner.persisted.next_version.max(1));
-                inner.persisted.next_version = version.0.saturating_add(1);
+                inner.persisted.next_version = match next_durable_revision(version.0) {
+                    Ok(next) => next,
+                    Err(error) => {
+                        inner.persisted = previous;
+                        return Err(error.to_string());
+                    }
+                };
                 inner.persisted.versions.insert(dataset.to_owned(), version);
                 changed = true;
                 version
@@ -198,7 +206,8 @@ impl DatasetVersionStore {
         }
         let previous = inner.persisted.clone();
         let version = DatasetVersion(inner.persisted.next_version.max(1));
-        inner.persisted.next_version = version.0.saturating_add(1);
+        inner.persisted.next_version =
+            next_durable_revision(version.0).map_err(|error| error.to_string())?;
         inner.persisted.versions.insert(dataset.to_owned(), version);
         if let Err(error) = inner.save() {
             inner.persisted = previous;
@@ -254,5 +263,47 @@ mod tests {
         assert!(b1.0 > a1.0);
         assert!(a2.0 > b1.0);
         assert_eq!(second.version("a").unwrap(), a2);
+    }
+
+    #[test]
+    fn exhausted_version_space_rejects_both_assignment_and_bump() {
+        let store = DatasetVersionStore::open(None).unwrap();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            inner.persisted.next_version = u64::MAX;
+        }
+        let assign_error = store.version("new").unwrap_err();
+        assert!(assign_error.contains("cannot be advanced"));
+        {
+            let inner = store.inner.lock().unwrap();
+            assert_eq!(inner.persisted.next_version, u64::MAX);
+            assert!(!inner.persisted.versions.contains_key("new"));
+        }
+
+        {
+            let mut inner = store.inner.lock().unwrap();
+            inner
+                .persisted
+                .versions
+                .insert("existing".into(), DatasetVersion(7));
+        }
+        let bump_error = store.bump("existing").unwrap_err();
+        assert!(bump_error.contains("cannot be advanced"));
+        assert_eq!(
+            store.inner.lock().unwrap().persisted.versions["existing"],
+            DatasetVersion(7)
+        );
+    }
+
+    #[test]
+    fn batch_assignment_rolls_back_if_later_version_exhausts_the_space() {
+        let store = DatasetVersionStore::open(None).unwrap();
+        store.inner.lock().unwrap().persisted.next_version = u64::MAX - 1;
+
+        let error = store.versions_for(["first", "second"]).unwrap_err();
+        assert!(error.contains("cannot be advanced"));
+        let persisted = &store.inner.lock().unwrap().persisted;
+        assert_eq!(persisted.next_version, u64::MAX - 1);
+        assert!(persisted.versions.is_empty());
     }
 }

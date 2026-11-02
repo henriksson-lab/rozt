@@ -1,16 +1,18 @@
 use std::{collections::HashSet, sync::Arc};
 
 use newvolim_protocol::{
-    AnnotationLayerKind, LandmarkCoordinateSystem, PropertyMutationReceipt, PropertyPatch,
-    PropertyScope, PropertySourceId, properties::ports::PropertySubjectResolver,
+    properties::ports::PropertySubjectResolver, AnnotationLayerKind, LandmarkCoordinateSystem,
+    PropertyMutationReceipt, PropertyPatch, PropertyScope, PropertySourceId,
 };
-use newvolim_scene::authoring::{Annotation, AnnotationPropertySet, containing_parent};
+use newvolim_scene::authoring::{containing_parent, Annotation, AnnotationPropertySet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::versioned_document::next_durable_revision;
+
 use super::model::{
-    AnnotationLayerDescriptor, annotation_layer_schema_version, is_descendant, validate_annotation,
-    validate_landmark,
+    annotation_layer_schema_version, is_descendant, validate_annotation, validate_landmark,
+    AnnotationLayerDescriptor,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -299,10 +301,8 @@ impl AnnotationLayer {
     }
 
     fn advance_property_revision(&mut self) -> Result<(), String> {
-        self.property_revision = self
-            .property_revision
-            .checked_add(1)
-            .ok_or("annotation property revision exhausted")?;
+        self.property_revision =
+            next_durable_revision(self.property_revision).map_err(|error| error.to_string())?;
         Ok(())
     }
 

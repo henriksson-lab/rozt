@@ -16,6 +16,7 @@ use crate::clock::unix_now_ms;
 use crate::dataset_revision::zarr_metadata_revision;
 use crate::jobs::repository::domain::DatasetPublication;
 use crate::server_services::scoped_blocking;
+use crate::versioned_document::next_durable_revision;
 use newvolim_protocol::{CatalogScanMode, CatalogScanStatus};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -345,11 +346,12 @@ pub(crate) async fn publish_catalog_path_transaction(
         manifests.extend(discovered.collection_manifests);
         manifests.sort_unstable();
         manifests.dedup();
-        let revision = task_state
-            .catalog_scan
-            .status()
-            .catalog_revision
-            .saturating_add(1);
+        let revision = next_durable_revision(
+            task_state.catalog_scan.status().catalog_revision,
+        )
+        .map_err(|error| {
+            CatalogCommandError::new(CatalogCommandErrorKind::Internal, error.to_string())
+        })?;
         let persisted =
             persisted_catalog_snapshot(&datasets, &overlays, &entries, &plate_catalog, &manifests);
         task_state

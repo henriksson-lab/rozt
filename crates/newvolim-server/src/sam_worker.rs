@@ -23,6 +23,8 @@ use newvolim_protocol::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::versioned_document::next_durable_revision;
+
 const MAX_PROPAGATIONS: usize = 4;
 const MAX_PROPAGATION_SLICES: usize = 64;
 
@@ -880,7 +882,8 @@ fn correct_video(
                 data.status.revision
             ));
         }
-        data.status.revision = data.status.revision.saturating_add(1);
+        data.status.revision =
+            next_durable_revision(data.status.revision).map_err(|error| error.to_string())?;
         data.status.prompt_revision = correction.prompts.revision;
         data.status.direction = correction.direction;
         data.status.state = SamPropagationState::Propagating;

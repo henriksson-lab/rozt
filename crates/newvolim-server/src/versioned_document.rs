@@ -7,6 +7,35 @@
 
 use std::fmt;
 
+/// A durable compare-and-swap revision has exhausted its finite wire/storage domain.
+///
+/// Reusing zero after wrapping (or repeating `u64::MAX` through saturation) would make an old
+/// mutation witness valid again.  Callers must reject the write instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RevisionExhausted {
+    pub(crate) current: u64,
+}
+
+impl fmt::Display for RevisionExhausted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "durable revision {} cannot be advanced without reusing a prior value",
+            self.current
+        )
+    }
+}
+
+impl std::error::Error for RevisionExhausted {}
+
+/// Advance a persisted/CAS revision without permitting ABA through overflow.
+pub(crate) const fn next_durable_revision(current: u64) -> Result<u64, RevisionExhausted> {
+    match current.checked_add(1) {
+        Some(next) => Ok(next),
+        None => Err(RevisionExhausted { current }),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RevisionConflict<R> {
     pub(crate) expected: R,
@@ -115,5 +144,14 @@ mod tests {
         assert!(witness
             .commit(VersionedDocument::new("r2", "next"))
             .changed());
+    }
+
+    #[test]
+    fn durable_revision_exhaustion_is_explicit_instead_of_reusing_a_value() {
+        assert_eq!(next_durable_revision(0), Ok(1));
+        assert_eq!(
+            next_durable_revision(u64::MAX),
+            Err(RevisionExhausted { current: u64::MAX })
+        );
     }
 }

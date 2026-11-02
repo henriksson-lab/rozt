@@ -186,6 +186,19 @@ impl RustFacts {
         visitor.found
     }
 
+    /// Returns whether a method is invoked on any receiver whose final named field matches.
+    /// This is useful for semantic policy guards spanning multiple owners, such as forbidding
+    /// wrapping arithmetic on every `*.revision` field without depending on local variable names.
+    pub(crate) fn has_method_call_on_field(&self, field: &str, method: &str) -> bool {
+        let mut visitor = FieldMethodCallVisitor {
+            field,
+            method,
+            found: false,
+        };
+        visitor.visit_file(&self.file);
+        visitor.found
+    }
+
     pub(crate) fn references_receiver_path(&self, receiver: &[&str]) -> bool {
         let mut visitor = ReceiverPathVisitor {
             receiver,
@@ -373,6 +386,12 @@ struct ReceiverMethodCallVisitor<'a> {
     found: bool,
 }
 
+struct FieldMethodCallVisitor<'a> {
+    field: &'a str,
+    method: &'a str,
+    found: bool,
+}
+
 struct ReceiverPathVisitor<'a> {
     receiver: &'a [&'a str],
     found: bool,
@@ -401,6 +420,16 @@ impl<'ast> Visit<'ast> for ReceiverMethodCallVisitor<'_> {
                         .zip(self.receiver)
                         .all(|(actual, expected)| actual == expected)
             });
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
+impl<'ast> Visit<'ast> for FieldMethodCallVisitor<'_> {
+    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+        self.found |= node.method == self.method
+            && expression_receiver_path(&node.receiver)
+                .and_then(|path| path.last().cloned())
+                .is_some_and(|field| field == self.field);
         visit::visit_expr_method_call(self, node);
     }
 }
@@ -530,6 +559,61 @@ mod tests {
             "RenderContextAuthority"
         ));
         assert!(facts.has_method_call("capture"));
+    }
+
+    #[test]
+    fn field_method_queries_ignore_owner_variable_names() {
+        let facts = RustFacts::parse(
+            r#"
+            fn update(a: &mut State, b: &mut State) {
+                a.revision = a.revision.wrapping_add(1);
+                b.counter = b.counter.wrapping_add(1);
+            }
+            "#,
+        );
+        assert!(facts.has_method_call_on_field("revision", "wrapping_add"));
+        assert!(!facts.has_method_call_on_field("revision", "saturating_add"));
+        assert!(facts.has_method_call_on_field("counter", "wrapping_add"));
+    }
+
+    #[test]
+    fn durable_revision_owners_cannot_wrap_or_saturate_cas_tokens() {
+        let owners = [
+            include_str!("../crates/newvolim-server/src/versioned_document.rs"),
+            include_str!("../crates/newvolim-server/src/features/store/tracking/mod.rs"),
+            include_str!("../crates/newvolim-server/src/features/review.rs"),
+            include_str!("../crates/newvolim-server/src/features/dense_label_edits.rs"),
+            include_str!("../crates/newvolim-server/src/sam_mask_store.rs"),
+            include_str!("../crates/newvolim-server/src/sam_worker.rs"),
+            include_str!("../crates/newvolim-server/src/annotation_store/layer.rs"),
+            include_str!("../crates/newvolim-server/src/annotation_store/owner.rs"),
+            include_str!("../crates/newvolim-server/src/dataset/metadata/service.rs"),
+            include_str!("../crates/newvolim-server/src/catalog/command_adapter.rs"),
+            include_str!("../crates/newvolim-server/src/catalog/lifecycle/scan.rs"),
+            include_str!("../crates/newvolim-server/src/catalog/lifecycle/publication.rs"),
+            include_str!("../crates/newvolim-server/src/dataset_version_store.rs"),
+            include_str!("../crates/newvolim-server/src/movie_store.rs"),
+            include_str!("../crates/newvolim-server/src/jobs/repository/operations.rs"),
+            include_str!("../crates/newvolim-server/src/views/store.rs"),
+        ];
+        for source in owners {
+            let facts = RustFacts::parse(source);
+            for field in [
+                "revision",
+                "property_revision",
+                "catalog_revision",
+                "next_version",
+            ] {
+                assert!(
+                    !facts.has_method_call_on_field(field, "wrapping_add"),
+                    "durable {field} must reject exhaustion instead of wrapping"
+                );
+                assert!(
+                    !facts.has_method_call_on_field(field, "saturating_add"),
+                    "durable {field} must reject exhaustion instead of repeating u64::MAX"
+                );
+            }
+        }
     }
 
     #[test]

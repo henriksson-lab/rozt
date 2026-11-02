@@ -24,7 +24,7 @@ use crate::features::{
     operations::{decimation_key, decimation_threshold, logical_review_flags, splitmix64},
     review::ReviewFeatures,
 };
-use crate::versioned_document::VersionedDocument;
+use crate::versioned_document::{next_durable_revision, VersionedDocument};
 
 pub(super) mod state;
 
@@ -535,7 +535,7 @@ impl TrackingFeatures {
         if next == original {
             return Ok(());
         }
-        next.revision = next.revision.wrapping_add(1);
+        next.revision = next_durable_revision(next.revision).map_err(|error| error.to_string())?;
         self.write_lineage_annotations(root, name, &next)?;
         self.tracking
             .lineage_annotations
@@ -810,7 +810,7 @@ impl TrackingFeatures {
                 next.divisions.remove(&parent_track_id);
             }
         }
-        next.revision = next.revision.wrapping_add(1);
+        next.revision = next_durable_revision(next.revision).map_err(|error| error.to_string())?;
         let committed = witness.commit(VersionedDocument::new(next.revision, next));
         debug_assert!(committed.changed());
         let next = committed.into_document().document;

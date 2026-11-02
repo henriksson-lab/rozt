@@ -15,6 +15,8 @@ use newvolim_protocol::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::versioned_document::next_durable_revision;
+
 #[derive(Clone, Default)]
 pub struct ViewStore {
     root: Option<Arc<PathBuf>>,
@@ -156,9 +158,11 @@ impl ViewStore {
                 request.expected_revision, current.revision
             )));
         }
+        let revision = next_durable_revision(current.revision)
+            .map_err(|error| BookmarkUpdateError::Invalid(error.to_string()))?;
         let value = Bookmark {
             name,
-            revision: current.revision + 1,
+            revision,
             snapshot: request.snapshot,
             updated_at_ms: now_ms().map_err(BookmarkUpdateError::Invalid)?,
             ..current
@@ -365,8 +369,8 @@ fn remove_if_present(path: &PathBuf) -> Result<(), String> {
 mod tests {
     use super::*;
     use newvolim_protocol::{
-        BookmarkCreate, BookmarkUpdate, MovieCamera, MovieOverlayState, MovieProjection, SceneSnapshot,
-        ViewerSnapshot, WorkspaceView, VIEWER_SNAPSHOT_VERSION,
+        BookmarkCreate, BookmarkUpdate, MovieCamera, MovieOverlayState, MovieProjection,
+        SceneSnapshot, ViewerSnapshot, WorkspaceView, VIEWER_SNAPSHOT_VERSION,
     };
 
     fn snapshot() -> ViewerSnapshot {

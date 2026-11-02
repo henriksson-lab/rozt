@@ -12,7 +12,7 @@ use newvolim_protocol::{
     RoiSaveReport, RoiTableSummary,
 };
 
-use crate::session_store::SessionStore;
+use crate::{session_store::SessionStore, versioned_document::next_durable_revision};
 
 use super::{
     anndata,
@@ -135,7 +135,8 @@ impl AnnotationStore {
     ) -> Result<T, String> {
         let result = self.with_dataset(dataset, root, |state| {
             let result = action(state)?;
-            state.revision = state.revision.wrapping_add(1);
+            state.revision =
+                next_durable_revision(state.revision).map_err(|error| error.to_string())?;
             Ok(result)
         })?;
         if let Ok(mut bindings) = self.bindings.lock() {
@@ -317,7 +318,8 @@ impl AnnotationStore {
             let receipt = next.patch_properties(expected_revision, patch)?;
             if receipt.changed {
                 state.layers[index] = next;
-                state.revision = state.revision.wrapping_add(1);
+                state.revision =
+                    next_durable_revision(state.revision).map_err(|error| error.to_string())?;
             }
             Ok(Ok(receipt))
         })
@@ -530,10 +532,8 @@ impl AnnotationStore {
             validate_annotation(item)?;
         }
         self.edit(dataset, root, id, |layer| {
-            let replacement_revision = layer
-                .property_revision
-                .checked_add(1)
-                .ok_or("annotation property revision exhausted")?;
+            let replacement_revision = next_durable_revision(layer.property_revision)
+                .map_err(|error| error.to_string())?;
             let mut next = AnnotationLayer::new(id, layer.name.clone(), parsed.annotations);
             next.dirty = true;
             next.visible = layer.visible;

@@ -22,6 +22,7 @@ use crate::{
         service::{CatalogAccessError, CatalogAccessErrorKind, CatalogQuery, CatalogSnapshotStore},
     },
     session_store::SessionStore,
+    versioned_document::next_durable_revision,
 };
 
 use super::{
@@ -386,7 +387,9 @@ impl DatasetMetadataService {
         if !changed {
             return Ok(current.revision);
         }
-        next.revision = current.revision.saturating_add(1);
+        let next_revision = next_durable_revision(current.revision)
+            .map_err(|error| DatasetMetadataError::internal(error.to_string()))?;
+        next.revision = next_revision;
         persist_catalog_generation_to_index(&self.registry_config.catalog_index, &next)
             .map_err(DatasetMetadataError::internal)?;
         *self
@@ -395,9 +398,9 @@ impl DatasetMetadataService {
             .map_err(|_| DatasetMetadataError::internal("catalog snapshot lock failed"))? =
             std::sync::Arc::new(next);
         if let Ok(mut status) = self.catalog_scan.status.write() {
-            status.catalog_revision = current.revision.saturating_add(1);
+            status.catalog_revision = next_revision;
         }
-        Ok(current.revision.saturating_add(1))
+        Ok(next_revision)
     }
 }
 

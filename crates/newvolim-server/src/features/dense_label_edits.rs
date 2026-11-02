@@ -11,6 +11,7 @@ use newvolim_protocol::OrthogonalPlane;
 use serde::{Deserialize, Serialize};
 
 use super::model::LabelLayer;
+use crate::versioned_document::next_durable_revision;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 struct Voxel {
@@ -173,7 +174,7 @@ impl DenseLabelEdits {
                     .cloned()
                     .ok_or("there is no dense label edit to undo")?
             };
-            let revision = expected + 1;
+            let revision = next_durable_revision(expected).map_err(|error| error.to_string())?;
             for change in &transaction.changes {
                 let wanted = if redo { change.after } else { change.before };
                 match wanted {
@@ -242,7 +243,8 @@ impl DenseLabelEdits {
                     loaded.disk.revision
                 ));
             }
-            let edit_revision = expected + 1;
+            let edit_revision =
+                next_durable_revision(expected).map_err(|error| error.to_string())?;
             let mut changes = Vec::new();
             for &(t, xyz, base, id) in edits {
                 let voxel = Voxel {

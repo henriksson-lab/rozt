@@ -15,6 +15,8 @@ use newvolim_protocol::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::versioned_document::next_durable_revision;
+
 #[derive(Clone, Default)]
 pub struct MovieStore {
     root: Option<Arc<PathBuf>>,
@@ -182,7 +184,8 @@ impl MovieStore {
         project.scene_keyframes = request.scene_keyframes;
         project.tracks = request.tracks;
         project.default_render = request.default_render;
-        project.revision = project.revision.saturating_add(1);
+        project.revision = next_durable_revision(project.revision)
+            .map_err(|error| MovieUpdateError::Invalid(error.to_string()))?;
         project.updated_at_ms = now_ms().map_err(MovieUpdateError::Invalid)?;
         project
             .validate()

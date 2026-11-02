@@ -24,6 +24,8 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::atomic::Ordering,
 };
+
+use crate::versioned_document::next_durable_revision;
 use uuid::Uuid;
 
 impl JobRepository {
@@ -120,7 +122,8 @@ impl JobRepository {
             draft.output = Some(output);
         }
         draft.compatibility = compatibility;
-        draft.revision = draft.revision.saturating_add(1);
+        draft.revision =
+            next_durable_revision(draft.revision).map_err(|error| error.to_string())?;
         self.write_launch_draft(owner, &draft)?;
         Ok(draft)
     }
@@ -156,7 +159,8 @@ impl JobRepository {
             ));
         }
         draft.submitted_batch_id = Some(batch_id);
-        draft.revision = draft.revision.saturating_add(1);
+        draft.revision =
+            next_durable_revision(draft.revision).map_err(|error| error.to_string())?;
         self.write_launch_draft(owner, &draft)
     }
 

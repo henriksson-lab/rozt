@@ -26,6 +26,7 @@ use crate::{
     jobs::repository::domain::DatasetPublication,
     plates::detail::plate_detail,
     server_services::scoped_blocking,
+    versioned_document::next_durable_revision,
 };
 
 #[derive(Clone)]
@@ -127,12 +128,14 @@ impl CatalogCommandPort for CatalogCommandAdapter {
                 );
                 let mut next = (*current).clone();
                 next.entries = entries;
-                next.revision = current.revision.saturating_add(1);
+                let next_revision = next_durable_revision(current.revision)
+                    .map_err(|error| internal(error.to_string()))?;
+                next.revision = next_revision;
                 persist_catalog_generation(&context, &next)
                     .map_err(|message| internal(format!("persist metadata catalog: {message}")))?;
                 context.install(next)?;
                 if let Ok(mut status) = context.catalog_scan.status.write() {
-                    status.catalog_revision = current.revision.saturating_add(1);
+                    status.catalog_revision = next_revision;
                 }
                 Ok(())
             })
@@ -260,13 +263,15 @@ impl CatalogCommandPort for CatalogCommandAdapter {
                 };
                 let mut next = (*current).clone();
                 next.collections = catalog;
-                next.revision = current.revision.saturating_add(1);
+                let next_revision = next_durable_revision(current.revision)
+                    .map_err(|error| invalid(error.to_string()))?;
+                next.revision = next_revision;
                 persist_catalog_generation(&context, &next).map_err(invalid)?;
                 context
                     .install(next)
                     .map_err(|error| invalid(error.into_message()))?;
                 if let Ok(mut status) = context.catalog_scan.status.write() {
-                    status.catalog_revision = current.revision.saturating_add(1);
+                    status.catalog_revision = next_revision;
                 }
                 Ok(Some(manifest))
             })
