@@ -11,7 +11,7 @@ use crate::render::encoding::RenderedFrame;
 pub(crate) use crate::render::socket_state::socket_completion_is_current;
 use crate::{
     app_state::AppState,
-    dataset::image_group::{apply_channel_edit, apply_layer_visibility},
+    dataset::image_group::routes::{apply_channel_edit, apply_layer_visibility},
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
     render::{
         context::current_view_scope,

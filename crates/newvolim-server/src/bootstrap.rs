@@ -54,7 +54,7 @@ use crate::{
             mutate_dataset_object_review_from_gate, restore_dataset_segmentation,
             trash_dataset_segmentation,
         },
-        image_group::{
+        image_group::routes::{
             add_dataset_layer, dataset_image_group, dataset_instance_overlays,
             dataset_object_markers, move_dataset_layer, remove_dataset_layer,
             restore_image_comparison, set_dataset_channel, set_dataset_image_display_state,
@@ -73,7 +73,7 @@ use crate::{
             mutate_dataset_object_review, paint_dataset_label, redo_dataset_segment_map,
             split_dataset_segment, undo_dataset_segment_map,
         },
-        scene::{
+        scene::routes::{
             browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
             dataset_settings, retire_source_stream, set_dataset_settings,
         },

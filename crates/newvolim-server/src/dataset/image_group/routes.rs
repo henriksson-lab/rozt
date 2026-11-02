@@ -1,21 +1,21 @@
 use crate::app_state::AppState;
-use crate::features::store::FeatureStore;
+use crate::dataset::image_group::application::restore_comparison;
+use crate::dataset::image_group::overlays::placed_instance_overlays;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::image_group;
 use crate::server_services::scoped_blocking;
-use crate::{dataset_identity, image_group, movie_job};
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderValue, StatusCode},
     Json,
 };
 use newvolim_api_contracts::endpoints;
-use newvolim_portable::session::{LayerChannelSummary, LocalSession};
+use newvolim_portable::session::LayerChannelSummary;
 use newvolim_protocol::{
     ChannelEdit, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
     ImageInstanceTransformEdit, LayerVisibility,
 };
-use newvolim_residency::points::MarkerSet;
-use std::{collections::HashMap, path::PathBuf, time::Instant};
+use std::{collections::HashMap, time::Instant};
 
 /// Siblings share a container, not necessarily a field of view. Offer explicit selection;
 /// never automatically overlay equal-shaped images from different sites.
@@ -183,98 +183,8 @@ pub(crate) async fn restore_image_comparison(
         sources.insert(image.dataset_id.clone(), source);
     }
     let sessions = state.sessions.clone();
-    let layers = scoped_blocking(move || -> Result<Vec<LayerChannelSummary>, String> {
-        let session_key = sessions.stable_session_key(&root)?;
-        let mut prepared = sessions.session_for(&dataset, &root)?;
-        for image in prepared
-            .layer_channels()
-            .into_iter()
-            .filter(|l| l.layer_id != 0)
-        {
-            prepared
-                .remove_image_layer(newvolim_scene::LayerId(image.layer_id))
-                .map_err(|e| e.to_string())?;
-        }
-        for image in &snapshot.image_instances {
-            let id = if image.instance_id == "primary" {
-                newvolim_scene::LayerId(0)
-            } else {
-                let source_root = &sources[&image.dataset_id];
-                let stable_source = dataset_identity::stable_dataset_id(source_root)?;
-                let publication = sessions
-                    .dataset_versions
-                    .version(stable_source.as_str())?
-                    .try_into()
-                    .map_err(|message: &'static str| message.to_owned())?;
-                prepared
-                    .add_portable_image_layer_instance_with_publication(
-                        source_root,
-                        stable_source.into(),
-                        publication,
-                        image.source_revision.clone(),
-                        image.instance_id.clone(),
-                    )
-                    .map_err(|e| e.to_string())?
-            };
-            let source = prepared
-                .layer_channels()
-                .into_iter()
-                .find(|l| l.layer_id == id.0)
-                .ok_or("restored source is absent")?;
-            let pose = image.placement_for_source_origin(source.source_transform.translation)?;
-            if id.0 == 0 && pose.rotation_xyzw != [0., 0., 0., 1.] {
-                return Err("primary reference rotation is unsupported".into());
-            }
-            prepared
-                .set_image_layer_placement(id, pose)
-                .map_err(|e| e.to_string())?;
-            prepared
-                .set_layer_visible(id, image.visible)
-                .map_err(|e| e.to_string())?;
-        }
-        for (target, image) in snapshot.image_instances.iter().enumerate() {
-            let mut attempts = 0;
-            loop {
-                attempts += 1;
-                if attempts > 16 {
-                    return Err("could not restore image composite order".into());
-                }
-                let layers = prepared.layer_channels();
-                let current = layers
-                    .iter()
-                    .position(|l| l.instance_id == image.instance_id)
-                    .ok_or("restored instance is absent")?;
-                if current == target {
-                    break;
-                }
-                prepared
-                    .move_image_layer(
-                        newvolim_scene::LayerId(layers[current].layer_id),
-                        if current > target { -1 } else { 1 },
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        movie_job::apply_scene(&mut prepared, &snapshot.scene)?;
-        // Source visibility is canonical in the saved instance list, rather than inferred by position.
-        for image in &snapshot.image_instances {
-            let id = prepared
-                .layer_channels()
-                .into_iter()
-                .find(|l| l.instance_id == image.instance_id)
-                .ok_or("restored image missing")?
-                .layer_id;
-            prepared
-                .set_layer_visible(newvolim_scene::LayerId(id), image.visible)
-                .map_err(|e| e.to_string())?;
-        }
-        let result = prepared.layer_channels();
-        sessions
-            .sessions
-            .lock()
-            .map_err(|_| "session store lock failed")?
-            .insert(session_key, prepared);
-        Ok(result)
+    let layers = scoped_blocking(move || {
+        restore_comparison(&sessions, &dataset, &root, &snapshot, &sources)
     })
     .await
     .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -403,66 +313,6 @@ pub(crate) async fn apply_layer_visibility(
 
 /// Upper bound on markers one request may ask for.
 const MAX_3D_OBJECT_BUDGET: usize = 2_000_000;
-
-/// The 3D detection markers of the requested overlays as a binary `MarkerSet`
-/// (`newvolim_residency::points`): Palace-local physical positions, radii and colours,
-/// deterministically decimated to `budget`. The browser splats them itself after its volume
-/// pass; server frames do the same internally.
-
-/// Keep source feature arrays/objects native. Only transient display geometry is transformed.
-pub(crate) fn placed_instance_overlays(
-    session: &LocalSession,
-    features: &FeatureStore,
-    roots: &HashMap<String, PathBuf>,
-    requests: &[newvolim_protocol::ImageInstanceOverlays],
-) -> Result<MarkerSet, String> {
-    if requests.len() > 4 {
-        return Err("at most four image overlay recipes per frame".into());
-    }
-    if requests.iter().map(|r| r.labels.len()).sum::<usize>() > 4 {
-        return Err("at most four categorical label previews per comparison".into());
-    }
-    let layers = session.layer_channels();
-    let reference = layers
-        .iter()
-        .find(|l| l.layer_id == 0)
-        .ok_or("reference image is absent")?;
-    let mut display = MarkerSet::default();
-    for request in requests {
-        let image = layers
-            .iter()
-            .find(|l| l.instance_id == request.instance_id)
-            .ok_or("overlay image instance is absent")?;
-        if image.source_revision != request.source_revision {
-            return Err("overlay source revision changed".into());
-        }
-        if !image.visible {
-            continue;
-        }
-        if request.objects.len() > 16 || request.labels.len() > 4 {
-            return Err("image overlay recipe exceeds the display budget".into());
-        }
-        let image_root = PathBuf::from(&image.source_path);
-        let root = roots.get(&image.dataset_id).unwrap_or(&image_root);
-        let native = features.scene_markers(
-            root,
-            &request.objects,
-            &request.labels,
-            image.source_transform.scale,
-            newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET / requests.len().max(1),
-        )?;
-        let shift = |t| newvolim_protocol::RigidPlacement::new([0., 0., 0., 1.], t);
-        let placement = shift(image.source_transform.translation)?
-            .then(request.placement)?
-            .then(shift(reference.source_transform.translation.map(|x| -x))?)?;
-        let placed = native.placed_by(placement)?;
-        display.layers.extend(placed.layers);
-        display.points.extend(placed.points);
-        display.segments.extend(placed.segments);
-        display.masks.extend(placed.masks);
-    }
-    Ok(display)
-}
 
 pub(crate) async fn dataset_instance_overlays(
     State(state): State<AppState>,

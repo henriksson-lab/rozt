@@ -1,7 +1,9 @@
 use crate::app_state::AppState;
 use crate::dataset::imaging::apply_tile_recipe;
+use crate::dataset::scene::application::{
+    apply_volume_overrides, scene_plan_request, validate_plan_authorities,
+};
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::render::validation::validate_render_extent;
 use crate::scene_projection::scene_settings;
 use crate::server_services::scoped_blocking;
 use axum::{
@@ -12,12 +14,11 @@ use axum::{
 use newvolim_api_contracts::endpoints;
 use newvolim_portable::{
     render_budget::is_unrenderable,
-    routes::{demand_scene_plan_only, source_chunk_plan_only, NativePortableDrawRequest},
-    session::LocalSession,
+    routes::{demand_scene_plan_only, source_chunk_plan_only},
 };
 use newvolim_protocol::{
-    encode_source_chunks_binary, RenderView, SceneChunksRequest, ScenePlanParameters,
-    ScenePlanRequest, SceneSettings, SourceChunkScalar, SourcePlaneChunksRequest,
+    encode_source_chunks_binary, SceneChunksRequest, ScenePlanRequest, SceneSettings,
+    SourceChunkScalar, SourcePlaneChunksRequest,
 };
 use std::time::Instant;
 
@@ -58,30 +59,6 @@ pub(crate) async fn set_dataset_settings(
         .map_err(Into::into)
 }
 
-fn validate_plan_authorities(
-    session: &LocalSession,
-    expected: &[newvolim_protocol::LayerSourceAuthority],
-) -> Result<(), String> {
-    let actual = session
-        .layer_channels()
-        .into_iter()
-        .filter(|layer| layer.visible)
-        .map(|layer| {
-            Ok(newvolim_protocol::LayerSourceAuthority {
-                layer_id: layer.layer_id,
-                source: session
-                    .source_identity(newvolim_scene::LayerId(layer.layer_id), session.timepoint())
-                    .map_err(|error| error.to_string())?,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if actual == expected {
-        Ok(())
-    } else {
-        Err("scene layer authority changed; refresh the dataset before planning".into())
-    }
-}
-
 /// Client residency, step one: the plan for a camera — layers, channels, tags, owners,
 /// transfers, step, the levels chosen (or those given as `levels=a,b`) — without pages or rays.
 pub(crate) async fn browser_scene_plan(
@@ -93,7 +70,8 @@ pub(crate) async fn browser_scene_plan(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let request_hash = body.request_hash;
     let query = body.parameters;
-    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
+    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&dataset)?;
     let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
@@ -112,8 +90,7 @@ pub(crate) async fn browser_scene_plan(
                 .map_err(|error| error.to_string())?;
         }
         apply_tile_recipe(&mut session, query.recipe.as_ref())?;
-        exclude_volume_channels(&mut session, &excluded_channels)?;
-        set_volume_isosurfaces(&mut session, &isosurfaces)?;
+        apply_volume_overrides(&mut session, &excluded_channels, &isosurfaces)?;
         validate_plan_authorities(&session, &expected_authorities)?;
         demand_scene_plan_only(&session, request, levels.as_deref())
     })
@@ -137,7 +114,8 @@ pub(crate) async fn browser_source_plan(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let request_hash = body.request_hash;
     let query = body.parameters;
-    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
+    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let levels = levels.ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -162,8 +140,7 @@ pub(crate) async fn browser_source_plan(
                 .map_err(|error| error.to_string())?;
         }
         apply_tile_recipe(&mut session, query.recipe.as_ref())?;
-        exclude_volume_channels(&mut session, &excluded_channels)?;
-        set_volume_isosurfaces(&mut session, &isosurfaces)?;
+        apply_volume_overrides(&mut session, &excluded_channels, &isosurfaces)?;
         validate_plan_authorities(&session, &expected_authorities)?;
         source_chunk_plan_only(&session, request, &levels)
     })
@@ -331,148 +308,6 @@ fn scene_error_status(message: &str) -> StatusCode {
     } else {
         StatusCode::BAD_REQUEST
     }
-}
-
-fn scene_plan_request(
-    query: &ScenePlanParameters,
-) -> Result<
-    (
-        NativePortableDrawRequest,
-        Option<Vec<u32>>,
-        Vec<(u64, usize)>,
-        Vec<(u64, usize, f32)>,
-    ),
-    (StatusCode, String),
-> {
-    validate_render_extent(query.width, query.height, RenderView::Volume)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let levels = query.levels.clone();
-    let excluded_channels = query
-        .excluded_channels
-        .as_ref()
-        .cloned()
-        .unwrap_or_default();
-    let isosurfaces = query.isosurfaces.as_ref().cloned().unwrap_or_default();
-    if excluded_channels.len() > 1_024 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "excludedChannels has more than 1024 entries".to_owned(),
-        ));
-    }
-    if isosurfaces.len() > 1_024 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "isosurfaces has more than 1024 entries".to_owned(),
-        ));
-    }
-    if isosurfaces.iter().any(|(_, _, value)| !value.is_finite()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "isosurface values must be finite".to_owned(),
-        ));
-    }
-    Ok((
-        NativePortableDrawRequest {
-            origin_xyz: [0; 3],
-            extent_xyz: [1; 3],
-            width: query.width,
-            height: query.height,
-            orbit_x: query.orbit_x,
-            orbit_y: query.orbit_y,
-            zoom: query.zoom,
-            orientation: query.orientation,
-            focus_xyz: query.focus_xyz,
-        },
-        levels,
-        excluded_channels,
-        isosurfaces,
-    ))
-}
-
-/// Apply a volume-only channel mask to a per-request session clone. Its scene is independent;
-/// decoded chunks and packed pages remain shared with the dataset session.
-fn exclude_volume_channels(
-    session: &mut LocalSession,
-    excluded: &[(u64, usize)],
-) -> Result<(), String> {
-    for &(layer_id, source_index) in excluded {
-        let layers = session.layer_channels();
-        let layer = layers
-            .iter()
-            .find(|layer| layer.layer_id == layer_id)
-            .ok_or_else(|| format!("volume exclusion refers to absent layer {layer_id}"))?;
-        let (channel_index, channel) = layer
-            .channels
-            .iter()
-            .enumerate()
-            .find(|(_, channel)| channel.source_index == source_index)
-            .ok_or_else(|| {
-                format!(
-                    "volume exclusion refers to absent channel {source_index} in layer {layer_id}"
-                )
-            })?;
-        session
-            .set_channel_state(
-                newvolim_scene::LayerId(layer_id),
-                channel_index,
-                newvolim_scene::ChannelState {
-                    enabled: false,
-                    color_srgb: channel.color_srgb,
-                    window: newvolim_scene::ChannelWindow::new(
-                        channel.window_start,
-                        channel.window_end,
-                    )
-                    .map_err(|error| format!("excluded channel window: {error:?}"))?,
-                    opacity: channel.opacity,
-                    inverted: channel.inverted,
-                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
-                    isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
-fn set_volume_isosurfaces(
-    session: &mut LocalSession,
-    isosurfaces: &[(u64, usize, f32)],
-) -> Result<(), String> {
-    for &(layer_id, source_index, isovalue) in isosurfaces {
-        let layers = session.layer_channels();
-        let layer = layers
-            .iter()
-            .find(|layer| layer.layer_id == layer_id)
-            .ok_or_else(|| format!("isosurface refers to absent layer {layer_id}"))?;
-        let (channel_index, channel) = layer
-            .channels
-            .iter()
-            .enumerate()
-            .find(|(_, channel)| channel.source_index == source_index)
-            .ok_or_else(|| {
-                format!("isosurface refers to absent channel {source_index} in layer {layer_id}")
-            })?;
-        session
-            .set_channel_state(
-                newvolim_scene::LayerId(layer_id),
-                channel_index,
-                newvolim_scene::ChannelState {
-                    enabled: channel.enabled,
-                    color_srgb: channel.color_srgb,
-                    window: newvolim_scene::ChannelWindow::new(
-                        channel.window_start,
-                        channel.window_end,
-                    )
-                    .map_err(|error| format!("isosurface channel window: {error:?}"))?,
-                    opacity: channel.opacity,
-                    inverted: channel.inverted,
-                    volume_mode: newvolim_scene::ChannelVolumeMode::Isosurface,
-                    isosurface_value: isovalue,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
