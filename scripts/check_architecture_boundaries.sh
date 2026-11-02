@@ -832,4 +832,12 @@ if rg -n 'use[[:space:]]+super::RoiRow|^(pub\([^)]*\)[[:space:]]+)?type[[:space:
     status=1
 fi
 
+# Publication orchestration is parameterized by its narrow durable port. Importing the concrete
+# store or dereferencing a wrapper to it would silently restore the publication/store SCC.
+if rg -n '\bJobStore\b|impl[[:space:]]+Deref|use[[:space:]].*store::store::JobStore' \
+    crates/newvolim-server/src/jobs/store/publication.rs >/dev/null; then
+    echo 'publication orchestration must depend on PublicationPort, not concrete JobStore' >&2
+    status=1
+fi
+
 exit "$status"

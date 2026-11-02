@@ -92,7 +92,7 @@ mod recovery_port;
 use recovery_port::RecoveryPort;
 
 mod publication_coordinator;
-use super::publication::{JobPublication, JobPublicationCoordinator};
+use super::publication::{JobPublication, PublicationPort};
 use publication_coordinator::JobOutputPublication;
 
 mod execution;
@@ -101,6 +101,77 @@ use execution::JobExecution;
 mod repository;
 mod repository_owner;
 use repository_owner::JobRepository;
+
+/// Stable public handle exposing only catalog-publication commands.
+#[derive(Clone)]
+pub struct JobPublicationCoordinator {
+    store: JobStore,
+}
+
+impl JobPublicationCoordinator {
+    fn new(store: JobStore) -> Self {
+        Self { store }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<DatasetPublication> {
+        self.store.subscribe_publications()
+    }
+
+    pub fn pending(&self) -> Vec<DatasetPublication> {
+        self.store.pending_publications()
+    }
+
+    pub fn acknowledge(&self, publication_id: &str) -> Result<(), String> {
+        self.store.acknowledge_publication(publication_id)
+    }
+}
+
+impl PublicationPort for JobStore {
+    fn root(&self) -> &Path {
+        self.repository.root()
+    }
+
+    fn job_ids(&self) -> Result<Vec<String>, String> {
+        Ok(self.repository.lock()?.keys().cloned().collect())
+    }
+
+    fn job_summary(&self, id: &str) -> Result<JobSummary, String> {
+        self.repository
+            .lock()?
+            .get(id)
+            .map(|job| job.summary.clone())
+            .ok_or_else(|| "publication job disappeared".to_owned())
+    }
+
+    fn commit_publication_summary<R>(
+        &self,
+        id: &str,
+        phase: &str,
+        message: &str,
+        mutate: impl FnOnce(&mut JobSummary) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.repository
+            .commit_summary_change(id, Some(phase), Some(message), None, |_, next| {
+                mutate(next)
+            })
+    }
+
+    fn complete_failed_attempt(&self, id: &str, message: String) -> Result<(), String> {
+        JobCleanup::complete_failed_attempt(self, id, message)
+    }
+
+    fn release_output_reservation(&self, id: &str) -> Result<(), String> {
+        JobOutputPublication::new(self).release_output_reservation(id)
+    }
+
+    fn notify(&self) {
+        self.repository.notify()
+    }
+
+    fn publication_sender(&self) -> &broadcast::Sender<DatasetPublication> {
+        &self.publications
+    }
+}
 
 impl CleanupPort for JobStore {
     fn root(&self) -> &Path {
@@ -176,7 +247,7 @@ impl CleanupPort for JobStore {
         id: &str,
         output: &ResolvedSeparateOutput,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).persist_publication_intent(id, output)
+        JobPublication::persist_publication_intent(self, id, output)
     }
 
     fn mark_publication_installed(
@@ -184,7 +255,7 @@ impl CleanupPort for JobStore {
         id: &str,
         publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).mark_publication_installed(id, publication)
+        JobPublication::mark_publication_installed(self, id, publication)
     }
 
     fn mark_publication_ready(
@@ -192,11 +263,11 @@ impl CleanupPort for JobStore {
         id: &str,
         publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).mark_publication_ready(id, publication)
+        JobPublication::mark_publication_ready(self, id, publication)
     }
 
     fn notify_publication(&self, publication: DatasetPublication) {
-        JobPublication::new(self).notify_publication(publication)
+        JobPublication::notify_publication(self, publication)
     }
 
     fn output_root_for(&self, output: &ResolvedSeparateOutput) -> Result<&JobOutputRoot, String> {
@@ -289,7 +360,7 @@ impl RecoveryPort for JobStore {
         id: &str,
         publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).mark_publication_installed(id, publication)
+        JobPublication::mark_publication_installed(self, id, publication)
     }
 
     fn mark_publication_ready(
@@ -297,11 +368,11 @@ impl RecoveryPort for JobStore {
         id: &str,
         publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).mark_publication_ready(id, publication)
+        JobPublication::mark_publication_ready(self, id, publication)
     }
 
     fn finalize_acknowledged_publication(&self, id: &str) -> Result<(), String> {
-        JobPublication::new(self).finalize_acknowledged_publication(id)
+        JobPublication::finalize_acknowledged_publication(self, id)
     }
 
     fn cancel(&self, id: &str) -> Result<JobSummary, String> {
@@ -1404,15 +1475,15 @@ impl JobStore {
     pub(in crate::jobs::store) fn subscribe_publications(
         &self,
     ) -> broadcast::Receiver<DatasetPublication> {
-        JobPublication::new(self).subscribe_publications()
+        JobPublication::subscribe_publications(self)
     }
 
     pub(in crate::jobs::store) fn pending_publications(&self) -> Vec<DatasetPublication> {
-        JobPublication::new(self).pending_publications()
+        JobPublication::pending_publications(self)
     }
 
     pub(in crate::jobs::store) fn acknowledge_publication(&self, id: &str) -> Result<(), String> {
-        JobPublication::new(self).acknowledge_publication(id)
+        JobPublication::acknowledge_publication(self, id)
     }
 
     pub(super) fn persist_publication_intent(
@@ -1420,7 +1491,7 @@ impl JobStore {
         id: &str,
         output: &ResolvedSeparateOutput,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).persist_publication_intent(id, output)
+        JobPublication::persist_publication_intent(self, id, output)
     }
 
     pub(super) fn mark_publication_installed(
@@ -1428,7 +1499,7 @@ impl JobStore {
         id: &str,
         publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).mark_publication_installed(id, publication)
+        JobPublication::mark_publication_installed(self, id, publication)
     }
 
     pub(super) fn mark_publication_ready(
@@ -1436,11 +1507,11 @@ impl JobStore {
         id: &str,
         publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
-        JobPublication::new(self).mark_publication_ready(id, publication)
+        JobPublication::mark_publication_ready(self, id, publication)
     }
 
     pub(super) fn notify_publication(&self, publication: DatasetPublication) {
-        JobPublication::new(self).notify_publication(publication)
+        JobPublication::notify_publication(self, publication)
     }
 
     pub(in crate::jobs::store) fn resolve_separate_output(
