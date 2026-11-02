@@ -1,6 +1,22 @@
 # Physical module reorganization plan
 
-Status: proposed after the parallel organization audit of 2026-11-02.
+Status: active. Tooling and server-root prerequisites were completed on 2026-11-02; namespace and
+ownership migration is in progress under the goal created for this plan.
+
+Progress checkpoints:
+
+- [x] Commit the reviewed plan.
+- [x] Add and release-test workspace-wide, explainable `struct-impl-scatter-stats`.
+- [x] Add and release-test transactional `relocate-module-tree` with rollback.
+- [x] Harden relocation preflight against depth-sensitive `super::` paths and visibility.
+- [x] Record the complete Session implementation ownership inventory.
+- [x] Replace the server crate-root `include!("main.rs")` with an ordinary `lib.rs`.
+- [x] Complete the first production semantic relocation (`sam_routes` to `sam/routes`).
+- [ ] Finish server application/storage separation and namespace relocation.
+- [ ] Finish the Session ownership overhaul and capability adapters.
+- [ ] Normalize portable, protocol, residency, I/O, UI, app, and tool layouts.
+- [ ] Remove forwarding facades and dependency bags.
+- [ ] Pass the final release matrices and three clean parallel audits.
 
 This plan follows the modular-capability refactor. That work improved correctness, typed
 capability dispatch, feature gating, recovery, and ownership boundaries, but it deliberately did
@@ -310,6 +326,60 @@ Also add or retain reports for:
 - internal facade/re-export chains;
 - forbidden dependency directions.
 - workspace-wide type/impl scattering and canonical-owner violations.
+
+### 3.1 Mechanically extracting field groups
+
+Add an `extract-field-group` workflow for large composition structs whose fields already fall into
+cohesive ownership/lifecycle groups. This is particularly useful for `Session`, `AppState`, and
+store coordinators: it can make an ownership boundary real before or alongside moving behavior.
+
+The reviewed input selects a parent struct, destination owner/type, new parent field name, and an
+explicit set of fields. The transaction should:
+
+- create the sub-struct with the selected fields and their relevant visibility/attributes;
+- replace the selected parent fields with one field of the new type;
+- rewrite resolved field access (`self.field`, typed variables, projections), constructors,
+  shorthand initializers, destructuring patterns, and tests;
+- preserve evaluation order and report every rewritten construction/access;
+- optionally move selected inherent methods in a second reviewed phase when they depend only on
+  the extracted field group, rewriting calls from `owner.method()` to `owner.group.method()`;
+- hash-guard, format, release-verify, and atomically roll back the whole rewrite.
+
+This cannot be one-size-fits-all. Refuse rather than infer when selected fields participate in
+macro token trees, generated code, `offset_of`/layout assumptions, pinning/self-reference, public
+struct literals outside the controlled workspace, or ambiguous same-named fields. Serialization
+is an explicit boundary: extracting fields changes ordinary Serde shape, so serializable/persisted
+parents must either use a reviewed `#[serde(flatten)]` policy with parity tests or be refused.
+Derive/default behavior and field visibility must be explicit in the manifest. Compiler
+verification remains authoritative for changed borrowing behavior.
+
+Use this command only after the human/LLM ownership decision. It mechanizes a selected boundary;
+it does not decide which fields belong together. For ROZT, rank candidate Session groups from the
+inventory (request authority/resources, rendering, annotations, measurements, jobs, navigation),
+then extract only groups with coherent lifetime and independent test value.
+
+Follow field extraction with two separate mechanical transformations:
+
+1. **`move-methods-to-field-owner`** moves reviewed parent methods onto the extracted sub-struct.
+   Accesses to extracted fields become direct `self.field` accesses. Remaining parent dependencies
+   become an explicit second argument. The preferred argument is a generated narrow context or
+   projection containing only the required sibling capabilities; passing `&Parent` or
+   `&mut Parent` is an allowed transitional mode, not the desired final architecture. Call sites
+   become `parent.group.method(context, ...)`. The tool must report potential split-borrow
+   conflicts and rely on release compilation; for mutable cases it may generate a reviewed parent
+   delegator which destructures disjoint fields before calling the new owner. It must never create
+   a stored backreference or self-referential parent/sub-struct cycle.
+2. **`remove-unused-parameters`** removes parameters made obsolete by that migration and rewrites
+   every resolved call site. Refuse trait/extern/ABI methods, public or function-pointer surfaces
+   with unknown callers, macro-token calls, ambiguous resolution, and cfg profiles not included in
+   verification. Dropped argument expressions must not silently lose side effects or change
+   evaluation order: accept proven pure expressions, otherwise preserve reviewed evaluation with
+   temporaries in original order or refuse. Support deterministic dry-run/JSON output so several
+   cleanup candidates can be applied as one release-verified transaction.
+
+Keep the parent forwarding method only when it is a deliberate public/application command. An
+internal delegator that exists solely for migration is tracked debt and must be removed once call
+sites use the field owner directly.
 
 ## 4. Safe mechanical work that may proceed in parallel
 

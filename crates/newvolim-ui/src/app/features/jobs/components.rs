@@ -14,7 +14,7 @@ use crate::app::core::job_support::{
     dataset_ids_from_inputs, format_job_timestamp, job_state_name,
 };
 use crate::app::services::http_client::{get_route, js_error, post_route, put_route_binary};
-use crate::app::services::session::Session;
+use crate::app::application::session::Session;
 use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
 use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{

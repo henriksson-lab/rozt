@@ -3,12 +3,12 @@ use super::{
     annotation_roi_tables, annotation_store, append_upload, approve_job_review, auth_gate,
     auth_guest_login, auth_login, auth_logout, auth_policy, auth_session, auth_store,
     browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
-    cancel_job, cancel_job_batch, catalog_routes, catalog_scan_status, catalog_service,
-    clear_completed_jobs, clear_job, clear_physical_objects, clear_sam_work_area,
-    compatible_job_definitions, complete_upload, create_annotation_layer,
-    create_annotation_snapshot, create_bookmark, create_catalog_directory, create_job_launch_draft,
-    create_movie, create_sam_mask_session, create_sam_work_area, create_upload, dataset_channels,
-    dataset_features, dataset_image_descriptor, dataset_image_group, dataset_image_metadata,
+    cancel_job, cancel_job_batch, catalog_scan_status, catalog_service, clear_completed_jobs,
+    clear_job, clear_physical_objects, clear_sam_work_area, compatible_job_definitions,
+    complete_upload, create_annotation_layer, create_annotation_snapshot, create_bookmark,
+    create_catalog_directory, create_job_launch_draft, create_movie, create_sam_mask_session,
+    create_sam_work_area, create_upload, dataset_channels, dataset_features,
+    dataset_image_descriptor, dataset_image_group, dataset_image_metadata,
     dataset_instance_overlays, dataset_label_plane_ids, dataset_label_review,
     dataset_label_review_item, dataset_label_value, dataset_lineage_annotations,
     dataset_list_entries, dataset_object_export, dataset_object_gate_evaluate,
@@ -54,18 +54,19 @@ use super::{
     trash_dataset_segmentation, undo_dataset_segment_map, unique_catalog_source_id, unix_now_ms,
     update_annotation, update_bookmark, update_movie, update_sam_work_area, vessel_tracing,
     with_overlay_entries, AnnotationSnapshotStore, AnnotationStore, AppState, Arc, Args, AtomicU64,
-    AuthMode, AuthStore, BaseModelRuntime, CatalogIdentityIndex, CatalogIndex,
-    CatalogScanCoordinator, CatalogScanMode, CatalogSourceConfig, CheckpointDigestCache,
-    CollectionCatalog, Command, CompressionLayer, CompressionLevel, CorsLayer, DatasetId,
-    DatasetPixels, DatasetVersionStore, DefaultBodyLimit, Duration, FeatureStore, GuestCommand,
-    HashMap, HashSet, HeaderName, HeaderValue, JobBackendChoice, JobStore, LiveCatalogSnapshot,
-    LocalSourcePolicy, Method, ModelCatalog, ModelJobConfig, MovieStore, PalaceNativeConfig, Path,
-    PathBuf, PersistedCatalogSnapshot, PlateCatalog, RegistryConfig, Router, RwLock, Sam2Variant,
-    SamMaskStore, SamWorker, SegmentationModelRevision, ServeDir, SessionStore,
-    SetResponseHeaderLayer, SlurmBackendConfig, UploadStore, UserCommand, ViewStore,
-    MAX_SAM_MASK_PATCH_BYTES, SCIENTIFIC_SESSION_STORE, UPLOAD_CHUNK_SIZE,
+    AuthMode, AuthStore, BaseModelRuntime, CatalogIndex, CatalogScanCoordinator, CatalogScanMode,
+    CatalogSourceConfig, CheckpointDigestCache, CollectionCatalog, Command, CompressionLayer,
+    CompressionLevel, CorsLayer, DatasetId, DatasetPixels, DatasetVersionStore, DefaultBodyLimit,
+    Duration, FeatureStore, GuestCommand, HashMap, HashSet, HeaderName, HeaderValue,
+    JobBackendChoice, JobStore, LiveCatalogSnapshot, LocalSourcePolicy, Method, ModelCatalog,
+    ModelJobConfig, MovieStore, PalaceNativeConfig, Path, PathBuf, PersistedCatalogSnapshot,
+    PlateCatalog, RegistryConfig, Router, RwLock, Sam2Variant, SamMaskStore, SamWorker,
+    SegmentationModelRevision, ServeDir, SessionStore, SetResponseHeaderLayer, SlurmBackendConfig,
+    UploadStore, UserCommand, ViewStore, MAX_SAM_MASK_PATCH_BYTES, SCIENTIFIC_SESSION_STORE,
+    UPLOAD_CHUNK_SIZE,
 };
-use crate::ContractRouterExt;
+use crate::catalog::identity_index::CatalogIdentityIndex;
+use crate::http::contract::ContractRouterExt;
 use axum::middleware;
 use clap::Parser;
 use newvolim_protocol::{
@@ -528,14 +529,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|source| source.writable)
         .filter_map(|source| source.root.as_deref())
     {
-        catalog_routes::recover_catalog_moves(root)?;
+        crate::catalog::routes::recover_catalog_moves(root)?;
     }
     let evicting_sessions = state.sessions.clone();
     let invalidating_features = state.features.clone();
     let invalidating_annotations = state.annotations.clone();
     let managed_catalog_config = state.registry_config.clone();
     let dataset_change_hook = Arc::new(move |dataset: &DatasetId, root: &Path| {
-        catalog_routes::mark_managed_catalog_generation(&managed_catalog_config, root)?;
+        crate::catalog::routes::mark_managed_catalog_generation(&managed_catalog_config, root)?;
         evicting_sessions.evict_dataset(dataset.as_str(), root)?;
         let changed = HashSet::from([root.to_owned()]);
         invalidating_features.invalidate_roots(&changed)?;
@@ -599,7 +600,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|source| source.writable)
                 .filter_map(|source| source.root.as_deref())
             {
-                if let Err(error) = catalog_routes::retire_reconciled_catalog_moves(root) {
+                if let Err(error) = crate::catalog::routes::retire_reconciled_catalog_moves(root) {
                     eprintln!("catalog move journal reconciliation failed: {error}");
                 }
             }

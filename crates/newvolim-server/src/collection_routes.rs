@@ -4,7 +4,7 @@ use super::{
     CanonicalApiError, CatalogScanMode, ChannelStateInput, HeaderValue, Json, LocalSession, Query,
     State, StatusCode,
 };
-use crate::catalog_routes::{catalog_service, persist_catalog_generation};
+use crate::catalog::routes::{catalog_service, persist_catalog_generation};
 use crate::collection_store::CollectionQueryEngine;
 use newvolim_portable::routes::ChannelStateInputExt;
 
@@ -536,7 +536,7 @@ pub(super) async fn rescan_collections(
     catalog_service(state.clone())
         .rescan_now(false, true, CatalogScanMode::FullAudit)
         .await
-        .map_err(crate::catalog_routes::catalog_command_error_to_api)?;
+        .map_err(crate::catalog::routes::catalog_command_error_to_api)?;
     state
         .collection_catalog()?
         .summaries()

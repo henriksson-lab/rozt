@@ -5,8 +5,8 @@ use crate::api::{
     ImageMetadataPatchOperation, ImageMetadataPatchStatus, ImageMetadataProperty,
     ReplaceImageMetadataRequest,
 };
+use crate::app::application::session::Session;
 use crate::app::http_client::{get_route, patch_route, put_route};
-use crate::app::services::session::Session;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::collections::HashSet;
@@ -169,7 +169,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
         let generation = request_generation.get_value().wrapping_add(1).max(1);
         request_generation.set_value(generation);
         let origin = session.origin.get_untracked();
-        let connection = session.connection_generation.get_value();
+        let connection = session.request_authority().connection_generation();
         let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetMetadataGet>(
             &origin,
             &newvolim_api_contracts::endpoints::DatasetPath {
@@ -245,7 +245,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                                     }
                                     let request = ReplaceImageMetadataRequest { expected_revision: current.revision, document: ImageMetadataDocument { schema_version: newvolim_protocol::IMAGE_METADATA_SCHEMA_VERSION, properties, provenance: Some(newvolim_protocol::ImageMetadataProvenance { writer: "rozt".into(), updated_at_ms: js_sys::Date::now() as u64 }) } };
                                     let origin = session.origin.get_untracked();
-                                    let connection = session.connection_generation.get_value();
+                                    let connection = session.request_authority().connection_generation();
                                     let generation = request_generation.get_value().wrapping_add(1).max(1);
                                     request_generation.set_value(generation);
                                     let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetMetadataReplace>(
@@ -346,7 +346,7 @@ pub(in crate::app) fn BulkMetadataEditor(
                             let expected_revisions = ids.iter().filter_map(|id| entries.iter().find(|entry| &entry.name == id).and_then(|entry| entry.metadata.as_ref()).map(|metadata| (id.clone(), metadata.revision.clone()))).collect();
                             let request = BulkImageMetadataPatchRequest { dataset_ids: ids, operation, expected_revisions };
                             let origin = session.origin.get_untracked();
-                            let connection = session.connection_generation.get_value();
+                            let connection = session.request_authority().connection_generation();
                             let generation = request_generation.get_value().wrapping_add(1).max(1);
                             request_generation.set_value(generation);
                             let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetsMetadataPatch>(

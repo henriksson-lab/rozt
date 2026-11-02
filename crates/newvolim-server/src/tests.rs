@@ -40,7 +40,7 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
         );
     }
 
-    let catalog = include_str!("catalog_routes.rs");
+    let catalog = include_str!("catalog/routes.rs");
     let catalog_service = catalog
         .split("impl CatalogService")
         .nth(1)
@@ -90,15 +90,13 @@ fn transient_overlay_source_failure_makes_catalog_candidate_partial() {
         std::io::ErrorKind::NotFound,
         "mount unavailable",
     ));
-    assert!(catalog_discovery::overlay_authorization_failure_is_partial(
-        &unavailable
-    ));
+    assert!(catalog::discovery::overlay_authorization_failure_is_partial(&unavailable));
     let partial_errors = vec!["overlay source unavailable".to_owned()];
-    assert!(!catalog_routes::catalog_candidate_is_installable(
+    assert!(!crate::catalog::routes::catalog_candidate_is_installable(
         &partial_errors
     ));
     assert!(
-        !catalog_discovery::overlay_authorization_failure_is_partial(
+        !catalog::discovery::overlay_authorization_failure_is_partial(
             &newvolim_io::SourcePolicyError::NotAllowed("/outside".into())
         )
     );
@@ -640,9 +638,9 @@ fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJo
 
 #[test]
 fn socket_completion_policy_never_publishes_superseded_generations() {
-    assert!(render_routes::socket_completion_is_current(7, 7));
-    assert!(!render_routes::socket_completion_is_current(6, 7));
-    assert!(!render_routes::socket_completion_is_current(8, 7));
+    assert!(crate::render::routes::socket_completion_is_current(7, 7));
+    assert!(!crate::render::routes::socket_completion_is_current(6, 7));
+    assert!(!crate::render::routes::socket_completion_is_current(8, 7));
 }
 
 #[test]
@@ -2252,8 +2250,8 @@ fn non_utf8_catalog_names_have_distinct_stable_identities() {
     use std::os::unix::ffi::OsStrExt;
     let left = std::ffi::OsStr::from_bytes(b"sample-\xFE.ome.zarr");
     let right = std::ffi::OsStr::from_bytes(b"sample-\xFF.ome.zarr");
-    let left = catalog_discovery::os_catalog_identity(left);
-    let right = catalog_discovery::os_catalog_identity(right);
+    let left = catalog::discovery::os_catalog_identity(left);
+    let right = catalog::discovery::os_catalog_identity(right);
     assert_ne!(left, right);
     assert_eq!(left, "sample-%FE.ome.zarr");
     assert_eq!(right, "sample-%FF.ome.zarr");
@@ -2280,10 +2278,10 @@ fn failed_catalog_source_is_surfaced_as_a_partial_scan() {
     assert!(datasets.contains_key("fallback"));
     assert_eq!(partial_errors.len(), 1);
     assert!(partial_errors[0].contains("Offline source"));
-    assert!(!catalog_routes::catalog_candidate_is_installable(
+    assert!(!crate::catalog::routes::catalog_candidate_is_installable(
         &partial_errors
     ));
-    assert!(catalog_routes::catalog_candidate_is_installable(&[]));
+    assert!(crate::catalog::routes::catalog_candidate_is_installable(&[]));
 }
 
 #[cfg(unix)]
@@ -2294,10 +2292,12 @@ fn catalog_move_journal_recovers_a_prepared_partial_move() {
     let target = root.path().join("nested/source.ome.zarr");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-    let (journal_path, _journal) =
-        catalog_routes::prepare_catalog_move(root.path(), &[(source.clone(), target.clone())])
-            .unwrap();
-    catalog_routes::recover_catalog_moves(root.path()).unwrap();
+    let (journal_path, _journal) = crate::catalog::routes::prepare_catalog_move(
+        root.path(),
+        &[(source.clone(), target.clone())],
+    )
+    .unwrap();
+    crate::catalog::routes::recover_catalog_moves(root.path()).unwrap();
     assert!(!source.exists());
     assert!(target.is_dir());
     let journal: serde_json::Value =
@@ -2316,7 +2316,7 @@ fn catalog_move_journal_directory_cannot_be_redirected_by_symlink() {
     let source = root.path().join("source.ome.zarr");
     let target = root.path().join("target.ome.zarr");
     std::fs::create_dir(&source).unwrap();
-    let error = catalog_routes::prepare_catalog_move(root.path(), &[(source, target)])
+    let error = crate::catalog::routes::prepare_catalog_move(root.path(), &[(source, target)])
         .expect_err("journal capability must reject a symlinked journal directory");
     assert!(
         error.contains("symbolic links are forbidden") || error.contains("not a real directory")
@@ -2338,7 +2338,7 @@ fn publication_collision_proof_covers_nested_images_and_overlays() {
     ]);
     let proposed_overlays =
         BTreeMap::from([("overlay".into(), PathBuf::from("/publication/overlay"))]);
-    assert!(catalog_routes::validate_publication_identities(
+    assert!(crate::catalog::routes::validate_publication_identities(
         &current_datasets,
         &current_overlays,
         &proposed_datasets,
@@ -3627,7 +3627,7 @@ fn socket_frame_requests_ask_for_depth_explicitly() {
     assert!(with.depth);
     // The shared binary socket packager drops the PFM unless asked. Keep the structural assertion
     // near the wire contract so moving modules cannot silently turn it into a stale text fixture.
-    let source = include_str!("render_routes.rs");
+    let source = include_str!("render/routes.rs");
     let branch = &source[source.find("if !request.depth {").unwrap()..];
     assert!(branch[..160].contains("rendered.ray_distance_pfm = None;"));
 }

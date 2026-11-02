@@ -5,6 +5,7 @@ use super::input_policy::keyboard_event_edits_field;
 use super::sidebar_components::{BuildPyramidAction, Sidebar};
 use super::workspace_components::ViewerShell;
 use crate::api::JobLifecycleState;
+use crate::app::application::session::Session;
 use crate::app::core::catalog_persistence::dataset_tab_identity;
 use crate::app::core::route_store::RouteCommand;
 #[cfg(feature = "ui-page-analysis")]
@@ -16,7 +17,6 @@ use crate::app::features::plates::components::PlatesPage;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
-use crate::app::services::session::Session;
 use crate::ui_capabilities::{
     capability, compiled_capabilities, ToolCapability as AnnotationTool, UiCapability,
     UiCapabilityClass,
@@ -401,8 +401,8 @@ pub fn App() -> impl IntoView {
     });
     window_event_listener(leptos::ev::beforeunload, move |ev| {
         if session
-            .tab_owners
-            .with_value(|owners| owners.any_dirty_annotations())
+            .resource_owners()
+            .with_tabs(|owners| owners.any_dirty_annotations())
         {
             ev.prevent_default();
             ev.set_return_value("Unsaved annotations");

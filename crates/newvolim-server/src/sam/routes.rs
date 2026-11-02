@@ -3,7 +3,7 @@ use crate::{
     portable_plane_crop_rgba, portable_xy_crop_rgba, rgba_over_black_rgb, scoped_blocking,
     AppState, AxumPath, BinaryRouteResponse, Bytes, CanonicalApiError, ChannelStateInput,
     Extension, HeaderMap, HeaderValue, Identity, Json, LocalSession, MaskRasterShape,
-    OrthogonalPlane, OwnedSamXySlice, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamImage,
+    OrthogonalPlane, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamImage,
     SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape,
     SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
     SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
@@ -13,6 +13,8 @@ use crate::{
 };
 use newvolim_portable::routes::ChannelStateInputExt;
 use sha2::Digest;
+
+use super::model::OwnedSamXySlice;
 
 /// Deterministic phase-1 predictor. It exercises the complete prompt transport and stale-revision
 /// handling without coupling the editor to a model runtime. The real SAM worker implements this

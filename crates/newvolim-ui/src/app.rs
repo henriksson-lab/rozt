@@ -62,6 +62,7 @@ pub use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as
 use crate::workspace_route::{WorkspacePage, WorkspaceRoute};
 
 mod core;
+mod application;
 mod features;
 mod services;
 mod view;
@@ -372,7 +373,8 @@ struct DatasetResource {
 use core::render_identity;
 use dataset_resource_pool::DatasetResourcePool;
 use render_identity::*;
-use services::{dataset_resource_pool, dataset_tab_session, session};
+use application::session;
+use services::{dataset_resource_pool, dataset_tab_session};
 
 /// UI name retained while the implementation migrates to the shared protocol vocabulary.
 pub type Plane = OrthogonalPlane;

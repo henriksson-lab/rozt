@@ -1,0 +1,271 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use futures::channel::oneshot;
+use newvolim_cache::{BoundedCachePolicy, ClaimGuard, PolicyClaim};
+use newvolim_protocol::SourceIdentity;
+
+use super::ChunkRequest;
+
+/// Complete immutable identity of one decoded source chunk. Display recipes are intentionally
+/// absent: LUT edits must reuse the same source values.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ChunkKey {
+    pub source: SourceIdentity,
+    pub level: u32,
+    pub source_index: u32,
+    pub scalar_encoding: u32,
+    pub chunk_index: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChunkCacheTelemetry {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub bytes: usize,
+    pub pinned_bytes: usize,
+    pub in_flight: usize,
+}
+
+#[derive(Debug)]
+struct ChunkCacheInner {
+    words: HashMap<ChunkKey, Arc<[u32]>>,
+    policy: BoundedCachePolicy<ChunkKey>,
+    waiters: HashMap<ChunkKey, Vec<oneshot::Sender<bool>>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for ChunkCacheInner {
+    fn default() -> Self {
+        Self {
+            words: HashMap::new(),
+            policy: BoundedCachePolicy::new(0),
+            waiters: HashMap::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
+/// Decoded words shared by every pane and browser 3D frame. Cloning the handle does not clone
+/// chunk memory. Access refreshes true LRU order; visible callers may pin keys across redraws.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkCache {
+    inner: Arc<Mutex<ChunkCacheInner>>,
+}
+
+pub struct ChunkFetchClaim {
+    cache: ChunkCache,
+    policy_claim: PolicyClaim<ChunkKey>,
+    guard: ClaimGuard<ChunkKey, Box<dyn FnOnce(ChunkKey) + Send>>,
+}
+
+impl ChunkFetchClaim {
+    pub fn complete(self, words: Vec<u32>) {
+        let key = self.guard.finish();
+        self.cache.complete_claimed(self.policy_claim, key, words);
+    }
+}
+
+impl ChunkCache {
+    pub fn new(budget_words: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ChunkCacheInner {
+                policy: BoundedCachePolicy::new(budget_words),
+                ..ChunkCacheInner::default()
+            })),
+        }
+    }
+
+    pub fn key(request: &ChunkRequest) -> ChunkKey {
+        ChunkKey {
+            source: request.source.clone(),
+            level: request.level,
+            source_index: request.source_index,
+            scalar_encoding: request.scalar_encoding,
+            chunk_index: request.chunk_index,
+        }
+    }
+
+    pub fn contains(&self, request: &ChunkRequest) -> bool {
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        if inner.words.contains_key(&key) {
+            inner.policy.touch(&key);
+            inner.hits = inner.hits.saturating_add(1);
+            true
+        } else {
+            inner.misses = inner.misses.saturating_add(1);
+            false
+        }
+    }
+
+    pub fn get(&self, request: &ChunkRequest) -> Option<Arc<[u32]>> {
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let result = inner.words.get(&key).cloned();
+        if result.is_some() {
+            inner.policy.touch(&key);
+            inner.hits = inner.hits.saturating_add(1);
+        } else {
+            inner.misses = inner.misses.saturating_add(1);
+        }
+        result
+    }
+
+    /// Insert one chunk, evicting the oldest until the hard budget holds. A chunk larger than the
+    /// complete cache budget is not retained; a caller that needs transient use must keep its own
+    /// shared copy rather than turning the cache into unbounded shared state.
+    pub fn preload(&self, request: &ChunkRequest, words: Vec<u32>) {
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let words: Arc<[u32]> = words.into();
+        let evicted = inner.policy.preload(key.clone(), words.len());
+        inner.words.insert(key, words);
+        for evicted in evicted {
+            inner.words.remove(&evicted);
+        }
+    }
+
+    fn complete_claimed(
+        &self,
+        policy_claim: PolicyClaim<ChunkKey>,
+        key: ChunkKey,
+        words: Vec<u32>,
+    ) {
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let words: Arc<[u32]> = words.into();
+        debug_assert_eq!(policy_claim.key(), &key);
+        let evicted = inner.policy.complete(policy_claim, words.len());
+        let admitted = inner.policy.contains(&key);
+        if admitted {
+            inner.words.insert(key.clone(), words);
+        }
+        for evicted in evicted {
+            inner.words.remove(&evicted);
+        }
+        notify_chunk_waiters(&mut inner, &key, admitted);
+    }
+
+    /// Atomically claim responsibility for fetching a missing key. Exactly one concurrent pane
+    /// receives the claim; other panes wait for that owner to insert, abandon, or complete a
+    /// value which the hard cache budget declines to admit.
+    pub fn claim_fetch(&self, request: &ChunkRequest) -> Option<ChunkFetchClaim> {
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let policy_claim = inner.policy.claim(key.clone())?;
+        drop(inner);
+        let abandoned_cache = self.clone();
+        Some(ChunkFetchClaim {
+            cache: self.clone(),
+            policy_claim,
+            guard: ClaimGuard::new(
+                key,
+                Box::new(move |key| {
+                    let mut inner = abandoned_cache
+                        .inner
+                        .lock()
+                        .expect("chunk cache lock poisoned");
+                    inner.policy.abandon(&key);
+                    notify_chunk_waiters(&mut inner, &key, false);
+                }),
+            ),
+        })
+    }
+
+    pub fn is_in_flight(&self, request: &ChunkRequest) -> bool {
+        self.inner
+            .lock()
+            .expect("chunk cache lock poisoned")
+            .policy
+            .is_in_flight(&Self::key(request))
+    }
+
+    /// Wait for the owner of this exact immutable chunk fetch. This is notification-driven so
+    /// hidden panes do not wake the browser every 10 ms while another pane owns the request.
+    /// `true` means the value is resident; `false` means the fetch was abandoned or completed
+    /// without cache admission, and the caller may retry, use its own transient value, or stop.
+    pub async fn wait_fetch(&self, request: &ChunkRequest) -> bool {
+        let key = Self::key(request);
+        let receiver = {
+            let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+            if inner.words.contains_key(&key) {
+                return true;
+            }
+            if !inner.policy.is_in_flight(&key) {
+                return false;
+            }
+            let (sender, receiver) = oneshot::channel();
+            inner.waiters.entry(key).or_default().push(sender);
+            receiver
+        };
+        receiver.await.unwrap_or(false)
+    }
+
+    pub fn pin(&self, request: &ChunkRequest) {
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        inner.policy.pin(Self::key(request));
+    }
+
+    pub fn unpin(&self, request: &ChunkRequest) {
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let key = Self::key(request);
+        let evicted = inner.policy.unpin(&key);
+        for evicted in evicted {
+            inner.words.remove(&evicted);
+        }
+    }
+
+    pub fn telemetry(&self) -> ChunkCacheTelemetry {
+        let inner = self.inner.lock().expect("chunk cache lock poisoned");
+        ChunkCacheTelemetry {
+            hits: inner.hits,
+            misses: inner.misses,
+            evictions: inner.policy.metrics().evictions,
+            entries: inner.words.len(),
+            bytes: inner.policy.metrics().weight * 4,
+            pinned_bytes: inner
+                .words
+                .iter()
+                .filter(|(key, _)| inner.policy.is_pinned(key))
+                .map(|(_, words)| words)
+                .map(|words| words.len() * 4)
+                .sum(),
+            in_flight: inner.policy.metrics().in_flight,
+        }
+    }
+
+    pub fn total_words(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("chunk cache lock poisoned")
+            .policy
+            .metrics()
+            .weight
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("chunk cache lock poisoned")
+            .words
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn notify_chunk_waiters(inner: &mut ChunkCacheInner, key: &ChunkKey, inserted: bool) {
+    if let Some(waiters) = inner.waiters.remove(key) {
+        for waiter in waiters {
+            let _ = waiter.send(inserted);
+        }
+    }
+}

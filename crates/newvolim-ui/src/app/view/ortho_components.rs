@@ -15,7 +15,7 @@ use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::segmentation_store::SamAreaContextMenu;
-use crate::app::services::session::Session;
+use crate::app::application::session::Session;
 use crate::app::view::browser_geometry::physical_size;
 use crate::app::view::overlay_components::{
     apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,

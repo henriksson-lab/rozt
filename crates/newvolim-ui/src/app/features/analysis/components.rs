@@ -5,6 +5,7 @@ use crate::api::{
     CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
     EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
 };
+use crate::app::application::session::Session;
 use crate::app::core::job_support::format_job_timestamp;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::features::analysis::model::{
@@ -15,7 +16,6 @@ use crate::app::services::analysis_store::AnalysisImageRequestKey;
 use crate::app::services::http_client::get_route_abortable;
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::plane_viewport::PlaneViewport;
-use crate::app::services::session::Session;
 use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
 use crate::app::view::metadata_components::metadata_property_text;
 use crate::app::view::raw_plane_components::RawPlaneSurface;
@@ -1367,7 +1367,7 @@ fn source_object_pane() -> impl IntoView {
         let origin = session.origin.get();
         let request_key = match analysis_image_request_key(
             origin,
-            session.connection_generation.get_value(),
+            session.request_authority().connection_generation(),
             &point.object,
             &session.catalog.get(),
         ) {

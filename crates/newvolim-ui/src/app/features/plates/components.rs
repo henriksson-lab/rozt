@@ -4,10 +4,10 @@ use crate::api::{
     dataset_thumbnail_url, GateDefinition, GatePlotKind, GatePlotRequest, GatePlotResponse,
     PlateDetail, PlateWell,
 };
+use crate::app::application::session::Session;
 use crate::app::http_client::{get_route_abortable, post_route_abortable};
 use crate::app::request_authority::RequestAuthority;
 use crate::app::services::plate_store::PlateDisplayMode;
-use crate::app::services::session::Session;
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -184,7 +184,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
         let sources = Rc::clone(&catalog_sources);
         let key = PlateStatisticCatalogKey {
             origin: origin.clone(),
-            connection_generation: session.connection_generation.get_value(),
+            connection_generation: session.request_authority().connection_generation(),
             plate_id: statistic_plate_id.get_value(),
             sources: sources.as_ref().clone(),
         };
@@ -284,7 +284,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
         let sources = Rc::clone(&plot_sources);
         let catalog = PlateStatisticCatalogKey {
             origin: origin.clone(),
-            connection_generation: session.connection_generation.get_value(),
+            connection_generation: session.request_authority().connection_generation(),
             plate_id: statistic_plate_id.get_value(),
             sources: sources.as_ref().clone(),
         };

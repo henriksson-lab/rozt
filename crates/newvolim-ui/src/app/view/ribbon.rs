@@ -13,7 +13,7 @@ use crate::app::core::Camera;
 use crate::app::feature_store::LayerId;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::FeatureCommand;
-use crate::app::services::session::Session;
+use crate::app::application::session::Session;
 use crate::app::tool_icon::annotation_tool_icon;
 use crate::tracking_state::TrackScope;
 use crate::ui_capabilities::{

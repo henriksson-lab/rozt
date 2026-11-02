@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn persisted_optional_panes_do_not_trigger_uncompiled_work() {
-        let scene = include_str!("app/services/session_scene.rs");
+        let scene = include_str!("app/application/session/scene.rs");
         let profile_restore = scene
             .find("Some(AnalysisView::LineProfile")
             .expect("line profile snapshot adapter");
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn unavailable_pane_projection_survives_two_d_layout_constraining() {
-        let lifecycle = include_str!("app/services/session_lifecycle.rs");
+        let lifecycle = include_str!("app/application/session/lifecycle.rs");
         let constrain = lifecycle
             .find("fn constrain_layout_to_shape")
             .expect("2D layout constraint");

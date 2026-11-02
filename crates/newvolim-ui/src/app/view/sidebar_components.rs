@@ -21,7 +21,7 @@ use crate::app::services::feature_store::{
     label3d_mode_control, FeatureCommand, Label3dMode, LayerId,
 };
 use crate::app::services::http_client::js_error;
-use crate::app::services::session::Session;
+use crate::app::application::session::Session;
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_state::is_identity_column;

@@ -1,0 +1,175 @@
+use super::Session;
+use crate::api::{self as api, PerPlane};
+use crate::app::http_client::get_route;
+use crate::app::services::feature_store::FeatureCommand;
+use crate::dataset_workspace::DatasetCommand;
+use crate::overlay_colors::assign_distinct_colors;
+use crate::ui_capabilities::PaneCapability as PanePreset;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+impl Session {
+    pub(in crate::app) fn refresh_layers(self) {
+        let Some(dataset) = self.dataset.get() else {
+            return;
+        };
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
+        let origin = self.origin.get();
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::DatasetImageDescriptor>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(descriptor) => {
+                    if !self.accepts_workspace_metadata(&request_identity) {
+                        return;
+                    }
+                    if !request_identity
+                        .tab_id
+                        .authority
+                        .matches_descriptor(&descriptor)
+                    {
+                        self.fail("The dataset publication changed while it was opening; refresh the dataset catalogue");
+                        self.rescan_datasets(false);
+                        return;
+                    }
+                    let layers = descriptor.layers.clone();
+                    self.constrain_layout_to_shape(descriptor.voxel_shape_xyz);
+                    self.workspace_store().geometry_loaded(
+                        Some(descriptor.voxel_shape_xyz),
+                        descriptor.voxel_spacing_xyz,
+                        descriptor.spatial_units_xyz.clone(),
+                        descriptor.pyramid_shapes_xyz.clone(),
+                    );
+                    self.workspace_store()
+                        .time_axis_loaded(descriptor.timepoint_count);
+                    if !self.dataset_runtime().navigation_seeded() {
+                        let center = descriptor
+                            .voxel_shape_xyz
+                            .map(|extent| (f64::from(extent.saturating_sub(1))) * 0.5);
+                        self.workspace_store()
+                            .commands()
+                            .dispatch(DatasetCommand::FocusMoved(center));
+                        self.workspace_store()
+                            .commands()
+                            .dispatch(DatasetCommand::CrosshairMoved(
+                                center.map(|value| value.floor() as u32),
+                            ));
+                        self.workspace_store()
+                            .zoom_restored(PerPlane::from_fn(|_| 1.0));
+                        self.dataset_runtime()
+                            .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
+                        let z = self.workspace_store().crosshair.get_untracked()[2];
+                        self.segmentation_store().apply(
+                            crate::app::SegmentationCommand::PropagationRangeStart(
+                                z.saturating_sub(16),
+                            ),
+                        );
+                        self.segmentation_store().apply(
+                            crate::app::SegmentationCommand::PropagationRangeEnd(
+                                z.saturating_add(16)
+                                    .min(descriptor.voxel_shape_xyz[2].saturating_sub(1)),
+                            ),
+                        );
+                        if descriptor.voxel_shape_xyz[2] > 1 {
+                            self.presentation_store().apply(
+                                crate::app::PresentationCommand::PaneLayoutSelected(
+                                    PanePreset::VolumeReview,
+                                ),
+                            );
+                        }
+                        let layout_identity = request_identity.clone();
+                        request_animation_frame(move || {
+                            if !self.accepts_workspace_request(&layout_identity) {
+                                return;
+                            }
+                            self.mark_layout_changed();
+                            self.dataset_runtime().apply(
+                                crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(true),
+                            );
+                            self.request_volume();
+                        });
+                    }
+                    self.cache_image_descriptor(descriptor);
+                    self.workspace_store().slice_windows_restored(
+                        layers
+                            .iter()
+                            .flat_map(|layer| {
+                                layer.channels.iter().map(move |channel| {
+                                    (
+                                        (layer.layer_id, channel.source_index),
+                                        [channel.window_start, channel.window_end],
+                                    )
+                                })
+                            })
+                            .collect(),
+                    );
+                    let channel_colors = layers
+                        .iter()
+                        .flat_map(|layer| layer.channels.iter())
+                        .map(|channel| channel.color_srgb)
+                        .collect::<Vec<_>>();
+                    self.workspace_store().image_layers_loaded(layers);
+                    self.apply_pending_image_view();
+
+                    // Feature and channel metadata are fetched concurrently. If features won the
+                    // race, repeat their automatic assignment now that channel colours are known.
+                    let object_names = self
+                        .measurement_store()
+                        .object_layers()
+                        .get_untracked()
+                        .into_iter()
+                        .map(|layer| layer.summary.name)
+                        .collect::<Vec<_>>();
+                    let object_colors = assign_distinct_colors(
+                        object_names.iter().map(String::as_str),
+                        channel_colors.iter().copied(),
+                    );
+                    for object in self.measurement_store().object_layers().get_untracked() {
+                        self.dispatch_feature(FeatureCommand::SetObjectColor {
+                            layer: object.id().clone(),
+                            value: object_colors[&object.summary.name],
+                        });
+                    }
+
+                    let annotation_layers = annotations.layers.get_untracked();
+                    let annotation_keys = annotation_layers
+                        .iter()
+                        .map(|layer| format!("{}:{}", layer.id, layer.name))
+                        .collect::<Vec<_>>();
+                    let annotation_colors = assign_distinct_colors(
+                        annotation_keys.iter().map(String::as_str),
+                        channel_colors
+                            .into_iter()
+                            .chain(object_colors.values().copied()),
+                    );
+                    for (layer, key) in annotation_layers.iter().zip(&annotation_keys) {
+                        annotations.change_style_color(layer.id, annotation_colors[key]);
+                    }
+                    if let Some(id) = annotations.layer.get_untracked() {
+                        if let Some(style) = annotations.styles().get(&id) {
+                            annotations.change_class_color(style.class_color);
+                        }
+                    }
+                    self.try_apply_pending_shared_view();
+                }
+                Err(message) => {
+                    if self.accepts_workspace_metadata(&request_identity) {
+                        self.fail(message.to_string());
+                    }
+                }
+            }
+        });
+    }
+}

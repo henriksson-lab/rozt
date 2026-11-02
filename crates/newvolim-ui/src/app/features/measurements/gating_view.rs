@@ -7,7 +7,7 @@ use crate::app::features::measurements::object_ui_state::{selected_object_id, Ob
 use crate::app::features::tracking::state::is_identity_column;
 #[cfg(feature = "ui-pane-gating")]
 use crate::app::features::tracking::view::GateScopeControls;
-use crate::app::services::session::Session;
+use crate::app::application::session::Session;
 use crate::app::view::browser_geometry::{
     css_display_size, physical_size, VOLUME_WHEEL_ZOOM_FACTOR,
 };

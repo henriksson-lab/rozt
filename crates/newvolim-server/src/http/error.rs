@@ -1,0 +1,66 @@
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+
+/// Handler-side representation of the shared, machine-readable error contract.
+#[derive(Debug)]
+pub(crate) struct CanonicalApiError {
+    status: StatusCode,
+    problem: newvolim_protocol::ApiProblem,
+}
+
+impl CanonicalApiError {
+    pub(crate) fn new(status: StatusCode, message: String) -> Self {
+        Self::from((status, message))
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.problem.message
+    }
+
+    pub(crate) fn into_parts(self) -> (StatusCode, String) {
+        (self.status, self.problem.message)
+    }
+
+    pub(crate) fn unavailable_capability(capability: &str) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            problem: newvolim_protocol::ApiProblem::new(
+                "unavailableCapability",
+                format!("server capability `{capability}` is not installed"),
+            ),
+        }
+    }
+}
+
+impl From<(StatusCode, String)> for CanonicalApiError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        let code = match status {
+            StatusCode::BAD_REQUEST => "badRequest",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::NOT_FOUND => "notFound",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::PAYLOAD_TOO_LARGE => "payloadTooLarge",
+            StatusCode::TOO_MANY_REQUESTS => "tooManyRequests",
+            status if status.is_server_error() => "serverError",
+            _ => "requestFailed",
+        };
+        Self {
+            status,
+            problem: newvolim_protocol::ApiProblem::new(code, message),
+        }
+    }
+}
+
+impl IntoResponse for CanonicalApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.problem)).into_response()
+    }
+}
+
+pub(crate) fn canonical_internal(message: impl Into<String>) -> CanonicalApiError {
+    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message.into())
+}

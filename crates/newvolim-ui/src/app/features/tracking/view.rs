@@ -17,7 +17,7 @@ use crate::app::services::feature_store::{
     FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId,
 };
 use crate::app::services::http_client::{download_bytes, get_route, patch_route, post_route};
-use crate::app::services::session::Session;
+use crate::app::application::session::Session;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,

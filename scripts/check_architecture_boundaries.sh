@@ -6,6 +6,14 @@ cd "$(dirname "$0")/.."
 status=0
 design_limit="${MODULE_DESIGN_LIMIT:-2500}"
 
+# Crate roots must be ordinary module/composition roots. Hiding the implementation in an
+# `include!` file defeats rust-analyzer ownership, semantic refactoring, and boundary audits.
+while IFS=: read -r source line content; do
+    printf '%s:%s: production crate-root include! is forbidden: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*include!\(' crates/*/src/lib.rs crates/*/src/main.rs 2>/dev/null || true)
+
 while IFS= read -r -d '' source; do
     case "$source" in
         */tests.rs|*/tests/*) continue ;;
@@ -51,5 +59,17 @@ while IFS=: read -r source line content; do
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]]+(self::|super::|crate::)[^;]*::\*;' crates -g '*.rs' || true)
+
+# Session is the UI application composition owner. Feature, view, and service modules may call
+# its application API, but may not grow new inherent implementation fragments of their own.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-ui/src/app/application/session/*) continue ;;
+    esac
+    printf '%s:%s: impl Session must live under app/application/session: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*impl[[:space:]]+Session([[:space:]]|\{)' \
+    crates/newvolim-ui/src -g '*.rs' || true)
 
 exit "$status"

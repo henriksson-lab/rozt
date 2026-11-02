@@ -939,7 +939,7 @@ pub(super) async fn job_projection_notifications(
 }
 
 async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStore) {
-    use crate::websocket_contract::{receive_ws, send_ws_text, InboundWebSocket};
+    use crate::http::websocket::{receive_ws, send_ws_text, InboundWebSocket};
     let mut changes = jobs.subscribe_projection();
     let Ok(initial) = jobs.job_projection() else {
         return;

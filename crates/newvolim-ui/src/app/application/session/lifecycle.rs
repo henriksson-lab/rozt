@@ -1,0 +1,696 @@
+//! Dataset/session lifecycle service operations.
+use crate::api::{DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability};
+use crate::app::http_client::{delete_route, post_route};
+use crate::app::services::image_view::PendingImageView;
+use crate::app::services::JobStore;
+use crate::app::{
+    api, dataset_tab_session, save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
+    spawn_local, update_workspace_url, AnalysisDomainStore, AnnotationTool, CatalogStore,
+    CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, DatasetResourcePool,
+    HashSet, PaneId, PanePreset, Plane, PlateDomainStore, ResourcePhase, RouteStore, Session,
+    ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
+};
+use crate::dataset_workspace::DatasetAuthority;
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+impl Session {
+    pub(in crate::app) fn allocate_pane_id(self) -> PaneId {
+        let id = self.next_pane_id.get_value();
+        self.next_pane_id.set_value(id.wrapping_add(1));
+        PaneId(id)
+    }
+
+    pub(in crate::app) fn cache_image_descriptor(
+        self,
+        descriptor: DatasetImageDescriptor,
+    ) -> Option<DatasetResourceKey> {
+        let authority = self
+            .resource_owners()
+            .with_tabs(|owners| owners.current().id.authority.clone());
+        if !authority.matches_descriptor(&descriptor) {
+            return None;
+        }
+        self.resource_owners()
+            .try_update_datasets(|pool| pool.bind(authority, descriptor))
+            .flatten()
+    }
+
+    pub(in crate::app) fn open_from_image_view(self, view: PendingImageView) {
+        let available = self.catalog.with_untracked(|catalog| {
+            catalog.record(&view.dataset).is_some_and(|record| {
+                DatasetAuthority::from_record(view.authority.origin.clone(), record)
+                    == view.authority
+            })
+        });
+        if !available {
+            self.pending_image_view.set_value(None);
+            self.fail("The analysis image publication changed; select the object again");
+            return;
+        }
+        let dataset = view.dataset.route_token();
+        self.pending_image_view.set_value(Some(view.clone()));
+        self.open(dataset);
+        let activated = self.resource_owners().with_tabs(|owners| {
+            owners
+                .active()
+                .is_some_and(|owner| owner.id.authority == view.authority)
+        });
+        if !activated {
+            self.pending_image_view.set_value(None);
+            return;
+        }
+        if self.workspace_store().voxel_shape.get_untracked().is_some() {
+            self.apply_pending_image_view();
+        }
+    }
+
+    pub(in crate::app) fn apply_pending_image_view(self) {
+        let Some(view) = self.pending_image_view.get_value() else {
+            return;
+        };
+        if self.dataset_key.get_untracked().as_ref() != Some(&view.dataset) {
+            return;
+        }
+        if !self.resource_owners().with_tabs(|owners| {
+            owners
+                .active()
+                .is_some_and(|owner| owner.id.authority == view.authority)
+        }) {
+            self.pending_image_view.set_value(None);
+            return;
+        }
+        self.pending_image_view.set_value(None);
+        let mut focus = view.focus;
+        focus[2] = f64::from(view.cut) + 0.5;
+        if let Some(shape) = self.workspace_store().voxel_shape.get_untracked() {
+            let focus = VoxelFocus::clamped(focus, shape);
+            self.workspace_store()
+                .commands()
+                .dispatch(DatasetCommand::FocusMoved(focus.into_array()));
+            self.workspace_store()
+                .commands()
+                .dispatch(DatasetCommand::CrosshairMoved(
+                    focus.containing_voxel(shape).into_array(),
+                ));
+        }
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::PlaneZoomChanged {
+                plane: Plane::Xy,
+                zoom: view.zoom,
+            });
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::TimepointSelected(view.timepoint));
+        self.workspace_store().image_layers_loaded(view.layers);
+        self.workspace_store().slice_windows_restored(view.windows);
+        self.dataset_runtime()
+            .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
+        self.dataset_runtime()
+            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
+    }
+
+    pub(in crate::app) fn sam_tool_supported(self, tool: AnnotationTool) -> bool {
+        let required = match tool {
+            AnnotationTool::SamPositive => SegmentationPromptCapability::PositivePoints,
+            AnnotationTool::SamNegative => SegmentationPromptCapability::NegativePoints,
+            AnnotationTool::SamBox => SegmentationPromptCapability::Boxes,
+            AnnotationTool::SamPolygon
+            | AnnotationTool::SamBrushAdd
+            | AnnotationTool::SamBrushSubtract
+            | AnnotationTool::SamBrushErase => SegmentationPromptCapability::DenseMask,
+            _ => return true,
+        };
+        let selected = self.segmentation_store().model_revision_id().get();
+        self.segmentation_store()
+            .models()
+            .get()
+            .into_iter()
+            .any(|model| {
+                Some(&model.revision_id) == selected.as_ref() && model.prompts.contains(&required)
+            })
+    }
+
+    pub(in crate::app) fn uses_plane_tile_cache(self) -> bool {
+        self.workspace_store().voxel_shape.get_untracked().is_some()
+            && !self
+                .workspace_store()
+                .pyramid_shapes_xyz
+                .get_untracked()
+                .is_empty()
+    }
+
+    /// Keep panes compatible with the dataset dimensionality regardless of whether state came
+    /// from a fresh open, a cached tab, or a saved view. A one-slice image cannot satisfy
+    /// XZ/YZ/volume panes, so a restored volume preset otherwise leaves permanent waiting panes.
+    pub(in crate::app) fn constrain_layout_to_shape(self, shape: [u32; 3]) {
+        if shape[2] != 1 {
+            return;
+        }
+        // An unavailable persisted pane is an inspectable capability projection, not an
+        // underlying layout to coerce. Replacing the current/default preset here would clear
+        // that opaque envelope and silently turn a saved unavailable pane into XY.
+        if self
+            .presentation_store()
+            .unavailable_pane()
+            .get_untracked()
+            .is_some()
+        {
+            return;
+        }
+        let replacement = match self.presentation_store().pane_preset().get_untracked() {
+            PanePreset::VolumeReview => Some(PanePreset::TwoDReview),
+            PanePreset::VolumeGate => Some(PanePreset::TwoDGate),
+            PanePreset::VolumeMovie => Some(PanePreset::TwoDMovie),
+            _ => None,
+        };
+        if let Some(preset) = replacement {
+            self.presentation_store()
+                .apply(crate::app::PresentationCommand::PaneLayoutSelected(preset));
+        }
+        if matches!(
+            self.presentation_store().view_mode().get_untracked(),
+            ViewMode::Grid | ViewMode::Xz | ViewMode::Yz | ViewMode::Volume
+        ) {
+            self.presentation_store()
+                .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy));
+        }
+    }
+
+    pub(in crate::app) fn selected_sam_model_supports(self, plane: Plane) -> bool {
+        let selected = self
+            .segmentation_store()
+            .model_revision_id()
+            .get_untracked();
+        self.segmentation_store()
+            .models()
+            .get_untracked()
+            .into_iter()
+            .find(|model| Some(model.revision_id.as_str()) == selected.as_deref())
+            .is_none_or(|model| model.interactive_planes.contains(&plane))
+    }
+
+    pub(in crate::app) fn new() -> Self {
+        let analysis = AnalysisDomainStore::new();
+        Self {
+            analysis,
+            origin: RwSignal::new(String::new()),
+            origin_entry: RwSignal::new(String::new()),
+            dataset_locators: RwSignal::new(Vec::new()),
+            catalog: RwSignal::new(CatalogStore::default()),
+            catalog_view: CatalogViewStore::new(),
+            dataset: RwSignal::new(None),
+            dataset_key: RwSignal::new(None),
+            open_datasets: RwSignal::new(saved_open_datasets()),
+            resources: super::resources::SessionResources::new(),
+            route: RouteStore::new(WorkspaceRoute::parse(
+                &window().location().search().unwrap_or_default(),
+            )),
+            auth_session: RwSignal::new(None),
+            auth_checked: RwSignal::new(false),
+            requests: super::requests::SessionRequestAuthority::new(),
+            job_store: JobStore::new(),
+            next_pane_id: StoredValue::new(128),
+            pending_image_view: StoredValue::new(None),
+            plate: PlateDomainStore::new(),
+            layout_tick: RwSignal::new(0),
+            status: RwSignal::new("Not connected".into()),
+            error: RwSignal::new(None),
+            notice: RwSignal::new(None),
+            panel_open: RwSignal::new(true),
+            busy: RwSignal::new(false),
+        }
+    }
+
+    pub(in crate::app) fn fail(self, message: impl Into<String>) {
+        let message = message.into();
+        web_sys::console::error_1(&JsValue::from_str(&message));
+        self.error.set(Some(message.to_string()));
+    }
+
+    pub(in crate::app) fn volume_lifecycle_pending(self) -> bool {
+        matches!(
+            self.render_store().volume_lifecycle().phase(),
+            ResourcePhase::Requested { .. } | ResourcePhase::Refining { .. }
+        )
+    }
+
+    pub(in crate::app) fn volume_lifecycle_refining(self) -> bool {
+        matches!(
+            self.render_store().volume_lifecycle().phase(),
+            ResourcePhase::Refining { .. }
+        )
+    }
+
+    pub(in crate::app) fn active_volume_request_id(self) -> Option<u64> {
+        let start = self.render_store().volume_request_start()?;
+        (!start.owner_token.cancelled()
+            && self
+                .render_store()
+                .volume_lifecycle()
+                .accepts(start.lifecycle_token, &start.presentation_key))
+        .then_some(start.request_id)
+    }
+
+    pub(in crate::app) fn update_busy(self) {
+        let busy = self.volume_lifecycle_pending()
+            || self.render_store().scene_mutation_busy()
+            || self.render_store().settings_inflight()
+            || self.annotation_store().loading.get_untracked()
+            || self.measurement_store().feature_loading().get_untracked();
+        self.busy.set(busy);
+    }
+
+    fn begin_auth_request(self) -> (String, u64, u64) {
+        let origin = self.origin.get_untracked();
+        let (connection, request) = self.requests.begin_auth();
+        (origin, connection, request)
+    }
+
+    fn accepts_auth_request(self, origin: &str, connection: u64, request: u64) -> bool {
+        self.origin.get_untracked() == origin && self.requests.accepts_auth(connection, request)
+    }
+
+    pub(in crate::app) fn login(self, username: String, password: String) {
+        let (origin, connection, request_generation) = self.begin_auth_request();
+        self.error.set(None);
+        self.status.set("Signing in…".into());
+        spawn_local(async move {
+            let request = LoginRequest { username, password };
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AuthLogin>(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
+            match match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
+                    self.auth_session.set(Some(auth));
+                    self.connect();
+                }
+                Err(message)
+                    if self.accepts_auth_request(&origin, connection, request_generation) =>
+                {
+                    self.fail(message.to_string());
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// Sign in as the server's passwordless guest.
+    pub(in crate::app) fn login_guest(self) {
+        let (origin, connection, request_generation) = self.begin_auth_request();
+        self.error.set(None);
+        self.status.set("Signing in as guest…".into());
+        spawn_local(async move {
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AuthGuest>(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
+            match match target {
+                Ok(target) => post_route(&target, &()).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
+                    self.auth_session.set(Some(auth));
+                    self.connect();
+                }
+                Err(message)
+                    if self.accepts_auth_request(&origin, connection, request_generation) =>
+                {
+                    self.fail(message.to_string())
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// The signed-in account may view but not change data or run jobs; the server refuses
+    /// those operations anyway, this only disables their controls.
+    pub(crate) fn readonly(self) -> bool {
+        self.auth_session.get().is_some_and(|auth| auth.readonly)
+    }
+
+    pub(in crate::app) fn logout(self) {
+        if !self.confirm_discard_all_dirty(
+            "Unsaved annotations exist in one or more dataset tabs. Sign out and discard them?",
+        ) {
+            return;
+        }
+        let (origin, connection, request_generation) = self.begin_auth_request();
+        spawn_local(async move {
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AuthLogout>(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
+            match match target {
+                Ok(target) => post_route(&target, &()).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
+                    self.close_inner(true);
+                    self.resource_owners().update_tabs(|owners| owners.clear());
+                    self.open_datasets.set(Vec::new());
+                    save_open_datasets(&[]);
+                    self.auth_session.set(Some(auth));
+                    self.dataset_locators.set(Vec::new());
+                    self.analysis
+                        .apply(crate::app::AnalysisCommand::CollectionsLoaded(Vec::new()));
+                    self.analysis
+                        .apply(crate::app::AnalysisCommand::DisplayCollection(None));
+                    self.analysis
+                        .apply(crate::app::AnalysisCommand::DisplayEmbedding(None));
+                    self.analysis
+                        .apply(crate::app::AnalysisCommand::FocusPrimaryObject(None));
+                    self.catalog.update(CatalogStore::clear);
+                    self.route.apply(crate::app::RouteCommand::PageOpened(
+                        WorkspacePage::Datasets,
+                    ));
+                }
+                Err(message)
+                    if self.accepts_auth_request(&origin, connection, request_generation) =>
+                {
+                    self.fail(message.to_string())
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn apply_dataset_list(self, list: DatasetList) {
+        let dataset_names = list
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>();
+        self.catalog.update(|catalog| catalog.apply_list(list));
+        let available = self
+            .catalog
+            .get_untracked()
+            .entries
+            .iter()
+            .map(crate::catalog::CatalogDatasetKey::from_entry)
+            .collect::<HashSet<_>>();
+        let origin = self.origin.get_untracked();
+        let active_catalog_key = self.dataset_key.get_untracked();
+        let owners = self
+            .resource_owners()
+            .with_tabs(|owners| owners.catalog_owners(&origin));
+        let mut retain_unavailable = HashSet::new();
+        let mut active_recovered = false;
+        for (key, owner) in owners {
+            let replacement = self.catalog.with_untracked(|catalog| {
+                catalog
+                    .record(&key)
+                    .map(|record| DatasetAuthority::from_record(origin.clone(), record))
+            });
+            if let Some(authority) = replacement
+                .as_ref()
+                .filter(|authority| owner.id.authority == **authority)
+            {
+                let mut recovered = false;
+                self.resource_owners().update_tabs(|owners| {
+                    recovered = owners.recover_exact_authority(authority);
+                });
+                active_recovered |= recovered && active_catalog_key.as_ref() == Some(&key);
+                continue;
+            }
+            if active_catalog_key.as_ref() == Some(&key) && replacement.is_some() {
+                // The active transition below tears down transport and performs a complete
+                // bootstrap. Never partially replace it in this owner reconciliation loop.
+                continue;
+            }
+            if owner.has_dirty_annotations()
+                && !window()
+                    .confirm_with_message(
+                        if replacement.is_some() {
+                            "This dataset was republished. Discard its unsaved annotations and replace the cached tab?"
+                        } else {
+                            "This dataset disappeared from the catalogue. Discard its unsaved annotations and close the tab?"
+                        },
+                    )
+                    .unwrap_or(false)
+            {
+                retain_unavailable.insert(key);
+            } else {
+                self.resource_owners()
+                    .update_tabs(|owners| owners.close_catalog(&origin, &key));
+            }
+        }
+        self.open_datasets.update(|open| {
+            open.retain(|key| available.contains(key) || retain_unavailable.contains(key))
+        });
+        self.dataset_locators.set(dataset_names);
+        self.catalog_view
+            .apply(CatalogViewCommand::ExpandedPathsReconciled(
+                self.catalog.get_untracked().available_folder_paths(),
+            ));
+        let mut active_removed = false;
+        let mut active_replaced = false;
+        if let Some(active_key) = self.dataset_key.get_untracked() {
+            let replacement = self
+                .catalog
+                .with_untracked(|catalog| catalog.record(&active_key).cloned());
+            let route_name = self
+                .catalog
+                .with_untracked(|catalog| catalog.route_name(&active_key));
+            if let Some(route_name) = route_name {
+                self.dataset.set(Some(route_name));
+            }
+            let current_owner = self
+                .resource_owners()
+                .with_tabs(|owners| owners.owner_for_catalog(&origin, &active_key));
+            if let Some(authority) = replacement.as_ref().and_then(|record| {
+                let authority = DatasetAuthority::from_record(origin.clone(), record);
+                let unchanged = current_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.id.authority == authority);
+                (!unchanged).then_some(authority)
+            }) {
+                if self.activate_dataset_authority(authority) {
+                    active_replaced = true;
+                }
+            } else if replacement.is_none() && !retain_unavailable.contains(&active_key) {
+                active_removed = true;
+                self.dataset.set(None);
+                self.dataset_key.set(None);
+            }
+        }
+        save_open_datasets(&self.open_datasets.get_untracked());
+        if active_replaced {
+            let route_name = self.dataset.get_untracked().unwrap_or_default();
+            self.bootstrap_active_dataset(route_name, false);
+        } else if active_recovered {
+            let route_name = self.dataset.get_untracked().unwrap_or_default();
+            self.bootstrap_active_dataset(route_name, true);
+        } else if active_removed {
+            if let Some(next) = self
+                .open_datasets
+                .get_untracked()
+                .iter()
+                .rev()
+                .find(|key| available.contains(*key))
+                .cloned()
+            {
+                self.open(next.route_token());
+            } else {
+                self.route.apply(crate::app::RouteCommand::PageOpened(
+                    WorkspacePage::Datasets,
+                ));
+                update_workspace_url(WorkspacePage::Datasets, None, None);
+            }
+        }
+        save_catalog_expanded_paths(&self.catalog_view.expanded_paths.get_untracked());
+    }
+
+    pub(in crate::app) fn refresh_catalog_metadata(self) {
+        let origin = self.origin.get_untracked();
+        let connection = self.request_authority().connection_generation();
+        let request_generation = self.begin_catalog_refresh_request();
+        self.status.set("Refreshing image metadata…".into());
+        spawn_local(async move {
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::DatasetsMetadataRefresh>(
+                    &origin,
+                    &newvolim_protocol::NoParameters {},
+                    &newvolim_protocol::NoParameters {},
+                );
+            match match target {
+                Ok(target) => post_route(&target, &()).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(list)
+                    if self.accepts_connection(connection, &origin)
+                        && self.catalog_refresh_request_is_current(request_generation) =>
+                {
+                    self.apply_dataset_list(list);
+                    self.status.set("Image metadata refreshed".into());
+                }
+                Err(message)
+                    if self.accepts_connection(connection, &origin)
+                        && self.catalog_refresh_request_is_current(request_generation) =>
+                {
+                    self.fail(message.to_string())
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn close_preserving_tab(self) -> bool {
+        self.close_inner(true)
+    }
+
+    pub(in crate::app) fn close_inner(self, preserve_tab: bool) -> bool {
+        let closing_tab = self
+            .workspace_store()
+            .identity
+            .get_untracked()
+            .map(|identity| identity.tab_key());
+        if !preserve_tab
+            && self
+                .annotation_store()
+                .layers
+                .get_untracked()
+                .iter()
+                .any(|layer| layer.dirty)
+            && !window()
+                .confirm_with_message("Unsaved annotations will be lost. Close this dataset?")
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        // Stop the active owner's transport before switching the registry to the staging owner.
+        // Its decoded caches and presentation signals remain owned by the inactive tab.
+        let closing_render = self.render_store();
+        self.presentation_store()
+            .apply(crate::app::PresentationCommand::DefaultViewPending(false));
+        let mask_session = self.segmentation_store().mask_session().get_untracked();
+        let mask_dataset = self.dataset.get_untracked();
+        let mask_origin = self.origin.get_untracked();
+        let delete_mask_session = self
+            .segmentation_store()
+            .work_area()
+            .get_untracked()
+            .is_none();
+        closing_render.cancel_async_presentations();
+        if let Some(socket) = closing_render.socket() {
+            let _ = socket.borrow().ws.close();
+        }
+        closing_render.apply(crate::app::RenderCommand::SocketDetached);
+        closing_render.apply(crate::app::RenderCommand::SocketSceneCleared);
+        if preserve_tab {
+            self.resource_owners()
+                .update_tabs(|owners| owners.deactivate());
+        } else if let Some(key) = closing_tab.as_ref() {
+            self.resource_owners()
+                .update_tabs(|owners| owners.close(key));
+        }
+        if delete_mask_session {
+            if let (Some(session), Some(dataset)) = (mask_session, mask_dataset) {
+                spawn_local(async move {
+                    let empty = newvolim_protocol::NoParameters {};
+                    if let Ok(target) = api::route_target::<
+                        newvolim_api_contracts::endpoints::SamMaskSessionDelete,
+                    >(
+                        &mask_origin,
+                        &newvolim_api_contracts::endpoints::DatasetItemPath {
+                            dataset,
+                            id: session.id,
+                        },
+                        &empty,
+                    ) {
+                        let _ = delete_route(&target).await;
+                    }
+                });
+            }
+        }
+        self.dataset.set(None);
+        self.dataset_key.set(None);
+        self.job_store.clear_label_preview();
+        self.dataset_runtime()
+            .apply(crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(
+                false,
+            ));
+        self.dataset_runtime()
+            .apply(crate::app::DatasetRuntimeCommand::NavigationSeedCleared);
+        self.update_busy();
+        true
+    }
+
+    pub(in crate::app) fn show_jobs(self) {
+        self.job_store.close_form();
+        self.route
+            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));
+        let selected = self
+            .job_store
+            .selected()
+            .get_untracked()
+            .map(|detail| detail.summary.id);
+        update_workspace_url(WorkspacePage::Jobs, None, selected.as_deref());
+        self.refresh_jobs();
+        if let Some(id) = selected {
+            self.select_job(id);
+        }
+    }
+
+    /// Apply a URL selected by browser history. Navigation methods may call the URL writer, but
+    /// it detects that this route is already current and therefore cannot create a history loop.
+    pub(in crate::app) fn restore_workspace_route(self, route: WorkspaceRoute) {
+        self.route.restore(route.clone());
+        match route.page {
+            WorkspacePage::Datasets => self.route.apply(crate::app::RouteCommand::PageOpened(
+                WorkspacePage::Datasets,
+            )),
+            WorkspacePage::Dataset => {
+                if let Some(dataset) = route.dataset {
+                    self.open(dataset);
+                } else {
+                    self.route.apply(crate::app::RouteCommand::PageOpened(
+                        WorkspacePage::Datasets,
+                    ));
+                }
+            }
+            WorkspacePage::Jobs => {
+                self.job_store.clear_selection();
+                self.show_jobs();
+                if let Some(job) = route.job {
+                    self.select_job(job);
+                }
+            }
+            WorkspacePage::Plates => {
+                self.show_plates();
+                if let Some(plate) = route.plate {
+                    self.open_plate(plate);
+                } else {
+                    self.plate.apply(crate::app::PlateCommand::Closed);
+                }
+            }
+            WorkspacePage::Analysis => {
+                self.show_analysis();
+                if let Some(collection) = route.collection {
+                    self.open_collection(collection);
+                } else {
+                    self.analysis
+                        .apply(crate::app::AnalysisCommand::DisplayCollection(None));
+                }
+            }
+        }
+    }
+
+    pub(in crate::app) fn show_upload(self) {
+        self.job_store
+            .select_form(crate::ui_capabilities::JobFormCapability::Convert);
+        self.job_store.clear_selection();
+        self.route
+            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));
+        update_workspace_url(WorkspacePage::Jobs, None, None);
+        self.refresh_jobs();
+    }
+}

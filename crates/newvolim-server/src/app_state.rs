@@ -1,13 +1,14 @@
 //! Application state and immutable service wiring.
 use super::{
     metadata_key_summaries, mpsc, AnnotationSnapshotStore, AnnotationStore, Arc, AtomicU64,
-    AuthStore, BTreeMap, CanonicalApiError, CatalogIdentityIndex, CatalogScanCoordinator,
-    CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, CollectionCatalog, DatasetId,
-    DatasetKind, DatasetList, DatasetListEntry, DatasetLocator, DatasetRecord, FeatureStore,
-    HashMap, JobStore, LiveCatalogSnapshot, ModelCatalog, MovieStore, PathBuf, PlateCatalog,
-    RegistryConfig, RenderDispatchCommand, RwLock, SamMaskStore, SamWorker, SessionStore,
-    StatusCode, UploadStore, ViewStore,
+    AuthStore, BTreeMap, CanonicalApiError, CatalogScanCoordinator, CatalogSource,
+    CatalogSourceCapabilities, CatalogSourceKind, CollectionCatalog, DatasetId, DatasetKind,
+    DatasetList, DatasetListEntry, DatasetLocator, DatasetRecord, FeatureStore, HashMap, JobStore,
+    LiveCatalogSnapshot, ModelCatalog, MovieStore, PathBuf, PlateCatalog, RegistryConfig,
+    RenderDispatchCommand, RwLock, SamMaskStore, SamWorker, SessionStore, StatusCode, UploadStore,
+    ViewStore,
 };
+use crate::catalog::identity_index::CatalogIdentityIndex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

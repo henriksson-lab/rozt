@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/newvolim-cache",
+    "crates/newvolim-api-contracts",
     "crates/newvolim-io",
     "crates/newvolim-desktop",
     "crates/newvolim-portable",

@@ -8,12 +8,12 @@ use crate::api::{
     LayerChannelSummary, SceneChunksRequest, SourceChunkValues, SourcePlaneChunksRequest,
     TileDisplayRecipe,
 };
+use crate::app::application::session::Session;
 use crate::app::http_client::{get_route_bytes, post_route, post_route_bytes};
 use crate::app::services::http_client::js_error;
 use crate::app::services::plane_cache::RawLabelTileKey;
 use crate::app::services::plane_cache::{RawLabelTileCache, RawSourcePlanCache};
 use crate::app::services::plane_viewport::PlaneViewport;
-use crate::app::services::session::Session;
 use crate::dataset_workspace::DatasetTabId;
 use crate::lifecycle::CancellationToken;
 use crate::plane_loading::{
@@ -519,7 +519,9 @@ pub(in crate::app) fn RawPlaneCanvas(
         let _ = session.layout_tick.get();
         let batch_generation = session.dataset_runtime().tile_generation().get();
         let workspace_identity = session.workspace_store().identity.get()?;
-        let owner = session.tab_owners.with_value(|owners| owners.current());
+        let owner = session
+            .resource_owners()
+            .with_tabs(|owners| owners.current());
         let (cache, label_cache, source_plan_cache) =
             session.dataset_caches_or_create(owner.id.authority.clone());
         let render_stream =
@@ -554,8 +556,8 @@ pub(in crate::app) fn RawPlaneCanvas(
                 batch_generation,
                 render_stream,
                 owner_token: session
-                    .tab_owners
-                    .with_value(|owners| owners.active().map(|owner| owner.request_token())),
+                    .resource_owners()
+                    .with_tabs(|owners| owners.active().map(|owner| owner.request_token())),
                 cache,
                 labels: current_label_layers
                     .into_iter()

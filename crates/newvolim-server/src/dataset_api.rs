@@ -1,24 +1,23 @@
 use super::{
-    apply_tile_recipe, catalog_index, dataset_identity, demand_scene_plan_only,
-    encode_source_chunks_binary, endpoints, finish_composition, header, image_group,
-    is_unrenderable, movie_job, physical_object_store, planned_scene_route_frame,
-    portable_pyramid_shapes_xyz, qupath_geojson, scoped_blocking, source_chunk_plan_only,
-    source_chunk_service, validate_render_extent, AnnotationDatasetSource, AnnotationImageInstance,
-    AnnotationLayer, AnnotationLayerCreateRequest, AnnotationSaveReport, AnnotationSaveTarget,
-    AnnotationSceneQuery, AnnotationStore, AnnotationVisibility, AppState, Arc, AxumPath, BTreeMap,
-    BinaryRouteResponse, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
-    CameraControls, CanonicalApiError, ChannelEdit, DatasetCatalogMetadata, DatasetImageDescriptor,
-    DatasetListEntry, FeatureStore, FrameSize, HashMap, HashSet, HeaderMap, HeaderName,
-    HeaderValue, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
-    ImageInstanceTransformEdit, ImageMetadataKeySummary, ImageMetadataPatchOperation,
-    ImageMetadataPatchResult, ImageMetadataPatchStatus, InstanceAnnotationQuery,
-    InstanceAnnotationSources, Instant, Json, LayerChannelSummary, LayerId, LayerVisibility,
-    LocalSession, MarkerSet, Mutex, NativePortableDrawRequest, Ordering, Path, PathBuf,
-    QuPathAnnotation, Query, RenderView, RoiSaveReport, RoiTableSummary, SceneChunksRequest,
-    ScenePlanParameters, ScenePlanRequest, SceneSettings, SessionStore, SourceChunkScalar,
-    SourcePlaneChunksRequest, State, StatusCode,
+    apply_tile_recipe, dataset_identity, demand_scene_plan_only, encode_source_chunks_binary,
+    endpoints, finish_composition, header, image_group, is_unrenderable, movie_job,
+    physical_object_store, planned_scene_route_frame, portable_pyramid_shapes_xyz, qupath_geojson,
+    scoped_blocking, source_chunk_plan_only, validate_render_extent, AnnotationDatasetSource,
+    AnnotationImageInstance, AnnotationLayer, AnnotationLayerCreateRequest, AnnotationSaveReport,
+    AnnotationSaveTarget, AnnotationSceneQuery, AnnotationStore, AnnotationVisibility, AppState,
+    Arc, AxumPath, BTreeMap, BinaryRouteResponse, BulkImageMetadataPatchRequest,
+    BulkImageMetadataPatchResponse, CameraControls, CanonicalApiError, ChannelEdit,
+    DatasetCatalogMetadata, DatasetImageDescriptor, DatasetListEntry, FeatureStore, FrameSize,
+    HashMap, HashSet, HeaderMap, HeaderName, HeaderValue, ImageInstanceAddRequest,
+    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceTransformEdit,
+    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchResult,
+    ImageMetadataPatchStatus, InstanceAnnotationQuery, InstanceAnnotationSources, Instant, Json,
+    LayerChannelSummary, LayerId, LayerVisibility, LocalSession, MarkerSet, Mutex,
+    NativePortableDrawRequest, Ordering, Path, PathBuf, QuPathAnnotation, Query, RenderView,
+    RoiSaveReport, RoiTableSummary, SceneChunksRequest, ScenePlanParameters, ScenePlanRequest,
+    SceneSettings, SessionStore, SourceChunkScalar, SourcePlaneChunksRequest, State, StatusCode,
 };
-use crate::catalog_routes::persist_catalog_generation;
+use crate::catalog::routes::persist_catalog_generation;
 
 mod metadata_values;
 use metadata_values::{
@@ -1006,7 +1005,7 @@ fn commit_catalog_metadata_updates(
                 format!("dataset {dataset} has no image root"),
             )
         })?;
-        let signature = catalog_index::metadata_signature(root).map_err(|message| {
+        let signature = crate::catalog::index::metadata_signature(root).map_err(|message| {
             CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
         })?;
         state
@@ -1534,7 +1533,7 @@ pub(super) async fn browser_scene_chunks(
     let sessions = state.sessions.clone();
     let batch = scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
-        source_chunk_service::read_words(&mut session, &body)
+        crate::render::source_chunks::read_words(&mut session, &body)
     })
     .await
     .map_err(|_| {
@@ -1580,7 +1579,7 @@ pub(super) async fn browser_source_chunks(
     let sessions = state.sessions.clone();
     let batch = scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
-        source_chunk_service::read_plane(&mut session, &body)
+        crate::render::source_chunks::read_plane(&mut session, &body)
     })
     .await
     .map_err(|_| {
@@ -1621,12 +1620,18 @@ pub(super) async fn browser_source_chunks(
     )
 }
 
-fn source_chunk_api_error(error: source_chunk_service::SourceChunkError) -> CanonicalApiError {
+fn source_chunk_api_error(
+    error: crate::render::source_chunks::SourceChunkError,
+) -> CanonicalApiError {
     let status = match &error {
-        source_chunk_service::SourceChunkError::Invalid(_) => StatusCode::BAD_REQUEST,
-        source_chunk_service::SourceChunkError::Superseded => StatusCode::CONFLICT,
-        source_chunk_service::SourceChunkError::Overloaded(_) => StatusCode::TOO_MANY_REQUESTS,
-        source_chunk_service::SourceChunkError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        crate::render::source_chunks::SourceChunkError::Invalid(_) => StatusCode::BAD_REQUEST,
+        crate::render::source_chunks::SourceChunkError::Superseded => StatusCode::CONFLICT,
+        crate::render::source_chunks::SourceChunkError::Overloaded(_) => {
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        crate::render::source_chunks::SourceChunkError::Internal(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     };
     CanonicalApiError::new(status, error.message().to_owned())
 }
@@ -1637,7 +1642,7 @@ pub(super) async fn retire_source_stream(
     Query(query): Query<newvolim_protocol::RenderStreamRetireQuery>,
 ) -> Result<StatusCode, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
-    source_chunk_service::retire_stream(
+    crate::render::source_chunks::retire_stream(
         query.render_client,
         query.render_stream,
         query.through_generation,

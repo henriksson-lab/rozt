@@ -15,7 +15,7 @@ use crate::app::services::measurement_store::{
 };
 use crate::app::services::presentation_store::PresentationCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
-use crate::app::services::session::Session;
+use crate::app::application::session::Session;
 #[cfg(feature = "ui-pane-movies")]
 use crate::app::view::sidebar_components::MoviePane;
 use crate::app::view::Ribbon;

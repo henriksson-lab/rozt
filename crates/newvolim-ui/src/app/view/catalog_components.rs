@@ -6,12 +6,12 @@ use crate::api::{
     CompatibleJobDefinitionsRequest, CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
     JobLaunchSource,
 };
+use crate::app::application::session::Session;
 use crate::app::core::catalog_persistence::{
     save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
 };
 use crate::app::core::job_support::job_dataset_inputs;
 use crate::app::http_client::{get_route, post_route};
-use crate::app::services::session::Session;
 use crate::catalog::{
     CatalogProjection, CatalogQuery, CatalogRowKind, CatalogTreeState, MetadataOperator,
     MetadataPredicate,
@@ -214,7 +214,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
         session
             .catalog_view
             .apply(crate::app::CatalogViewCommand::DirectoriesLoading);
-        let connection = session.connection_generation.get_value();
+        let connection = session.request_authority().connection_generation();
         let generation = directories_generation.get_value().wrapping_add(1).max(1);
         directories_generation.set_value(generation);
         let target = api::route_target::<newvolim_api_contracts::endpoints::CatalogDirectories>(
@@ -303,7 +303,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
         }
         compatible_jobs_loading.set(true);
         let origin = session.origin.get_untracked();
-        let connection = session.connection_generation.get_value();
+        let connection = session.request_authority().connection_generation();
         spawn_local(async move {
             let request = CompatibleJobDefinitionsRequest {
                 inputs: job_dataset_inputs("", &dataset_ids),
@@ -440,7 +440,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             if dataset_ids.is_empty() { return; }
                             launch_status.set(Some("Preparing job…".into()));
                             let origin = session.origin.get_untracked();
-                            let connection = session.connection_generation.get_value();
+                            let connection = session.request_authority().connection_generation();
                             let generation = launch_generation.get_value().wrapping_add(1).max(1);
                             launch_generation.set_value(generation);
                             let request = CreateJobLaunchDraftRequest {
@@ -635,7 +635,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             let mut created_components=parent.clone();
                             created_components.push(name.clone());
                             let origin=session.origin.get_untracked();
-                            let connection_generation=session.connection_generation.get_value();
+                            let connection_generation=session.request_authority().connection_generation();
                             let request_generation=session.begin_catalog_refresh_request();
                             organizing.set(true);
                             session.dispatch_ui(crate::app::SessionUiCommand::ErrorChanged(None));
@@ -678,7 +678,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             if datasets.is_empty(){return;}
                             let destination=move_destination.get_untracked().split('/').filter(|part|!part.is_empty()).map(str::to_owned).collect();
                             let origin=session.origin.get_untracked();
-                            let connection_generation=session.connection_generation.get_value();
+                            let connection_generation=session.request_authority().connection_generation();
                             let request_generation=move_generation.get_value().wrapping_add(1).max(1);
                             move_generation.set_value(request_generation);
                             organizing.set(true);

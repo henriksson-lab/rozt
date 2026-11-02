@@ -2,9 +2,9 @@
 use crate::api::{
     ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
 };
+use crate::app::application::session::Session;
 use crate::app::services::http_client::js_error;
 use crate::app::services::scene_mutation::SceneMutation;
-use crate::app::services::session::Session;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
@@ -15,93 +15,15 @@ pub(in crate::app) fn effective_placement(layer: &LayerChannelSummary) -> RigidP
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Candidate {
-    schema_version: u32,
-    reference_dataset_id: String,
-    reference_revision: String,
-    moving_dataset_id: String,
-    moving_revision: String,
-    physical_unit: String,
-    placement: RigidPlacement,
-    z_status: String,
-}
-
-impl Session {
-    fn placement_key(self, instance: &str) -> String {
-        format!(
-            "{}:{instance}",
-            self.dataset.get_untracked().unwrap_or_default()
-        )
-    }
-    pub(in crate::app) fn set_image_placement(
-        self,
-        layer_id: u64,
-        pose: RigidPlacement,
-        remember: bool,
-    ) {
-        if self.workspace_request_identity().is_none() {
-            return;
-        }
-        let Some(layer) = self
-            .workspace_store()
-            .layers
-            .get_untracked()
-            .into_iter()
-            .find(|l| l.layer_id == layer_id)
-        else {
-            return;
-        };
-        if layer_id == 0 {
-            self.fail("The reference image is fixed");
-            return;
-        }
-        let key = self.placement_key(&layer.instance_id);
-        let previous = effective_placement(&layer);
-        let edit = ImageInstancePlacementEdit {
-            placement: pose,
-            source_revision: layer.source_revision.clone(),
-            physical_unit: self.workspace_store().spatial_units.get_untracked()[0]
-                .clone()
-                .unwrap_or_default(),
-        };
-        self.queue_scene_mutation(SceneMutation::Placement {
-            layer: layer_id,
-            edit,
-            remember_previous: (remember && previous != pose).then_some((key, previous)),
-        });
-    }
-    fn import_placement(self, layer_id: u64, text: &str) -> Result<(), String> {
-        let candidate: Candidate =
-            serde_json::from_str(text).map_err(|e| format!("Candidate: {e}"))?;
-        let layers = self.workspace_store().layers.get_untracked();
-        let moving = layers
-            .iter()
-            .find(|l| l.layer_id == layer_id)
-            .ok_or("Moving image is missing")?;
-        let reference = layers
-            .iter()
-            .find(|l| l.layer_id == 0)
-            .ok_or("Reference image is missing")?;
-        if candidate.schema_version != 1
-            || candidate.reference_dataset_id != reference.dataset_id
-            || candidate.reference_revision != reference.source_revision
-            || candidate.moving_dataset_id != moving.dataset_id
-            || candidate.moving_revision != moving.source_revision
-        {
-            return Err("Candidate sources/revisions do not match these images".into());
-        }
-        let unit = self.workspace_store().spatial_units.get_untracked()[0]
-            .clone()
-            .unwrap_or_default();
-        if candidate.physical_unit != unit {
-            return Err(format!("Candidate unit must be {unit}"));
-        }
-        if candidate.z_status != "unverified" && candidate.z_status != "verified" {
-            return Err("Candidate must explicitly declare zStatus: unverified or verified".into());
-        }
-        self.set_image_placement(layer_id, candidate.placement, true);
-        Ok(())
-    }
+pub(in crate::app) struct Candidate {
+    pub(in crate::app) schema_version: u32,
+    pub(in crate::app) reference_dataset_id: String,
+    pub(in crate::app) reference_revision: String,
+    pub(in crate::app) moving_dataset_id: String,
+    pub(in crate::app) moving_revision: String,
+    pub(in crate::app) physical_unit: String,
+    pub(in crate::app) placement: RigidPlacement,
+    pub(in crate::app) z_status: String,
 }
 
 #[component]

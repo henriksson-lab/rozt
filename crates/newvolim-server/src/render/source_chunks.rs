@@ -1,0 +1,857 @@
+//! Immutable source-chunk access shared by the 2-D and 3-D browser transports.
+//!
+//! Display recipes are deliberately absent. A source request validates one layer/channel identity
+//! and may select a timepoint on the request-local session clone, but never enables a channel or
+//! changes its LUT just to make source pixels readable.
+
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use axum::body::{Body, Bytes};
+use newvolim_portable::{
+    routes::{layer_chunk_native_plane, layer_chunk_words},
+    session::{LocalSession, NativeChunkScalar},
+};
+use newvolim_protocol::{
+    RenderStreamId, SceneChunksRequest, SourceIdentity, SourcePlaneChunksRequest, Xyz,
+};
+use rayon::prelude::*;
+
+pub const MAX_CHUNKS_PER_REQUEST: usize = 256;
+const MAX_DECODED_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_SOURCE_BYTES: usize = 512 * 1024 * 1024;
+const SUPERSEDED_BATCH: &str = "superseded source chunk batch";
+const LATEST_BATCH_LIMIT: usize = 4_096;
+const LATEST_BATCH_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ChunkDecodeKey {
+    source: SourceIdentity,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    chunk: Xyz<u32>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BatchKey {
+    view_scope: newvolim_protocol::ViewSessionId,
+    render_client: newvolim_protocol::RenderClientId,
+    source: SourceIdentity,
+    layer_id: u64,
+    source_index: u32,
+    stream: RenderStreamId,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatestBatch {
+    generation: u64,
+    last_seen: Instant,
+    active: usize,
+    retired_through: Option<u64>,
+}
+
+struct BatchLease<'a> {
+    scheduler: &'a ChunkScheduler,
+    key: BatchKey,
+    generation: u64,
+}
+
+impl BatchLease<'_> {
+    fn current(&self) -> Result<(), String> {
+        self.scheduler.current(&self.key, self.generation)
+    }
+}
+
+impl Drop for BatchLease<'_> {
+    fn drop(&mut self) {
+        self.scheduler.finish(&self.key);
+    }
+}
+
+#[derive(Default)]
+struct ChunkScheduler {
+    flights: newvolim_cache::MutexFlightRegistry<ChunkDecodeKey>,
+    latest: Mutex<HashMap<BatchKey, LatestBatch>>,
+}
+
+#[derive(Default)]
+struct SourceByteAdmission {
+    in_use: Mutex<usize>,
+}
+
+struct SourceByteLease {
+    admission: &'static SourceByteAdmission,
+    charged: usize,
+}
+
+impl Drop for SourceByteLease {
+    fn drop(&mut self) {
+        if let Ok(mut in_use) = self.admission.in_use.lock() {
+            *in_use = in_use.saturating_sub(self.charged);
+        }
+    }
+}
+
+/// Keeps the process-wide byte lease alive through response encoding in the route handler.
+pub struct AdmittedSourceBatch<T> {
+    pub value: T,
+    _lease: SourceByteLease,
+}
+
+pub enum SourceChunkError {
+    Invalid(String),
+    Superseded,
+    Overloaded(String),
+    Internal(String),
+}
+
+impl From<String> for SourceChunkError {
+    fn from(message: String) -> Self {
+        Self::Internal(message)
+    }
+}
+
+impl SourceChunkError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Invalid(message) | Self::Overloaded(message) | Self::Internal(message) => message,
+            Self::Superseded => SUPERSEDED_BATCH,
+        }
+    }
+
+    fn scheduler(message: String) -> Self {
+        if message == SUPERSEDED_BATCH {
+            Self::Superseded
+        } else if message.contains("registry is at capacity") {
+            Self::Overloaded(message)
+        } else {
+            Self::Internal(message)
+        }
+    }
+}
+
+pub struct AdmittedSourceBytes {
+    bytes: Vec<u8>,
+    lease: SourceByteLease,
+}
+
+enum SourceBodyState {
+    Data(AdmittedSourceBytes),
+    Lease(SourceByteLease),
+}
+
+impl<T> AdmittedSourceBatch<T> {
+    pub fn into_bytes(self, bytes: Vec<u8>) -> AdmittedSourceBytes {
+        AdmittedSourceBytes {
+            bytes,
+            lease: self._lease,
+        }
+    }
+}
+
+impl AdmittedSourceBytes {
+    /// The body stream retains admission after yielding its data frame and releases it only when
+    /// Hyper polls completion or drops the body. Response buffering therefore remains inside the
+    /// same process-wide memory authority as decoding and encoding.
+    pub fn into_body(self) -> Body {
+        let stream =
+            futures_util::stream::unfold(Some(SourceBodyState::Data(self)), |state| async move {
+                match state {
+                    Some(SourceBodyState::Data(admitted)) => Some((
+                        Ok::<Bytes, Infallible>(Bytes::from(admitted.bytes)),
+                        Some(SourceBodyState::Lease(admitted.lease)),
+                    )),
+                    Some(SourceBodyState::Lease(_lease)) => None,
+                    None => None,
+                }
+            });
+        Body::from_stream(stream)
+    }
+}
+
+fn byte_admission() -> &'static SourceByteAdmission {
+    static ADMISSION: OnceLock<SourceByteAdmission> = OnceLock::new();
+    ADMISSION.get_or_init(SourceByteAdmission::default)
+}
+
+fn admit_bytes(
+    budget: newvolim_portable::session::ChunkTransportBudget,
+) -> Result<SourceByteLease, SourceChunkError> {
+    if budget.decoded_bytes > MAX_DECODED_BYTES_PER_REQUEST {
+        return Err(SourceChunkError::Invalid(format!(
+            "source request decodes {} bytes; per-request limit is {}",
+            budget.decoded_bytes, MAX_DECODED_BYTES_PER_REQUEST
+        )));
+    }
+    if budget.response_bytes > MAX_RESPONSE_BYTES_PER_REQUEST {
+        return Err(SourceChunkError::Invalid(format!(
+            "source response is {} bytes; per-request limit is {}",
+            budget.response_bytes, MAX_RESPONSE_BYTES_PER_REQUEST
+        )));
+    }
+    // The decoded/native batch and encoded transport buffer coexist while the response is built.
+    // Charge both response representations unless the encoder is later changed to consume the
+    // batch in place.
+    let response_peak = budget
+        .response_bytes
+        .checked_mul(2)
+        .ok_or_else(|| SourceChunkError::Invalid("source response peak overflow".into()))?;
+    let charged = budget
+        .decoded_bytes
+        .checked_add(response_peak)
+        .ok_or_else(|| SourceChunkError::Invalid("source request byte charge overflow".into()))?;
+    let admission = byte_admission();
+    let mut in_use = admission.in_use.lock().map_err(|_| {
+        SourceChunkError::Internal("source byte-admission lock was poisoned".into())
+    })?;
+    let next = in_use.checked_add(charged).ok_or_else(|| {
+        SourceChunkError::Internal("concurrent source byte charge overflow".into())
+    })?;
+    if next > MAX_CONCURRENT_SOURCE_BYTES {
+        return Err(SourceChunkError::Overloaded(format!(
+            "source chunk service is at its {} byte concurrent limit",
+            MAX_CONCURRENT_SOURCE_BYTES
+        )));
+    }
+    *in_use = next;
+    drop(in_use);
+    Ok(SourceByteLease { admission, charged })
+}
+
+fn transport_budget(
+    session: &LocalSession,
+    selector: &SourceSelector,
+    chunks: &[Xyz<u32>],
+) -> Result<newvolim_portable::session::ChunkTransportBudget, String> {
+    let coordinates = chunks
+        .iter()
+        .map(|chunk| chunk.0.map(u64::from))
+        .collect::<Vec<_>>();
+    session
+        .layer_chunk_transport_budget(
+            newvolim_scene::LayerId(selector.layer_id),
+            selector.level,
+            selector.source_index,
+            &coordinates,
+        )
+        .map_err(|error| error.to_string())
+}
+
+impl ChunkScheduler {
+    fn retire(
+        &self,
+        render_client: newvolim_protocol::RenderClientId,
+        stream: RenderStreamId,
+        through_generation: Option<u64>,
+    ) -> Result<(), String> {
+        let view_scope = crate::current_view_scope()
+            .ok_or("source stream requests require a bound view session")?;
+        let workspace = stream.workspace_retirement_token();
+        let mut latest = self
+            .latest
+            .lock()
+            .map_err(|_| "source batch registry lock was poisoned")?;
+        let cutoff = through_generation.unwrap_or(u64::MAX);
+        for (key, batch) in latest.iter_mut() {
+            let matches = key.view_scope == view_scope
+                && key.render_client == render_client
+                && workspace.map_or(key.stream == stream, |token| {
+                    key.stream.belongs_to_workspace(token)
+                });
+            if matches {
+                batch.retired_through =
+                    Some(batch.retired_through.map_or(cutoff, |old| old.max(cutoff)));
+            }
+        }
+        Ok(())
+    }
+    fn begin(
+        &self,
+        selector: &SourceSelector,
+        render_client: newvolim_protocol::RenderClientId,
+        stream: RenderStreamId,
+        generation: u64,
+    ) -> Result<BatchLease<'_>, String> {
+        let key = BatchKey {
+            view_scope: crate::current_view_scope()
+                .ok_or("source chunk requests require a bound view session")?,
+            render_client,
+            source: selector.source.clone(),
+            layer_id: selector.layer_id,
+            source_index: selector.source_index,
+            stream,
+        };
+        let mut latest = self
+            .latest
+            .lock()
+            .map_err(|_| "source batch registry lock was poisoned")?;
+        let now = Instant::now();
+        latest.retain(|_, batch| {
+            batch.active != 0 || now.duration_since(batch.last_seen) <= LATEST_BATCH_TTL
+        });
+        if latest.len() >= LATEST_BATCH_LIMIT && !latest.contains_key(&key) {
+            return Err(
+                "source batch stream registry is at capacity; retry after stale streams expire"
+                    .into(),
+            );
+        }
+        let known = latest.entry(key.clone()).or_insert(LatestBatch {
+            generation,
+            last_seen: now,
+            active: 0,
+            retired_through: None,
+        });
+        if generation < known.generation
+            || known
+                .retired_through
+                .is_some_and(|cutoff| generation <= cutoff)
+        {
+            return Err(SUPERSEDED_BATCH.into());
+        }
+        known.generation = generation;
+        known.last_seen = now;
+        known.active = known
+            .active
+            .checked_add(1)
+            .ok_or("source batch lease count overflow")?;
+        Ok(BatchLease {
+            scheduler: self,
+            key,
+            generation,
+        })
+    }
+
+    fn current(&self, key: &BatchKey, generation: u64) -> Result<(), String> {
+        let mut latest = self
+            .latest
+            .lock()
+            .map_err(|_| "source batch registry lock was poisoned")?;
+        let Some(known) = latest.get_mut(key) else {
+            return Err(SUPERSEDED_BATCH.into());
+        };
+        if known.generation > generation
+            || known
+                .retired_through
+                .is_some_and(|cutoff| generation <= cutoff)
+        {
+            Err(SUPERSEDED_BATCH.into())
+        } else {
+            known.last_seen = Instant::now();
+            Ok(())
+        }
+    }
+
+    fn finish(&self, key: &BatchKey) {
+        let Ok(mut latest) = self.latest.lock() else {
+            return;
+        };
+        if let Some(batch) = latest.get_mut(key) {
+            batch.active = batch.active.saturating_sub(1);
+        }
+    }
+
+    fn flights(
+        &self,
+        selector: &SourceSelector,
+        chunks: &[Xyz<u32>],
+    ) -> Result<Vec<Arc<Mutex<()>>>, String> {
+        let mut keys = chunks
+            .iter()
+            .copied()
+            .map(|chunk| ChunkDecodeKey {
+                source: selector.source.clone(),
+                layer_id: selector.layer_id,
+                level: selector.level,
+                source_index: selector.source_index,
+                chunk,
+            })
+            .collect::<Vec<_>>();
+        keys.sort_by_key(|key| key.chunk);
+        keys.dedup();
+        self.flights.acquire_many(keys).map_err(str::to_owned)
+    }
+}
+
+pub fn retire_stream(
+    render_client: newvolim_protocol::RenderClientId,
+    stream: RenderStreamId,
+    through_generation: Option<u64>,
+) -> Result<(), String> {
+    scheduler().retire(render_client, stream, through_generation)
+}
+
+fn scheduler() -> &'static ChunkScheduler {
+    static SCHEDULER: OnceLock<ChunkScheduler> = OnceLock::new();
+    SCHEDULER.get_or_init(ChunkScheduler::default)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceSelector {
+    pub layer_id: u64,
+    pub source: SourceIdentity,
+    pub level: u32,
+    pub source_index: u32,
+}
+
+impl From<&SceneChunksRequest> for SourceSelector {
+    fn from(request: &SceneChunksRequest) -> Self {
+        Self {
+            layer_id: request.layer_id,
+            source: request.source.clone(),
+            level: request.level,
+            source_index: request.source_index,
+        }
+    }
+}
+
+impl From<&SourcePlaneChunksRequest> for SourceSelector {
+    fn from(request: &SourcePlaneChunksRequest) -> Self {
+        Self {
+            layer_id: request.layer_id,
+            source: request.source.clone(),
+            level: request.level,
+            source_index: request.source_index,
+        }
+    }
+}
+
+pub fn validate_chunk_count(count: usize) -> Result<(), String> {
+    if (1..=MAX_CHUNKS_PER_REQUEST).contains(&count) {
+        Ok(())
+    } else {
+        Err(format!(
+            "ask for 1..={MAX_CHUNKS_PER_REQUEST} chunks per request"
+        ))
+    }
+}
+
+/// Apply request-scoped time selection and prove that the immutable source identity still matches
+/// the plan from which the browser obtained its chunk coordinates.
+pub fn prepare(session: &mut LocalSession, selector: &SourceSelector) -> Result<(), String> {
+    session
+        .set_timepoint(selector.source.timepoint)
+        .map_err(|error| error.to_string())?;
+    let source = session
+        .layer_channels()
+        .into_iter()
+        .find(|layer| layer.layer_id == selector.layer_id)
+        .ok_or("chunk source instance is absent")?;
+    if !source
+        .channels
+        .iter()
+        .any(|channel| channel.source_index as u32 == selector.source_index)
+    {
+        return Err("chunk source channel is absent".into());
+    }
+    let actual = session
+        .source_identity(
+            newvolim_scene::LayerId(selector.layer_id),
+            session.timepoint(),
+        )
+        .map_err(|error| error.to_string())?;
+    if selector.source != actual {
+        return Err("chunk source identity changed; replan the frame".into());
+    }
+    Ok(())
+}
+
+pub fn read_words(
+    session: &mut LocalSession,
+    request: &SceneChunksRequest,
+) -> Result<AdmittedSourceBatch<Vec<Vec<u32>>>, SourceChunkError> {
+    validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
+    let selector = SourceSelector::from(request);
+    let batch = scheduler()
+        .begin(
+            &selector,
+            request.render_client,
+            request.render_stream,
+            request.batch_generation,
+        )
+        .map_err(SourceChunkError::scheduler)?;
+    prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
+    let lease = admit_bytes(
+        transport_budget(session, &selector, &request.chunks).map_err(SourceChunkError::Invalid)?,
+    )?;
+    let flights = scheduler()
+        .flights(&selector, &request.chunks)
+        .map_err(SourceChunkError::Internal)?;
+    let _guards = flights
+        .iter()
+        .map(|flight| {
+            flight
+                .lock()
+                .map_err(|_| "source chunk flight lock was poisoned".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(SourceChunkError::Internal)?;
+    batch.current().map_err(SourceChunkError::scheduler)?;
+    let value = layer_chunk_words(
+        session,
+        request.layer_id,
+        request.level,
+        request.source_index,
+        &request.chunks,
+    )
+    .map_err(SourceChunkError::Internal)?;
+    Ok(AdmittedSourceBatch {
+        value,
+        _lease: lease,
+    })
+}
+
+fn decode_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .thread_name(|index| format!("rozt-source-chunk-{index}"))
+            .build()
+            .expect("fixed source chunk pool")
+    })
+}
+
+pub fn read_plane(
+    session: &mut LocalSession,
+    request: &SourcePlaneChunksRequest,
+) -> Result<AdmittedSourceBatch<(NativeChunkScalar, Vec<Vec<u8>>)>, SourceChunkError> {
+    validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
+    let selector = SourceSelector::from(request);
+    let batch = scheduler()
+        .begin(
+            &selector,
+            request.render_client,
+            request.render_stream,
+            request.batch_generation,
+        )
+        .map_err(SourceChunkError::scheduler)?;
+    prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
+    let lease = admit_bytes(
+        transport_budget(session, &selector, &request.chunks).map_err(SourceChunkError::Invalid)?,
+    )?;
+    let flights = scheduler()
+        .flights(&selector, &request.chunks)
+        .map_err(SourceChunkError::Internal)?;
+    let _guards = flights
+        .iter()
+        .map(|flight| {
+            flight
+                .lock()
+                .map_err(|_| "source chunk flight lock was poisoned".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(SourceChunkError::Internal)?;
+    batch.current().map_err(SourceChunkError::scheduler)?;
+    let frame = request.plane.frame();
+    let pool = decode_pool();
+    let group_size = request
+        .chunks
+        .len()
+        .div_ceil(pool.current_num_threads())
+        .max(1);
+    let groups = pool
+        .install(|| {
+            request
+                .chunks
+                .par_chunks(group_size)
+                .map(|group| {
+                    // JSON keeps the established array wire shape. This is the sole conversion into
+                    // the typed XYZ source boundary used below.
+                    layer_chunk_native_plane(
+                        session,
+                        request.layer_id,
+                        request.level,
+                        request.source_index,
+                        group,
+                        frame,
+                        request.cut,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(SourceChunkError::Internal)?;
+    let scalar = groups.first().map(|group| group.0).ok_or_else(|| {
+        SourceChunkError::Internal("native chunk request produced no groups".into())
+    })?;
+    let mut chunks = Vec::with_capacity(request.chunks.len());
+    for (group_scalar, group_chunks) in groups {
+        if group_scalar != scalar {
+            return Err(SourceChunkError::Internal(
+                "native chunk groups disagree on scalar type".into(),
+            ));
+        }
+        chunks.extend(group_chunks);
+    }
+    Ok(AdmittedSourceBatch {
+        value: (scalar, chunks),
+        _lease: lease,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use newvolim_portable::session::ChunkTransportBudget;
+    use newvolim_protocol::{Axis3, OrthogonalPlane, RenderStreamId, SourceIdentity, Xyz};
+
+    use crate::render::source_chunks::admit_bytes;
+    use crate::render::source_chunks::BatchKey;
+    use crate::render::source_chunks::ChunkScheduler;
+    use crate::render::source_chunks::SourceSelector;
+    use crate::render::source_chunks::SUPERSEDED_BATCH;
+
+    #[test]
+    fn byte_admission_rejects_cost_before_source_io() {
+        let error = admit_bytes(ChunkTransportBudget {
+            decoded_bytes: crate::render::source_chunks::MAX_DECODED_BYTES_PER_REQUEST + 1,
+            response_bytes: 0,
+        })
+        .err()
+        .expect("oversized decoded source batch must be rejected");
+        assert!(error.message().contains("per-request limit"));
+
+        let error = admit_bytes(ChunkTransportBudget {
+            decoded_bytes: 0,
+            response_bytes: crate::render::source_chunks::MAX_RESPONSE_BYTES_PER_REQUEST + 1,
+        })
+        .err()
+        .expect("oversized encoded source batch must be rejected");
+        assert!(error.message().contains("per-request limit"));
+    }
+
+    #[test]
+    fn planes_have_one_axis_per_role() {
+        for plane in [
+            OrthogonalPlane::Xy,
+            OrthogonalPlane::Xz,
+            OrthogonalPlane::Yz,
+        ] {
+            let frame = plane.frame();
+            assert_ne!(frame.horizontal, frame.vertical);
+            assert_ne!(frame.horizontal, frame.cut);
+            assert_ne!(frame.vertical, frame.cut);
+            let xyz = frame.plane_to_xyz_typed([11, 22], 33);
+            assert_eq!(frame.xyz_to_plane_typed(xyz), ([11, 22], 33));
+            assert_eq!(
+                [xyz[Axis3::X], xyz[Axis3::Y], xyz[Axis3::Z]],
+                xyz.into_array()
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_single_flights_typed_chunks_and_cancels_waiting_old_batches() {
+        let scheduler = ChunkScheduler::default();
+        let selector = SourceSelector {
+            layer_id: 7,
+            source: SourceIdentity {
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+                publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                    newvolim_protocol::DatasetVersion(1),
+                )
+                .unwrap(),
+                source_revision: "rev-2".into(),
+                layer_instance: "primary".into(),
+                timepoint: 3,
+            },
+            level: 1,
+            source_index: 0,
+        };
+        let chunks = [Xyz::new(2, 1, 0), Xyz::new(2, 1, 0)];
+        let first = scheduler.flights(&selector, &chunks).unwrap();
+        let second = scheduler.flights(&selector, &chunks).unwrap();
+        assert_eq!(first.len(), 1, "duplicates have one decode plan");
+        assert!(std::sync::Arc::ptr_eq(&first[0], &second[0]));
+
+        let scope = newvolim_protocol::ViewSessionId::from_server_token(
+            "00000000-0000-0000-0000-000000000010".into(),
+        )
+        .unwrap();
+        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+            let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
+            let old = scheduler
+                .begin(&selector, client, RenderStreamId::pane(0), 4)
+                .unwrap();
+            scheduler
+                .begin(&selector, client, RenderStreamId::pane(0), 5)
+                .unwrap();
+            assert_eq!(old.current().unwrap_err(), SUPERSEDED_BATCH);
+            // Plane and volume streams share decode flights but not cancellation generations.
+            assert!(scheduler
+                .begin(&selector, client, RenderStreamId::VOLUME, 1)
+                .is_ok());
+        });
+    }
+
+    #[test]
+    fn workspace_retirement_removes_every_owned_plane_stream_only() {
+        let scheduler = ChunkScheduler::default();
+        let selector = SourceSelector {
+            layer_id: 7,
+            source: SourceIdentity {
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+                publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                    newvolim_protocol::DatasetVersion(1),
+                )
+                .unwrap(),
+                source_revision: "rev-2".into(),
+                layer_instance: "primary".into(),
+                timepoint: 3,
+            },
+            level: 1,
+            source_index: 0,
+        };
+        let scope = newvolim_protocol::ViewSessionId::from_server_token(
+            "00000000-0000-0000-0000-000000000011".into(),
+        )
+        .unwrap();
+        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+            let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
+            scheduler
+                .begin(&selector, client, RenderStreamId::workspace_pane(11, 0), 1)
+                .unwrap();
+            scheduler
+                .begin(&selector, client, RenderStreamId::workspace_pane(11, 2), 1)
+                .unwrap();
+            scheduler
+                .begin(&selector, client, RenderStreamId::workspace_pane(12, 0), 1)
+                .unwrap();
+            scheduler
+                .begin(&selector, client, RenderStreamId::analysis_pane(0), 1)
+                .unwrap();
+
+            scheduler
+                .retire(client, RenderStreamId::workspace_volume(11), None)
+                .unwrap();
+        });
+        let latest = scheduler.latest.lock().unwrap();
+        assert_eq!(latest.len(), 4);
+        assert!(latest
+            .iter()
+            .filter(|(key, _)| key.stream.belongs_to_workspace(11))
+            .all(|(_, batch)| batch.retired_through == Some(u64::MAX)));
+        assert!(latest
+            .keys()
+            .any(|key| key.stream == RenderStreamId::workspace_pane(12, 0)));
+        assert!(latest
+            .keys()
+            .any(|key| key.stream == RenderStreamId::analysis_pane(0)));
+    }
+
+    #[test]
+    fn delayed_workspace_retirement_cannot_remove_a_resumed_generation() {
+        let scheduler = ChunkScheduler::default();
+        let selector = SourceSelector {
+            layer_id: 7,
+            source: SourceIdentity {
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+                publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                    newvolim_protocol::DatasetVersion(1),
+                )
+                .unwrap(),
+                source_revision: "rev-2".into(),
+                layer_instance: "primary".into(),
+                timepoint: 3,
+            },
+            level: 1,
+            source_index: 0,
+        };
+        let scope = newvolim_protocol::ViewSessionId::from_server_token(
+            "00000000-0000-0000-0000-000000000012".into(),
+        )
+        .unwrap();
+        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+            let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
+            let stream = RenderStreamId::workspace_pane(21, 0);
+            scheduler.begin(&selector, client, stream, 8).unwrap();
+            scheduler
+                .retire(client, RenderStreamId::workspace_volume(21), Some(7))
+                .unwrap();
+            assert!(scheduler.latest.lock().unwrap().contains_key(&BatchKey {
+                view_scope: crate::current_view_scope().unwrap(),
+                render_client: client,
+                source: selector.source.clone(),
+                layer_id: selector.layer_id,
+                source_index: selector.source_index,
+                stream,
+            }));
+        });
+    }
+
+    #[test]
+    fn retirement_is_a_tombstone_while_an_admitted_batch_lease_exists() {
+        let scheduler = ChunkScheduler::default();
+        let selector = SourceSelector {
+            layer_id: 3,
+            source: SourceIdentity {
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+                publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                    newvolim_protocol::DatasetVersion(1),
+                )
+                .unwrap(),
+                source_revision: "rev".into(),
+                layer_instance: "primary".into(),
+                timepoint: 0,
+            },
+            level: 0,
+            source_index: 0,
+        };
+        let scope = newvolim_protocol::ViewSessionId::from_server_token(
+            "00000000-0000-0000-0000-000000000013".into(),
+        )
+        .unwrap();
+        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+            let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
+            let stream = RenderStreamId::pane(0);
+            let lease = scheduler.begin(&selector, client, stream, 4).unwrap();
+            scheduler.retire(client, stream, Some(4)).unwrap();
+            assert_eq!(lease.current().unwrap_err(), SUPERSEDED_BATCH);
+            drop(lease);
+            assert_eq!(
+                scheduler.begin(&selector, client, stream, 4).err().unwrap(),
+                SUPERSEDED_BATCH
+            );
+        });
+    }
+
+    #[test]
+    fn retirement_is_scoped_to_the_owning_render_client() {
+        let scheduler = ChunkScheduler::default();
+        let selector = SourceSelector {
+            layer_id: 4,
+            source: SourceIdentity {
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+                publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                    newvolim_protocol::DatasetVersion(1),
+                )
+                .unwrap(),
+                source_revision: "rev".into(),
+                layer_instance: "primary".into(),
+                timepoint: 0,
+            },
+            level: 0,
+            source_index: 0,
+        };
+        let scope = newvolim_protocol::ViewSessionId::from_server_token(
+            "00000000-0000-0000-0000-000000000014".into(),
+        )
+        .unwrap();
+        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+            let first =
+                newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::new(1).unwrap());
+            let second =
+                newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::new(2).unwrap());
+            let stream = RenderStreamId::pane(0);
+            let first_lease = scheduler.begin(&selector, first, stream, 1).unwrap();
+            let second_lease = scheduler.begin(&selector, second, stream, 1).unwrap();
+            scheduler.retire(first, stream, None).unwrap();
+            assert_eq!(first_lease.current().unwrap_err(), SUPERSEDED_BATCH);
+            second_lease.current().unwrap();
+        });
+    }
+}
