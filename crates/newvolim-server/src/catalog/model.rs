@@ -6,6 +6,28 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::plates::model::PlateRecord;
+use crate::{catalog::identity_index::CatalogIdentityIndex, collection_store::CollectionCatalog};
+use newvolim_protocol::DatasetListEntry;
+use std::collections::HashMap;
+
+use crate::plates::model::PlateCatalog;
+
+/// One immutable, atomically installed catalog generation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveCatalogSnapshot {
+    pub(crate) identity: CatalogIdentityIndex,
+    pub(crate) datasets: HashMap<String, PathBuf>,
+    pub(crate) overlays: HashMap<String, PathBuf>,
+    /// Metadata/publication identity observed when this generation was installed. Controlled
+    /// publications still bump the monotonic dataset version even when this digest is unchanged.
+    pub(crate) fingerprints: HashMap<String, String>,
+    pub(crate) entries: Vec<DatasetListEntry>,
+    pub(crate) plates: PlateCatalog,
+    /// Collection manifests belong to the same immutable generation as datasets and metadata.
+    /// A rescan constructs a detached catalogue and installs both owners in one pointer swap.
+    pub(crate) collections: CollectionCatalog,
+    pub(crate) revision: u64,
+}
 
 /// Everything discoverable during one filesystem pass. Paths, rather than browser IDs, are
 /// cached so naming and authorization remain deterministic when configuration changes.

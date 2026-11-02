@@ -4,6 +4,36 @@ use std::{
 };
 
 use crate::filesystem_capability::RetainedDirectory;
+use crate::plates::model::PlateCatalog;
+use newvolim_protocol::DatasetListEntry;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedCatalogSnapshot {
+    /// Durable canonical identity records. Path maps remain compatible with snapshots written
+    /// before stable dataset IDs existed.
+    #[serde(default)]
+    pub(crate) identity_records: Vec<PersistedDatasetIdentity>,
+    pub(crate) datasets: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) overlays: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) entries: Vec<DatasetListEntry>,
+    #[serde(default)]
+    pub(crate) plates: PlateCatalog,
+    #[serde(default)]
+    pub(crate) collection_manifests: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PersistedDatasetIdentity {
+    pub(crate) id: newvolim_protocol::CanonicalDatasetId,
+    pub(crate) legacy_name: String,
+    pub(crate) image_path: String,
+    pub(crate) feature_path: String,
+}
 
 #[cfg(test)]
 pub(crate) fn move_catalog_paths(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {

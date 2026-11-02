@@ -10,6 +10,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::{
+    catalog::config::{CatalogSourceConfig, RegistryConfig},
     catalog::{
         index::CatalogIndex,
         metadata_summary::catalog_metadata,
@@ -18,7 +19,6 @@ use crate::{
             UnifiedCatalogDiscovery,
         },
     },
-    config::{CatalogSourceConfig, RegistryConfig},
     dataset_identity, image_group,
     jobs::store::model::JobOutputRoot,
     plates::model::{PlateCatalog, PlateRecord},

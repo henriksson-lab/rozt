@@ -8,10 +8,11 @@ use crate::scientific_session_registry;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{self, AnnotationStore},
-    app_state::{AppState, PersistedCatalogSnapshot},
+    app_state::AppState,
     auth_store::{self, AuthStore},
     batch_backend::SlurmBackendConfig,
     catalog::{
+        config::{CatalogSourceConfig, RegistryConfig},
         coordinator::CatalogScanCoordinator,
         directories::{create_catalog_directory, list_catalog_directories},
         discovery::{
@@ -20,11 +21,13 @@ use crate::{
             with_overlay_entries,
         },
         lifecycle::snapshot::restore_persisted_catalog,
+        model::LiveCatalogSnapshot,
         move_transaction::move_catalog_datasets,
         routes::{
             catalog_scan_status, catalog_service, get_plate, invalidate_dataset, list_datasets,
             list_plates, refresh_dataset_metadata_catalog, rescan_datasets,
         },
+        storage::PersistedCatalogSnapshot,
     },
     checkpoint_digest_cache::CheckpointDigestCache,
     cli::{Args, AuthMode, Command, GuestCommand, JobBackendChoice, UserCommand},
@@ -34,7 +37,6 @@ use crate::{
         refresh_collection_metadata, rescan_collections,
     },
     collection_store::CollectionCatalog,
-    config::{CatalogSourceConfig, LiveCatalogSnapshot, RegistryConfig},
     dataset::{
         annotations::{
             add_annotation, annotation_layer, annotation_layers, annotation_projection,

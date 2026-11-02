@@ -1,19 +1,20 @@
 //! Catalog scan, publication, restoration, and snapshot lifecycle ownership.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use crate::annotation_store::AnnotationStore;
 use crate::app_state::AppState;
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
 use crate::catalog::coordinator::CatalogScanCoordinator;
 use crate::catalog::identity_index::CatalogIdentityIndex;
-use crate::config::{LiveCatalogSnapshot, RegistryConfig};
+use crate::catalog::service::CatalogSnapshotStore;
+use crate::catalog::{config::RegistryConfig, model::LiveCatalogSnapshot};
 use crate::features::store::FeatureStore;
 use crate::session_store::SessionStore;
 
 #[derive(Clone)]
 pub(crate) struct CatalogContext {
-    pub(super) catalog: Arc<RwLock<Arc<LiveCatalogSnapshot>>>,
+    pub(super) catalog: CatalogSnapshotStore,
     pub(crate) catalog_scan: CatalogScanCoordinator,
     pub(crate) registry_config: RegistryConfig,
     pub(super) sessions: SessionStore,

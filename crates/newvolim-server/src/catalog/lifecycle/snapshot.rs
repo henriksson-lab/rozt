@@ -2,11 +2,11 @@
 
 use super::context::CatalogContext;
 
-use crate::app_state::{PersistedCatalogSnapshot, PersistedDatasetIdentity};
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::catalog::model::is_dataset_name;
+use crate::catalog::model::LiveCatalogSnapshot;
+use crate::catalog::storage::{PersistedCatalogSnapshot, PersistedDatasetIdentity};
 use crate::clock::unix_now_ms;
-use crate::config::LiveCatalogSnapshot;
 use crate::plates::model::PlateCatalog;
 use newvolim_io::LocalSourcePolicy;
 use newvolim_protocol::DatasetListEntry;

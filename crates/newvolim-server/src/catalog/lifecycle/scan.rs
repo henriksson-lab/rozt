@@ -9,8 +9,8 @@ use crate::catalog::discovery::{
     with_overlay_entries,
 };
 use crate::catalog::identity_index::CatalogIdentityIndex;
+use crate::catalog::model::LiveCatalogSnapshot;
 use crate::clock::unix_now_ms;
-use crate::config::LiveCatalogSnapshot;
 use crate::dataset_revision::zarr_metadata_revision;
 use crate::server_services::scoped_blocking;
 use newvolim_protocol::{CatalogScanMode, CatalogScanStatus, DatasetVersion};

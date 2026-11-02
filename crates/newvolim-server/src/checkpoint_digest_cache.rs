@@ -1,4 +1,3 @@
-use crate::config::CachedCheckpointDigest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -6,6 +5,13 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct CachedCheckpointDigest {
+    pub(crate) bytes: u64,
+    pub(crate) modified_ns: u128,
+    pub(crate) revision_id: String,
+}
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct CheckpointDigestCache {

@@ -17,6 +17,7 @@ mod cli;
 mod clock;
 mod collection_routes;
 mod collection_store;
+#[cfg(test)]
 mod config;
 mod dataset;
 mod dataset_identity;

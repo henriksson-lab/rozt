@@ -2,18 +2,15 @@
 
 use super::SamError;
 use crate::{
-    app_state::AppState, auth_store::AuthStore, config::LiveCatalogSnapshot,
+    app_state::AppState, auth_store::AuthStore, catalog::service::CatalogSnapshotStore,
     features::store::FeatureStore, model_catalog::ModelCatalog, sam_mask_store::SamMaskStore,
     sam_worker::SamWorker, session_store::SessionStore,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, RwLock},
-};
+use std::path::PathBuf;
 
 #[derive(Clone)]
 pub(crate) struct SamContext {
-    catalog: Arc<RwLock<Arc<LiveCatalogSnapshot>>>,
+    catalog: CatalogSnapshotStore,
     pub(crate) sessions: SessionStore,
     pub(crate) features: FeatureStore,
     pub(crate) auth: AuthStore,
