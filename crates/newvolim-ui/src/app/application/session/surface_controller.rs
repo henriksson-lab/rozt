@@ -3,13 +3,14 @@
 //! The sidebar emits typed commands and renders the rows projection. Route construction,
 //! transport, cancellation, stale-response admission, and volume refresh effects stay here.
 
-use crate::app::application::session::{Session, SessionUiCommand};
+use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::services::http_client::{
     delete_route_abortable, get_route_abortable, patch_route_abortable,
 };
+use crate::session_shell::SessionShellCommand;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_api_contracts::endpoints::{
@@ -246,7 +247,7 @@ impl SurfaceController {
     fn apply(self, document: PhysicalObjectDocument) {
         self.rows.set(document.annotations);
         self.session
-            .dispatch_ui(SessionUiCommand::ErrorChanged(None));
+            .dispatch_ui(SessionShellCommand::ErrorChanged(None));
         self.session.request_volume();
     }
 }

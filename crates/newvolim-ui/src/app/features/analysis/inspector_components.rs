@@ -1,7 +1,7 @@
-use crate::app::application::session::Session;
 use crate::app::application::session::analysis_inspector_controller::{
     AnalysisInspectorCommand, AnalysisInspectorController,
 };
+use crate::app::application::session::Session;
 use crate::app::core::job_support::format_job_timestamp;
 use crate::app::features::analysis::model::{
     AnalysisHistogramMode, Embedding3dTransform, EmbeddingCanvasTransform, EmbeddingProjector,
@@ -153,7 +153,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                 })
             })
             .collect();
-        let _ = session.layout_tick.get();
+        let _ = session.shell.layout_revision().get();
         Some((
             RawPlaneState {
                 tab_id: crate::dataset_workspace::DatasetTabId {
@@ -214,7 +214,7 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
     });
     let viewport = move || -> Option<PlaneViewport> {
         let _ = layout_tick.get();
-        let _ = session.layout_tick.get();
+        let _ = session.shell.layout_revision().get();
         let _ = session
             .resources
             .presentation()

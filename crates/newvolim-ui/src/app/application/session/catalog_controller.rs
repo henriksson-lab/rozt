@@ -1,6 +1,6 @@
 //! Authority-bound controller for front-page catalog requests.
 
-use crate::app::application::session::{Session, SessionUiCommand};
+use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::catalog_persistence::save_catalog_expanded_paths;
 use crate::app::core::job_support::job_dataset_inputs;
@@ -9,6 +9,7 @@ use crate::app::core::route_store::RouteCommand;
 use crate::app::services::catalog_view_store::CatalogViewCommand;
 use crate::app::services::http_client::{get_route_abortable, post_route};
 use crate::catalog_choices::{catalog_job_definition, job_kind_for_definition};
+use crate::session_shell::SessionShellCommand;
 use crate::workspace_route::{open_jobs_launch_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -331,7 +332,7 @@ impl CatalogRequestController {
         };
         self.organizing.set(true);
         self.session
-            .dispatch_ui(SessionUiCommand::ErrorChanged(None));
+            .dispatch_ui(SessionShellCommand::ErrorChanged(None));
         let origin = self.session.origin.get_untracked();
         let connection = self.session.request_authority().connection_generation();
         let target = crate::transport::core::route_target::<
@@ -374,7 +375,7 @@ impl CatalogRequestController {
                         &self.session.catalog_view.expanded_paths.get_untracked(),
                     );
                     self.session
-                        .dispatch_ui(SessionUiCommand::StatusChanged(format!(
+                        .dispatch_ui(SessionShellCommand::StatusChanged(format!(
                             "Created folder {name}"
                         )));
                     self.directory_created_revision
@@ -400,9 +401,9 @@ impl CatalogRequestController {
         };
         self.organizing.set(true);
         self.session
-            .dispatch_ui(SessionUiCommand::ErrorChanged(None));
+            .dispatch_ui(SessionShellCommand::ErrorChanged(None));
         self.session
-            .dispatch_ui(SessionUiCommand::StatusChanged(format!(
+            .dispatch_ui(SessionShellCommand::StatusChanged(format!(
                 "Moving {} image{}…",
                 datasets.len(),
                 if datasets.len() == 1 { "" } else { "s" }
@@ -440,7 +441,7 @@ impl CatalogRequestController {
                         .catalog_view
                         .apply(CatalogViewCommand::SelectionCleared);
                     self.session
-                        .dispatch_ui(SessionUiCommand::StatusChanged("Images moved".into()));
+                        .dispatch_ui(SessionShellCommand::StatusChanged("Images moved".into()));
                     self.datasets_moved_revision
                         .update(|revision| *revision = revision.wrapping_add(1).max(1));
                     self.refresh_directories(&origin, connection, &source, &ticket)

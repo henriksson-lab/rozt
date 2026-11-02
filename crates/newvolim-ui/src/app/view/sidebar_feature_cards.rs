@@ -174,7 +174,7 @@ pub(super) fn SamObjectControls() -> impl IntoView {
                             session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionsLoaded(Vec::new()));
                             session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
                             session.queue_sam_work_area_save();
-                            session.dispatch_ui(crate::app::application::session::SessionUiCommand::StatusChanged("Segmentation model changed; run Preview again".into()));
+                            session.dispatch_ui(crate::session_shell::SessionShellCommand::StatusChanged("Segmentation model changed; run Preview again".into()));
                         }>
                         <Show when=move || !session.resources.segmentation().models().get().is_empty()
                             fallback=|| view! { <option value="">"Development predictor"</option> }>

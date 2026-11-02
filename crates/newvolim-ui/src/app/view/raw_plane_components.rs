@@ -58,7 +58,7 @@ pub(in crate::app) fn RawPlaneCanvas(
         let shape_xyz = session.resources.workspace().voxel_shape.get()?;
         let current_label_layers = session.resources.features().label_layers().get();
         let current_hovered_labels = session.resources.features().hovered_labels().get();
-        let _ = session.layout_tick.get();
+        let _ = session.shell.layout_revision().get();
         let batch_generation = session.resources.runtime().tile_generation().get();
         let workspace_identity = session.resources.workspace().identity.get()?;
         let owner = session.resources.current_tab();

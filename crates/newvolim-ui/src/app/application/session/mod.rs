@@ -64,8 +64,8 @@ mod vessel_tracing;
 use crate::app::core::camera::rotate_xyz;
 use crate::app::core::catalog_persistence::save_open_datasets;
 use crate::app::core::render_policy::{
-    INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM, fit_size_to_aspect, nearest_interaction_scale_bucket,
-    scaled_preview_size,
+    fit_size_to_aspect, nearest_interaction_scale_bucket, scaled_preview_size,
+    INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
 };
 use crate::app::core::route_store::{RouteCommand, RouteStore};
 use crate::app::services::browser_geometry::{css_display_size, physical_size};
@@ -93,12 +93,12 @@ use crate::dataset_workspace::DatasetCommand;
 use crate::navigation::{VoxelFocus, VoxelIndex};
 use crate::plane_mapping::{drag_orientation, normalized_focus_xyz, roll_orientation};
 use crate::scene_requests::SceneMutation;
-use crate::session_shell::SessionShellState;
+use crate::session_shell::{SessionShellCommand, SessionShellState};
 use crate::tracking_state::SeriesMode;
 use crate::transport::render::api_origin;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
-use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use capabilities::{AnalysisActions, PlateActions, SamCapability, TrackingCapability};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -189,23 +189,10 @@ pub(in crate::app) struct Session {
     /// browser has had a frame to apply it.
     /// Explicit navigation lifecycle. Dataset metadata may provide a shape before any view has
     /// chosen a focus, so shape availability cannot stand in for initialized navigation.
-    /// Bumped on window resize so pane geometry recomputes.
-    /// Read-only shell projections. All mutation is routed through `shell` commands.
-    pub(in crate::app) layout_tick: ReadSignal<u32>,
-    pub(in crate::app) status: ReadSignal<String>,
-    pub(in crate::app) error: ReadSignal<Option<String>>,
-    /// A sticky note in the status line (why the renderer fell back), cleared on the next
-    /// renderer or view change.
-    pub(in crate::app) notice: ReadSignal<Option<String>>,
     /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
     pub(in crate::app) panel_open: RwSignal<bool>,
-    pub(in crate::app) busy: ReadSignal<bool>,
 }
-
-/// Presentation-shell commands are the only write boundary exposed to Leptos views. Scientific
-/// state uses its domain stores; these commands cover only shell text/disclosure/input state.
-pub(in crate::app) use crate::session_shell::SessionShellCommand as SessionUiCommand;
 
 impl Session {
     pub(in crate::app) fn begin_catalog_refresh_request(self) -> u64 {
@@ -220,15 +207,15 @@ impl Session {
         self.requests
     }
 
-    pub(in crate::app) fn dispatch_ui(self, command: SessionUiCommand) {
+    pub(in crate::app) fn dispatch_ui(self, command: SessionShellCommand) {
         let before = SessionShellState {
             panel_open: self.panel_open.get_untracked(),
-            layout_revision: self.layout_tick.get_untracked(),
+            layout_revision: self.shell.layout_revision().get_untracked(),
             origin_entry: self.origin_entry.get_untracked(),
-            status: self.status.get_untracked(),
-            error: self.error.get_untracked(),
-            notice: self.notice.get_untracked(),
-            busy: self.busy.get_untracked(),
+            status: self.shell.status_projection().get_untracked(),
+            error: self.shell.error_projection().get_untracked(),
+            notice: self.shell.notice_projection().get_untracked(),
+            busy: self.shell.busy_projection().get_untracked(),
         };
         let mut state = before.clone();
         state.apply(command);
@@ -256,15 +243,15 @@ impl Session {
     }
 
     pub(in crate::app) fn set_ui_status(self, status: impl Into<String>) {
-        self.dispatch_ui(SessionUiCommand::StatusChanged(status.into()));
+        self.dispatch_ui(SessionShellCommand::StatusChanged(status.into()));
     }
 
     pub(in crate::app) fn clear_ui_error(self) {
-        self.dispatch_ui(SessionUiCommand::ErrorChanged(None));
+        self.dispatch_ui(SessionShellCommand::ErrorChanged(None));
     }
 
     pub(in crate::app) fn mark_layout_changed(self) {
-        self.dispatch_ui(SessionUiCommand::LayoutChanged);
+        self.dispatch_ui(SessionShellCommand::LayoutChanged);
     }
     pub(in crate::app) fn accepts_connection(self, generation: u64, origin: &str) -> bool {
         self.requests.accepts_connection(generation) && self.origin.get_untracked() == origin

@@ -1,6 +1,6 @@
 //! Top-level Leptos composition view.
 
-use super::catalog_components::{FrontPage, LoginPage, auth_blocked, dataset_refused};
+use super::catalog_components::{auth_blocked, dataset_refused, FrontPage, LoginPage};
 use super::input_policy::keyboard_event_edits_field;
 use super::sidebar_components::{BuildPyramidAction, Sidebar};
 use super::workspace_components::ViewerShell;
@@ -17,10 +17,10 @@ use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
 use crate::ui_capabilities::{
-    ToolCapability as AnnotationTool, UiCapability, UiCapabilityClass, capability,
-    compiled_capabilities,
+    capability, compiled_capabilities, ToolCapability as AnnotationTool, UiCapability,
+    UiCapabilityClass,
 };
-use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
 use newvolim_protocol::JobLifecycleState;
 
@@ -94,11 +94,9 @@ fn assert_workspace_page_adapter_parity() {
                 .any(|adapter| adapter.page == page)
         })
     );
-    assert!(
-        WORKSPACE_PAGE_ADAPTERS
-            .iter()
-            .all(|adapter| capability(UiCapability::WorkspacePage(adapter.page)).compiled())
-    );
+    assert!(WORKSPACE_PAGE_ADAPTERS
+        .iter()
+        .all(|adapter| capability(UiCapability::WorkspacePage(adapter.page)).compiled()));
 }
 
 fn mount_workspace_page(page: WorkspacePage) -> AnyView {
@@ -134,7 +132,7 @@ fn DatasetPage() -> impl IntoView {
                     class="panel-toggle"
                     class:collapsed=move || !session.panel_open.get()
                     title="Show or hide the layer panel"
-                    on:click=move |_| session.dispatch_ui(crate::app::application::session::SessionUiCommand::TogglePanel)
+                    on:click=move |_| session.dispatch_ui(crate::session_shell::SessionShellCommand::TogglePanel)
                 >
                     {move || if session.panel_open.get() { "»" } else { "«" }}
                 </button>
@@ -145,13 +143,13 @@ fn DatasetPage() -> impl IntoView {
                             <span class="refused-title">"This dataset cannot be displayed as stored."</span>
                         }>
                             <span class="busy">"●"</span>
-                            <span>{move || session.status.get()}</span>
+                            <span>{move || session.shell.status_projection().get()}</span>
                         </Show>
-                        <Show when=move || session.error.get().is_some()>
-                            <span class="error">{move || session.error.get().unwrap_or_default()}</span>
+                        <Show when=move || session.shell.error_projection().get().is_some()>
+                            <span class="error">{move || session.shell.error_projection().get().unwrap_or_default()}</span>
                         </Show>
                         {move || {
-                            let shown = session.error.get().unwrap_or_default();
+                            let shown = session.shell.error_projection().get().unwrap_or_default();
                             session.resources.workspace().layers.get().into_iter()
                                 .filter_map(|layer| layer.storage?.three_d_error)
                                 .filter(|error| *error != shown)
@@ -212,7 +210,7 @@ pub fn App() -> impl IntoView {
         }
     });
     window_event_listener(leptos::ev::resize, move |_| {
-        session.dispatch_ui(crate::app::application::session::SessionUiCommand::LayoutChanged);
+        session.dispatch_ui(crate::session_shell::SessionShellCommand::LayoutChanged);
         if session.dataset.get_untracked().is_some() {
             session.request_volume();
         }

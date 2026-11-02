@@ -1,9 +1,9 @@
 //! Catalog and login views.
-use super::metadata_components::{BulkMetadataEditor, ImageMetadataEditor, metadata_property_text};
-use crate::app::application::session::Session;
+use super::metadata_components::{metadata_property_text, BulkMetadataEditor, ImageMetadataEditor};
 use crate::app::application::session::catalog_controller::{
     CatalogRequestCommand, CatalogRequestController,
 };
+use crate::app::application::session::Session;
 use crate::app::core::catalog_persistence::{
     save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
 };
@@ -75,7 +75,7 @@ pub(in crate::app) fn LoginPage() -> impl IntoView {
                     <button type="button" class="plain-button guest-button" title="No password needed. The guest account may be read-only."
                         on:click=move |_| session.login_guest()>"Continue as guest"</button>
                 </Show>
-                <Show when=move || session.error.get().is_some()><div class="error">{move || session.error.get().unwrap_or_default()}</div></Show>
+                <Show when=move || session.shell.error_projection().get().is_some()><div class="error">{move || session.shell.error_projection().get().unwrap_or_default()}</div></Show>
             </form>
         </div>
     }
@@ -489,16 +489,16 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                         type="url"
                         placeholder="server URL (empty = this page's origin)"
                         prop:value=move || session.origin_entry.get()
-                        on:input=move |ev| session.dispatch_ui(crate::app::application::session::SessionUiCommand::OriginEntryChanged(event_target_value(&ev)))
+                        on:input=move |ev| session.dispatch_ui(crate::session_shell::SessionShellCommand::OriginEntryChanged(event_target_value(&ev)))
                         on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { session.connect() }
                     />
                     <button class="plain-button" title="Reuse unchanged indexed subtrees and metadata" on:click=move |_| session.rescan_datasets(false)>"Rescan"</button>
                     <button class="plain-button" title="Ignore the index and audit every configured directory" on:click=move |_| session.rescan_datasets(true)>"Full audit"</button>
                     <button class="plain-button" title="Reload image metadata without scanning for datasets" on:click=move |_| session.refresh_catalog_metadata()>"Refresh metadata"</button>
                 </div>
-                <div class="hint">{move || session.status.get()}</div>
-                <Show when=move || session.error.get().is_some()>
-                    <div class="error">{move || session.error.get().unwrap_or_default()}</div>
+                <div class="hint">{move || session.shell.status_projection().get()}</div>
+                <Show when=move || session.shell.error_projection().get().is_some()>
+                    <div class="error">{move || session.shell.error_projection().get().unwrap_or_default()}</div>
                 </Show>
             </div>
             <Show when=move || create_directory_open.get()>

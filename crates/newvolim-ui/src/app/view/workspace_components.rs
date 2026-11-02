@@ -249,8 +249,8 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                 {move||session.resources.measurements().review_undo_toast().get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.resources.measurements().apply(MeasurementCommand::ReviewUndoDismissed)>"×"</button></div>}})}
             </Show>
             <div class="status-bar">
-                <span class:busy=move || session.busy.get()>{move || if session.busy.get() { "●" } else { "○" }}</span>
-                <span>{move || session.status.get()}</span>
+                <span class:busy=move || session.shell.busy_projection().get()>{move || if session.shell.busy_projection().get() { "●" } else { "○" }}</span>
+                <span>{move || session.shell.status_projection().get()}</span>
                 <Show when=move || session.resources.measurements().feature_loading().get()>
                     <span class="readout busy">"Loading labels and detections…"</span>
                 </Show>
@@ -277,11 +277,11 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                 <Show when=move || !is_2d()>
                     <span class="readout">{move || format!("3D zoom {:.2}", session.resources.presentation().camera().get().zoom)}</span>
                 </Show>
-                <Show when=move || session.notice.get().is_some()>
-                    <span class="error">{move || session.notice.get().unwrap_or_default()}</span>
+                <Show when=move || session.shell.notice_projection().get().is_some()>
+                    <span class="error">{move || session.shell.notice_projection().get().unwrap_or_default()}</span>
                 </Show>
-                <Show when=move || session.error.get().is_some()>
-                    <span class="error">{move || session.error.get().unwrap_or_default()}</span>
+                <Show when=move || session.shell.error_projection().get().is_some()>
+                    <span class="error">{move || session.shell.error_projection().get().unwrap_or_default()}</span>
                 </Show>
             </div>
         </div>

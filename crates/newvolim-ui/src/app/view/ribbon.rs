@@ -16,7 +16,8 @@ use crate::app::tool_icon::annotation_tool_icon;
 use crate::tracking_state::TrackScope;
 use crate::ui_capabilities::{
     capability, compiled, compiled_capabilities, PaneCapability as PanePreset,
-    ToolCapability as AnnotationTool, ToolWorkspace, UiCapability, UiCapabilityClass,
+    RibbonCapability as RibbonTab, ToolCapability as AnnotationTool, ToolWorkspace, UiCapability,
+    UiCapabilityClass,
 };
 use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
@@ -24,8 +25,6 @@ use newvolim_protocol::{
     AnnotationLayerKind, OrthogonalPlane, SamAcceptMode, SamPropagationDirection,
     SamPropagationState,
 };
-
-pub use crate::ui_capabilities::RibbonCapability as RibbonTab;
 
 impl RibbonTab {
     fn label(self) -> &'static str {

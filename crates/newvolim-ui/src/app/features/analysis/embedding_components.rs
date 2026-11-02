@@ -206,7 +206,7 @@ pub(super) fn EmbeddingCanvas() -> impl IntoView {
         let current_drag = drag_current.get();
         let view_3d = session.analysis.embedding_3d.get();
         let camera = session.analysis.embedding_camera.get();
-        let _ = session.layout_tick.get();
+        let _ = session.shell.layout_revision().get();
         let (Some(sample), Some(canvas)) = (sample, canvas_ref.get()) else {
             return;
         };

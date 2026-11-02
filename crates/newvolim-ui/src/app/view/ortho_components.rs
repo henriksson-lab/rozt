@@ -81,7 +81,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     // The pane size and independent pixels-per-voxel scales at zoom 1. Using the NGFF spacing
     // here keeps anisotropic side views physically registered instead of treating Z as square.
     let projection = move || -> Option<OrthoPaneProjection> {
-        let _ = session.layout_tick.get();
+        let _ = session.shell.layout_revision().get();
         let pane = node_ref.get()?;
         let rect = pane.get_bounding_client_rect();
         let shape = session.resources.workspace().voxel_shape.get()?;
@@ -206,7 +206,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         session.load_plane_objects(plane, projection.object_query_bounds(slab));
     });
     Effect::new(move |_| {
-        let _ = session.layout_tick.get();
+        let _ = session.shell.layout_revision().get();
         let Some(viewport) = viewport() else { return };
         let Some(canvas) = object_canvas.get() else {
             return;

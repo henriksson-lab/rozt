@@ -380,7 +380,7 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
             .shows_volume();
         let renderer = session.resources.presentation().renderer().get();
         let _ = session.resources.workspace().layers.get();
-        let _ = session.layout_tick.get();
+        let _ = session.shell.layout_revision().get();
         let canvas_mounted = session
             .resources
             .render()

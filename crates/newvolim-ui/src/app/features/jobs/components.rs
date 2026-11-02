@@ -11,11 +11,11 @@ use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
 use crate::transport::jobs::job_artifact_url;
 use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{
-    UiCapability, UiCapabilityClass, capability, compiled_capabilities, job_form_available,
-    job_form_for_key,
+    capability, compiled_capabilities, job_form_available, job_form_for_key, UiCapability,
+    UiCapabilityClass,
 };
 use crate::workspace_presentation::ViewMode;
-use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -443,9 +443,9 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                     <Show when=move || launch.error.get().is_some()>
                         <div class="error">{move || launch.error.get().unwrap_or_default()}</div>
                     </Show>
-                    <Show when=move || session.error.get().is_some()>
+                    <Show when=move || session.shell.error_projection().get().is_some()>
                         <div class="error job-submission-error" role="alert">
-                            {move || session.error.get().unwrap_or_default()}
+                            {move || session.shell.error_projection().get().unwrap_or_default()}
                         </div>
                     </Show>
                     <Show when=move || new_job_kind.get().is_some_and(|form| {

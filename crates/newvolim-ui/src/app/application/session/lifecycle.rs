@@ -16,7 +16,7 @@ use crate::lifecycle::ResourcePhase;
 use crate::navigation::VoxelFocus;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use crate::workspace_presentation::{PaneId, ViewMode};
-use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -307,10 +307,6 @@ impl Session {
             workspace_requests,
             shell,
         );
-        let status = shell.status_projection();
-        let error = shell.error_projection();
-        let notice = shell.notice_projection();
-        let busy = shell.busy_projection();
         let route = RouteStore::new(WorkspaceRoute::parse(
             &window().location().search().unwrap_or_default(),
         ));
@@ -371,12 +367,7 @@ impl Session {
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
             plate,
-            layout_tick: shell.layout_revision(),
-            status,
-            error,
-            notice,
             panel_open: RwSignal::new(true),
-            busy,
         }
     }
 
