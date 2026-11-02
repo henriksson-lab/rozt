@@ -344,13 +344,6 @@ impl Session {
                     ));
                 }),
             ),
-            #[cfg(not(any(
-                feature = "ui-ribbon-tracking",
-                feature = "ui-pane-gating",
-                feature = "ui-pane-tracking",
-                feature = "ui-overlay-tracking"
-            )))]
-            tracking_capability: super::capabilities::TrackingCapability,
             analysis,
             identity,
             catalog_view: CatalogViewStore::new(),

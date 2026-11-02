@@ -239,10 +239,10 @@ impl Session {
                     trails: selected_id
                         .is_none()
                         .then(|| {
-                            layer
-                                .summary
-                                .timepoints
-                                .and_then(|_| self.trail_overlay(&layer.summary.name, pixel_ratio))
+                            layer.summary.timepoints.and_then(|_| {
+                                self.tracking_actions()
+                                    .trail_overlay(&layer.summary.name, pixel_ratio)
+                            })
                         })
                         .flatten(),
                     color_by: layer.color_by,
@@ -255,7 +255,7 @@ impl Session {
                     }),
                 }
             })
-            .flat_map(|request| self.restrict_tracking_overlay(request))
+            .flat_map(|request| self.tracking_actions().restrict_overlay(request))
             .collect()
     }
 

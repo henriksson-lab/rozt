@@ -103,7 +103,7 @@ use crate::transport::render::api_origin;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
-use capabilities::{AnalysisActions, PlateActions, TrackingCapability};
+use capabilities::{AnalysisActions, PlateActions};
 use identity_store::{SessionIdentityCommand, SessionIdentityStore};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -122,13 +122,6 @@ pub(in crate::app) struct Session {
     /// reached through a Session `Deref` compatibility projection.
     pub(in crate::app) analysis_actions: AnalysisActions,
     pub(in crate::app) plate_actions: PlateActions,
-    #[cfg(not(any(
-        feature = "ui-ribbon-tracking",
-        feature = "ui-pane-gating",
-        feature = "ui-pane-tracking",
-        feature = "ui-overlay-tracking"
-    )))]
-    tracking_capability: TrackingCapability,
     /// Active-tab scientific state is owned by domain stores. Components address these owners
     /// directly; the composition root does not mirror their projections as compatibility fields.
     pub(in crate::app) analysis: AnalysisDomainStore,
@@ -808,7 +801,7 @@ impl Session {
         self.close_line_profile();
         self.queue_settings();
         self.reload_timed_objects();
-        self.on_tracking_timepoint();
+        self.tracking_actions().on_tracking_timepoint();
     }
 
     pub fn set_time_selection_policy(self, policy: TimeSelectionPolicy) {
@@ -881,24 +874,24 @@ impl Session {
                 .apply(MeasurementCommand::ObjectMarkerCacheUpdated(None));
         }
         if effects.tracking_objects_reveal {
-            self.reveal_tracking_objects();
+            self.tracking_actions().reveal_tracking_objects();
         }
         if effects.tracking_isolation_sync {
-            self.sync_tracking_isolation();
+            self.tracking_actions().sync_tracking_isolation();
         }
         if effects.tracking_highlight {
-            self.highlight_track_label();
+            self.tracking_actions().highlight_track_label();
         }
         if effects.trail_reload {
-            self.reload_trails();
+            self.tracking_actions().reload_trails();
         }
         if effects.series_reload {
-            self.load_series();
+            self.tracking_actions().load_series();
         }
         if effects.lineage_series_reload
             && self.resources.features().series().get_untracked().mode == SeriesMode::Lineage
         {
-            self.load_series();
+            self.tracking_actions().load_series();
         }
         if effects.volume_rebuild {
             self.request_volume();

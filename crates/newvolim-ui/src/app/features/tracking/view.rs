@@ -79,7 +79,7 @@ pub fn TrackingControls() -> impl IntoView {
             <div class="hint">"Trails (2D and 3D), track stepping and the lineage and time-series panels are in the ribbon's Tracking tab."</div>
             <div class="feature-card">
                 <div class="card-header"><span class="card-title">"Selected track"</span>
-                    <Show when=move || session.resources.features().selected_track().get().is_some()><button class="plain-button" title="Clear selection" on:click=move |_| session.clear_track()>"×"</button></Show>
+                    <Show when=move || session.resources.features().selected_track().get().is_some()><button class="plain-button" title="Clear selection" on:click=move |_| session.tracking_actions().clear_track()>"×"</button></Show>
                 </div>
                 <div class="card-content">
                     {move || match session.resources.features().selected_track().get() {
@@ -102,7 +102,7 @@ pub fn TrackingControls() -> impl IntoView {
                             let parents = detail.as_ref().map(|d| d.parents.clone()).unwrap_or_default();
                             let children = detail.as_ref().map(|d| d.children.clone()).unwrap_or_default();
                             let neighbour = move |edge: TrackEdge, objects: String| view! {
-                                <button class="plain-button" style=format!("border-color:{}", color_css(edge.track)) on:click=move |_| session.select_track(objects.clone(), edge.track)>{format!("{} ({})", edge.track, link_kind_name(edge.kind))}</button>
+                                <button class="plain-button" style=format!("border-color:{}", color_css(edge.track)) on:click=move |_| session.tracking_actions().select_track(objects.clone(), edge.track)>{format!("{} ({})", edge.track, link_kind_name(edge.kind))}</button>
                             };
                             let parent_objects = objects.clone();
                             let child_objects = objects.clone();
@@ -111,20 +111,20 @@ pub fn TrackingControls() -> impl IntoView {
                                 {info.map(|info| view! { <div class="hint">{info}</div> })}
                                 <div class="hint">{here}</div>
                                 <div class="row">
-                                    <button class="plain-button" on:click=move |_| session.step_track(-1)>"◀ frame"</button>
-                                    <button class="plain-button" on:click=move |_| session.step_track(1)>"frame ▶"</button>
+                                    <button class="plain-button" on:click=move |_| session.tracking_actions().step_track(-1)>"◀ frame"</button>
+                                    <button class="plain-button" on:click=move |_| session.tracking_actions().step_track(1)>"frame ▶"</button>
                                 </div>
                                 {(!parents.is_empty()).then(|| view! { <div class="row wrap"><span>"Parents"</span>{parents.into_iter().map(|e| neighbour(e, parent_objects.clone())).collect_view()}</div> })}
                                 {(!children.is_empty()).then(|| view! { <div class="row wrap"><span>"Children"</span>{children.into_iter().map(|e| neighbour(e, child_objects.clone())).collect_view()}</div> })}
                                 <label class="compact-control">"Scope"<select on:change=move |ev| {
                                     let scope = match event_target_value(&ev).as_str() { "ancestors" => TrackScope::Ancestors, "descendants" => TrackScope::Descendants, "lineage" => TrackScope::Lineage, _ => TrackScope::Track };
-                                    session.set_tracking_scope(scope);
+                                    session.tracking_actions().set_tracking_scope(scope);
                                 }>
                                     {[(TrackScope::Track, "track"), (TrackScope::Ancestors, "ancestors"), (TrackScope::Descendants, "descendants"), (TrackScope::Lineage, "lineage")].into_iter().map(|(scope, value)| view! { <option value=value prop:selected=selection.scope == scope>{scope_name(scope)}</option> }).collect_view()}
                                 </select></label>
                                 <div class="row wrap">
                                     <button class="plain-button" on:click=move |_| session.set_pane_preset(PanePreset::TwoDLineage)>"Lineage pane"</button>
-                                    <button class="plain-button" on:click=move |_| { session.change_series_mode(SeriesMode::Track); session.set_pane_preset(PanePreset::TwoDSeries) }>"Time series"</button>
+                                    <button class="plain-button" on:click=move |_| { session.tracking_actions().change_series_mode(SeriesMode::Track); session.set_pane_preset(PanePreset::TwoDSeries) }>"Time series"</button>
                                 </div>
                             }.into_any()
                         }
@@ -446,8 +446,8 @@ pub fn LineagePanel() -> impl IntoView {
                                     view! {
                                         <tr tabindex="0" class:selected=move || session.resources.features().track_lineage().get().is_some_and(|l|l.tracks.iter().any(|t|t.track_id==root))
                                             title="Select the whole lineage"
-                                            on:click=move |_| session.select_lineage(click_objects.clone(),root)
-                                            on:keydown=move |ev: web_sys::KeyboardEvent| {if ev.key()=="Enter" || ev.key()==" " {ev.prevent_default();session.select_lineage(key_objects.clone(),root);}}>
+                                            on:click=move |_| session.tracking_actions().select_lineage(click_objects.clone(),root)
+                                            on:keydown=move |ev: web_sys::KeyboardEvent| {if ev.key()=="Enter" || ev.key()==" " {ev.prevent_default();session.tracking_actions().select_lineage(key_objects.clone(),root);}}>
                                             <td>{component.root_name.clone().map_or_else(|| root.to_string(), |name| format!("{name} ({root})"))}</td><td>{component.tracks}</td><td>{component.branch_events}</td>
                                             <td>{format!("{} one · {} both · {} neither{}",component.one,component.both,component.neither,if component.uncertain>0 {format!(" · {} uncertain",component.uncertain)} else {String::new()})}</td>
                                             <td>{format!("{}–{}",component.t_start,component.t_end)}</td><td>{component.bubbles}</td>
@@ -553,7 +553,7 @@ pub fn LineagePanel() -> impl IntoView {
                                     let fraction = (f64::from(ev.client_x()) - rect.left()) / rect.width() * width;
                                     (f64::from(t0) + (fraction - left) / (width - left - 10.0) * span).floor()
                                 }).unwrap_or(f64::from(t_start));
-                                session.select_track(objects.clone(), id);
+                                session.tracking_actions().select_track(objects.clone(), id);
                                 session.set_timepoint((t.max(f64::from(t_start)) as u32).min(t_end));
                             }>
                                 <title>{reasons}</title>
@@ -712,16 +712,16 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                    <div class="row wrap">
                        <label class="compact-control">"Show"<select on:change=move |ev| {
                            let mode = match event_target_value(&ev).as_str() { "lineage" => SeriesMode::Lineage, "population" => SeriesMode::Population, _ => SeriesMode::Track };
-                           session.change_series_mode(mode);
+                           session.tracking_actions().change_series_mode(mode);
                        }>
                            <option value="track" prop:selected=move || session.resources.features().series().get().mode == SeriesMode::Track>"selected track"</option>
                            <option value="lineage" prop:selected=move || session.resources.features().series().get().mode == SeriesMode::Lineage>"selected lineage"</option>
                            <option value="population" prop:selected=move || session.resources.features().series().get().mode == SeriesMode::Population>"tracks in view (gate if shown)"</option>
                        </select></label>
-                       <label class="compact-control">"Column"<select on:change=move |ev| session.change_series_column(event_target_value(&ev))>
+                       <label class="compact-control">"Column"<select on:change=move |ev| session.tracking_actions().change_series_column(event_target_value(&ev))>
                            {move || { let current = session.resources.features().series().get().column; columns().into_iter().map(|c| { let label=c.feature.as_ref().map(|f|f.label.clone()).unwrap_or_else(||c.name.clone()); view! { <option value=c.name.clone() prop:selected=current.as_ref() == Some(&c.name)>{label}</option> } }).collect_view() }}
                        </select></label>
-                       <button class="plain-button" on:click=move |_| session.load_series()>"Refresh"</button>
+                       <button class="plain-button" on:click=move |_| session.tracking_actions().load_series()>"Refresh"</button>
                        <button class="plain-button" on:click=export>"Export CSV"</button>
                    </div>
                </header>
@@ -778,7 +778,7 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                        }).collect_view();
                        let dots = line.points.iter().filter_map(|p| p.value.map(|v| (p.t, time_of(p), v))).map(|(t, time, v)| {
                            let objects = objects.clone();
-                           view! { <circle cx=px(time) cy=py(v) r=if thin { "1.5" } else { "3" } style=format!("fill:{}", color_css(id)) on:click=move |_| { session.select_track(objects.clone(), id); session.set_timepoint(t) }><title>{format!("track {id} · frame {t} · {v}")}</title></circle> }
+                           view! { <circle cx=px(time) cy=py(v) r=if thin { "1.5" } else { "3" } style=format!("fill:{}", color_css(id)) on:click=move |_| { session.tracking_actions().select_track(objects.clone(), id); session.set_timepoint(t) }><title>{format!("track {id} · frame {t} · {v}")}</title></circle> }
                        }).collect_view();
                        view! { {paths}{dots} }
                    }).collect_view();
@@ -879,7 +879,7 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
     view! {
         <Show when=timed>
             <div class="gate-controls">
-                <label>"Scope"<select on:change=move |ev| session.set_gate_frame_scope(event_target_value(&ev) == "frame")>
+                <label>"Scope"<select on:change=move |ev| session.tracking_actions().set_gate_frame_scope(event_target_value(&ev) == "frame")>
                     <option value="all" prop:selected=move || !frame_scoped()>"all frames"</option>
                     <option value="frame" prop:selected=frame_scoped>"current frame"</option>
                 </select></label>
@@ -897,7 +897,7 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
                     </select></label>
                     <label>"From"<input type="number" step="any" prop:value=move || min.get().to_string() on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { min.set(v) }/></label>
                     <label>"to"<input type="number" step="any" prop:value=move || max.get().to_string() on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { max.set(v) }/></label>
-                    <button class="plain-button" disabled=move || column.get().is_empty() && stat.get() != "length" on:click=move |_| session.add_track_gate(column.get_untracked(), stat.get_untracked(), min.get_untracked(), max.get_untracked())>"Add"</button>
+                    <button class="plain-button" disabled=move || column.get().is_empty() && stat.get() != "length" on:click=move |_| session.tracking_actions().add_track_gate(column.get_untracked(), stat.get_untracked(), min.get_untracked(), max.get_untracked())>"Add"</button>
                 </div>
                 <div class="hint">"Keeps every detection of the tracks whose statistic falls in the range — e.g. delta = response over the track's lifetime."</div>
             </details>

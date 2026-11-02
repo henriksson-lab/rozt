@@ -21,7 +21,7 @@ impl Session {
         self.feature_manifest
             .refresh(Callback::new(move |effect| match effect {
                 super::feature_manifest_controller::FeatureManifestEffect::ResetTrackingIsolation => {
-                    self.set_tracking_isolation(false)
+                    self.tracking_actions().set_tracking_isolation(false)
                 }
                 super::feature_manifest_controller::FeatureManifestEffect::RefreshObjectReviews => {
                     self.refresh_object_reviews()
@@ -437,7 +437,7 @@ impl Session {
                 crate::ui_capabilities::OverlayCapability::Measurements,
             ));
         if tracking_enabled {
-            self.load_trails(plane, bounds);
+            self.tracking_actions().load_trails(plane, bounds);
         }
         if !measurements_enabled {
             return;
@@ -501,7 +501,10 @@ impl Session {
             .get_untracked()
             .into_iter()
             .find(|layer| layer.visible && layer.summary.name == name)
-            .and_then(|layer| self.tracking_point_filter(&name, &layer.summary.columns));
+            .and_then(|layer| {
+                self.tracking_actions()
+                    .point_filter(&name, &layer.summary.columns)
+            });
         self.object_queries.load(
             name,
             bounds,
@@ -554,7 +557,8 @@ impl Session {
                 name,
                 super::object_interaction_controller::ObjectLookupRequest::Row(row),
                 Callback::new(move |completion: super::object_interaction_controller::ObjectLookupCompletion| {
-                    self.select_track_from_object(&completion.name, &completion.item);
+                    self.tracking_actions()
+                        .select_track_from_object(&completion.name, &completion.item);
                     self.store_selected_object(&completion.name, completion.item);
                 }),
             );
@@ -571,7 +575,8 @@ impl Session {
         if self.proof_click(&name, &value, xyz, additive) {
             return;
         }
-        self.select_track_from_label(&name, value.id);
+        self.tracking_actions()
+            .select_track_from_label(&name, value.id);
         let selected_id = value.id;
         let is_active_proof_layer = self
             .proofread

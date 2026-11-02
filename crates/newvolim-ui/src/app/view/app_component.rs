@@ -359,10 +359,10 @@ pub fn App() -> impl IntoView {
         {
             ev.prevent_default();
             match ev.key().as_str() {
-                "[" => session.step_track(-1),
-                "]" => session.step_track(1),
-                "{" => session.jump_lineage(false),
-                _ => session.jump_lineage(true),
+                "[" => session.tracking_actions().step_track(-1),
+                "]" => session.tracking_actions().step_track(1),
+                "{" => session.tracking_actions().jump_lineage(false),
+                _ => session.tracking_actions().jump_lineage(true),
             }
         } else if ev.key() == "Escape" {
             session

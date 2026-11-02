@@ -346,9 +346,9 @@ fn ObjectContextMenuView() -> impl IntoView {
                 <button on:click=move|_|{session.centre_object(centroid);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Centre in views"</button>
                 <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Inspect measurements"</button>
                 {(!menu.label_only&&session.resources.features().tracking().get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
-                    <button on:click=move|_|{session.select_track_by_detection(select_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Select track"</button>
-                    <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Include whole track"</button>
-                    <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Exclude whole track"</button>
+                    <button on:click=move|_|{session.tracking_actions().select_track_by_detection(select_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Select track"</button>
+                    <button on:click=move|_|{session.tracking_actions().review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Include whole track"</button>
+                    <button on:click=move|_|{session.tracking_actions().review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Exclude whole track"</button>
                 }})}
                 {menu.proof.clone().map(|proof|{
                     let selected=session.proofread.selected_id();

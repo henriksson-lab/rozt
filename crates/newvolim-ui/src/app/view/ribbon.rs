@@ -647,21 +647,21 @@ fn TrackingTab() -> impl IntoView {
         <RibbonGroup label="Display">
             <label class="ribbon-check" title="Show trajectory paths in XY and 3D">
                 <input type="checkbox" prop:checked=move || session.resources.features().trail_settings().get().enabled
-                    on:change=move |ev| session.set_tracking_paths(event_target_checked(&ev))/>
+                    on:change=move |ev| session.tracking_actions().set_tracking_paths(event_target_checked(&ev))/>
                 "Paths"
             </label>
             <label class="ribbon-check" title="Show only cells and paths in the selected track or lineage, in XY and 3D">
                 <input type="checkbox" disabled=move || !has_track() prop:checked=move || session.resources.features().trail_settings().get().selected_only
-                    on:change=move |ev| session.set_tracking_isolation(event_target_checked(&ev))/>
+                    on:change=move |ev| session.tracking_actions().set_tracking_isolation(event_target_checked(&ev))/>
                 "Show selected only"
             </label>
             <label class="ribbon-check" title="Align paths with the current frame using the estimated image drift">
                 <input type="checkbox" disabled=move || !has_drift() prop:checked=move || session.resources.features().trail_settings().get().drift
-                    on:change=move |ev| session.set_tracking_drift_compensation(event_target_checked(&ev))/>
+                    on:change=move |ev| session.tracking_actions().set_tracking_drift_compensation(event_target_checked(&ev))/>
                 "Correct drift"
             </label>
             <label class="ribbon-number">"Selection"
-                <select disabled=move || !has_track() on:change=move |ev|session.set_tracking_scope(match event_target_value(&ev).as_str(){"lineage"=>TrackScope::Lineage,"ancestors"=>TrackScope::Ancestors,"descendants"=>TrackScope::Descendants,_=>TrackScope::Track})>
+                <select disabled=move || !has_track() on:change=move |ev|session.tracking_actions().set_tracking_scope(match event_target_value(&ev).as_str(){"lineage"=>TrackScope::Lineage,"ancestors"=>TrackScope::Ancestors,"descendants"=>TrackScope::Descendants,_=>TrackScope::Track})>
                     {[(TrackScope::Track,"track","Track"),(TrackScope::Lineage,"lineage","Whole lineage"),(TrackScope::Ancestors,"ancestors","Ancestors"),(TrackScope::Descendants,"descendants","Descendants")].into_iter().map(|(scope,value,name)|view!{
                         <option value=value prop:selected=move ||session.resources.features().selected_track().get().is_some_and(|s|s.scope==scope)>{name}</option>
                     }).collect_view()}
@@ -676,11 +676,11 @@ fn TrackingTab() -> impl IntoView {
                     session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select));
                     session.resources.annotations().dispatch(AnnotationCommand::ClearDraft);
                 }>"Inspect"</button>
-            <button class="tool-button" disabled=move || !has_track() title="Previous frame of the track ([)" on:click=move |_| session.step_track(-1)>"◀"</button>
-            <button class="tool-button" disabled=move || !has_track() title="Next frame of the track (])" on:click=move |_| session.step_track(1)>"▶"</button>
-            <button class="tool-button" disabled=move || !has_track() title="Parent track ({)" on:click=move |_| session.jump_lineage(false)>"⤒"</button>
-            <button class="tool-button" disabled=move || !has_track() title="Child track (})" on:click=move |_| session.jump_lineage(true)>"⤓"</button>
-            <button class="tool-button" disabled=move || !has_track() title="Clear the selected track" on:click=move |_| session.clear_track()>"×"</button>
+            <button class="tool-button" disabled=move || !has_track() title="Previous frame of the track ([)" on:click=move |_| session.tracking_actions().step_track(-1)>"◀"</button>
+            <button class="tool-button" disabled=move || !has_track() title="Next frame of the track (])" on:click=move |_| session.tracking_actions().step_track(1)>"▶"</button>
+            <button class="tool-button" disabled=move || !has_track() title="Parent track ({)" on:click=move |_| session.tracking_actions().jump_lineage(false)>"⤒"</button>
+            <button class="tool-button" disabled=move || !has_track() title="Child track (})" on:click=move |_| session.tracking_actions().jump_lineage(true)>"⤓"</button>
+            <button class="tool-button" disabled=move || !has_track() title="Clear the selected track" on:click=move |_| session.tracking_actions().clear_track()>"×"</button>
         </RibbonGroup>
         <RibbonGroup label="Panels">
             <button class="tool-button" class:active=move || session.resources.presentation().pane_preset().get() == PanePreset::TwoDLineage
