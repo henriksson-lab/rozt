@@ -6,7 +6,9 @@ volumes, and their annotations.
 ![ROZT displaying the cells3d dataset](docs/rozt-cells3d.png)
 
 The browser interface talks to `newvolim-server`; the existing crate names
-remain internal implementation identifiers.
+remain internal implementation identifiers. Workspace package roles, including the intentionally
+parked assistant contracts and the desktop/tool packages, are documented in
+[`docs/workspace-roles.md`](docs/workspace-roles.md).
 
 ## Features
 

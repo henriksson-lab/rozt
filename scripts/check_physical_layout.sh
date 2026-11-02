@@ -4,6 +4,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 status=0
+
+# Empty Rust files make a completed move look like a live owner and are invisible to ordinary
+# module-coupling checks. Production placeholders must either contain the reviewed module owner or
+# be removed; generated output is not stored below `crates/*/src`.
+while IFS= read -r source; do
+    printf '%s: empty production Rust source; remove the stale file or implement its owner\n' \
+        "$source" >&2
+    status=1
+done < <(find crates -path '*/src/*.rs' -type f -empty -print | sort)
+
 while IFS= read -r directory; do
     printf '%s: empty source directory\n' "$directory" >&2
     status=1
