@@ -740,6 +740,13 @@ if rg -n 'State<AppState>' crates/newvolim-server/src/views/auth.rs \
     status=1
 fi
 
+# Dataset transports extract a resolver plus their feature/application capability. The server
+# composition root must not leak back into an individual dataset route family.
+if rg -n 'State<AppState>' crates/newvolim-server/src/dataset --glob '*.rs' >/dev/null; then
+    echo 'dataset route handlers must use narrow dataset capabilities, not AppState' >&2
+    status=1
+fi
+
 # Shell presentation state has one reactive owner. Session and feature code receives read-only
 # projections and emits typed shell commands, so a new feature cannot bypass transition ownership
 # by retaining a raw writer for status/error/notice/busy/layout state.

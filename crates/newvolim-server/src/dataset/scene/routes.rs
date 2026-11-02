@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::dataset::context::DatasetSessionRouteState;
 use crate::dataset::scene::application::{SceneApplication, SceneError, SceneErrorKind};
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
 use axum::{
@@ -11,8 +11,8 @@ use newvolim_protocol::{
     SceneChunksRequest, ScenePlanRequest, SceneSettings, SourcePlaneChunksRequest,
 };
 
-fn application(state: &AppState) -> SceneApplication {
-    SceneApplication::new(state.sessions.clone())
+fn application(state: &DatasetSessionRouteState) -> SceneApplication {
+    SceneApplication::new(state.resolver.sessions())
 }
 
 fn application_error(error: SceneError) -> CanonicalApiError {
@@ -27,10 +27,10 @@ fn application_error(error: SceneError) -> CanonicalApiError {
 }
 
 pub(crate) async fn dataset_settings(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<SceneSettings>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(&state)
         .settings(dataset, root)
         .await
@@ -39,11 +39,11 @@ pub(crate) async fn dataset_settings(
 }
 
 pub(crate) async fn set_dataset_settings(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(settings): Json<SceneSettings>,
 ) -> Result<Json<SceneSettings>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(&state)
         .set_settings(dataset, root, settings)
         .await
@@ -54,7 +54,7 @@ pub(crate) async fn set_dataset_settings(
 /// Client residency, step one: the plan for a camera — layers, channels, tags, owners,
 /// transfers, step, the levels chosen (or those given as `levels=a,b`) — without pages or rays.
 pub(crate) async fn browser_scene_plan(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<ScenePlanRequest>,
 ) -> Result<(HeaderMap, Json<newvolim_residency::ScenePlan>), CanonicalApiError> {
@@ -62,7 +62,7 @@ pub(crate) async fn browser_scene_plan(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let request_hash = body.request_hash;
     let query = body.parameters;
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
         .jobs
@@ -79,7 +79,7 @@ pub(crate) async fn browser_scene_plan(
 }
 
 pub(crate) async fn browser_source_plan(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<ScenePlanRequest>,
 ) -> Result<(HeaderMap, Json<newvolim_residency::SourcePlan>), CanonicalApiError> {
@@ -87,7 +87,7 @@ pub(crate) async fn browser_source_plan(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let request_hash = body.request_hash;
     let query = body.parameters;
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
         .jobs
@@ -115,11 +115,11 @@ fn scene_plan_etag(request_hash: &str) -> Result<HeaderMap, CanonicalApiError> {
 /// layer, level and source channel and the chunk grid coordinates; the reply is binary, in
 /// request order: per chunk a `u32` word count, then the words, little-endian.
 pub(crate) async fn browser_scene_chunks(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<SceneChunksRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::PortableChunks>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let _dataset_read_leases = state
         .jobs
         .acquire_dataset_reads([
@@ -146,11 +146,11 @@ pub(crate) async fn browser_scene_chunks(
 /// request order: `RZC1`, scalar tag, three reserved bytes, chunk count, then for every chunk an
 /// element count followed by tightly packed little-endian elements.
 pub(crate) async fn browser_source_chunks(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<SourcePlaneChunksRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::PortableSourceChunks>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let _dataset_read_leases = state
         .jobs
         .acquire_dataset_reads([
@@ -189,11 +189,11 @@ pub(crate) async fn browser_source_chunks(
 }
 
 pub(crate) async fn retire_source_stream(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Query(query): Query<newvolim_protocol::RenderStreamRetireQuery>,
 ) -> Result<StatusCode, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
+    state.resolver.resolve_dataset(&dataset)?;
     application(&state)
         .retire_source_stream(query)
         .map_err(application_error)?;

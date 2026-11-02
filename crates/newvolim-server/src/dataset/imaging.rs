@@ -1,5 +1,5 @@
-use crate::app_state::AppState;
 use crate::catalog::discovery::zarr_asset_path;
+use crate::dataset::context::DatasetSessionRouteState;
 use crate::http::limits::MAX_ZARR_ASSET_BYTES;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
 use crate::server_services::scoped_blocking;
@@ -88,12 +88,12 @@ pub(crate) fn apply_tile_recipe(
 /// the file browser or plate layout never reads image chunks. The browser requests these images
 /// lazily for visible wells and its HTTP cache reuses them across plate visits.
 pub(crate) async fn dataset_thumbnail(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<endpoints::ThumbnailQuery>,
 ) -> Result<BinaryRouteResponse<endpoints::DatasetsThumbnail>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let sessions = state.resolver.sessions();
     let side = query.side.unwrap_or(144).clamp(48, 512);
     let png = scoped_blocking(move || {
         let session = sessions.session_for(&dataset, &root)?;
@@ -151,7 +151,7 @@ pub(crate) fn parse_profile_channels(encoded: &str) -> Result<Vec<usize>, String
 }
 
 pub(crate) async fn dataset_plane_profile(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath((dataset, plane)): AxumPath<(String, String)>,
     Query(query): Query<endpoints::PlaneProfileQuery>,
 ) -> Result<Json<newvolim_protocol::LineProfile>, CanonicalApiError> {
@@ -161,10 +161,10 @@ pub(crate) async fn dataset_plane_profile(
             "plane must be xy, xz, or yz".to_owned(),
         )
     })?;
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let channels = parse_profile_channels(&query.channels)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    let sessions = state.sessions.clone();
+    let sessions = state.resolver.sessions();
     let profile = scoped_blocking(move || {
         let session = sessions.session_for(&dataset, &root)?;
         portable_plane_line_profile(
@@ -193,10 +193,10 @@ pub(crate) async fn dataset_plane_profile(
 /// narrow byte transport: NGFF metadata interpretation and codec selection stay in the browser
 /// client, while source authorization remains at the server boundary.
 pub(crate) async fn read_zarr_asset(
-    State(state): State<AppState>,
+    State(state): State<DatasetSessionRouteState>,
     AxumPath((dataset, asset)): AxumPath<(String, String)>,
 ) -> Result<BinaryRouteResponse<endpoints::DatasetZarr>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let path = zarr_asset_path(&root, &asset)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let metadata = std::fs::metadata(&path).map_err(|_| {

@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::dataset::context::DatasetGatingRouteState;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
 use crate::server_services::scoped_blocking;
 use axum::response::IntoResponse;
@@ -11,13 +11,13 @@ use newvolim_api_contracts::endpoints;
 use newvolim_protocol as features;
 
 pub(crate) async fn dataset_object_gate_plot(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
     Json(request): Json<features::GatePlotRequest>,
 ) -> Result<Json<features::GatePlotResponse>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.reviews().gate_plot(&root, &objects, request))
         .await
@@ -32,13 +32,13 @@ pub(crate) async fn dataset_object_gate_plot(
 }
 
 pub(crate) async fn dataset_object_gate_evaluate(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
     Json(request): Json<features::GateEvaluateRequest>,
 ) -> Result<Json<features::GateEvaluateResponse>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.reviews().evaluate_gate(&root, &objects, request))
         .await
@@ -53,13 +53,13 @@ pub(crate) async fn dataset_object_gate_evaluate(
 }
 
 pub(crate) async fn dataset_object_export(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
     Json(request): Json<features::ExportRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::ObjectExport>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     let filename = format!("{}-objects.csv", objects.replace(['\"', '\\'], "_"));
     let bytes =
@@ -87,14 +87,14 @@ pub(crate) async fn dataset_object_export(
 }
 
 pub(crate) async fn mutate_dataset_object_review_from_gate(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
     Json(mutation): Json<features::GateReviewMutation>,
 ) -> Result<Json<features::ReviewSummary>, CanonicalApiError> {
-    let (dataset_id, _, _) = state.resolve_canonical_dataset_record(&dataset)?;
-    let root = state.resolve_features(&dataset)?;
+    let (dataset_id, _, _) = state.resolver.resolve_canonical_dataset_record(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     let changed_layer = objects.clone();
     let result = scoped_blocking(move || {
@@ -131,10 +131,10 @@ pub(crate) async fn mutate_dataset_object_review_from_gate(
 }
 
 pub(crate) async fn trash_dataset_segmentation(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath((dataset, name)): AxumPath<(String, String)>,
 ) -> Result<Json<features::TrashEntry>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.trash().trash_segmentation(&root, &name))
         .await
@@ -149,10 +149,10 @@ pub(crate) async fn trash_dataset_segmentation(
 }
 
 pub(crate) async fn dataset_segmentation_trash(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<features::TrashEntry>>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.trash().trash_entries(&root))
         .await
@@ -167,10 +167,10 @@ pub(crate) async fn dataset_segmentation_trash(
 }
 
 pub(crate) async fn restore_dataset_segmentation(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<Json<features::TrashEntry>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.trash().restore_segmentation(&root, &id))
         .await
@@ -185,11 +185,11 @@ pub(crate) async fn restore_dataset_segmentation(
 }
 
 pub(crate) async fn dataset_region_counts(
-    State(state): State<AppState>,
+    State(state): State<DatasetGatingRouteState>,
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<endpoints::RegionQuery>,
 ) -> Result<Json<Vec<features::RegionCount>>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || {
         features

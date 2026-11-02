@@ -12,9 +12,7 @@ use newvolim_protocol::{
     DatasetImageMetadata, ReplaceImageMetadataRequest,
 };
 
-use crate::{
-    app_state::AppState, http::error::CanonicalApiError, server_services::scoped_blocking,
-};
+use crate::{http::error::CanonicalApiError, server_services::scoped_blocking};
 
 use super::{
     error::{DatasetMetadataError, DatasetMetadataErrorKind},
@@ -32,7 +30,7 @@ fn adapt_error(error: DatasetMetadataError) -> CanonicalApiError {
 }
 
 async fn execute<T, F>(
-    state: AppState,
+    service: DatasetMetadataService,
     operation: &'static str,
     work: F,
 ) -> Result<T, CanonicalApiError>
@@ -42,7 +40,6 @@ where
         + Send
         + 'static,
 {
-    let service = DatasetMetadataService::from_state(&state);
     scoped_blocking(move || work(service))
         .await
         .map_err(|_| {
@@ -55,7 +52,7 @@ where
 }
 
 pub(crate) async fn dataset_channels(
-    State(state): State<AppState>,
+    State(state): State<DatasetMetadataService>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     execute(state, "session", move |service| service.channels(&dataset))
@@ -64,7 +61,7 @@ pub(crate) async fn dataset_channels(
 }
 
 pub(crate) async fn dataset_image_descriptor(
-    State(state): State<AppState>,
+    State(state): State<DatasetMetadataService>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<DatasetImageDescriptor>, CanonicalApiError> {
     execute(state, "image descriptor", move |service| {
@@ -75,7 +72,7 @@ pub(crate) async fn dataset_image_descriptor(
 }
 
 pub(crate) async fn dataset_image_metadata(
-    State(state): State<AppState>,
+    State(state): State<DatasetMetadataService>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<DatasetImageMetadata>, CanonicalApiError> {
     execute(state, "image metadata", move |service| {
@@ -86,7 +83,7 @@ pub(crate) async fn dataset_image_metadata(
 }
 
 pub(crate) async fn replace_dataset_image_metadata(
-    State(state): State<AppState>,
+    State(state): State<DatasetMetadataService>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(request): Json<ReplaceImageMetadataRequest>,
 ) -> Result<Json<DatasetImageMetadata>, CanonicalApiError> {
@@ -98,7 +95,7 @@ pub(crate) async fn replace_dataset_image_metadata(
 }
 
 pub(crate) async fn patch_dataset_metadata(
-    State(state): State<AppState>,
+    State(state): State<DatasetMetadataService>,
     Json(request): Json<BulkImageMetadataPatchRequest>,
 ) -> Result<Json<BulkImageMetadataPatchResponse>, CanonicalApiError> {
     execute(state, "bulk image metadata", move |service| {

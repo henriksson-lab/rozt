@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::dataset::context::DatasetLabelRouteState;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
 use crate::server_services::scoped_blocking;
 use axum::{
@@ -14,10 +14,10 @@ use std::time::Instant;
 pub(crate) const XY_TILE_EDGE: u32 = 512;
 
 pub(crate) async fn dataset_features(
-    State(state): State<AppState>,
+    State(state): State<DatasetLabelRouteState>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<features::FeatureManifest>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.manifests().read(&root))
         .await
@@ -32,7 +32,7 @@ pub(crate) async fn dataset_features(
 }
 
 pub(crate) async fn dataset_label_plane_ids(
-    State(state): State<AppState>,
+    State(state): State<DatasetLabelRouteState>,
     AxumPath((dataset, label, plane, level, cut, tile_u, tile_v)): AxumPath<(
         String,
         String,
@@ -62,7 +62,7 @@ pub(crate) async fn dataset_label_plane_ids(
         })?
         .0
         .clone();
-    let (route_id, _, image_root) = state.resolve_canonical_dataset_record(&dataset)?;
+    let (route_id, _, image_root) = state.resolver.resolve_canonical_dataset_record(&dataset)?;
     if route_id != authority.dataset_id || authority.label != label {
         return Err(CanonicalApiError::new(
             StatusCode::CONFLICT,
@@ -75,7 +75,8 @@ pub(crate) async fn dataset_label_plane_ids(
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     let actual_source = state
-        .sessions
+        .resolver
+        .sessions()
         .source_authority(route_id.as_str(), &image_root)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     if actual_source != (authority.publication, authority.source_revision.clone()) {
@@ -84,7 +85,7 @@ pub(crate) async fn dataset_label_plane_ids(
             "label tile source publication changed".into(),
         ));
     }
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     let tile = scoped_blocking(move || {
         let summary = features
@@ -146,11 +147,11 @@ pub(crate) async fn dataset_label_plane_ids(
 }
 
 pub(crate) async fn dataset_label_value(
-    State(state): State<AppState>,
+    State(state): State<DatasetLabelRouteState>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
     Query(query): Query<endpoints::LabelValueQuery>,
 ) -> Result<Json<features::LabelInspection>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || {
         features
@@ -169,11 +170,11 @@ pub(crate) async fn dataset_label_value(
 }
 
 pub(crate) async fn dataset_objects(
-    State(state): State<AppState>,
+    State(state): State<DatasetLabelRouteState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Query(query): Query<ObjectsQuery>,
 ) -> Result<Json<features::ObjectQueryResult>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     let bounds = [
         query.x0.min(query.x1),

@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::dataset::context::DatasetFeatureRouteState;
 use crate::features::store::FeatureStore;
 use crate::http::error::CanonicalApiError;
 use crate::server_services::scoped_blocking;
@@ -15,7 +15,7 @@ use std::path::Path;
 /// Run a feature-store call for a dataset's feature root on the blocking pool, answering its
 /// error as `400 Bad Request` (or `404` when `not_found`).
 async fn tracking_call<T, F>(
-    state: AppState,
+    state: DatasetFeatureRouteState,
     dataset: String,
     not_found: bool,
     call: F,
@@ -24,7 +24,7 @@ where
     T: Send + 'static,
     F: FnOnce(&FeatureStore, &Path) -> Result<T, String> + Send + 'static,
 {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || call(&features, &root))
         .await
@@ -48,7 +48,7 @@ where
 }
 
 pub(crate) async fn dataset_tracking_track(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackPath {
         dataset,
         objects,
@@ -62,7 +62,7 @@ pub(crate) async fn dataset_tracking_track(
 }
 
 pub(crate) async fn mutate_dataset_tracking(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,
@@ -75,7 +75,7 @@ pub(crate) async fn mutate_dataset_tracking(
 }
 
 pub(crate) async fn dataset_tracking_lineage(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackPath {
         dataset,
         objects,
@@ -92,7 +92,7 @@ pub(crate) async fn dataset_tracking_lineage(
 }
 
 pub(crate) async fn dataset_lineage_annotations(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,
@@ -104,13 +104,13 @@ pub(crate) async fn dataset_lineage_annotations(
 }
 
 pub(crate) async fn mutate_dataset_lineage_annotations(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,
     Json(request): Json<newvolim_protocol::LineageAnnotationMutation>,
 ) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, CanonicalApiError> {
-    let root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || {
         features
@@ -136,7 +136,7 @@ pub(crate) async fn mutate_dataset_lineage_annotations(
 }
 
 pub(crate) async fn dataset_tracking_overview(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,
@@ -156,7 +156,7 @@ pub(crate) async fn dataset_tracking_overview(
 }
 
 pub(crate) async fn dataset_tracking_resolve(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingObjectPath {
         dataset,
         objects,
@@ -181,7 +181,7 @@ fn parse_ids(list: &str) -> Result<Vec<u64>, String> {
 }
 
 pub(crate) async fn dataset_tracking_trails(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,
@@ -219,7 +219,7 @@ pub(crate) async fn dataset_tracking_trails(
 }
 
 pub(crate) async fn dataset_tracking_series(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,
@@ -242,7 +242,7 @@ pub(crate) async fn dataset_tracking_series(
 }
 
 pub(crate) async fn dataset_tracking_series_batch(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,
@@ -276,7 +276,7 @@ pub(crate) async fn dataset_tracking_series_batch(
 }
 
 pub(crate) async fn dataset_tracking_band(
-    State(state): State<AppState>,
+    State(state): State<DatasetFeatureRouteState>,
     AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
         endpoints::DatasetTrackingPath,
     >,

@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::dataset::context::DatasetImageGroupRouteState;
 use crate::dataset::image_group::application::{
     ImageGroupApplication, ImageGroupError, ImageGroupErrorKind,
 };
@@ -16,8 +16,8 @@ use newvolim_protocol::{
 };
 use std::{collections::HashMap, time::Instant};
 
-fn application(state: &AppState) -> ImageGroupApplication {
-    ImageGroupApplication::new(state.sessions.clone(), state.features.clone())
+fn application(state: &DatasetImageGroupRouteState) -> ImageGroupApplication {
+    ImageGroupApplication::new(state.resolver.sessions(), state.features.clone())
 }
 
 fn application_error(error: ImageGroupError) -> CanonicalApiError {
@@ -31,12 +31,12 @@ fn application_error(error: ImageGroupError) -> CanonicalApiError {
 /// Siblings share a container, not necessarily a field of view. Offer explicit selection;
 /// never automatically overlay equal-shaped images from different sites.
 pub(crate) async fn dataset_image_group(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<Vec<newvolim_protocol::GroupImage>>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let registered = {
-        let snapshot = state.catalog_snapshot()?;
+        let snapshot = state.resolver.catalog_snapshot()?;
         snapshot
             .datasets
             .iter()
@@ -52,14 +52,15 @@ pub(crate) async fn dataset_image_group(
 }
 
 pub(crate) async fn add_dataset_layer(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(layer): Json<ImageInstanceAddRequest>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
-    let layer_root = state.resolve_dataset(&layer.dataset_id)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let layer_root = state.resolver.resolve_dataset(&layer.dataset_id)?;
     let source_revision = state
-        .sessions
+        .resolver
+        .sessions()
         .revision_for(&layer.dataset_id, &layer_root)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let layer_dataset = layer.dataset_id;
@@ -79,10 +80,10 @@ pub(crate) async fn add_dataset_layer(
 }
 
 pub(crate) async fn remove_dataset_layer(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(&state)
         .remove_layer(dataset, root, layer)
         .await
@@ -91,11 +92,11 @@ pub(crate) async fn remove_dataset_layer(
 }
 
 pub(crate) async fn move_dataset_layer(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(edit): Json<ImageInstanceOrderEdit>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(&state)
         .move_layer(dataset, root, layer, edit.direction)
         .await
@@ -104,11 +105,11 @@ pub(crate) async fn move_dataset_layer(
 }
 
 pub(crate) async fn set_dataset_layer_transform(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(edit): Json<ImageInstanceTransformEdit>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(&state)
         .set_layer_translation(dataset, root, layer, edit.translation_xyz)
         .await
@@ -118,7 +119,7 @@ pub(crate) async fn set_dataset_layer_transform(
 
 /// Validate every source and reconstruct the complete stack on a clone before one commit.
 pub(crate) async fn restore_image_comparison(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(snapshot): Json<newvolim_protocol::ViewerSnapshot>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
@@ -145,12 +146,13 @@ pub(crate) async fn restore_image_comparison(
             "comparison primary dataset does not match".into(),
         )));
     }
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let mut sources = HashMap::new();
     for image in &snapshot.image_instances {
-        let source = state.resolve_dataset(&image.dataset_id)?;
+        let source = state.resolver.resolve_dataset(&image.dataset_id)?;
         let revision = state
-            .sessions
+            .resolver
+            .sessions()
             .revision_for(&image.dataset_id, &source)
             .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
         if revision != image.source_revision {
@@ -169,13 +171,14 @@ pub(crate) async fn restore_image_comparison(
 }
 
 pub(crate) async fn set_dataset_layer_placement(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(edit): Json<newvolim_protocol::ImageInstancePlacementEdit>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     let snapshot = state
-        .sessions
+        .resolver
+        .sessions()
         .session_for(&dataset, &root)
         .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     let target = snapshot
@@ -183,9 +186,10 @@ pub(crate) async fn set_dataset_layer_placement(
         .into_iter()
         .find(|l| l.layer_id == layer)
         .ok_or((StatusCode::NOT_FOUND, "image instance is absent".into()))?;
-    let source = state.resolve_dataset(&target.dataset_id)?;
+    let source = state.resolver.resolve_dataset(&target.dataset_id)?;
     let revision = state
-        .sessions
+        .resolver
+        .sessions()
         .revision_for(&target.dataset_id, &source)
         .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     if revision != edit.source_revision || revision != target.source_revision {
@@ -203,11 +207,11 @@ pub(crate) async fn set_dataset_layer_placement(
 
 /// Apply the identity-keyed state of the complete image stack as one validated transaction.
 pub(crate) async fn set_dataset_image_display_state(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(display): Json<ImageInstanceDisplayStateRequest>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(&state)
         .set_display_state(dataset, root, display)
         .await
@@ -217,7 +221,7 @@ pub(crate) async fn set_dataset_image_display_state(
 
 /// Replace one channel's transfer state; every later frame of the dataset renders it.
 pub(crate) async fn set_dataset_channel(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(edit): Json<ChannelEdit>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
@@ -225,11 +229,11 @@ pub(crate) async fn set_dataset_channel(
 }
 
 pub(crate) async fn apply_channel_edit(
-    state: &AppState,
+    state: &DatasetImageGroupRouteState,
     dataset: String,
     edit: ChannelEdit,
 ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(state)
         .set_channel(dataset, root, edit)
         .await
@@ -239,7 +243,7 @@ pub(crate) async fn apply_channel_edit(
 /// Show or hide one image layer; every later frame of the dataset follows. With every image
 /// layer hidden, 3D frames are empty frames with the overlays and 2D slices are blank.
 pub(crate) async fn set_dataset_layer_visibility(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(body): Json<LayerVisibility>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
@@ -249,12 +253,12 @@ pub(crate) async fn set_dataset_layer_visibility(
 }
 
 pub(crate) async fn apply_layer_visibility(
-    state: &AppState,
+    state: &DatasetImageGroupRouteState,
     dataset: String,
     layer_id: u64,
     visible: bool,
 ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
     application(state)
         .set_layer_visible(dataset, root, layer_id, visible)
         .await
@@ -265,12 +269,12 @@ pub(crate) async fn apply_layer_visibility(
 const MAX_3D_OBJECT_BUDGET: usize = 2_000_000;
 
 pub(crate) async fn dataset_instance_overlays(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(requests): Json<Vec<newvolim_protocol::ImageInstanceOverlays>>,
 ) -> Result<BinaryRouteResponse<endpoints::DisplayInstanceOverlays>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
-    let roots = state.catalog_snapshot()?.overlays.clone();
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let roots = state.resolver.catalog_snapshot()?.overlays.clone();
     let bytes = application(&state)
         .instance_overlays(dataset, root, roots, requests)
         .await
@@ -288,7 +292,7 @@ pub(crate) async fn dataset_instance_overlays(
 }
 
 pub(crate) async fn dataset_object_markers(
-    State(state): State<AppState>,
+    State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Query(query): Query<newvolim_protocol::ObjectMarkersQuery>,
 ) -> Result<BinaryRouteResponse<endpoints::ObjectsMarkers3d>, CanonicalApiError> {
@@ -299,8 +303,8 @@ pub(crate) async fn dataset_object_markers(
         .unwrap_or(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET)
         .min(MAX_3D_OBJECT_BUDGET);
     let _ = query.v;
-    let root = state.resolve_dataset(&dataset)?;
-    let feature_root = state.resolve_features(&dataset)?;
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let feature_root = state.resolver.resolve_features(&dataset)?;
     let started = Instant::now();
     let bytes = application(&state)
         .object_markers(dataset, root, feature_root, requests, labels, budget)

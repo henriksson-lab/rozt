@@ -1,4 +1,5 @@
 pub(crate) mod annotations;
+mod context;
 pub(crate) mod gating;
 pub(crate) mod image_group;
 pub(crate) mod imaging;

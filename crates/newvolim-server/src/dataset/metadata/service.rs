@@ -38,7 +38,7 @@ pub(super) struct DatasetMetadataService {
 }
 
 impl DatasetMetadataService {
-    pub(super) fn from_state(state: &AppState) -> Self {
+    fn from_app_state(state: &AppState) -> Self {
         Self {
             catalog: state.catalog.clone(),
             catalog_scan: state.catalog_scan.clone(),
@@ -404,6 +404,12 @@ impl DatasetMetadataService {
             status.catalog_revision = current.revision.saturating_add(1);
         }
         Ok(current.revision.saturating_add(1))
+    }
+}
+
+impl axum::extract::FromRef<AppState> for DatasetMetadataService {
+    fn from_ref(state: &AppState) -> Self {
+        Self::from_app_state(state)
     }
 }
 
