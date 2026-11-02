@@ -2,338 +2,58 @@
 use super::Session;
 use crate::app::core::camera::quaternion_product;
 use crate::app::features::annotations::placement::effective_placement;
-use crate::app::services::http_client::{delete_route, get_route, post_route, put_route};
-use crate::workspace_route::show_share_link;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::RenderMovieJob;
 use newvolim_protocol::{
-    BookmarkCreate, BookmarkUpdate, JobOutputTarget, MovieEasing, MovieOutputFormat,
-    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectUpdate, MovieRenderJobPayload,
-    MovieRenderSettings, MovieSceneKeyframe, MovieTrack, QuaternionKeyframe, ScalarKeyframe,
-    ShareCurrentView, U32Keyframe, Vec3Keyframe,
+    JobOutputTarget, MovieEasing, MovieOutputFormat, MovieOverlayState, MovieProject,
+    MovieRenderJobPayload, MovieSceneKeyframe, MovieTrack, QuaternionKeyframe, ScalarKeyframe,
+    U32Keyframe, Vec3Keyframe,
 };
-
-fn dataset_route<R>(
-    origin: &str,
-    dataset: &str,
-) -> Result<crate::transport::core::RouteTarget<R>, String>
-where
-    R: newvolim_api_contracts::RouteContract<
-        Path = newvolim_api_contracts::endpoints::DatasetPath,
-        Query = newvolim_protocol::NoParameters,
-    >,
-{
-    crate::transport::core::route_target::<R>(
-        origin,
-        &newvolim_api_contracts::endpoints::DatasetPath {
-            dataset: dataset.to_owned(),
-        },
-        &newvolim_protocol::NoParameters {},
-    )
-}
-
-fn dataset_item_route<R>(
-    origin: &str,
-    dataset: &str,
-    id: &str,
-) -> Result<crate::transport::core::RouteTarget<R>, String>
-where
-    R: newvolim_api_contracts::RouteContract<
-        Path = newvolim_api_contracts::endpoints::DatasetItemPath,
-        Query = newvolim_protocol::NoParameters,
-    >,
-{
-    crate::transport::core::route_target::<R>(
-        origin,
-        &newvolim_api_contracts::endpoints::DatasetItemPath {
-            dataset: dataset.to_owned(),
-            id: id.to_owned(),
-        },
-        &newvolim_protocol::NoParameters {},
-    )
-}
 
 impl Session {
     pub(in crate::app) fn refresh_bookmarks(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        spawn_local(async move {
-            let empty = newvolim_protocol::NoParameters {};
-            let dataset_path = newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: identity.route_name.clone(),
-            };
-            let bookmarks_target = crate::transport::core::route_target::<
-                newvolim_api_contracts::endpoints::BookmarksList,
-            >(&identity.origin, &dataset_path, &empty);
-            let shares_target = crate::transport::core::route_target::<
-                newvolim_api_contracts::endpoints::SharedViewsList,
-            >(&identity.origin, &dataset_path, &empty);
-            let bookmarks = match bookmarks_target {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            };
-            let shares = match shares_target {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            };
-            if !self.workspace_requests.accepts(&identity) {
-                return;
-            }
-            match (bookmarks, shares) {
-                (Ok(bookmarks), Ok(shares)) => {
-                    let default = presentation
-                        .pending_default_view()
-                        .then(|| {
-                            bookmarks
-                                .iter()
-                                .find(|bookmark| bookmark.name == "Default view")
-                                .map(|bookmark| bookmark.id.clone())
-                        })
-                        .flatten();
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::DefaultViewPending(false));
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarksLoaded(bookmarks));
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::SharedViewsLoaded(shares));
-                    if let Some(id) = default {
-                        self.set_ui_status("Opening default view…");
-                        self.open_bookmark(id);
-                    }
-                }
-                (Err(message), _) | (_, Err(message)) => self.fail(message.to_string()),
-            }
-        });
+        self.movie_requests
+            .refresh_bookmarks(Some(Callback::new(move |snapshot| {
+                self.apply_viewer_snapshot(snapshot)
+            })));
     }
 
     pub(in crate::app) fn create_bookmark(self, name: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        let request = BookmarkCreate {
-            name,
-            snapshot: self.current_viewer_snapshot(),
-        };
-        spawn_local(async move {
-            let result = async {
-                let target = dataset_route::<newvolim_api_contracts::endpoints::BookmarksCreate>(
-                    &identity.origin,
-                    &identity.route_name,
-                )?;
-                post_route(&target, &request).await
-            }
-            .await;
-            match result {
-                Ok(value) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(Some(
-                        value,
-                    )));
-                    self.refresh_bookmarks();
-                    self.set_ui_status("View bookmarked");
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests
+            .create_bookmark(name, self.current_viewer_snapshot());
     }
 
     pub(in crate::app) fn open_bookmark(self, id: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        spawn_local(async move {
-            let result =
-                async {
-                    let target = dataset_item_route::<
-                        newvolim_api_contracts::endpoints::BookmarksGet,
-                    >(&identity.origin, &identity.route_name, &id)?;
-                    get_route(&target).await
-                }
-                .await;
-            match result {
-                Ok(value) if self.workspace_requests.accepts(&identity) => {
-                    self.apply_viewer_snapshot(value.snapshot.clone());
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(Some(
-                        value,
-                    )));
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests.open_bookmark(
+            id,
+            Callback::new(move |snapshot| self.apply_viewer_snapshot(snapshot)),
+        );
     }
 
     pub(in crate::app) fn update_bookmark_from_current(self, id: String) {
-        let (Some(identity), Some(current)) = (
-            self.workspace_requests.identity(),
-            self.resources
-                .presentation()
-                .active_bookmark()
-                .get_untracked()
-                .filter(|v| v.id == id),
-        ) else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        let request = BookmarkUpdate {
-            expected_revision: current.revision,
-            name: current.name,
-            snapshot: self.current_viewer_snapshot(),
-        };
-        spawn_local(async move {
-            let result = async {
-                let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::BookmarksUpdate,
-                >(&identity.origin, &identity.route_name, &id)?;
-                put_route(&target, &request).await
-            }
-            .await;
-            match result {
-                Ok(value) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(Some(
-                        value,
-                    )));
-                    self.refresh_bookmarks();
-                    self.set_ui_status("Bookmark updated");
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests
+            .update_bookmark(id, self.current_viewer_snapshot());
     }
 
     pub(in crate::app) fn delete_bookmark(self, id: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        spawn_local(async move {
-            let result = async {
-                let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::BookmarksDelete,
-                >(&identity.origin, &identity.route_name, &id)?;
-                delete_route(&target).await
-            }
-            .await;
-            match result {
-                Ok(_) if self.workspace_requests.accepts(&identity) => {
-                    if presentation
-                        .active_bookmark()
-                        .get_untracked()
-                        .is_some_and(|v| v.id == id)
-                    {
-                        presentation
-                            .apply(crate::app::services::presentation_store::PresentationCommand::BookmarkActivated(None));
-                    }
-                    self.refresh_bookmarks();
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests.delete_bookmark(id);
     }
 
     pub(in crate::app) fn share_bookmark(self, id: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        spawn_local(async move {
-            let result =
-                async {
-                    let target = dataset_item_route::<
-                        newvolim_api_contracts::endpoints::BookmarksShare,
-                    >(&identity.origin, &identity.route_name, &id)?;
-                    post_route(&target, &()).await
-                }
-                .await;
-            match result {
-                Ok(link) if self.workspace_requests.accepts(&identity) => {
-                    show_share_link(&link.relative_url);
-                    self.refresh_bookmarks();
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests.share_bookmark(id);
     }
 
     pub(in crate::app) fn share_current_view(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let request = ShareCurrentView {
-            snapshot: self.current_viewer_snapshot(),
-        };
-        spawn_local(async move {
-            let result = async {
-                let target = dataset_route::<newvolim_api_contracts::endpoints::SharedViewsCreate>(
-                    &identity.origin,
-                    &identity.route_name,
-                )?;
-                post_route(&target, &request).await
-            }
-            .await;
-            match result {
-                Ok(link) if self.workspace_requests.accepts(&identity) => {
-                    show_share_link(&link.relative_url);
-                    self.refresh_bookmarks();
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests
+            .share_current(self.current_viewer_snapshot());
     }
 
     pub(in crate::app) fn revoke_shared_view(self, token: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        spawn_local(async move {
-            let result = async {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::SharedViewsRevoke,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::TokenPath {
-                        token: token.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                delete_route(&target).await
-            }
-            .await;
-            match result {
-                Ok(_) if self.workspace_requests.accepts(&identity) => {
-                    self.refresh_bookmarks();
-                    self.set_ui_status("Shared link revoked");
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests.revoke_shared(token);
+    }
+
+    pub(in crate::app) fn refresh_movies(self) {
+        self.movie_requests.refresh_movies();
     }
 
     pub(in crate::app) fn create_movie(self, name: String) {
@@ -352,122 +72,22 @@ impl Session {
             return;
         }
 
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        let request = MovieProjectCreate {
+        self.movie_requests.create_movie(
             name,
-            duration_seconds: 4.0,
-            initial_scene: self.current_scientific_scene(),
-            default_render: MovieRenderSettings::default(),
-        };
-        spawn_local(async move {
-            let result = async {
-                let target = dataset_route::<newvolim_api_contracts::endpoints::MoviesCreate>(
-                    &identity.origin,
-                    &identity.route_name,
-                )?;
-                post_route(&target, &request).await
-            }
-            .await;
-            match result {
-                Ok(project) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(
-                        crate::app::services::presentation_store::PresentationCommand::MovieLoaded(
-                            Some(project.clone()),
-                        ),
-                    );
-                    if let Ok(scene) = project.evaluate(0.0) {
-                        self.apply_movie_scene(scene);
-                    }
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::MovieTimeChanged(0.0));
-                    self.refresh_movies();
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+            self.current_scientific_scene(),
+            Callback::new(move |scene| self.apply_movie_scene(scene)),
+        );
     }
 
     pub(in crate::app) fn open_movie(self, id: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        spawn_local(async move {
-            let result = async {
-                let target = dataset_item_route::<newvolim_api_contracts::endpoints::MoviesGet>(
-                    &identity.origin,
-                    &identity.route_name,
-                    &id,
-                )?;
-                get_route(&target).await
-            }
-            .await;
-            match result {
-                Ok(project) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(crate::app::services::presentation_store::PresentationCommand::MovieTimeChanged(0.0));
-                    presentation.apply(
-                        crate::app::services::presentation_store::PresentationCommand::MovieLoaded(
-                            Some(project.clone()),
-                        ),
-                    );
-                    if let Ok(scene) = project.evaluate(0.0) {
-                        self.apply_movie_scene(scene);
-                    }
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests.open_movie(
+            id,
+            Callback::new(move |scene| self.apply_movie_scene(scene)),
+        );
     }
 
     pub(in crate::app) fn save_movie(self, project: MovieProject) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        let id = project.id.clone();
-        let request = MovieProjectUpdate {
-            expected_revision: project.revision,
-            name: project.name,
-            duration_seconds: project.duration_seconds,
-            scene_keyframes: project.scene_keyframes,
-            tracks: project.tracks,
-            default_render: project.default_render,
-        };
-        spawn_local(async move {
-            let result =
-                async {
-                    let target = dataset_item_route::<
-                        newvolim_api_contracts::endpoints::MoviesUpdate,
-                    >(&identity.origin, &identity.route_name, &id)?;
-                    put_route(&target, &request).await
-                }
-                .await;
-            match result {
-                Ok(project) if self.workspace_requests.accepts(&identity) => {
-                    presentation.apply(
-                        crate::app::services::presentation_store::PresentationCommand::MovieLoaded(
-                            Some(project),
-                        ),
-                    );
-                    self.refresh_movies();
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests.save_movie(project);
     }
 
     pub(in crate::app) fn add_movie_keyframe(self) {
@@ -995,38 +615,6 @@ impl Session {
     }
 
     pub(in crate::app) fn delete_movie(self, id: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        spawn_local(async move {
-            let result =
-                async {
-                    let target = dataset_item_route::<
-                        newvolim_api_contracts::endpoints::MoviesDelete,
-                    >(&identity.origin, &identity.route_name, &id)?;
-                    delete_route(&target).await
-                }
-                .await;
-            match result {
-                Ok(_) if self.workspace_requests.accepts(&identity) => {
-                    if presentation
-                        .movie()
-                        .get_untracked()
-                        .is_some_and(|movie| movie.id == id)
-                    {
-                        presentation.apply(crate::app::services::presentation_store::PresentationCommand::MovieLoaded(None));
-                        presentation
-                            .apply(crate::app::services::presentation_store::PresentationCommand::MovieFrameEvaluated(None));
-                    }
-                    self.refresh_movies();
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.movie_requests.delete_movie(id);
     }
 }

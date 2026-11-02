@@ -670,40 +670,6 @@ impl Session {
         Some(scene)
     }
 
-    pub(in crate::app) fn refresh_movies(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        spawn_local(async move {
-            let result = async {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::MoviesList,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: identity.route_name.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                get_route(&target).await
-            }
-            .await;
-            match result {
-                Ok(movies) if self.workspace_requests.accepts(&identity) => presentation.apply(
-                    crate::app::services::presentation_store::PresentationCommand::MoviesLoaded(
-                        movies,
-                    ),
-                ),
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
     pub(in crate::app) fn current_viewer_snapshot(self) -> ViewerSnapshot {
         let analysis =
             if let Some(profile) = self.resources.measurements().line_profile().get_untracked() {

@@ -22,6 +22,7 @@ mod lifecycle;
 mod measurements;
 pub(in crate::app) mod metadata_controller;
 mod movie_playback_controller;
+mod movie_request_controller;
 mod movies;
 mod object_interaction_controller;
 mod object_query_controller;
@@ -167,6 +168,7 @@ pub(in crate::app) struct Session {
     instance_overlay_render: instance_overlays::InstanceOverlayRenderController,
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
     movie_playback: movie_playback_controller::MoviePlaybackController,
+    movie_requests: movie_request_controller::MovieRequestController,
     #[cfg(any(
         feature = "ui-ribbon-tracking",
         feature = "ui-pane-gating",

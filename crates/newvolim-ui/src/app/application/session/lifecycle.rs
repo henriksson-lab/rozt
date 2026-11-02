@@ -249,6 +249,11 @@ impl Session {
             resources,
             workspace_requests,
         );
+        let movie_requests = super::movie_request_controller::MovieRequestController::new(
+            resources,
+            workspace_requests,
+            shell,
+        );
         #[cfg(any(
             feature = "ui-ribbon-tracking",
             feature = "ui-pane-gating",
@@ -354,6 +359,7 @@ impl Session {
             instance_overlay_render,
             proofread,
             movie_playback,
+            movie_requests,
             #[cfg(any(
                 feature = "ui-ribbon-tracking",
                 feature = "ui-pane-gating",
