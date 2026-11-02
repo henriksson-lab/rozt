@@ -41,7 +41,7 @@ fn measure_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> 
 #[cfg(feature = "job-measure")]
 impl ServerJobDefinition for MeasureLabelsJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_measure_labels(context, payload)

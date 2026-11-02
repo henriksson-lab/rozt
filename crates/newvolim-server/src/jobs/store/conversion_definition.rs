@@ -50,7 +50,7 @@ fn conversion_contracts(
 
 impl ServerJobDefinition for ConvertOmeZarrJob {
     fn execute_external(
-        _: &crate::jobs::runner::RunnerContext<'_>,
+        _: &crate::jobs::execution_contract::RunnerContext<'_>,
         _: Self::Payload,
     ) -> Result<(), String> {
         Err("dataset.convert-ome-zarr is embedded-only".into())

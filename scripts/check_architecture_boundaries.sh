@@ -904,4 +904,16 @@ if rg -n 'crate::jobs::store|super::store' \
     status=1
 fi
 
+if rg -n 'crate::jobs::runner' \
+    crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
+    echo 'job store composition must use the lower execution contract, not runner implementation' >&2
+    status=1
+fi
+
+if rg -n '\b(ServerJobDefinition|execute_external)\b' \
+    crates/newvolim-server/src/jobs/runner/mod.rs >/dev/null; then
+    echo 'job runner must invoke typed execution authority without importing store definition traits' >&2
+    status=1
+fi
+
 exit "$status"

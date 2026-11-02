@@ -9,6 +9,7 @@ use std::{
 use arrow_array::{ArrayRef, Float64Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 
+use crate::jobs::execution_contract::RunnerContext;
 use blockflow::sam::{AutomaticGenerator, AutomaticInstance, Sam2Variant};
 #[cfg(feature = "job-collection")]
 use blockflow_embedding::{DenseFeatures, EmbeddingResult, UmapOptions};
@@ -86,21 +87,6 @@ fn run() -> Result<(), String> {
             manifest.definition_id
         )
     })?(&context)
-}
-
-pub struct RunnerContext<'a> {
-    job_dir: &'a Path,
-    progress_path: &'a Path,
-    manifest: &'a JobManifest,
-    input_root: &'a Path,
-}
-
-pub(crate) fn execute_definition<D: crate::jobs::store::ServerJobDefinition>(
-    context: &RunnerContext<'_>,
-) -> Result<(), String> {
-    let payload: D::Payload = serde_json::from_value(context.manifest.payload.clone())
-        .map_err(|error| format!("stored {} payload is invalid: {error}", D::KIND.id()))?;
-    D::execute_external(context, payload)
 }
 
 pub(crate) fn execute_inspect(

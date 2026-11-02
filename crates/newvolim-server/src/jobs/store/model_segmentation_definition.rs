@@ -23,7 +23,7 @@ use super::{
 #[cfg(feature = "job-cellpose")]
 impl ServerJobDefinition for CellposeJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_cellpose(context, payload)
@@ -59,7 +59,7 @@ impl ServerJobDefinition for CellposeJob {
 #[cfg(feature = "job-stardist")]
 impl ServerJobDefinition for StardistJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_stardist(context, payload)

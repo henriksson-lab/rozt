@@ -25,7 +25,7 @@ use super::{
 #[cfg(feature = "job-collection")]
 impl ServerJobDefinition for BuildCollectionJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_build_collection(context, payload)
@@ -42,7 +42,7 @@ impl ServerJobDefinition for BuildCollectionJob {
 #[cfg(feature = "job-movie")]
 impl ServerJobDefinition for RenderMovieJob {
     fn execute_external(
-        _: &crate::jobs::runner::RunnerContext<'_>,
+        _: &crate::jobs::execution_contract::RunnerContext<'_>,
         _: Self::Payload,
     ) -> Result<(), String> {
         Err("movie.render is embedded-only".into())
@@ -78,7 +78,7 @@ impl ServerJobDefinition for RenderMovieJob {
 #[cfg(feature = "job-pyramid")]
 impl ServerJobDefinition for BuildPyramidJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_build_pyramid(context, payload)

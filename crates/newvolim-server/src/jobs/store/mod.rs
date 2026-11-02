@@ -34,7 +34,7 @@ use crate::batch_backend::{
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
 pub(crate) type ExternalExecution =
-    for<'a> fn(&crate::jobs::runner::RunnerContext<'a>) -> Result<(), String>;
+    for<'a> fn(&crate::jobs::execution_contract::RunnerContext<'a>) -> Result<(), String>;
 
 mod artifact_identity;
 pub(crate) mod definition_model;
@@ -253,7 +253,7 @@ pub(crate) trait ServerJobDefinition: TypedJobDefinition + Sized {
     /// catalogue callback is always generated from this method and `Self::Payload`, so a
     /// definition cannot be paired with another definition's decoder or implementation.
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String>;
     const VALIDATE: ValidationCallback;
@@ -307,8 +307,16 @@ pub(crate) use descriptor;
 pub(crate) const fn external_execution<D: ServerJobDefinition>() -> Option<ExternalExecution> {
     match D::DESCRIPTOR.execution {
         JobExecutionClass::Embedded => None,
-        JobExecutionClass::Batch => Some(crate::jobs::runner::execute_definition::<D>),
+        JobExecutionClass::Batch => Some(execute_definition::<D>),
     }
+}
+
+fn execute_definition<D: ServerJobDefinition>(
+    context: &crate::jobs::execution_contract::RunnerContext<'_>,
+) -> Result<(), String> {
+    let payload: D::Payload = serde_json::from_value(context.manifest.payload.clone())
+        .map_err(|error| format!("stored {} payload is invalid: {error}", D::KIND.id()))?;
+    D::execute_external(context, payload)
 }
 
 macro_rules! select_external_execution {

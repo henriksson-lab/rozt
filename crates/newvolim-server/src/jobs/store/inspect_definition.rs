@@ -25,7 +25,7 @@ fn execute_inspection<'a>(
 
 impl ServerJobDefinition for InspectDatasetJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_inspect(context, payload)
@@ -58,7 +58,7 @@ impl ServerJobDefinition for InspectDatasetJob {
 
 impl ServerJobDefinition for InspectDatasetProcessJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_inspect(context, payload)

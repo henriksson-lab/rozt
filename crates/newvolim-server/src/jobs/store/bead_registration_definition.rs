@@ -27,7 +27,7 @@ use super::{
 #[cfg(feature = "job-bead")]
 impl ServerJobDefinition for BeadLayerDistanceJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_bead_layer_distance(context, payload)
@@ -43,7 +43,7 @@ impl ServerJobDefinition for BeadLayerDistanceJob {
 #[cfg(feature = "job-registration")]
 impl ServerJobDefinition for RegisterMergeJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_register_merge(context, payload)

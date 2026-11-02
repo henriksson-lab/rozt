@@ -27,7 +27,7 @@ use super::{
 #[cfg(feature = "job-sam")]
 impl ServerJobDefinition for SamWholeImageJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_sam_whole_image(context, payload)
@@ -62,7 +62,7 @@ impl ServerJobDefinition for SamWholeImageJob {
 #[cfg(feature = "job-sam")]
 impl ServerJobDefinition for TrainSamDecoderJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_train_sam_decoder(context, payload)
@@ -81,7 +81,7 @@ impl ServerJobDefinition for TrainSamDecoderJob {
 #[cfg(feature = "job-sam")]
 impl ServerJobDefinition for LegacyTrainSam2DecoderJob {
     fn execute_external(
-        context: &crate::jobs::runner::RunnerContext<'_>,
+        context: &crate::jobs::execution_contract::RunnerContext<'_>,
         payload: Self::Payload,
     ) -> Result<(), String> {
         crate::jobs::runner::execute_train_sam_decoder(context, payload)
