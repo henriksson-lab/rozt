@@ -1,20 +1,28 @@
+use super::application::{work_areas, SamContext, SamError, SamErrorKind};
+use super::{geometry, mask_codec};
 use crate::{
-    apply_binary_mask_strokes, decode_sam_mask_patch, encode_sam_preview_binary, endpoints, header,
-    portable_plane_crop_rgba, portable_xy_crop_rgba, rgba_over_black_rgb, scoped_blocking,
-    AppState, AxumPath, BinaryRouteResponse, Bytes, CanonicalApiError, ChannelStateInput,
-    Extension, HeaderMap, HeaderValue, Identity, Json, LocalSession, MaskRasterShape,
-    OrthogonalPlane, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamImage,
-    SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape,
-    SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
-    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
-    SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
-    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SegmentationPromptCapability, Sha256, State,
-    StatusCode, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    decode_sam_mask_patch, encode_sam_preview_binary, endpoints, header, portable_plane_crop_rgba,
+    portable_xy_crop_rgba, rgba_over_black_rgb, scoped_blocking, AppState, AxumPath,
+    BinaryRouteResponse, Bytes, CanonicalApiError, ChannelStateInput, Extension, HeaderMap,
+    HeaderValue, Identity, Json, LocalSession, OrthogonalPlane, SamAcceptMode, SamAcceptRequest,
+    SamAcceptResponse, SamImage, SamMaskCandidate, SamMaskSessionCreate, SamMaskSessionState,
+    SamPreviewRequest, SamPreviewResponse, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationRequest, SamPropagationStatus, SamWorkArea, SamWorkAreaCreate,
+    SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
+    SegmentationPromptCapability, State, StatusCode, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_portable::routes::ChannelStateInputExt;
-use sha2::Digest;
 
-use super::model::OwnedSamXySlice;
+fn sam_application_error(error: SamError) -> CanonicalApiError {
+    let status = match error.kind() {
+        SamErrorKind::BadRequest => StatusCode::BAD_REQUEST,
+        SamErrorKind::NotFound => StatusCode::NOT_FOUND,
+        SamErrorKind::Conflict => StatusCode::CONFLICT,
+        SamErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    CanonicalApiError::new(status, error.into_message())
+}
 
 /// Deterministic phase-1 predictor. It exercises the complete prompt transport and stale-revision
 /// handling without coupling the editor to a model runtime. The real SAM worker implements this
@@ -24,12 +32,9 @@ pub(crate) async fn list_sam_work_areas(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<SamWorkArea>>, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    state
-        .sam_masks
-        .list_work_areas(&identity.0, &dataset)
+    work_areas::list(&SamContext::from_state(&state), &identity.0, &dataset)
         .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(sam_application_error)
 }
 
 pub(crate) async fn create_sam_work_area(
@@ -38,32 +43,14 @@ pub(crate) async fn create_sam_work_area(
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamWorkAreaCreate>,
 ) -> Result<(StatusCode, Json<SamWorkArea>), CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
-    let session = state
-        .sessions
-        .session_for(&dataset, &root)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    let shape = session.summary().voxel_shape_xyz.ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "dataset has no spatial shape".into(),
-        )
-    })?;
-    let (h_axis, v_axis, cut_axis) = request.plane.axes();
-    if u64::from(request.bounds[2]) > shape[h_axis]
-        || u64::from(request.bounds[3]) > shape[v_axis]
-        || u64::from(request.z) >= shape[cut_axis]
-    {
-        return Err(CanonicalApiError::from((
-            StatusCode::BAD_REQUEST,
-            "SAM work area lies outside the dataset".into(),
-        )));
-    }
-    state
-        .sam_masks
-        .create_work_area(identity.0, dataset, request)
-        .map(|area| (StatusCode::CREATED, Json(area)))
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+    work_areas::create(
+        &SamContext::from_state(&state),
+        identity.0,
+        dataset,
+        request,
+    )
+    .map(|area| (StatusCode::CREATED, Json(area)))
+    .map_err(sam_application_error)
 }
 
 pub(crate) async fn get_sam_work_area(
@@ -71,12 +58,9 @@ pub(crate) async fn get_sam_work_area(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<Json<SamWorkArea>, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    state
-        .sam_masks
-        .work_area(&identity.0, &dataset, &id)
+    work_areas::get(&SamContext::from_state(&state), &identity.0, &dataset, &id)
         .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
+        .map_err(sam_application_error)
 }
 
 pub(crate) async fn update_sam_work_area(
@@ -85,19 +69,15 @@ pub(crate) async fn update_sam_work_area(
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(request): Json<SamWorkAreaUpdate>,
 ) -> Result<Json<SamWorkArea>, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    state
-        .sam_masks
-        .update_work_area(&identity.0, &dataset, &id, request)
-        .map(Json)
-        .map_err(|message| {
-            let status = if message.contains("revision changed") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            CanonicalApiError::new(status, message)
-        })
+    work_areas::update(
+        &SamContext::from_state(&state),
+        &identity.0,
+        &dataset,
+        &id,
+        request,
+    )
+    .map(Json)
+    .map_err(sam_application_error)
 }
 
 pub(crate) async fn delete_sam_work_area(
@@ -105,19 +85,8 @@ pub(crate) async fn delete_sam_work_area(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    state
-        .sam_masks
-        .delete_work_area(&identity.0, &dataset, &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
-    state
-        .auth
-        .audit(
-            &identity.0,
-            "sam.work_area_delete",
-            &format!("{dataset}/{id}"),
-        )
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    work_areas::delete_work_area(&SamContext::from_state(&state), &identity.0, &dataset, &id)
+        .map_err(sam_application_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -126,11 +95,8 @@ pub(crate) async fn get_sam_work_area_preview(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<BinaryRouteResponse<endpoints::SamWorkAreaPreview>, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    let bytes = state
-        .sam_masks
-        .preview(&identity.0, &dataset, &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
+    let bytes = work_areas::preview(&SamContext::from_state(&state), &identity.0, &dataset, &id)
+        .map_err(sam_application_error)?;
     BinaryRouteResponse::<endpoints::SamWorkAreaPreview>::from_parts(
         [(
             header::CONTENT_TYPE,
@@ -145,12 +111,9 @@ pub(crate) async fn clear_sam_work_area(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<Json<SamWorkArea>, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    state
-        .sam_masks
-        .clear_work_area(&identity.0, &dataset, &id)
+    work_areas::clear(&SamContext::from_state(&state), &identity.0, &dataset, &id)
         .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+        .map_err(sam_application_error)
 }
 
 pub(crate) async fn create_sam_mask_session(
@@ -159,12 +122,14 @@ pub(crate) async fn create_sam_mask_session(
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamMaskSessionCreate>,
 ) -> Result<(StatusCode, Json<SamMaskSessionState>), CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    state
-        .sam_masks
-        .create(identity.0, dataset, request.z)
-        .map(|session| (StatusCode::CREATED, Json(session)))
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+    work_areas::create_mask_session(
+        &SamContext::from_state(&state),
+        identity.0,
+        dataset,
+        request,
+    )
+    .map(|session| (StatusCode::CREATED, Json(session)))
+    .map_err(sam_application_error)
 }
 
 pub(crate) async fn patch_sam_mask_session(
@@ -174,7 +139,6 @@ pub(crate) async fn patch_sam_mask_session(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<SamMaskSessionState>, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -187,18 +151,15 @@ pub(crate) async fn patch_sam_mask_session(
     }
     let patch = decode_sam_mask_patch(&body)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .sam_masks
-        .patch(&identity.0, &dataset, &id, patch)
-        .map(Json)
-        .map_err(|message| {
-            let status = if message.contains("revision changed") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            CanonicalApiError::new(status, message)
-        })
+    work_areas::patch_mask_session(
+        &SamContext::from_state(&state),
+        &identity.0,
+        &dataset,
+        &id,
+        patch,
+    )
+    .map(Json)
+    .map_err(sam_application_error)
 }
 
 pub(crate) async fn delete_sam_mask_session(
@@ -206,11 +167,8 @@ pub(crate) async fn delete_sam_mask_session(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, CanonicalApiError> {
-    state.resolve_dataset(&dataset)?;
-    state
-        .sam_masks
-        .delete(&identity.0, &dataset, &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
+    work_areas::delete_mask_session(&SamContext::from_state(&state), &identity.0, &dataset, &id)
+        .map_err(sam_application_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -356,14 +314,14 @@ async fn compute_sam_preview(
         .transpose()
         .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?
         .flatten();
-    if !sam_prompts_have_seed(&request.prompts) && mask_bounds.is_none() {
+    if !geometry::prompts_have_seed(&request.prompts) && mask_bounds.is_none() {
         return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "add a positive point, box, or mask stroke before preview".into(),
         )));
     }
-    let prompt_bounds =
-        merge_bounds(sam_prompt_bounds(&request), mask_bounds).ok_or_else(|| {
+    let prompt_bounds = geometry::merge_bounds(geometry::prompt_bounds(&request), mask_bounds)
+        .ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
                 "add a positive point, box, or mask stroke before preview".into(),
@@ -471,7 +429,7 @@ async fn compute_sam_preview(
                 candidate: candidate as u32,
                 score,
                 mask: None,
-                boundary: ellipse_boundary(prompt_bounds, [0.86, 1.0, 1.14][candidate]),
+                boundary: geometry::ellipse_boundary(prompt_bounds, [0.86, 1.0, 1.14][candidate]),
             })
             .collect();
         SamPreviewResponse {
@@ -586,13 +544,13 @@ pub(crate) async fn sam_start_propagation(
         )
     })?;
     let root = state.resolve_dataset(&dataset)?;
-    if !sam_prompts_have_seed(&request.prompts) {
+    if !geometry::prompts_have_seed(&request.prompts) {
         return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "add a positive point, box, or mask stroke before propagation".into(),
         )));
     }
-    let bounds = sam_prompt_bounds_for(&request.prompts).ok_or_else(|| {
+    let bounds = geometry::prompt_bounds_for(&request.prompts).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "add a positive point, box, or mask stroke before propagation".into(),
@@ -903,215 +861,6 @@ fn sam_propagation_error(message: String) -> CanonicalApiError {
     CanonicalApiError::new(status, message)
 }
 
-fn apply_sam_corrections(
-    mask: &SamRleMask,
-    corrections: &[SamMaskStroke],
-) -> Result<SamRleMask, String> {
-    if corrections.is_empty() {
-        return Ok(mask.clone());
-    }
-    let pixels = (mask.width as usize)
-        .checked_mul(mask.height as usize)
-        .ok_or_else(|| "SAM mask dimensions overflow".to_owned())?;
-    let mut base = Vec::with_capacity(pixels);
-    let mut foreground = false;
-    for run in &mask.runs {
-        let end = base
-            .len()
-            .checked_add(*run as usize)
-            .filter(|end| *end <= pixels)
-            .ok_or_else(|| "SAM mask RLE exceeds its dimensions".to_owned())?;
-        base.resize(end, foreground);
-        foreground = !foreground;
-    }
-    if base.len() != pixels {
-        return Err("SAM mask RLE is shorter than its dimensions".into());
-    }
-    let strokes = corrections
-        .iter()
-        .map(|stroke| {
-            let shape = match stroke.shape {
-                SamMaskShape::Brush => MaskRasterShape::Brush(stroke.radius_level_zero as f32),
-                SamMaskShape::Polygon => MaskRasterShape::Polygon,
-            };
-            let value = match stroke.mode {
-                SamMaskMode::Add => Some(true),
-                SamMaskMode::Subtract => Some(false),
-                SamMaskMode::Erase => None,
-            };
-            let points = stroke
-                .points
-                .iter()
-                .map(|point| {
-                    [
-                        (point[0] - mask.origin_xy[0]) as f32,
-                        (point[1] - mask.origin_xy[1]) as f32,
-                    ]
-                })
-                .collect::<Vec<_>>();
-            (shape, value, points)
-        })
-        .collect::<Vec<_>>();
-    let corrected = apply_binary_mask_strokes(
-        &base,
-        [mask.width as usize, mask.height as usize],
-        [
-            mask.extent_xy[0].ceil().max(1.0) as usize,
-            mask.extent_xy[1].ceil().max(1.0) as usize,
-        ],
-        &strokes,
-    )?;
-    let mut runs = Vec::new();
-    let mut current = false;
-    let mut length = 0_u32;
-    for value in corrected {
-        if value == current {
-            length = length
-                .checked_add(1)
-                .ok_or_else(|| "corrected SAM mask is too large".to_owned())?;
-        } else {
-            runs.push(length);
-            current = value;
-            length = 1;
-        }
-    }
-    runs.push(length);
-    Ok(SamRleMask {
-        runs,
-        ..mask.clone()
-    })
-}
-
-fn decode_sam_rle(mask: &SamRleMask) -> Result<Vec<bool>, String> {
-    let pixels = (mask.width as usize)
-        .checked_mul(mask.height as usize)
-        .ok_or_else(|| "SAM mask dimensions overflow".to_owned())?;
-    let mut decoded = Vec::with_capacity(pixels);
-    let mut foreground = false;
-    for run in &mask.runs {
-        let end = decoded
-            .len()
-            .checked_add(*run as usize)
-            .filter(|end| *end <= pixels)
-            .ok_or_else(|| "SAM mask RLE exceeds its dimensions".to_owned())?;
-        decoded.resize(end, foreground);
-        foreground = !foreground;
-    }
-    if decoded.len() != pixels {
-        return Err("SAM mask RLE is shorter than its dimensions".into());
-    }
-    Ok(decoded)
-}
-
-fn encode_binary_runs(values: impl IntoIterator<Item = bool>) -> Result<Vec<u32>, String> {
-    let mut runs = Vec::new();
-    let mut current = false;
-    let mut length = 0_u32;
-    for value in values {
-        if value == current {
-            length = length.checked_add(1).ok_or("SAM mask run is too large")?;
-        } else {
-            runs.push(length);
-            current = value;
-            length = 1;
-        }
-    }
-    runs.push(length);
-    Ok(runs)
-}
-
-/// Convert a mask drawn on XZ or YZ into ordinary one-voxel-thick XY masks, one per Z plane.
-/// This lets the existing atomic sparse-volume publisher retain the exact side-plane geometry.
-fn sam_side_mask_as_xy_slices(
-    mask: &SamRleMask,
-    plane: OrthogonalPlane,
-    cut_index: usize,
-) -> Result<Vec<OwnedSamXySlice>, String> {
-    if !matches!(plane, OrthogonalPlane::Xz | OrthogonalPlane::Yz) {
-        return Err("side-mask conversion requires XZ or YZ".into());
-    }
-    let decoded = decode_sam_rle(mask)?;
-    let width = mask.width as usize;
-    let z0 = mask.origin_xy[1].floor().max(0.0) as usize;
-    let z1 = (mask.origin_xy[1] + mask.extent_xy[1]).ceil().max(0.0) as usize;
-    let mut slices = Vec::new();
-    for z in z0..z1 {
-        let row = (((z as f64 + 0.5 - mask.origin_xy[1]) / mask.extent_xy[1])
-            * f64::from(mask.height))
-        .floor()
-        .clamp(0.0, f64::from(mask.height.saturating_sub(1))) as usize;
-        let values = decoded[row * width..(row + 1) * width].iter().copied();
-        let values = values.collect::<Vec<_>>();
-        if !values.iter().any(|value| *value) {
-            continue;
-        }
-        let (slice_width, slice_height, origin_xy, extent_xy) = match plane {
-            OrthogonalPlane::Xz => (
-                width,
-                1,
-                [mask.origin_xy[0], cut_index as f64],
-                [mask.extent_xy[0], 1.0],
-            ),
-            OrthogonalPlane::Yz => (
-                1,
-                width,
-                [cut_index as f64, mask.origin_xy[0]],
-                [1.0, mask.extent_xy[0]],
-            ),
-            OrthogonalPlane::Xy => unreachable!(),
-        };
-        slices.push(OwnedSamXySlice {
-            z,
-            width: slice_width,
-            height: slice_height,
-            origin_xy,
-            extent_xy,
-            runs: encode_binary_runs(values)?,
-        });
-    }
-    if slices.is_empty() {
-        return Err("side-plane SAM mask has no foreground voxels".into());
-    }
-    Ok(slices)
-}
-
-fn sam_mask_digest(mask: &SamRleMask) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"rozt.final-binary-mask/v1\0");
-    digest.update(mask.width.to_le_bytes());
-    digest.update(mask.height.to_le_bytes());
-    for value in mask.origin_xy.into_iter().chain(mask.extent_xy) {
-        digest.update(value.to_bits().to_le_bytes());
-    }
-    for run in &mask.runs {
-        digest.update(run.to_le_bytes());
-    }
-    format!("{:x}", digest.finalize())
-}
-
-fn sam_correction_counts(
-    proposal: &SamRleMask,
-    corrected: &SamRleMask,
-) -> Result<(u64, u64), String> {
-    if proposal.width != corrected.width
-        || proposal.height != corrected.height
-        || proposal.origin_xy != corrected.origin_xy
-        || proposal.extent_xy != corrected.extent_xy
-    {
-        return Err("corrected SAM mask changed its coordinate transform".into());
-    }
-    let proposal = decode_sam_rle(proposal)?;
-    let corrected = decode_sam_rle(corrected)?;
-    Ok(proposal.into_iter().zip(corrected).fold(
-        (0, 0),
-        |(added, removed), (before, after)| match (before, after) {
-            (false, true) => (added + 1, removed),
-            (true, false) => (added, removed + 1),
-            _ => (added, removed),
-        },
-    ))
-}
-
 pub(crate) async fn sam_accept(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
@@ -1201,11 +950,11 @@ pub(crate) async fn sam_accept(
             "the configured SAM predictor did not return a publishable mask".into(),
         )
     })?;
-    let mask = apply_sam_corrections(&proposal_mask, &request.corrections)
+    let mask = mask_codec::apply_corrections(&proposal_mask, &request.corrections)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    let (added_pixels, removed_pixels) = sam_correction_counts(&proposal_mask, &mask)
+    let (added_pixels, removed_pixels) = mask_codec::correction_counts(&proposal_mask, &mask)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    let final_mask_sha256 = sam_mask_digest(&mask);
+    let final_mask_sha256 = mask_codec::digest(&mask);
     let accepted_mask = mask.clone();
     let correction_revision = request.corrections.len() as u64;
     let annotation_class_id = request
@@ -1294,7 +1043,7 @@ pub(crate) async fn sam_accept(
                 )
             }
             (OrthogonalPlane::Xz | OrthogonalPlane::Yz, SamAcceptMode::NewResult) => {
-                let owned = match sam_side_mask_as_xy_slices(&mask, plane, z) {
+                let owned = match mask_codec::side_mask_as_xy_slices(&mask, plane, z) {
                     Ok(owned) => owned,
                     Err(message) => return Err(message),
                 };
@@ -1326,7 +1075,7 @@ pub(crate) async fn sam_accept(
                 OrthogonalPlane::Xz | OrthogonalPlane::Yz,
                 SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract,
             ) => {
-                let owned = match sam_side_mask_as_xy_slices(&mask, plane, z) {
+                let owned = match mask_codec::side_mask_as_xy_slices(&mask, plane, z) {
                     Ok(owned) => owned,
                     Err(message) => return Err(message),
                 };
@@ -1427,88 +1176,4 @@ pub(crate) async fn sam_accept(
         label_id: published.label_id,
         foreground_voxels: published.foreground_voxels,
     }))
-}
-
-fn sam_prompt_bounds(request: &SamPreviewRequest) -> Option<[f64; 4]> {
-    sam_prompt_bounds_for(&request.prompts)
-}
-
-fn sam_prompts_have_seed(prompts: &SamPromptSet) -> bool {
-    prompts.points.iter().any(|point| point.positive)
-        || !prompts.boxes.is_empty()
-        || !prompts.mask_strokes.is_empty()
-}
-
-fn merge_bounds(left: Option<[f64; 4]>, right: Option<[f64; 4]>) -> Option<[f64; 4]> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some([
-            left[0].min(right[0]),
-            left[1].min(right[1]),
-            left[2].max(right[2]),
-            left[3].max(right[3]),
-        ]),
-        (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
-        (None, None) => None,
-    }
-}
-
-fn sam_prompt_bounds_for(prompts: &SamPromptSet) -> Option<[f64; 4]> {
-    let mut bounds = None::<[f64; 4]>;
-    let mut include = |candidate: [f64; 4]| {
-        bounds = Some(match bounds {
-            Some(current) => [
-                current[0].min(candidate[0]),
-                current[1].min(candidate[1]),
-                current[2].max(candidate[2]),
-                current[3].max(candidate[3]),
-            ],
-            None => candidate,
-        });
-    };
-    for item in &prompts.boxes {
-        include([
-            item.min_xy[0],
-            item.min_xy[1],
-            item.max_xy[0],
-            item.max_xy[1],
-        ]);
-    }
-    for point in &prompts.points {
-        include([
-            point.xy[0] - 36.0,
-            point.xy[1] - 36.0,
-            point.xy[0] + 36.0,
-            point.xy[1] + 36.0,
-        ]);
-    }
-    for stroke in &prompts.mask_strokes {
-        for point in &stroke.points {
-            include([
-                point[0] - stroke.radius_level_zero,
-                point[1] - stroke.radius_level_zero,
-                point[0] + stroke.radius_level_zero,
-                point[1] + stroke.radius_level_zero,
-            ]);
-        }
-    }
-    bounds
-}
-
-fn ellipse_boundary(bounds: [f64; 4], scale: f64) -> Vec<[f64; 2]> {
-    let centre = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
-    let radius = [
-        ((bounds[2] - bounds[0]).abs() * 0.5).max(1.0) * scale,
-        ((bounds[3] - bounds[1]).abs() * 0.5).max(1.0) * scale,
-    ];
-    let mut boundary = (0..64)
-        .map(|step| {
-            let angle = std::f64::consts::TAU * step as f64 / 64.0;
-            [
-                centre[0] + radius[0] * angle.cos(),
-                centre[1] + radius[1] * angle.sin(),
-            ]
-        })
-        .collect::<Vec<_>>();
-    boundary.push(boundary[0]);
-    boundary
 }

@@ -1,0 +1,61 @@
+//! Narrow dependencies required by SAM application services.
+
+use super::SamError;
+use crate::{
+    AppState, Arc, AuthStore, LiveCatalogSnapshot, PathBuf, RwLock, SamMaskStore, SessionStore,
+};
+
+#[derive(Clone)]
+pub(crate) struct SamContext {
+    catalog: Arc<RwLock<Arc<LiveCatalogSnapshot>>>,
+    pub(crate) sessions: SessionStore,
+    pub(crate) auth: AuthStore,
+    pub(crate) masks: SamMaskStore,
+}
+
+impl SamContext {
+    pub(crate) fn from_state(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            sessions: state.sessions.clone(),
+            auth: state.auth.clone(),
+            masks: state.sam_masks.clone(),
+        }
+    }
+
+    pub(crate) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, SamError> {
+        let snapshot = self
+            .catalog
+            .read()
+            .map_err(|_| SamError::internal("catalog snapshot lock failed"))?;
+        let qualified = locator
+            .split_once("::")
+            .and_then(|(source_id, dataset_id)| {
+                let id = newvolim_protocol::CanonicalDatasetId::new(dataset_id.to_owned()).ok()?;
+                snapshot
+                    .entries
+                    .iter()
+                    .any(|entry| {
+                        entry.source_id == source_id
+                            && snapshot.identity.legacy_routes.get(&entry.name) == Some(&id)
+                    })
+                    .then_some(id)
+            });
+        let id = qualified
+            .or_else(|| snapshot.identity.legacy_routes.get(locator).cloned())
+            .or_else(|| {
+                newvolim_protocol::CanonicalDatasetId::new(locator.to_owned())
+                    .ok()
+                    .filter(|id| snapshot.identity.by_id.contains_key(id))
+            })
+            .ok_or_else(|| {
+                SamError::not_found("unknown configured dataset identity or legacy name")
+            })?;
+        snapshot
+            .identity
+            .by_id
+            .get(&id)
+            .map(|(_, image_root, _)| image_root.clone())
+            .ok_or_else(|| SamError::not_found("unknown configured dataset identity"))
+    }
+}

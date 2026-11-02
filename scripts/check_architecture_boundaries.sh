@@ -119,6 +119,24 @@ while IFS=: read -r source line content; do
 done < <(rg -n '(begin_batch_admission|reserve_batch_outputs|commit_batch_admission|resolve_submission|staged_label_(levels|tile|plane_tile)|\.coordinator\(\)\.(clear_completed|clear_one))' \
     crates/newvolim-server/src/jobs/routes -g '*.rs' || true)
 
+# SAM application/domain owners are transport independent. Axum extractors, HTTP statuses, and
+# the route adapter must remain at the boundary rather than becoming hidden application inputs.
+while IFS=: read -r source line content; do
+    printf '%s:%s: SAM application owner depends on HTTP/routes transport: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*use .*\b(axum|CanonicalApiError|StatusCode|sam::routes|super::routes)\b' \
+    crates/newvolim-server/src/sam/application crates/newvolim-server/src/sam/{geometry,mask_codec}.rs \
+    -g '*.rs' || true)
+
+# Sparse-mask decoding/correction and prompt geometry each have one canonical owner.
+while IFS=: read -r source line content; do
+    printf '%s:%s: SAM mask/geometry algorithm leaked into route adapter: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^fn (apply_sam_corrections|decode_sam_rle|encode_binary_runs|sam_side_mask_as_xy_slices|sam_mask_digest|sam_correction_counts|sam_prompt_bounds|sam_prompts_have_seed|merge_bounds|ellipse_boundary)' \
+    crates/newvolim-server/src/sam/routes.rs || true)
+
 # Portable render implementations depend on canonical model/algorithm siblings, never on the
 # public `routes` facade or a catch-all `engine` dependency bag.
 while IFS=: read -r source line content; do
@@ -146,7 +164,6 @@ while IFS=: read -r source line content; do
         crates/newvolim-portable/src/session/cache/session.rs|\
         crates/newvolim-portable/src/session/chunks/plans.rs|\
         crates/newvolim-portable/src/session/chunks/session.rs|\
-        crates/newvolim-portable/src/session/annotations/io.rs|\
         crates/newvolim-portable/src/session/annotations/scene.rs|\
         crates/newvolim-portable/src/session/model/layers_timeline.rs|\
         crates/newvolim-portable/src/session/model/renderer_context.rs|\
@@ -180,7 +197,7 @@ while IFS=: read -r source line content; do
     printf '%s:%s: layer scene field must be owned by model/layer_scene.rs: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
-done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+(scene|layer_sources|layer_datasets|scene_time|time_selection_policy|next_layer_id):' \
+done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+(layer_sources|layer_datasets|scene_time|time_selection_policy|next_layer_id):' \
     crates/newvolim-portable/src/session -g '*.rs' || true)
 
 # DatasetSourceState is the only owner of the opened root, parsed metadata, and matching voxel
@@ -193,6 +210,18 @@ while IFS=: read -r source line content; do
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*pub\(super\)[[:space:]]+(dataset_root|metadata|voxel_shape_xyz):' \
+    crates/newvolim-portable/src/session -g '*.rs' || true)
+
+# AnnotationSceneState owns the authoritative scene annotation records and every derived index or
+# renderer packet. These fields must not be split back across LocalSession orchestration modules.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-portable/src/session/model/annotation_scene.rs) continue ;;
+    esac
+    printf '%s:%s: annotation scene field must be owned by model/annotation_scene.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub\(super\)[[:space:]]+(scene|next_annotation_id|landmark_annotation_ids|graph_volume_modes|source_annotation_ids|instance_annotation_owners|annotation_overlays|world_graph_annotations|portable_world_annotations|defer_portable_annotation_fusion|prepared_scene_overlay):' \
     crates/newvolim-portable/src/session -g '*.rs' || true)
 
 exit "$status"
