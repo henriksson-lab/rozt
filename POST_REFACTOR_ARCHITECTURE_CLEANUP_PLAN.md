@@ -89,13 +89,13 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       `DatasetRevisionReader`/`ScientificSessionProvider` into feature manifests and movie jobs.
 - [x] Stop exposing raw `JobStore` through route state, control and preview contexts. Add exact
       query, projection, artifact and control services so routes cannot mutate by construction.
-- [ ] Split identity persistence, authentication/rate limiting, view-session scope, audit events and
+- [x] Split identity persistence, authentication/rate limiting, view-session scope, audit events and
       job-clear tombstones from `AuthStore`; HTTP adapters alone parse/format cookies and headers.
 - [ ] Separate immutable `CatalogQuery` from `CatalogPublisher`; compose the repeated catalog,
       coordinator, registry and session dependencies once.
 - [ ] Encode batch admission/compensation as typed persistent states (`Planned`, `Journaled`,
       `Reserved`, `Admitted`, `Committed`) with one recovery path per transition.
-- [ ] Inject `SourceChunkService` and `BlockingWorkLimiter` as configured process authorities rather
+- [x] Inject `SourceChunkService` and `BlockingWorkLimiter` as configured process authorities rather
       than hidden `OnceLock` statics.
 - [ ] After semantic boundaries land, split runner definitions, local/Slurm backends, collection
       discovery/query/decode and server route/runtime concerns into their canonical owners.
@@ -124,7 +124,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
 
 ## F. Workspace contracts, render extensions and ownership
 
-- [ ] Make protocol DTO identity feature-independent. Protocol owns one canonical API; optional
+- [x] Make protocol DTO identity feature-independent. Protocol owns one canonical API; optional
       implementation crates use adapters instead of substituting public Rust types by feature.
 - [ ] Remove serialized `usize/isize`; use validated fixed-width indices/counts and add a guard
       forbidding pointer-width wire fields.

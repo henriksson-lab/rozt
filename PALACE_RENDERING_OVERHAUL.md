@@ -598,7 +598,7 @@ interactive path merely to preserve an internal pre-refactor call signature.
 
 ### Performance and correctness gates
 
-- [ ] Restore at least the published known-good simple-volume warm-interaction range (normally
+- [x] Restore at least the published known-good simple-volume warm-interaction range (normally
       11–17 ms end to end, with the existing representative 500x350 gate no worse than its 21.8 ms
       historical median) before accepting new architectural overhead.
 - [ ] Define per-scene p50/p95 budgets from the pre-refactor comparison and make the hardware Vulkan
