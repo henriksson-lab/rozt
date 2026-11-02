@@ -10,6 +10,47 @@ use super::{
     PlateTrackingResult, PlateWell, Query, State, StatusCode,
 };
 
+#[derive(Clone)]
+pub(super) struct CatalogService {
+    state: AppState,
+}
+
+impl CatalogService {
+    pub(super) fn new(state: AppState) -> Self {
+        Self { state }
+    }
+
+    async fn create_directory(
+        self,
+        request: CatalogCreateDirectoryRequest,
+    ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
+        create_catalog_directory_transaction(State(self.state), Json(request)).await
+    }
+
+    async fn move_datasets(
+        self,
+        request: CatalogMoveDatasetsRequest,
+    ) -> Result<Json<DatasetList>, CanonicalApiError> {
+        move_catalog_datasets_transaction(State(self.state), Json(request)).await
+    }
+
+    pub(super) async fn rescan_now(
+        self,
+        invalidate_features: bool,
+        full_audit: bool,
+        mode: CatalogScanMode,
+    ) -> Result<CatalogScanStatus, CanonicalApiError> {
+        rescan_datasets_impl(self.state, invalidate_features, full_audit, mode).await
+    }
+
+    pub(super) async fn publish(
+        self,
+        publication: DatasetPublication,
+    ) -> Result<CatalogScanStatus, CanonicalApiError> {
+        publish_catalog_path_transaction(self.state, publication).await
+    }
+}
+
 fn invalidate_publication_authority(
     state: &AppState,
     datasets: &[(String, PathBuf)],
@@ -343,6 +384,13 @@ pub(super) async fn list_catalog_directories(
 }
 
 pub(super) async fn create_catalog_directory(
+    State(state): State<AppState>,
+    Json(request): Json<CatalogCreateDirectoryRequest>,
+) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
+    CatalogService::new(state).create_directory(request).await
+}
+
+async fn create_catalog_directory_transaction(
     State(state): State<AppState>,
     Json(request): Json<CatalogCreateDirectoryRequest>,
 ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
@@ -703,7 +751,8 @@ fn spawn_catalog_move_reconciliation(state: AppState, journal_path: PathBuf) {
     tokio::spawn(async move {
         let mut attempts = 0_u32;
         loop {
-            match rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication)
+            match CatalogService::new(state.clone())
+                .rescan_now(true, false, CatalogScanMode::Publication)
                 .await
             {
                 Ok(_) => {
@@ -732,6 +781,13 @@ fn spawn_catalog_move_reconciliation(state: AppState, journal_path: PathBuf) {
 }
 
 pub(super) async fn move_catalog_datasets(
+    State(state): State<AppState>,
+    Json(request): Json<CatalogMoveDatasetsRequest>,
+) -> Result<Json<DatasetList>, CanonicalApiError> {
+    CatalogService::new(state).move_datasets(request).await
+}
+
+async fn move_catalog_datasets_transaction(
     State(state): State<AppState>,
     Json(request): Json<CatalogMoveDatasetsRequest>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
@@ -866,8 +922,9 @@ pub(super) async fn move_catalog_datasets(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    if let Err(error) =
-        rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication).await
+    if let Err(error) = CatalogService::new(state.clone())
+        .rescan_now(true, false, CatalogScanMode::Publication)
+        .await
     {
         spawn_catalog_move_reconciliation(state.clone(), journal_path.clone());
         return Err(CanonicalApiError::new(
@@ -1207,7 +1264,10 @@ pub(super) async fn rescan_datasets(
     }
     let worker = state.clone();
     tokio::spawn(async move {
-        if let Err(error) = rescan_datasets_impl(worker.clone(), true, full_audit, mode).await {
+        if let Err(error) = CatalogService::new(worker.clone())
+            .rescan_now(true, full_audit, mode)
+            .await
+        {
             mark_catalog_scan_failed(&worker, error.into_message());
         }
     });
@@ -1386,7 +1446,7 @@ pub(super) fn dataset_publication_changed(
         || old_fingerprints.get(name) != new_fingerprints.get(name)
 }
 
-pub(super) async fn publish_catalog_path(
+async fn publish_catalog_path_transaction(
     state: AppState,
     publication: DatasetPublication,
 ) -> Result<CatalogScanStatus, CanonicalApiError> {

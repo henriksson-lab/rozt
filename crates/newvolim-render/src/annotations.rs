@@ -1,0 +1,791 @@
+use super::*;
+
+/// Backend-neutral geometric packet for annotation compositing. Positions remain in physical
+/// `[x, y, z]` coordinates; a Vulkan or wgpu backend is responsible for camera-facing expansion
+/// and testing it against [`DepthAttachment::RayDistanceF32`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OverlayPrimitive {
+    Point {
+        center: PhysicalVec3,
+        radius: f32,
+        color_srgb: [u8; 3],
+    },
+    Segment {
+        start: PhysicalVec3,
+        end: PhysicalVec3,
+        radius: f32,
+        color_srgb: [u8; 3],
+    },
+    /// A filled coplanar annotation face. The original boundary segments remain present as an
+    /// outline, while a backend can render these triangles as a depth-tested mesh.
+    Triangle {
+        vertices: [PhysicalVec3; 3],
+        color_srgb: [u8; 3],
+    },
+}
+
+/// One annotation after expansion into draw-ready primitive intent. A renderer may batch packets
+/// by colour and primitive kind but must retain `annotation_id` for future picking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotationOverlay {
+    pub annotation_id: AnnotationId,
+    pub primitives: Vec<OverlayPrimitive>,
+}
+
+/// One physical annotation position after the active camera has projected it into the frame.
+/// `ray_distance` is measured from the same ray origin and in the same physical units as the
+/// volume's [`DepthAttachment::RayDistanceF32`] attachment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectedAnnotationVertex {
+    pub pixel: [f32; 2],
+    pub ray_distance: f32,
+}
+
+/// Camera-specific projection supplied by either the native or browser renderer. Keeping this
+/// as a small trait prevents a backend matrix convention from leaking into persisted scene data.
+pub trait AnnotationProjector {
+    fn project(&self, position: PhysicalVec3) -> Option<ProjectedAnnotationVertex>;
+
+    /// Convert a local physical sprite/capsule radius to physical frame pixels at `position`.
+    /// This keeps anisotropic and perspective cameras from treating a world-unit radius as a
+    /// CSS or framebuffer-pixel radius by accident.
+    fn project_radius(&self, position: PhysicalVec3, radius: f32) -> Option<f32>;
+}
+
+/// Fixed portable GPU record shared with Palace's bounded WGPU annotation pass.
+///
+/// Its thirteen words are `{kind, nonzero_id, 0x00RRGGBB, radius_bits, ax, ay, ad, bx, by, bd,
+/// cx, cy, cd}`, where every float is IEEE-754 bits. `nonzero_id` is the reversible scene ID
+/// plus one because zero remains the GPU attachment's no-annotation sentinel. Per-vertex depth
+/// permits the GPU to interpolate slanted lines and triangles before comparing them to
+/// first-opacity depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PortableAnnotationPrimitive {
+    pub kind: PortableAnnotationPrimitiveKind,
+    pub annotation_id: u32,
+    pub color_srgb: [u8; 3],
+    pub radius: f32,
+    pub vertices: [ProjectedAnnotationVertex; 3],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PortableAnnotationPrimitiveKind {
+    Point = 1,
+    Segment = 2,
+    Triangle = 3,
+}
+
+impl PortableAnnotationPrimitive {
+    pub const WORDS: usize = 13;
+
+    pub const fn words(self) -> [u32; Self::WORDS] {
+        [
+            self.kind as u32,
+            self.annotation_id,
+            u32::from_be_bytes([
+                0,
+                self.color_srgb[0],
+                self.color_srgb[1],
+                self.color_srgb[2],
+            ]),
+            self.radius.to_bits(),
+            self.vertices[0].pixel[0].to_bits(),
+            self.vertices[0].pixel[1].to_bits(),
+            self.vertices[0].ray_distance.to_bits(),
+            self.vertices[1].pixel[0].to_bits(),
+            self.vertices[1].pixel[1].to_bits(),
+            self.vertices[1].ray_distance.to_bits(),
+            self.vertices[2].pixel[0].to_bits(),
+            self.vertices[2].pixel[1].to_bits(),
+            self.vertices[2].ray_distance.to_bits(),
+        ]
+    }
+}
+
+/// Project expanded physical annotation geometry into the portable Palace/WGPU record layout.
+/// Projection is all-or-nothing for invalid IDs and camera data. Finite off-target vertices are
+/// retained so the GPU can clip a partially visible line or polygon instead of silently dropping
+/// the whole editable annotation.
+pub fn project_annotation_overlays<P: AnnotationProjector>(
+    overlays: &[AnnotationOverlay],
+    target: PhysicalExtent,
+    projector: &P,
+) -> Result<Vec<PortableAnnotationPrimitive>, AnnotationProjectionError> {
+    let mut output = Vec::new();
+    for overlay in overlays {
+        let annotation_id = overlay
+            .annotation_id
+            .0
+            .checked_add(1)
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or(AnnotationProjectionError::InvalidAnnotationId(
+                overlay.annotation_id,
+            ))?;
+        for primitive in &overlay.primitives {
+            let (kind, color_srgb, radius, radius_position, positions) = match *primitive {
+                OverlayPrimitive::Point {
+                    center,
+                    radius,
+                    color_srgb,
+                } => (
+                    PortableAnnotationPrimitiveKind::Point,
+                    color_srgb,
+                    radius,
+                    center,
+                    [center; 3],
+                ),
+                OverlayPrimitive::Segment {
+                    start,
+                    end,
+                    radius,
+                    color_srgb,
+                } => (
+                    PortableAnnotationPrimitiveKind::Segment,
+                    color_srgb,
+                    radius,
+                    scale(add(start, end), 0.5),
+                    [start, end, end],
+                ),
+                OverlayPrimitive::Triangle {
+                    vertices,
+                    color_srgb,
+                } => (
+                    PortableAnnotationPrimitiveKind::Triangle,
+                    color_srgb,
+                    0.0,
+                    vertices[0],
+                    vertices,
+                ),
+            };
+            if !radius.is_finite() || radius < 0.0 {
+                return Err(AnnotationProjectionError::InvalidRadius(radius));
+            }
+            let radius = if radius == 0.0 {
+                0.0
+            } else {
+                projector
+                    .project_radius(radius_position, radius)
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .ok_or(AnnotationProjectionError::InvalidRadius(radius))?
+            };
+            let vertices = positions.map(|position| {
+                let projected = projector
+                    .project(position)
+                    .ok_or(AnnotationProjectionError::ProjectionUnavailable(position))?;
+                validate_projected_vertex(projected, target)
+            });
+            let vertices = [vertices[0]?, vertices[1]?, vertices[2]?];
+            output.push(PortableAnnotationPrimitive {
+                kind,
+                annotation_id,
+                color_srgb,
+                radius,
+                vertices,
+            });
+        }
+    }
+    Ok(output)
+}
+
+fn validate_projected_vertex(
+    vertex: ProjectedAnnotationVertex,
+    _target: PhysicalExtent,
+) -> Result<ProjectedAnnotationVertex, AnnotationProjectionError> {
+    if !vertex.pixel.iter().all(|value| value.is_finite()) || !vertex.ray_distance.is_finite() {
+        return Err(AnnotationProjectionError::NonFiniteVertex(vertex));
+    }
+    if vertex.ray_distance < 0.0 {
+        return Err(AnnotationProjectionError::NegativeRayDistance(
+            vertex.ray_distance,
+        ));
+    }
+    Ok(vertex)
+}
+
+/// A normalized physical-space camera ray used for annotation picking. Its parameter `distance`
+/// is deliberately the same world-space ray distance carried by
+/// [`DepthAttachment::RayDistanceF32`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickRay {
+    pub origin: PhysicalVec3,
+    pub direction: PhysicalVec3,
+}
+
+impl PickRay {
+    pub fn new(origin: PhysicalVec3, direction: PhysicalVec3) -> Result<Self, PickError> {
+        if origin
+            .iter()
+            .chain(direction.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(PickError::NonFiniteRay);
+        }
+        let length_squared = dot(direction, direction);
+        if length_squared <= f64::EPSILON {
+            return Err(PickError::ZeroDirection);
+        }
+        let length = length_squared.sqrt();
+        Ok(Self {
+            origin,
+            direction: std::array::from_fn(|axis| direction[axis] / length),
+        })
+    }
+}
+
+/// One nearest annotation hit. `distance` is compared directly with the volume's first-opacity
+/// ray distance, so a caller can pass that depth as `max_ray_distance` to avoid selecting an
+/// occluded overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnnotationPick {
+    pub annotation_id: AnnotationId,
+    pub distance: f64,
+}
+
+/// Pick the nearest expanded annotation primitive on a camera ray.
+///
+/// Points are physical spheres, segments are physical capsules, and filled polygon packets use
+/// a two-sided triangle intersection. Equal-distance hits resolve by stable annotation ID so
+/// CPU and future GPU paths cannot flicker between candidates.
+pub fn pick_annotation_overlays(
+    overlays: &[AnnotationOverlay],
+    ray: PickRay,
+    max_ray_distance: f64,
+) -> Result<Option<AnnotationPick>, PickError> {
+    // `+∞` is the render contract's explicit no-volume-hit value and means annotations are not
+    // depth-clipped. NaN and negative distances never have a useful occlusion meaning.
+    if max_ray_distance.is_nan() || max_ray_distance < 0.0 {
+        return Err(PickError::InvalidMaxRayDistance(max_ray_distance));
+    }
+    let mut nearest = None;
+    for overlay in overlays {
+        for primitive in &overlay.primitives {
+            let distance = match *primitive {
+                OverlayPrimitive::Point { center, radius, .. } => {
+                    pick_point(ray, center, f64::from(radius))
+                }
+                OverlayPrimitive::Segment {
+                    start, end, radius, ..
+                } => pick_segment(ray, start, end, f64::from(radius)),
+                OverlayPrimitive::Triangle { vertices, .. } => pick_triangle(ray, vertices),
+            };
+            let Some(distance) = distance.filter(|distance| *distance <= max_ray_distance) else {
+                continue;
+            };
+            let candidate = AnnotationPick {
+                annotation_id: overlay.annotation_id,
+                distance,
+            };
+            if nearest.is_none_or(|current: AnnotationPick| {
+                candidate.distance < current.distance
+                    || (candidate.distance == current.distance
+                        && candidate.annotation_id < current.annotation_id)
+            }) {
+                nearest = Some(candidate);
+            }
+        }
+    }
+    Ok(nearest)
+}
+
+/// As [`pick_annotation_overlays`], but accepts a validated renderer depth sample directly.
+/// This is the preferred call site for a CPU fallback reading the S8 ray-distance attachment.
+pub fn pick_annotation_overlays_at_depth(
+    overlays: &[AnnotationOverlay],
+    ray: PickRay,
+    depth: RayDistance,
+) -> Result<Option<AnnotationPick>, PickError> {
+    pick_annotation_overlays(overlays, ray, f64::from(depth.value()))
+}
+
+fn pick_point(ray: PickRay, center: PhysicalVec3, radius: f64) -> Option<f64> {
+    let offset = sub(center, ray.origin);
+    let closest = dot(offset, ray.direction).max(0.0);
+    let point_on_ray = add(ray.origin, scale(ray.direction, closest));
+    (dot(sub(center, point_on_ray), sub(center, point_on_ray)) <= radius * radius)
+        .then_some(closest)
+}
+
+fn pick_segment(ray: PickRay, start: PhysicalVec3, end: PhysicalVec3, radius: f64) -> Option<f64> {
+    let segment = sub(end, start);
+    let segment_length_squared = dot(segment, segment);
+    if segment_length_squared <= f64::EPSILON {
+        return pick_point(ray, start, radius);
+    }
+    let origin_to_start = sub(ray.origin, start);
+    let ray_segment = dot(ray.direction, segment);
+    let ray_origin = dot(ray.direction, origin_to_start);
+    let segment_origin = dot(segment, origin_to_start);
+    let denominator = segment_length_squared - ray_segment * ray_segment;
+    let mut along_segment = if denominator.abs() > f64::EPSILON {
+        ((ray_segment * ray_origin) - segment_origin) / denominator
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    let mut along_ray = dot(
+        sub(add(start, scale(segment, along_segment)), ray.origin),
+        ray.direction,
+    )
+    .max(0.0);
+    along_segment = (dot(
+        sub(add(ray.origin, scale(ray.direction, along_ray)), start),
+        segment,
+    ) / segment_length_squared)
+        .clamp(0.0, 1.0);
+    along_ray = dot(
+        sub(add(start, scale(segment, along_segment)), ray.origin),
+        ray.direction,
+    )
+    .max(0.0);
+    let ray_point = add(ray.origin, scale(ray.direction, along_ray));
+    let segment_point = add(start, scale(segment, along_segment));
+    (dot(sub(ray_point, segment_point), sub(ray_point, segment_point)) <= radius * radius)
+        .then_some(along_ray)
+}
+
+fn pick_triangle(ray: PickRay, vertices: [PhysicalVec3; 3]) -> Option<f64> {
+    const EPSILON: f64 = 1e-9;
+    let edge_one = sub(vertices[1], vertices[0]);
+    let edge_two = sub(vertices[2], vertices[0]);
+    let perpendicular = cross(ray.direction, edge_two);
+    let determinant = dot(edge_one, perpendicular);
+    if determinant.abs() <= EPSILON {
+        return None;
+    }
+    let inverse = 1.0 / determinant;
+    let origin_offset = sub(ray.origin, vertices[0]);
+    let u = dot(origin_offset, perpendicular) * inverse;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(origin_offset, edge_one);
+    let v = dot(ray.direction, q) * inverse;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let distance = dot(edge_two, q) * inverse;
+    (distance >= 0.0).then_some(distance)
+}
+
+fn add(left: PhysicalVec3, right: PhysicalVec3) -> PhysicalVec3 {
+    std::array::from_fn(|axis| left[axis] + right[axis])
+}
+
+fn scale(value: PhysicalVec3, factor: f64) -> PhysicalVec3 {
+    std::array::from_fn(|axis| value[axis] * factor)
+}
+
+/// Physical radii for point sprites and camera-facing line capsules. The values are deliberately
+/// physical rather than pixel widths, avoiding an anisotropy-dependent implicit conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayStyle {
+    pub point_radius: f32,
+    pub line_radius: f32,
+}
+
+impl OverlayStyle {
+    pub fn new(point_radius: f32, line_radius: f32) -> Result<Self, OverlayError> {
+        if !point_radius.is_finite() || point_radius <= 0.0 {
+            return Err(OverlayError::InvalidPointRadius(point_radius));
+        }
+        if !line_radius.is_finite() || line_radius <= 0.0 {
+            return Err(OverlayError::InvalidLineRadius(line_radius));
+        }
+        Ok(Self {
+            point_radius,
+            line_radius,
+        })
+    }
+}
+
+/// Convert persisted annotation geometry into renderer-neutral primitive intent. Coplanar
+/// polygons additionally emit an ear-clipped triangle mesh; non-coplanar or degenerate polygons
+/// keep their closed boundary only. That makes a bad import visible without inventing a false
+/// filled surface.
+pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> AnnotationOverlay {
+    let mut primitives = Vec::new();
+    let color = annotation
+        .color_override_srgb
+        .unwrap_or(annotation.color_srgb);
+    if annotation.visible && annotation.opacity > 0.0 {
+        match &annotation.geometry {
+            AnnotationGeometry::Point(center) => primitives.push(OverlayPrimitive::Point {
+                center: *center,
+                radius: style.point_radius,
+                color_srgb: color,
+            }),
+            AnnotationGeometry::Polyline(points) => {
+                append_segments(&mut primitives, points, false, style.line_radius, color)
+            }
+            AnnotationGeometry::Polygon(points) => {
+                append_filled_outline(&mut primitives, points, style.line_radius, color);
+            }
+            AnnotationGeometry::TriangleMesh {
+                vertices,
+                triangles,
+                wireframe,
+            } => {
+                // Public scene values can be constructed directly; malformed geometry must not panic in rendering.
+                if annotation.geometry.validate().is_err() {
+                    return AnnotationOverlay {
+                        annotation_id: annotation.id,
+                        primitives,
+                    };
+                }
+                // No triangulation inference: topology is supplied by the mapped section.
+                let mut edges = std::collections::BTreeSet::new();
+                for face in triangles {
+                    if *wireframe {
+                        for [a, b] in [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]] {
+                            edges.insert((a.min(b), a.max(b)));
+                        }
+                    } else {
+                        primitives.push(OverlayPrimitive::Triangle {
+                            vertices: face.map(|i| vertices[i as usize]),
+                            color_srgb: color,
+                        });
+                    }
+                }
+                for (a, b) in edges {
+                    primitives.push(OverlayPrimitive::Segment {
+                        start: vertices[a as usize],
+                        end: vertices[b as usize],
+                        radius: style.line_radius,
+                        color_srgb: color,
+                    });
+                }
+            }
+            AnnotationGeometry::Rectangle { center, half_axes } => {
+                let points = rectangle_points(*center, *half_axes);
+                append_filled_outline(&mut primitives, &points, style.line_radius, color);
+            }
+            AnnotationGeometry::Ellipse { center, radii } => {
+                let points = ellipse_points(*center, *radii, 32);
+                append_filled_outline(&mut primitives, &points, style.line_radius, color);
+            }
+        }
+    }
+    AnnotationOverlay {
+        annotation_id: annotation.id,
+        primitives,
+    }
+}
+
+fn append_filled_outline(
+    output: &mut Vec<OverlayPrimitive>,
+    points: &[PhysicalVec3],
+    line_radius: f32,
+    color_srgb: [u8; 3],
+) {
+    append_segments(output, points, true, line_radius, color_srgb);
+    output.extend(polygon_triangles(points, color_srgb));
+}
+
+fn rectangle_points(center: PhysicalVec3, half_axes: [PhysicalVec3; 2]) -> [PhysicalVec3; 4] {
+    let [first, second] = half_axes;
+    [
+        sub(sub(center, first), second),
+        add(sub(center, second), first),
+        add(add(center, first), second),
+        add(sub(center, first), second),
+    ]
+}
+
+fn ellipse_points(
+    center: PhysicalVec3,
+    radii: [PhysicalVec3; 2],
+    segments: usize,
+) -> Vec<PhysicalVec3> {
+    (0..segments)
+        .map(|index| {
+            let angle = std::f64::consts::TAU * index as f64 / segments as f64;
+            add(
+                center,
+                add(scale(radii[0], angle.cos()), scale(radii[1], angle.sin())),
+            )
+        })
+        .collect()
+}
+
+/// Triangulate a physical-space polygon after projecting its verified plane onto its most stable
+/// coordinate plane. Ear clipping is intentionally used instead of a triangle fan because ROI
+/// polygons may be concave. Invalid input returns no fill rather than guessing a surface.
+fn polygon_triangles(points: &[PhysicalVec3], color_srgb: [u8; 3]) -> Vec<OverlayPrimitive> {
+    const EPSILON: f64 = 1e-9;
+    let Some(normal) = polygon_normal(points, EPSILON) else {
+        return Vec::new();
+    };
+    let origin = points[0];
+    if points
+        .iter()
+        .any(|&point| dot(sub(point, origin), normal).abs() > EPSILON)
+    {
+        return Vec::new();
+    }
+    let dropped_axis = normal
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.abs().total_cmp(&right.abs()))
+        .map(|(axis, _)| axis)
+        .expect("a nonzero normal has a dominant axis");
+    let projected: Vec<[f64; 2]> = points
+        .iter()
+        .copied()
+        .map(|point| project(point, dropped_axis))
+        .collect();
+    let signed_area = polygon_area(&projected);
+    if signed_area.abs() <= EPSILON {
+        return Vec::new();
+    }
+    let winding = signed_area.signum();
+    let mut remaining: Vec<usize> = (0..points.len()).collect();
+    let mut result = Vec::with_capacity(points.len().saturating_sub(2));
+    while remaining.len() > 3 {
+        let mut clipped = false;
+        for position in 0..remaining.len() {
+            let previous = remaining[(position + remaining.len() - 1) % remaining.len()];
+            let current = remaining[position];
+            let next = remaining[(position + 1) % remaining.len()];
+            if winding * cross_2d(projected[previous], projected[current], projected[next])
+                <= EPSILON
+            {
+                continue;
+            }
+            if remaining.iter().copied().any(|candidate| {
+                candidate != previous
+                    && candidate != current
+                    && candidate != next
+                    && point_in_triangle(
+                        projected[candidate],
+                        projected[previous],
+                        projected[current],
+                        projected[next],
+                        winding,
+                        EPSILON,
+                    )
+            }) {
+                continue;
+            }
+            result.push(OverlayPrimitive::Triangle {
+                vertices: [points[previous], points[current], points[next]],
+                color_srgb,
+            });
+            remaining.remove(position);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            return Vec::new();
+        }
+    }
+    result.push(OverlayPrimitive::Triangle {
+        vertices: [
+            points[remaining[0]],
+            points[remaining[1]],
+            points[remaining[2]],
+        ],
+        color_srgb,
+    });
+    result
+}
+
+fn polygon_normal(points: &[PhysicalVec3], epsilon: f64) -> Option<PhysicalVec3> {
+    let origin = *points.first()?;
+    for middle in points.iter().skip(1) {
+        for end in points.iter().skip(2) {
+            let normal = cross(sub(*middle, origin), sub(*end, origin));
+            if dot(normal, normal) > epsilon * epsilon {
+                return Some(normal);
+            }
+        }
+    }
+    None
+}
+
+fn sub(left: PhysicalVec3, right: PhysicalVec3) -> PhysicalVec3 {
+    std::array::from_fn(|axis| left[axis] - right[axis])
+}
+
+fn dot(left: PhysicalVec3, right: PhysicalVec3) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| left * right)
+        .sum()
+}
+
+fn cross(left: PhysicalVec3, right: PhysicalVec3) -> PhysicalVec3 {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+fn project(point: PhysicalVec3, dropped_axis: usize) -> [f64; 2] {
+    match dropped_axis {
+        0 => [point[1], point[2]],
+        1 => [point[0], point[2]],
+        2 => [point[0], point[1]],
+        _ => unreachable!("a three-dimensional normal has only three axes"),
+    }
+}
+
+fn polygon_area(points: &[[f64; 2]]) -> f64 {
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .take(points.len())
+        .map(|(left, right)| left[0] * right[1] - left[1] * right[0])
+        .sum::<f64>()
+        * 0.5
+}
+
+fn cross_2d(origin: [f64; 2], middle: [f64; 2], end: [f64; 2]) -> f64 {
+    (middle[0] - origin[0]) * (end[1] - origin[1]) - (middle[1] - origin[1]) * (end[0] - origin[0])
+}
+
+fn point_in_triangle(
+    point: [f64; 2],
+    first: [f64; 2],
+    second: [f64; 2],
+    third: [f64; 2],
+    winding: f64,
+    epsilon: f64,
+) -> bool {
+    winding * cross_2d(first, second, point) >= -epsilon
+        && winding * cross_2d(second, third, point) >= -epsilon
+        && winding * cross_2d(third, first, point) >= -epsilon
+}
+
+fn append_segments(
+    output: &mut Vec<OverlayPrimitive>,
+    points: &[PhysicalVec3],
+    closed: bool,
+    radius: f32,
+    color_srgb: [u8; 3],
+) {
+    for pair in points.windows(2) {
+        output.push(OverlayPrimitive::Segment {
+            start: pair[0],
+            end: pair[1],
+            radius,
+            color_srgb,
+        });
+    }
+    if closed {
+        if let (Some(&start), Some(&end)) = (points.first(), points.last()) {
+            output.push(OverlayPrimitive::Segment {
+                start: end,
+                end: start,
+                radius,
+                color_srgb,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OverlayError {
+    InvalidLineRadius(f32),
+    InvalidPointRadius(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnnotationProjectionError {
+    InvalidAnnotationId(AnnotationId),
+    InvalidRadius(f32),
+    ProjectionUnavailable(PhysicalVec3),
+    NonFiniteVertex(ProjectedAnnotationVertex),
+    NegativeRayDistance(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickError {
+    InvalidMaxRayDistance(f64),
+    NonFiniteRay,
+    ZeroDirection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RayDistanceError {
+    Invalid(f32),
+}
+
+impl fmt::Display for RayDistanceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(value) => write!(
+                formatter,
+                "ray distance must be non-negative finite or +infinity, got {value}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RayDistanceError {}
+
+impl fmt::Display for PickError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMaxRayDistance(distance) => {
+                write!(formatter, "invalid maximum ray distance: {distance}")
+            }
+            Self::NonFiniteRay => write!(formatter, "annotation pick ray must be finite"),
+            Self::ZeroDirection => {
+                write!(formatter, "annotation pick ray direction must be non-zero")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PickError {}
+
+impl fmt::Display for OverlayError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLineRadius(radius) => {
+                write!(
+                    formatter,
+                    "annotation line radius must be finite and positive, got {radius}"
+                )
+            }
+            Self::InvalidPointRadius(radius) => {
+                write!(
+                    formatter,
+                    "annotation point radius must be finite and positive, got {radius}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for OverlayError {}
+
+impl fmt::Display for AnnotationProjectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAnnotationId(id) => write!(
+                formatter,
+                "annotation ID {id:?} cannot fit portable GPU record"
+            ),
+            Self::InvalidRadius(radius) => {
+                write!(formatter, "invalid projected annotation radius: {radius}")
+            }
+            Self::ProjectionUnavailable(position) => write!(
+                formatter,
+                "camera cannot project annotation position {position:?}"
+            ),
+            Self::NonFiniteVertex(vertex) => write!(
+                formatter,
+                "camera produced non-finite annotation vertex {vertex:?}"
+            ),
+            Self::NegativeRayDistance(distance) => write!(
+                formatter,
+                "camera produced negative annotation ray distance: {distance}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AnnotationProjectionError {}

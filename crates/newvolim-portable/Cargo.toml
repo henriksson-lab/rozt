@@ -5,12 +5,31 @@ edition = "2021"
 license = "MPL-2.0"
 description = "Portable-renderer session and routes shared by the newvolim desktop and server"
 
+[features]
+default = [
+    "source-local", "source-http", "source-s3",
+    "renderer-empty", "renderer-palace", "renderer-demand", "renderer-static", "renderer-wgpu",
+    "overlay-projected", "overlay-world", "overlay-markers", "overlay-masks",
+]
+source-local = ["newvolim-io/source-local"]
+source-http = ["newvolim-io/source-http"]
+source-s3 = ["newvolim-io/source-s3"]
+renderer-empty = ["newvolim-render/renderer-empty"]
+renderer-palace = ["newvolim-render/renderer-palace"]
+renderer-demand = ["newvolim-render/renderer-demand"]
+renderer-static = ["newvolim-render/renderer-static"]
+renderer-wgpu = ["newvolim-render/renderer-wgpu"]
+overlay-projected = ["newvolim-render/overlay-projected"]
+overlay-world = ["newvolim-render/overlay-world"]
+overlay-markers = ["newvolim-render/overlay-markers"]
+overlay-masks = ["newvolim-render/overlay-masks"]
+
 [dependencies]
 base64 = "0.22"
 blockflow = { path = "../../../blockflow" }
-newvolim-io = { path = "../newvolim-io" }
+newvolim-io = { path = "../newvolim-io", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }
-newvolim-render = { path = "../newvolim-render" }
+newvolim-render = { path = "../newvolim-render", default-features = false }
 newvolim-residency = { path = "../newvolim-residency" }
 newvolim-wgpu-frame = { path = "../newvolim-wgpu-frame" }
 newvolim-scene = { path = "../newvolim-scene" }

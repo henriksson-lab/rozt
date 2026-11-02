@@ -7,8 +7,9 @@
 use std::{env, path::PathBuf};
 
 use newvolim_io::{
-    level_transform, read_v3_raw_u16_volume, write_v3_raw_u16_pyramid_with_origin, DatasetSource,
-    LocalSourcePolicy, RemoteSourcePolicy, SourceRegistry, MAX_REMOTE_ASSET_BYTES,
+    level_transform, read_source_array_info, read_source_dataset_metadata, read_v3_raw_u16_volume,
+    write_v3_raw_u16_pyramid_with_origin, LocalSourcePolicy, LocalZarrStore,
+    MAX_REMOTE_ASSET_BYTES,
 };
 
 struct Arguments {
@@ -24,8 +25,7 @@ fn main() -> Result<(), String> {
 
 fn run(arguments: Arguments) -> Result<(), String> {
     let source = open_local_source(&arguments.input)?;
-    let metadata = source
-        .read_dataset_metadata()
+    let metadata = read_source_dataset_metadata(&source)
         .map_err(|error| format!("could not read input NGFF metadata: {error}"))?;
     let multiscale = metadata
         .multiscales
@@ -64,8 +64,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
             }
         }
     }
-    let array = source
-        .read_array_info("0")
+    let array = read_source_array_info(&source, "0")
         .map_err(|error| format!("could not read level-zero array metadata: {error}"))?;
     let chunks: [usize; 3] = array
         .chunks
@@ -153,19 +152,13 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<Argume
     })
 }
 
-fn open_local_source(root: &PathBuf) -> Result<DatasetSource, String> {
+fn open_local_source(root: &PathBuf) -> Result<LocalZarrStore, String> {
     let parent = root
         .parent()
         .ok_or_else(|| format!("input root {} has no parent directory", root.display()))?;
-    let registry = SourceRegistry::new(
-        LocalSourcePolicy::new(vec![parent.to_path_buf()])
-            .map_err(|error| format!("invalid local source policy: {error}"))?,
-        RemoteSourcePolicy::default(),
-        MAX_REMOTE_ASSET_BYTES,
-    )
-    .map_err(|error| format!("invalid source registry: {error}"))?;
-    registry
-        .open_local(root)
+    let policy = LocalSourcePolicy::new(vec![parent.to_path_buf()])
+        .map_err(|error| format!("invalid local source policy: {error}"))?;
+    LocalZarrStore::open(&policy, root, MAX_REMOTE_ASSET_BYTES)
         .map_err(|error| format!("local source rejected: {error}"))
 }
 

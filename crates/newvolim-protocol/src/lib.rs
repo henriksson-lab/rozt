@@ -871,6 +871,11 @@ pub struct JobManifest {
     pub submitted_at_ms: u64,
     pub submitter: String,
     pub backend: String,
+    /// Installed compute-backend implementation version. V1 manifests omitted this field;
+    /// `None` remains an explicit legacy identity rather than being serialized as a guessed
+    /// current version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_version: Option<u32>,
     pub payload_schema: String,
     pub payload_version: u32,
     pub payload: serde_json::Value,
@@ -3381,6 +3386,12 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.input_dataset_version, None);
         assert!(manifest.inputs.is_empty());
+        assert_eq!(manifest.backend_version, None);
+
+        let mut current = serde_json::to_value(&manifest).unwrap();
+        current["backendVersion"] = serde_json::json!(1);
+        let current: JobManifest = serde_json::from_value(current).unwrap();
+        assert_eq!(current.backend_version, Some(1));
     }
 
     #[test]

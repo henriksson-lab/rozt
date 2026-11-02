@@ -1,0 +1,737 @@
+// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
+use super::*;
+
+impl JobStore {
+    /// Load durable jobs and only then restart/reconcile work. Callers must install dataset-change
+    /// hooks and the input-version validator before invoking this method.
+    pub fn recover(
+        &self,
+        validator: DatasetVersionValidator,
+        dataset_change_hooks: Vec<DatasetChangeHook>,
+    ) -> Result<(), String> {
+        self.input_version_validator
+            .set(validator)
+            .map_err(|_| "job input validator was already installed".to_owned())?;
+        self.dataset_change_hooks
+            .set(dataset_change_hooks)
+            .map_err(|_| "job dataset-change hooks were already installed".to_owned())?;
+        self.recover_incomplete_batch_admissions()?;
+        self.recover_clear_intents()?;
+        self.reap_retired_jobs()?;
+        let entries = fs::read_dir(self.root.as_ref())
+            .map_err(|error| format!("read job root {}: {error}", self.root.display()))?;
+        let mut jobs = self.lock()?;
+        let mut reconcile = Vec::new();
+        let mut restart = Vec::new();
+        let mut recover_cancelled = Vec::new();
+        let mut recover_succeeded = Vec::new();
+        let mut recover_publication_finalization = Vec::new();
+        for entry in entries.flatten().filter(|entry| {
+            entry.path().is_dir()
+                && entry.file_name().to_str().is_some_and(|name| {
+                    !name.starts_with('.')
+                        && !matches!(
+                            name,
+                            "clear-intents"
+                                | "launch-batches"
+                                | "launch-drafts"
+                                | "model-registry"
+                                | "output-reservations"
+                        )
+                })
+        }) {
+            let directory = entry.path();
+            recover_projection_transition(&directory, &self.root)?;
+            let manifest_path = directory.join("manifest.json");
+            let status_path = directory.join("status.json");
+            let manifest_result = read_json::<JobManifest>(&manifest_path);
+            let summary_result = read_json::<JobSummary>(&status_path);
+            let (manifest, mut summary) = match (manifest_result, summary_result) {
+                (Ok(manifest), Ok(summary)) => (manifest, summary),
+                (Ok(manifest), Err(error)) => {
+                    quarantine_corrupt_record(&status_path)?;
+                    let summary = lost_summary_from_manifest(
+                        &manifest,
+                        format!("Job status record is corrupt: {error}"),
+                    );
+                    commit_projection_transition(
+                        &self.root,
+                        &summary,
+                        Some("corrupt"),
+                        summary.error.as_deref(),
+                        None,
+                    )?;
+                    (manifest, summary)
+                }
+                (Err(error), Ok(mut summary)) => {
+                    quarantine_corrupt_record(&manifest_path)?;
+                    let message = format!("Job manifest record is corrupt: {error}");
+                    summary.state = JobLifecycleState::Lost;
+                    summary.finished_at_ms = Some(now_ms());
+                    summary.error = Some(message.clone());
+                    summary.progress.phase = "corrupt".into();
+                    summary.progress.message = message;
+                    let manifest = recovery_manifest_from_summary(&summary);
+                    write_json_atomic(&manifest_path, &manifest)?;
+                    commit_projection_transition(
+                        &self.root,
+                        &summary,
+                        Some("corrupt"),
+                        summary.error.as_deref(),
+                        None,
+                    )?;
+                    (manifest, summary)
+                }
+                (Err(manifest_error), Err(status_error)) => {
+                    let Some(id) = directory.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    if validate_store_id(id).is_err() {
+                        continue;
+                    }
+                    quarantine_corrupt_record(&manifest_path)?;
+                    quarantine_corrupt_record(&status_path)?;
+                    let manifest = JobManifest {
+                        schema_version: MANIFEST_SCHEMA_VERSION,
+                        id: id.to_owned(),
+                        definition_id: "corrupt-recovery".into(),
+                        definition_version: 0,
+                        input_dataset: DatasetId("unavailable".into()),
+                        input_dataset_version: None,
+                        inputs: Vec::new(),
+                        submitted_at_ms: now_ms(),
+                        submitter: "recovery".into(),
+                        backend: "unknown".into(),
+                        backend_version: None,
+                        payload_schema: "corrupt-recovery".into(),
+                        payload_version: 0,
+                        payload: Value::Null,
+                        output: JobOutputTarget::default(),
+                        resources: self.profile.clone(),
+                        artifact: None,
+                        implementation_artifact: None,
+                        model_artifact: None,
+                        weights_artifact: None,
+                        retry_of: None,
+                    };
+                    let summary = lost_summary_from_manifest(
+                        &manifest,
+                        format!(
+                            "Job manifest and status are corrupt: {manifest_error}; {status_error}"
+                        ),
+                    );
+                    write_json_atomic(&manifest_path, &manifest)?;
+                    commit_projection_transition(
+                        &self.root,
+                        &summary,
+                        Some("corrupt"),
+                        summary.error.as_deref(),
+                        None,
+                    )?;
+                    (manifest, summary)
+                }
+            };
+            if directory.join("publication-finalization.json").is_file() {
+                if summary.state != JobLifecycleState::Succeeded {
+                    summary.finished_at_ms = None;
+                    summary.progress.phase = "finalizingPublication".into();
+                    summary.progress.message =
+                        "Recovered acknowledged publication finalization".into();
+                    commit_projection_transition(
+                        &self.root,
+                        &summary,
+                        Some("finalizingPublication"),
+                        Some("Recovered acknowledged publication finalization"),
+                        None,
+                    )?;
+                }
+                recover_publication_finalization.push(summary.id.clone());
+            } else if !summary.state.terminal() {
+                if directory.join("publication.json").is_file() {
+                    summary.state =
+                        JobStateMachine::apply(summary.state, JobEvent::RecoverPublishing)
+                            .map_err(str::to_owned)?;
+                    summary.finished_at_ms = None;
+                    summary.progress.phase = "publishing".into();
+                    summary.progress.message =
+                        "Recovered output awaiting catalog publication".into();
+                    commit_projection_transition(
+                        &self.root,
+                        &summary,
+                        Some("publishing"),
+                        Some("Recovered output awaiting catalog publication"),
+                        None,
+                    )?;
+                } else if summary.state == JobLifecycleState::AwaitingReview {
+                    if !directory.join("review/artifacts.json").is_file()
+                        || !directory.join("result.json").is_file()
+                    {
+                        mark_summary_lost(
+                            &self.root,
+                            &mut summary,
+                            "Prepared review artifacts are unavailable after restart",
+                        )?;
+                    }
+                } else if matches!(
+                    summary.state,
+                    JobLifecycleState::Cleaning | JobLifecycleState::CleanupFailed
+                ) {
+                    match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
+                        Ok(_) => recover_cancelled.push(summary.id.clone()),
+                        Err(error) => mark_summary_lost(
+                            &self.root,
+                            &mut summary,
+                            &format!("Cleanup input is unavailable after restart: {error}"),
+                        )?,
+                    }
+                } else {
+                    let handle = read_backend_handle(&directory.join("launch/backend.json"));
+                    let terminal = read_json::<Value>(&directory.join("launch/terminal.json"));
+                    if terminal
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value.get("outcome"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|outcome| outcome == "succeeded" || outcome == "review")
+                        && summary.state != JobLifecycleState::Cancelling
+                    {
+                        recover_succeeded.push(summary.id.clone());
+                    } else if let Ok(handle) = handle {
+                        match self
+                            .backend_for_handle(&handle)
+                            .and_then(|backend| backend.reconcile(&handle))
+                        {
+                            Ok(BackendState::Running) => {
+                                summary.progress.message =
+                                    "Reattached to running backend job".into();
+                                commit_projection_transition(
+                                    &self.root,
+                                    &summary,
+                                    Some("running"),
+                                    Some("Reattached to running backend job"),
+                                    None,
+                                )?;
+                                reconcile.push((summary.id.clone(), handle));
+                            }
+                            Ok(BackendState::Exited)
+                                if summary.state == JobLifecycleState::Cancelling =>
+                            {
+                                if handle.input_root().is_some()
+                                    || directory.join("launch/input.json").is_file()
+                                {
+                                    recover_cancelled.push(summary.id.clone());
+                                } else {
+                                    mark_summary_lost(
+                                        &self.root,
+                                        &mut summary,
+                                        "Cancelled backend ended but its output location is unavailable",
+                                    )?;
+                                }
+                            }
+                            Ok(BackendState::Exited) => {
+                                mark_summary_lost(
+                                    &self.root,
+                                    &mut summary,
+                                    "Backend job ended without durable terminal evidence",
+                                )?;
+                            }
+                            Err(error) => mark_summary_lost(
+                                &self.root,
+                                &mut summary,
+                                &format!("Backend reconciliation failed: {error}"),
+                            )?,
+                        }
+                    } else if matches!(
+                        self.backends
+                            .resolve_execution(&manifest.backend, manifest.backend_version),
+                        Ok(JobExecutionBackend::Embedded(_))
+                    ) && summary.state == JobLifecycleState::Cancelling
+                    {
+                        match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
+                            Ok(_) => recover_cancelled.push(summary.id.clone()),
+                            Err(error) => mark_summary_lost(
+                                &self.root,
+                                &mut summary,
+                                &format!("Cancelled embedded job input is unavailable: {error}"),
+                            )?,
+                        }
+                    } else if !directory.join("launch/intent.json").exists()
+                        && summary.state == JobLifecycleState::Cancelling
+                    {
+                        match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
+                            Ok(_) => recover_cancelled.push(summary.id.clone()),
+                            Err(error) => mark_summary_lost(
+                                &self.root,
+                                &mut summary,
+                                &format!("Cancelled queued job input is unavailable: {error}"),
+                            )?,
+                        }
+                    } else if !directory.join("launch/intent.json").exists()
+                        && matches!(
+                            summary.state,
+                            JobLifecycleState::Accepted | JobLifecycleState::Starting
+                        )
+                    {
+                        match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
+                            Ok(input) => {
+                                summary.state =
+                                    JobStateMachine::apply(summary.state, JobEvent::RecoverQueued)
+                                        .map_err(str::to_owned)?;
+                                summary.started_at_ms = None;
+                                summary.progress.phase = "accepted".into();
+                                summary.progress.message = "Recovered queued job".into();
+                                commit_projection_transition(
+                                    &self.root,
+                                    &summary,
+                                    Some("accepted"),
+                                    Some("Recovered queued job"),
+                                    None,
+                                )?;
+                                restart.push((summary.id.clone(), input));
+                            }
+                            Err(error) => mark_summary_lost(
+                                &self.root,
+                                &mut summary,
+                                &format!("Queued job input is unavailable after restart: {error}"),
+                            )?,
+                        }
+                    } else {
+                        mark_summary_lost(
+                            &self.root,
+                            &mut summary,
+                            "Local process handle is missing after restart",
+                        )?;
+                    }
+                }
+            }
+            let cancelled = matches!(
+                summary.state,
+                JobLifecycleState::Cancelling
+                    | JobLifecycleState::Cleaning
+                    | JobLifecycleState::CleanupFailed
+            );
+            let monitor_definition = manifest.definition_id.clone();
+            jobs.insert(
+                summary.id.clone(),
+                StoredJob {
+                    manifest,
+                    summary,
+                    cancel: Arc::new(AtomicBool::new(cancelled)),
+                    monitor: Arc::new(Mutex::new(JobMonitor::new(
+                        directory.join("progress/blockflow.jsonl"),
+                        &monitor_definition,
+                    ))),
+                },
+            );
+        }
+        drop(jobs);
+        // A crash may happen after committing a terminal projection but before releasing its
+        // upload lease. Recovery makes that release idempotent before accepting new deletions.
+        if let Ok(jobs) = self.lock() {
+            for (id, _job) in jobs.iter().filter(|(_, job)| job.summary.state.terminal()) {
+                if let Ok(input) =
+                    read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
+                {
+                    release_upload_lease(&input.input_root, id);
+                }
+            }
+        }
+        // Reservations are durable through the resolved launch input. Reconstruct them before
+        // restarting any queued or reattached work so a new submission cannot claim the same
+        // destination during recovery.
+        {
+            let jobs = self.lock()?;
+            let active_ids = jobs
+                .iter()
+                .filter(|(_, job)| !job.summary.state.terminal())
+                .map(|(id, _)| id.clone())
+                .collect::<HashSet<_>>();
+            if let Ok(entries) = fs::read_dir(self.output_reservation_root.as_ref()) {
+                for entry in entries {
+                    let entry =
+                        entry.map_err(|error| format!("read output reservation entry: {error}"))?;
+                    if !entry
+                        .file_type()
+                        .map_err(|error| format!("inspect output reservation: {error}"))?
+                        .is_file()
+                    {
+                        continue;
+                    }
+                    if !canonical_reservation_record(&entry.path()) {
+                        continue;
+                    }
+                    // Reservation creation intentionally precedes durable job creation. Another
+                    // process recovering during that admission window must not steal the output.
+                    // Orphans from a crashed submitter are reclaimed only after a bounded grace.
+                    let stale = match read_json::<DurableOutputReservation>(&entry.path()) {
+                        Ok(reservation) => {
+                            !active_ids.contains(&reservation.job_id)
+                                && now_ms().saturating_sub(reservation.created_at_ms)
+                                    >= OUTPUT_RESERVATION_ORPHAN_GRACE_MS
+                        }
+                        Err(error) => {
+                            quarantine_output_reservation(
+                                &self.output_reservation_root,
+                                &entry.path(),
+                            )?;
+                            eprintln!(
+                                "quarantined corrupt output reservation {}: {error}",
+                                entry.path().display()
+                            );
+                            continue;
+                        }
+                    };
+                    if stale {
+                        fs::remove_file(entry.path())
+                            .map_err(|error| format!("remove stale output reservation: {error}"))?;
+                    }
+                }
+            }
+            let mut reservations = self
+                .output_reservations
+                .lock()
+                .map_err(|_| "output reservation lock was poisoned".to_owned())?;
+            for (id, _job) in jobs.iter().filter(|(_, job)| !job.summary.state.terminal()) {
+                if let Ok(input) =
+                    read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
+                {
+                    if let Some(output) = input.separate_output {
+                        create_durable_reservation(
+                            &self.output_reservation_root,
+                            &output.destination_root,
+                            id,
+                        )?;
+                        reservations.insert(output.destination_root, id.clone());
+                    }
+                }
+            }
+        }
+        for (id, handle) in reconcile {
+            let store = self.clone();
+            tokio::spawn(async move { store.reconcile_backend(id, handle).await });
+        }
+        for (id, input) in restart {
+            let store = self.clone();
+            tokio::spawn(async move { store.run_job(id, input).await });
+        }
+        for id in recover_cancelled {
+            if self.root.join(&id).join("cleanup/failure.json").is_file() {
+                let _ = self.resume_failed_cleanup(&id);
+            } else {
+                let _ = self.complete_cancellation(&id);
+            }
+        }
+        for id in recover_succeeded {
+            let _ = self.finish_succeeded_from_result(&id);
+        }
+        for id in recover_publication_finalization {
+            if let Err(error) = self.finalize_acknowledged_publication(&id) {
+                let _ = append_text(
+                    &self.root.join(&id).join("stderr.log"),
+                    &format!("publication finalization recovery failed: {error}\n"),
+                );
+            }
+        }
+        self.start_output_reservation_reaper();
+        self.notify();
+        Ok(())
+    }
+
+    pub(crate) fn recover_clear_intents(&self) -> Result<(), String> {
+        let intents = self.root.join("clear-intents");
+        let Ok(entries) = fs::read_dir(&intents) else {
+            return Ok(());
+        };
+        let retired = self.root.join(".cleared");
+        fs::create_dir_all(&retired)
+            .map_err(|error| format!("create recovered clear directory: {error}"))?;
+        for entry in entries.flatten().filter(|entry| {
+            entry.path().is_file()
+                && entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+        }) {
+            let path = entry.path();
+            let mut intent: DurableClearIntent = match read_json(&path) {
+                Ok(intent) => intent,
+                Err(error) => {
+                    quarantine_corrupt_record(&path)?;
+                    eprintln!(
+                        "quarantined corrupt clear intent {}: {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let file_identity_matches =
+                path.file_stem().and_then(|name| name.to_str()) == Some(intent.id.as_str());
+            if !file_identity_matches
+                || validate_store_id(&intent.id).is_err()
+                || intent
+                    .job_ids
+                    .iter()
+                    .any(|id| validate_store_id(id).is_err())
+            {
+                quarantine_corrupt_record(&path)?;
+                eprintln!(
+                    "quarantined clear intent with invalid identity {}",
+                    path.display()
+                );
+                continue;
+            }
+            // Prepared means the audit transaction has not been proven.  It must remain
+            // visible until the cross-store coordinator either finds matching tombstones or
+            // aborts it; retiring here would recreate the original split-brain bug.
+            if intent.phase == DurableClearPhase::Prepared {
+                continue;
+            }
+            for id in &intent.job_ids {
+                let source = self.root.join(&id);
+                let destination = retired.join(&id);
+                if source.is_dir() && !destination.exists() {
+                    fs::rename(&source, &destination)
+                        .map_err(|error| format!("resume retirement of job {id}: {error}"))?;
+                }
+            }
+            sync_directory(&retired)?;
+            sync_directory(&self.root)?;
+            intent.phase = DurableClearPhase::Retired;
+            write_json_atomic(&path, &intent)?;
+            let paths = intent
+                .job_ids
+                .iter()
+                .map(|id| retired.join(id))
+                .collect::<Vec<_>>();
+            for retired_path in &paths {
+                if retired_path.is_dir() {
+                    fs::remove_dir_all(retired_path).map_err(|error| {
+                        format!(
+                            "complete recovered purge {}: {error}",
+                            retired_path.display()
+                        )
+                    })?;
+                }
+            }
+            sync_directory(&retired)?;
+            intent.phase = DurableClearPhase::Purged;
+            write_json_atomic(&path, &intent)?;
+            remove_file_durable(&path)
+                .map_err(|error| format!("complete recovered clear intent: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn reap_retired_jobs(&self) -> Result<(), String> {
+        let retired = self.root.join(".cleared");
+        let Ok(entries) = fs::read_dir(&retired) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read retired job: {error}"))?;
+            if entry
+                .file_type()
+                .map_err(|error| format!("inspect retired job: {error}"))?
+                .is_dir()
+            {
+                fs::remove_dir_all(entry.path())
+                    .map_err(|error| format!("purge retired job: {error}"))?;
+            }
+        }
+        sync_directory(&retired)
+    }
+
+    pub(crate) fn recover_incomplete_batch_admissions(&self) -> Result<(), String> {
+        let directory = self.root.join("launch-batches");
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Ok(());
+        };
+        for entry in entries.flatten().filter(|entry| {
+            entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+        }) {
+            let path = entry.path();
+            let persisted = read_json::<PersistedJobBatch>(&path)?;
+            if persisted.admission == BatchAdmissionState::Committed {
+                continue;
+            }
+            let child_ids = persisted
+                .result
+                .jobs
+                .iter()
+                .map(|child| child.job_id.0.clone())
+                .collect::<Vec<_>>();
+            for child in &persisted.result.jobs {
+                let child_directory = self.root.join(&child.job_id.0);
+                if child_directory.is_dir() {
+                    fs::remove_dir_all(&child_directory).map_err(|error| {
+                        format!(
+                            "rollback incomplete batch child {}: {error}",
+                            child_directory.display()
+                        )
+                    })?;
+                }
+            }
+            self.release_batch_output_reservations(&child_ids)?;
+            remove_file_durable(&path)
+                .map_err(|error| format!("remove incomplete batch {}: {error}", path.display()))?;
+        }
+        sync_directory(&directory)?;
+        sync_directory(&self.root)
+    }
+
+    pub(in super::super) async fn reconcile_backend(&self, id: String, handle: BackendHandle) {
+        let backend = match self.backend_for_handle(&handle) {
+            Ok(backend) => backend,
+            Err(error) => {
+                let _ = self.finish_lost(&id, &error);
+                return;
+            }
+        };
+        let cancelling_now = self
+            .lock()
+            .ok()
+            .and_then(|jobs| jobs.get(&id).map(|job| job.summary.state))
+            == Some(JobLifecycleState::Cancelling);
+        if cancelling_now {
+            self.supervise_cancellation(id, handle).await;
+            return;
+        }
+        while backend.poll(&handle).ok() == Some(BackendState::Running) {
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        }
+        let terminal = read_json::<Value>(&self.root.join(&id).join("launch/terminal.json"));
+        let cancelling = self
+            .lock()
+            .ok()
+            .and_then(|jobs| {
+                jobs.get(&id).map(|job| {
+                    matches!(
+                        job.summary.state,
+                        JobLifecycleState::Cancelling
+                            | JobLifecycleState::Cleaning
+                            | JobLifecycleState::CleanupFailed
+                    )
+                })
+            })
+            .unwrap_or(false);
+        let projection = if !cancelling
+            && terminal
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("outcome"))
+                .and_then(Value::as_str)
+                .is_some_and(|outcome| outcome == "succeeded" || outcome == "review")
+        {
+            TerminalProjection::Succeeded
+        } else if cancelling {
+            TerminalProjection::Cancelled
+        } else {
+            TerminalProjection::Lost(
+                "Reattached local process ended without terminal evidence".into(),
+            )
+        };
+        self.retry_terminal_projection(&id, projection).await;
+    }
+
+    /// Drive a durable cancellation intent until the backend has actually exited.  Retrying is
+    /// harmless for the supported backends and closes the gap where one failed signal left a job
+    /// in `Cancelling` forever.
+    pub(super) async fn supervise_cancellation(&self, id: String, handle: BackendHandle) {
+        let backend = match self.backend_for_handle(&handle) {
+            Ok(backend) => backend,
+            Err(error) => {
+                let _ = append_text(
+                    &self.root.join(&id).join("stderr.log"),
+                    &format!("cannot supervise backend cancellation: {error}\n"),
+                );
+                return;
+            }
+        };
+        let intent_path = self.root.join(&id).join("cleanup/cancel-intent.json");
+        let mut intent = read_json::<BackendCancellationIntent>(&intent_path).unwrap_or_default();
+        loop {
+            let state = self
+                .lock()
+                .ok()
+                .and_then(|jobs| jobs.get(&id).map(|job| job.summary.state));
+            if state != Some(JobLifecycleState::Cancelling) {
+                return;
+            }
+            match backend.poll(&handle) {
+                Ok(BackendState::Exited) => {
+                    self.retry_terminal_projection(&id, TerminalProjection::Cancelled)
+                        .await;
+                    return;
+                }
+                Ok(BackendState::Running) => {
+                    intent.attempts = intent.attempts.saturating_add(1);
+                    intent.updated_at_ms = now_ms();
+                    intent.last_error = backend.cancel(&handle).err();
+                    let _ = write_json_atomic(&intent_path, &intent);
+                    if let Some(error) = &intent.last_error {
+                        let _ = append_text(
+                            &self.root.join(&id).join("stderr.log"),
+                            &format!(
+                                "backend cancellation attempt {} failed: {error}\n",
+                                intent.attempts
+                            ),
+                        );
+                    }
+                }
+                Err(error) => {
+                    intent.attempts = intent.attempts.saturating_add(1);
+                    intent.updated_at_ms = now_ms();
+                    intent.last_error = Some(format!("poll backend during cancellation: {error}"));
+                    let _ = write_json_atomic(&intent_path, &intent);
+                }
+            }
+            let shift = intent.attempts.min(4);
+            let delay_ms = 250_u64.saturating_mul(1_u64 << shift).min(5_000);
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    }
+
+    /// Terminal evidence is durable, therefore projection into the in-memory summary must be
+    /// retried live until it succeeds or another actor has already made the job terminal.  A
+    /// transient filesystem/lock failure can no longer strand a completed backend indefinitely.
+    async fn retry_terminal_projection(&self, id: &str, projection: TerminalProjection) {
+        let mut attempts = 0_u32;
+        loop {
+            let already_terminal = self
+                .lock()
+                .ok()
+                .and_then(|jobs| jobs.get(id).map(|job| job.summary.state.terminal()))
+                .unwrap_or(true);
+            if already_terminal {
+                return;
+            }
+            let result = match &projection {
+                TerminalProjection::Succeeded => self.finish_succeeded_from_result(id),
+                TerminalProjection::Cancelled => self.complete_cancellation(id),
+                TerminalProjection::Lost(message) => self.finish_lost(id, message),
+            };
+            match result {
+                Ok(()) => return,
+                Err(error) => {
+                    attempts = attempts.saturating_add(1);
+                    let _ = append_text(
+                        &self.root.join(id).join("stderr.log"),
+                        &format!(
+                            "terminal projection attempt {attempts} failed; retrying: {error}\n"
+                        ),
+                    );
+                    let delay_ms = 100_u64.saturating_mul(1_u64 << attempts.min(6)).min(5_000);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+
+    pub(in super::super) fn finish_lost(&self, id: &str, message: &str) -> Result<(), String> {
+        let mut jobs = self.lock()?;
+        let job = jobs.get_mut(id).ok_or("job disappeared")?;
+        let mut next = job.summary.clone();
+        mark_summary_lost(&self.root, &mut next, message)?;
+        job.summary = next;
+        drop(jobs);
+        self.notify();
+        Ok(())
+    }
+}

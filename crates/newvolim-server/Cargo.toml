@@ -19,8 +19,62 @@ name = "rozt-sam-probe"
 path = "src/bin/rozt-sam-probe.rs"
 
 [features]
-default = []
-sam-cuda = ["blockflow/sam-cuda"]
+default = [
+    "backend-local",
+    "backend-slurm",
+    "job-inspect",
+    "job-convert",
+    "job-measure",
+    "job-collection",
+    "job-movie",
+    "job-bead",
+    "job-registration",
+    "job-pyramid",
+    "job-sam",
+    "job-cellpose",
+    "job-stardist",
+    "renderer-native",
+    "renderer-portable",
+    "overlay-scientific",
+    "source-local",
+    "source-http",
+    "source-s3",
+]
+backend-local = []
+backend-slurm = []
+job-inspect = []
+job-convert = []
+job-measure = []
+job-collection = []
+job-movie = []
+job-bead = []
+job-registration = []
+job-pyramid = []
+job-sam = []
+job-cellpose = []
+job-stardist = []
+renderer-native = ["newvolim-render/renderer-palace"]
+renderer-portable = [
+    "newvolim-render/renderer-empty",
+    "newvolim-portable/renderer-empty",
+    "newvolim-portable/renderer-demand",
+    "newvolim-portable/renderer-static",
+    "newvolim-portable/renderer-wgpu",
+]
+overlay-scientific = [
+    "newvolim-render/overlay-projected",
+    "newvolim-render/overlay-world",
+    "newvolim-render/overlay-markers",
+    "newvolim-render/overlay-masks",
+    "newvolim-portable/overlay-projected",
+    "newvolim-portable/overlay-world",
+    "newvolim-portable/overlay-markers",
+    "newvolim-portable/overlay-masks",
+]
+source-local = ["newvolim-io/source-local", "newvolim-portable/source-local"]
+source-http = ["newvolim-io/source-http", "newvolim-portable/source-http"]
+source-s3 = ["newvolim-io/source-s3", "newvolim-portable/source-s3"]
+sam-cuda = ["job-sam", "blockflow/sam-cuda"]
 
 [dependencies]
 axum = { version = "0.8", features = ["json", "ws"] }
@@ -39,15 +93,15 @@ blockflow = { path = "../../../blockflow", features = ["sam", "zarr"] }
 blockflow-progress = { path = "../../../blockflow/crates/blockflow-progress" }
 blockflow-embedding = { path = "../../../blockflow/crates/blockflow-embedding" }
 zarrs = { version = "0.18", features = ["filesystem"] }
-newvolim-io = { path = "../newvolim-io" }
+newvolim-io = { path = "../newvolim-io", default-features = false }
 blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit" }
-newvolim-portable = { path = "../newvolim-portable" }
+newvolim-portable = { path = "../newvolim-portable", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-api-contracts = { path = "../newvolim-api-contracts" }
 newvolim-residency = { path = "../newvolim-residency" }
 newvolim-cache = { path = "../newvolim-cache" }
 newvolim-scene = { path = "../newvolim-scene" }
-newvolim-render = { path = "../newvolim-render" }
+newvolim-render = { path = "../newvolim-render", default-features = false }
 ngff-object-table = { path = "../../../blockflow/crates/ngff-object-table" }
 ngff-label-map = { path = "../../../blockflow/crates/ngff-label-map" }
 palace-frame = { path = "../../palace-dev/palace-frame" }

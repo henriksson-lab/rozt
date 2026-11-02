@@ -1,0 +1,19 @@
+//! Leptos workspace composition and reusable visual surfaces.
+//!
+//! Views are adapters over services and capability metadata, never independent state owners.
+
+pub(in crate::app) use super::*;
+
+pub(in crate::app) mod app_component;
+pub(in crate::app) mod catalog_components;
+pub(in crate::app) mod channel_components;
+pub(in crate::app) mod metadata_components;
+pub(in crate::app) mod ortho_components;
+pub(in crate::app) mod overlay_components;
+pub(in crate::app) mod raw_plane_components;
+pub(in crate::app) mod ribbon;
+pub(in crate::app) mod sidebar_components;
+pub(in crate::app) mod surface_controls;
+pub(in crate::app) mod workspace_components;
+
+pub(in crate::app) use ribbon::Ribbon;

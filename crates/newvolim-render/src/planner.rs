@@ -11,7 +11,7 @@ pub use crate::{
     CompositionPlan, CompositionSemantic, ExecutedComposition,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RenderBackend {
     EmptyScene,
     PalaceNativeScene,
@@ -161,37 +161,22 @@ impl OverlayPlan {
             mask_volumes: final_if(semantics.mask_volumes),
         }
     }
+
+    fn owner(self, semantic: CompositionSemantic) -> OverlayOwner {
+        match semantic {
+            CompositionSemantic::ProjectedAnnotations => self.projected_annotations,
+            CompositionSemantic::WorldAnnotations => self.world_annotations,
+            CompositionSemantic::MarkerPoints => self.marker_points,
+            CompositionSemantic::MarkerSegments => self.marker_segments,
+            CompositionSemantic::MaskVolumes => self.mask_volumes,
+        }
+    }
 }
 
 fn composition_plan(overlays: OverlayPlan) -> CompositionPlan {
-    CompositionPlan::new([
-        CompositionEntry {
-            semantic: CompositionSemantic::ProjectedAnnotations,
-            owner: overlays.projected_annotations,
-            depth_mode: CompositionDepthMode::Projected,
-        },
-        CompositionEntry {
-            semantic: CompositionSemantic::WorldAnnotations,
-            owner: overlays.world_annotations,
-            depth_mode: CompositionDepthMode::DepthTested,
-        },
-        CompositionEntry {
-            semantic: CompositionSemantic::MarkerPoints,
-            owner: overlays.marker_points,
-            depth_mode: CompositionDepthMode::DepthTested,
-        },
-        CompositionEntry {
-            semantic: CompositionSemantic::MarkerSegments,
-            owner: overlays.marker_segments,
-            depth_mode: CompositionDepthMode::DepthTested,
-        },
-        CompositionEntry {
-            semantic: CompositionSemantic::MaskVolumes,
-            owner: overlays.mask_volumes,
-            depth_mode: CompositionDepthMode::IntegratedVolume,
-        },
-    ])
-    .expect("one entry is declared for each scientific composition semantic")
+    let registry = crate::OverlayRegistry::builtin();
+    CompositionPlan::new(registry.composition_entries(|semantic| overlays.owner(semantic)))
+        .expect("one entry is declared for each scientific composition semantic")
 }
 
 /// Bind semantic intent to the concrete backend proof returned by an admitted executor. The
@@ -222,6 +207,69 @@ pub struct PlannedRender {
     pub composition: CompositionPlan,
 }
 
+/// Typed proof returned by an executor for one exact admitted attempt. Construction rejects an
+/// uninstalled backend, unexpected semantic, or duplicate consumption; it never substitutes the
+/// next renderer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutedRenderReceipt {
+    pub backend: RenderBackend,
+    pub renderer_id: crate::RendererId,
+    pub consumed: ExecutedComposition,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionReceiptError {
+    RendererUnavailable(RenderBackend),
+    BackendMismatch {
+        planned: RenderBackend,
+        actual: RenderBackend,
+    },
+    UnexpectedSemantic(CompositionSemantic),
+    DuplicateSemantic(CompositionSemantic),
+    WrongOwner(CompositionSemantic),
+}
+
+impl PlannedRender {
+    pub fn executed_receipt(
+        &self,
+        registry: &crate::RendererRegistry,
+        actual_backend: RenderBackend,
+        consumed: ExecutedComposition,
+    ) -> Result<ExecutedRenderReceipt, ExecutionReceiptError> {
+        if actual_backend != self.backend {
+            return Err(ExecutionReceiptError::BackendMismatch {
+                planned: self.backend,
+                actual: actual_backend,
+            });
+        }
+        let descriptor = registry
+            .by_backend(actual_backend)
+            .map_err(|_| ExecutionReceiptError::RendererUnavailable(actual_backend))?;
+        for semantic in consumed.semantics() {
+            if !self
+                .composition
+                .entries()
+                .iter()
+                .any(|entry| entry.semantic == semantic)
+            {
+                return Err(ExecutionReceiptError::UnexpectedSemantic(semantic));
+            }
+            let owners = consumed.consumers(semantic);
+            if owners.len() != 1 {
+                return Err(ExecutionReceiptError::DuplicateSemantic(semantic));
+            }
+            if owners[0] != OverlayOwner::Backend {
+                return Err(ExecutionReceiptError::WrongOwner(semantic));
+            }
+        }
+        Ok(ExecutedRenderReceipt {
+            backend: actual_backend,
+            renderer_id: descriptor.id,
+            consumed,
+        })
+    }
+}
+
 /// One renderer-core decision for the complete fallback chain. Executors may reject an admitted
 /// attempt for device/store-specific reasons, but may only advance to the next attempt declared
 /// here. They never invent their own backend order or weaker semantics.
@@ -230,6 +278,7 @@ pub struct RenderPlan {
     pub intent: RenderIntent,
     pub attempts: Vec<PlannedRender>,
     pub rejections: Vec<BackendRejection>,
+    pub unavailable_overlays: Vec<CompositionSemantic>,
 }
 
 impl RenderPlan {
@@ -418,9 +467,32 @@ pub fn plan(intent: RenderIntent) -> RenderPlan {
 }
 
 pub fn plan_in_environment(intent: RenderIntent, environment: RenderEnvironment) -> RenderPlan {
+    plan_with_registry(intent, environment, &crate::RendererRegistry::builtin())
+}
+
+/// Registry-explicit planner entry point. Only registered descriptors are considered and their
+/// order is the complete fallback order; an executor must never invent an unregistered attempt.
+pub fn plan_with_registry(
+    intent: RenderIntent,
+    environment: RenderEnvironment,
+    registry: &crate::RendererRegistry,
+) -> RenderPlan {
     let mut attempts = Vec::new();
     let mut rejections = Vec::new();
-    for backend in BACKEND_ORDER {
+    let overlay_registry = crate::OverlayRegistry::builtin();
+    let unavailable_overlays = overlay_registry
+        .discovery_for(intent)
+        .err()
+        .unwrap_or_default();
+    for descriptor in registry.descriptors() {
+        let backend = descriptor.backend;
+        if !unavailable_overlays.is_empty() {
+            rejections.push(BackendRejection {
+                backend,
+                reasons: vec!["required overlay capability is unavailable"],
+            });
+            continue;
+        }
         if backend == RenderBackend::PalaceNativeScene && !environment.palace_native_available {
             rejections.push(BackendRejection {
                 backend,
@@ -437,10 +509,22 @@ pub fn plan_in_environment(intent: RenderIntent, environment: RenderEnvironment)
         intent,
         attempts,
         rejections,
+        unavailable_overlays,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "renderer-empty",
+    feature = "renderer-palace",
+    feature = "renderer-demand",
+    feature = "renderer-static",
+    feature = "renderer-wgpu",
+    feature = "overlay-projected",
+    feature = "overlay-world",
+    feature = "overlay-markers",
+    feature = "overlay-masks"
+))]
 mod tests {
     use super::*;
 

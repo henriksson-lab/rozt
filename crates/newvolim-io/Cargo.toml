@@ -5,13 +5,19 @@ edition = "2021"
 license = "MPL-2.0"
 description = "OME-NGFF metadata and coordinate transforms for newvolim"
 
+[features]
+default = ["source-local", "source-http", "source-s3"]
+source-local = []
+source-http = ["dep:reqwest"]
+source-s3 = ["dep:opendal", "dep:pollster"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-opendal = { version = "0.58", features = ["services-s3"] }
-pollster = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+opendal = { version = "0.58", features = ["services-s3"], optional = true }
+pollster = { version = "1", optional = true }
 zarrs = { version = "0.18", features = ["filesystem"] }
 newvolim-protocol = { path = "../newvolim-protocol" }
 

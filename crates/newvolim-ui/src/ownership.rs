@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests {
     fn session_declaration() -> &'static str {
-        let source = include_str!("app.rs");
+        let source = include_str!("app/services/session.rs");
         let (_, tail) = source
             .split_once("pub struct Session {")
             .expect("Session declaration");
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn workspace_navigation_and_annotation_gestures_have_private_writers() {
-        let workspace = include_str!("app/dataset_workspace.rs");
+        let workspace = include_str!("app/services/dataset_workspace.rs");
         for field in [
             "identity",
             "layers",
@@ -154,7 +154,7 @@ mod tests {
             );
         }
 
-        let annotations = include_str!("app/annotation_store.rs");
+        let annotations = include_str!("app/services/annotation_store.rs");
         for field in ["tool", "selected", "draft", "draft_plane"] {
             assert!(
                 annotations.contains(&format!("pub {field}: ReadSignal")),
@@ -170,37 +170,38 @@ mod tests {
     #[test]
     fn domain_stores_expose_commands_not_field_shaped_writers() {
         for source in [
-            include_str!("app/dataset_workspace.rs"),
-            include_str!("app/annotation_store.rs"),
-            include_str!("app/measurement_store.rs"),
-            include_str!("app/segmentation_store.rs"),
-            include_str!("app/render_store.rs"),
-            include_str!("app/presentation_store.rs"),
-            include_str!("app/placement_store.rs"),
-            include_str!("app/dataset_tab_session.rs"),
-            include_str!("app/job_store.rs"),
+            include_str!("app/services/dataset_workspace.rs"),
+            include_str!("app/services/annotation_store.rs"),
+            include_str!("app/services/measurement_store.rs"),
+            include_str!("app/services/segmentation_store.rs"),
+            include_str!("app/services/render_store.rs"),
+            include_str!("app/services/presentation_store.rs"),
+            include_str!("app/services/placement_store.rs"),
+            include_str!("app/services/dataset_tab_session.rs"),
+            include_str!("app/services/job_store.rs"),
         ] {
             for prefix in ["replace_", "edit_", "set_", "update_", "toggle_", "record_"] {
                 assert!(
                     !source.contains(&format!("pub(super) fn {prefix}"))
+                        && !source.contains(&format!("pub(in crate::app) fn {prefix}"))
                         && !source.contains(&format!("pub fn {prefix}")),
                     "domain store exported blanket mutation API {prefix}"
                 );
             }
         }
 
-        let render_store = include_str!("app/render_store.rs")
-            .split_once("pub(super) struct PaneRenderSession")
+        let render_store = include_str!("app/services/render_store.rs")
+            .split_once("pub(in crate::app) struct PaneRenderSession")
             .unwrap()
             .0;
         for source in [
             render_store,
-            include_str!("app/dataset_workspace.rs"),
-            include_str!("app/annotation_store.rs"),
-            include_str!("app/presentation_store.rs"),
-            include_str!("app/placement_store.rs"),
-            include_str!("app/dataset_tab_session.rs"),
-            include_str!("app/job_store.rs"),
+            include_str!("app/services/dataset_workspace.rs"),
+            include_str!("app/services/annotation_store.rs"),
+            include_str!("app/services/presentation_store.rs"),
+            include_str!("app/services/placement_store.rs"),
+            include_str!("app/services/dataset_tab_session.rs"),
+            include_str!("app/services/job_store.rs"),
         ] {
             let closure_payload = ["Box<dyn ", "Fn", "Once"].concat();
             assert!(
@@ -216,7 +217,7 @@ mod tests {
             }
         }
 
-        let segmentation = include_str!("app/segmentation_store.rs");
+        let segmentation = include_str!("app/services/segmentation_store.rs");
         let closure_payload = ["Box<dyn ", "Fn", "Once"].concat();
         assert!(
             !segmentation.contains(&closure_payload),

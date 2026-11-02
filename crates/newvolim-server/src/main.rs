@@ -38,7 +38,6 @@ mod movie_job;
 mod movie_store;
 mod physical_object_store;
 mod pyramid_job;
-mod render_planner;
 mod sam_mask_store;
 mod sam_worker;
 mod source_chunk_service;
@@ -60,7 +59,7 @@ use feature_store::FeatureStore;
 use job_store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
-use render_planner::{
+use newvolim_render::planner::{
     finish_composition, CompositionSemantic, ExecutedComposition, OverlayOwner, RenderBackend,
 };
 use sam_mask_store::SamMaskStore;
@@ -2062,6 +2061,17 @@ fn render_volume_frame(
             palace_native.is_some() && native_request.is_some(),
         );
         let semantics = render_plan.intent;
+        #[cfg(not(feature = "overlay-scientific"))]
+        if semantics.projected_annotations
+            || semantics.world_annotations
+            || semantics.marker_points
+            || semantics.marker_segments
+            || semantics.mask_volumes
+        {
+            return Err(
+                "scientific overlay compositor is not installed in this server build".into(),
+            );
+        }
         let request = NativePortableDrawRequest {
             orientation: controls.orientation,
             focus_xyz: controls.focus_xyz,
@@ -2116,7 +2126,10 @@ fn render_volume_frame(
         // The portable renderer can integrate those triangles as ray events, but making that
         // exact translucent ordering the default turned every graph-bearing dataset into a
         // multi-second CPU preparation path even when the graph was modest.
+        #[cfg(feature = "renderer-native")]
         let native_admitted = render_plan.attempt(RenderBackend::PalaceNativeScene);
+        #[cfg(not(feature = "renderer-native"))]
+        let native_admitted: Option<&newvolim_render::planner::PlannedRender> = None;
         if let (Some(service), Some((native_root, transfers)), Some(plan)) =
             (palace_native, native_request, native_admitted)
         {
@@ -2312,6 +2325,11 @@ fn render_volume_frame(
                 root.display()
             );
         }
+        #[cfg(not(feature = "renderer-portable"))]
+        return Err(
+            "portable server renderer is not installed in this server build and the native route did not admit the scene"
+                .into(),
+        );
         let chunks_before = session.chunk_cache_stats();
         let pages_before = session.page_cache_stats();
         let portable_gpu_before = session.portable_gpu_total_ms();
@@ -2320,6 +2338,13 @@ fn render_volume_frame(
         let portable_result = execute_portable_render_plan(session, request, markers, &render_plan);
         match portable_result {
             Ok((plan, executed_frame)) => {
+                if executed_frame.execution.backend != plan.backend {
+                    return Err(format!(
+                        "renderer receipt backend {} differs from admitted {}",
+                        executed_frame.execution.backend.name(),
+                        plan.backend.name()
+                    ));
+                }
                 let route = executed_frame.renderer;
                 let mut executed_composition = executed_frame.backend_composition;
                 let composition = plan.composition_for(&executed_composition);
@@ -2810,7 +2835,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         output_roots,
     )?;
     let model_catalog = ModelCatalog::new(models, jobs.model_registry_root());
-    let mut output_publications = jobs.subscribe_publications();
+    let mut output_publications = jobs.publication_coordinator().subscribe();
     let pixel_cache_capacity = (maximum_memory / 4).min(512 * 1024 * 1024);
     let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
     let sam_masks = match &state_root {
@@ -2919,13 +2944,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Reconcile the only cross-store operation by its shared durable identity.  Prepared
     // intents without matching SQLite tombstones never gained clear authority and are aborted;
     // matching pairs are resumed idempotently before the API is served.
-    for (clear_id, job_ids) in state.jobs.prepared_clear_intents()? {
-        if state.auth.clear_tombstones_match(&clear_id, &job_ids)? {
-            let (transaction, _cleared, retired) = state.jobs.resume_prepared_clear(&clear_id)?;
-            state.jobs.finish_clear(&transaction, &retired)?;
-        } else {
-            state.jobs.abort_prepared_clear(&clear_id)?;
-        }
+    let clear_coordinator = state.jobs.coordinator();
+    for (clear_id, job_ids) in clear_coordinator.prepared_clear_intents()? {
+        clear_coordinator.reconcile_prepared_clear(
+            &clear_id,
+            state.auth.clear_tombstones_match(&clear_id, &job_ids)?,
+        )?;
     }
     state
         .uploads
@@ -2946,13 +2970,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             status.phase = "queued".into();
             status.started_at_ms = Some(unix_now_ms());
         }
-        if let Err(error) = rescan_datasets_impl(
-            registry_state.clone(),
-            false,
-            false,
-            CatalogScanMode::Incremental,
-        )
-        .await
+        if let Err(error) = CatalogService::new(registry_state.clone())
+            .rescan_now(false, false, CatalogScanMode::Incremental)
+            .await
         {
             mark_catalog_scan_failed(&registry_state, error.into_message());
         } else {
@@ -2991,13 +3011,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         status.phase = "queued".into();
                         status.started_at_ms = Some(unix_now_ms());
                     }
-                    if let Err(error) = rescan_datasets_impl(
-                        registry_state.clone(),
-                        true,
-                        true,
-                        CatalogScanMode::FullAudit,
-                    )
-                    .await
+                    if let Err(error) = CatalogService::new(registry_state.clone())
+                        .rescan_now(true, true, CatalogScanMode::FullAudit)
+                        .await
                     {
                         mark_catalog_scan_failed(&registry_state, error.into_message());
                     }
@@ -3006,7 +3022,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let publications = match received {
                 None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    registry_state.jobs.pending_publications()
+                    registry_state.jobs.publication_coordinator().pending()
                 }
                 Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                 Some(Ok(publication)) => vec![publication],
@@ -3019,10 +3035,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     status.started_at_ms = Some(unix_now_ms());
                 }
                 let publication_id = publication.publication_id.clone();
-                match publish_catalog_path(registry_state.clone(), publication).await {
+                match CatalogService::new(registry_state.clone())
+                    .publish(publication)
+                    .await
+                {
                     Ok(_) => {
-                        if let Err(message) =
-                            registry_state.jobs.acknowledge_publication(&publication_id)
+                        if let Err(message) = registry_state
+                            .jobs
+                            .publication_coordinator()
+                            .acknowledge(&publication_id)
                         {
                             mark_catalog_scan_failed(&registry_state, message);
                         }
@@ -3697,13 +3718,12 @@ use catalog_routes::move_catalog_datasets;
 use catalog_routes::move_catalog_paths;
 #[cfg(test)]
 use catalog_routes::plate_detail;
-use catalog_routes::publish_catalog_path;
 use catalog_routes::refresh_dataset_metadata_catalog;
 use catalog_routes::rescan_datasets;
-use catalog_routes::rescan_datasets_impl;
 use catalog_routes::restore_persisted_catalog;
 #[cfg(test)]
 use catalog_routes::validate_catalog_components;
+use catalog_routes::CatalogService;
 
 mod sam_routes;
 use sam_routes::apply_sam_image_recipe;

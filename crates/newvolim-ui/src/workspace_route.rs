@@ -2,15 +2,7 @@
 
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WorkspacePage {
-    #[default]
-    Datasets,
-    Plates,
-    Analysis,
-    Jobs,
-    Dataset,
-}
+pub use crate::ui_capabilities::WorkspacePageCapability as WorkspacePage;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceRoute {

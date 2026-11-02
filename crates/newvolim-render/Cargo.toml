@@ -8,6 +8,21 @@ description = "Backend-neutral frame and render-request contract for newvolim"
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = [
+    "renderer-empty", "renderer-palace", "renderer-demand", "renderer-static", "renderer-wgpu",
+    "overlay-projected", "overlay-world", "overlay-markers", "overlay-masks",
+]
+renderer-empty = []
+renderer-palace = []
+renderer-demand = []
+renderer-static = []
+renderer-wgpu = []
+overlay-projected = []
+overlay-world = []
+overlay-markers = []
+overlay-masks = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 newvolim-scene = { path = "../newvolim-scene" }

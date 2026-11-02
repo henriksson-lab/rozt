@@ -1298,10 +1298,16 @@ impl std::fmt::Display for RouteBackendFailure {
 }
 
 impl RouteRenderer {
-    pub const FALLBACK_ORDER: [Self; 3] = [Self::Demand, Self::Palace, Self::Native];
-
     pub const fn physical_surfaces_are_integrated(self) -> bool {
         matches!(self, Self::Demand)
+    }
+
+    pub const fn backend(self) -> newvolim_render::planner::RenderBackend {
+        match self {
+            Self::Demand => newvolim_render::planner::RenderBackend::PortableDemandScene,
+            Self::Palace => newvolim_render::planner::RenderBackend::PortableStaticScene,
+            Self::Native => newvolim_render::planner::RenderBackend::PortableWgpuScene,
+        }
     }
 }
 
@@ -1327,6 +1333,7 @@ pub struct ExecutedRenderReceipt {
     pub rays: Vec<newvolim_render::PickRay>,
     pub renderer: RouteRenderer,
     pub backend_composition: newvolim_render::ExecutedComposition,
+    pub execution: newvolim_render::planner::ExecutedRenderReceipt,
     /// Executor receipt: true only when physical masks/surfaces participated in this backend's
     /// ray march. Callers consume this receipt rather than reconstructing overlay policy.
     pub physical_surfaces_are_integrated: bool,
@@ -2102,7 +2109,7 @@ pub fn full_level_scene_inputs(
             palace_core::gpu::PortableResidencyStep::ExceedsPortableBound { required_pages } => {
                 return Err(format!(
                     "{DEMAND_EXCEEDS_PAGE_BOUND}: {required_pages} pages needed"
-                ))
+                ));
             }
             other => return Err(format!("full-level planning stopped: {other:?}")),
         }

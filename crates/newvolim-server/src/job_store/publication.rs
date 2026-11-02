@@ -1,11 +1,38 @@
 use super::*;
 
+#[derive(Clone)]
+pub struct JobPublicationCoordinator {
+    store: JobStore,
+}
+
+impl JobPublicationCoordinator {
+    pub(super) fn new(store: JobStore) -> Self {
+        Self { store }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<DatasetPublication> {
+        self.store.subscribe_publications()
+    }
+
+    pub fn pending(&self) -> Vec<DatasetPublication> {
+        self.store.pending_publications()
+    }
+
+    pub fn acknowledge(&self, publication_id: &str) -> Result<(), String> {
+        self.store.acknowledge_publication(publication_id)
+    }
+}
+
 impl JobStore {
-    pub fn subscribe_publications(&self) -> broadcast::Receiver<DatasetPublication> {
+    pub fn publication_coordinator(&self) -> JobPublicationCoordinator {
+        JobPublicationCoordinator::new(self.clone())
+    }
+
+    fn subscribe_publications(&self) -> broadcast::Receiver<DatasetPublication> {
         self.publications.subscribe()
     }
 
-    pub fn pending_publications(&self) -> Vec<DatasetPublication> {
+    fn pending_publications(&self) -> Vec<DatasetPublication> {
         let Ok(ids) = self
             .lock()
             .map(|jobs| jobs.keys().cloned().collect::<Vec<_>>())
@@ -45,7 +72,7 @@ impl JobStore {
     }
 
     /// The catalog calls this only after the immutable snapshot containing the output is visible.
-    pub fn acknowledge_publication(&self, publication_id: &str) -> Result<(), String> {
+    fn acknowledge_publication(&self, publication_id: &str) -> Result<(), String> {
         validate_store_id(publication_id)?;
         let directory = self.root.join(publication_id);
         let intent: DatasetPublication = read_json(&directory.join("publication.json"))?;

@@ -131,10 +131,10 @@ fn channel_state_drives_the_displayed_demand_frame() {
     session.set_channel_state(layer, 0, state).unwrap();
     let raised = render_demand_driven_scene_camera_draw(&session, request).unwrap();
     assert!(
-            hits(&raised) < default_hits,
-            "a window starting at 20000 must find less volume than [0, 65535]: {} against {default_hits}",
-            hits(&raised)
-        );
+        hits(&raised) < default_hits,
+        "a window starting at 20000 must find less volume than [0, 65535]: {} against {default_hits}",
+        hits(&raised)
+    );
 }
 
 /// A second image layer reads its own dataset and is rendered in its own box. The

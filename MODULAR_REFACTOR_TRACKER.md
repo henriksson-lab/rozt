@@ -58,57 +58,172 @@ Gate:
 
 - [x] Native server/UI release checks pass.
 - [x] WASM UI release check passes.
-- [ ] Focused crash/race/authority tests pass.
-- [ ] Actionable lint, formatting, diff, and module-size checks pass.
+- [x] Focused crash/race/authority tests pass.
+- [x] Actionable lint, formatting, diff, and module-size checks pass.
 
 ## Phase B — mechanical ownership modules
 
-- [ ] Record baseline crate/module LOC, coupling, visibility, and public-surface reports.
-- [ ] Split `newvolim-io` into metadata, source providers, arrays, transforms, timeline, pyramid.
-- [ ] Split `newvolim-render` into composition, contracts, packets, annotations, planner.
-- [ ] Split WGPU implementation into a real library and thin binary.
-- [ ] Split portable session ownership into source opening, chunks, layers, annotations, cache,
+- [x] Record baseline crate/module LOC, coupling, visibility, and public-surface reports.
+- [x] Split `newvolim-io` into metadata, source providers, arrays, transforms, timeline, pyramid.
+- [x] Split `newvolim-render` into composition, contracts, packets, annotations, planner.
+- [x] Split WGPU implementation into a real library and thin binary.
+- [x] Split portable session ownership into source opening, chunks, layers, annotations, cache,
   renderer context.
-- [ ] Split server job repository/coordinator/publication/cleanup and per-definition modules.
-- [ ] Reorganize UI into core/view/services/features without semantic changes.
+
+Structural baseline evidence (2026-11-02): `MODULAR_REFACTOR_METRICS.md` records the characterized
+pre-migration owner sizes and repeatable size, semantic-coupling, and visibility commands. The
+current snapshot has no production source above 5,000 lines (250 checked); its 255-module semantic
+graph establishes the cleanup baseline for compatibility imports, visibility bridges, and cycles.
+Final visibility/public-surface results remain a Phase F gate rather than being mistaken for a
+mechanical-move result.
+
+WGPU/portable evidence (2026-11-02): the WGPU executable is a three-line launcher over the
+reusable library implementation; encoding and inline tests are separate modules. `move-module-file`
+could not perform the initial root-to-library move because a Cargo binary root has no standard
+external-module declaration, so that one ownership move used an audited `apply_patch` move; all
+subsequent module extractions used release-verifying `rust-refactor` transactions. Portable
+`LocalSession` now has separate source-open, layers/timeline, annotations, layer-plan, page-cache,
+chunk-IO, ray-context, and annotation-IO implementation modules. The outer session separately owns
+renderer context, decoded-chunk cache, packed-page cache, and source opening; its 2,244-line inline
+test module was extracted as well. Stable facade paths remain re-exported from the existing library
+and session modules. Tool-generated `use super::*` compatibility imports remain in the private
+page-cache, chunk-IO, and source-open owner modules; minimizing one of them currently incurs a full
+crate release verification, so the renderer context was minimized now and the others remain an
+explicit later mechanical cleanup rather than expanding this batch.
+
+Release verification compiled both complete test suites after the moves. Focused portable tests
+covering annotation persistence, compressed chunk decoding, and cross-dataset rigid placement pass
+3/3; the full portable run passes 70 tests, ignores 31 adapter/measurement tests, and has 37
+pre-existing fixture/global-state failures (principally the intentionally untracked `test-data`
+stores, plus shared-cache count assertions when the suite is parallel). The WGPU suite passes both
+host-only packet tests, ignores six adapter tests, and its sole remaining host test requires the
+same absent `test-data` store. All extracted files are below 2,500 lines (largest: portable tests
+2,236; WGPU implementation 2,043), `git diff --check` is clean, and no refactor journal remains.
+
+IO/render evidence (2026-11-01): `rust-refactor extract-inline-module` moved the IO metadata,
+array, affine-transform, transform-graph, timeline, pyramid, and error ownership into direct
+modules, with local/HTTPS/S3 providers nested below `source`; render now has composition,
+contracts, packets, annotations, and planner modules. Every write transaction passed release
+`cargo check`. `cargo test --release -p newvolim-render` passes 31/31; the IO suite compiles and
+passes 26/29, with its remaining three tests failing only because their committed fixture paths
+are absent (`NotFound`). The tool supported all module moves; only the initial temporary
+release-wrapper became unnecessary once the release-only verifier landed and was removed.
+- [x] Split server job repository/coordinator/publication/cleanup and per-definition modules.
+- [x] Reorganize UI into core/view/services/features without semantic changes.
 - [ ] Remove empty/remnant directories and collapse genuinely trivial forwarding directories.
 - [ ] Every production Rust file remains below 5,000 lines; aim below 2,500 for active modules.
 
 Gate:
 
-- [ ] Every move was performed transactionally by `rust_refactor` or documented as unsupported.
-- [ ] Directly affected crates pass release checks after each batch.
+- [x] Every move was performed transactionally by `rust_refactor` or documented as unsupported.
+- [x] Directly affected crates pass release checks after each batch.
 - [ ] Native and WASM phase-gate builds pass.
+
+UI ownership batch evidence (2026-11-02): the UI composition root was physically grouped into
+`core`, `services`, `view`, and feature-family directories while explicit `#[path]` facade
+declarations preserve the existing logical module paths and cache/runtime ownership. `Session`,
+`App`, and the workspace components were extracted with `rust_refactor`; `app.rs` fell from 4,394
+to 2,254 lines and every production file in this UI batch is below 2,500 lines. The baseline WASM
+coupling report found the expected compatibility SCC (50 modules and 7,146 internal references),
+which is deliberately left for the later semantic-decoupling phase rather than changing behavior
+inside a mechanical move. `move-module-file` could not both create the physical hierarchy and
+retain the old direct-child logical paths, so the physical file moves used the documented manual
+fallback and explicit facades. The already-applied `Session` extraction also required manual
+journal finalization after its verifier was interrupted and rustfmt changed the recorded hash.
+Native and WASM release checks pass, and `cargo test --release -p newvolim-ui --lib` passes 54/54,
+including updated structural ownership checks against the new service paths.
+
+UI logical-boundary follow-up (2026-11-02): the physical groups are now real nested Rust modules;
+`app.rs` no longer declares dozens of `#[path]` siblings. Effective historical app visibility is
+spelled `pub(in crate::app)` rather than changing accidentally with nesting. Workspace pages and
+ribbon bodies use typed mount-adapter tables, and extracted `Session`, application, and workspace
+views use explicit imports rather than `use super::*`. Three root compatibility glob bridges remain
+tracked in `PHASE_F_REMEDIATION.md`. Native release tests pass 73/73 and both default and minimal
+WASM release checks pass. The refactor tool's import minimizer attempted a forbidden debug verifier
+and missed a sibling re-export, rolled back cleanly, and was replaced by audited patches; its debug
+artifacts were removed.
+
+Server ownership evidence (2026-11-02): `rust_refactor` transactionally extracted the
+`JobStore` persistence repository, cleanup coordinator, publication coordinator, execution owner,
+and crash-recovery owner from `job_store/store.rs`; the remaining facade/coordinator is 1,075
+lines. It also extracted the definition registry, dataset-lease manager, conversion progress,
+job monitor, artifact ownership, inline tests, and the inspect, OME-Zarr conversion, and label
+measurement definition families from `job_store.rs`. A second transactional batch extracted the
+collection/movie/pyramid, bead/registration, SAM/training, and Cellpose/StarDist helpers into four
+cohesive definition-family owners. `rust_refactor` deliberately refused the feature-gated trait
+implementations as cfg-dependent syntax; those complete impl blocks were therefore moved unchanged
+with the documented `apply_patch` fallback, retaining every `#[cfg]` guard. Temporary parent
+re-exports were removed and all seven definition owners now use explicit imports instead of
+`use super::*`. `job_store.rs` is 1,375 lines, `job_store/store.rs` is 1,087 lines, and the four new
+family owners are 253--345 lines. Every successful tool transaction passed its release verifier;
+the final server release check and focused job-store tests pass after the full family move. The
+publication-gating fixture now creates the complete upload-session manifest required by deferred
+admission, and `separate_output_cannot_succeed_until_publication_is_acknowledged` passes without
+weakening the live-upload lease invariant.
 
 ## Phase C — canonical static capability registries
 
 - [ ] UI workspace/ribbon/pane/tool/job-form registry is the sole composition authority.
-- [ ] Job plugin registry is the sole definition/dispatch authority.
+- [x] Job plugin registry is the sole definition/dispatch authority.
 - [ ] Compute backend registry is the sole backend factory authority.
-- [ ] Dataset source registry is the sole source-provider authority.
+- [x] Dataset source registry is the sole source-provider authority.
 - [ ] Renderer registry is the sole selection/execution authority.
 - [ ] Overlay registry is the sole overlay discovery/composition authority.
-- [ ] Registry ID/version uniqueness and advertised/dispatch parity tests pass.
+- [x] Registry ID/version uniqueness and advertised/dispatch parity tests pass.
 
 ## Phase D — GUI-independent services and shared resources
 
-- [ ] Dataset domain models and operations compile without Leptos.
-- [ ] Plane loading/cache/retry state machine is a headless service.
-- [ ] Scene mutation/render request state machine is a headless service.
-- [ ] Annotation/label/measurement/tracking operations are headless services.
-- [ ] Job/catalogue/publication/cleanup operations expose narrow application services.
+- [x] Dataset domain models and operations compile without Leptos.
+- [x] Plane loading/cache/retry state machine is a headless service.
+- [x] Scene mutation/render request state machine is a headless service.
+- [x] Annotation/label/measurement/tracking operations are headless services.
+- [x] Job/catalogue/publication/cleanup operations expose narrow application services.
 - [ ] Leptos components only project snapshots and emit typed commands.
-- [ ] Resource pools are keyed by complete authority and shared safely across panes/tabs.
-- [ ] Closing/replacing one pane cannot cancel another pane's leased resource.
+- [x] Resource pools are keyed by complete authority and shared safely across panes/tabs.
+- [x] Closing/replacing one pane cannot cancel another pane's leased resource.
 
 ## Phase E — feature gates and unavailable capabilities
 
 - [ ] Features select UI capabilities and heavy dependencies.
-- [ ] Features select job plugins and compute backends.
-- [ ] Features select source providers, renderers, and overlays.
-- [ ] Persisted missing plugins project as inspectable `UnavailableCapability` values.
-- [ ] Minimal local, default, all-feature, and selected single-capability release builds pass.
-- [ ] Browser-compatible minimal/default/all-feature WASM builds pass.
+- [x] Features select job plugins and compute backends.
+- [x] Features select source providers, renderers, and overlays.
+- [x] Persisted missing plugins project as inspectable `UnavailableCapability` values.
+- [x] Minimal local, default, all-feature, and selected single-capability release builds pass.
+- [x] Browser-compatible minimal/default/all-feature WASM builds pass.
+
+Dataset-source registry evidence (2026-11-02): `newvolim-io` now exposes the stable/versioned
+`DatasetSourcePlugin` catalogue and the bounded, provider-neutral `DatasetReadSource`
+`stat`/`read_range`/`list` contract. Local, HTTPS, and S3 advertise exact capabilities and missing
+providers or unsupported operations fail explicitly without transport fallback. NGFF root and
+array interpretation has one shared byte-to-domain path; the legacy `DatasetSource` and store
+methods delegate to it. Mutation is a separate `DatasetMutationSource` trait, so a read capability
+cannot satisfy a publication boundary. Byte-fixture parity tests exercise the same metadata and
+array documents through all three stable plugin identities. Focused release suites pass with no
+default features (5 tests), defaults (6), and all features (6), including feature-off discovery,
+duplicate rejection, exact unavailability, and advertised/dispatch parity.
+The follow-up cleanup moved the pyramid tool and WGPU frame implementation to concrete plugins
+behind `DatasetReadSource`; only the explicitly documented compatibility facade and its regression
+tests retain `DatasetSource`/`SourceRegistry`. HTTPS now uses bounded native HEAD and Range
+requests, while S3 uses OpenDAL stat, ranged read, and bounded recursive list operations.
+`reqwest`, `opendal`, and `pollster` are optional and disabled-feature stubs keep stable public
+types while returning exact unavailable errors. Release checks pass with no source feature, each
+single source feature, defaults, and all features; the focused minimal/default/all source suites
+pass 5/6/6 tests and the WGPU consumer passes its release check.
+
+UI Phase E evidence (2026-11-02): `newvolim-ui` now has default-on feature families for pages,
+ribbons, panes, tools, job forms, and annotation/label/measurement/tracking/movie overlays. The
+canonical registry always compiles stable IDs and versions; its `compiled` projection gates tabs,
+ribbon entries/tools, sidebar overlay mounts, and job forms. Job forms additionally intersect with
+the server-advertised definition catalogue. Persisted capabilities which are unknown, version
+incompatible, omitted from the build, or lack an installed server definition remain inspectable
+`UnavailableCapabilityCard` data, and direct URLs/forms render unavailable cards rather than
+falling back. Registry uniqueness, ordering, typed parity, compiled-subset, server-intersection,
+and unavailable-projection tests pass in the 73-test native release suite with default and minimal
+features. Minimal, default, `ui-all-browser`, and a selected mixed capability set pass release WASM
+checks; `scripts/check-ui-capabilities.sh` records the reproducible matrix. Heavy UI dependencies
+remain non-optional: the current Leptos application and shared rendering/services compile as one
+coherent browser unit, so optionalizing them now would introduce stubs or duplicate service
+semantics rather than remove a genuinely feature-owned dependency.
 
 ## Phase F — remove compatibility scaffolding
 
@@ -117,6 +232,18 @@ Gate:
 - [ ] Duplicate state authorities and legacy fallbacks are removed.
 - [ ] Minimal visibility and coupling reports pass the final policy.
 - [ ] Documentation describes capability ownership and extension workflow.
+
+Server authority cleanup evidence (2026-11-02): persisted compute IDs now cross one
+`ComputeBackendRegistry::resolve_execution` boundary and become a typed embedded-or-batch adapter.
+Execution, local admission, running projection, recovery, pause, and cleanup no longer compare raw
+backend strings; backend-specific behavior belongs to `BatchBackend`. Mismatched embedded versions
+remain explicitly unavailable. The server-only `render_planner` re-export facade was deleted and
+callers now use the canonical `newvolim_render::planner` contract directly. The overlay registry now
+owns requested-capability discovery lanes and composition-entry construction, removing the
+planner's second hand-written semantic list. Actual heterogeneous overlay payload loading remains a
+separate typed dataset/session service boundary and still needs registry-owned loader adapters
+before the Phase F overlay item can close. Server release check, focused compute-registry and
+overlay-registry tests, and diff check pass.
 
 ## Final verification
 

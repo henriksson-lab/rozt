@@ -2165,42 +2165,18 @@ async fn submit_job_impl(
     let jobs = state.jobs.clone();
     let persisted_actor = actor.clone();
     let job = bounded_storage(move || {
-        if deferred {
-            match reserved_job_id {
-                Some(id) => jobs.submit_deferred_for_batch(
-                    resolved.request,
-                    resolved.input_root,
-                    resolved.feature_root,
-                    resolved.additional_input_roots,
-                    resolved.additional_inputs,
-                    resolved.movie_annotations,
-                    persisted_actor.clone(),
-                    None,
-                    id,
-                ),
-                None => jobs.submit_deferred(
-                    resolved.request,
-                    resolved.input_root,
-                    resolved.feature_root,
-                    resolved.additional_input_roots,
-                    resolved.additional_inputs,
-                    resolved.movie_annotations,
-                    persisted_actor.clone(),
-                    None,
-                ),
-            }
-        } else {
-            jobs.submit(
-                resolved.request,
-                resolved.input_root,
-                resolved.feature_root,
-                resolved.additional_input_roots,
-                resolved.additional_inputs,
-                resolved.movie_annotations,
-                persisted_actor,
-                None,
-            )
-        }
+        jobs.coordinator().submit_resolved(
+            resolved.request,
+            resolved.input_root,
+            resolved.feature_root,
+            resolved.additional_input_roots,
+            resolved.additional_inputs,
+            resolved.movie_annotations,
+            persisted_actor,
+            None,
+            deferred,
+            reserved_job_id,
+        )
     })
     .await
     .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
@@ -2359,7 +2335,7 @@ pub(super) async fn cancel_job(
     let jobs = state.jobs.clone();
     let mutation_id = id.clone();
     let summary = persisted_job_mutation(&state, identity, id, "job.cancel", move || {
-        jobs.cancel(&mutation_id)
+        jobs.coordinator().cancel(&mutation_id)
     })
     .await?;
     Ok(Json(summary))
@@ -2374,7 +2350,7 @@ pub(super) async fn pause_job(
     let jobs = state.jobs.clone();
     let mutation_id = id.clone();
     let summary = persisted_job_mutation(&state, identity, id, "job.pause", move || {
-        jobs.pause(&mutation_id)
+        jobs.coordinator().pause(&mutation_id)
     })
     .await?;
     Ok(Json(summary))
@@ -2389,7 +2365,7 @@ pub(super) async fn resume_job(
     let jobs = state.jobs.clone();
     let mutation_id = id.clone();
     let summary = persisted_job_mutation(&state, identity, id, "job.resume", move || {
-        jobs.resume(&mutation_id)
+        jobs.coordinator().resume(&mutation_id)
     })
     .await?;
     Ok(Json(summary))
@@ -2404,7 +2380,7 @@ pub(super) async fn approve_job_review(
     let jobs = state.jobs.clone();
     let mutation_id = id.clone();
     let summary = persisted_job_mutation(&state, identity, id, "job.review_approve", move || {
-        jobs.approve_review(&mutation_id)
+        jobs.coordinator().approve_review(&mutation_id)
     })
     .await?;
     Ok(Json(summary))
@@ -2419,7 +2395,7 @@ pub(super) async fn reject_job_review(
     let jobs = state.jobs.clone();
     let mutation_id = id.clone();
     let summary = persisted_job_mutation(&state, identity, id, "job.review_reject", move || {
-        jobs.reject_review(&mutation_id)
+        jobs.coordinator().reject_review(&mutation_id)
     })
     .await?;
     Ok(Json(summary))
@@ -2432,6 +2408,7 @@ pub(super) async fn job_label_preview(
     let id = path.id;
     let (staging, input_dataset) = state
         .jobs
+        .coordinator()
         .review_label_staging(&id)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let features = state.features.clone();
@@ -2566,7 +2543,7 @@ pub(super) async fn retry_job_cleanup(
     let jobs = state.jobs.clone();
     let mutation_id = id.clone();
     let summary = persisted_job_mutation(&state, identity, id, "job.retry_cleanup", move || {
-        jobs.retry_cleanup(&mutation_id)
+        jobs.coordinator().retry_cleanup(&mutation_id)
     })
     .await?;
     Ok(Json(summary))
@@ -2580,6 +2557,7 @@ pub(super) async fn retry_job(
     let id = path.id;
     let (request, _, _legacy_additional_inputs) = state
         .jobs
+        .coordinator()
         .retry_request(&id)
         .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))?;
     // Compatibility-only V1 retry pins are intentionally ignored here.  Their dataset IDs remain
@@ -2592,7 +2570,7 @@ pub(super) async fn retry_job(
     let submitter = identity.0.clone();
     let retry_id = id.clone();
     let job = bounded_storage(move || {
-        jobs.submit(
+        jobs.coordinator().submit(
             resolved.request,
             resolved.input_root,
             resolved.feature_root,
@@ -2618,35 +2596,25 @@ pub(super) async fn clear_job(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
     let id = path.id;
-    let jobs = state.jobs.clone();
+    let coordinator = state.jobs.coordinator();
     let auth = state.auth.clone();
     let owner = identity.0;
     let clear_id = id.clone();
-    let (clear_transaction, retired) =
-        bounded_storage(move || -> Result<(String, Vec<PathBuf>), String> {
-            let detail = jobs.detail(&clear_id)?;
-            let transaction = jobs.prepare_clear(std::slice::from_ref(&detail))?;
-            if let Err(error) = auth.record_job_tombstone(&transaction, &detail, &owner) {
-                let _ = jobs.abort_prepared_clear(&transaction);
-                return Err(error);
-            }
-            match jobs.commit_prepared_clear(&transaction, std::slice::from_ref(&detail)) {
-                Ok((transaction, _, mut retired)) => retired
-                    .pop()
-                    .map(|path| (transaction, vec![path]))
-                    .ok_or_else(|| "clear transaction did not retire its job".to_owned()),
-                // The shared clear ID now durably owns both halves.  Never compensate by
-                // deleting committed audit history; recovery resumes this retirement.
-                Err(message) => {
-                    eprintln!("clear {transaction} is committed and pending retirement: {message}");
-                    Ok((transaction, Vec::new()))
-                }
-            }
+    let completion = bounded_storage(move || {
+        coordinator.clear_one(&clear_id, |transaction, details| {
+            let detail = details
+                .first()
+                .ok_or_else(|| "clear transaction has no job".to_owned())?;
+            auth.record_job_tombstone(transaction, detail, &owner)
         })
-        .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    spawn_clear_completion(state.jobs.clone(), clear_transaction, retired);
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    state
+        .jobs
+        .coordinator()
+        .finish_clear_in_background(completion);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2654,79 +2622,27 @@ pub(super) async fn clear_completed_jobs(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<Vec<String>>, CanonicalApiError> {
-    let jobs = state.jobs.clone();
+    let coordinator = state.jobs.coordinator();
     let auth = state.auth.clone();
     let owner = identity.0;
-    let (clear_transaction, cleared, retired_directories) = bounded_storage(move || {
-        let planned = jobs.completed_details_for_clear()?;
-        let transaction = jobs.prepare_clear(&planned)?;
-        if transaction.is_empty() {
-            return Ok((String::new(), Vec::new(), Vec::new()));
-        }
-        if let Err(error) = auth.record_job_tombstones(&transaction, &planned, &owner) {
-            let _ = jobs.abort_prepared_clear(&transaction);
-            return Err(error);
-        }
-        match jobs.commit_prepared_clear(&transaction, &planned) {
-            Ok(committed) => Ok(committed),
-            Err(message) => {
-                eprintln!("clear {transaction} is committed and pending retirement: {message}");
-                Ok((transaction, planned, Vec::new()))
-            }
-        }
+    let completion = bounded_storage(move || {
+        coordinator.clear_completed(|transaction, planned| {
+            auth.record_job_tombstones(transaction, planned, &owner)
+        })
     })
     .await
     .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
     .map_err(|message: String| {
         CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     })?;
-    if !clear_transaction.is_empty() {
-        spawn_clear_completion(state.jobs.clone(), clear_transaction, retired_directories);
-    }
-    Ok(Json(
-        cleared
-            .into_iter()
-            .map(|detail| detail.summary.id)
-            .collect(),
-    ))
-}
-
-/// Own an acknowledged clear until retirement and purge finish.  Empty `retired` means the
-/// tombstone transaction committed but the first filesystem attempt failed; the durable shared
-/// clear ID is resumed rather than exposed as a retryable request failure.
-fn spawn_clear_completion(jobs: JobStore, clear_id: String, mut retired: Vec<PathBuf>) {
-    tokio::spawn(async move {
-        let mut attempts = 0_u32;
-        loop {
-            let worker = jobs.clone();
-            let transaction = clear_id.clone();
-            let known_retired = retired.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let paths = if known_retired.is_empty() {
-                    let (_, _, paths) = worker.resume_prepared_clear(&transaction)?;
-                    paths
-                } else {
-                    known_retired
-                };
-                worker.finish_clear(&transaction, &paths)?;
-                Ok::<_, String>(paths)
-            })
-            .await;
-            match result {
-                Ok(Ok(_)) => return,
-                Ok(Err(error)) => {
-                    attempts = attempts.saturating_add(1);
-                    eprintln!("clear {clear_id} completion attempt {attempts} failed: {error}");
-                    retired.clear();
-                }
-                Err(error) => {
-                    attempts = attempts.saturating_add(1);
-                    eprintln!("clear {clear_id} completion task {attempts} failed: {error}");
-                    retired.clear();
-                }
-            }
-            let delay_ms = 250_u64.saturating_mul(1_u64 << attempts.min(5)).min(5_000);
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        }
-    });
+    let cleared = completion
+        .cleared
+        .iter()
+        .map(|detail| detail.summary.id.clone())
+        .collect();
+    state
+        .jobs
+        .coordinator()
+        .finish_clear_in_background(completion);
+    Ok(Json(cleared))
 }

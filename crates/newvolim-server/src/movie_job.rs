@@ -205,7 +205,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
                 receipt.physical_surfaces_are_integrated,
             )?;
             let composition = plan.composition_for(&receipt.backend_composition);
-            crate::render_planner::finish_composition(
+            newvolim_render::planner::finish_composition(
                 &composition,
                 &mut receipt.backend_composition,
             )

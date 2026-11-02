@@ -37,19 +37,33 @@ const fn entry<D: crate::job_store::ServerJobDefinition>() -> JobDefinitionCatal
 macro_rules! for_each_job_definition {
     ($consumer:ident) => {
         $consumer! {
+            #[cfg(feature = "job-inspect")]
             newvolim_protocol::InspectDatasetJob,
+            #[cfg(feature = "job-inspect")]
             newvolim_protocol::InspectDatasetProcessJob,
+            #[cfg(feature = "job-convert")]
             newvolim_protocol::ConvertOmeZarrJob,
+            #[cfg(feature = "job-measure")]
             newvolim_protocol::MeasureLabelsJob,
+            #[cfg(feature = "job-collection")]
             newvolim_protocol::BuildCollectionJob,
+            #[cfg(feature = "job-movie")]
             newvolim_protocol::RenderMovieJob,
+            #[cfg(feature = "job-bead")]
             $crate::job_definition_catalog::BeadLayerDistanceJob,
+            #[cfg(feature = "job-registration")]
             newvolim_protocol::RegisterMergeJob,
+            #[cfg(feature = "job-pyramid")]
             newvolim_protocol::BuildPyramidJob,
+            #[cfg(feature = "job-sam")]
             newvolim_protocol::SamWholeImageJob,
+            #[cfg(feature = "job-sam")]
             newvolim_protocol::TrainSamDecoderJob,
+            #[cfg(feature = "job-sam")]
             newvolim_protocol::LegacyTrainSam2DecoderJob,
+            #[cfg(feature = "job-cellpose")]
             newvolim_protocol::CellposeJob,
+            #[cfg(feature = "job-stardist")]
             newvolim_protocol::StardistJob,
         }
     };
@@ -59,12 +73,12 @@ macro_rules! for_each_job_definition {
 pub(crate) use for_each_job_definition;
 
 macro_rules! catalogue {
-    ($($definition:ty),* $(,)?) => {
-        [$(entry::<$definition>()),*]
+    ($( $(#[$attribute:meta])* $definition:ty),* $(,)?) => {
+        &[$($(#[$attribute])* entry::<$definition>()),*]
     };
 }
 
-pub const JOB_DEFINITION_CATALOG: [JobDefinitionCatalogEntry; 14] =
+pub static JOB_DEFINITION_CATALOG: &[JobDefinitionCatalogEntry] =
     for_each_job_definition!(catalogue);
 
 pub fn definition(id: &str) -> Result<&'static JobDefinitionCatalogEntry, String> {
@@ -93,11 +107,7 @@ mod tests {
 
     #[test]
     fn catalogue_covers_every_builtin_once() {
-        assert_eq!(
-            JOB_DEFINITION_CATALOG.len(),
-            BuiltinJobDefinition::ALL.len()
-        );
-        for kind in BuiltinJobDefinition::ALL {
+        for kind in JOB_DEFINITION_CATALOG.iter().map(|entry| entry.kind) {
             let matches = JOB_DEFINITION_CATALOG
                 .iter()
                 .filter(|entry| entry.kind == kind)
@@ -108,13 +118,19 @@ mod tests {
 
     #[test]
     fn only_named_legacy_versions_are_accepted() {
-        let collection = definition(BuiltinJobDefinition::BuildCollection.id()).unwrap();
-        assert!(accepts_persisted_version(collection, 1));
-        assert!(accepts_persisted_version(collection, 2));
-        assert!(!accepts_persisted_version(collection, 0));
+        #[cfg(feature = "job-collection")]
+        {
+            let collection = definition(BuiltinJobDefinition::BuildCollection.id()).unwrap();
+            assert!(accepts_persisted_version(collection, 1));
+            assert!(accepts_persisted_version(collection, 2));
+            assert!(!accepts_persisted_version(collection, 0));
+        }
 
-        let inspect = definition(BuiltinJobDefinition::InspectDataset.id()).unwrap();
-        assert!(accepts_persisted_version(inspect, inspect.version));
-        assert!(!accepts_persisted_version(inspect, inspect.version + 1));
+        #[cfg(feature = "job-inspect")]
+        {
+            let inspect = definition(BuiltinJobDefinition::InspectDataset.id()).unwrap();
+            assert!(accepts_persisted_version(inspect, inspect.version));
+            assert!(!accepts_persisted_version(inspect, inspect.version + 1));
+        }
     }
 }

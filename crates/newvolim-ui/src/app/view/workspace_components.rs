@@ -1,0 +1,547 @@
+//! Workspace composition views.
+
+use super::Ribbon;
+use crate::app::{
+    color_hex, normalize_profile_channels, AxisSliders, GatePanel, LayerId, LineProfileResponse,
+    LineagePanel, MeasurementCommand, MeasurementLut, MoviePane, OrthoPaneLeaf, PaneContent,
+    PaneLayout, PanePreset, PaneSplitId, PresentationCommand, ProfileSample, ProfileTransition,
+    ProofreadTransition, ReviewOperation, SegmentationCommand, Session, SplitAxis, TimeSeriesPanel,
+    VolumePane, YAxisSlider,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+#[component]
+fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let dragging = StoredValue::new(false);
+    let update = move |ev: &web_sys::PointerEvent| {
+        if !dragging.get_value() {
+            return;
+        }
+        let Some(parent) = ev
+            .current_target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|element| element.parent_element())
+        else {
+            return;
+        };
+        let rect = parent.get_bounding_client_rect();
+        let ratio = match axis {
+            SplitAxis::Horizontal => (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0),
+            SplitAxis::Vertical => (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0),
+        }
+        .clamp(0.2, 0.8);
+        match id {
+            PaneSplitId::Analysis => session
+                .presentation_store()
+                .apply(PresentationCommand::AnalysisSplitResized(ratio)),
+            PaneSplitId::GridX => {
+                let mut ratios = session
+                    .presentation_store()
+                    .grid_split_ratio()
+                    .get_untracked();
+                ratios[0] = ratio;
+                session
+                    .presentation_store()
+                    .apply(PresentationCommand::GridSplitResized(ratios));
+            }
+            PaneSplitId::GridY => {
+                let mut ratios = session
+                    .presentation_store()
+                    .grid_split_ratio()
+                    .get_untracked();
+                ratios[1] = ratio;
+                session
+                    .presentation_store()
+                    .apply(PresentationCommand::GridSplitResized(ratios));
+            }
+        }
+    };
+    let persist = move || {
+        let Ok(Some(storage)) = window().local_storage() else {
+            return;
+        };
+        match id {
+            PaneSplitId::Analysis => {
+                let _ = storage.set_item(
+                    "rozt.analysisSplitRatio",
+                    &session
+                        .presentation_store()
+                        .analysis_split_ratio()
+                        .get_untracked()
+                        .to_string(),
+                );
+            }
+            PaneSplitId::GridX | PaneSplitId::GridY => {
+                let ratios = session
+                    .presentation_store()
+                    .grid_split_ratio()
+                    .get_untracked();
+                let _ = storage.set_item("rozt.gridSplitX", &ratios[0].to_string());
+                let _ = storage.set_item("rozt.gridSplitY", &ratios[1].to_string());
+            }
+        }
+    };
+    view! {
+        <div class="pane-split-divider" class:vertical=axis==SplitAxis::Vertical
+            on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target)=ev.current_target().and_then(|target|target.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());} }
+            on:pointermove=move |ev|update(&ev)
+            on:pointerup=move |_|{dragging.set_value(false);persist();session.relayout()}
+            on:pointercancel=move |_|dragging.set_value(false)></div>
+    }
+}
+
+fn pane_layout_view(layout: PaneLayout) -> AnyView {
+    match layout {
+        PaneLayout::Leaf { id, content } => {
+            let content = match content {
+                PaneContent::Slice(plane) => {
+                    view! { <OrthoPaneLeaf plane=plane pane_id=id/> }.into_any()
+                }
+                PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),
+                PaneContent::GateEditor => view! { <GatePanel/> }.into_any(),
+                PaneContent::LineProfile => view! { <LineProfilePanel/> }.into_any(),
+                PaneContent::Lineage => view! { <LineagePanel/> }.into_any(),
+                PaneContent::TimeSeries => view! { <TimeSeriesPanel/> }.into_any(),
+                PaneContent::MovieEditor => view! { <MoviePane/> }.into_any(),
+                PaneContent::Empty => view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }.into_any(),
+            };
+            view! { <div class="pane-leaf" data-pane-id=id.0>{content}</div> }.into_any()
+        }
+        PaneLayout::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let first = pane_layout_view(*first);
+            let second = pane_layout_view(*second);
+            view! {
+                <div class="pane-split" class:vertical=axis==SplitAxis::Vertical style=format!("--split-ratio:{}%",ratio*100.0)>
+                    <div class="pane-split-child first">{first}</div>
+                    <div class="pane-split-child second">{second}</div>
+                    <PaneSplitDivider axis=axis id=id/>
+                </div>
+            }.into_any()
+        }
+    }
+}
+
+#[component]
+pub(in crate::app) fn ViewerShell() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let is_2d = move || {
+        session
+            .workspace_store()
+            .voxel_shape
+            .get()
+            .is_some_and(|shape| shape[2] == 1)
+    };
+    let pane_axis_sliders =
+        move || session.presentation_store().pane_preset().get() == PanePreset::VolumeReview;
+    view! {
+        <div class="viewer-shell">
+            <Ribbon/>
+            <div class="viewer-row">
+                <div
+                    class="viewer-area"
+                >
+                    <div class="pane-layout">{move||pane_layout_view(session.pane_layout())}</div>
+                    <ObjectContextMenuView/>
+                    <SamAreaContextMenuView/>
+                </div>
+                <Show when=move || !pane_axis_sliders()>
+                    <YAxisSlider/>
+                </Show>
+            </div>
+            <Show when=move || !pane_axis_sliders() || session.workspace_store().timepoint_count.get().gt(&1)>
+                <AxisSliders/>
+            </Show>
+            <Show when=move || session.presentation_store().pane_preset().get() != PanePreset::TwoDProfile>
+                <LineProfilePanel/>
+            </Show>
+            <Show when=move||session.measurement_store().review_undo_toast().get().is_some()>
+                {move||session.measurement_store().review_undo_toast().get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.measurement_store().apply(MeasurementCommand::ReviewUndoDismissed)>"×"</button></div>}})}
+            </Show>
+            <div class="status-bar">
+                <span class:busy=move || session.busy.get()>{move || if session.busy.get() { "●" } else { "○" }}</span>
+                <span>{move || session.status.get()}</span>
+                <Show when=move || session.measurement_store().feature_loading().get()>
+                    <span class="readout busy">"Loading labels and detections…"</span>
+                </Show>
+                <Show when=move || session.annotation_store().loading.get()>
+                    <span class="readout busy">{move || session.annotation_store().loading_count.get().map(|count| format!("Drawing {count} annotations…")).unwrap_or_else(|| "Loading annotations…".into())}</span>
+                </Show>
+                <span class="readout">{move || {
+                    let c = session.workspace_store().crosshair.get();
+                    match session.workspace_store().voxel_shape.get() {
+                        Some(s) => format!("crosshair {} {} {} of {}×{}×{}", c[0], c[1], c[2], s[0], s[1], s[2]),
+                        None => String::new(),
+                    }
+                }}</span>
+                <Show when=move || !session.feature_store().hovered_labels().get().is_empty()>
+                    <span class="readout">{move || {
+                        let position = session.feature_store().hovered_label_position().get().map(|(plane, xyz)| {
+                            format!("{} ({}, {}, {}) · ", plane.label(), xyz[0], xyz[1], xyz[2])
+                        }).unwrap_or_default();
+                        format!("{position}{}", session.feature_store().hovered_labels().get().into_iter().map(|(layer, value)| {
+                        let region = value.acronym.or(value.name).map(|name| format!(" {name}")).unwrap_or_default();
+                        format!("{layer}{region} · ID {}", value.id)
+                    }).collect::<Vec<_>>().join(" | "))}}</span>
+                </Show>
+                <Show when=move || !is_2d()>
+                    <span class="readout">{move || format!("3D zoom {:.2}", session.presentation_store().camera().get().zoom)}</span>
+                </Show>
+                <Show when=move || session.notice.get().is_some()>
+                    <span class="error">{move || session.notice.get().unwrap_or_default()}</span>
+                </Show>
+                <Show when=move || session.error.get().is_some()>
+                    <span class="error">{move || session.error.get().unwrap_or_default()}</span>
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+#[allow(dead_code)]
+#[component]
+fn AnalysisDivider() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let dragging = StoredValue::new(false);
+    let update = move |ev: &web_sys::PointerEvent| {
+        if !dragging.get_value() {
+            return;
+        }
+        let Some(element) = ev
+            .current_target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        let Some(parent) = element.parent_element() else {
+            return;
+        };
+        let rect = parent.get_bounding_client_rect();
+        let ratio = if session.presentation_store().pane_preset().get_untracked()
+            == PanePreset::TwoDProfile
+        {
+            (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0)
+        } else {
+            (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0)
+        };
+        session
+            .presentation_store()
+            .apply(PresentationCommand::AnalysisSplitResized(
+                ratio.clamp(0.2, 0.8),
+            ));
+    };
+    view! {
+        <div class="analysis-divider"
+            class:horizontal=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDProfile
+            style=move||format!("--divider-position:{}%",session.presentation_store().analysis_split_ratio().get()*100.0)
+            on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) { let _ = target.set_pointer_capture(ev.pointer_id()); } }
+            on:pointermove=move |ev| update(&ev)
+            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let _ = storage.set_item("rozt.analysisSplitRatio", &session.presentation_store().analysis_split_ratio().get_untracked().to_string()); } session.relayout(); }
+            on:pointercancel=move |_| dragging.set_value(false)></div>
+    }
+}
+
+#[component]
+fn ObjectContextMenuView() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! { <Show when=move||session.measurement_store().object_context_menu().get().is_some()>
+        {move||session.measurement_store().object_context_menu().get().map(|menu|{let toggle_name=menu.object_name.clone();let inspect_name=menu.object_name.clone();let delete_name=menu.object_name.clone();let centroid=menu.centroid;let toggle_label=menu.label_only;let delete_label=menu.label_only;view!{
+            <div class="object-context-menu" style:left=format!("{}px",menu.client[0]) style:top=format!("{}px",menu.client[1]) on:pointerleave=move|_|session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)>
+                <div class="context-title">{format!("{} · ID {}",menu.object_name,menu.id)}</div>
+                <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
+                <button on:click=move|_|{session.centre_object(centroid);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Centre in views"</button>
+                <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Inspect measurements"</button>
+                {(!menu.label_only&&session.feature_store().tracking().get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
+                    <button on:click=move|_|{session.select_track_by_detection(select_name.clone(),menu.id);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Select track"</button>
+                    <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Include whole track"</button>
+                    <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Exclude whole track"</button>
+                }})}
+                {menu.proof.clone().map(|proof|{
+                    let selected=session.proof_selected_id();
+                    let readonly=session.readonly();
+                    let can_split=session.feature_store().label_layers().get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
+                    let (p1,p2,p3,p4,p5)=(proof.clone(),proof.clone(),proof.clone(),proof.clone(),proof.clone());
+                    view!{
+                    <div class="context-title">{format!("Edit label · segment {}",proof.segment)}</div>
+                    <button on:click=move|_|{session.measurement_store().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: LayerId::new(p1.layer.clone()) }));session.select_proof_segment(p1.layer.clone(),p1.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Select segment"</button>
+                    <button on:click=move|_|{session.measurement_store().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: LayerId::new(p2.layer.clone()) }));session.isolate_proof_segment(p2.layer.clone(),p2.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Isolate segment"</button>
+                    <button disabled=readonly||selected.is_none_or(|s|s==proof.segment) title=selected.map_or("Select a segment first".to_owned(),|s|format!("Merge segment {} into selected segment {s}",proof.segment))
+                        on:click=move|_|{session.merge_with_selected(p3.layer.clone(),p3.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Merge with selected segment"</button>
+                    <button disabled=readonly||!can_split title="Start splitting this segment with this point as a part A seed"
+                        on:click=move|_|{session.start_split_at(p4.layer.clone(),p4.segment,p4.xyz);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Split segment here…"</button>
+                    <button disabled=readonly title="Move the fragment under the pointer into a new segment"
+                        on:click=move|_|{session.proof_detach(p5.layer.clone(),p5.xyz);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Detach this fragment"</button>
+                }})}
+                <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Delete object"</button>
+            </div>
+        }})}
+    </Show> }
+}
+
+#[component]
+fn SamAreaContextMenuView() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! { <Show when=move || session.segmentation_store().area_context_menu().get().is_some()>
+        {move || session.segmentation_store().area_context_menu().get().map(|menu| {
+            let activate_id = menu.id.clone();
+            let delete_id = menu.id.clone();
+            let point_index = menu.point_index;
+            let active = session
+                .segmentation_store().work_area()
+                .get_untracked()
+                .is_some_and(|area| area.id == menu.id);
+            view! {
+                <div class="object-context-menu" style:left=format!("{}px", menu.client[0])
+                    style:top=format!("{}px", menu.client[1])
+                    on:pointerleave=move |_| session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None))>
+                    <div class="context-title">{format!("SAM area · {}", menu.name)}</div>
+                    <Show when=move || point_index.is_some()>
+                        <button class="danger" on:click=move |_| {
+                            if let Some(index) = point_index {
+                                session.delete_sam_point(index);
+                            }
+                            session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
+                        }>"Delete point"</button>
+                    </Show>
+                    <button disabled=active on:click=move |_| {
+                        session.select_sam_work_area(Some(activate_id.clone()));
+                        session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
+                    }>{if active { "Active work area" } else { "Make active" }}</button>
+                    <button class="danger" on:click=move |_| {
+                        session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
+                        session.delete_sam_work_area_by_id(delete_id.clone());
+                    }>"Delete area"</button>
+                </div>
+            }
+        })}
+    </Show> }
+}
+
+fn profile_polyline(
+    samples: &[ProfileSample],
+    values: &[f32],
+    width: f32,
+    height: f32,
+    pad: f32,
+    y_min: f32,
+    y_max: f32,
+) -> String {
+    let x_max = samples
+        .last()
+        .map(|sample| sample.distance.max(1.0))
+        .unwrap_or(1.0);
+    samples
+        .iter()
+        .zip(values)
+        .filter(|(_, value)| value.is_finite())
+        .map(|(sample, value)| {
+            let x = pad + sample.distance / x_max * (width - 2.0 * pad);
+            let y = height - pad - (*value - y_min) / (y_max - y_min) * (height - 2.0 * pad);
+            format!("{x:.2},{y:.2}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(in crate::app) fn measurement_color(value: f64) -> [u8; 3] {
+    measurement_lut_color(MeasurementLut::Viridis, value)
+}
+
+fn measurement_lut_stops(lut: MeasurementLut) -> &'static [[u8; 3]] {
+    match lut {
+        MeasurementLut::Viridis => &[
+            [68, 1, 84],
+            [59, 82, 139],
+            [33, 145, 140],
+            [94, 201, 98],
+            [253, 231, 37],
+        ],
+        MeasurementLut::Cividis => &[
+            [0, 34, 78],
+            [78, 87, 108],
+            [126, 124, 117],
+            [180, 165, 100],
+            [255, 233, 69],
+        ],
+        MeasurementLut::Magma => &[
+            [0, 0, 4],
+            [81, 18, 124],
+            [183, 55, 121],
+            [252, 137, 97],
+            [252, 253, 191],
+        ],
+        MeasurementLut::BlueOrange => &[
+            [0, 114, 178],
+            [86, 180, 233],
+            [238, 238, 238],
+            [230, 159, 0],
+            [213, 94, 0],
+        ],
+        MeasurementLut::Grayscale => &[[0, 0, 0], [255, 255, 255]],
+    }
+}
+
+pub(in crate::app) fn measurement_lut_color(lut: MeasurementLut, value: f64) -> [u8; 3] {
+    let stops = measurement_lut_stops(lut);
+    let scaled = value.clamp(0.0, 1.0) * (stops.len() - 1) as f64;
+    let index = (scaled.floor() as usize).min(stops.len() - 2);
+    let fraction = scaled - index as f64;
+    std::array::from_fn(|axis| {
+        (f64::from(stops[index][axis]) * (1.0 - fraction)
+            + f64::from(stops[index + 1][axis]) * fraction)
+            .round() as u8
+    })
+}
+
+pub(in crate::app) fn measurement_lut_gradient(lut: MeasurementLut) -> String {
+    let stops = measurement_lut_stops(lut);
+    let colors = stops
+        .iter()
+        .enumerate()
+        .map(|(index, [r, g, b])| {
+            let position = index as f64 * 100.0 / (stops.len() - 1) as f64;
+            format!("rgb({r},{g},{b}) {position:.1}%")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("linear-gradient(90deg,{colors})")
+}
+
+pub(in crate::app) fn format_gate_axis_value(value: f64, span: f64) -> String {
+    let magnitude = value.abs().max(span.abs());
+    if magnitude != 0.0 && !(1.0e-3..1.0e5).contains(&magnitude) {
+        format!("{value:.2e}")
+    } else if span.abs() < 0.01 {
+        format!("{value:.4}")
+    } else if span.abs() < 10.0 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.0}")
+    }
+}
+
+pub(in crate::app) fn profile_length_label(response: &LineProfileResponse) -> String {
+    let pixels = format!("{:.1} px", response.pixel_length);
+    let Some(length) = response.physical_length else {
+        return pixels;
+    };
+    let unit = match response.physical_unit.as_deref().unwrap_or("") {
+        "micrometer" | "micrometre" | "um" | "µm" => "µm",
+        other => other,
+    };
+    if unit.is_empty() {
+        pixels
+    } else {
+        format!("{pixels} · {length:.2} {unit}")
+    }
+}
+
+#[component]
+fn LineProfilePanel() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <Show when=move || session.measurement_store().line_profile().get().is_some()>
+            {move || {
+                let Some(profile) = session.measurement_store().line_profile().get() else {
+                    return view! { <span></span> }.into_any();
+                };
+                let channel_views = session.workspace_store().layers.get().first().map(|layer| layer.channels.clone())
+                    .unwrap_or_default();
+                let legend = channel_views.iter().filter(|channel| channel.enabled).map(|channel| {
+                    let color = color_hex(channel.color_srgb);
+                    let name = channel.label.clone().filter(|label| !label.trim().is_empty())
+                        .unwrap_or_else(|| format!("Channel {}", channel.source_index + 1));
+                    view! {
+                        <span class="profile-channel">
+                            <span class="profile-swatch" style:background=color></span>
+                            {name}
+                        </span>
+                    }
+                }).collect_view();
+                let body = if profile.loading {
+                    view! { <div class="profile-empty">"Sampling…"</div> }.into_any()
+                } else if let Some(error) = profile.error {
+                    view! { <div class="profile-error">{error}</div> }.into_any()
+                } else if let Some(mut response) = profile.response {
+                    let normalized = session.measurement_store().profile_normalize().get();
+                    if normalized {
+                        normalize_profile_channels(&mut response.channels);
+                    }
+                    let mut y_min = f32::INFINITY;
+                    let mut y_max = f32::NEG_INFINITY;
+                    for channel in &response.channels {
+                        for value in &channel.values {
+                            if value.is_finite() {
+                                y_min = y_min.min(*value);
+                                y_max = y_max.max(*value);
+                            }
+                        }
+                    }
+                    if !y_min.is_finite() || !y_max.is_finite() {
+                        view! { <div class="profile-empty">"No finite values on this line."</div> }.into_any()
+                    } else {
+                        if (y_max - y_min).abs() < f32::EPSILON {
+                            y_max = y_min + 1.0;
+                        }
+                        let width = 640.0_f32;
+                        let height = 140.0_f32;
+                        let pad = 10.0_f32;
+                        let length_label = profile_length_label(&response);
+                        let lines = response.channels.iter().filter_map(|channel| {
+                            let view = channel_views.iter().find(|view| view.source_index == channel.index)?;
+                            let points = profile_polyline(
+                                &response.samples, &channel.values, width, height, pad, y_min, y_max,
+                            );
+                            (!points.is_empty()).then(|| view! {
+                                <polyline class="profile-line" points=points stroke=color_hex(view.color_srgb)/>
+                            })
+                        }).collect_view();
+                        view! {
+                            <div class="profile-plot">
+                                <svg viewBox=format!("0 0 {width} {height}") preserveAspectRatio="none">
+                                    <line class="profile-axis" x1=pad y1=height-pad x2=width-pad y2=height-pad/>
+                                    <line class="profile-axis" x1=pad y1=pad x2=pad y2=height-pad/>
+                                    {lines}
+                                </svg>
+                                <div class="profile-range">
+                                    <span>{format!("{y_min:.3}")}</span>
+                                    <span>{format!("{length_label} · level {}", response.level)}</span>
+                                    <span>{format!("{y_max:.3}")}</span>
+                                </div>
+                            </div>
+                        }.into_any()
+                    }
+                } else {
+                    view! { <div class="profile-empty">"Draw a line in XY."</div> }.into_any()
+                };
+                view! {
+                    <section class="profile-panel">
+                        <header class="profile-header">
+                            <div>
+                                <h3>"Line profile"</h3>
+                                <div class="profile-channels">{legend}</div>
+                            </div>
+                            <div class="profile-actions">
+                                <button class="profile-normalize" class:active=move || session.measurement_store().profile_normalize().get()
+                                    aria-pressed=move || session.measurement_store().profile_normalize().get().to_string()
+                                    title="Scale each channel by its own largest profile intensity"
+                                    on:click=move |_| session.measurement_store().apply(MeasurementCommand::Profile(ProfileTransition::NormalizeToggled))>
+                                    "Normalize"
+                                </button>
+                                <button class="profile-close" title="Close profile" on:click=move |_| session.close_line_profile()>"×"</button>
+                            </div>
+                        </header>
+                        {body}
+                    </section>
+                }.into_any()
+            }}
+        </Show>
+    }
+}

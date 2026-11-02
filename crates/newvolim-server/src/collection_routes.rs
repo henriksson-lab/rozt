@@ -1,10 +1,10 @@
 use super::{
     endpoints, header, object_table_revision, portable_xy_crop_rgba, protocol_metadata_document,
-    rescan_datasets_impl, resolved_image_group, scoped_blocking, AppState, AxumPath,
-    BinaryRouteResponse, CanonicalApiError, CatalogScanMode, ChannelStateInput, HeaderValue, Json,
-    LocalSession, Query, State, StatusCode,
+    resolved_image_group, scoped_blocking, AppState, AxumPath, BinaryRouteResponse,
+    CanonicalApiError, CatalogScanMode, ChannelStateInput, HeaderValue, Json, LocalSession, Query,
+    State, StatusCode,
 };
-use crate::catalog_routes::persist_catalog_generation;
+use crate::catalog_routes::{persist_catalog_generation, CatalogService};
 use crate::collection_store::CollectionQueryEngine;
 use newvolim_portable::routes::ChannelStateInputExt;
 
@@ -533,7 +533,9 @@ pub(super) async fn rescan_collections(
 ) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
     // Collections and datasets are one publication. Reusing the unified scan prevents this
     // compatibility endpoint from exposing new collection manifests beside an old dataset map.
-    rescan_datasets_impl(state.clone(), false, true, CatalogScanMode::FullAudit).await?;
+    CatalogService::new(state.clone())
+        .rescan_now(false, true, CatalogScanMode::FullAudit)
+        .await?;
     state
         .collection_catalog()?
         .summaries()

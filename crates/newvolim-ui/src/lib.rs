@@ -9,6 +9,7 @@
 //! `api` and `cube` are pure and compile natively, so their tests run with the workspace;
 //! everything that touches the DOM is `wasm32`-only.
 
+pub mod annotation_domain;
 pub mod api;
 pub mod catalog;
 pub mod catalog_choices;
@@ -16,13 +17,19 @@ pub mod channel_groups;
 pub mod cube;
 pub mod dataset_workspace;
 pub mod job_projection;
+pub mod label_identity;
 pub mod lifecycle;
+pub mod measurement_gate;
 pub mod navigation;
 pub mod overlay_colors;
 pub mod ownership;
+pub mod plane_loading;
 pub mod plane_mapping;
 pub mod request_store;
 pub mod resource_cache;
+pub mod scene_requests;
+pub mod tracking_lineage;
+pub mod ui_capabilities;
 pub mod workspace_route;
 
 #[cfg(target_arch = "wasm32")]

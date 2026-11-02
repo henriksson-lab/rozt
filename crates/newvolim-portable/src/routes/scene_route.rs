@@ -14,12 +14,19 @@ fn direct_route_candidates(
 ) -> Vec<RouteRenderer> {
     // Palace's direct page renderer has no projected-annotation input.  Declaring that
     // capability here prevents an executor from accidentally dropping those records.
-    let candidates = if packet.draw.annotation_words.is_empty() {
-        vec![RouteRenderer::Palace, RouteRenderer::Native]
-    } else {
-        vec![RouteRenderer::Native]
-    };
-    candidates
+    newvolim_render::RendererRegistry::builtin()
+        .descriptors()
+        .iter()
+        .filter_map(|descriptor| match descriptor.execution {
+            newvolim_render::RendererExecution::PortableStatic
+                if packet.draw.annotation_words.is_empty() =>
+            {
+                Some(RouteRenderer::Palace)
+            }
+            newvolim_render::RendererExecution::PortableWgpu => Some(RouteRenderer::Native),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Build the complete portable fallback order before executing any renderer.  Store-specific
@@ -195,11 +202,13 @@ pub fn scene_route_frame_for_display_with_markers_report(
         let attachments = frame.attachments;
         let renderer = frame.renderer;
         let backend_composition = backend_composition(session, markers, &attachments);
+        let execution = receipt_for_renderer(session, markers, renderer, &backend_composition)?;
         return Ok(ExecutedRenderReceipt {
             attachments,
             rays: frame.rays,
             renderer,
             backend_composition,
+            execution,
             physical_surfaces_are_integrated: renderer.physical_surfaces_are_integrated(),
         });
     }
@@ -223,11 +232,13 @@ pub fn scene_route_frame_for_display_with_markers_report(
     let attachments = frame.attachments;
     let renderer = frame.renderer;
     let backend_composition = backend_composition(session, markers, &attachments);
+    let execution = receipt_for_renderer(session, markers, renderer, &backend_composition)?;
     Ok(ExecutedRenderReceipt {
         attachments,
         rays: frame.rays,
         renderer,
         backend_composition,
+        execution,
         physical_surfaces_are_integrated: renderer.physical_surfaces_are_integrated(),
     })
 }
@@ -241,10 +252,17 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     markers: &newvolim_residency::points::MarkerSet,
     plan: &newvolim_render::planner::PlannedRender,
 ) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
-    let renderer = match plan.backend {
-        newvolim_render::planner::RenderBackend::PortableDemandScene => RouteRenderer::Demand,
-        newvolim_render::planner::RenderBackend::PortableStaticScene => RouteRenderer::Palace,
-        newvolim_render::planner::RenderBackend::PortableWgpuScene => RouteRenderer::Native,
+    let registry = newvolim_render::RendererRegistry::builtin();
+    let descriptor = registry
+        .by_backend(plan.backend)
+        .map_err(|error| RouteBackendFailure {
+            renderer: RouteRenderer::Native,
+            message: error.to_string(),
+        })?;
+    let renderer = match descriptor.execution {
+        newvolim_render::RendererExecution::PortableDemand => RouteRenderer::Demand,
+        newvolim_render::RendererExecution::PortableStatic => RouteRenderer::Palace,
+        newvolim_render::RendererExecution::PortableWgpu => RouteRenderer::Native,
         _ => {
             return Err(RouteBackendFailure {
                 renderer: RouteRenderer::Native,
@@ -274,14 +292,37 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     };
     let frame = execute_scene_route_backend_planned(&prepared_session, request, false, renderer)?;
     let backend_composition = backend_composition(session, markers, &frame.attachments);
+    let execution = plan
+        .executed_receipt(&registry, renderer.backend(), backend_composition.clone())
+        .map_err(|error| RouteBackendFailure {
+            renderer,
+            message: format!("invalid renderer execution receipt: {error:?}"),
+        })?;
     let renderer = frame.renderer;
     Ok(ExecutedRenderReceipt {
         attachments: frame.attachments,
         rays: frame.rays,
         renderer,
         backend_composition,
+        execution,
         physical_surfaces_are_integrated: renderer.physical_surfaces_are_integrated(),
     })
+}
+
+#[cfg(test)]
+fn receipt_for_renderer(
+    session: &LocalSession,
+    markers: &newvolim_residency::points::MarkerSet,
+    renderer: RouteRenderer,
+    composition: &newvolim_render::ExecutedComposition,
+) -> Result<newvolim_render::planner::ExecutedRenderReceipt, String> {
+    let registry = newvolim_render::RendererRegistry::builtin();
+    let plan = scene_render_plan(session, markers, true, true, false)
+        .attempt(renderer.backend())
+        .cloned()
+        .ok_or_else(|| format!("{} is not admitted", renderer.backend().name()))?;
+    plan.executed_receipt(&registry, renderer.backend(), composition.clone())
+        .map_err(|error| format!("invalid renderer execution receipt: {error:?}"))
 }
 
 impl newvolim_render::planner::RenderScene for LocalSession {
@@ -466,7 +507,24 @@ fn scene_route_frame_inner(
     }
     let mut packet = None;
     let mut failures = Vec::new();
-    for renderer in RouteRenderer::FALLBACK_ORDER {
+    let render_plan = scene_render_plan(
+        session,
+        &newvolim_residency::points::MarkerSet::default(),
+        true,
+        true,
+        false,
+    );
+    let renderer_registry = newvolim_render::RendererRegistry::builtin();
+    for attempt in render_plan.portable_attempts() {
+        let descriptor = renderer_registry
+            .by_backend(attempt.backend)
+            .expect("planned renderer remains installed");
+        let renderer = match descriptor.execution {
+            newvolim_render::RendererExecution::PortableDemand => RouteRenderer::Demand,
+            newvolim_render::RendererExecution::PortableStatic => RouteRenderer::Palace,
+            newvolim_render::RendererExecution::PortableWgpu => RouteRenderer::Native,
+            _ => continue,
+        };
         if renderer != RouteRenderer::Demand && packet.is_none() {
             match native_portable_scene_camera_draw_for_session(request, session) {
                 Ok(prepared) => packet = Some(prepared),

@@ -1,5 +1,29 @@
 // rust-refactor: test-only
 use super::*;
+
+#[test]
+fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
+    let jobs = include_str!("job_routes.rs");
+    for forbidden in [
+        ".prepare_clear(",
+        ".commit_prepared_clear(",
+        ".abort_prepared_clear(",
+        "spawn_clear_completion(",
+    ] {
+        assert!(
+            !jobs.contains(forbidden),
+            "job route adapter regained transaction step {forbidden}"
+        );
+    }
+
+    let bootstrap = include_str!("main.rs");
+    for forbidden in ["rescan_datasets_impl(", "publish_catalog_path_transaction("] {
+        assert!(
+            !bootstrap.contains(forbidden),
+            "bootstrap regained catalog transaction step {forbidden}"
+        );
+    }
+}
 use axum::{
     body::{to_bytes, Body},
     http::Request,
@@ -2184,8 +2208,7 @@ fn failed_catalog_source_is_surfaced_as_a_partial_scan() {
         policy,
         ..Default::default()
     };
-    let (datasets, _, _, _, partial_errors) =
-        build_incremental_registry(&config, true).unwrap();
+    let (datasets, _, _, _, partial_errors) = build_incremental_registry(&config, true).unwrap();
     assert!(datasets.contains_key("fallback"));
     assert_eq!(partial_errors.len(), 1);
     assert!(partial_errors[0].contains("Offline source"));
@@ -2241,22 +2264,34 @@ fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_ab
         .unwrap();
     jobs.recover_clear_intents().unwrap();
     assert_eq!(
-        jobs.prepared_clear_intents().unwrap(),
+        jobs.coordinator().prepared_clear_intents().unwrap(),
         vec![(clear_id.clone(), vec!["job-visible".into()])]
     );
-    jobs.abort_prepared_clear(&clear_id).unwrap();
-    assert!(jobs.prepared_clear_intents().unwrap().is_empty());
+    jobs.coordinator()
+        .reconcile_prepared_clear(&clear_id, false)
+        .unwrap();
+    assert!(jobs
+        .coordinator()
+        .prepared_clear_intents()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
 fn every_backend_exit_path_transfers_terminalization_to_the_live_retry_owner() {
     let source = include_str!("job_store/store.rs");
-    let reconcile = &source[source.find("pub(super) async fn reconcile_backend").unwrap()..];
+    let reconcile = &source[source
+        .find("pub(super) async fn reconcile_backend")
+        .unwrap()..];
     let supervise = &reconcile[reconcile.find("async fn supervise_cancellation").unwrap()..];
-    assert!(reconcile[..reconcile.find("async fn supervise_cancellation").unwrap()]
-        .contains("retry_terminal_projection(&id, projection).await"));
-    assert!(supervise[..supervise.find("pub(super) fn finish_lost").unwrap()]
-        .contains("retry_terminal_projection(&id, TerminalProjection::Cancelled)"));
+    assert!(
+        reconcile[..reconcile.find("async fn supervise_cancellation").unwrap()]
+            .contains("retry_terminal_projection(&id, projection).await")
+    );
+    assert!(
+        supervise[..supervise.find("pub(super) fn finish_lost").unwrap()]
+            .contains("retry_terminal_projection(&id, TerminalProjection::Cancelled)")
+    );
 }
 
 #[test]

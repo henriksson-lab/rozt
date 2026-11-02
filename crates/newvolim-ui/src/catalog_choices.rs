@@ -5,30 +5,24 @@
 
 use std::collections::HashSet;
 
-use crate::{api::DatasetListEntry, catalog::CatalogDatasetKey};
+use crate::{
+    api::DatasetListEntry,
+    catalog::CatalogDatasetKey,
+    ui_capabilities::{capability, job_form_for_definition, UiCapability},
+};
 
 /// The Jobs page still has a compact UI key for each form. Keep this translation in one place so
 /// catalog handoff, URL restoration, and the toolbar cannot drift apart.
 pub fn job_kind_for_definition(definition_id: &str) -> Option<&'static str> {
-    match definition_id {
-        "sam.whole-image" => Some("sam"),
-        "cellpose.segment" => Some("cellpose"),
-        "stardist.segment" => Some("stardist"),
-        "analysis.bead-layer-distance" => Some("beads"),
-        "labels.measure" => Some("measure"),
-        "dataset.register-merge" => Some("register"),
-        "analysis.build-collection" => Some("collection"),
-        _ => None,
-    }
+    job_form_for_definition(definition_id).map(|form| form.key())
 }
 
 /// Definitions which consume catalog datasets and have a Jobs-page form. Upload and no-input
 /// tasks intentionally do not qualify for the catalog bulk action.
 pub fn catalog_job_definition(definition_id: &str) -> bool {
-    matches!(
-        definition_id,
-        "analysis.bead-layer-distance" | "labels.measure" | "dataset.register-merge"
-    )
+    job_form_for_definition(definition_id)
+        .map(|form| capability(UiCapability::JobForm(form)).catalog_bulk_action)
+        .unwrap_or(false)
 }
 
 pub fn selected_image_dataset_ids(
@@ -140,12 +134,24 @@ mod tests {
 
     #[test]
     fn catalog_actions_exclude_upload_and_no_input_definitions() {
-        assert!(catalog_job_definition("analysis.bead-layer-distance"));
-        assert!(catalog_job_definition("labels.measure"));
-        assert!(catalog_job_definition("dataset.register-merge"));
+        assert_eq!(
+            catalog_job_definition("analysis.bead-layer-distance"),
+            cfg!(feature = "ui-job-analysis")
+        );
+        assert_eq!(
+            catalog_job_definition("labels.measure"),
+            cfg!(feature = "ui-job-analysis")
+        );
+        assert_eq!(
+            catalog_job_definition("dataset.register-merge"),
+            cfg!(feature = "ui-job-registration")
+        );
         assert!(!catalog_job_definition("sam.whole-image"));
         assert!(!catalog_job_definition("image.convert-omezarr"));
         assert!(!catalog_job_definition("model.manage"));
-        assert_eq!(job_kind_for_definition("labels.measure"), Some("measure"));
+        assert_eq!(
+            job_kind_for_definition("labels.measure"),
+            cfg!(feature = "ui-job-analysis").then_some("measure")
+        );
     }
 }

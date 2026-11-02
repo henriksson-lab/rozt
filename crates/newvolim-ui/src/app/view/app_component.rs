@@ -1,0 +1,436 @@
+//! Top-level Leptos composition view.
+
+use crate::app::{
+    auth_blocked, capability, dataset_refused, dataset_tab_identity, is_sam_brush_tool,
+    is_sam_tool, keyboard_event_edits_field, update_workspace_url, AnalysisPage, AnnotationCommand,
+    AnnotationTool, BuildPyramidAction, FrontPage, JobLifecycleState, JobsPage, LoginPage,
+    MeasurementCommand, PlatesPage, RouteCommand, SegmentationCommand, Session, Sidebar,
+    UiCapability, ViewerShell, WorkspacePage, WorkspaceRoute,
+};
+use leptos::prelude::*;
+
+fn page_is_compiled(page: WorkspacePage) -> bool {
+    capability(UiCapability::WorkspacePage(page)).compiled()
+}
+
+#[derive(Clone, Copy)]
+struct WorkspacePageAdapter {
+    page: WorkspacePage,
+    mount: fn() -> AnyView,
+}
+
+fn mount_datasets_page() -> AnyView {
+    view! { <FrontPage/> }.into_any()
+}
+
+fn mount_plates_page() -> AnyView {
+    view! { <PlatesPage/> }.into_any()
+}
+
+fn mount_analysis_page() -> AnyView {
+    view! { <AnalysisPage/> }.into_any()
+}
+
+fn mount_jobs_page() -> AnyView {
+    view! { <JobsPage/> }.into_any()
+}
+
+fn mount_dataset_page() -> AnyView {
+    view! { <DatasetPage/> }.into_any()
+}
+
+/// The sole DOM adapter registry for workspace pages. Stable identity and feature availability
+/// remain owned by `ui_capabilities`; this table supplies exactly one mount function per page.
+const WORKSPACE_PAGE_ADAPTERS: [WorkspacePageAdapter; 5] = [
+    WorkspacePageAdapter {
+        page: WorkspacePage::Datasets,
+        mount: mount_datasets_page,
+    },
+    WorkspacePageAdapter {
+        page: WorkspacePage::Plates,
+        mount: mount_plates_page,
+    },
+    WorkspacePageAdapter {
+        page: WorkspacePage::Analysis,
+        mount: mount_analysis_page,
+    },
+    WorkspacePageAdapter {
+        page: WorkspacePage::Jobs,
+        mount: mount_jobs_page,
+    },
+    WorkspacePageAdapter {
+        page: WorkspacePage::Dataset,
+        mount: mount_dataset_page,
+    },
+];
+
+fn mount_workspace_page(page: WorkspacePage) -> AnyView {
+    let spec = capability(UiCapability::WorkspacePage(page));
+    if !spec.compiled() {
+        return view! {
+            <div class="capability-unavailable" data-capability=spec.id>
+                <h2>{spec.label}</h2>
+                <p>"This saved page is not included in this ROZT build."</p>
+                <code>{format!("{} v{}", spec.id, spec.version)}</code>
+            </div>
+        }
+        .into_any();
+    }
+    WORKSPACE_PAGE_ADAPTERS
+        .iter()
+        .find(|adapter| adapter.page == page)
+        .map(|adapter| (adapter.mount)())
+        .unwrap_or_else(|| {
+            view! { <div class="capability-unavailable">"Page adapter is unavailable"</div> }
+                .into_any()
+        })
+}
+
+#[component]
+fn DatasetPage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <Show when=move || session.dataset.get().is_some() fallback=move || view! { <FrontPage/> }>
+            <div class="app-container" class:probing=move || !session.dataset_runtime().layout_ready().get()>
+                <ViewerShell/>
+                <button
+                    class="panel-toggle"
+                    class:collapsed=move || !session.panel_open.get()
+                    title="Show or hide the layer panel"
+                    on:click=move |_| session.panel_open.update(|open| *open = !*open)
+                >
+                    {move || if session.panel_open.get() { "»" } else { "«" }}
+                </button>
+                <Sidebar/>
+                <Show when=move || !session.dataset_runtime().layout_ready().get()>
+                    <div class="dataset-loading">
+                        <Show when=move || !dataset_refused(session) fallback=|| view! {
+                            <span class="refused-title">"This dataset cannot be displayed as stored."</span>
+                        }>
+                            <span class="busy">"●"</span>
+                            <span>{move || session.status.get()}</span>
+                        </Show>
+                        <Show when=move || session.error.get().is_some()>
+                            <span class="error">{move || session.error.get().unwrap_or_default()}</span>
+                        </Show>
+                        {move || {
+                            let shown = session.error.get().unwrap_or_default();
+                            session.workspace_store().layers.get().into_iter()
+                                .filter_map(|layer| layer.storage?.three_d_error)
+                                .filter(|error| *error != shown)
+                                .map(|error| view! { <span class="error">{error}</span> })
+                                .collect_view()
+                        }}
+                        <Show when=move || dataset_refused(session)>
+                            {move || session.dataset.get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                            <button class="plain-button" on:click=move |_| {
+                                if let Some(key) = session.dataset_key.get_untracked() { session.close_tab(key); }
+                            }>"Close dataset"</button>
+                        </Show>
+                    </div>
+                </Show>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoView {
+    let session = Session::new();
+    provide_context(session);
+    session.connect();
+    window_event_listener(leptos::ev::popstate, move |_| {
+        let route = WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
+        session.restore_workspace_route(route);
+    });
+    Effect::new(move |_| {
+        let _ = session.workspace_store().layers.get();
+        let _ = session.placement_store().overlay_states().get();
+        let _ = session.workspace_store().timepoint.get();
+        session.refresh_instance_overlays();
+    });
+    Effect::new(move |_| {
+        let _ = session.measurement_store().feature_generation().get();
+        if session.dataset.get_untracked().is_some()
+            && session
+                .measurement_store()
+                .object_layers()
+                .get_untracked()
+                .iter()
+                .any(|layer| layer.visible)
+        {
+            session.request_volume();
+        }
+    });
+    // Review writes and job transitions refresh their affected stores directly. A focus audit is
+    // the bounded recovery path for changes made by another browser while this one was hidden;
+    // never keep every dataset tab alive with an unconditional polling loop.
+    window_event_listener(leptos::ev::focus, move |_| {
+        if session.dataset.get_untracked().is_some() {
+            session.refresh_object_reviews();
+            session.refresh_label_reviews();
+            session.refresh_segment_maps(true);
+        }
+    });
+    window_event_listener(leptos::ev::resize, move |_| {
+        session.layout_tick.update(|tick| *tick += 1);
+        if session.dataset.get_untracked().is_some() {
+            session.request_volume();
+        }
+    });
+    // Leaving the Select annotation tool (Pan, a drawing tool, Esc) ends proofreading clicks.
+    Effect::new(move |_| {
+        if session.annotation_store().tool.get() != AnnotationTool::Select
+            && session
+                .measurement_store()
+                .proofread()
+                .with_untracked(|s| s.tool.is_some())
+        {
+            session.set_proof_tool(None);
+        }
+    });
+    window_event_listener(leptos::ev::keydown, move |ev| {
+        if keyboard_event_edits_field(&ev) {
+            return;
+        }
+        if session.route.page.get_untracked() == WorkspacePage::Dataset
+            && session.dataset.get_untracked().is_some()
+            && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key())
+            && matches!(
+                ev.key().to_ascii_lowercase().as_str(),
+                "a" | "d" | "w" | "s"
+            )
+        {
+            ev.prevent_default();
+            match ev.key().to_ascii_lowercase().as_str() {
+                "a" => session.set_timepoint(
+                    session
+                        .workspace_store()
+                        .timepoint
+                        .get_untracked()
+                        .saturating_sub(1),
+                ),
+                "d" => session.set_timepoint(
+                    session
+                        .workspace_store()
+                        .timepoint
+                        .get_untracked()
+                        .saturating_add(1)
+                        .min(
+                            session
+                                .workspace_store()
+                                .timepoint_count
+                                .get_untracked()
+                                .saturating_sub(1),
+                        ),
+                ),
+                "w" => {
+                    let mut next = session.workspace_store().crosshair.get_untracked();
+                    next[2] = next[2].saturating_add(1);
+                    session.move_crosshair(next);
+                }
+                "s" => {
+                    let mut next = session.workspace_store().crosshair.get_untracked();
+                    next[2] = next[2].saturating_sub(1);
+                    session.move_crosshair(next);
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+        if session.route.page.get_untracked() != WorkspacePage::Plates
+            && session.proof_shortcut(&ev)
+        {
+            ev.prevent_default();
+            return;
+        }
+        if session.route.page.get_untracked() == WorkspacePage::Plates
+            && session.plate.selected.get_untracked().is_some()
+            && matches!(
+                ev.key().as_str(),
+                "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
+            )
+        {
+            ev.prevent_default();
+            match ev.key().as_str() {
+                "ArrowLeft" => session.move_plate_well(0, -1),
+                "ArrowRight" => session.move_plate_well(0, 1),
+                "ArrowUp" => session.move_plate_well(-1, 0),
+                "ArrowDown" => session.move_plate_well(1, 0),
+                _ => unreachable!(),
+            }
+        } else if ev.key() == " " {
+            ev.prevent_default();
+            session.annotation_store().change_temporary_pan(true);
+        } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("z") {
+            ev.prevent_default();
+            if is_sam_tool(session.annotation_store().tool.get_untracked()) {
+                if ev.shift_key() {
+                    session.redo_sam_prompt();
+                } else {
+                    session.undo_sam_prompt();
+                }
+            } else {
+                session.undo_annotations();
+            }
+        } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("y") {
+            ev.prevent_default();
+            if is_sam_tool(session.annotation_store().tool.get_untracked()) {
+                session.redo_sam_prompt();
+            }
+        } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
+            && is_sam_brush_tool(session.annotation_store().tool.get_untracked())
+        {
+            ev.prevent_default();
+            let factor = if matches!(ev.key().as_str(), "[" | "{") {
+                0.8
+            } else {
+                1.25
+            };
+            session
+                .segmentation_store()
+                .apply(SegmentationCommand::BrushDiameterScaled(factor));
+        } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
+            && session
+                .feature_store()
+                .selected_track()
+                .get_untracked()
+                .is_some()
+        {
+            ev.prevent_default();
+            match ev.key().as_str() {
+                "[" => session.step_track(-1),
+                "]" => session.step_track(1),
+                "{" => session.jump_lineage(false),
+                _ => session.jump_lineage(true),
+            }
+        } else if ev.key() == "Escape" {
+            session
+                .annotation_store()
+                .dispatch(AnnotationCommand::ClearDraft);
+            session
+                .measurement_store()
+                .apply(MeasurementCommand::GateDraftCleared);
+            session
+                .annotation_store()
+                .dispatch(AnnotationCommand::SelectTool(AnnotationTool::Pan));
+        } else if ev.key() == "Enter"
+            && session
+                .measurement_store()
+                .gate_polygon_draft()
+                .get_untracked()
+                .len()
+                >= 3
+        {
+            session.set_polygon_gate(
+                session
+                    .measurement_store()
+                    .gate_polygon_draft()
+                    .get_untracked(),
+                ev.shift_key(),
+            );
+            session
+                .measurement_store()
+                .apply(MeasurementCommand::GateDraftCleared);
+        } else if ev.key() == "Enter"
+            && session.annotation_store().tool.get_untracked() == AnnotationTool::SamPolygon
+        {
+            session.finish_sam_polygon();
+        } else if ev.key() == "Enter"
+            && matches!(
+                session.annotation_store().tool.get_untracked(),
+                AnnotationTool::Polygon | AnnotationTool::Polyline
+            )
+        {
+            session.finish_annotation_draft();
+        } else if ev.key() == "Delete"
+            && session.annotation_store().tool.get_untracked() == AnnotationTool::Select
+        {
+            if let Some(id) = session.annotation_store().selected.get_untracked() {
+                session.delete_annotation(id);
+            }
+        }
+    });
+    window_event_listener(leptos::ev::keyup, move |ev| {
+        if ev.key() == " " {
+            session.annotation_store().change_temporary_pan(false);
+        }
+    });
+    window_event_listener(leptos::ev::blur, move |_| {
+        session.annotation_store().change_temporary_pan(false);
+    });
+    window_event_listener(leptos::ev::beforeunload, move |ev| {
+        if session
+            .tab_owners
+            .with_value(|owners| owners.any_dirty_annotations())
+        {
+            ev.prevent_default();
+            ev.set_return_value("Unsaved annotations");
+        }
+    });
+    view! {
+        <Show when=move || auth_blocked(session)>
+            <LoginPage/>
+        </Show>
+        <div class="workspace" class:auth-blocked=move || auth_blocked(session)>
+            <nav class="workspace-tabs">
+                <button class="brand" title="Show datasets" on:click=move |_| {
+                    session.route.apply(RouteCommand::PageOpened(WorkspacePage::Datasets));
+                    update_workspace_url(WorkspacePage::Datasets, None, None);
+                }>"ROZT"</button>
+                <Show when=move || page_is_compiled(WorkspacePage::Plates)>
+                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Plates on:click=move |_| session.show_plates()>
+                        {move || format!("{} ({})", capability(UiCapability::WorkspacePage(WorkspacePage::Plates)).label, session.catalog.get().plates.len())}
+                    </button>
+                </Show>
+                <Show when=move || page_is_compiled(WorkspacePage::Analysis)>
+                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Analysis on:click=move |_| session.show_analysis()>
+                        {move || format!("{} ({})", capability(UiCapability::WorkspacePage(WorkspacePage::Analysis)).label, session.analysis.collections.get().len())}
+                    </button>
+                </Show>
+                <Show when=move || page_is_compiled(WorkspacePage::Jobs)>
+                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Jobs on:click=move |_| session.show_jobs()>
+                    {move || {
+                        let jobs = session.job_store.jobs().get();
+                        let active = jobs.iter().filter(|job| !job.state.terminal()).count();
+                        let failed = jobs.iter().filter(|job| matches!(job.state,
+                            JobLifecycleState::Failed | JobLifecycleState::Lost | JobLifecycleState::CleanupFailed)).count();
+                        format!("{}{}{}", capability(UiCapability::WorkspacePage(WorkspacePage::Jobs)).label,
+                            (active > 0).then(|| format!(" ({active})")).unwrap_or_default(),
+                            (failed > 0).then(|| format!(" · {failed} failed")).unwrap_or_default())
+                    }}
+                    </button>
+                </Show>
+                <For
+                    each=move || session.open_datasets.get()
+                    key=|dataset| dataset.clone()
+                    children=move |dataset| {
+                        let open_id = dataset.route_token();
+                        let close_key = dataset.clone();
+                        let active_key = dataset.clone();
+                        let label_key = dataset.clone();
+                        let title_key = dataset.clone();
+                        view! {
+                            <span class="tab"
+                                title=move || { let catalog = session.catalog.get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &title_key).1 }
+                                class:active=move || session.dataset_key.get().as_ref() == Some(&active_key) && session.route.page.get() == WorkspacePage::Dataset
+                                on:click=move |_| session.open(open_id.clone())>
+                                <span class="tab-name">{move || { let catalog = session.catalog.get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &label_key).0 }}</span>
+                                <button class="tab-close" title="Close dataset" on:click=move |ev| { ev.stop_propagation(); session.close_tab(close_key.clone()); }>"✕"</button>
+                            </span>
+                        }
+                    }
+                />
+                <span class="spacer"></span>
+                <Show when=move || session.auth_session.get().is_some_and(|auth| auth.required && auth.authenticated)>
+                    <Show when=move || session.readonly()>
+                        <span class="readonly-badge" title="This account can view data but not change it or run jobs">"read-only"</span>
+                    </Show>
+                    <button class="plain-button" title="Sign out" on:click=move |_| session.logout()>{move || session.auth_session.get().and_then(|auth| auth.username).unwrap_or_default()}</button>
+                </Show>
+                <span class="origin">{move || session.origin.get()}</span>
+            </nav>
+            {move || mount_workspace_page(session.route.page.get())}
+        </div>
+    }
+}

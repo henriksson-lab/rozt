@@ -4,12 +4,22 @@ use palace_frame::render_local_zarr_with_camera_attachments;
 
 #[test]
 fn portable_scene_fallback_order_is_an_explicit_plan() {
+    let order = newvolim_render::RendererRegistry::builtin()
+        .descriptors()
+        .iter()
+        .filter_map(|descriptor| match descriptor.execution {
+            newvolim_render::RendererExecution::PortableDemand => Some(RouteRenderer::Demand),
+            newvolim_render::RendererExecution::PortableStatic => Some(RouteRenderer::Palace),
+            newvolim_render::RendererExecution::PortableWgpu => Some(RouteRenderer::Native),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        RouteRenderer::FALLBACK_ORDER,
+        order,
         [
             RouteRenderer::Demand,
             RouteRenderer::Palace,
-            RouteRenderer::Native,
+            RouteRenderer::Native
         ]
     );
 }
@@ -425,7 +435,12 @@ fn scene_shader_requests_only_chunks_inside_the_grid() {
                     let grid_counts = scene.layers[*layer_index].grid.counts_xyz();
                     let total = grid_counts[0] * grid_counts[1] * grid_counts[2];
                     assert_eq!(key.level(), *tag, "{}: key for another tag", root.display());
-                    assert!(key.chunk_index() < total, "{}: level {level} orbit {orbit:?} zoom {zoom}: chunk {} of {total} ({grid_counts:?})", root.display(), key.chunk_index());
+                    assert!(
+                        key.chunk_index() < total,
+                        "{}: level {level} orbit {orbit:?} zoom {zoom}: chunk {} of {total} ({grid_counts:?})",
+                        root.display(),
+                        key.chunk_index()
+                    );
                     checked += 1;
                 }
             }
@@ -508,7 +523,10 @@ fn measure_demand_frame_phases() {
                     palace_demand_scene_on_adapter(&session, &input, &table).unwrap();
                 let dispatch_ms = t.elapsed().as_secs_f64() * 1e3;
                 let misses = requests.iter().filter(|w| **w != u32::MAX).count();
-                eprintln!("MEASURE {name}: iteration {iteration}: {planned} chunks resident ({:.1} MiB) — read+assemble {assemble_ms:.1} ms, dispatch+readback {dispatch_ms:.1} ms, {misses} misses", words as f64 * 4.0 / 1048576.0);
+                eprintln!(
+                    "MEASURE {name}: iteration {iteration}: {planned} chunks resident ({:.1} MiB) — read+assemble {assemble_ms:.1} ms, dispatch+readback {dispatch_ms:.1} ms, {misses} misses",
+                    words as f64 * 4.0 / 1048576.0
+                );
                 let mut per_loop = vec![Vec::new(); scene.loops.len()];
                 for packed in requests.into_iter().filter(|w| *w != u32::MAX) {
                     let key = palace_core::gpu::PortableFeedbackKey::new(
@@ -532,7 +550,12 @@ fn measure_demand_frame_phases() {
                         .map(|k| (k.level(), k.chunk_index()))
                         .collect();
                     if !bad.is_empty() {
-                        eprintln!("MEASURE {name}: loop tag {tag} grid counts {counts:?} ({total} chunks) got {} keys, {} invalid, e.g. {:?}", keys.len(), bad.len(), &bad[..bad.len().min(6)]);
+                        eprintln!(
+                            "MEASURE {name}: loop tag {tag} grid counts {counts:?} ({total} chunks) got {} keys, {} invalid, e.g. {:?}",
+                            keys.len(),
+                            bad.len(),
+                            &bad[..bad.len().min(6)]
+                        );
                     }
                     match residency
                         .absorb(
@@ -547,7 +570,9 @@ fn measure_demand_frame_phases() {
                         palace_core::gpu::PortableResidencyStep::ExceedsPortableBound {
                             required_pages,
                         } => {
-                            eprintln!("MEASURE {name}: level {levels:?} exceeds the pages ({required_pages} needed) after {iteration} iterations");
+                            eprintln!(
+                                "MEASURE {name}: level {levels:?} exceeds the pages ({required_pages} needed) after {iteration} iterations"
+                            );
                             exceeded = true;
                         }
                         other => panic!("{other:?}"),
@@ -561,7 +586,13 @@ fn measure_demand_frame_phases() {
                     let t = Instant::now();
                     let encoded = palace_png::encode_portable_frame_attachments(&frame);
                     let (png, pfm) = encoded.into_parts();
-                    eprintln!("MEASURE {name}: PNG {} KB + PFM {} KB encode {:.1} ms; whole frame {:.0} ms", png.len() / 1024, pfm.map(|p| p.len()).unwrap_or(0) / 1024, t.elapsed().as_secs_f64() * 1e3, whole.elapsed().as_secs_f64() * 1e3);
+                    eprintln!(
+                        "MEASURE {name}: PNG {} KB + PFM {} KB encode {:.1} ms; whole frame {:.0} ms",
+                        png.len() / 1024,
+                        pfm.map(|p| p.len()).unwrap_or(0) / 1024,
+                        t.elapsed().as_secs_f64() * 1e3,
+                        whole.elapsed().as_secs_f64() * 1e3
+                    );
                     break 'levels;
                 }
             }
@@ -574,7 +605,11 @@ fn measure_demand_frame_phases() {
         };
         let (_, ray_table) = demand_driven_scene_camera_draw_with_rays(&session, nudged).unwrap();
         let (hits, misses, held, cached_words) = session.chunk_cache_stats();
-        eprintln!("MEASURE {name}: second frame (route, cache warm) {:.0} ms; cache hits {hits} misses {misses}, {held} chunks / {:.1} MiB", t.elapsed().as_secs_f64() * 1e3, cached_words as f64 * 4.0 / 1048576.0);
+        eprintln!(
+            "MEASURE {name}: second frame (route, cache warm) {:.0} ms; cache hits {hits} misses {misses}, {held} chunks / {:.1} MiB",
+            t.elapsed().as_secs_f64() * 1e3,
+            cached_words as f64 * 4.0 / 1048576.0
+        );
         let t = Instant::now();
         let picks: Vec<_> = ray_table
             .iter()
@@ -623,7 +658,10 @@ fn measure_demand_frame_phases() {
         let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
         let _ = palace_png::encode_portable_frame_attachments(&frame);
-        eprintln!("MEASURE {name}: warm phases plan+pages {plan_ms:.1} ms, GPU {gpu_ms:.1} ms, PNG+PFM {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "MEASURE {name}: warm phases plan+pages {plan_ms:.1} ms, GPU {gpu_ms:.1} ms, PNG+PFM {:.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
         // The browser's per-frame downloads.
         let t = Instant::now();
         let (plan, rays) = demand_scene_plan(&session, request, None).unwrap();
@@ -3520,7 +3558,7 @@ fn compare_desktop_portable_and_server_renderers() {
     let state = probe[0].request.layer.channels[0].state.clone();
     let portable_transfer = palace_transfer_from_channel_state(&state).unwrap();
     let entries = portable_transfer.entries().to_vec();
-    let transfer = palace_frame::TransFuncOperator::gen(
+    let transfer = palace_frame::TransFuncOperator::r#gen(
         portable_transfer.min(),
         portable_transfer.max(),
         entries.len(),
@@ -3618,11 +3656,11 @@ fn compare_desktop_portable_and_server_renderers() {
         sum_channel as f64 / (pixels * 4) as f64
     );
     println!(
-            "finite depth: server {server_hits}, portable {portable_hits}, both {both}, only one \
+        "finite depth: server {server_hits}, portable {portable_hits}, both {both}, only one \
              side {only_one}; where both: mean |delta| {mean_depth_delta:.4}, max {depth_delta_max:.4}, \
              mean signed (portable - server) {mean_signed:+.4}, within one z voxel (0.29) \
              {within_a_voxel}"
-        );
+    );
     println!(
         "transfer: window [{}, {}], colour {:?}, opacity {}, {} entries, entry 128 = {:?}",
         portable_transfer.min(),

@@ -8,6 +8,45 @@ description = "CSR Leptos web interface for newvolim: server frames, browser Web
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["ui-default"]
+ui-all-browser = ["ui-default"]
+ui-default = [
+  "ui-page-plates", "ui-page-analysis", "ui-page-jobs",
+  "ui-ribbon-annotations", "ui-ribbon-landmarks", "ui-ribbon-vessel",
+  "ui-ribbon-sam", "ui-ribbon-tracking", "ui-ribbon-labels",
+  "ui-pane-gating", "ui-pane-profile", "ui-pane-tracking", "ui-pane-movies",
+  "ui-overlay-annotations", "ui-overlay-landmarks", "ui-overlay-sam",
+  "ui-overlay-labels", "ui-overlay-measurements", "ui-overlay-tracking", "ui-overlay-movies",
+  "ui-job-convert", "ui-job-segmentation", "ui-job-analysis",
+  "ui-job-registration", "ui-job-models",
+]
+ui-page-plates = []
+ui-page-analysis = []
+ui-page-jobs = []
+ui-ribbon-annotations = []
+ui-ribbon-landmarks = []
+ui-ribbon-vessel = []
+ui-ribbon-sam = []
+ui-ribbon-tracking = []
+ui-ribbon-labels = []
+ui-pane-gating = []
+ui-pane-profile = []
+ui-pane-tracking = []
+ui-pane-movies = []
+ui-overlay-annotations = []
+ui-overlay-landmarks = []
+ui-overlay-sam = []
+ui-overlay-labels = []
+ui-overlay-measurements = []
+ui-overlay-tracking = []
+ui-overlay-movies = []
+ui-job-convert = ["ui-page-jobs"]
+ui-job-segmentation = ["ui-page-jobs"]
+ui-job-analysis = ["ui-page-jobs"]
+ui-job-registration = ["ui-page-jobs"]
+ui-job-models = ["ui-page-jobs"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

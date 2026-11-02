@@ -5,6 +5,7 @@
 //! future scheduler backend does not change the browser or manifest contracts.
 
 use std::{
+    collections::HashSet,
     ffi::OsString,
     future::Future,
     io::Read,
@@ -28,11 +29,208 @@ pub enum BackendHandle {
 }
 
 impl BackendHandle {
+    pub fn backend_id(&self) -> ComputeBackendId {
+        match self {
+            Self::LocalProcess(_) => ComputeBackendId::LOCAL_PROCESS,
+            Self::Slurm(_) => ComputeBackendId::SLURM,
+        }
+    }
+
     pub fn input_root(&self) -> Option<&Path> {
         match self {
             Self::LocalProcess(handle) => handle.input_root.as_deref(),
             Self::Slurm(handle) => Some(&handle.input_root),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ComputeBackendId(&'static str);
+
+impl ComputeBackendId {
+    pub const EMBEDDED_LOCAL: Self = Self("embeddedLocal");
+    pub const LOCAL_PROCESS: Self = Self("localProcess");
+    pub const SLURM: Self = Self("slurm");
+
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    pub fn from_persisted(value: &str) -> Option<Self> {
+        [Self::EMBEDDED_LOCAL, Self::LOCAL_PROCESS, Self::SLURM]
+            .into_iter()
+            .find(|id| id.as_str() == value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComputeBackendIdentity {
+    pub id: ComputeBackendId,
+    pub version: u32,
+}
+
+impl ComputeBackendIdentity {
+    pub const VERSION_1: u32 = 1;
+
+    pub const fn new(id: ComputeBackendId) -> Self {
+        Self {
+            id,
+            version: Self::VERSION_1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnavailableComputeBackend {
+    pub persisted_id: String,
+    /// Old manifests did not persist a backend implementation version. Keeping that absence
+    /// explicit prevents recovery from silently treating an unknown backend as the current one.
+    pub persisted_version: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct ComputeBackendRegistry {
+    entries: Vec<(ComputeBackendIdentity, std::sync::Arc<dyn BatchBackend>)>,
+    advertised: ComputeBackendIdentity,
+}
+
+pub enum ComputeBackendResolution {
+    Installed(std::sync::Arc<dyn BatchBackend>),
+    Unavailable(UnavailableComputeBackend),
+}
+
+#[derive(Clone)]
+pub enum JobExecutionBackend {
+    Embedded(ComputeBackendIdentity),
+    Batch(std::sync::Arc<dyn BatchBackend>),
+}
+
+impl JobExecutionBackend {
+    pub fn identity(&self) -> ComputeBackendIdentity {
+        match self {
+            Self::Embedded(identity) => *identity,
+            Self::Batch(backend) => backend.identity(),
+        }
+    }
+}
+
+impl ComputeBackendRegistry {
+    pub fn new(
+        entries: Vec<std::sync::Arc<dyn BatchBackend>>,
+        advertised: ComputeBackendId,
+    ) -> Result<Self, String> {
+        let mut ids = HashSet::new();
+        let mut registered = Vec::with_capacity(entries.len());
+        for backend in entries {
+            let identity = backend.identity();
+            if identity.id.as_str().is_empty() || identity.version == 0 {
+                return Err("compute backend identity must have a non-empty ID and version".into());
+            }
+            if !ids.insert(identity.id) {
+                return Err(format!(
+                    "duplicate compute backend ID/version {}@{}",
+                    identity.id.as_str(),
+                    identity.version
+                ));
+            }
+            registered.push((identity, backend));
+        }
+        let advertised = registered
+            .iter()
+            .find(|(identity, _)| identity.id == advertised)
+            .map(|(identity, _)| *identity)
+            .ok_or_else(|| {
+                format!(
+                    "advertised compute backend {} has no dispatch registration",
+                    advertised.as_str()
+                )
+            })?;
+        Ok(Self {
+            entries: registered,
+            advertised,
+        })
+    }
+
+    pub fn advertised(&self) -> std::sync::Arc<dyn BatchBackend> {
+        self.require(self.advertised.id.as_str(), Some(self.advertised.version))
+            .expect("advertised backend was validated at registry construction")
+    }
+
+    pub fn resolve(
+        &self,
+        persisted_id: &str,
+        persisted_version: Option<u32>,
+    ) -> ComputeBackendResolution {
+        self.entries
+            .iter()
+            .find(|(identity, _)| {
+                identity.id.as_str() == persisted_id
+                    && persisted_version.is_none_or(|version| version == identity.version)
+            })
+            .map(|(_, backend)| ComputeBackendResolution::Installed(backend.clone()))
+            .unwrap_or_else(|| {
+                ComputeBackendResolution::Unavailable(UnavailableComputeBackend {
+                    persisted_id: persisted_id.to_owned(),
+                    persisted_version,
+                })
+            })
+    }
+
+    pub fn resolve_execution(
+        &self,
+        persisted_id: &str,
+        persisted_version: Option<u32>,
+    ) -> Result<JobExecutionBackend, String> {
+        let id = ComputeBackendId::from_persisted(persisted_id).ok_or_else(|| {
+            format!(
+                "persisted compute backend {persisted_id}@{} is unavailable on this server",
+                persisted_version.map_or_else(|| "unknown".into(), |version| version.to_string())
+            )
+        })?;
+        if id == ComputeBackendId::EMBEDDED_LOCAL {
+            let identity = ComputeBackendIdentity::new(id);
+            if persisted_version.is_none_or(|version| version == identity.version) {
+                return Ok(JobExecutionBackend::Embedded(identity));
+            }
+            return Err(format!(
+                "persisted compute backend {persisted_id}@{} is unavailable on this server",
+                persisted_version.map_or_else(|| "unknown".into(), |version| version.to_string())
+            ));
+        }
+        self.require(persisted_id, persisted_version)
+            .map(JobExecutionBackend::Batch)
+    }
+
+    pub fn require(
+        &self,
+        persisted_id: &str,
+        persisted_version: Option<u32>,
+    ) -> Result<std::sync::Arc<dyn BatchBackend>, String> {
+        match self.resolve(persisted_id, persisted_version) {
+            ComputeBackendResolution::Installed(backend) => Ok(backend),
+            ComputeBackendResolution::Unavailable(identity) => Err(format!(
+                "persisted compute backend {}@{} is unavailable on this server",
+                identity.persisted_id,
+                identity
+                    .persisted_version
+                    .map_or_else(|| "unknown".into(), |version| version.to_string())
+            )),
+        }
+    }
+
+    pub fn for_handle(
+        &self,
+        handle: &BackendHandle,
+    ) -> Result<std::sync::Arc<dyn BatchBackend>, String> {
+        self.require(
+            handle.backend_id().as_str(),
+            Some(ComputeBackendIdentity::VERSION_1),
+        )
+    }
+
+    #[cfg(test)]
+    fn identities(&self) -> impl Iterator<Item = ComputeBackendIdentity> + '_ {
+        self.entries.iter().map(|(identity, _)| *identity)
     }
 }
 
@@ -89,7 +287,10 @@ pub struct BackendExit {
 }
 
 pub trait BatchBackend: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn identity(&self) -> ComputeBackendIdentity;
+    fn id(&self) -> &'static str {
+        self.identity().id.as_str()
+    }
     fn validate(&self, manifest: &JobManifest) -> Result<(), String>;
     fn artifact(&self) -> Result<JobArtifact, String>;
     fn submit(&self, launch: BackendLaunch) -> Result<LaunchedJob, String>;
@@ -97,6 +298,12 @@ pub trait BatchBackend: Send + Sync {
     fn cancel(&self, handle: &BackendHandle) -> Result<(), String>;
     fn pause(&self, handle: &BackendHandle) -> Result<(), String>;
     fn resume(&self, handle: &BackendHandle) -> Result<(), String>;
+
+    fn uses_local_admission(&self) -> bool {
+        false
+    }
+
+    fn running_message(&self) -> &'static str;
 
     fn reconcile(&self, handle: &BackendHandle) -> Result<BackendState, String> {
         self.poll(handle)
@@ -113,9 +320,18 @@ impl LocalProcessBackend {
     }
 }
 
+#[cfg(feature = "backend-local")]
 impl BatchBackend for LocalProcessBackend {
-    fn id(&self) -> &'static str {
-        "localProcess"
+    fn identity(&self) -> ComputeBackendIdentity {
+        ComputeBackendIdentity::new(ComputeBackendId::LOCAL_PROCESS)
+    }
+
+    fn uses_local_admission(&self) -> bool {
+        true
+    }
+
+    fn running_message(&self) -> &'static str {
+        "Local process is running"
     }
 
     fn validate(&self, manifest: &JobManifest) -> Result<(), String> {
@@ -320,9 +536,14 @@ impl SlurmBackend {
     }
 }
 
+#[cfg(feature = "backend-slurm")]
 impl BatchBackend for SlurmBackend {
-    fn id(&self) -> &'static str {
-        "slurm"
+    fn identity(&self) -> ComputeBackendIdentity {
+        ComputeBackendIdentity::new(ComputeBackendId::SLURM)
+    }
+
+    fn running_message(&self) -> &'static str {
+        "SLURM job is queued or running"
     }
 
     fn validate(&self, manifest: &JobManifest) -> Result<(), String> {
@@ -728,6 +949,65 @@ mod tests {
     }
 
     #[test]
+    fn compute_registry_rejects_duplicate_ids_and_missing_advertised_dispatch() {
+        let first: std::sync::Arc<dyn BatchBackend> =
+            std::sync::Arc::new(LocalProcessBackend::new(PathBuf::from("runner-a")));
+        let duplicate: std::sync::Arc<dyn BatchBackend> =
+            std::sync::Arc::new(LocalProcessBackend::new(PathBuf::from("runner-b")));
+        let error = match ComputeBackendRegistry::new(
+            vec![first, duplicate],
+            ComputeBackendId::LOCAL_PROCESS,
+        ) {
+            Ok(_) => panic!("duplicate backend IDs were accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("duplicate compute backend ID/version"));
+
+        let local: std::sync::Arc<dyn BatchBackend> =
+            std::sync::Arc::new(LocalProcessBackend::new(PathBuf::from("runner")));
+        let error = match ComputeBackendRegistry::new(vec![local], ComputeBackendId::SLURM) {
+            Ok(_) => panic!("advertised backend without dispatch was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("has no dispatch registration"));
+    }
+
+    #[test]
+    fn compute_registry_preserves_unavailable_persisted_backend_identity() {
+        let local: std::sync::Arc<dyn BatchBackend> =
+            std::sync::Arc::new(LocalProcessBackend::new(PathBuf::from("runner")));
+        let registry =
+            ComputeBackendRegistry::new(vec![local], ComputeBackendId::LOCAL_PROCESS).unwrap();
+        assert_eq!(registry.identities().count(), 1);
+        assert!(matches!(
+            registry.resolve("localProcess", None),
+            ComputeBackendResolution::Installed(_)
+        ));
+        match registry.resolve("localProcess", Some(99)) {
+            ComputeBackendResolution::Unavailable(identity) => {
+                assert_eq!(identity.persisted_id, "localProcess");
+                assert_eq!(identity.persisted_version, Some(99));
+            }
+            ComputeBackendResolution::Installed(_) => {
+                panic!("mismatched persisted backend version was guessed")
+            }
+        }
+
+        assert!(matches!(
+            registry.resolve_execution(
+                ComputeBackendId::EMBEDDED_LOCAL.as_str(),
+                Some(ComputeBackendIdentity::VERSION_1),
+            ),
+            Ok(JobExecutionBackend::Embedded(identity))
+                if identity.id == ComputeBackendId::EMBEDDED_LOCAL
+        ));
+        match registry.resolve_execution(ComputeBackendId::EMBEDDED_LOCAL.as_str(), Some(99)) {
+            Err(error) => assert!(error.contains("unavailable")),
+            Ok(_) => panic!("mismatched embedded backend version was guessed"),
+        }
+    }
+
+    #[test]
     fn local_process_group_can_pause_resume_and_cancel_while_paused() {
         let mut command = std::process::Command::new("sleep");
         command.arg("30").process_group(0);
@@ -815,6 +1095,7 @@ mod tests {
             submitted_at_ms: 1,
             submitter: "test".into(),
             backend: "slurm".into(),
+            backend_version: Some(ComputeBackendIdentity::VERSION_1),
             payload_schema: "rozt.inspect/v1".into(),
             payload_version: 1,
             payload: serde_json::json!({}),

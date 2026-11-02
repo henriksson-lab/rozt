@@ -1,0 +1,1354 @@
+//! Composition service owner.
+
+use super::{dataset_tab_session, JobStore};
+use crate::app::services::http_client::*;
+use crate::app::{
+    api, api_origin, css_display_size, drag_orientation, fit_size_to_aspect,
+    nearest_interaction_scale_bucket, normalized_focus_xyz, physical_size, roll_orientation,
+    rotate_xyz, save_open_datasets, scaled_preview_size, spawn_local, update_workspace_url,
+    AnalysisDomainStore, AnnotationDomainStore, AuthSession, BinaryRenderVolume,
+    BinaryRetireVolumeScene, BinarySetVolumeScene, BuildPyramidJob, CatalogStore, CatalogViewStore,
+    ChannelEdit, ChannelStateInput, DatasetCommand, DatasetResourcePool, DatasetRuntimeCommand,
+    DatasetWorkspace, FeatureCommand, FeatureDomainCommand, FeatureDomainStore, FeatureEffects,
+    FrameSocketBinaryCommand, ImageInstanceAddRequest, ImageInstanceOrderEdit, JobLifecycleState,
+    JobOutputTarget, MeasurementCommand, MeasurementDomainStore, PanePreset, PendingImageView,
+    PlacementDomainStore, PlateDomainStore, PresentationCommand, PresentationDomainStore,
+    PyramidJobView, RenderCommand, RenderStore, Renderer, RouteCommand, RouteStore, SceneMutation,
+    SegmentationCommand, SegmentationDomainStore, SeriesMode, TimeSelectionPolicy, ViewMode,
+    VolumeChannelMode, VolumeInteractionProfile, VolumeRequestStart, VolumeScene, VoxelFocus,
+    VoxelIndex, WorkspacePage, WorkspaceRoute, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+};
+use leptos::prelude::*;
+
+/// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
+#[derive(Clone, Copy)]
+pub struct Session {
+    /// Active-tab scientific state is owned by domain stores. Components address these owners
+    /// directly; the composition root does not mirror their projections as compatibility fields.
+    pub(in crate::app) analysis: AnalysisDomainStore,
+    pub origin: RwSignal<String>,
+    pub origin_entry: RwSignal<String>,
+    /// Legacy route locators offered to job forms. They are never used as catalogue identity.
+    pub dataset_locators: RwSignal<Vec<String>>,
+    /// Authoritative catalog ownership and tree expansion state. DOM components consume pure
+    /// projections rather than independently rebuilding directory and overlay relationships.
+    pub catalog: RwSignal<CatalogStore>,
+    /// Catalog-page state survives route changes and consumes the same authoritative catalog.
+    pub(in crate::app) catalog_view: CatalogViewStore,
+    /// Current route locator, retained for URLs and legacy endpoint paths only.
+    pub dataset: RwSignal<Option<String>>,
+    /// Stable catalogue identity for the current route and all open tabs.
+    pub dataset_key: RwSignal<Option<crate::catalog::CatalogDatasetKey>>,
+    pub open_datasets: RwSignal<Vec<crate::catalog::CatalogDatasetKey>>,
+    /// Live per-tab owners. The legacy snapshot store remains only while domain call sites are
+    /// migrated; new request scopes are always attached to these owners.
+    pub(in crate::app) tab_owners:
+        StoredValue<dataset_tab_session::DatasetTabRegistry, LocalStorage>,
+    pub(in crate::app) dataset_resources: StoredValue<DatasetResourcePool, LocalStorage>,
+    pub(in crate::app) route: RouteStore,
+    pub auth_session: RwSignal<Option<AuthSession>>,
+    pub auth_checked: RwSignal<bool>,
+    /// Identifies the currently authoritative connect attempt, including A -> B -> A races.
+    pub(in crate::app) connection_generation: StoredValue<u64>,
+    pub(in crate::app) auth_request_generation: StoredValue<u64>,
+    pub(in crate::app) catalog_refresh_generation: StoredValue<u64>,
+    pub(in crate::app) job_store: JobStore,
+    /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
+    /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
+    /// links always take precedence.
+    pub(in crate::app) next_pane_id: StoredValue<u8>,
+    pub(in crate::app) pending_image_view: StoredValue<Option<PendingImageView>>,
+
+    /// Plate workspace state and request identity share one lifecycle owner.
+    pub(in crate::app) plate: PlateDomainStore,
+    /// False until the first dataset response has selected its final 2D or 3D layout and the
+    /// browser has had a frame to apply it.
+    /// Explicit navigation lifecycle. Dataset metadata may provide a shape before any view has
+    /// chosen a focus, so shape availability cannot stand in for initialized navigation.
+    /// Bumped on window resize so pane geometry recomputes.
+    pub layout_tick: RwSignal<u32>,
+    pub status: RwSignal<String>,
+    pub error: RwSignal<Option<String>>,
+    /// A sticky note in the status line (why the renderer fell back), cleared on the next
+    /// renderer or view change.
+    pub notice: RwSignal<Option<String>>,
+    /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
+    /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
+    pub panel_open: RwSignal<bool>,
+    pub busy: RwSignal<bool>,
+}
+
+impl Session {
+    pub(in crate::app) fn annotation_store(self) -> AnnotationDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().annotations)
+    }
+
+    pub(in crate::app) fn workspace_store(self) -> DatasetWorkspace {
+        self.tab_owners
+            .with_value(|owners| owners.current().workspace)
+    }
+
+    pub(in crate::app) fn segmentation_store(self) -> SegmentationDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().segmentation)
+    }
+
+    pub(in crate::app) fn measurement_store(self) -> MeasurementDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().measurements)
+    }
+
+    pub(in crate::app) fn feature_store(self) -> FeatureDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().features)
+    }
+
+    pub(in crate::app) fn placement_store(self) -> PlacementDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().placement)
+    }
+
+    pub(in crate::app) fn presentation_store(self) -> PresentationDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().presentation)
+    }
+
+    pub(in crate::app) fn render_store(self) -> RenderStore {
+        self.tab_owners.with_value(|owners| owners.current().render)
+    }
+
+    pub(in crate::app) fn dataset_runtime(self) -> dataset_tab_session::DatasetRuntimeStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().runtime)
+    }
+
+    pub(in crate::app) fn accepts_connection(self, generation: u64, origin: &str) -> bool {
+        self.connection_generation.get_value() == generation
+            && self.origin.get_untracked() == origin
+    }
+
+    pub(in crate::app) fn confirm_discard_all_dirty(self, message: &str) -> bool {
+        !self
+            .tab_owners
+            .with_value(|owners| owners.any_dirty_annotations())
+            || window().confirm_with_message(message).unwrap_or(false)
+    }
+
+    /// Resolve the API origin from the entry box (or the page's own origin) and list datasets.
+    pub fn connect(self) {
+        let location = window().location();
+        let protocol = location.protocol().unwrap_or_default();
+        let page_origin = location.origin().unwrap_or_default();
+        let origin = match api_origin(&protocol, &page_origin, &self.origin_entry.get_untracked()) {
+            Ok(origin) => origin,
+            Err(message) => return self.fail(message.to_string()),
+        };
+        let previous_origin = self.origin.get_untracked();
+        let authority_changed = !previous_origin.is_empty() && previous_origin != origin;
+        if authority_changed {
+            if !self.confirm_discard_all_dirty(
+                "Unsaved annotations exist in one or more dataset tabs. Disconnect and discard them?",
+            ) {
+                return;
+            }
+            self.close_inner(true);
+            self.tab_owners.update_value(|owners| owners.clear());
+            self.pending_image_view.set_value(None);
+            self.open_datasets.set(Vec::new());
+            self.render_store().reset_authority();
+            self.auth_session.set(None);
+            self.segmentation_store()
+                .apply(SegmentationCommand::ModelsLoaded(Vec::new()));
+            self.segmentation_store()
+                .apply(SegmentationCommand::ModelSelected(None));
+        }
+        self.job_store.reset_authority(authority_changed);
+        let connection_generation = self
+            .connection_generation
+            .get_value()
+            .wrapping_add(1)
+            .max(1);
+        self.connection_generation.set_value(connection_generation);
+        // A reconnect is a new authority epoch even when its URL is unchanged.  Retire the old
+        // render client and revoke every dataset request before installing credentials for the
+        // replacement connection.
+        self.tab_owners
+            .with_value(|owners| owners.rotate_connection_epoch());
+        self.analysis.retire_requests();
+        self.origin.set(origin.clone());
+        self.error.set(None);
+        self.auth_checked.set(false);
+        self.status.set(format!("Connecting to {origin}…"));
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let auth_target = api::route_target::<
+                newvolim_api_contracts::endpoints::AuthSessionRoute,
+            >(&origin, &empty, &empty);
+            let auth_result = match auth_target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            let auth = match auth_result {
+                Ok(auth) if self.accepts_connection(connection_generation, &origin) => auth,
+                Ok(_) => return,
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
+                    self.auth_checked.set(true);
+                    return self.fail(message.to_string());
+                }
+                Err(_) => return,
+            };
+            api::install_view_scope(&auth.view_session);
+            api::install_render_client(auth.render_client);
+            self.tab_owners
+                .with_value(|owners| owners.install_render_client(auth.render_client));
+            self.auth_session.set(Some(auth.clone()));
+            self.auth_checked.set(true);
+            if auth.required && !auth.authenticated {
+                self.status.set("Login required".into());
+                return;
+            }
+            self.open_jobs_socket();
+            let models_result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyModelsList,
+                >(&origin, &empty, &empty)?;
+                get_route(&target).await
+            }
+            .await;
+            match models_result {
+                Ok(models) if self.accepts_connection(connection_generation, &origin) => {
+                    let selected = self
+                        .segmentation_store()
+                        .model_revision_id()
+                        .get_untracked();
+                    if !selected
+                        .as_ref()
+                        .is_some_and(|id| models.iter().any(|model| &model.revision_id == id))
+                    {
+                        // The server catalog is sorted for stable presentation, not by runtime
+                        // cost. In particular, Base+ sorts before Small and Tiny. Pick the
+                        // responsive interactive model deliberately instead of making catalog
+                        // ordering an accidental performance policy.
+                        let default = models
+                            .iter()
+                            .find(|model| model.model_id == "sam2.1-hiera-tiny")
+                            .or_else(|| models.first())
+                            .map(|model| model.revision_id.clone());
+                        self.segmentation_store()
+                            .apply(SegmentationCommand::ModelSelected(default));
+                    }
+                    self.segmentation_store()
+                        .apply(SegmentationCommand::ModelsLoaded(models));
+                }
+                Ok(_) => return,
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
+                    self.segmentation_store()
+                        .apply(SegmentationCommand::ModelsLoaded(Vec::new()));
+                    self.segmentation_store()
+                        .apply(SegmentationCommand::ModelSelected(None));
+                    self.fail(message.to_string());
+                    return;
+                }
+                Err(_) => return,
+            }
+            self.status.set(format!("Listing datasets at {origin}…"));
+            let datasets = match api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(
+                &origin, &empty, &empty,
+            ) {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            match datasets {
+                Ok(list) if self.accepts_connection(connection_generation, &origin) => {
+                    self.status
+                        .set(format!("{} datasets at {origin}", list.entries.len()));
+                    let wanted_route =
+                        WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
+                    self.route.restore(wanted_route.clone());
+                    self.apply_dataset_list(list);
+                    if let Some(token) = wanted_route.shared_view.clone() {
+                        self.status.set("Opening shared view…".into());
+                        let shared = match api::route_target::<
+                            newvolim_api_contracts::endpoints::LegacySharedViewsGet,
+                        >(
+                            &origin,
+                            &newvolim_api_contracts::endpoints::TokenPath {
+                                token: token.clone(),
+                            },
+                            &empty,
+                        ) {
+                            Ok(target) => get_route(&target).await,
+                            Err(error) => Err(error.into()),
+                        };
+                        match shared {
+                            Ok(shared)
+                                if self.accepts_connection(connection_generation, &origin) =>
+                            {
+                                let dataset_key = self.catalog.with_untracked(|catalog| {
+                                    catalog.key_for_route(&shared.dataset_id)
+                                });
+                                if let Some(dataset_key) = dataset_key {
+                                    self.presentation_store()
+                                        .apply(PresentationCommand::SharedViewStaged(Some(shared)));
+                                    self.open(dataset_key.route_token());
+                                } else {
+                                    self.fail(
+                                        "The shared view's dataset is not configured on this server",
+                                    );
+                                }
+                            }
+                            Ok(_) => return,
+                            Err(message)
+                                if self.accepts_connection(connection_generation, &origin) =>
+                            {
+                                self.fail(message.to_string())
+                            }
+                            Err(_) => return,
+                        }
+                    } else {
+                        let valid_route = if wanted_route.page == WorkspacePage::Dataset
+                            && !wanted_route.dataset.as_ref().is_some_and(|name| {
+                                self.catalog
+                                    .with_untracked(|catalog| catalog.key_for_route(name).is_some())
+                            }) {
+                            WorkspaceRoute::default()
+                        } else {
+                            wanted_route
+                        };
+                        self.restore_workspace_route(valid_route);
+                    }
+                }
+                Ok(_) => {}
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn rescan_datasets(self, full: bool) {
+        let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
+        let request_generation = self
+            .catalog_refresh_generation
+            .get_value()
+            .wrapping_add(1)
+            .max(1);
+        self.catalog_refresh_generation
+            .set_value(request_generation);
+        self.status.set(if full {
+            "Starting full catalog audit…".into()
+        } else {
+            "Starting incremental catalog scan…".into()
+        });
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let rescan = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetsRescan>(
+                &origin,
+                &empty,
+                &newvolim_api_contracts::endpoints::CatalogRescanQuery { full },
+            );
+            let result = match rescan {
+                Ok(target) => post_route(&target, &()).await,
+                Err(error) => Err(error.into()),
+            };
+            match result {
+                Ok(mut scan) => {
+                    while scan.running {
+                        if !self.accepts_connection(connection_generation, &origin)
+                            || self.catalog_refresh_generation.get_value() != request_generation
+                        {
+                            return;
+                        }
+                        self.status.set(format!("Catalog: {}…", scan.phase));
+                        gloo_timers::future::TimeoutFuture::new(250).await;
+                        let status = api::route_target::<
+                            newvolim_api_contracts::endpoints::LegacyDatasetsScanStatus,
+                        >(&origin, &empty, &empty);
+                        match match status {
+                            Ok(target) => get_route(&target).await,
+                            Err(error) => Err(error.into()),
+                        } {
+                            Ok(next)
+                                if self.accepts_connection(connection_generation, &origin)
+                                    && self.catalog_refresh_generation.get_value()
+                                        == request_generation =>
+                            {
+                                scan = next
+                            }
+                            Ok(_) | Err(_)
+                                if !self.accepts_connection(connection_generation, &origin)
+                                    || self.catalog_refresh_generation.get_value()
+                                        != request_generation =>
+                            {
+                                return;
+                            }
+                            Ok(_) => return,
+                            Err(message) => return self.fail(message.to_string()),
+                        }
+                    }
+                    if let Some(message) = scan.error {
+                        return self.fail(message.to_string());
+                    }
+                    let datasets = api::route_target::<
+                        newvolim_api_contracts::endpoints::ListDatasets,
+                    >(&origin, &empty, &empty);
+                    match match datasets {
+                        Ok(target) => get_route(&target).await,
+                        Err(error) => Err(error.into()),
+                    } {
+                        Ok(list)
+                            if self.accepts_connection(connection_generation, &origin)
+                                && self.catalog_refresh_generation.get_value()
+                                    == request_generation =>
+                        {
+                            let count = list.entries.len();
+                            self.apply_dataset_list(list);
+                            self.status.set(format!(
+                                "Found {count} datasets in {:.2} s · {} metadata reused · {} read",
+                                scan.elapsed_ms.unwrap_or(0) as f64 / 1000.0,
+                                scan.metadata_reused,
+                                scan.metadata_loaded,
+                            ));
+                        }
+                        Ok(_) | Err(_)
+                            if !self.accepts_connection(connection_generation, &origin)
+                                || self.catalog_refresh_generation.get_value()
+                                    != request_generation => {}
+                        Ok(_) => {}
+                        Err(message) => self.fail(message.to_string()),
+                    }
+                }
+                Err(message)
+                    if self.accepts_connection(connection_generation, &origin)
+                        && self.catalog_refresh_generation.get_value() == request_generation =>
+                {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn open(self, name: String) {
+        let resolved = self.catalog.with_untracked(|catalog| {
+            let key = catalog.key_for_route(&name)?;
+            let record = catalog.record(&key)?.clone();
+            let route_name = catalog.route_name(&key)?;
+            Some((key, record, route_name))
+        });
+        let Some((dataset_key, record, route_name)) = resolved else {
+            self.fail(format!(
+                "Cannot open {name}: its canonical catalog identity is unavailable or ambiguous"
+            ));
+            return;
+        };
+        let route_token = dataset_key.route_token();
+        if self.dataset_key.get_untracked().as_ref() == Some(&dataset_key) {
+            let remount = self.route.page.get_untracked() != WorkspacePage::Dataset;
+            self.route
+                .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
+            update_workspace_url(WorkspacePage::Dataset, Some(&route_token), None);
+            if remount {
+                // `<Show>` replaces the complete viewer subtree on workspace-page changes. Its
+                // new canvas has no pixels even though semantic presentation state survived.
+                self.render_store()
+                    .apply(RenderCommand::PresentedKeyChanged(None));
+                request_animation_frame(move || {
+                    self.repaint_cached_volume_frame();
+                    self.request_volume();
+                });
+            }
+            return;
+        }
+        if !self.close_preserving_tab() {
+            return;
+        }
+        self.open_datasets.update(|datasets| {
+            if !datasets.contains(&dataset_key) {
+                datasets.push(dataset_key.clone());
+            }
+        });
+        save_open_datasets(&self.open_datasets.get_untracked());
+        self.route
+            .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
+        let authority = crate::dataset_workspace::DatasetAuthority::from_record(
+            self.origin.get_untracked(),
+            &record,
+        );
+        if !self.activate_dataset_authority(authority) {
+            return;
+        }
+        self.dataset.set(Some(route_name.clone()));
+        self.dataset_key.set(Some(dataset_key));
+        let had_cached = self.workspace_store().voxel_shape.get_untracked().is_some();
+        update_workspace_url(WorkspacePage::Dataset, Some(&route_token), None);
+        self.bootstrap_active_dataset(route_name, had_cached);
+    }
+
+    /// Install one catalogue authority after enforcing the dirty-owner and transport invariants.
+    /// All open/refresh paths go through this method; the registry's lower-level primitives are
+    /// private so a caller cannot leave a half-initialized owner behind.
+    pub(in crate::app) fn activate_dataset_authority(
+        self,
+        authority: crate::dataset_workspace::DatasetAuthority,
+    ) -> bool {
+        let key = crate::catalog::CatalogDatasetKey {
+            source_id: authority.source_id.clone(),
+            dataset_id: authority.dataset_id.clone(),
+        };
+        let existing = self
+            .tab_owners
+            .with_value(|owners| owners.owner_for_catalog(&authority.origin, &key));
+        if existing.as_ref().is_some_and(|owner| {
+            owner.id.authority != authority && owner.has_dirty_annotations()
+        }) && !window()
+            .confirm_with_message(
+                "This dataset was republished. Discard its unsaved annotations and load the new publication?",
+            )
+            .unwrap_or(false)
+        {
+            if let Some(owner) = existing {
+                owner.block_for_publication_conflict();
+                if let Some(socket) = owner.render.socket() {
+                    let _ = socket.borrow().ws.close();
+                }
+                owner.render.apply(RenderCommand::SocketDetached);
+                owner.render.apply(RenderCommand::SocketSceneCleared);
+            }
+            self.status.set(
+                "Dataset was republished; cached state is read-only until you reload it".into(),
+            );
+            return false;
+        }
+        if existing
+            .as_ref()
+            .is_some_and(|owner| owner.id.authority != authority)
+        {
+            let render = existing.expect("checked above").render;
+            render.cancel_async_presentations();
+            if let Some(socket) = render.socket() {
+                let _ = socket.borrow().ws.close();
+            }
+            render.apply(RenderCommand::SocketDetached);
+            render.apply(RenderCommand::SocketSceneCleared);
+        }
+        self.tab_owners.update_value(|owners| {
+            owners.activate_authority(authority);
+        });
+        true
+    }
+
+    /// Complete bootstrap for a newly activated owner. Publication reconciliation and ordinary
+    /// tab opening deliberately share this exact sequence.
+    pub(in crate::app) fn bootstrap_active_dataset(self, route_name: String, had_cached: bool) {
+        // The first orthogonal response decides whether this dataset has a volume. Starting from
+        // Grid makes a later 3D dataset predictable without speculatively rendering one now.
+        if !had_cached {
+            self.presentation_store()
+                .apply(PresentationCommand::ViewSelected(ViewMode::Grid));
+            self.presentation_store()
+                .apply(PresentationCommand::PaneLayoutSelected(
+                    PanePreset::VolumeReview,
+                ));
+            self.presentation_store()
+                .apply(PresentationCommand::PreviousPaneRemembered(None));
+        }
+        self.error.set(None);
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(None));
+        self.status.set(format!("Opening {route_name}…"));
+        self.presentation_store()
+            .apply(PresentationCommand::DefaultViewPending(
+                !had_cached && self.presentation_store().pending_shared_view().is_none(),
+            ));
+        self.refresh_layers();
+        self.refresh_movies();
+        self.refresh_bookmarks();
+        self.refresh_sam_work_areas();
+        self.refresh_features();
+        self.refresh_annotations();
+        if !had_cached {
+            self.refresh_settings();
+        }
+        self.open_socket();
+        if had_cached {
+            self.status.set(format!(
+                "Restored cached view for {route_name}; refreshing metadata…"
+            ));
+        }
+        // The panes mount on the next frame; ask for the first frames at their real sizes. The
+        // first orthogonal reply brings the voxel shape and a centred crosshair.
+        request_animation_frame(move || {
+            if had_cached {
+                self.repaint_cached_volume_frame();
+                self.request_volume();
+            }
+        });
+    }
+
+    pub fn close(self) -> bool {
+        self.close_inner(false)
+    }
+
+    pub fn close_tab(self, key: crate::catalog::CatalogDatasetKey) {
+        let active = self.dataset_key.get_untracked().as_ref() == Some(&key);
+        if active && !self.close() {
+            return;
+        }
+        if !active {
+            let origin = self.origin.get_untracked();
+            let dirty = self.tab_owners.with_value(|owners| {
+                owners
+                    .owner_for_catalog(&origin, &key)
+                    .is_some_and(|owner| owner.has_dirty_annotations())
+            });
+            if dirty
+                && !window()
+                    .confirm_with_message("Unsaved annotations will be lost. Close this dataset?")
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            self.tab_owners
+                .update_value(|owners| owners.close_catalog(&origin, &key));
+        }
+        self.open_datasets
+            .update(|datasets| datasets.retain(|dataset| dataset != &key));
+        save_open_datasets(&self.open_datasets.get_untracked());
+        if active {
+            if let Some(next) = self.open_datasets.get_untracked().last().cloned() {
+                let route = self
+                    .catalog
+                    .with_untracked(|catalog| catalog.record(&next).map(|_| next.route_token()));
+                if let Some(route) = route {
+                    self.open(route);
+                }
+            } else {
+                self.route
+                    .apply(RouteCommand::PageOpened(WorkspacePage::Datasets));
+                update_workspace_url(WorkspacePage::Datasets, None, None);
+            }
+        }
+    }
+
+    /// Submit `dataset.build-pyramid` for `dataset` and follow it from the viewer.
+    pub fn build_pyramid_job(self, dataset: String) {
+        if !self.submit_typed_job::<BuildPyramidJob>(
+            dataset.clone(),
+            newvolim_protocol::BuildPyramidJobPayload::default(),
+            JobOutputTarget::default(),
+        ) {
+            return;
+        }
+        self.job_store.track_pyramid(PyramidJobView {
+            id: String::new(),
+            dataset: dataset.clone(),
+            state: JobLifecycleState::Accepted,
+            percent: None,
+            message: "Submitting…".into(),
+        });
+    }
+
+    /// Reopen the current dataset from scratch: layers, pyramid shapes, tiles and both views.
+    pub fn reload_dataset(self) {
+        let Some(name) = self.dataset.get_untracked() else {
+            return;
+        };
+        if self.close() {
+            self.open(name);
+        }
+    }
+
+    /// The see-through depth: shown at once, sent latest-only, then the volume follows.
+    pub fn set_depth_scale(self, scale: f32) {
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::DepthScaleChanged(scale));
+        self.queue_settings();
+    }
+
+    pub fn set_timepoint(self, timepoint: u32) {
+        let timepoint = timepoint.min(
+            self.workspace_store()
+                .timepoint_count
+                .get_untracked()
+                .saturating_sub(1),
+        );
+        if timepoint == self.workspace_store().timepoint.get_untracked() {
+            return;
+        }
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::TimepointSelected(timepoint));
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::TilesInvalidated);
+        // Decoded chunks are immutable and keyed by source revision + timepoint. Retaining them
+        // is safe and makes returning to a timepoint or another tab immediate.
+        self.close_line_profile();
+        self.queue_settings();
+        self.reload_timed_objects();
+        self.on_tracking_timepoint();
+    }
+
+    pub fn set_time_selection_policy(self, policy: TimeSelectionPolicy) {
+        if policy
+            == self
+                .dataset_runtime()
+                .time_selection_policy()
+                .get_untracked()
+        {
+            return;
+        }
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::TimeSelectionPolicyChanged(policy));
+        self.queue_settings();
+    }
+
+    /// Apply a feature presentation transition and execute its coalescible render effects in one
+    /// place. UI controls must not reproduce this invalidation sequence themselves.
+    pub(in crate::app) fn dispatch_feature(self, command: FeatureCommand) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let measurement = self.measurement_store();
+        let effects = self
+            .feature_store()
+            .dispatch(&command)
+            .merge(measurement.dispatch(&command));
+        if !measurement.enqueue_effects(effects) {
+            return;
+        }
+        spawn_local(async move {
+            // One browser turn coalesces pointer/slider bursts. Render and persistence paths are
+            // themselves generation guarded, so only this latest joined state can be published.
+            gloo_timers::future::TimeoutFuture::new(0).await;
+            if self.accepts_workspace_metadata(&identity) {
+                self.execute_feature_effects(measurement.take_effects());
+            } else {
+                measurement.take_effects();
+            }
+        });
+    }
+
+    pub(in crate::app) fn execute_feature_effects(self, effects: FeatureEffects) {
+        if effects.label_presentation {
+            self.feature_store()
+                .dispatch_domain(FeatureDomainCommand::LabelPresentationChanged);
+        }
+        if effects.object_presentation {
+            self.measurement_store()
+                .apply(MeasurementCommand::ObjectPresentationChanged);
+        }
+        if effects.content_invalidation {
+            self.feature_store()
+                .dispatch_domain(FeatureDomainCommand::LabelPixelsChanged);
+        }
+        if effects.plane_redraw {
+            self.measurement_store()
+                .apply(MeasurementCommand::FeatureGenerationChanged);
+        }
+        if effects.marker_refresh {
+            self.measurement_store()
+                .apply(MeasurementCommand::ObjectMarkerCacheUpdated(None));
+        }
+        if effects.tracking_objects_reveal {
+            self.reveal_tracking_objects();
+        }
+        if effects.tracking_isolation_sync {
+            self.sync_tracking_isolation();
+        }
+        if effects.tracking_highlight {
+            self.highlight_track_label();
+        }
+        if effects.trail_reload {
+            self.reload_trails();
+        }
+        if effects.series_reload {
+            self.load_series();
+        }
+        if effects.lineage_series_reload
+            && self.feature_store().series().get_untracked().mode == SeriesMode::Lineage
+        {
+            self.load_series();
+        }
+        if effects.volume_rebuild {
+            self.request_volume();
+        }
+        if effects.persistence {
+            // queue_settings is generation based: rapid slider input persists only the newest
+            // joined presentation instead of spawning one write per DOM event.
+            self.queue_settings();
+        }
+    }
+
+    pub fn request_volume(self) {
+        if !self.tab_owners.with_value(|owners| {
+            owners
+                .active()
+                .is_some_and(|owner| owner.authority_current())
+        }) {
+            return;
+        }
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        if !self
+            .presentation_store()
+            .view_mode()
+            .get_untracked()
+            .shows_volume()
+        {
+            return;
+        }
+        // The server's storage assessment already says no route can draw this; trying the
+        // browser, then each server route, only takes minutes to fail.
+        let unrenderable = self
+            .presentation_store()
+            .image_volume_visible()
+            .get_untracked()
+            .then(|| {
+                self.workspace_store()
+                    .layers
+                    .get_untracked()
+                    .iter()
+                    .filter(|layer| layer.visible)
+                    .find_map(|layer| layer.storage.as_ref()?.three_d_error.clone())
+            })
+            .flatten();
+        if self.dataset_runtime().volume_unrenderable().get_untracked() != unrenderable {
+            self.dataset_runtime()
+                .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(
+                    unrenderable.clone(),
+                ));
+        }
+        if unrenderable.is_some() {
+            return;
+        }
+        if self.presentation_store().renderer().get_untracked() == Renderer::Browser {
+            return self.render_in_browser(dataset);
+        }
+        let interactive = self.render_store().volume_preview();
+        let in_flight_interactive = self
+            .render_store()
+            .volume_request_start()
+            .filter(|request| self.active_volume_request_id() == Some(request.request_id))
+            .is_some_and(|request| request.interactive);
+        if self.active_volume_request_id().is_some()
+            && !self.volume_lifecycle_refining()
+            && !interactive
+            && !in_flight_interactive
+        {
+            self.render_store().apply(RenderCommand::VolumeInvalidated);
+            return;
+        }
+        let profile_key = self.volume_interaction_profile_key();
+        let profile = self
+            .render_store()
+            .volume_interaction_profiles()
+            .get(&profile_key)
+            .copied()
+            .unwrap_or(VolumeInteractionProfile {
+                scale: INTERACTION_SCALE_RANGE.0,
+                telemetry: None,
+                settled_ms: None,
+            });
+        let interactive_scale = if interactive {
+            nearest_interaction_scale_bucket(profile.scale)
+        } else {
+            1.0
+        };
+        self.render_store()
+            .apply(RenderCommand::InteractionProfileSelected {
+                scale: interactive_scale,
+                telemetry: profile.telemetry,
+            });
+        let (width, height) = self
+            .render_store()
+            .volume_pane()
+            .get_untracked()
+            .map(|pane| {
+                // A server image is displayed by CSS and gains no additional information from
+                // device-pixel oversampling. On a 2× display the old policy rendered, encoded,
+                // transferred and decoded four times as many pixels. Browser WebGPU still needs
+                // the physical backing-store extent.
+                let size = match self.presentation_store().renderer().get_untracked() {
+                    Renderer::Server => css_display_size(&pane),
+                    Renderer::Browser => physical_size(&pane),
+                };
+                let size =
+                    self.presentation_store()
+                        .movie()
+                        .get_untracked()
+                        .map_or(size, |movie| {
+                            fit_size_to_aspect(
+                                size,
+                                movie.default_render.width,
+                                movie.default_render.height,
+                            )
+                        });
+                if interactive {
+                    scaled_preview_size(size, interactive_scale)
+                } else {
+                    size
+                }
+            })
+            .unwrap_or((256, 256));
+        let camera = self.presentation_store().camera().get_untracked();
+        let focus_xyz = self
+            .workspace_store()
+            .voxel_shape
+            .get_untracked()
+            .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
+        let request_id = self.next_request_id();
+        let presentation_key = self.frame_presentation_key();
+        let preview_already_presented = self
+            .render_store()
+            .volume_presented_key()
+            .get_untracked()
+            .as_ref()
+            == Some(&presentation_key);
+        let started_ms = js_sys::Date::now();
+        let input_started_ms = self
+            .render_store()
+            .volume_input_started_ms()
+            .unwrap_or(started_ms);
+        if !interactive {
+            self.render_store()
+                .apply(RenderCommand::SettledInputStarted);
+        }
+        let lifecycle_token = self
+            .render_store()
+            .request_volume(presentation_key.clone(), "server");
+        let owner_token = self
+            .tab_owners
+            .with_value(|owners| owners.active().map(|owner| owner.request_token()))
+            .expect("volume requests require an active dataset tab");
+        self.render_store()
+            .apply(RenderCommand::RequestTrackingStarted(VolumeRequestStart {
+                request_id,
+                lifecycle_token,
+                owner_token,
+                presentation_key: presentation_key.clone(),
+                input_started_ms,
+                started_ms,
+                interactive,
+                scale: if interactive { interactive_scale } else { 1.0 },
+                profile_key,
+            }));
+        self.render_store()
+            .apply(RenderCommand::VolumeSchedulingStarted);
+        self.update_busy();
+        let mut movie_scene = self.frame_volume_scene();
+        // Camera is carried by the fixed render message. Keeping it out of scene identity is what
+        // makes pointer motion a 88-byte binary request instead of a repeated scene document.
+        if let Some(scene) = &mut movie_scene {
+            scene.camera.orientation = [0.0, 0.0, 0.0, 1.0];
+            scene.camera.focus_xyz = [0.0; 3];
+            scene.camera.zoom = 1.0;
+        }
+        let sources = api::layer_source_authorities(
+            &self.workspace_store().layers.get_untracked(),
+            self.workspace_store().timepoint.get_untracked(),
+        )
+        .unwrap_or_default();
+        let scene = VolumeScene {
+            wire_version: newvolim_protocol::VOLUME_SCENE_VERSION,
+            sources,
+            object_overlays: self.object_overlay_requests(),
+            selected_label_overlays: self.selected_label_overlay_requests(),
+            instance_overlays: self.instance_overlay_requests(),
+            movie_scene,
+        };
+        let installed_scene = self.render_store().volume_wire_scene();
+        let scene_revision = match installed_scene.clone() {
+            Some((revision, installed)) if installed == scene => revision,
+            _ => {
+                let revision = self.render_store().allocate_scene_revision();
+                let message = BinarySetVolumeScene {
+                    scene_revision: revision,
+                    scene: scene.clone(),
+                };
+                match self.socket_send_binary(FrameSocketBinaryCommand::SetVolumeScene(message)) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.render_store().apply(RenderCommand::LifecycleFailed(
+                            lifecycle_token,
+                            presentation_key.clone(),
+                            error.clone(),
+                        ));
+                        self.render_store()
+                            .apply(RenderCommand::RequestTrackingFinished);
+                        self.update_busy();
+                        return self.fail(error.to_string());
+                    }
+                }
+                if let Some((previous, _)) = installed_scene {
+                    let _ = self.socket_send_binary(FrameSocketBinaryCommand::RetireVolumeScene(
+                        BinaryRetireVolumeScene {
+                            scene_revision: previous,
+                        },
+                    ));
+                }
+                self.render_store()
+                    .apply(RenderCommand::SocketSceneInstalled(revision, scene));
+                revision
+            }
+        };
+        let render_intent = if interactive {
+            newvolim_protocol::VolumeRenderIntent::Interactive
+        } else if preview_already_presented {
+            newvolim_protocol::VolumeRenderIntent::Final
+        } else {
+            newvolim_protocol::VolumeRenderIntent::Settled
+        };
+        let request = BinaryRenderVolume {
+            request_id,
+            view_generation: request_id,
+            scene_revision,
+            width,
+            height,
+            zoom: camera.zoom,
+            focus_xyz,
+            orientation: camera.orientation,
+            render_intent,
+            depth: false,
+            lossy_interactive: interactive
+                && self
+                    .presentation_store()
+                    .lossy_interactive_volume()
+                    .get_untracked(),
+        };
+        match self.socket_send_binary(FrameSocketBinaryCommand::RenderVolume(request)) {
+            Ok(()) => {}
+            Err(error) => {
+                self.render_store().apply(RenderCommand::LifecycleFailed(
+                    lifecycle_token,
+                    presentation_key.clone(),
+                    error.clone(),
+                ));
+                self.render_store()
+                    .apply(RenderCommand::RequestTrackingFinished);
+                self.update_busy();
+                self.fail(error.to_string());
+            }
+        }
+    }
+
+    /// Move the crosshair to a voxel (from the sliders or the orientation box): the focus goes
+    /// to that voxel's centre.
+    pub fn move_crosshair(self, next: [u32; 3]) {
+        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
+            return;
+        };
+        let clamped = VoxelIndex::clamped(next, shape);
+        let next_focus = clamped.center().into_array();
+        let clamped = clamped.into_array();
+        let moved = self.workspace_store().focus.get_untracked() != next_focus;
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::FocusMoved(next_focus));
+        if clamped != self.workspace_store().crosshair.get_untracked() {
+            self.workspace_store()
+                .commands()
+                .dispatch(DatasetCommand::CrosshairMoved(clamped));
+            self.show_cached_sam_propagation_slice(clamped[2]);
+            if !self.uses_plane_tile_cache() {}
+        }
+        if moved
+            && self
+                .presentation_store()
+                .view_mode()
+                .get_untracked()
+                .shows_volume()
+        {
+            self.request_interactive_volume();
+        }
+    }
+
+    /// Move the focus continuously (a pan): the crosshair follows as its floor, and the slices
+    /// are re-cut only when that integer changes.
+    pub fn set_focus(self, next: [f64; 3]) {
+        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
+            return;
+        };
+        let clamped = VoxelFocus::clamped(next, shape);
+        let crosshair = clamped.containing_voxel(shape).into_array();
+        let clamped = clamped.into_array();
+        let moved = self.workspace_store().focus.get_untracked() != clamped;
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::FocusMoved(clamped));
+        if crosshair != self.workspace_store().crosshair.get_untracked() {
+            self.workspace_store()
+                .commands()
+                .dispatch(DatasetCommand::CrosshairMoved(crosshair));
+            self.show_cached_sam_propagation_slice(crosshair[2]);
+            if !self.uses_plane_tile_cache() {}
+        }
+        if moved
+            && self
+                .presentation_store()
+                .view_mode()
+                .get_untracked()
+                .shows_volume()
+        {
+            self.request_interactive_volume();
+        }
+    }
+
+    pub fn set_volume_center_locked(self, locked: bool) {
+        if locked
+            == self
+                .presentation_store()
+                .volume_center_locked()
+                .get_untracked()
+        {
+            return;
+        }
+        // Seed the independent target from the point that is currently on screen. Re-enabling
+        // the lock deliberately snaps the volume back to the linked slice crosshair.
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeFocusChanged(
+                self.effective_volume_focus(),
+            ));
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeCenterLockChanged(locked));
+        self.request_interactive_volume();
+    }
+
+    /// Pan the volume target in the camera's screen plane. The target is stored in voxel XYZ,
+    /// while the camera basis is physical XYZ, so anisotropic datasets are converted through
+    /// their physical extents before the new target is clamped to the image.
+    pub fn pan_volume_by(self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
+            return;
+        };
+        let (width, height) = self
+            .render_store()
+            .volume_pane()
+            .get_untracked()
+            .map(|pane| physical_size(&pane))
+            .unwrap_or((256, 256));
+        let short_side = width.min(height).max(1) as f64;
+        let camera = self.presentation_store().camera().get_untracked();
+        let right = rotate_xyz(camera.orientation, [1.0, 0.0, 0.0]);
+        let up = rotate_xyz(camera.orientation, [0.0, 1.0, 0.0]);
+        let spacing = self.workspace_store().voxel_spacing.get_untracked();
+        let physical_extent: [f64; 3] =
+            std::array::from_fn(|axis| f64::from(shape[axis].max(1)) * spacing[axis].max(1e-12));
+        let longest_extent = physical_extent.iter().copied().fold(0.0_f64, f64::max);
+        let world_per_pixel = f64::from(camera.zoom) * longest_extent / short_side;
+        let current = self.effective_volume_focus();
+        let next = std::array::from_fn(|axis| {
+            // Both components use grab-and-drag semantics: moving the pointer right/down moves
+            // the rendered volume right/down. Browser Y grows downward, whereas the camera's
+            // local up vector grows toward the top of the pane.
+            let physical_delta = (-f64::from(dx) * f64::from(right[axis])
+                - f64::from(dy) * f64::from(up[axis]))
+                * world_per_pixel;
+            (current[axis] + physical_delta / spacing[axis].max(1e-12))
+                .clamp(0.0, f64::from(shape[axis].max(1)))
+        });
+        if next == current {
+            return;
+        }
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeFocusChanged(next));
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeCenterLockChanged(false));
+        self.request_interactive_volume();
+    }
+
+    pub fn orbit_by(self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut camera = self.presentation_store().camera().get_untracked();
+        camera.orientation = drag_orientation(camera.orientation, dx, dy);
+        self.presentation_store()
+            .apply(PresentationCommand::CameraChanged(camera));
+        self.request_interactive_volume();
+    }
+
+    pub fn set_camera_roll(self, degrees: f32) {
+        if !degrees.is_finite() {
+            return;
+        }
+        let degrees = degrees.clamp(-180.0, 180.0);
+        let mut camera = self.presentation_store().camera().get_untracked();
+        let delta = (degrees - camera.roll_degrees).to_radians();
+        camera.orientation = roll_orientation(camera.orientation, delta);
+        camera.roll_degrees = degrees;
+        self.presentation_store()
+            .apply(PresentationCommand::CameraChanged(camera));
+        self.request_interactive_volume();
+    }
+
+    pub fn zoom_by(self, factor: f32) {
+        let mut camera = self.presentation_store().camera().get_untracked();
+        camera.zoom = (camera.zoom * factor).max(MIN_VOLUME_ZOOM);
+        self.presentation_store()
+            .apply(PresentationCommand::CameraChanged(camera));
+        self.request_interactive_volume();
+    }
+
+    pub fn set_renderer(self, renderer: Renderer) {
+        self.notice.set(None);
+        if self.presentation_store().renderer().get_untracked() != renderer {
+            self.presentation_store()
+                .apply(PresentationCommand::RendererSelected(renderer));
+            self.request_volume();
+        }
+    }
+
+    pub fn set_view_mode(self, mode: ViewMode) {
+        self.notice.set(None);
+        self.presentation_store()
+            .apply(PresentationCommand::ViewSelected(mode));
+        if self
+            .measurement_store()
+            .gate_editor()
+            .get_untracked()
+            .is_none()
+            && self.presentation_store().pane_preset().get_untracked() != PanePreset::TwoDProfile
+        {
+            if matches!(mode, ViewMode::Grid | ViewMode::Volume) {
+                self.presentation_store()
+                    .apply(PresentationCommand::PaneLayoutSelected(
+                        PanePreset::VolumeReview,
+                    ));
+            } else if mode == ViewMode::Xy
+                && self
+                    .workspace_store()
+                    .voxel_shape
+                    .get_untracked()
+                    .is_some_and(|shape| shape[2] == 1)
+            {
+                self.presentation_store()
+                    .apply(PresentationCommand::PaneLayoutSelected(
+                        PanePreset::TwoDReview,
+                    ));
+            }
+        }
+        // The mode's classes and hidden panes must reach browser layout before anything reads
+        // clientWidth/clientHeight for the replacement geometry.
+        request_animation_frame(move || {
+            self.layout_tick.update(|tick| *tick += 1);
+            self.request_volume();
+        });
+    }
+
+    /// One channel edit: shown at once, sent latest-only, then both frames follow.
+    pub fn set_channel(self, layer_id: u64, channel: usize, state: ChannelStateInput) {
+        if self
+            .workspace_store()
+            .channel_changed(layer_id, channel, state.clone())
+        {
+            self.render_store()
+                .apply(RenderCommand::ChannelTilesInvalidated);
+        }
+        let edit = ChannelEdit {
+            layer_id,
+            channel,
+            state,
+        };
+        self.queue_scene_mutation(SceneMutation::Channel(edit));
+    }
+
+    /// Show or hide one image layer. With every image layer hidden, 3D shows the detection
+    /// markers and annotations on an empty frame and 2D shows overlays on the background.
+    pub fn set_layer_visible(self, layer_id: u64, visible: bool) {
+        self.workspace_store()
+            .layer_visibility_changed(layer_id, visible);
+        self.render_store()
+            .apply(RenderCommand::ChannelTilesInvalidated);
+        self.queue_scene_mutation(SceneMutation::Visibility {
+            layer: layer_id,
+            visible,
+        });
+    }
+
+    pub fn set_slice_window(self, layer_id: u64, channel: usize, window: [f64; 2]) {
+        if !window.iter().all(|value| value.is_finite()) || window[0] >= window[1] {
+            return;
+        }
+        self.workspace_store()
+            .slice_window_changed((layer_id, channel), window);
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::TilesInvalidated);
+        self.queue_sam_work_area_save();
+        // The same transfer function drives slices and volumes. Persist it through the normal
+        // channel edit path so the server renderer and browser scene planner see the same LUT.
+        let state = self.workspace_store().layers.with_untracked(|layers| {
+            layers
+                .iter()
+                .find(|layer| layer.layer_id == layer_id)
+                .and_then(|layer| {
+                    layer
+                        .channels
+                        .iter()
+                        .find(|candidate| candidate.source_index == channel)
+                })
+                .map(|current| {
+                    let mut state = current.to_input();
+                    [state.window_start, state.window_end] = window;
+                    state
+                })
+        });
+        if let Some(state) = state {
+            self.set_channel(layer_id, channel, state);
+        }
+    }
+
+    pub(in crate::app) fn set_volume_channel_mode(
+        self,
+        layer_id: u64,
+        channel: usize,
+        mode: VolumeChannelMode,
+        default_isovalue: f32,
+    ) {
+        self.workspace_store().volume_channel_mode_changed(
+            (layer_id, channel),
+            mode,
+            default_isovalue,
+        );
+        self.request_volume();
+    }
+
+    pub fn set_volume_channel_isovalue(self, layer_id: u64, channel: usize, value: f32) {
+        if value.is_finite() {
+            self.workspace_store()
+                .volume_isosurface_changed((layer_id, channel), value);
+            self.request_volume();
+        }
+    }
+
+    pub fn add_layer(self, layer_dataset: String) {
+        let instance_id = format!(
+            "image-{:.0}-{}",
+            js_sys::Date::now(),
+            self.workspace_store().layers.get_untracked().len()
+        );
+        self.status.set(format!("Adding layer {layer_dataset}…"));
+        self.queue_scene_mutation(SceneMutation::Add(ImageInstanceAddRequest {
+            dataset_id: layer_dataset,
+            instance_id,
+        }));
+    }
+
+    pub fn remove_image_layer(self, layer_id: u64) {
+        self.queue_scene_mutation(SceneMutation::Remove { layer: layer_id });
+    }
+
+    pub fn move_image_layer(self, layer_id: u64, direction: i8) {
+        self.queue_scene_mutation(SceneMutation::Order {
+            layer: layer_id,
+            edit: ImageInstanceOrderEdit { direction },
+        });
+    }
+}

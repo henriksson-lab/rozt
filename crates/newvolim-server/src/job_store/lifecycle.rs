@@ -77,6 +77,7 @@ pub(super) fn recovery_manifest_from_summary(summary: &JobSummary) -> JobManifes
         submitted_at_ms: summary.submitted_at_ms,
         submitter: summary.submitter.clone(),
         backend: summary.backend.clone(),
+        backend_version: None,
         payload_schema: "corrupt-recovery".into(),
         payload_version: 0,
         payload: Value::Null,
