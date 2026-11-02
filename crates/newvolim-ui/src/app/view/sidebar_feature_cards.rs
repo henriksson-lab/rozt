@@ -173,7 +173,7 @@ pub(super) fn SamObjectControls() -> impl IntoView {
                             session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::PreviewChanged(None));
                             session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionsLoaded(Vec::new()));
                             session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
-                            session.queue_sam_work_area_save();
+                            session.sam_actions().queue_sam_work_area_save();
                             session.dispatch_ui(crate::session_shell::SessionShellCommand::StatusChanged("Segmentation model changed; run Preview again".into()));
                         }>
                         <Show when=move || !session.resources.segmentation().models().get().is_empty()
@@ -199,7 +199,7 @@ pub(super) fn SamObjectControls() -> impl IntoView {
                             view! {
                                 <button class="sam-type-row" class:active=move || session.resources.segmentation().active_class_id().get() == class_id
                                     title="Select this annotation type"
-                                    on:click=move |_| session.set_sam_annotation_type(class_id)>
+                                    on:click=move |_| session.sam_actions().set_sam_annotation_type(class_id)>
                                     <span class="sam-type-color" style:background-color=format!("rgba({},{},{},{})", color[0], color[1], color[2], f64::from(color[3])/255.0)></span>
                                     <span>{class.name}</span>
                                 </button>
@@ -207,12 +207,12 @@ pub(super) fn SamObjectControls() -> impl IntoView {
                         }).collect_view()}
                 </div>
                 <div class="row">
-                    <button class="plain-button" on:click=move |_| session.new_sam_annotation_type()>"New type…"</button>
-                    <button class="plain-button" on:click=move |_| session.rename_sam_annotation_type()>"Rename…"</button>
+                    <button class="plain-button" on:click=move |_| session.sam_actions().new_sam_annotation_type()>"New type…"</button>
+                    <button class="plain-button" on:click=move |_| session.sam_actions().rename_sam_annotation_type()>"Rename…"</button>
                     <button class="plain-button"
                         disabled=move || !session.resources.segmentation().work_areas().get().iter().any(|area| !area.published_results.is_empty())
                         title="Copy the saved labels, prompts, image settings, and type names into an immutable training set"
-                        on:click=move |_| session.create_sam_training_snapshot()>"Create training set…"</button>
+                        on:click=move |_| session.sam_actions().create_sam_training_snapshot()>"Create training set…"</button>
                 </div>
             </div>
             <Show when=move || !session.resources.segmentation().work_areas().get().is_empty()
@@ -235,9 +235,9 @@ pub(super) fn SamObjectControls() -> impl IntoView {
                             header=Box::new(move || view! {
                                 <button class="card-title sam-area-title" class:active=active
                                     title="Make this the active SAM work area"
-                                    on:click=move |_| session.select_sam_work_area(Some(select_id.clone()))>{area.name.clone()}</button>
+                                    on:click=move |_| session.sam_actions().select_sam_work_area(Some(select_id.clone()))>{area.name.clone()}</button>
                                 <span class="layer-meta">{format!("{result_count} saved labels")}</span>
-                                <CardMenu on_delete=Callback::new(move |_| session.delete_sam_work_area_by_id(delete_id.clone()))/>
+                                <CardMenu on_delete=Callback::new(move |_| session.sam_actions().delete_sam_work_area_by_id(delete_id.clone()))/>
                             }.into_any())>
                                 <div class="feature-inspection">{format!("{} · slice {} · {}×{} px", area.plane.label(), area.z, area.bounds[2]-area.bounds[0], area.bounds[3]-area.bounds[1])}</div>
                                 <Show when=move || result_count == 0>

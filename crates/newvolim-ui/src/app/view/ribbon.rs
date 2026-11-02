@@ -440,7 +440,7 @@ fn SamTab() -> impl IntoView {
                 <select class="sam-type-select" aria-label="Current SAM annotation type" title="Type assigned when the displayed label is saved"
                     on:change=move |ev| {
                         if let Ok(class_id) = event_target_value(&ev).parse::<u32>() {
-                            session.set_sam_annotation_type(class_id);
+                            session.sam_actions().set_sam_annotation_type(class_id);
                         }
                     }>
                     {move || session.resources.segmentation().label_schema().get().classes.into_iter()
@@ -475,9 +475,9 @@ fn SamTab() -> impl IntoView {
                 </label>
             </RibbonGroup>
             <RibbonGroup label="Prompt history">
-                <button class="tool-button" title="Undo SAM prompt" on:click=move |_| session.undo_sam_prompt()>"↶"</button>
-                <button class="tool-button" title="Redo SAM prompt" on:click=move |_| session.redo_sam_prompt()>"↷"</button>
-                <button class="tool-button" title="Clear SAM prompts" on:click=move |_| session.clear_sam_prompts()>"Clear"</button>
+                <button class="tool-button" title="Undo SAM prompt" on:click=move |_| session.sam_actions().undo_sam_prompt()>"↶"</button>
+                <button class="tool-button" title="Redo SAM prompt" on:click=move |_| session.sam_actions().redo_sam_prompt()>"↷"</button>
+                <button class="tool-button" title="Clear SAM prompts" on:click=move |_| session.sam_actions().clear_sam_prompts()>"Clear"</button>
             </RibbonGroup>
             <RibbonGroup label="Edit label">
                 {[AnnotationTool::SamCorrectionPick, AnnotationTool::SamCorrectionAdd, AnnotationTool::SamCorrectionRemove]
@@ -500,7 +500,7 @@ fn SamTab() -> impl IntoView {
             <RibbonGroup label="Preview · Save label">
                 <button class="tool-button primary" disabled=move || session.resources.segmentation().inference().get()
                     || session.resources.segmentation().work_area().get().is_none() || !can_preview()
-                    title="Run SAM for the current prompts" on:click=move |_| session.request_sam_preview()>"Preview"</button>
+                    title="Run SAM for the current prompts" on:click=move |_| session.sam_actions().request_sam_preview()>"Preview"</button>
                 <Show when=move || session.resources.segmentation().inference().get()><span class="busy">"●"</span></Show>
                 <Show when=move || !can_preview()>
                     <span class="ribbon-note">"Place a positive point, box, or label first"</span>
@@ -563,7 +563,7 @@ fn SamTab() -> impl IntoView {
                     </Show>
                     <button class="tool-button primary" disabled=move || session.resources.segmentation().inference().get() || session.resources.segmentation().result_name().get().trim().is_empty()
                         title="Write the displayed label to the chosen label layer"
-                        on:click=move |_| session.accept_sam_preview()>{move || match session.resources.segmentation().accept_mode().get() {
+                        on:click=move |_| session.sam_actions().accept_sam_preview()>{move || match session.resources.segmentation().accept_mode().get() {
                             SamAcceptMode::NewResult => "Save new label",
                             SamAcceptMode::Add => "Add label",
                             SamAcceptMode::Replace => "Replace label",
@@ -593,7 +593,7 @@ fn SamTab() -> impl IntoView {
                 </select>
                 <button class="tool-button primary" disabled=move || { session.resources.segmentation().inference().get() || session.resources.segmentation().z_start().get() > session.resources.segmentation().z_end().get()
                         || session.resources.segmentation().work_area().get().is_some_and(|area| area.plane != OrthogonalPlane::Xy) }
-                    title="Propagate an XY label through the z stack" on:click=move |_| session.start_sam_propagation()>"Propagate z"</button>
+                    title="Propagate an XY label through the z stack" on:click=move |_| session.sam_actions().start_sam_propagation()>"Propagate z"</button>
                 <Show when=move || session.resources.segmentation().propagation().get().is_some_and(|status| status.state == SamPropagationState::Ready)>
                     <input class="sam-result-name" aria-label="Propagated SAM result name"
                         title="New 3D label result name" prop:value=move || session.resources.segmentation().result_name().get()
@@ -604,15 +604,15 @@ fn SamTab() -> impl IntoView {
                     </label>
                     <button class="tool-button" disabled=move || session.resources.segmentation().inference().get()
                         title="Correct the propagated object from prompts on this slice"
-                        on:click=move |_| session.correct_sam_propagation()>"Correct z"</button>
+                        on:click=move |_| session.sam_actions().correct_sam_propagation()>"Correct z"</button>
                     <button class="tool-button primary"
                         disabled=move || session.resources.segmentation().inference().get() || session.resources.segmentation().result_name().get().trim().is_empty()
                         title="Publish all propagated slices as one 3D label object and measurement row"
-                        on:click=move |_| session.commit_sam_propagation()>"Save 3D label"</button>
+                        on:click=move |_| session.sam_actions().commit_sam_propagation()>"Save 3D label"</button>
                 </Show>
                 <Show when=move || session.resources.segmentation().propagation().get().is_some_and(|status| !status.state.terminal())>
                     <button class="tool-button" title="Cancel z propagation"
-                        on:click=move |_| session.cancel_sam_propagation()>"Cancel"</button>
+                        on:click=move |_| session.sam_actions().cancel_sam_propagation()>"Cancel"</button>
                 </Show>
                 {move || session.resources.segmentation().propagation().get().map(|status| view! {
                     <span class="sam-propagation-progress" title=format!("{:?}", status.state)>

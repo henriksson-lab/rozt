@@ -849,7 +849,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                         .find(|area| area.id == area_id)
                                                         .map(|area| match area.plane { OrthogonalPlane::Xy => ViewMode::Xy, OrthogonalPlane::Xz => ViewMode::Xz, OrthogonalPlane::Yz => ViewMode::Yz })
                                                         .unwrap_or(ViewMode::Xy);
-                                                    session.select_sam_work_area(Some(area_id.clone()));
+                                                    session.sam_actions().select_sam_work_area(Some(area_id.clone()));
                                                     session.set_view_mode(view);
                                                     session.route.apply(crate::app::core::route_store::RouteCommand::PageOpened(WorkspacePage::Dataset));
                                                     if let Some(dataset) = session.identity.dataset().get_untracked() {

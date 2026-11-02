@@ -103,7 +103,7 @@ use crate::transport::render::api_origin;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
-use capabilities::{AnalysisActions, PlateActions, SamCapability, TrackingCapability};
+use capabilities::{AnalysisActions, PlateActions, TrackingCapability};
 use identity_store::{SessionIdentityCommand, SessionIdentityStore};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -122,8 +122,6 @@ pub(in crate::app) struct Session {
     /// reached through a Session `Deref` compatibility projection.
     pub(in crate::app) analysis_actions: AnalysisActions,
     pub(in crate::app) plate_actions: PlateActions,
-    #[cfg(not(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam")))]
-    sam_capability: SamCapability,
     #[cfg(not(any(
         feature = "ui-ribbon-tracking",
         feature = "ui-pane-gating",
@@ -677,7 +675,7 @@ impl Session {
         self.refresh_layers();
         self.refresh_movies();
         self.refresh_bookmarks();
-        self.refresh_sam_work_areas();
+        self.sam_actions().refresh_sam_work_areas();
         self.refresh_features();
         self.refresh_annotations();
         if !had_cached {
@@ -1490,7 +1488,7 @@ impl Session {
         self.resources
             .runtime()
             .apply(DatasetRuntimeCommand::TilesInvalidated);
-        self.queue_sam_work_area_save();
+        self.sam_actions().queue_sam_work_area_save();
         // The same transfer function drives slices and volumes. Persist it through the normal
         // channel edit path so the server renderer and browser scene planner see the same LUT.
         let state = self.resources.workspace().layers.with_untracked(|layers| {

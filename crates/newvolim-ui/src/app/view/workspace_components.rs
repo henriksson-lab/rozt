@@ -392,18 +392,18 @@ fn SamAreaContextMenuView() -> impl IntoView {
                     <Show when=move || point_index.is_some()>
                         <button class="danger" on:click=move |_| {
                             if let Some(index) = point_index {
-                                session.delete_sam_point(index);
+                                session.sam_actions().delete_sam_point(index);
                             }
                             session.resources.segmentation().apply(SegmentationCommand::AreaContextMenuChanged(None));
                         }>"Delete point"</button>
                     </Show>
                     <button disabled=active on:click=move |_| {
-                        session.select_sam_work_area(Some(activate_id.clone()));
+                        session.sam_actions().select_sam_work_area(Some(activate_id.clone()));
                         session.resources.segmentation().apply(SegmentationCommand::AreaContextMenuChanged(None));
                     }>{if active { "Active work area" } else { "Make active" }}</button>
                     <button class="danger" on:click=move |_| {
                         session.resources.segmentation().apply(SegmentationCommand::AreaContextMenuChanged(None));
-                        session.delete_sam_work_area_by_id(delete_id.clone());
+                        session.sam_actions().delete_sam_work_area_by_id(delete_id.clone());
                     }>"Delete area"</button>
                 </div>
             }

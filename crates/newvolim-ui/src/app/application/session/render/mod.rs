@@ -1182,7 +1182,7 @@ impl Session {
                 );
                 runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                 if active {
-                    self.queue_sam_work_area_save();
+                    self.sam_actions().queue_sam_work_area_save();
                 }
             }
             if active {

@@ -313,9 +313,9 @@ pub fn App() -> impl IntoView {
                 .is_sam()
             {
                 if ev.shift_key() {
-                    session.redo_sam_prompt();
+                    session.sam_actions().redo_sam_prompt();
                 } else {
-                    session.undo_sam_prompt();
+                    session.sam_actions().undo_sam_prompt();
                 }
             } else {
                 session.undo_annotations();
@@ -329,7 +329,7 @@ pub fn App() -> impl IntoView {
                 .get_untracked()
                 .is_sam()
             {
-                session.redo_sam_prompt();
+                session.sam_actions().redo_sam_prompt();
             }
         } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
             && session
@@ -401,7 +401,7 @@ pub fn App() -> impl IntoView {
         } else if ev.key() == "Enter"
             && session.resources.annotations().tool.get_untracked() == AnnotationTool::SamPolygon
         {
-            session.finish_sam_polygon();
+            session.sam_actions().finish_sam_polygon();
         } else if ev.key() == "Enter"
             && matches!(
                 session.resources.annotations().tool.get_untracked(),

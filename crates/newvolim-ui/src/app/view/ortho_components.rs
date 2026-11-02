@@ -674,7 +674,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             < input_viewport.isotropic_pixel_radius(8.0)
                     {
                         if tool == AnnotationTool::SamPolygon {
-                            session.finish_sam_polygon();
+                            session.sam_actions().finish_sam_polygon();
                         } else {
                             session.finish_annotation_draft();
                         }
@@ -902,12 +902,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .dispatch(AnnotationCommand::SelectObject(pending.annotation));
                     }
                     AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
-                        session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddPoint(
-                            SamPointPrompt {
+                        session.sam_actions().edit_sam_prompts(
+                            crate::segmentation_state::PromptEdit::AddPoint(SamPointPrompt {
                                 xy: pending.at,
                                 positive: pending.tool == AnnotationTool::SamPositive,
-                            },
-                        ));
+                            }),
+                        );
                     }
                     AnnotationTool::Select => {
                         session
@@ -1035,7 +1035,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             if points.len() == 2
                 && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
             {
-                session.create_sam_work_area(plane, [points[0], points[1]]);
+                session
+                    .sam_actions()
+                    .create_sam_work_area(plane, [points[0], points[1]]);
             } else {
                 session
                     .resources
@@ -1055,9 +1057,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     points[0][0].max(points[1][0]),
                     points[0][1].max(points[1][1]),
                 ];
-                session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddBox(
-                    SamBoxPrompt { min_xy, max_xy },
-                ));
+                session.sam_actions().edit_sam_prompts(
+                    crate::segmentation_state::PromptEdit::AddBox(SamBoxPrompt { min_xy, max_xy }),
+                );
             }
             session
                 .resources
@@ -1105,9 +1107,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .segmentation()
                             .apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionAdded(stroke));
                 } else {
-                    session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddMaskStroke(
-                        stroke,
-                    ));
+                    session.sam_actions().edit_sam_prompts(
+                        crate::segmentation_state::PromptEdit::AddMaskStroke(stroke),
+                    );
                 }
             }
             session
@@ -1138,7 +1140,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         ) {
             ev.prevent_default();
             if session.resources.annotations().tool.get_untracked() == AnnotationTool::SamPolygon {
-                session.finish_sam_polygon();
+                session.sam_actions().finish_sam_polygon();
             } else {
                 session.finish_annotation_draft();
             }

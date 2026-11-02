@@ -344,8 +344,6 @@ impl Session {
                     ));
                 }),
             ),
-            #[cfg(not(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam")))]
-            sam_capability: super::capabilities::SamCapability,
             #[cfg(not(any(
                 feature = "ui-ribbon-tracking",
                 feature = "ui-pane-gating",
