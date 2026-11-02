@@ -18,9 +18,6 @@
 //! poor way to say it. That is a deviation, and the group attributes record it
 //! so a reader is told rather than left to infer.
 
-use newvolim_protocol::OrthogonalPlane;
-use std::collections::BTreeMap;
-
 mod document;
 pub use document::Annotation;
 pub use document::AnnotationContent;
@@ -96,39 +93,6 @@ impl AnnotationRole {
         }
     }
 }
-
-impl Default for Annotation {
-    fn default() -> Self {
-        Annotation {
-            id: 0,
-            geometry: Geometry::Point([0.0, 0.0]),
-            orthogonal_plane: OrthogonalPlane::Xy,
-            plane: Plane::default(),
-            z_extent: 0,
-            t_extent: 0,
-            label: String::new(),
-            class_color: None,
-            name: None,
-            color: None,
-            object_type: AnnotationRole::Annotation,
-            locked: false,
-            is_ellipse: false,
-            nucleus: None,
-            missing: false,
-            measurements: BTreeMap::new(),
-            metadata: BTreeMap::new(),
-            parent: None,
-            uuid: None,
-            stroke_width: None,
-            dense_region: false,
-            semantic: None,
-        }
-    }
-}
-
-mod slice_projection;
-
-mod document_operations;
 
 mod slice_geometry;
 

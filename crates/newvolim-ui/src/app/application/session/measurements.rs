@@ -86,7 +86,7 @@ impl Session {
 
     pub(in crate::app) fn identity_generation(
         layer: &LabelUiState,
-    ) -> Option<&ngff_label_map::Generation> {
+    ) -> Option<&crate::label_map_compat::Generation> {
         let target = layer.color_domain.as_ref().or_else(|| {
             layer
                 .summary
@@ -100,7 +100,7 @@ impl Session {
     pub(in crate::app) fn selection_generation(
         layer: &LabelUiState,
         selected: &LabelInspection,
-    ) -> Option<ngff_label_map::Generation> {
+    ) -> Option<crate::label_map_compat::Generation> {
         selected
             .display_entity
             .as_ref()

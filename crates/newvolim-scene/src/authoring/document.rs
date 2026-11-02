@@ -135,3 +135,266 @@ pub struct Annotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<AnnotationSemantic>,
 }
+
+impl Annotation {
+    pub fn content(&self) -> AnnotationContent<'_> {
+        match self.semantic.as_ref() {
+            None => AnnotationContent::Geometry(&self.geometry),
+            Some(AnnotationSemantic::Landmark(value)) => AnnotationContent::Landmark(value),
+            Some(AnnotationSemantic::Graph(value)) => AnnotationContent::Graph(value),
+        }
+    }
+
+    pub fn point(x: f64, y: f64, plane: Plane) -> Self {
+        Self {
+            geometry: Geometry::Point([x, y]),
+            plane,
+            ..Self::default()
+        }
+    }
+
+    pub fn rect(x0: f64, y0: f64, x1: f64, y1: f64, plane: Plane) -> Self {
+        Self {
+            geometry: Geometry::rect(x0, y0, x1, y1),
+            plane,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_point(&self) -> bool {
+        self.geometry.is_puncta()
+    }
+    pub fn bounds(&self) -> Option<[f64; 4]> {
+        self.geometry.bounds()
+    }
+    pub fn z_range(&self) -> (i32, i32) {
+        (self.plane.z, self.plane.z + self.z_extent as i32)
+    }
+
+    pub fn at_plane(&self, z: i32, t: i32) -> bool {
+        let (z0, z1) = self.z_range();
+        z >= z0 && z <= z1 && t >= self.plane.t && t <= self.plane.t + self.t_extent as i32
+    }
+
+    pub fn at_orthogonal_plane(&self, plane: OrthogonalPlane, cut: i32, t: i32) -> bool {
+        self.orthogonal_plane == plane && self.at_plane(cut, t)
+    }
+
+    pub fn contains(&self, x: f64, y: f64, pad: f64) -> bool {
+        self.geometry.contains(x, y, pad)
+    }
+    pub fn effective_color(&self) -> Option<[u8; 3]> {
+        self.color.or(self.class_color)
+    }
+
+    pub fn display_name(&self) -> &str {
+        match self.name.as_deref() {
+            Some(name) if !name.is_empty() => name,
+            _ => &self.label,
+        }
+    }
+
+    pub fn geometry_in_orthogonal_plane(
+        &self,
+        target: OrthogonalPlane,
+        cut: f64,
+        t: i32,
+        slab: f64,
+    ) -> Option<Geometry> {
+        project_geometry_in_orthogonal_plane(self, target, cut, t, slab)
+    }
+}
+
+impl Default for Annotation {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            geometry: Geometry::Point([0.0, 0.0]),
+            orthogonal_plane: OrthogonalPlane::Xy,
+            plane: Plane::default(),
+            z_extent: 0,
+            t_extent: 0,
+            label: String::new(),
+            class_color: None,
+            name: None,
+            color: None,
+            object_type: AnnotationRole::Annotation,
+            locked: false,
+            is_ellipse: false,
+            nucleus: None,
+            missing: false,
+            measurements: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+            parent: None,
+            uuid: None,
+            stroke_width: None,
+            dense_region: false,
+            semantic: None,
+        }
+    }
+}
+
+use super::slice_geometry::{
+    graph_slice_geometry, polygon_cross_sections, projected_line_cross_section,
+};
+use newvolim_protocol::LandmarkPosition;
+
+/// Projects canonical annotation content into an orthogonal slice without owning annotation
+/// state. Keeping this adapter separate makes projection policy replaceable while all inherent
+/// annotation behavior remains with the type definition.
+fn project_geometry_in_orthogonal_plane(
+    annotation: &Annotation,
+    target: OrthogonalPlane,
+    cut: f64,
+    t: i32,
+    slab: f64,
+) -> Option<Geometry> {
+    match annotation.content() {
+        AnnotationContent::Graph(graph) => {
+            if t != annotation.plane.t {
+                return None;
+            }
+            return graph_slice_geometry(graph, target, cut, slab);
+        }
+        AnnotationContent::Landmark(landmark) => {
+            if !landmark.enabled || t != annotation.plane.t {
+                return None;
+            }
+            return match landmark.position {
+                LandmarkPosition::D2 { coordinates } => {
+                    (target == OrthogonalPlane::Xy).then_some(Geometry::Point(coordinates))
+                }
+                LandmarkPosition::D3 { coordinates } => {
+                    let (uv, landmark_cut) = target.frame().xyz_to_plane(coordinates);
+                    ((landmark_cut - cut).abs() <= slab.max(0.0)).then_some(Geometry::Point(uv))
+                }
+            };
+        }
+        AnnotationContent::Geometry(_) => {}
+    }
+    if t < annotation.plane.t || t > annotation.plane.t + annotation.t_extent as i32 {
+        return None;
+    }
+    if target == annotation.orthogonal_plane {
+        return annotation
+            .at_plane(cut.round() as i32, t)
+            .then(|| annotation.geometry.clone());
+    }
+
+    let source = annotation.orthogonal_plane.frame();
+    let target_frame = target.frame();
+    let (source_h, source_v, _source_cut) = source.axis_indices();
+    let target_cut_axis = target_frame.axis_indices().2;
+    let sliced_axis = if target_cut_axis == source_h {
+        0
+    } else if target_cut_axis == source_v {
+        1
+    } else {
+        return None;
+    };
+    let common_axis = 1 - sliced_axis;
+    let depth = [
+        annotation.plane.z as f64,
+        annotation.plane.z as f64 + annotation.z_extent as f64,
+    ];
+    let project = |common: f64, source_depth: f64| {
+        let mut uv = [0.0; 2];
+        uv[sliced_axis] = cut;
+        uv[common_axis] = common;
+        target_frame
+            .xyz_to_plane(source.plane_to_xyz(uv, source_depth))
+            .0
+    };
+    let intervals_to_geometry = |intervals: Vec<[f64; 2]>| {
+        let mut polygons = Vec::new();
+        let mut lines = Vec::new();
+        for [a, b] in intervals {
+            let corners = [
+                project(a, depth[0]),
+                project(b, depth[0]),
+                project(b, depth[1]),
+                project(a, depth[1]),
+                project(a, depth[0]),
+            ];
+            if (depth[1] - depth[0]).abs() <= f64::EPSILON {
+                lines.push(vec![corners[0], corners[1]]);
+            } else {
+                polygons.push(vec![corners.to_vec()]);
+            }
+        }
+        if !polygons.is_empty() {
+            Some(if polygons.len() == 1 {
+                Geometry::Polygon(polygons.remove(0))
+            } else {
+                Geometry::MultiPolygon(polygons)
+            })
+        } else if !lines.is_empty() {
+            Some(if lines.len() == 1 {
+                Geometry::LineString(lines.remove(0))
+            } else {
+                Geometry::MultiLineString(lines)
+            })
+        } else {
+            None
+        }
+    };
+
+    if annotation.is_ellipse {
+        let [lo_u, lo_v, hi_u, hi_v] = annotation.geometry.bounds()?;
+        let center = [(lo_u + hi_u) * 0.5, (lo_v + hi_v) * 0.5];
+        let radius = [(hi_u - lo_u) * 0.5, (hi_v - lo_v) * 0.5];
+        let sliced_radius = radius[sliced_axis];
+        if sliced_radius <= 0.0 {
+            return None;
+        }
+        let normalized = (cut - center[sliced_axis]) / sliced_radius;
+        if normalized.abs() > 1.0 {
+            return None;
+        }
+        let half = radius[common_axis] * (1.0 - normalized * normalized).sqrt();
+        return intervals_to_geometry(vec![[
+            center[common_axis] - half,
+            center[common_axis] + half,
+        ]]);
+    }
+
+    match &annotation.geometry {
+        Geometry::Point(point) => ((point[sliced_axis] - cut).abs() <= slab)
+            .then(|| Geometry::Point(project(point[common_axis], depth[0]))),
+        Geometry::MultiPoint(points) => {
+            let points = points
+                .iter()
+                .filter(|point| (point[sliced_axis] - cut).abs() <= slab)
+                .map(|point| project(point[common_axis], depth[0]))
+                .collect::<Vec<_>>();
+            (!points.is_empty()).then_some(Geometry::MultiPoint(points))
+        }
+        Geometry::LineString(points) => {
+            projected_line_cross_section(points, sliced_axis, cut, depth, &project)
+        }
+        Geometry::MultiLineString(lines) => {
+            let lines = lines
+                .iter()
+                .filter_map(|line| {
+                    projected_line_cross_section(line, sliced_axis, cut, depth, &project)
+                })
+                .flat_map(|geometry| match geometry {
+                    Geometry::Point(point) => vec![vec![point]],
+                    Geometry::LineString(line) => vec![line],
+                    Geometry::MultiLineString(lines) => lines,
+                    _ => Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            (!lines.is_empty()).then_some(Geometry::MultiLineString(lines))
+        }
+        Geometry::Polygon(rings) => {
+            intervals_to_geometry(polygon_cross_sections(rings, sliced_axis, cut))
+        }
+        Geometry::MultiPolygon(polygons) => intervals_to_geometry(
+            polygons
+                .iter()
+                .flat_map(|rings| polygon_cross_sections(rings, sliced_axis, cut))
+                .collect(),
+        ),
+    }
+}

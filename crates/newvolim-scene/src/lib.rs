@@ -24,8 +24,6 @@ mod geometry_math;
 mod render_annotation;
 pub use render_annotation::Annotation;
 
-mod render_annotation_operations;
-
 mod transform;
 pub use transform::LayerTransform;
 

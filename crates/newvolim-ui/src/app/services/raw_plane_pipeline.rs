@@ -58,7 +58,7 @@ pub(in crate::app) struct PlaneLabelDisplayKey {
     isolate: bool,
     selected: Vec<u64>,
     hovered: Vec<u64>,
-    color_domain: Option<ngff_label_map::DomainId>,
+    color_domain: Option<crate::label_map_compat::DomainId>,
     identity_generation: Vec<(String, u64)>,
 }
 
@@ -138,8 +138,8 @@ pub(in crate::app) struct RawLabelLayer {
     pub(in crate::app) isolate: bool,
     pub(in crate::app) selected: HashSet<u64>,
     pub(in crate::app) hovered: HashSet<u64>,
-    pub(in crate::app) color_domain: Option<ngff_label_map::DomainId>,
-    pub(in crate::app) identity_generation: Option<ngff_label_map::Generation>,
+    pub(in crate::app) color_domain: Option<crate::label_map_compat::DomainId>,
+    pub(in crate::app) identity_generation: Option<crate::label_map_compat::Generation>,
 }
 
 /// Shared centre-first policy for intensity chunks and label tiles. Payload planning/decoding

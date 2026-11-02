@@ -260,11 +260,11 @@ pub(super) fn SamObjectControls() -> impl IntoView {
 
 #[cfg(feature = "ui-label-identities")]
 fn label_color_domains(
-    metadata: Option<&ngff_label_map::IdentityGraphMetadata>,
-) -> Vec<(ngff_label_map::DomainId, String)> {
+    metadata: Option<&crate::label_map_compat::IdentityGraphMetadata>,
+) -> Vec<(crate::label_map_compat::DomainId, String)> {
     metadata
         .and_then(|metadata| {
-            ngff_label_map::IdentityGraph::new(metadata.clone())
+            crate::label_map_compat::IdentityGraph::new(metadata.clone())
                 .ok()
                 .map(|graph| (metadata, graph))
         })
@@ -285,8 +285,8 @@ fn label_color_domains(
 
 #[cfg(not(feature = "ui-label-identities"))]
 fn label_color_domains(
-    _: Option<&ngff_label_map::IdentityGraphMetadata>,
-) -> Vec<(ngff_label_map::DomainId, String)> {
+    _: Option<&crate::label_map_compat::IdentityGraphMetadata>,
+) -> Vec<(crate::label_map_compat::DomainId, String)> {
     Vec::new()
 }
 
@@ -306,7 +306,7 @@ pub(super) fn FeatureControls() -> impl IntoView {
                         <LabelCardMenu name=delete_name has_color_table=has_color_table/>
                     }.into_any())>
                         <label class="compact-control">"Opacity" <input type="range" min="0" max="1" step="0.05" prop:value=label.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.dispatch_feature(FeatureCommand::SetOpacity{layer:LayerId::new(opacity_name.clone()),value})}/></label>
-                        {(!color_domains.is_empty()).then(||view!{<label class="compact-control">"Color by "<select disabled=move||session.resources.features().trail_settings().get().selected_only title="Track colours are kept while isolating the selected track or lineage" on:change=move|ev|{let value=event_target_value(&ev);let target=if value.is_empty(){None}else{ngff_label_map::DomainId::new(value).ok()};session.dispatch_feature(FeatureCommand::SetColorDomain{layer:LayerId::new(color_name.clone()),value:target});}><option value="" prop:selected=label.color_domain.is_none()>"Object ID"</option>{color_domains.into_iter().map(|(domain,role)|{let value=domain.as_str().to_owned();let selected=label.color_domain.as_ref()==Some(&domain);let title=match role.as_str(){"track"=>"Track ID","lineage"=>"Lineage","class"=>"Class",_=>role.as_str()}.to_owned();view!{<option value=value prop:selected=selected>{title}</option>}}).collect_view()}</select></label>})}
+                        {(!color_domains.is_empty()).then(||view!{<label class="compact-control">"Color by "<select disabled=move||session.resources.features().trail_settings().get().selected_only title="Track colours are kept while isolating the selected track or lineage" on:change=move|ev|{let value=event_target_value(&ev);let target=if value.is_empty(){None}else{crate::label_map_compat::DomainId::new(value).ok()};session.dispatch_feature(FeatureCommand::SetColorDomain{layer:LayerId::new(color_name.clone()),value:target});}><option value="" prop:selected=label.color_domain.is_none()>"Object ID"</option>{color_domains.into_iter().map(|(domain,role)|{let value=domain.as_str().to_owned();let selected=label.color_domain.as_ref()==Some(&domain);let title=match role.as_str(){"track"=>"Track ID","lineage"=>"Lineage","class"=>"Class",_=>role.as_str()}.to_owned();view!{<option value=value prop:selected=selected>{title}</option>}}).collect_view()}</select></label>})}
                         <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|session.dispatch_feature(FeatureCommand::SetOutline{layer:LayerId::new(outline_name.clone()),value:event_target_checked(&ev)})/>" Outlines"</label><label title="Highlight only the boundary of the label under the mouse"><input type="checkbox" prop:checked=label.hover_outline on:change=move|ev|session.dispatch_feature(FeatureCommand::SetHoverOutline{layer:LayerId::new(hover_outline_name.clone()),value:event_target_checked(&ev)})/>" Hovered border"</label></div>
                         <div class="row label-visualization-controls">
                             <label title="Tint individual source fragments and show seams inside mapped objects"><input type="checkbox" disabled=!can_edit_map prop:checked=label.show_fragments on:change=move|ev|session.dispatch_feature(FeatureCommand::SetShowFragments{layer:LayerId::new(fragment_name.clone()),value:event_target_checked(&ev)})/>" Fragment structure"</label>

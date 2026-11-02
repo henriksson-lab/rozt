@@ -23,7 +23,6 @@ mod chunk_runtime;
 mod dataset_source;
 mod error;
 mod layer_scene;
-mod ray_context;
 
 pub(in crate::session) use annotation_scene::AnnotationSceneState;
 pub(in crate::session) use chunk_runtime::ChunkRuntime;

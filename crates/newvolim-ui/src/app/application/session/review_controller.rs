@@ -232,14 +232,14 @@ impl ReviewController {
                 Some(
                     ids.iter()
                         .copied()
-                        .map(|local_id| ngff_label_map::EntityKey {
+                        .map(|local_id| crate::label_map_compat::EntityKey {
                             domain: domain.clone(),
                             id: match scope {
-                                ngff_label_map::IdScope::Dataset => {
-                                    ngff_label_map::ScopedId::dataset(local_id)
+                                crate::label_map_compat::IdScope::Dataset => {
+                                    crate::label_map_compat::ScopedId::dataset(local_id)
                                 }
-                                ngff_label_map::IdScope::Timepoint => {
-                                    ngff_label_map::ScopedId::at_time(timepoint, local_id)
+                                crate::label_map_compat::IdScope::Timepoint => {
+                                    crate::label_map_compat::ScopedId::at_time(timepoint, local_id)
                                 }
                             },
                         })
@@ -319,9 +319,9 @@ impl ReviewController {
             .map(|domain| {
                 ids.iter()
                     .copied()
-                    .map(|local_id| ngff_label_map::EntityKey {
+                    .map(|local_id| crate::label_map_compat::EntityKey {
                         domain: domain.clone(),
-                        id: ngff_label_map::ScopedId::dataset(local_id),
+                        id: crate::label_map_compat::ScopedId::dataset(local_id),
                     })
                     .collect::<Vec<_>>()
             })

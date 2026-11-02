@@ -453,10 +453,9 @@ impl Session {
                 .iter()
                 .find(|style| style.stable_key == format!("label:{}", layer.summary.name))
             {
-                presentation.color_domain = style
-                    .color_domain
-                    .as_deref()
-                    .and_then(|value| ngff_label_map::DomainId::new(value.to_owned()).ok());
+                presentation.color_domain = style.color_domain.as_deref().and_then(|value| {
+                    crate::label_map_compat::DomainId::new(value.to_owned()).ok()
+                });
                 presentation.outline = style.outline;
                 presentation.hover_outline = style.hover_outline;
                 presentation.show_fragments = style.show_fragments;

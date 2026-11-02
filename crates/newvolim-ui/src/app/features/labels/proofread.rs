@@ -21,15 +21,17 @@ pub(in crate::app) fn typed_display_entity(
     summary: &LabelSummary,
     local_id: u64,
     timepoint: u32,
-) -> Option<ngff_label_map::EntityKey> {
+) -> Option<crate::label_map_compat::EntityKey> {
     let graph = summary.identity_graph.as_ref()?;
     let description = graph.domains.get(&graph.default_display_domain)?;
-    Some(ngff_label_map::EntityKey {
+    Some(crate::label_map_compat::EntityKey {
         domain: graph.default_display_domain.clone(),
         id: match description.scope {
-            ngff_label_map::IdScope::Dataset => ngff_label_map::ScopedId::dataset(local_id),
-            ngff_label_map::IdScope::Timepoint => {
-                ngff_label_map::ScopedId::at_time(timepoint, local_id)
+            crate::label_map_compat::IdScope::Dataset => {
+                crate::label_map_compat::ScopedId::dataset(local_id)
+            }
+            crate::label_map_compat::IdScope::Timepoint => {
+                crate::label_map_compat::ScopedId::at_time(timepoint, local_id)
             }
         },
     })

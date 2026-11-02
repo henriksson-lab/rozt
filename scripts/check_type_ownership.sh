@@ -116,6 +116,22 @@ portable_report="$(run_report \
     portable-session \
     newvolim-portable \
     crates/newvolim-portable/src/session/model.rs)"
+authoring_annotation_report="$(run_report \
+    scene-authoring-annotation \
+    newvolim-scene \
+    crates/newvolim-scene/src/authoring/document.rs)"
+render_annotation_report="$(run_report \
+    scene-render-annotation \
+    newvolim-scene \
+    crates/newvolim-scene/src/render_annotation.rs)"
+annotation_scene_report="$(run_report \
+    portable-annotation-scene \
+    newvolim-portable \
+    crates/newvolim-portable/src/session/model/annotation_scene.rs)"
+dataset_source_report="$(run_report \
+    portable-dataset-source \
+    newvolim-portable \
+    crates/newvolim-portable/src/session/model/dataset_source.rs)"
 feature_report="$(run_report \
     server-feature-store \
     newvolim-server \
@@ -129,6 +145,14 @@ validate_scope \
     "$ui_report" newvolim-ui crates/newvolim-ui/src/app/application/session wasm32-unknown-unknown
 validate_scope \
     "$portable_report" newvolim-portable crates/newvolim-portable/src/session/model.rs
+validate_scope \
+    "$authoring_annotation_report" newvolim-scene crates/newvolim-scene/src/authoring/document.rs
+validate_scope \
+    "$render_annotation_report" newvolim-scene crates/newvolim-scene/src/render_annotation.rs
+validate_scope \
+    "$annotation_scene_report" newvolim-portable crates/newvolim-portable/src/session/model/annotation_scene.rs
+validate_scope \
+    "$dataset_source_report" newvolim-portable crates/newvolim-portable/src/session/model/dataset_source.rs
 validate_scope \
     "$feature_report" newvolim-server crates/newvolim-server/src/features/store.rs
 validate_scope \
@@ -159,6 +183,22 @@ check_type \
      (.kind == "trait" and
       .traitName == "newvolim_render::planner::RenderScene" and
       .file == "crates/newvolim-portable/src/render/payload.rs")' || status=1
+check_type \
+    "$annotation_scene_report" AnnotationSceneState \
+    crates/newvolim-portable/src/session/model/annotation_scene.rs \
+    '(.file == "crates/newvolim-portable/src/session/model/annotation_scene.rs")' || status=1
+check_type \
+    "$dataset_source_report" DatasetSourceState \
+    crates/newvolim-portable/src/session/model/dataset_source.rs \
+    '(.file == "crates/newvolim-portable/src/session/model/dataset_source.rs")' || status=1
+check_type \
+    "$authoring_annotation_report" Annotation \
+    crates/newvolim-scene/src/authoring/document.rs \
+    '(.file == "crates/newvolim-scene/src/authoring/document.rs")' || status=1
+check_type \
+    "$render_annotation_report" Annotation \
+    crates/newvolim-scene/src/render_annotation.rs \
+    '(.file == "crates/newvolim-scene/src/render_annotation.rs")' || status=1
 check_type \
     "$job_report" JobStore \
     crates/newvolim-server/src/jobs/store/owner.rs \

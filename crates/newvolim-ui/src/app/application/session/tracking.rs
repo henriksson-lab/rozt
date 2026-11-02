@@ -162,14 +162,14 @@ impl Session {
                     fragment: None,
                     segment_map_revision: None,
                     stored_entity: None,
-                    display_entity: Some(ngff_label_map::EntityKey {
+                    display_entity: Some(crate::label_map_compat::EntityKey {
                         domain: domain.clone(),
                         id: match scope {
-                            ngff_label_map::IdScope::Dataset => {
-                                ngff_label_map::ScopedId::dataset(*id)
+                            crate::label_map_compat::IdScope::Dataset => {
+                                crate::label_map_compat::ScopedId::dataset(*id)
                             }
-                            ngff_label_map::IdScope::Timepoint => {
-                                ngff_label_map::ScopedId::at_time(t, *id)
+                            crate::label_map_compat::IdScope::Timepoint => {
+                                crate::label_map_compat::ScopedId::at_time(t, *id)
                             }
                         },
                     }),

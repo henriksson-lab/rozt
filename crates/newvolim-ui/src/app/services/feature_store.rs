@@ -321,7 +321,7 @@ pub(in crate::app) enum FeatureCommand {
     },
     SetColorDomain {
         layer: LayerId,
-        value: Option<ngff_label_map::DomainId>,
+        value: Option<crate::label_map_compat::DomainId>,
     },
     SetAll3dMode {
         layer: LayerId,

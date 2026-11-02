@@ -18,11 +18,17 @@ pub mod cube;
 pub mod dataset_workspace;
 pub mod job_projection;
 pub mod label_presentation;
-extern crate self as ngff_label_map;
-#[cfg(not(feature = "ui-label-identities"))]
-pub use newvolim_protocol::label_map::*;
-#[cfg(feature = "ui-label-identities")]
-pub use ngff_label_map_impl::*;
+#[cfg(target_arch = "wasm32")]
+mod label_map_compat {
+    #[cfg(not(feature = "ui-label-identities"))]
+    pub(crate) use newvolim_protocol::label_map::{
+        DomainId, EntityKey, Generation, IdScope, IdentityGraph, IdentityGraphMetadata, ScopedId,
+    };
+    #[cfg(feature = "ui-label-identities")]
+    pub(crate) use ngff_label_map_impl::{
+        DomainId, EntityKey, Generation, IdScope, IdentityGraph, IdentityGraphMetadata, ScopedId,
+    };
+}
 pub mod label_identity;
 pub mod lifecycle;
 pub mod measurement_gate;

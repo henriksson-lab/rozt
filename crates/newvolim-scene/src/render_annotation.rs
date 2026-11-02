@@ -50,6 +50,24 @@ impl TryFrom<AnnotationWire> for Annotation {
 }
 
 impl Annotation {
+    pub fn new(
+        id: AnnotationId,
+        label: impl Into<String>,
+        geometry: AnnotationGeometry,
+        color_srgb: [u8; 3],
+    ) -> Result<Self, SceneError> {
+        geometry.validate()?;
+        Ok(Self {
+            id,
+            label: label.into(),
+            geometry,
+            color_srgb,
+            visible: true,
+            opacity: 1.0,
+            color_override_srgb: None,
+        })
+    }
+
     pub fn opacity(&self) -> f32 {
         self.opacity
     }
