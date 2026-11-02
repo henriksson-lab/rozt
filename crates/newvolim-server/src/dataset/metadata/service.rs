@@ -17,9 +17,7 @@ use crate::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
         lifecycle::snapshot::persist_catalog_generation_to_index,
-        service::{
-            CatalogAccess, CatalogAccessError, CatalogAccessErrorKind, CatalogSnapshotStore,
-        },
+        service::{CatalogAccessError, CatalogAccessErrorKind, CatalogQuery, CatalogSnapshotStore},
     },
     session_store::SessionStore,
 };
@@ -32,6 +30,7 @@ use crate::dataset::metadata_values::blockflow_metadata_document;
 
 #[derive(Clone)]
 pub(crate) struct DatasetMetadataService {
+    query: CatalogQuery,
     catalog: CatalogSnapshotStore,
     catalog_scan: CatalogScanCoordinator,
     registry_config: RegistryConfig,
@@ -40,26 +39,19 @@ pub(crate) struct DatasetMetadataService {
 
 impl DatasetMetadataService {
     pub(crate) fn new(
+        query: CatalogQuery,
         catalog: CatalogSnapshotStore,
         catalog_scan: CatalogScanCoordinator,
         registry_config: RegistryConfig,
         sessions: SessionStore,
     ) -> Self {
         Self {
+            query,
             catalog,
             catalog_scan,
             registry_config,
             sessions,
         }
-    }
-
-    fn catalog(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
     }
 
     fn catalog_result<T>(result: Result<T, CatalogAccessError>) -> Result<T, DatasetMetadataError> {
@@ -76,7 +68,7 @@ impl DatasetMetadataService {
         &self,
         dataset: &str,
     ) -> Result<Vec<LayerChannelSummary>, DatasetMetadataError> {
-        let root = Self::catalog_result(self.catalog().resolve_dataset(dataset))?;
+        let root = Self::catalog_result(self.query.resolve_dataset(dataset))?;
         self.sessions
             .session_for(dataset, &root)
             .map(|session| session.layer_channels())
@@ -88,11 +80,11 @@ impl DatasetMetadataService {
         dataset: &str,
     ) -> Result<DatasetImageDescriptor, DatasetMetadataError> {
         let (dataset_id, _, root) =
-            Self::catalog_result(self.catalog().resolve_canonical_dataset_record(dataset))?;
+            Self::catalog_result(self.query.resolve_canonical_dataset_record(dataset))?;
         let source_id = if let Some((source_id, _)) = dataset.split_once("::") {
             source_id.to_owned()
         } else {
-            let snapshot = Self::catalog_result(self.catalog().snapshot())?;
+            let snapshot = Self::catalog_result(self.query.snapshot())?;
             let mut sources = snapshot
                 .entries
                 .iter()
@@ -158,7 +150,7 @@ impl DatasetMetadataService {
     }
 
     pub(super) fn read(&self, dataset: &str) -> Result<DatasetImageMetadata, DatasetMetadataError> {
-        let root = Self::catalog_result(self.catalog().resolve_dataset(dataset))?;
+        let root = Self::catalog_result(self.query.resolve_dataset(dataset))?;
         let image_group = resolved_image_group(&root).map_err(DatasetMetadataError::invalid)?;
         let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
             .map_err(|error| DatasetMetadataError::invalid(error.to_string()))?;
@@ -185,7 +177,7 @@ impl DatasetMetadataService {
         dataset: &str,
         request: ReplaceImageMetadataRequest,
     ) -> Result<DatasetImageMetadata, DatasetMetadataError> {
-        let root = Self::catalog_result(self.catalog().resolve_dataset(dataset))?;
+        let root = Self::catalog_result(self.query.resolve_dataset(dataset))?;
         let image_group = resolved_image_group(&root).map_err(DatasetMetadataError::invalid)?;
         let replacement =
             blockflow_metadata_document(request.document).map_err(DatasetMetadataError::invalid)?;
@@ -277,7 +269,7 @@ impl DatasetMetadataService {
                 "missing expected revision".into(),
             );
         };
-        let root = match self.catalog().resolve_dataset(&dataset_id) {
+        let root = match self.query.resolve_dataset(&dataset_id) {
             Ok(root) => root,
             Err(error) => return fail(ImageMetadataPatchStatus::Error, error.into_message()),
         };
@@ -362,7 +354,7 @@ impl DatasetMetadataService {
             .gate
             .lock()
             .map_err(|_| DatasetMetadataError::internal("catalog gate failed"))?;
-        let current = Self::catalog_result(self.catalog().snapshot())?;
+        let current = Self::catalog_result(self.query.snapshot())?;
         let mut next = (*current).clone();
         let mut changed = false;
         for (dataset, metadata) in updates {
@@ -400,7 +392,11 @@ impl DatasetMetadataService {
         next.revision = current.revision.saturating_add(1);
         persist_catalog_generation_to_index(&self.registry_config.catalog_index, &next)
             .map_err(DatasetMetadataError::internal)?;
-        Self::catalog_result(self.catalog().install(next))?;
+        *self
+            .catalog
+            .write()
+            .map_err(|_| DatasetMetadataError::internal("catalog snapshot lock failed"))? =
+            std::sync::Arc::new(next);
         if let Ok(mut status) = self.catalog_scan.status.write() {
             status.catalog_revision = current.revision.saturating_add(1);
         }

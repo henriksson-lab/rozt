@@ -11,6 +11,7 @@ use crate::{
     auth_store::AuthStore,
     batch_backend::SlurmBackendConfig,
     catalog::{
+        command_adapter::CatalogCommandAdapter,
         config::{CatalogSourceConfig, RegistryConfig},
         coordinator::CatalogScanCoordinator,
         directories::{create_catalog_directory, list_catalog_directories},
@@ -23,10 +24,11 @@ use crate::{
         model::LiveCatalogSnapshot,
         move_transaction::move_catalog_datasets,
         routes::{
-            catalog_scan_status, catalog_service, get_plate, invalidate_dataset, list_datasets,
+            catalog_publisher, catalog_scan_status, get_plate, invalidate_dataset, list_datasets,
             list_plates, refresh_collection_metadata, refresh_dataset_metadata_catalog,
             rescan_collections, rescan_datasets,
         },
+        service::CatalogQuery,
         storage::PersistedCatalogSnapshot,
     },
     checkpoint_digest_cache::CheckpointDigestCache,
@@ -607,24 +609,45 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         FeatureStore::with_state_root_and_sessions(state_root, scientific_sessions.revisions());
     let source_chunks = SourceChunkService::new(SourceChunkServiceConfig::default())?;
     let blocking_work = BlockingWorkLimiter::new(8)?;
+    let catalog = Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
+        identity: catalog_identity,
+        datasets,
+        overlays,
+        fingerprints: HashMap::new(),
+        entries: dataset_entries,
+        plates: plate_catalog,
+        collections: registry_config.collections.clone(),
+        revision: catalog_revision,
+    })));
+    let annotations = AnnotationStore::with_session_authority(sessions.clone());
+    let catalog_query = CatalogQuery::new(
+        catalog.clone(),
+        catalog_scan.clone(),
+        registry_config.clone(),
+        sessions.clone(),
+    );
+    let catalog_context = CatalogContext::new(
+        catalog.clone(),
+        catalog_scan.clone(),
+        registry_config.clone(),
+        sessions.clone(),
+        annotations.clone(),
+        features.clone(),
+    );
+    let catalog_publication = CatalogCommandAdapter::publisher(catalog_context.clone());
     let state = AppState {
-        catalog: Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
-            identity: catalog_identity,
-            datasets,
-            overlays,
-            fingerprints: HashMap::new(),
-            entries: dataset_entries,
-            plates: plate_catalog,
-            collections: registry_config.collections.clone(),
-            revision: catalog_revision,
-        }))),
+        #[cfg(not(test))]
+        catalog_query,
+        #[cfg(not(test))]
+        catalog_publisher: catalog_publication,
+        catalog,
         catalog_scan,
         registry_config,
         render_queue,
         source_chunks,
         blocking_work,
         next_session_id: Arc::new(AtomicU64::new(1)),
-        annotations: AnnotationStore::with_session_authority(sessions.clone()),
+        annotations,
         sessions,
         features,
         jobs,
@@ -700,6 +723,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // background, even when the configured root is a high-latency network filesystem.
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let registry_state = state.clone();
+    let registry_catalog_context = catalog_context;
     tokio::spawn(async move {
         // The feature store is new at startup. Do not clear entries that early users load while
         // the authoritative catalog walk is still running; they already came from current disk
@@ -710,14 +734,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             status.phase = "queued".into();
             status.started_at_ms = Some(unix_now_ms());
         }
-        if let Err(error) = catalog_service(CatalogRouteState::from(&registry_state))
+        if let Err(error) = catalog_publisher(CatalogRouteState::from(&registry_state))
             .rescan_now(false, false, CatalogScanMode::Incremental)
             .await
         {
-            mark_catalog_scan_failed(
-                &CatalogContext::from_state(&CatalogRouteState::from(&registry_state)),
-                error.into_message(),
-            );
+            mark_catalog_scan_failed(&registry_catalog_context, error.into_message());
         } else {
             for root in registry_state
                 .registry_config
@@ -754,14 +775,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         status.phase = "queued".into();
                         status.started_at_ms = Some(unix_now_ms());
                     }
-                    if let Err(error) = catalog_service(CatalogRouteState::from(&registry_state))
+                    if let Err(error) = catalog_publisher(CatalogRouteState::from(&registry_state))
                         .rescan_now(true, true, CatalogScanMode::FullAudit)
                         .await
                     {
-                        mark_catalog_scan_failed(
-                            &CatalogContext::from_state(&CatalogRouteState::from(&registry_state)),
-                            error.into_message(),
-                        );
+                        mark_catalog_scan_failed(&registry_catalog_context, error.into_message());
                     }
                 }
                 continue;
@@ -785,7 +803,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     status.started_at_ms = Some(unix_now_ms());
                 }
                 let publication_id = publication.publication_id.clone();
-                match catalog_service(CatalogRouteState::from(&registry_state))
+                match catalog_publisher(CatalogRouteState::from(&registry_state))
                     .publish(publication)
                     .await
                 {
@@ -797,18 +815,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .publication_coordinator()
                             .acknowledge(&publication_id)
                         {
-                            mark_catalog_scan_failed(
-                                &CatalogContext::from_state(&CatalogRouteState::from(
-                                    &registry_state,
-                                )),
-                                message,
-                            );
+                            mark_catalog_scan_failed(&registry_catalog_context, message);
                         }
                     }
-                    Err(error) => mark_catalog_scan_failed(
-                        &CatalogContext::from_state(&CatalogRouteState::from(&registry_state)),
-                        error.into_message(),
-                    ),
+                    Err(error) => {
+                        mark_catalog_scan_failed(&registry_catalog_context, error.into_message())
+                    }
                 }
             }
         }

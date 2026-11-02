@@ -5,7 +5,7 @@ use newvolim_protocol::{
 use crate::jobs::repository::domain::DatasetPublication;
 
 #[derive(Clone)]
-pub(crate) struct CatalogService {
+pub(crate) struct CatalogPublisher {
     commands: std::sync::Arc<dyn CatalogCommandPort>,
 }
 
@@ -67,7 +67,7 @@ impl From<(CatalogCommandErrorKind, String)> for CatalogCommandError {
     }
 }
 
-impl CatalogService {
+impl CatalogPublisher {
     pub(super) fn new(commands: std::sync::Arc<dyn CatalogCommandPort>) -> Self {
         Self { commands }
     }

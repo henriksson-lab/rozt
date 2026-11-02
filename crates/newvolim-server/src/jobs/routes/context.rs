@@ -71,12 +71,7 @@ impl FromRef<AppState> for JobPreviewContext {
 }
 
 fn resolver(state: &AppState) -> DatasetResolverContext {
-    DatasetResolverContext::new(
-        state.catalog.clone(),
-        state.catalog_scan.clone(),
-        state.registry_config.clone(),
-        state.sessions.clone(),
-    )
+    DatasetResolverContext::new(state.catalog_query(), state.sessions.clone())
 }
 
 fn compatibility(state: &AppState) -> JobCompatibilityContext {

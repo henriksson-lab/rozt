@@ -10,7 +10,7 @@ use newvolim_protocol::{
 use super::{
     application::{
         CatalogCommandError, CatalogCommandErrorKind, CatalogCommandFuture, CatalogCommandPort,
-        CatalogService,
+        CatalogPublisher,
     },
     discovery::hydrate_dataset_metadata,
     lifecycle::{
@@ -34,8 +34,8 @@ pub(crate) struct CatalogCommandAdapter {
 }
 
 impl CatalogCommandAdapter {
-    pub(crate) fn service(lifecycle: CatalogContext) -> CatalogService {
-        CatalogService::new(Arc::new(Self { lifecycle }))
+    pub(crate) fn publisher(lifecycle: CatalogContext) -> CatalogPublisher {
+        CatalogPublisher::new(Arc::new(Self { lifecycle }))
     }
 }
 

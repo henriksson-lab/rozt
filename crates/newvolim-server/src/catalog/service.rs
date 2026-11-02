@@ -13,8 +13,7 @@ use newvolim_protocol::{
 
 use super::{
     config::RegistryConfig, coordinator::CatalogScanCoordinator,
-    identity_index::CatalogIdentityIndex, metadata_summary::metadata_key_summaries,
-    model::LiveCatalogSnapshot,
+    metadata_summary::metadata_key_summaries, model::LiveCatalogSnapshot,
 };
 use crate::{collections::store::CollectionCatalog, session_store::SessionStore};
 
@@ -52,21 +51,21 @@ impl CatalogAccessError {
 
 pub(crate) type CatalogSnapshotStore = Arc<RwLock<Arc<LiveCatalogSnapshot>>>;
 
-/// A borrowed typed view over the one catalog generation and its projection dependencies.
-#[derive(Clone, Copy)]
-pub(crate) struct CatalogAccess<'a> {
-    catalog: &'a CatalogSnapshotStore,
-    scan: &'a CatalogScanCoordinator,
-    config: &'a RegistryConfig,
-    sessions: &'a SessionStore,
+/// Immutable catalog query capability, composed once at the application boundary.
+#[derive(Clone)]
+pub(crate) struct CatalogQuery {
+    catalog: CatalogSnapshotStore,
+    scan: CatalogScanCoordinator,
+    config: RegistryConfig,
+    sessions: SessionStore,
 }
 
-impl<'a> CatalogAccess<'a> {
+impl CatalogQuery {
     pub(crate) fn new(
-        catalog: &'a CatalogSnapshotStore,
-        scan: &'a CatalogScanCoordinator,
-        config: &'a RegistryConfig,
-        sessions: &'a SessionStore,
+        catalog: CatalogSnapshotStore,
+        scan: CatalogScanCoordinator,
+        config: RegistryConfig,
+        sessions: SessionStore,
     ) -> Self {
         Self {
             catalog,
@@ -76,33 +75,19 @@ impl<'a> CatalogAccess<'a> {
         }
     }
 
-    pub(crate) fn snapshot(self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
+    pub(crate) fn snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog
             .read()
             .map(|snapshot| snapshot.clone())
             .map_err(|_| CatalogAccessError::internal("catalog snapshot lock failed"))
     }
 
-    pub(crate) fn install(
-        self,
-        mut snapshot: LiveCatalogSnapshot,
-    ) -> Result<(), CatalogAccessError> {
-        snapshot.identity = CatalogIdentityIndex::build(&snapshot.datasets, &snapshot.overlays)
-            .map_err(CatalogAccessError::internal)?;
-        *self
-            .catalog
-            .write()
-            .map_err(|_| CatalogAccessError::internal("catalog snapshot lock failed"))? =
-            Arc::new(snapshot);
-        Ok(())
-    }
-
-    pub(crate) fn collections(self) -> Result<CollectionCatalog, CatalogAccessError> {
+    pub(crate) fn collections(&self) -> Result<CollectionCatalog, CatalogAccessError> {
         self.snapshot().map(|snapshot| snapshot.collections.clone())
     }
 
     pub(crate) fn resolve_canonical_dataset_record(
-        self,
+        &self,
         locator: impl AsRef<str>,
     ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
         let snapshot = self.snapshot()?;
@@ -149,7 +134,7 @@ impl<'a> CatalogAccess<'a> {
     }
 
     pub(crate) fn resolve_dataset_record(
-        self,
+        &self,
         locator: impl AsRef<str>,
     ) -> Result<(DatasetId, String, PathBuf), CatalogAccessError> {
         self.resolve_canonical_dataset_record(locator)
@@ -157,7 +142,7 @@ impl<'a> CatalogAccess<'a> {
     }
 
     pub(crate) fn resolve_dataset(
-        self,
+        &self,
         locator: impl AsRef<str>,
     ) -> Result<PathBuf, CatalogAccessError> {
         self.resolve_canonical_dataset_record(locator)
@@ -165,7 +150,7 @@ impl<'a> CatalogAccess<'a> {
     }
 
     pub(crate) fn resolve_features(
-        self,
+        &self,
         locator: impl AsRef<str>,
     ) -> Result<PathBuf, CatalogAccessError> {
         let snapshot = self.snapshot()?;
@@ -178,7 +163,7 @@ impl<'a> CatalogAccess<'a> {
             .ok_or_else(|| CatalogAccessError::not_found("unknown dataset identity"))
     }
 
-    pub(crate) fn dataset_list(self) -> Result<DatasetList, CatalogAccessError> {
+    pub(crate) fn dataset_list(&self) -> Result<DatasetList, CatalogAccessError> {
         let snapshot = self.snapshot()?;
         let mut entries = snapshot.entries.clone();
         let entry_by_name = entries

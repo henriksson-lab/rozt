@@ -7,7 +7,7 @@ use crate::{app_state::AppState, sam::application::SamContext};
 impl FromRef<AppState> for SamContext {
     fn from_ref(state: &AppState) -> Self {
         SamContext::new(
-            state.catalog.clone(),
+            state.catalog_query(),
             state.sessions.clone(),
             state.features.clone(),
             state.auth.audit_events(),

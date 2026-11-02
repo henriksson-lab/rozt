@@ -12,10 +12,11 @@ use crate::{
     annotation_store::owner::AnnotationStore,
     auth_store::{AuditEventStore, AuthStore, AuthenticationService},
     catalog::{
+        application::CatalogPublisher,
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
+        service::{CatalogAccessError, CatalogQuery, CatalogSnapshotStore},
     },
     collections::store::CollectionCatalog,
     features::store::FeatureStore,
@@ -33,6 +34,11 @@ use crate::{
 
 #[derive(Clone)]
 pub(super) struct AppState {
+    /// Shared immutable catalog projection for all query-only consumers.
+    #[cfg(not(test))]
+    pub(super) catalog_query: CatalogQuery,
+    #[cfg(not(test))]
+    pub(super) catalog_publisher: CatalogPublisher,
     /// One immutable generation shared by catalog commands and read projections.
     pub(super) catalog: CatalogSnapshotStore,
     pub(super) catalog_scan: CatalogScanCoordinator,
@@ -55,6 +61,44 @@ pub(super) struct AppState {
     pub(super) next_session_id: Arc<AtomicU64>,
 }
 
+impl AppState {
+    pub(super) fn catalog_query(&self) -> CatalogQuery {
+        #[cfg(not(test))]
+        {
+            self.catalog_query.clone()
+        }
+        #[cfg(test)]
+        {
+            CatalogQuery::new(
+                self.catalog.clone(),
+                self.catalog_scan.clone(),
+                self.registry_config.clone(),
+                self.sessions.clone(),
+            )
+        }
+    }
+
+    pub(super) fn catalog_publisher(&self) -> CatalogPublisher {
+        #[cfg(not(test))]
+        {
+            self.catalog_publisher.clone()
+        }
+        #[cfg(test)]
+        {
+            crate::catalog::command_adapter::CatalogCommandAdapter::publisher(
+                crate::catalog::lifecycle::context::CatalogContext::new(
+                    self.catalog.clone(),
+                    self.catalog_scan.clone(),
+                    self.registry_config.clone(),
+                    self.sessions.clone(),
+                    self.annotations.clone(),
+                    self.features.clone(),
+                ),
+            )
+        }
+    }
+}
+
 /// Authority available to catalog transports and catalog lifecycle commands.
 ///
 /// This deliberately contains no jobs, uploads, authentication, model, SAM, movie, view, or
@@ -62,12 +106,10 @@ pub(super) struct AppState {
 /// dataset-scoped sidecars when the immutable catalog generation changes.
 #[derive(Clone)]
 pub(super) struct CatalogRouteState {
-    pub(super) catalog: CatalogSnapshotStore,
+    pub(super) query: CatalogQuery,
+    pub(super) publisher: CatalogPublisher,
     pub(super) catalog_scan: CatalogScanCoordinator,
     pub(super) registry_config: RegistryConfig,
-    pub(super) sessions: SessionStore,
-    pub(super) annotations: AnnotationStore,
-    pub(super) features: FeatureStore,
 }
 
 impl axum::extract::FromRef<AppState> for CatalogRouteState {
@@ -79,38 +121,53 @@ impl axum::extract::FromRef<AppState> for CatalogRouteState {
 impl From<&AppState> for CatalogRouteState {
     fn from(state: &AppState) -> Self {
         Self {
-            catalog: state.catalog.clone(),
+            query: state.catalog_query(),
+            publisher: state.catalog_publisher(),
             catalog_scan: state.catalog_scan.clone(),
             registry_config: state.registry_config.clone(),
-            sessions: state.sessions.clone(),
-            annotations: state.annotations.clone(),
-            features: state.features.clone(),
         }
     }
 }
 
-impl CatalogRouteState {
-    fn catalog_access(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
-    }
+/// Query-only catalog transport state. It cannot publish or install a generation.
+#[derive(Clone)]
+pub(super) struct CatalogQueryRouteState {
+    pub(super) query: CatalogQuery,
+}
 
+impl axum::extract::FromRef<AppState> for CatalogQueryRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            query: state.catalog_query(),
+        }
+    }
+}
+
+impl CatalogQueryRouteState {
     pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
-        self.catalog_access().snapshot()
-    }
-
-    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CatalogAccessError> {
-        self.catalog_access().collections()
+        self.query.snapshot()
     }
 
     pub(super) fn dataset_list(
         &self,
     ) -> Result<newvolim_protocol::DatasetList, CatalogAccessError> {
-        self.catalog_access().dataset_list()
+        self.query.dataset_list()
+    }
+}
+
+impl CatalogRouteState {
+    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
+        self.query.snapshot()
+    }
+
+    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CatalogAccessError> {
+        self.query.collections()
+    }
+
+    pub(super) fn dataset_list(
+        &self,
+    ) -> Result<newvolim_protocol::DatasetList, CatalogAccessError> {
+        self.query.dataset_list()
     }
 }
 
@@ -142,51 +199,36 @@ impl axum::extract::FromRef<AppState> for ModelRouteState {
 
 #[derive(Clone)]
 pub(super) struct CollectionRouteState {
-    catalog: CatalogSnapshotStore,
-    catalog_scan: CatalogScanCoordinator,
-    registry_config: RegistryConfig,
+    query: CatalogQuery,
     pub(super) sessions: SessionStore,
 }
 
 impl axum::extract::FromRef<AppState> for CollectionRouteState {
     fn from_ref(state: &AppState) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
+            query: state.catalog_query(),
             sessions: state.sessions.clone(),
         }
     }
 }
 
 impl CollectionRouteState {
-    fn catalog_access(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
-    }
-
     pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CatalogAccessError> {
-        self.catalog_access().collections()
+        self.query.collections()
     }
 
     pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog_access().resolve_dataset(locator)
+        self.query.resolve_dataset(locator)
     }
 
     pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog_access().resolve_features(locator)
+        self.query.resolve_features(locator)
     }
 }
 
 #[derive(Clone)]
 pub(super) struct AnnotationSnapshotRouteState {
-    catalog: CatalogSnapshotStore,
-    catalog_scan: CatalogScanCoordinator,
-    registry_config: RegistryConfig,
+    query: CatalogQuery,
     pub(super) sessions: SessionStore,
     pub(super) annotation_snapshots: AnnotationSnapshotStore,
     pub(super) sam_masks: SamMaskStore,
@@ -195,9 +237,7 @@ pub(super) struct AnnotationSnapshotRouteState {
 
 #[derive(Clone)]
 pub(super) struct SavedViewRouteState {
-    catalog: CatalogSnapshotStore,
-    catalog_scan: CatalogScanCoordinator,
-    registry_config: RegistryConfig,
+    query: CatalogQuery,
     pub(super) sessions: SessionStore,
     pub(super) audit: AuditEventStore,
     pub(super) annotations: AnnotationStore,
@@ -209,9 +249,7 @@ pub(super) struct SavedViewRouteState {
 impl axum::extract::FromRef<AppState> for SavedViewRouteState {
     fn from_ref(state: &AppState) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
+            query: state.catalog_query(),
             sessions: state.sessions.clone(),
             audit: state.auth.audit_events(),
             annotations: state.annotations.clone(),
@@ -223,34 +261,23 @@ impl axum::extract::FromRef<AppState> for SavedViewRouteState {
 }
 
 impl SavedViewRouteState {
-    fn catalog_access(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
-    }
-
     pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
-        self.catalog_access().snapshot()
+        self.query.snapshot()
     }
 
     pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog_access().resolve_dataset(locator)
+        self.query.resolve_dataset(locator)
     }
 
     pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog_access().resolve_features(locator)
+        self.query.resolve_features(locator)
     }
 }
 
 impl axum::extract::FromRef<AppState> for AnnotationSnapshotRouteState {
     fn from_ref(state: &AppState) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
+            query: state.catalog_query(),
             sessions: state.sessions.clone(),
             annotation_snapshots: state.annotation_snapshots.clone(),
             sam_masks: state.sam_masks.clone(),
@@ -260,16 +287,7 @@ impl axum::extract::FromRef<AppState> for AnnotationSnapshotRouteState {
 }
 
 impl AnnotationSnapshotRouteState {
-    fn catalog_access(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
-    }
-
     pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog_access().resolve_dataset(locator)
+        self.query.resolve_dataset(locator)
     }
 }

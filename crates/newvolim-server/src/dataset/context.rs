@@ -9,10 +9,8 @@ use crate::{
     annotation_store::owner::AnnotationStore,
     app_state::AppState,
     catalog::{
-        config::RegistryConfig,
-        coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
+        service::{CatalogAccessError, CatalogQuery},
     },
     features::store::FeatureStore,
     jobs::store::owner::JobStore,
@@ -22,29 +20,16 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct DatasetResolver {
-    catalog: CatalogSnapshotStore,
-    catalog_scan: CatalogScanCoordinator,
-    registry_config: RegistryConfig,
+    query: CatalogQuery,
     sessions: SessionStore,
 }
 
 impl DatasetResolver {
     fn from_app(state: &AppState) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
+            query: state.catalog_query(),
             sessions: state.sessions.clone(),
         }
-    }
-
-    fn catalog(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
     }
 
     pub(super) fn sessions(&self) -> SessionStore {
@@ -52,22 +37,22 @@ impl DatasetResolver {
     }
 
     pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
-        self.catalog().snapshot()
+        self.query.snapshot()
     }
 
     pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog().resolve_dataset(locator)
+        self.query.resolve_dataset(locator)
     }
 
     pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog().resolve_features(locator)
+        self.query.resolve_features(locator)
     }
 
     pub(super) fn resolve_canonical_dataset_record(
         &self,
         locator: &str,
     ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
-        self.catalog().resolve_canonical_dataset_record(locator)
+        self.query.resolve_canonical_dataset_record(locator)
     }
 }
 

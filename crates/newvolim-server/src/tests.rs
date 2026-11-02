@@ -155,7 +155,7 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
 
     let catalog = include_str!("catalog/application.rs");
     let catalog_service = catalog
-        .split("impl CatalogService")
+        .split("impl CatalogPublisher")
         .nth(1)
         .expect("catalog service source");
     for forbidden in ["State<", "Json<", "CanonicalApiError", "StatusCode"] {
@@ -166,7 +166,7 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
     }
 
     let catalog_service_fields = catalog
-        .split("pub(crate) struct CatalogService")
+        .split("pub(crate) struct CatalogPublisher")
         .nth(1)
         .and_then(|tail| tail.split('}').next())
         .expect("catalog service fields");
@@ -184,6 +184,28 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
             "catalog application boundary regained infrastructure dependency {forbidden}"
         );
     }
+}
+
+#[test]
+fn catalog_query_and_publication_authorities_are_separate_by_construction() {
+    let query = include_str!("catalog/service.rs");
+    assert!(query.contains("struct CatalogQuery"));
+    for mutation in ["fn install(", "fn publish(", "fn rescan(", "fn invalidate("] {
+        assert!(
+            !query.contains(mutation),
+            "CatalogQuery regained mutation authority {mutation}"
+        );
+    }
+
+    let application = include_str!("catalog/application.rs");
+    assert!(application.contains("struct CatalogPublisher"));
+    let query_routes = include_str!("app_state.rs")
+        .split("struct CatalogQueryRouteState")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("catalog query route state");
+    assert!(query_routes.contains("CatalogQuery"));
+    assert!(!query_routes.contains("CatalogPublisher"));
 }
 
 #[test]

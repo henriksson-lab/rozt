@@ -42,9 +42,7 @@ use std::{collections::HashMap, path::PathBuf};
 impl axum::extract::FromRef<crate::app_state::AppState> for RenderRouteState {
     fn from_ref(state: &crate::app_state::AppState) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
+            catalog_query: state.catalog_query(),
             sessions: state.sessions.clone(),
             annotations: state.annotations.clone(),
             features: state.features.clone(),

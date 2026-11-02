@@ -1,7 +1,5 @@
-use crate::app_state::CatalogRouteState;
-use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind, CatalogService};
-use crate::catalog::command_adapter::CatalogCommandAdapter;
-use crate::catalog::lifecycle::context::CatalogContext;
+use crate::app_state::{CatalogQueryRouteState, CatalogRouteState};
+use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind, CatalogPublisher};
 use crate::http::error::CanonicalApiError;
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -23,12 +21,12 @@ pub(crate) fn catalog_command_error_to_api(error: CatalogCommandError) -> Canoni
     CanonicalApiError::new(status, error.into_message())
 }
 
-pub(crate) fn catalog_service(state: CatalogRouteState) -> CatalogService {
-    CatalogCommandAdapter::service(CatalogContext::from_state(&state))
+pub(crate) fn catalog_publisher(state: CatalogRouteState) -> CatalogPublisher {
+    state.publisher
 }
 
 pub(crate) async fn list_datasets(
-    State(state): State<CatalogRouteState>,
+    State(state): State<CatalogQueryRouteState>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
     state.dataset_list().map(Json).map_err(Into::into)
 }
@@ -37,7 +35,7 @@ pub(crate) async fn refresh_collection_metadata(
     State(state): State<CatalogRouteState>,
     AxumPath(endpoints::CollectionPath { id }): AxumPath<endpoints::CollectionPath>,
 ) -> Result<Json<newvolim_protocol::CollectionManifest>, CanonicalApiError> {
-    catalog_service(state)
+    catalog_publisher(state)
         .refresh_collection(newvolim_protocol::CollectionId(id))
         .await
         .map_err(catalog_command_error_to_api)?
@@ -48,7 +46,7 @@ pub(crate) async fn refresh_collection_metadata(
 pub(crate) async fn rescan_collections(
     State(state): State<CatalogRouteState>,
 ) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
-    catalog_service(state.clone())
+    catalog_publisher(state.clone())
         .rescan_now(false, true, newvolim_protocol::CatalogScanMode::FullAudit)
         .await
         .map_err(catalog_command_error_to_api)?;
@@ -64,7 +62,7 @@ pub(crate) async fn invalidate_dataset(
     State(state): State<CatalogRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<DatasetVersion>, CanonicalApiError> {
-    catalog_service(state)
+    catalog_publisher(state)
         .invalidate_dataset(dataset)
         .await
         .map(Json)
@@ -74,7 +72,7 @@ pub(crate) async fn invalidate_dataset(
 pub(crate) async fn refresh_dataset_metadata_catalog(
     State(state): State<CatalogRouteState>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
-    catalog_service(state.clone())
+    catalog_publisher(state.clone())
         .refresh_dataset_metadata()
         .await
         .map_err(catalog_command_error_to_api)?;
@@ -82,7 +80,7 @@ pub(crate) async fn refresh_dataset_metadata_catalog(
 }
 
 pub(crate) async fn list_plates(
-    State(state): State<CatalogRouteState>,
+    State(state): State<CatalogQueryRouteState>,
 ) -> Result<Json<Vec<PlateListEntry>>, CanonicalApiError> {
     let snapshot = state.catalog_snapshot()?;
     Ok(Json(
@@ -99,7 +97,7 @@ pub(crate) async fn get_plate(
     State(state): State<CatalogRouteState>,
     AxumPath(endpoints::PlatePath { id }): AxumPath<endpoints::PlatePath>,
 ) -> Result<Json<PlateDetail>, CanonicalApiError> {
-    catalog_service(state)
+    catalog_publisher(state)
         .plate_detail(id)
         .await
         .map_err(catalog_command_error_to_api)?
@@ -117,7 +115,7 @@ pub(crate) async fn rescan_datasets(
     State(state): State<CatalogRouteState>,
     Query(query): Query<newvolim_api_contracts::endpoints::CatalogRescanQuery>,
 ) -> Result<(StatusCode, Json<CatalogScanStatus>), CanonicalApiError> {
-    let status = catalog_service(state)
+    let status = catalog_publisher(state)
         .schedule_rescan(query.full)
         .await
         .map_err(catalog_command_error_to_api)?;

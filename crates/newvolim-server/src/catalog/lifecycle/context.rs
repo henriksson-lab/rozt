@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use crate::annotation_store::owner::AnnotationStore;
-use crate::app_state::CatalogRouteState;
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
 use crate::catalog::coordinator::CatalogScanCoordinator;
 use crate::catalog::identity_index::CatalogIdentityIndex;
@@ -23,14 +22,21 @@ pub(crate) struct CatalogContext {
 }
 
 impl CatalogContext {
-    pub(crate) fn from_state(state: &CatalogRouteState) -> Self {
+    pub(crate) fn new(
+        catalog: CatalogSnapshotStore,
+        catalog_scan: CatalogScanCoordinator,
+        registry_config: RegistryConfig,
+        sessions: SessionStore,
+        annotations: AnnotationStore,
+        features: FeatureStore,
+    ) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
-            sessions: state.sessions.clone(),
-            annotations: state.annotations.clone(),
-            features: state.features.clone(),
+            catalog,
+            catalog_scan,
+            registry_config,
+            sessions,
+            annotations,
+            features,
         }
     }
 

@@ -7,10 +7,8 @@ use crate::{
     annotation_store::owner::AnnotationStore,
     auth_store::{AuditEventStore, JobClearStore},
     catalog::{
-        config::RegistryConfig,
-        coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
+        service::{CatalogAccessError, CatalogQuery},
     },
     features::store::FeatureStore,
     jobs::store::owner::JobStore,
@@ -25,72 +23,51 @@ use super::store_service::JobApplicationStore;
 
 #[derive(Clone)]
 pub(crate) struct DatasetResolverContext {
-    catalog: CatalogSnapshotStore,
-    catalog_scan: CatalogScanCoordinator,
-    registry_config: RegistryConfig,
+    query: CatalogQuery,
     sessions: SessionStore,
 }
 
 impl DatasetResolverContext {
-    pub(crate) fn new(
-        catalog: CatalogSnapshotStore,
-        catalog_scan: CatalogScanCoordinator,
-        registry_config: RegistryConfig,
-        sessions: SessionStore,
-    ) -> Self {
-        Self {
-            catalog,
-            catalog_scan,
-            registry_config,
-            sessions,
-        }
-    }
-
-    fn access(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
+    pub(crate) fn new(query: CatalogQuery, sessions: SessionStore) -> Self {
+        Self { query, sessions }
     }
 
     pub(crate) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
-        self.access().snapshot()
+        self.query.snapshot()
     }
 
     pub(crate) fn dataset_list(
         &self,
     ) -> Result<newvolim_protocol::DatasetList, CatalogAccessError> {
-        self.access().dataset_list()
+        self.query.dataset_list()
     }
 
     pub(crate) fn resolve_canonical_dataset_record(
         &self,
         locator: impl AsRef<str>,
     ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
-        self.access().resolve_canonical_dataset_record(locator)
+        self.query.resolve_canonical_dataset_record(locator)
     }
 
     pub(crate) fn resolve_dataset_record(
         &self,
         locator: impl AsRef<str>,
     ) -> Result<(newvolim_protocol::DatasetId, String, PathBuf), CatalogAccessError> {
-        self.access().resolve_dataset_record(locator)
+        self.query.resolve_dataset_record(locator)
     }
 
     pub(crate) fn resolve_dataset(
         &self,
         locator: impl AsRef<str>,
     ) -> Result<PathBuf, CatalogAccessError> {
-        self.access().resolve_dataset(locator)
+        self.query.resolve_dataset(locator)
     }
 
     pub(crate) fn resolve_features(
         &self,
         locator: impl AsRef<str>,
     ) -> Result<PathBuf, CatalogAccessError> {
-        self.access().resolve_features(locator)
+        self.query.resolve_features(locator)
     }
 
     pub(crate) fn session_for(

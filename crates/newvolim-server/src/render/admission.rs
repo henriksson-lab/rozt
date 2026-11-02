@@ -14,10 +14,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     annotation_store::owner::AnnotationStore,
     catalog::{
-        config::RegistryConfig,
-        coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
+        service::{CatalogAccessError, CatalogQuery},
     },
     features::store::FeatureStore,
     jobs::store::owner::JobStore,
@@ -84,9 +82,7 @@ impl From<CatalogAccessError> for RenderAdmissionError {
 /// upload, authentication, model-training, saved-view, and SAM state.
 #[derive(Clone)]
 pub(crate) struct RenderRouteState {
-    pub(super) catalog: CatalogSnapshotStore,
-    pub(super) catalog_scan: CatalogScanCoordinator,
-    pub(super) registry_config: RegistryConfig,
+    pub(super) catalog_query: CatalogQuery,
     pub(super) sessions: SessionStore,
     pub(super) annotations: AnnotationStore,
     pub(super) features: FeatureStore,
@@ -96,33 +92,24 @@ pub(crate) struct RenderRouteState {
 }
 
 impl RenderRouteState {
-    fn catalog_access(&self) -> CatalogAccess<'_> {
-        CatalogAccess::new(
-            &self.catalog,
-            &self.catalog_scan,
-            &self.registry_config,
-            &self.sessions,
-        )
-    }
-
     fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog_access().resolve_dataset(locator)
+        self.catalog_query.resolve_dataset(locator)
     }
 
     fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
-        self.catalog_access().resolve_features(locator)
+        self.catalog_query.resolve_features(locator)
     }
 
     pub(super) fn resolve_canonical_dataset_record(
         &self,
         locator: &newvolim_protocol::CanonicalDatasetId,
     ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
-        self.catalog_access()
+        self.catalog_query
             .resolve_canonical_dataset_record(locator.as_str())
     }
 
     fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
-        self.catalog_access().snapshot()
+        self.catalog_query.snapshot()
     }
 
     pub(crate) fn next_socket_session_id(&self) -> u64 {

@@ -181,6 +181,31 @@ if sed -n '/pub(super) struct CatalogRouteState/,$p' crates/newvolim-server/src/
     status=1
 fi
 
+# Catalog readers receive the immutable query capability. Reconstructing the former borrowed
+# access bag in consumers, or exposing snapshot installation through CatalogQuery, would restore
+# mutation authority and dependency drift to query paths.
+if rg -n 'CatalogAccess::new|struct CatalogAccess[[:space:]]' \
+    crates/newvolim-server/src -g '*.rs' >/dev/null; then
+    echo 'catalog access must be composed once as CatalogQuery' >&2
+    status=1
+fi
+if rg -n 'fn[[:space:]]+(install|publish|rescan|invalidate)' \
+    crates/newvolim-server/src/catalog/service.rs >/dev/null; then
+    echo 'CatalogQuery must remain immutable and cannot expose publication commands' >&2
+    status=1
+fi
+for source in \
+    crates/newvolim-server/src/dataset/context.rs \
+    crates/newvolim-server/src/jobs/application/context.rs \
+    crates/newvolim-server/src/render/admission.rs \
+    crates/newvolim-server/src/sam/application/context.rs \
+    crates/newvolim-server/src/vessel_tracing/mod.rs; do
+    if rg -n '\b(CatalogSnapshotStore|CatalogScanCoordinator|RegistryConfig)\b' "$source" >/dev/null; then
+        echo "$source: query consumer must receive CatalogQuery, not catalog infrastructure" >&2
+        status=1
+    fi
+done
+
 # HTTP is the sole cookie/header adapter. Keeping transport names and HeaderMap out of the core
 # prevents persistence/authentication changes from silently changing wire behavior.
 if rg -n '(HeaderMap|COOKIE_NAME|CSRF_HEADER_NAME)' \
