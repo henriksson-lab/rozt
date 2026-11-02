@@ -2,7 +2,7 @@ use newvolim_protocol::{
     CatalogScanMode, CatalogScanStatus, CollectionManifest, DatasetVersion, PlateDetail,
 };
 
-use crate::jobs::store::model::DatasetPublication;
+use crate::jobs::repository::domain::DatasetPublication;
 
 #[derive(Clone)]
 pub(crate) struct CatalogService {

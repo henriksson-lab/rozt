@@ -14,7 +14,7 @@ use crate::catalog::model::LiveCatalogSnapshot;
 use crate::catalog::storage::PersistedCatalogSnapshot;
 use crate::clock::unix_now_ms;
 use crate::dataset_revision::zarr_metadata_revision;
-use crate::jobs::store::model::DatasetPublication;
+use crate::jobs::repository::domain::DatasetPublication;
 use crate::server_services::scoped_blocking;
 use newvolim_protocol::{CatalogScanMode, CatalogScanStatus};
 use std::{
