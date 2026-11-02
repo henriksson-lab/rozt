@@ -49,6 +49,10 @@ impl RecoveryPort for JobStore {
         self.repository.lock()
     }
 
+    fn lock_batch_admission(&self) -> Result<std::fs::File, String> {
+        self.repository.durable_launch_state_lock()
+    }
+
     fn detail(&self, id: &str) -> Result<JobDetail, String> {
         self.repository.detail(id)
     }
@@ -95,6 +99,18 @@ impl RecoveryPort for JobStore {
 
     fn release_batch_output_reservations(&self, ids: &[String]) -> Result<(), String> {
         JobOutputPublication::new(self).release_batch_output_reservations(ids)
+    }
+
+    fn release_batch_capacity(&self, ids: &[String]) -> Result<(), String> {
+        let mut claims = self
+            .admission_resources
+            .batch_capacity_claims
+            .lock()
+            .map_err(|_| "batch capacity claim lock was poisoned".to_owned())?;
+        for id in ids {
+            claims.remove(id);
+        }
+        Ok(())
     }
 
     fn output_root_for(&self, output: &ResolvedSeparateOutput) -> Result<&JobOutputRoot, String> {

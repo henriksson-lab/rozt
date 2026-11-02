@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, MutexGuard},
 };
@@ -25,6 +26,7 @@ pub(crate) trait RecoveryPort: Clone + Send + Sync + 'static {
         hooks: Vec<DatasetChangeHook>,
     ) -> Result<(), String>;
     fn lock_jobs(&self) -> Result<MutexGuard<'_, HashMap<String, StoredJob>>, String>;
+    fn lock_batch_admission(&self) -> Result<File, String>;
     fn detail(&self, id: &str) -> Result<JobDetail, String>;
     fn notify(&self);
 
@@ -36,6 +38,7 @@ pub(crate) trait RecoveryPort: Clone + Send + Sync + 'static {
     fn output_reservation_root(&self) -> &Path;
     fn restore_output_reservation(&self, destination: PathBuf, id: String) -> Result<(), String>;
     fn release_batch_output_reservations(&self, ids: &[String]) -> Result<(), String>;
+    fn release_batch_capacity(&self, ids: &[String]) -> Result<(), String>;
     fn output_root_for(&self, output: &ResolvedSeparateOutput) -> Result<&JobOutputRoot, String>;
 
     fn mark_publication_installed(

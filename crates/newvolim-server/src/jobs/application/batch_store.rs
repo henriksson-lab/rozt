@@ -89,6 +89,21 @@ impl JobBatchStore {
     ) -> Result<JobBatchSubmissionResult, String> {
         self.repository.commit_batch_admission(owner, batch_id)
     }
+    pub fn mark_batch_outputs_reserved(
+        &self,
+        owner: &str,
+        batch_id: &str,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        self.repository.mark_batch_outputs_reserved(owner, batch_id)
+    }
+    pub fn mark_batch_children_admitted(
+        &self,
+        owner: &str,
+        batch_id: &str,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        self.repository
+            .mark_batch_children_admitted(owner, batch_id)
+    }
     pub(in super::super) fn prepare_batch_cancellation(
         &self,
         owner: &str,
@@ -104,9 +119,6 @@ impl JobBatchStore {
     ) -> Result<(), String> {
         self.repository
             .record_batch_cancellation_dispatched(id, child_id)
-    }
-    pub fn discard_batch(&self, owner: &str, id: &str) -> Result<(), String> {
-        self.repository.discard_batch(owner, id)
     }
     #[cfg(test)]
     pub fn batch_cancellation_remaining(&self, id: &str) -> Result<Option<Vec<String>>, String> {

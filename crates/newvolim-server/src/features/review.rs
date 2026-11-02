@@ -21,6 +21,7 @@ use super::{
         logical_review_flags, normalize_review_overlay, point_in_polygon, rebuild_review_bitsets,
     },
 };
+use crate::scalar_predicates::{CompiledScalarPredicates, RangeOrder, ScalarRange};
 
 /// Owns review, gate, and population-export behavior for discovered feature tables.
 ///
@@ -719,16 +720,48 @@ impl ReviewFeatures {
         gate: &GateDefinition,
     ) -> Result<Vec<bool>, String> {
         let mut mask = vec![true; table.positions.len()];
+        let ranges = CompiledScalarPredicates::compile(
+            gate.all.iter().filter_map(|clause| match clause {
+                GateClause::Range { range } => Some(ScalarRange {
+                    column: &range.column,
+                    minimum: range.min,
+                    maximum: range.max,
+                }),
+                _ => None,
+            }),
+            RangeOrder::Normalize,
+            |name| {
+                if table.identity_column.as_deref() == Some(name) {
+                    return Err(format!("identity column {name} is not gateable"));
+                }
+                let (index, (_, values)) = table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (column, _))| column == name)
+                    .ok_or_else(|| format!("unknown gate column {name}"))?;
+                let values = values
+                    .as_numbers()
+                    .ok_or_else(|| format!("gate column {name} is not numeric"))?;
+                if values.len() != table.positions.len() {
+                    return Err(format!(
+                        "gate column {name} has {} rows but the object table has {}",
+                        values.len(),
+                        table.positions.len()
+                    ));
+                }
+                Ok(index)
+            },
+        )?;
+        ranges.intersect_mask(&mut mask, |index, row| {
+            Ok(table.columns[*index]
+                .1
+                .as_numbers()
+                .map(|values| values[row]))
+        })?;
         for clause in &gate.all {
             match clause {
-                GateClause::Range { range } => {
-                    let values = Self::numeric_column(table, &range.column)?;
-                    let lo = range.min.min(range.max);
-                    let hi = range.min.max(range.max);
-                    for (included, value) in mask.iter_mut().zip(values) {
-                        *included &= value.is_finite() && *value >= lo && *value <= hi;
-                    }
-                }
+                GateClause::Range { .. } => {}
                 GateClause::Polygon { polygon } => {
                     if polygon.vertices.len() < 3 {
                         return Err("polygon gate needs at least three vertices".into());

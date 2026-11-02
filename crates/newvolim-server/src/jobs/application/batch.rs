@@ -283,6 +283,59 @@ pub(crate) async fn submit_job_batch(
     })?
 }
 
+#[derive(Clone, Copy)]
+enum BatchAdmissionCheckpoint {
+    OutputsReserved,
+    ChildrenAdmitted,
+    Committed,
+}
+
+async fn checkpoint_batch_admission(
+    state: &JobBatchContext,
+    owner: &str,
+    batch_id: &str,
+    checkpoint: BatchAdmissionCheckpoint,
+) -> Result<JobBatchSubmissionResult, String> {
+    let jobs = state.jobs().clone();
+    let owner = owner.to_owned();
+    let batch_id = batch_id.to_owned();
+    state
+        .blocking_work()
+        .run(move || {
+            let batches = crate::jobs::application::batch_store::JobBatchStore::from_store(&jobs);
+            match checkpoint {
+                BatchAdmissionCheckpoint::OutputsReserved => {
+                    batches.mark_batch_outputs_reserved(&owner, &batch_id)
+                }
+                BatchAdmissionCheckpoint::ChildrenAdmitted => {
+                    batches.mark_batch_children_admitted(&owner, &batch_id)
+                }
+                BatchAdmissionCheckpoint::Committed => {
+                    batches.commit_batch_admission(&owner, &batch_id)
+                }
+            }
+        })
+        .await?
+}
+
+async fn rollback_batch_admission(state: &JobBatchContext, batch_id: &str) -> Result<(), String> {
+    let jobs = state.jobs().clone();
+    let batch_id = batch_id.to_owned();
+    state
+        .blocking_work()
+        .run(move || {
+            crate::jobs::recovery::service::JobRecovery::rollback_batch_admission(&jobs, &batch_id)
+        })
+        .await?
+}
+
+fn with_rollback_error(message: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => message,
+        Err(error) => format!("{message}; batch rollback also failed: {error}"),
+    }
+}
+
 async fn coordinate_job_batch(
     state: JobBatchContext,
     actor: String,
@@ -425,15 +478,33 @@ async fn coordinate_job_batch(
     {
         Ok(result) => result,
         Err(message) => {
-            let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
-                .discard_batch(&actor, &admission.batch_id.0);
-            return Err(BatchError::new(BatchErrorKind::Unavailable, message));
+            let rollback = rollback_batch_admission(&state, &admission.batch_id.0).await;
+            return Err(BatchError::new(
+                BatchErrorKind::Unavailable,
+                with_rollback_error(message, rollback),
+            ));
         }
     };
     if let Err(message) = reservation_result {
-        let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
-            .discard_batch(&actor, &admission.batch_id.0);
-        return Err(BatchError::new(BatchErrorKind::Conflict, message));
+        let rollback = rollback_batch_admission(&state, &admission.batch_id.0).await;
+        return Err(BatchError::new(
+            BatchErrorKind::Conflict,
+            with_rollback_error(message, rollback),
+        ));
+    }
+    if let Err(message) = checkpoint_batch_admission(
+        &state,
+        &actor,
+        &admission.batch_id.0,
+        BatchAdmissionCheckpoint::OutputsReserved,
+    )
+    .await
+    {
+        let rollback = rollback_batch_admission(&state, &admission.batch_id.0).await;
+        return Err(BatchError::new(
+            BatchErrorKind::Internal,
+            with_rollback_error(message, rollback),
+        ));
     }
     let mut children = Vec::with_capacity(requests.len());
     for (request, (reserved_job_id, _)) in requests.into_iter().zip(&planned_children) {
@@ -449,22 +520,6 @@ async fn coordinate_job_batch(
         {
             Ok(result) => result,
             Err(error) => {
-                crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(
-                    state.jobs().clone(),
-                )
-                .discard_deferred(
-                    &children
-                        .iter()
-                        .map(|(id, _): &(String, Option<String>)| id.clone())
-                        .collect::<Vec<_>>(),
-                );
-                let _ = crate::jobs::application::store_service::JobApplicationStore::new(
-                    state.jobs().clone(),
-                )
-                .release_batch_output_reservations(&planned_child_ids);
-                let _ =
-                    crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
-                        .discard_batch(&actor, &admission.batch_id.0);
                 let (kind, message) = error.into_parts();
                 let kind = match kind {
                     JobAdmissionErrorKind::Invalid => BatchErrorKind::Invalid,
@@ -472,7 +527,11 @@ async fn coordinate_job_batch(
                     JobAdmissionErrorKind::Unavailable => BatchErrorKind::Unavailable,
                     JobAdmissionErrorKind::Internal => BatchErrorKind::Internal,
                 };
-                return Err(BatchError::new(kind, message));
+                let rollback = rollback_batch_admission(&state, &admission.batch_id.0).await;
+                return Err(BatchError::new(
+                    kind,
+                    with_rollback_error(message, rollback),
+                ));
             }
         };
         children.push((summary.id, Some(input.0)));
@@ -488,31 +547,35 @@ async fn coordinate_job_batch(
             .map(|child| &child.0)
             .collect::<Vec<_>>()
     );
-    let commit_jobs = state.jobs().clone();
-    let commit_owner = actor.clone();
-    let commit_batch = admission.batch_id.0.clone();
-    let result = match state
-        .blocking_work()
-        .run(move || {
-            crate::jobs::application::batch_store::JobBatchStore::from_store(&commit_jobs)
-                .commit_batch_admission(&commit_owner, &commit_batch)
-        })
-        .await
-        .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
+    if let Err(message) = checkpoint_batch_admission(
+        &state,
+        &actor,
+        &admission.batch_id.0,
+        BatchAdmissionCheckpoint::ChildrenAdmitted,
+    )
+    .await
+    {
+        let rollback = rollback_batch_admission(&state, &admission.batch_id.0).await;
+        return Err(BatchError::new(
+            BatchErrorKind::Internal,
+            with_rollback_error(message, rollback),
+        ));
+    }
+    let result = match checkpoint_batch_admission(
+        &state,
+        &actor,
+        &admission.batch_id.0,
+        BatchAdmissionCheckpoint::Committed,
+    )
+    .await
     {
         Ok(result) => result,
         Err(message) => {
-            crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(
-                state.jobs().clone(),
-            )
-            .discard_deferred(&child_ids);
-            let _ = crate::jobs::application::store_service::JobApplicationStore::new(
-                state.jobs().clone(),
-            )
-            .release_batch_output_reservations(&planned_child_ids);
-            let _ = crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
-                .discard_batch(&actor, &admission.batch_id.0);
-            return Err(BatchError::new(BatchErrorKind::Internal, message));
+            let rollback = rollback_batch_admission(&state, &admission.batch_id.0).await;
+            return Err(BatchError::new(
+                BatchErrorKind::Internal,
+                with_rollback_error(message, rollback),
+            ));
         }
     };
     if let (Some(id), Some(revision)) =

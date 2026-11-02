@@ -4,10 +4,10 @@ use crate::jobs::repository::{
     domain::ResolvedJobInput,
     lifecycle::commit_projection_transition,
     monitor::JobMonitor,
-    persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic},
+    persistence::{now_ms, read_json, validate_store_id, write_json_atomic},
     policy::MANIFEST_SCHEMA_VERSION,
     records::StoredJob,
-    upload_lease::{acquire_upload_lease, release_upload_lease},
+    upload_lease::acquire_upload_lease,
 };
 use crate::jobs::store::owner::JobStore;
 use newvolim_protocol::{
@@ -528,36 +528,5 @@ impl JobAdmissionScheduler {
                 );
             }
         }
-    }
-
-    pub fn discard_deferred(&self, ids: &[String]) {
-        let mut removed = false;
-        if let Ok(mut jobs) = self.port.repository().lock() {
-            for id in ids {
-                if jobs
-                    .get(id)
-                    .is_some_and(|job| job.summary.state == JobLifecycleState::Accepted)
-                {
-                    jobs.remove(id);
-                    if let Ok(input) = read_json::<ResolvedJobInput>(
-                        &self
-                            .port
-                            .repository()
-                            .root()
-                            .join(id)
-                            .join("launch/input.json"),
-                    ) {
-                        release_upload_lease(&input.input_root, id);
-                    }
-                    let _ = fs::remove_dir_all(self.port.repository().root().join(id));
-                    removed = true;
-                    let _ = self.port.application().release_output_reservation(id);
-                }
-            }
-        }
-        if removed {
-            let _ = sync_directory(&self.port.repository().root());
-        }
-        self.port.repository().notify();
     }
 }

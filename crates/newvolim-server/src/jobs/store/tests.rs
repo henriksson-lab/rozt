@@ -756,6 +756,148 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
 }
 
 #[test]
+fn batch_admission_requires_every_durable_checkpoint_in_order() {
+    use crate::jobs::repository::records::BatchAdmissionState;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = bead_store(root.path(), false);
+    let batches = crate::jobs::application::batch_store::JobBatchStore::from_store(&store);
+    let admission = batches
+        .begin_batch_admission(
+            "owner",
+            CONVERT_OMEZARR_DEFINITION,
+            1,
+            JobBatchMode::MapEach,
+            vec![("batch-child".into(), Some("image".into()))],
+        )
+        .unwrap();
+    let id = &admission.batch_id.0;
+    assert_eq!(
+        store.repository.read_batch(id).unwrap().admission,
+        BatchAdmissionState::Planned
+    );
+    assert!(batches.commit_batch_admission("owner", id).is_err());
+
+    batches.mark_batch_outputs_reserved("owner", id).unwrap();
+    assert_eq!(
+        store.repository.read_batch(id).unwrap().admission,
+        BatchAdmissionState::Reserved
+    );
+    assert!(batches.commit_batch_admission("owner", id).is_err());
+
+    batches.mark_batch_children_admitted("owner", id).unwrap();
+    assert_eq!(
+        store.repository.read_batch(id).unwrap().admission,
+        BatchAdmissionState::Admitted
+    );
+    batches.commit_batch_admission("owner", id).unwrap();
+    assert_eq!(
+        store.repository.read_batch(id).unwrap().admission,
+        BatchAdmissionState::Committed
+    );
+    assert!(
+        crate::jobs::recovery::service::JobRecovery::rollback_batch_admission(&store, id).is_err()
+    );
+}
+
+#[test]
+fn partial_batch_admission_rollback_clears_every_child_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let store = bead_store(root.path(), false);
+    let ids = vec!["partial-child-a".to_owned(), "partial-child-b".to_owned()];
+    let batches = crate::jobs::application::batch_store::JobBatchStore::from_store(&store);
+    let admission = batches
+        .begin_batch_admission(
+            "owner",
+            CONVERT_OMEZARR_DEFINITION,
+            1,
+            JobBatchMode::MapEach,
+            vec![(ids[0].clone(), None), (ids[1].clone(), None)],
+        )
+        .unwrap();
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
+        .claim_batch_capacity("owner", &ids)
+        .unwrap();
+
+    let upload_a = root.path().join("upload-a/data");
+    let upload_b = root.path().join("upload-b/data");
+    for upload in [&upload_a, &upload_b] {
+        fs::create_dir_all(upload).unwrap();
+        write_json_atomic(
+            &upload.parent().unwrap().join("manifest.json"),
+            &json!({"id":"upload", "complete":true}),
+        )
+        .unwrap();
+    }
+    let request_a = conversion_request("partial-a.ome.zarr");
+    let request_b = conversion_request("partial-b.ome.zarr");
+    crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+        .reserve_batch_outputs(&[
+            (ids[0].clone(), request_a.clone(), upload_a.clone()),
+            (ids[1].clone(), request_b, upload_b),
+        ])
+        .unwrap();
+    batches
+        .mark_batch_outputs_reserved("owner", &admission.batch_id.0)
+        .unwrap();
+
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
+        .submit_deferred_for_batch(
+            request_a,
+            upload_a.clone(),
+            upload_a,
+            Vec::new(),
+            Vec::new(),
+            None,
+            "owner".into(),
+            None,
+            ids[0].clone(),
+        )
+        .unwrap();
+    assert!(store.root().join(&ids[0]).is_dir());
+    assert_eq!(
+        store
+            .admission_resources
+            .batch_capacity_claims
+            .lock()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    crate::jobs::recovery::service::JobRecovery::rollback_batch_admission(
+        &store,
+        &admission.batch_id.0,
+    )
+    .unwrap();
+
+    assert!(ids.iter().all(|id| !store.root().join(id).exists()));
+    assert!(
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store
+        .publication
+        .output_reservations
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .admission_resources
+        .batch_capacity_claims
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(!store
+        .root()
+        .join("launch-batches")
+        .join(format!("{}.json", admission.batch_id.0))
+        .exists());
+}
+
+#[test]
 fn batch_cancellation_checkpoints_each_dispatched_child() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);

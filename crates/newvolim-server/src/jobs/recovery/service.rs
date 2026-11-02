@@ -21,7 +21,7 @@ use crate::jobs::repository::persistence::{
     write_json_atomic,
 };
 use crate::jobs::repository::policy::MANIFEST_SCHEMA_VERSION;
-use crate::jobs::repository::records::{BatchAdmissionState, PersistedJobBatch, StoredJob};
+use crate::jobs::repository::records::{PersistedJobBatch, StoredJob};
 use crate::jobs::repository::upload_lease::release_upload_lease;
 use newvolim_protocol::{
     DatasetId, JobEvent, JobLifecycleState, JobManifest, JobOutputTarget, JobStateMachine,
@@ -692,32 +692,85 @@ impl JobRecovery {
         }) {
             let path = entry.path();
             let persisted = read_json::<PersistedJobBatch>(&path)?;
-            if persisted.admission == BatchAdmissionState::Committed {
+            if persisted.admission.committed() {
                 continue;
             }
-            let child_ids = persisted
-                .result
-                .jobs
-                .iter()
-                .map(|child| child.job_id.0.clone())
-                .collect::<Vec<_>>();
-            for child in &persisted.result.jobs {
-                let child_directory = store.root().join(&child.job_id.0);
-                if child_directory.is_dir() {
-                    fs::remove_dir_all(&child_directory).map_err(|error| {
-                        format!(
-                            "rollback incomplete batch child {}: {error}",
-                            child_directory.display()
-                        )
-                    })?;
-                }
-            }
-            store.release_batch_output_reservations(&child_ids)?;
-            remove_file_durable(&path)
-                .map_err(|error| format!("remove incomplete batch {}: {error}", path.display()))?;
+            Self::rollback_incomplete_batch_admission(store, &path)?;
         }
         sync_directory(&directory)?;
         sync_directory(&store.root())
+    }
+
+    /// The only compensation path for a journaled-but-uncommitted batch. It is safe both during
+    /// live admission and startup recovery: predeclared children are deferred, so none can have
+    /// executed before the journal reaches `Committed`.
+    pub(crate) fn rollback_incomplete_batch_admission(
+        store: &impl RecoveryPort,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let _admission_guard = store.lock_batch_admission()?;
+        let persisted = read_json::<PersistedJobBatch>(path)?;
+        if persisted.admission.committed() {
+            return Err("committed batch admission cannot be rolled back".into());
+        }
+        let child_ids = persisted
+            .result
+            .jobs
+            .iter()
+            .map(|child| child.job_id.0.clone())
+            .collect::<Vec<_>>();
+        let mut failures = Vec::new();
+        match store.lock_jobs() {
+            Ok(mut jobs) => {
+                for id in &child_ids {
+                    jobs.remove(id);
+                }
+            }
+            Err(error) => failures.push(format!("remove deferred child projections: {error}")),
+        }
+        for child_id in &child_ids {
+            let child_directory = store.root().join(child_id);
+            let input_path = child_directory.join("launch/input.json");
+            if let Ok(input) = read_json::<ResolvedJobInput>(&input_path) {
+                release_upload_lease(&input.input_root, child_id);
+            }
+            if child_directory.is_dir() {
+                if let Err(error) = fs::remove_dir_all(&child_directory) {
+                    failures.push(format!(
+                        "rollback incomplete batch child {}: {error}",
+                        child_directory.display()
+                    ));
+                }
+            }
+        }
+        if let Err(error) = store.release_batch_capacity(&child_ids) {
+            failures.push(format!("release batch capacity: {error}"));
+        }
+        if let Err(error) = store.release_batch_output_reservations(&child_ids) {
+            failures.push(format!("release batch output reservations: {error}"));
+        }
+        if !failures.is_empty() {
+            // Retain the journal as the durable retry authority until every compensation succeeds.
+            return Err(failures.join("; "));
+        }
+        remove_file_durable(path)
+            .map_err(|error| format!("remove incomplete batch {}: {error}", path.display()))?;
+        sync_directory(&store.root().join("launch-batches"))?;
+        sync_directory(store.root())?;
+        store.notify();
+        Ok(())
+    }
+
+    pub(crate) fn rollback_batch_admission(
+        store: &impl RecoveryPort,
+        batch_id: &str,
+    ) -> Result<(), String> {
+        validate_store_id(batch_id)?;
+        let path = store
+            .root()
+            .join("launch-batches")
+            .join(format!("{batch_id}.json"));
+        Self::rollback_incomplete_batch_admission(store, &path)
     }
 
     fn recover_batch_cancellations(store: &impl RecoveryPort) -> Result<(), String> {

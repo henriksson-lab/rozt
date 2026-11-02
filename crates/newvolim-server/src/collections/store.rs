@@ -19,6 +19,8 @@ use parquet::{
     record::Field,
 };
 
+use crate::scalar_predicates::{CompiledScalarPredicates, RangeOrder, ScalarRange};
+
 #[derive(Clone, Debug)]
 struct CollectionRecord {
     manifest_path: PathBuf,
@@ -292,8 +294,8 @@ impl CollectionCatalog {
                 id: record.manifest.id.clone(),
                 display_name: record.manifest.display_name.clone(),
                 observation_count: record.manifest.observation_count,
-                source_count: record.manifest.sources.len(),
-                embedding_count: record.manifest.embeddings.len(),
+                source_count: record.manifest.sources.len() as u64,
+                embedding_count: record.manifest.embeddings.len() as u64,
                 created_at_ms: record.manifest.provenance.created_at_ms,
             })
             .collect::<Vec<_>>();
@@ -449,12 +451,9 @@ impl CollectionCatalog {
                 if !selected {
                     continue;
                 }
-                let fields = row
-                    .get_column_iter()
-                    .map(|(name, value)| (name.as_str(), value))
-                    .collect::<HashMap<_, _>>();
-                let object_id = integer_field(&fields, "object_id")?;
-                let timepoint = optional_integer_field(&fields, "timepoint")?
+                let fields = RowFields::new(&row);
+                let object_id = integer_field(fields, "object_id")?;
+                let timepoint = optional_integer_field(fields, "timepoint")?
                     .map(|value| {
                         u32::try_from(value).map_err(|_| "timepoint exceeds u32".to_owned())
                     })
@@ -462,9 +461,9 @@ impl CollectionCatalog {
                 let coordinates = embedding
                     .coordinate_columns
                     .iter()
-                    .map(|name| numeric_field(&fields, name).map(|value| value as f32))
+                    .map(|name| numeric_field(fields, name).map(|value| value as f32))
                     .collect::<Result<Vec<_>, _>>()?;
-                let locator = locator_fields(&fields)?;
+                let locator = locator_fields(fields)?;
                 let object = ObjectRef {
                     authority: source.authority.clone(),
                     dataset_id: source.dataset_id.clone(),
@@ -556,14 +555,11 @@ impl CollectionCatalog {
             .map_err(|error| error.to_string())?
         {
             let row = row.map_err(|error| error.to_string())?;
-            let fields = row
-                .get_column_iter()
-                .map(|(name, value)| (name.as_str(), value))
-                .collect::<HashMap<_, _>>();
-            if integer_field(&fields, "object_id")? != object.object_id {
+            let fields = RowFields::new(&row);
+            if integer_field(fields, "object_id")? != object.object_id {
                 continue;
             }
-            let row_timepoint = optional_integer_field(&fields, "timepoint")?
+            let row_timepoint = optional_integer_field(fields, "timepoint")?
                 .map(|value| u32::try_from(value).map_err(|_| "timepoint exceeds u32".to_owned()))
                 .transpose()?;
             if row_timepoint != object.timepoint {
@@ -572,7 +568,7 @@ impl CollectionCatalog {
             let located = LocatedObject {
                 object: object.clone(),
                 source_revision: source.revision.clone(),
-                locator: locator_fields(&fields)?,
+                locator: locator_fields(fields)?,
                 stale: false,
             };
             self.locators
@@ -605,7 +601,8 @@ impl CollectionQueryEngine for CollectionCatalog {
         collection: &CollectionId,
         request: &CollectionHistogramRequest,
     ) -> Result<Option<CollectionHistogram>, String> {
-        validate_query_request(self, collection, &request.column, &request.predicates)?;
+        let predicates =
+            compile_query_predicates(self, collection, &request.column, &request.predicates)?;
         let manifest = self
             .manifest(collection)?
             .ok_or_else(|| "collection not found".to_owned())?;
@@ -649,14 +646,14 @@ impl CollectionQueryEngine for CollectionCatalog {
         let mut total_count = 0_u64;
         let visited = self.visit_rows(collection, |source, row| {
             total_count += 1;
-            let fields = row_fields(row);
-            if !matches_predicates(&fields, &request.predicates)? {
+            let fields = RowFields::new(row);
+            if !matches_collection_predicates(&predicates, source, fields)? {
                 return Ok(());
             }
             let group = group_column
                 .and_then(|column| categorical_value(source, column.scope, &column.name))
                 .and_then(|value| category_index.get(&value).copied());
-            match optional_numeric_field(&fields, &request.column)? {
+            match optional_numeric_field(fields, &request.column)? {
                 Some(value) => {
                     values.push(value);
                     if let Some(group) = group {
@@ -754,7 +751,7 @@ impl CollectionQueryEngine for CollectionCatalog {
                 "embedding query axes must be two or three distinct stored coordinates".into(),
             );
         }
-        validate_query_request(
+        let predicates = compile_query_predicates(
             self,
             collection,
             embedding
@@ -764,7 +761,7 @@ impl CollectionQueryEngine for CollectionCatalog {
             &request.predicates,
         )?;
         if let Some(column) = &request.color_column {
-            validate_query_request(self, collection, column, &[])?;
+            compile_query_predicates(self, collection, column, &[])?;
         }
         let color_column = request
             .color_column
@@ -788,7 +785,7 @@ impl CollectionQueryEngine for CollectionCatalog {
         let mut category_counts = vec![0_u64; category_values.len()];
         let mut matching = 0_u64;
         self.visit_rows(collection, |source, row| {
-            if matches_predicates(&row_fields(row), &request.predicates)? {
+            if matches_collection_predicates(&predicates, source, RowFields::new(row))? {
                 matching += 1;
                 if let Some(column) = color_column {
                     if let Some(value) = categorical_value(source, column.scope, &column.name) {
@@ -805,8 +802,8 @@ impl CollectionQueryEngine for CollectionCatalog {
         let mut match_index = 0_u64;
         let mut points = Vec::with_capacity(matching.min(limit) as usize);
         self.visit_rows(collection, |source, row| {
-            let fields = row_fields(row);
-            if !matches_predicates(&fields, &request.predicates)? {
+            let fields = RowFields::new(row);
+            if !matches_collection_predicates(&predicates, source, fields)? {
                 return Ok(());
             }
             let selected = match_index % stride == 0 && points.len() < limit as usize;
@@ -819,21 +816,21 @@ impl CollectionQueryEngine for CollectionCatalog {
                 dataset_id: source.dataset_id.clone(),
                 table_id: source.table_id.clone(),
                 identity_domain: source.identity_domain.clone(),
-                object_id: integer_field(&fields, "object_id")?,
-                timepoint: optional_integer_field(&fields, "timepoint")?
+                object_id: integer_field(fields, "object_id")?,
+                timepoint: optional_integer_field(fields, "timepoint")?
                     .map(|value| {
                         u32::try_from(value).map_err(|_| "timepoint exceeds u32".to_owned())
                     })
                     .transpose()?,
             };
-            let locator = locator_fields(&fields)?;
+            let locator = locator_fields(fields)?;
             let point = EmbeddingPoint {
                 object: object.clone(),
                 source_revision: source.revision.clone(),
                 locator: locator.clone(),
                 coordinates: axes
                     .iter()
-                    .map(|column| numeric_field(&fields, column).map(|value| value as f32))
+                    .map(|column| numeric_field(fields, column).map(|value| value as f32))
                     .collect::<Result<Vec<_>, _>>()?,
                 color_value: request
                     .color_column
@@ -843,7 +840,7 @@ impl CollectionQueryEngine for CollectionCatalog {
                             column.scope == CollectionColumnScope::Observation
                         })
                     })
-                    .map(|column| optional_numeric_field(&fields, column))
+                    .map(|column| optional_numeric_field(fields, column))
                     .transpose()?
                     .flatten(),
                 color_category: color_column
@@ -921,12 +918,18 @@ fn categorical_color(index: usize) -> [u8; 3] {
     OKABE_ITO[index % OKABE_ITO.len()]
 }
 
-fn validate_query_request(
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CollectionScalarColumn {
+    Observation(String),
+    Dataset(String),
+}
+
+fn compile_query_predicates(
     catalog: &CollectionCatalog,
     collection: &CollectionId,
     value_column: &str,
     predicates: &[CollectionRangePredicate],
-) -> Result<(), String> {
+) -> Result<CompiledScalarPredicates<CollectionScalarColumn>, String> {
     let manifest = catalog
         .manifest(collection)?
         .ok_or_else(|| "collection not found".to_owned())?;
@@ -934,54 +937,86 @@ fn validate_query_request(
     if !known(value_column) {
         return Err(format!("collection has no column {value_column}"));
     }
-    for predicate in predicates {
-        if !known(&predicate.column)
-            || !predicate.minimum.is_finite()
-            || !predicate.maximum.is_finite()
-            || predicate.minimum > predicate.maximum
-        {
-            return Err(format!("invalid range predicate for {}", predicate.column));
-        }
-    }
-    Ok(())
+    CompiledScalarPredicates::compile(
+        predicates.iter().map(|predicate| ScalarRange {
+            column: &predicate.column,
+            minimum: predicate.minimum,
+            maximum: predicate.maximum,
+        }),
+        RangeOrder::RejectReversed,
+        |name| {
+            let column = manifest
+                .columns
+                .iter()
+                .find(|column| column.name == name)
+                .ok_or_else(|| format!("collection has no column {name}"))?;
+            if !matches!(
+                column.data_type,
+                CollectionColumnType::UnsignedInteger
+                    | CollectionColumnType::SignedInteger
+                    | CollectionColumnType::Float
+            ) {
+                return Err(format!("collection column {name} is not numeric"));
+            }
+            Ok(match column.scope {
+                CollectionColumnScope::Observation => {
+                    CollectionScalarColumn::Observation(name.to_owned())
+                }
+                CollectionColumnScope::Dataset => CollectionScalarColumn::Dataset(name.to_owned()),
+            })
+        },
+    )
 }
 
-fn row_fields(row: &parquet::record::Row) -> HashMap<&str, &Field> {
-    row.get_column_iter()
-        .map(|(name, value)| (name.as_str(), value))
-        .collect()
-}
-
-fn matches_predicates(
-    fields: &HashMap<&str, &Field>,
-    predicates: &[CollectionRangePredicate],
+fn matches_collection_predicates(
+    predicates: &CompiledScalarPredicates<CollectionScalarColumn>,
+    source: &CollectionSource,
+    fields: RowFields<'_>,
 ) -> Result<bool, String> {
-    for predicate in predicates {
-        let Some(value) = optional_numeric_field(fields, &predicate.column)? else {
-            return Ok(false);
-        };
-        if value < predicate.minimum || value > predicate.maximum {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    predicates.matches(|column| match column {
+        CollectionScalarColumn::Observation(name) => optional_numeric_field(fields, name),
+        CollectionScalarColumn::Dataset(name) => Ok(source
+            .image_metadata
+            .get(name)
+            .and_then(image_metadata_number)),
+    })
 }
 
-fn optional_numeric_field(
-    fields: &HashMap<&str, &Field>,
-    name: &str,
-) -> Result<Option<f64>, String> {
+fn image_metadata_number(property: &ImageMetadataProperty) -> Option<f64> {
+    match property {
+        ImageMetadataProperty::Integer { value, .. } => Some(*value as f64),
+        ImageMetadataProperty::Float { value, .. } if value.is_finite() => Some(*value),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowFields<'a> {
+    row: &'a parquet::record::Row,
+}
+
+impl<'a> RowFields<'a> {
+    fn new(row: &'a parquet::record::Row) -> Self {
+        Self { row }
+    }
+
+    fn get(self, name: &str) -> Option<&'a Field> {
+        self.row
+            .get_column_iter()
+            .find_map(|(column, value)| (column == name).then_some(value))
+    }
+}
+
+fn optional_numeric_field(fields: RowFields<'_>, name: &str) -> Result<Option<f64>, String> {
     match fields.get(name) {
         None | Some(Field::Null) => Ok(None),
-        Some(value) => value
-            .to_string()
-            .parse::<f64>()
+        Some(value) => field_number(value)
             .map(Some)
-            .map_err(|_| format!("collection column {name} is not numeric")),
+            .ok_or_else(|| format!("collection column {name} is not numeric")),
     }
 }
 
-fn locator_fields(fields: &HashMap<&str, &Field>) -> Result<ObjectLocator, String> {
+fn locator_fields(fields: RowFields<'_>) -> Result<ObjectLocator, String> {
     let locator = ObjectLocator {
         centroid_xyz: [
             numeric_field(fields, "centroid_x")?,
@@ -1003,40 +1038,66 @@ fn locator_fields(fields: &HashMap<&str, &Field>) -> Result<ObjectLocator, Strin
     Ok(locator)
 }
 
-fn numeric_field(fields: &HashMap<&str, &Field>, name: &str) -> Result<f64, String> {
+fn numeric_field(fields: RowFields<'_>, name: &str) -> Result<f64, String> {
     let value = fields
         .get(name)
         .ok_or_else(|| format!("collection partition lacks column {name}"))?;
-    let number = value
-        .to_string()
-        .parse::<f64>()
-        .map_err(|_| format!("collection column {name} is not numeric"))?;
+    let number =
+        field_number(value).ok_or_else(|| format!("collection column {name} is not numeric"))?;
     number
         .is_finite()
         .then_some(number)
         .ok_or_else(|| format!("collection column {name} is not finite"))
 }
 
-fn integer_field(fields: &HashMap<&str, &Field>, name: &str) -> Result<u64, String> {
-    fields
+fn integer_field(fields: RowFields<'_>, name: &str) -> Result<u64, String> {
+    let value = fields
         .get(name)
-        .ok_or_else(|| format!("collection partition lacks column {name}"))?
-        .to_string()
-        .parse::<u64>()
-        .map_err(|_| format!("collection column {name} is not an unsigned integer"))
+        .ok_or_else(|| format!("collection partition lacks column {name}"))?;
+    field_unsigned_integer(value)
+        .ok_or_else(|| format!("collection column {name} is not an unsigned integer"))
 }
 
-fn optional_integer_field(
-    fields: &HashMap<&str, &Field>,
-    name: &str,
-) -> Result<Option<u64>, String> {
+fn optional_integer_field(fields: RowFields<'_>, name: &str) -> Result<Option<u64>, String> {
     match fields.get(name) {
         None | Some(Field::Null) => Ok(None),
-        Some(value) => value
-            .to_string()
-            .parse::<u64>()
+        Some(value) => field_unsigned_integer(value)
             .map(Some)
-            .map_err(|_| format!("collection column {name} is not an unsigned integer")),
+            .ok_or_else(|| format!("collection column {name} is not an unsigned integer")),
+    }
+}
+
+fn field_number(value: &Field) -> Option<f64> {
+    Some(match value {
+        Field::Byte(value) => f64::from(*value),
+        Field::Short(value) => f64::from(*value),
+        Field::Int(value) => f64::from(*value),
+        Field::Long(value) => *value as f64,
+        Field::UByte(value) => f64::from(*value),
+        Field::UShort(value) => f64::from(*value),
+        Field::UInt(value) => f64::from(*value),
+        Field::ULong(value) => *value as f64,
+        Field::Float16(value) => f64::from(value.to_f32()),
+        Field::Float(value) => f64::from(*value),
+        Field::Double(value) => *value,
+        // Decimal is not produced by ROZT collection jobs. Preserve imported decimal support
+        // without making the primitive numeric hot path allocate.
+        Field::Decimal(value) => value.to_string().parse().ok()?,
+        _ => return None,
+    })
+}
+
+fn field_unsigned_integer(value: &Field) -> Option<u64> {
+    match value {
+        Field::Byte(value) => u64::try_from(*value).ok(),
+        Field::Short(value) => u64::try_from(*value).ok(),
+        Field::Int(value) => u64::try_from(*value).ok(),
+        Field::Long(value) => u64::try_from(*value).ok(),
+        Field::UByte(value) => Some(u64::from(*value)),
+        Field::UShort(value) => Some(u64::from(*value)),
+        Field::UInt(value) => Some(u64::from(*value)),
+        Field::ULong(value) => Some(*value),
+        _ => None,
     }
 }
 

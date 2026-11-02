@@ -6,8 +6,8 @@ use super::persistence::{
 };
 use super::policy::LAUNCH_DRAFT_LIFETIME_MS;
 use super::records::{
-    BatchAdmissionState, BatchCancellationIntent, PersistedJobBatch, PersistedLaunchDraft,
-    StoredJob,
+    BatchAdmissionEvent, BatchAdmissionState, BatchCancellationIntent, PersistedJobBatch,
+    PersistedLaunchDraft, StoredJob,
 };
 use fs2::FileExt;
 use newvolim_protocol::{
@@ -30,7 +30,7 @@ impl JobRepository {
     /// Hold this guard across every launch-draft or batch read/modify/write transaction. The
     /// in-process mutex provides cheap thread exclusion; the file lock extends the same critical
     /// section to other ROZT processes sharing this job-state root.
-    fn durable_launch_state_lock(&self) -> Result<File, String> {
+    pub(in crate::jobs) fn durable_launch_state_lock(&self) -> Result<File, String> {
         let path = self.root().join("launch-state.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -197,7 +197,18 @@ impl JobRepository {
         let directory = self.root().join("launch-batches");
         fs::create_dir_all(&directory)
             .map_err(|error| format!("create launch batch directory: {error}"))?;
-        write_json_atomic(&directory.join(format!("{}.json", batch_id.0)), &persisted)?;
+        let path = directory.join(format!("{}.json", batch_id.0));
+        if let Err(error) = write_json_atomic(&path, &persisted) {
+            // As with later checkpoints, an atomic replacement can become visible before a final
+            // directory sync reports failure. Recover the generated identity instead of leaving a
+            // live orphan journal which the coordinator cannot compensate.
+            if let Ok(observed) = self.read_batch(&batch_id.0) {
+                if observed.owner == owner && observed.admission == BatchAdmissionState::Planned {
+                    return Ok(observed.result);
+                }
+            }
+            return Err(error);
+        }
         Ok(result)
     }
 
@@ -233,7 +244,7 @@ impl JobRepository {
             owner: owner.to_owned(),
             definition_id: definition_id.to_owned(),
             definition_version,
-            admission: BatchAdmissionState::Preparing,
+            admission: BatchAdmissionState::Planned,
             cancellation: None,
             result: result.clone(),
         };
@@ -249,6 +260,31 @@ impl JobRepository {
         owner: &str,
         batch_id: &str,
     ) -> Result<JobBatchSubmissionResult, String> {
+        self.advance_batch_admission(owner, batch_id, BatchAdmissionEvent::Commit)
+    }
+
+    pub fn mark_batch_outputs_reserved(
+        &self,
+        owner: &str,
+        batch_id: &str,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        self.advance_batch_admission(owner, batch_id, BatchAdmissionEvent::OutputsReserved)
+    }
+
+    pub fn mark_batch_children_admitted(
+        &self,
+        owner: &str,
+        batch_id: &str,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        self.advance_batch_admission(owner, batch_id, BatchAdmissionEvent::ChildrenAdmitted)
+    }
+
+    fn advance_batch_admission(
+        &self,
+        owner: &str,
+        batch_id: &str,
+        event: BatchAdmissionEvent,
+    ) -> Result<JobBatchSubmissionResult, String> {
         let _guard = self
             .launch_state_lock()
             .lock()
@@ -258,14 +294,23 @@ impl JobRepository {
         if persisted.owner != owner {
             return Err("job batch does not exist".into());
         }
-        persisted.admission = BatchAdmissionState::Committed;
-        write_json_atomic(
-            &self
-                .root()
-                .join("launch-batches")
-                .join(format!("{batch_id}.json")),
-            &persisted,
-        )?;
+        let next = persisted.admission.apply(event).map_err(str::to_owned)?;
+        persisted.admission = next;
+        let path = self
+            .root()
+            .join("launch-batches")
+            .join(format!("{batch_id}.json"));
+        if let Err(error) = write_json_atomic(&path, &persisted) {
+            // Atomic replacement may have reached durable storage before a directory sync reports
+            // an error. Observe the authoritative record before telling the caller to compensate;
+            // a committed batch must never be reported as failed and submitted twice.
+            if let Ok(observed) = self.read_batch(batch_id) {
+                if observed.owner == owner && observed.admission == next {
+                    return Ok(observed.result);
+                }
+            }
+            return Err(error);
+        }
         Ok(persisted.result)
     }
 
@@ -280,7 +325,7 @@ impl JobRepository {
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
         let mut stored = self.read_batch(id)?;
-        if stored.owner != owner || stored.admission != BatchAdmissionState::Committed {
+        if stored.owner != owner || !stored.admission.committed() {
             return Err("job batch does not exist".into());
         }
         if stored.cancellation.is_none() {
@@ -336,25 +381,6 @@ impl JobRepository {
         Ok(())
     }
 
-    pub fn discard_batch(&self, owner: &str, id: &str) -> Result<(), String> {
-        let _guard = self
-            .launch_state_lock()
-            .lock()
-            .map_err(|_| "launch state lock was poisoned".to_owned())?;
-        let _durable_guard = self.durable_launch_state_lock()?;
-        let stored = self.read_batch(id)?;
-        if stored.owner != owner {
-            return Err("job batch does not exist".into());
-        }
-        remove_file_durable(
-            &self
-                .root()
-                .join("launch-batches")
-                .join(format!("{id}.json")),
-        )
-        .map_err(|error| format!("discard job batch: {error}"))
-    }
-
     /// Fold a batch from the in-memory job projection. This never opens child manifests, logs or
     /// progress streams, so polling a batch is O(children) over cheap lifecycle summaries.
     pub fn batch_summary(&self, owner: &str, id: &str) -> Result<JobBatchSummary, String> {
@@ -362,7 +388,7 @@ impl JobRepository {
         if stored.owner != owner {
             return Err("job batch does not exist".into());
         }
-        if stored.admission != BatchAdmissionState::Committed {
+        if !stored.admission.committed() {
             return Err("job batch admission is incomplete".into());
         }
         let jobs = self.lock()?;
