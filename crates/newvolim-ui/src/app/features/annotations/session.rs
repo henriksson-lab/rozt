@@ -1,14 +1,14 @@
 //! Annotation feature operations.
-use super::http_client::{delete_route, get_route, post_route, put_route, put_route_binary};
-use super::{
-    annotation_geometry, api, assign_distinct_colors, effective_placement, spawn_local, Annotation,
-    AnnotationCommand, AnnotationDomainStore, AnnotationPlane, AnnotationTool, AnnotationViewStyle,
-    Geometry, HashMap, LineProfileView, PanePreset, Plane, Session,
-};
 use crate::api::{
     normalized_focus_xyz, AnnotationLayer, AnnotationLayerCreateRequest, AnnotationLayerKind,
     Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfaceTarget,
+};
+use crate::app::http_client::{delete_route, get_route, post_route, put_route, put_route_binary};
+use crate::app::{
+    annotation_geometry, api, assign_distinct_colors, effective_placement, spawn_local, Annotation,
+    AnnotationCommand, AnnotationDomainStore, AnnotationPlane, AnnotationTool, AnnotationViewStyle,
+    Geometry, HashMap, LineProfileView, PanePreset, Plane, Session,
 };
 use leptos::prelude::*;
 
@@ -440,10 +440,11 @@ impl Session {
             .is_some_and(|shape| shape[2] == 1)
             && self.presentation_store().pane_preset().get_untracked() != PanePreset::TwoDProfile
         {
-            self.presentation_store()
-                .apply(super::PresentationCommand::PreviousPaneRemembered(Some(
+            self.presentation_store().apply(
+                crate::app::PresentationCommand::PreviousPaneRemembered(Some(
                     self.presentation_store().pane_preset().get_untracked(),
-                )));
+                )),
+            );
             self.set_pane_preset(PanePreset::TwoDProfile);
         }
         let channels = layer
@@ -454,8 +455,8 @@ impl Session {
             .collect::<Vec<_>>();
         if channels.is_empty() {
             self.measurement_store()
-                .apply(super::MeasurementCommand::Profile(
-                    super::ProfileTransition::Open(LineProfileView {
+                .apply(crate::app::MeasurementCommand::Profile(
+                    crate::app::ProfileTransition::Open(LineProfileView {
                         plane,
                         line,
                         level,
@@ -471,8 +472,8 @@ impl Session {
             .profile_generation()
             .wrapping_add(1);
         self.measurement_store()
-            .apply(super::MeasurementCommand::Profile(
-                super::ProfileTransition::RequestStarted {
+            .apply(crate::app::MeasurementCommand::Profile(
+                crate::app::ProfileTransition::RequestStarted {
                     generation,
                     view: LineProfileView {
                         plane,
@@ -514,8 +515,8 @@ impl Session {
                 return;
             }
             self.measurement_store()
-                .apply(super::MeasurementCommand::Profile(
-                    super::ProfileTransition::RequestFinished {
+                .apply(crate::app::MeasurementCommand::Profile(
+                    crate::app::ProfileTransition::RequestFinished {
                         generation,
                         result: result.map_err(|message| message.to_string()),
                     },
@@ -525,8 +526,8 @@ impl Session {
 
     pub(in crate::app) fn close_line_profile(self) {
         self.measurement_store()
-            .apply(super::MeasurementCommand::Profile(
-                super::ProfileTransition::Close,
+            .apply(crate::app::MeasurementCommand::Profile(
+                crate::app::ProfileTransition::Close,
             ));
         self.annotation_store()
             .dispatch(AnnotationCommand::ClearDraft);
@@ -536,8 +537,9 @@ impl Session {
                     .previous_preset()
                     .unwrap_or(PanePreset::TwoDReview),
             );
-            self.presentation_store()
-                .apply(super::PresentationCommand::PreviousPaneRemembered(None));
+            self.presentation_store().apply(
+                crate::app::PresentationCommand::PreviousPaneRemembered(None),
+            );
         }
     }
 

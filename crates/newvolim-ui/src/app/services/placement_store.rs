@@ -1,7 +1,7 @@
 //! Multi-image placement and instance-overlay service ownership.
-use super::instance_overlays::{InstanceOverlayKey, SourceOverlaySelection};
-use super::{Arc, HashMap, HashSet};
 use crate::api::RigidPlacement;
+use crate::app::instance_overlays::{InstanceOverlayKey, SourceOverlaySelection};
+use crate::app::{Arc, HashMap, HashSet};
 use leptos::prelude::*;
 
 #[derive(Clone)]

@@ -12,7 +12,7 @@ use crate::scene_requests::{
 };
 use leptos::prelude::*;
 
-use super::{
+use crate::app::{
     scene_mutation::{SceneMutation, SceneMutationTicket},
     CachedVolumeFrame, Socket, VolumeInteractionProfile, VolumeInteractionTelemetry,
     VolumePresentationKey, VolumeProfileKey, VolumeRequestStart, CHUNK_CACHE_WORDS,

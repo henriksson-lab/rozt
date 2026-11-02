@@ -1,16 +1,16 @@
 //! Dataset sidebar views.
-use super::feature_store::{label3d_mode_control, FeatureCommand, Label3dMode, LayerId};
-use super::{
+use crate::api::{
+    annotation_layer_url, color_hex, movie_keyframe_thumbnail_url, parse_color_hex,
+    AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
+    MovieOutputFormat, MovieTrack, ReviewOperation,
+};
+use crate::app::feature_store::{label3d_mode_control, FeatureCommand, Label3dMode, LayerId};
+use crate::app::{
     is_identity_column, job_state_name, js_error, selected_object_id, show_share_link, spawn_local,
     AnnotationCommand, AnnotationSourceControl, AnnotationTool, ChannelRow, ImageGroupControls,
     ImageMetadataEditor, InstanceOverlaysControl, MergePick, ObjectDisplayMode, ObjectType,
     PlacementControls, Plane, Session, SurfaceControls, TrackingControls, WorkspacePage,
     BUILD_PYRAMID_DEFINITION,
-};
-use crate::api::{
-    annotation_layer_url, color_hex, movie_keyframe_thumbnail_url, parse_color_hex,
-    AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
-    MovieOutputFormat, MovieTrack, ReviewOperation,
 };
 use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
 use leptos::prelude::*;
@@ -431,12 +431,12 @@ fn SamObjectControls() -> impl IntoView {
                         disabled=move || session.segmentation_store().models().get().is_empty()
                         on:change=move |ev| {
                             let revision = event_target_value(&ev);
-                            session.segmentation_store().apply(super::SegmentationCommand::ModelSelected((!revision.is_empty()).then_some(revision)));
-                            session.segmentation_store().apply(super::SegmentationCommand::PreviewChanged(None));
-                            session.segmentation_store().apply(super::SegmentationCommand::CorrectionsLoaded(Vec::new()));
-                            session.segmentation_store().apply(super::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
+                            session.segmentation_store().apply(crate::app::SegmentationCommand::ModelSelected((!revision.is_empty()).then_some(revision)));
+                            session.segmentation_store().apply(crate::app::SegmentationCommand::PreviewChanged(None));
+                            session.segmentation_store().apply(crate::app::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+                            session.segmentation_store().apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
                             session.queue_sam_work_area_save();
-                            session.status.set("Segmentation model changed; run Preview again".into());
+                            session.dispatch_ui(crate::app::SessionUiCommand::StatusChanged("Segmentation model changed; run Preview again".into()));
                         }>
                         <Show when=move || !session.segmentation_store().models().get().is_empty()
                             fallback=|| view! { <option value="">"Development predictor"</option> }>
@@ -492,7 +492,7 @@ fn SamObjectControls() -> impl IntoView {
                             disclosure_label="Show or hide SAM objects"
                             on_toggle=Callback::new(move |_| {
                                 let next = !session.presentation_store().sam_card_expanded().get_untracked().get(&disclosure_id).copied().unwrap_or(false);
-                                session.presentation_store().apply(super::PresentationCommand::SamCardDisclosure { id: disclosure_id.clone(), expanded: next });
+                                session.presentation_store().apply(crate::app::PresentationCommand::SamCardDisclosure { id: disclosure_id.clone(), expanded: next });
                             })
                             header=Box::new(move || view! {
                                 <button class="card-title sam-area-title" class:active=active
@@ -1054,7 +1054,7 @@ pub(in crate::app) fn BuildPyramidAction(dataset: String) -> impl IntoView {
                                     <button class="plain-button" on:click={
                                         let id = id.clone();
                                         move |_| {
-                                            session.route.apply(super::RouteCommand::PageOpened(WorkspacePage::Jobs));
+                                            session.route.apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));
                                             session.select_job(id.clone());
                                         }
                                     }>"Show job"</button>
@@ -1128,7 +1128,7 @@ pub(in crate::app) fn LayerCard(
             <div class="card-header">
                 <button class="card-disclosure" aria-label="Show or hide image layer settings"
                     aria-expanded=move || expanded().to_string()
-                    on:click=move |_| { let next=!expanded(); session.presentation_store().apply(super::PresentationCommand::LayerCardDisclosure { id: layer_id, expanded: next }); }>
+                    on:click=move |_| { let next=!expanded(); session.presentation_store().apply(crate::app::PresentationCommand::LayerCardDisclosure { id: layer_id, expanded: next }); }>
                     {move || if expanded() { "▼" } else { "▶" }}
                 </button>
                 <label class="card-title" title=format!("{}\n{}\n{}", display_name, source_path, source_revision)>

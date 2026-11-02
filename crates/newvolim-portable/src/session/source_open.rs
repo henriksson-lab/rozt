@@ -1,5 +1,7 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{DatasetMetadata, LocalChunkKeyEncoding, SessionError, VIRTUAL_SPATIAL_AXIS};
+use newvolim_io::read_array_info;
+use serde::Serialize;
+use std::path::Path;
 
 /// A local, canonicalized OME-Zarr address for one image layer.  The layer plan selects display
 /// channels; this source states exactly which array axis and timepoint those indices address.

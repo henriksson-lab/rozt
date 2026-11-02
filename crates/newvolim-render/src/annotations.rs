@@ -1,4 +1,6 @@
-use super::*;
+use crate::contracts::{PhysicalExtent, RayDistance};
+use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId, PhysicalVec3};
+use std::fmt;
 
 /// Backend-neutral geometric packet for annotation compositing. Positions remain in physical
 /// `[x, y, z]` coordinates; a Vulkan or wgpu backend is responsible for camera-facing expansion

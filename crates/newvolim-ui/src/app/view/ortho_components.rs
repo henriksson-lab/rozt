@@ -1,5 +1,9 @@
 //! Orthogonal pane views and input plumbing.
-use super::{
+use crate::api::{
+    plane_tile_level, AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke,
+    SamPointPrompt,
+};
+use crate::app::{
     annotation_geometry, annotation_svg_path, annotation_z_fade, apply_sam_preview_corrections,
     axis_slider, closest_annotation_edge, draw_object_overlay, draw_sam_mask_preview,
     implicitly_inspects_lineage, is_rectangle_annotation, is_sam_brush_tool, is_sam_tool,
@@ -9,11 +13,7 @@ use super::{
     HashSet, InstanceOverlayPlane, ObjectContextMenu, PaneId, PanePreset, PeerAnnotations, Plane,
     PlaneViewport, RawPlaneCanvas, SamAreaContextMenu, Session, TrackOverlay,
 };
-use super::{instance_annotations, vessel_tracing};
-use crate::api::{
-    plane_tile_level, AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke,
-    SamPointPrompt,
-};
+use crate::app::{instance_annotations, vessel_tracing};
 use leptos::prelude::*;
 use newvolim_scene::qupath;
 use wasm_bindgen::prelude::*;
@@ -190,12 +190,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             .measurement_store()
             .object_layers()
             .with(|layers| draw_object_overlay(&canvas, layers, viewport, gate.as_ref(), &overlay));
-        session
-            .measurement_store()
-            .apply(super::MeasurementCommand::ObjectDrawCountsObserved {
+        session.measurement_store().apply(
+            crate::app::MeasurementCommand::ObjectDrawCountsObserved {
                 plane: pane_index,
                 counts,
-            });
+            },
+        );
     });
     Effect::new(move |_| {
         let Some(canvas) = sam_preview_canvas.get() else {
@@ -801,10 +801,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .dispatch(AnnotationCommand::SelectObject(pending.annotation));
                     }
                     AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
-                        session.edit_sam_prompts(super::SamPromptEdit::AddPoint(SamPointPrompt {
-                            xy: pending.at,
-                            positive: pending.tool == AnnotationTool::SamPositive,
-                        }));
+                        session.edit_sam_prompts(crate::app::SamPromptEdit::AddPoint(
+                            SamPointPrompt {
+                                xy: pending.at,
+                                positive: pending.tool == AnnotationTool::SamPositive,
+                            },
+                        ));
                     }
                     AnnotationTool::Select => {
                         session
@@ -950,7 +952,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     points[0][0].max(points[1][0]),
                     points[0][1].max(points[1][1]),
                 ];
-                session.edit_sam_prompts(super::SamPromptEdit::AddBox(SamBoxPrompt {
+                session.edit_sam_prompts(crate::app::SamPromptEdit::AddBox(SamBoxPrompt {
                     min_xy,
                     max_xy,
                 }));
@@ -996,9 +998,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 ) {
                     session
                         .segmentation_store()
-                        .apply(super::SegmentationCommand::CorrectionAdded(stroke));
+                        .apply(crate::app::SegmentationCommand::CorrectionAdded(stroke));
                 } else {
-                    session.edit_sam_prompts(super::SamPromptEdit::AddMaskStroke(stroke));
+                    session.edit_sam_prompts(crate::app::SamPromptEdit::AddMaskStroke(stroke));
                 }
             }
             session
@@ -1056,8 +1058,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .with_untracked(|state| state.paint_diameter * factor);
             session
                 .measurement_store()
-                .apply(super::MeasurementCommand::Proofread(
-                    super::ProofreadTransition::BrushDiameterSet(diameter),
+                .apply(crate::app::MeasurementCommand::Proofread(
+                    crate::app::ProofreadTransition::BrushDiameterSet(diameter),
                 ));
             return;
         }
@@ -1065,7 +1067,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             let factor = (-ev.delta_y() * 0.002).exp();
             session
                 .segmentation_store()
-                .apply(super::SegmentationCommand::BrushDiameterScaled(factor));
+                .apply(crate::app::SegmentationCommand::BrushDiameterScaled(factor));
             return;
         }
         let Some(viewport) = viewport() else {
@@ -1150,14 +1152,16 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 ev.prevent_default();
                 session
                     .measurement_store()
-                    .apply(super::MeasurementCommand::ObjectContextClosed);
+                    .apply(crate::app::MeasurementCommand::ObjectContextClosed);
                 session.segmentation_store().apply(
-                    super::SegmentationCommand::AreaContextMenuChanged(Some(SamAreaContextMenu {
-                        client: [ev.client_x(), ev.client_y()],
-                        id: area.id.clone(),
-                        name: area.name.clone(),
-                        point_index: Some(point_index),
-                    })),
+                    crate::app::SegmentationCommand::AreaContextMenuChanged(Some(
+                        SamAreaContextMenu {
+                            client: [ev.client_x(), ev.client_y()],
+                            id: area.id.clone(),
+                            name: area.name.clone(),
+                            point_index: Some(point_index),
+                        },
+                    )),
                 );
                 return;
             }
@@ -1184,21 +1188,23 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 ev.prevent_default();
                 session
                     .measurement_store()
-                    .apply(super::MeasurementCommand::ObjectContextClosed);
+                    .apply(crate::app::MeasurementCommand::ObjectContextClosed);
                 session.segmentation_store().apply(
-                    super::SegmentationCommand::AreaContextMenuChanged(Some(SamAreaContextMenu {
-                        client: [ev.client_x(), ev.client_y()],
-                        id: area.id,
-                        name: area.name,
-                        point_index: None,
-                    })),
+                    crate::app::SegmentationCommand::AreaContextMenuChanged(Some(
+                        SamAreaContextMenu {
+                            client: [ev.client_x(), ev.client_y()],
+                            id: area.id,
+                            name: area.name,
+                            point_index: None,
+                        },
+                    )),
                 );
                 return;
             }
         }
-        session
-            .segmentation_store()
-            .apply(super::SegmentationCommand::AreaContextMenuChanged(None));
+        session.segmentation_store().apply(
+            crate::app::SegmentationCommand::AreaContextMenuChanged(None),
+        );
         let mut nearest = None::<(f64, ObjectContextMenu)>;
         for layer in session
             .measurement_store()
@@ -1233,12 +1239,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
         if let Some((_, menu)) = nearest {
             ev.prevent_default();
-            session
-                .segmentation_store()
-                .apply(super::SegmentationCommand::AreaContextMenuChanged(None));
+            session.segmentation_store().apply(
+                crate::app::SegmentationCommand::AreaContextMenuChanged(None),
+            );
             session
                 .measurement_store()
-                .apply(super::MeasurementCommand::ObjectContextOpened(menu));
+                .apply(crate::app::MeasurementCommand::ObjectContextOpened(menu));
         } else if at[0] >= 0.0 && at[1] >= 0.0 {
             ev.prevent_default();
             let cut_axis = plane.axes().2;
@@ -1571,7 +1577,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     <span>{plane_position}</span>
                     <label title="Keep the shared crosshair fixed while zooming linked planes">
                         <input type="checkbox" prop:checked=move || session.presentation_store().centered_2d_zoom().get()
-                            on:change=move |ev| session.presentation_store().apply(super::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
+                            on:change=move |ev| session.presentation_store().apply(crate::app::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
                         " Zoom around centre"
                     </label>
                     <div class="pane-menu-actions">

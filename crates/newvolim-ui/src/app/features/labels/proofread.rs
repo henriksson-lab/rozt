@@ -4,15 +4,15 @@
 //! menu's proofreading commands. Every edit is sent with the map revision this client last
 //! saw; a 409 (another edit got there first) refreshes the status and says so.
 
-use super::feature_store::LayerId;
-use super::http_client::{get_route, post_route};
-use super::{
-    spawn_local, AnnotationCommand, AnnotationTool, FeatureCommand, LabelUiState, Plane, Session,
-};
 use crate::api;
 use crate::api::{
     LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintTarget, LabelSummary,
     SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
+};
+use crate::app::feature_store::LayerId;
+use crate::app::http_client::{get_route, post_route};
+use crate::app::{
+    spawn_local, AnnotationCommand, AnnotationTool, FeatureCommand, LabelUiState, Plane, Session,
 };
 use leptos::prelude::*;
 
@@ -187,16 +187,16 @@ impl Session {
                 .dispatch(AnnotationCommand::ClearDraft);
         }
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::ToolSelected(tool),
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::ToolSelected(tool),
             ));
     }
 
     fn proof_message(self, message: impl Into<String>) {
         let message = message.into();
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::MessageFinished(message),
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::MessageFinished(message),
             ));
     }
 
@@ -231,8 +231,8 @@ impl Session {
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::TargetSelected {
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::TargetSelected {
                     layer: LayerId::new(name.clone()),
                     id: (id != 0).then_some(id),
                     has_map,
@@ -332,8 +332,8 @@ impl Session {
                             .any(|layer| layer.id() == &layer_id) =>
                 {
                     self.measurement_store()
-                        .apply(super::MeasurementCommand::Proofread(
-                            super::ProofreadTransition::FragmentCountResolved {
+                        .apply(crate::app::MeasurementCommand::Proofread(
+                            crate::app::ProofreadTransition::FragmentCountResolved {
                                 layer: layer_id,
                                 id: info.segment,
                                 count: info.fragment_count,
@@ -363,8 +363,8 @@ impl Session {
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::TargetSelected {
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::TargetSelected {
                     layer: LayerId::new(name),
                     id,
                     has_map,
@@ -428,15 +428,15 @@ impl Session {
                 {
                     None => {
                         self.measurement_store()
-                            .apply(super::MeasurementCommand::Proofread(
-                                super::ProofreadTransition::MergeSourceSelected(id),
+                            .apply(crate::app::MeasurementCommand::Proofread(
+                                crate::app::ProofreadTransition::MergeSourceSelected(id),
                             ));
                         self.select_proof_segment(name.to_owned(), id);
                     }
                     Some(first) if first != id => {
                         self.measurement_store()
-                            .apply(super::MeasurementCommand::Proofread(
-                                super::ProofreadTransition::MergeSourceCleared,
+                            .apply(crate::app::MeasurementCommand::Proofread(
+                                crate::app::ProofreadTransition::MergeSourceCleared,
                             ));
                         self.proof_merge(name.to_owned(), first, id);
                     }
@@ -472,8 +472,8 @@ impl Session {
         }
         let first = segment.is_none();
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::SplitSeedAdded {
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::SplitSeedAdded {
                     segment: id,
                     xyz,
                     first,
@@ -487,23 +487,23 @@ impl Session {
     /// Start split mode with the point `xyz` of segment `id` as the first A seed.
     pub(in crate::app) fn start_split_at(self, name: String, id: u64, xyz: [u32; 3]) {
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::LayerSelected {
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::LayerSelected {
                     layer: LayerId::new(name.clone()),
                 },
             ));
         self.set_proof_tool(Some(ProofTool::Split));
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::SplitReset { message: None },
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::SplitReset { message: None },
             ));
         self.add_split_seed(&name, id, xyz);
     }
 
     pub(in crate::app) fn cancel_split(self) {
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::SplitReset {
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::SplitReset {
                     message: Some("Cancelled".into()),
                 },
             ));
@@ -530,8 +530,8 @@ impl Session {
             b,
         };
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::OperationStarted(None),
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::OperationStarted(None),
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
@@ -608,8 +608,8 @@ impl Session {
             t: self.workspace_store().timepoint.get_untracked(),
         };
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::OperationStarted(Some("Splitting…".into())),
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::OperationStarted(Some("Splitting…".into())),
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
@@ -618,8 +618,8 @@ impl Session {
                         return;
                     }
                     self.measurement_store()
-                        .apply(super::MeasurementCommand::Proofread(
-                            super::ProofreadTransition::SplitReset { message: None },
+                        .apply(crate::app::MeasurementCommand::Proofread(
+                            crate::app::ProofreadTransition::SplitReset { message: None },
                         ));
                     self.proof_message(format!(
                         "Split: {} keeps {} fragment(s), new segment {} has {} ({} faces cut)",
@@ -662,8 +662,8 @@ impl Session {
             t: self.workspace_store().timepoint.get_untracked(),
         };
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::OperationStarted(None),
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::OperationStarted(None),
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
@@ -747,8 +747,8 @@ impl Session {
             Err(message) => return self.proof_message(message),
         };
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::OperationStarted(Some("Painting label…".into())),
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::OperationStarted(Some("Painting label…".into())),
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
@@ -835,8 +835,8 @@ impl Session {
         };
         let action = if redo { "Redo" } else { "Undo" };
         self.measurement_store()
-            .apply(super::MeasurementCommand::Proofread(
-                super::ProofreadTransition::OperationStarted(None),
+            .apply(crate::app::MeasurementCommand::Proofread(
+                crate::app::ProofreadTransition::OperationStarted(None),
             ));
         let origin = self.origin.get_untracked();
         let path = newvolim_api_contracts::endpoints::DatasetLabelPath {
@@ -926,15 +926,15 @@ impl Session {
                 }
                 "a" | "A" => {
                     self.measurement_store()
-                        .apply(super::MeasurementCommand::Proofread(
-                            super::ProofreadTransition::SideSelected(SeedSide::A),
+                        .apply(crate::app::MeasurementCommand::Proofread(
+                            crate::app::ProofreadTransition::SideSelected(SeedSide::A),
                         ));
                     return true;
                 }
                 "b" | "B" => {
                     self.measurement_store()
-                        .apply(super::MeasurementCommand::Proofread(
-                            super::ProofreadTransition::SideSelected(SeedSide::B),
+                        .apply(crate::app::MeasurementCommand::Proofread(
+                            crate::app::ProofreadTransition::SideSelected(SeedSide::B),
                         ));
                     return true;
                 }
@@ -1051,8 +1051,8 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Layer">
                 <select aria-label="Label layer" on:change=move |ev| {
                     let name = event_target_value(&ev);
-                    session.measurement_store().apply(super::MeasurementCommand::Proofread(
-                        super::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
+                    session.measurement_store().apply(crate::app::MeasurementCommand::Proofread(
+                        crate::app::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
                     ));
                     session.dispatch_feature(FeatureCommand::SetVisible { layer: LayerId::new(name), value: true });
                 }>
@@ -1078,21 +1078,21 @@ pub fn ProofreadTab() -> impl IntoView {
                     <input type="range" min="2" max="256" step="1"
                         prop:value=move || state.with(|s| s.paint_diameter.to_string())
                         on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
-                            session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::BrushDiameterSet(value)));
+                            session.measurement_store().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::BrushDiameterSet(value)));
                         } }/>
                     <input class="sam-brush-number" type="number" min="2" max="512" step="1"
                         prop:value=move || format!("{:.0}", state.with(|s| s.paint_diameter))
                         on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
-                            session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::BrushDiameterSet(value)));
+                            session.measurement_store().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::BrushDiameterSet(value)));
                         } }/>
                 </label>
                 <label title="Keep painting the selected label when a stroke starts elsewhere">
                     <input type="checkbox" prop:checked=move || state.with(|s| s.paint_lock_target)
-                        on:change=move |ev| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::PaintLockSet(event_target_checked(&ev))))/>
+                        on:change=move |ev| session.measurement_store().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::PaintLockSet(event_target_checked(&ev))))/>
                     "Lock target"
                 </label>
                 <select aria-label="Paint overlap policy" title="What happens when the brush crosses another label"
-                    on:change=move |ev| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::PaintConflictSet(if event_target_value(&ev) == "preserve" {
+                    on:change=move |ev| session.measurement_store().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::PaintConflictSet(if event_target_value(&ev) == "preserve" {
                         LabelPaintConflictPolicy::PreserveExisting
                     } else { LabelPaintConflictPolicy::Overwrite })))>
                     <option value="overwrite" prop:selected=move || state.with(|s| s.paint_conflict == LabelPaintConflictPolicy::Overwrite)>"Overwrite"</option>
@@ -1104,11 +1104,11 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Split">
                 <button class="tool-button proof-seed-a" title="Clicks add part A seeds (A)"
                     class:active=move || state.with(|s| s.side == SeedSide::A)
-                    on:click=move |_| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::SideSelected(SeedSide::A)))>
+                    on:click=move |_| session.measurement_store().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::SideSelected(SeedSide::A)))>
                     {move || format!("A ({})", state.with(|s| s.seeds_a.len()))}</button>
                 <button class="tool-button proof-seed-b" title="Clicks add part B seeds (B)"
                     class:active=move || state.with(|s| s.side == SeedSide::B)
-                    on:click=move |_| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::SideSelected(SeedSide::B)))>
+                    on:click=move |_| session.measurement_store().apply(crate::app::MeasurementCommand::Proofread(crate::app::ProofreadTransition::SideSelected(SeedSide::B)))>
                     {move || format!("B ({})", state.with(|s| s.seeds_b.len()))}</button>
                 <button class="tool-button" title="Split the segment between the A and B seeds (Enter)"
                     disabled=move || state.with(|s| s.busy || s.seeds_a.is_empty() || s.seeds_b.is_empty())

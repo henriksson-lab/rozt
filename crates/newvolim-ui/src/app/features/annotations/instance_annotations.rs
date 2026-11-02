@@ -1,11 +1,11 @@
 //! Native annotations remain attached to their source; display copies are view-local.
 //! Annotation capability operations and views.
-use super::http_client::get_route;
-use super::{
+use crate::api::{LandmarkPosition, LayerChannelSummary};
+use crate::app::http_client::get_route;
+use crate::app::{
     annotation_svg_path, api, effective_placement, spawn_local, Annotation, AnnotationCommand,
     AnnotationTool, Geometry, HashMap, Plane, Session,
 };
-use crate::api::{LandmarkPosition, LayerChannelSummary};
 use leptos::prelude::*;
 pub(in crate::app) type AnnotationDatasetSource =
     newvolim_api_contracts::endpoints::AnnotationDatasetSource;

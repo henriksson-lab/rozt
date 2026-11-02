@@ -4,8 +4,8 @@
 //! [`RouteTarget`], so path, query, body, and response types all come from one shared route
 //! declaration.
 
-use super::{api, js_error};
 use crate::api::view_scope;
+use crate::app::{api, js_error};
 use leptos::prelude::window;
 use wasm_bindgen::JsCast;
 

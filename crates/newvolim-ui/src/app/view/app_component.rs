@@ -97,7 +97,7 @@ fn DatasetPage() -> impl IntoView {
                     class="panel-toggle"
                     class:collapsed=move || !session.panel_open.get()
                     title="Show or hide the layer panel"
-                    on:click=move |_| session.panel_open.update(|open| *open = !*open)
+                    on:click=move |_| session.dispatch_ui(crate::app::SessionUiCommand::TogglePanel)
                 >
                     {move || if session.panel_open.get() { "»" } else { "«" }}
                 </button>
@@ -173,7 +173,7 @@ pub fn App() -> impl IntoView {
         }
     });
     window_event_listener(leptos::ev::resize, move |_| {
-        session.layout_tick.update(|tick| *tick += 1);
+        session.dispatch_ui(crate::app::SessionUiCommand::LayoutChanged);
         if session.dataset.get_untracked().is_some() {
             session.request_volume();
         }

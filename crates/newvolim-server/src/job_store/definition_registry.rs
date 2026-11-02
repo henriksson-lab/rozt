@@ -1,6 +1,11 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
-use std::collections::HashSet;
+use super::{
+    BuiltinJobDefinition, DatasetCompatibility, EmbeddedExecution, ExternalExecution, JobArtifact,
+    JobBatchMode, JobDefinitionDescriptor, JobDefinitionSummary, JobDefinitionVersion,
+    JobExecutionClass, JobInputContract, JobManifest, JobOutputContract, JobResultDocument,
+    JobStore, OwnedArtifactInventory, PayloadBindingHints, RegisteredDefinition, ResolvedJobInput,
+    SubmissionPolicy, Value,
+};
+use std::{collections::HashSet, ffi::OsString};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnavailableJobPlugin {

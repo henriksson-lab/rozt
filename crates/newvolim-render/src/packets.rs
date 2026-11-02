@@ -1,4 +1,5 @@
-use super::*;
+use crate::contracts::{FrameProgress, RenderGeneration, RenderRequest, RenderTarget};
+use std::{collections::HashMap, fmt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameDescriptor {

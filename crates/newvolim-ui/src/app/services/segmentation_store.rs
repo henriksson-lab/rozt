@@ -1,12 +1,12 @@
 //! Interactive segmentation/model workspace service.
 
-use super::{default_sam_label_schema, HashMap, SamAreaContextMenu};
 use crate::api::{
     AnnotationClassSchema, AnnotationSnapshotSummary, SamAcceptMode, SamBoxPrompt,
     SamMaskSessionState, SamMaskStroke, SamMaskTilePlanes, SamPointPrompt, SamPreviewResponse,
     SamPromptSet, SamPropagationDirection, SamPropagationStatus, SamRleMask, SamWorkArea,
     SegmentationModelRevision,
 };
+use crate::app::{default_sam_label_schema, HashMap, SamAreaContextMenu};
 use leptos::prelude::*;
 
 #[derive(Clone, Copy)]

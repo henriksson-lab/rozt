@@ -1,6 +1,6 @@
 //! Channel controls view.
-use super::{Session, VolumeChannelMode};
 use crate::api::{color_hex, parse_color_hex, ChannelStateInput, ChannelSummary};
+use crate::app::{Session, VolumeChannelMode};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 

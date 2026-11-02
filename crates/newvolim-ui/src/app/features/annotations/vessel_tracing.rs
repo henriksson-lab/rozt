@@ -1,8 +1,10 @@
 //! Source-space tracing annotation workspace; previews never enter annotation layers.
-use super::feature_store::FeatureDomainCommand;
-use super::http_client::post_route;
-use super::{annotation_svg_path, instance_annotations, spawn_local, Annotation, Plane, Session};
 use crate::api::AnnotationLayerKind;
+use crate::app::feature_store::FeatureDomainCommand;
+use crate::app::http_client::post_route;
+use crate::app::{
+    annotation_svg_path, instance_annotations, spawn_local, Annotation, Plane, Session,
+};
 use leptos::prelude::*;
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
 #[derive(Clone, Default)]
@@ -348,36 +350,36 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
     });
     view! {<div class="vessel-trace-controls">
       <div class="vessel-trace-main">
-        <super::ribbon::RibbonGroup label="Source">
+        <crate::app::ribbon::RibbonGroup label="Source">
           <select aria-label="Tracing source image" title="Image used for endpoint capture and tracing"
             on:change=move|e|{if s.activate_annotation_editor(false){s.switch_annotation_image(event_target_value(&e));}}>
             {move||s.workspace_store().layers.get().into_iter().map(|l|{let id=l.instance_id.clone();view!{<option value=l.instance_id prop:selected=move||s.editor_target(false).instance==id>{l.dataset_id}</option>}}).collect_view()}
           </select>
-        </super::ribbon::RibbonGroup>
-        <super::ribbon::RibbonGroup label="Layer">
+        </crate::app::ribbon::RibbonGroup>
+        <crate::app::ribbon::RibbonGroup label="Layer">
           <select aria-label="Tracing annotation layer" title="Ordinary annotation layer receiving the applied graph" on:change=move|e|s.select_annotation_layer(event_target_value(&e).parse::<u64>().ok())>
             <option value="">"Select layer…"</option>
             {move||s.annotation_store().layers.get().into_iter().filter(|l|l.kind==AnnotationLayerKind::Annotation).map(|l|{let id=l.id;view!{<option value=id.to_string() prop:selected=move||s.annotation_store().layer.get()==Some(id)>{l.name}</option>}}).collect_view()}
           </select>
           <button class="tool-button" title="Create an ordinary graph annotation layer" disabled=move||s.readonly() on:click=move |_|s.create_annotation_layer(format!("vessel_tracing_{}",js_sys::Date::now() as u64))>"New…"</button>
-        </super::ribbon::RibbonGroup>
-        <super::ribbon::RibbonGroup label="Endpoints">
+        </crate::app::ribbon::RibbonGroup>
+        <crate::app::ribbon::RibbonGroup label="Endpoints">
           <button class="tool-button" title="Capture the crosshair as a source endpoint. Repeated captures add source alternatives." on:click=move |_|{if s.trace_bind(){s.feature_store().dispatch_domain(FeatureDomainCommand::AddVesselSource(s.trace_crosshair()));}}>"Source"</button>
           <button class="tool-button" title="Capture the crosshair as a target. Additional targets request branches; alternatives are under Show parameters." on:click=move |_|{if s.trace_bind(){s.feature_store().dispatch_domain(FeatureDomainCommand::AddVesselTarget(s.trace_crosshair()));}}>"Target"</button>
           <button class="tool-button" title="Require a branch to pass through the crosshair; the solver chooses which branch. Up to four points." on:click=move |_|{if s.trace_bind(){let p=s.trace_crosshair();if s.feature_store().vessel_trace().get_untracked().required.len()>=4{s.fail("At most four Through points per preview");return;}s.feature_store().dispatch_domain(FeatureDomainCommand::AddVesselRequired(p));}}>"Through"</button>
           <button class="tool-button" title="Clear captured endpoints and preview" on:click=move |_| { s.feature_store().dispatch_domain(FeatureDomainCommand::ClearVessel); }>"Clear"</button>
-        </super::ribbon::RibbonGroup>
-        <super::ribbon::RibbonGroup label="Trace">
+        </crate::app::ribbon::RibbonGroup>
+        <crate::app::ribbon::RibbonGroup label="Trace">
           <button class="tool-button" title="Run the image-guided trace and show an unapplied preview" disabled=move||s.feature_store().vessel_trace().get().busy on:click=move |_|s.trace_run(margin.get(),threshold.get(),dark.get(),low.get(),high.get(),channel.get(),floor.get(),wall.get(),wall_search.get(),tolerance.get(),branch_search.get())>"Preview"</button>
           <button class="tool-button" title="Add the preview as a new graph annotation; existing graph edges are preserved" disabled=move||s.feature_store().vessel_trace().get().preview.is_none()||s.feature_store().vessel_trace().get().edit.as_ref().is_some_and(|e|e.2.is_empty())||s.readonly() on:click=move |_|s.trace_apply(false)>"Apply new"</button>
           <span class="ribbon-note vessel-trace-status" role="status" title="Endpoint groups contain alternatives; one reachable endpoint is chosen from each target group. Endpoints and radii remain anatomically unverified.">
             {move||{let v=s.feature_store().vessel_trace().get();if v.busy{"Tracing…".into()}else if v.preview.is_some(){"Preview ready".into()}else if v.edit.as_ref().is_some_and(|e|e.2.is_empty()){format!("Graph · {} through",v.required.len())}else{format!("{} source · {} target · {} through",v.sources.len(),v.targets.len(),v.required.len())}}}
           </span>
-        </super::ribbon::RibbonGroup>
-        <super::ribbon::RibbonGroup label="Options">
+        </crate::app::ribbon::RibbonGroup>
+        <crate::app::ribbon::RibbonGroup label="Options">
           <button class="tool-button" aria-expanded=move||parameters.get().to_string() on:click=move |_|parameters.update(|v| *v = !*v)>{move||if parameters.get(){"Hide parameters"}else{"Show parameters"}}</button>
           <button class="tool-button" aria-expanded=move||editing.get().to_string() title="Refit the selected graph or replace one selected edge" on:click=move |_|editing.update(|v| *v = !*v)>{move||if editing.get(){"Hide editing"}else{"Edit existing"}}</button>
-        </super::ribbon::RibbonGroup>
+        </crate::app::ribbon::RibbonGroup>
       </div>
       <Show when=move||parameters.get()>
         <div class="vessel-trace-panel vessel-trace-parameters">

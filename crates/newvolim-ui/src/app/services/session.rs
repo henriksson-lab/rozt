@@ -1,7 +1,8 @@
 //! Composition service owner.
 
-use super::{dataset_tab_session, JobStore};
+use crate::app::dataset_tab_session;
 use crate::app::services::http_client::*;
+use crate::app::services::JobStore;
 use crate::app::{
     api, api_origin, css_display_size, drag_orientation, fit_size_to_aspect,
     nearest_interaction_scale_bucket, normalized_focus_xyz, physical_size, roll_orientation,
@@ -26,28 +27,28 @@ pub struct Session {
     /// Active-tab scientific state is owned by domain stores. Components address these owners
     /// directly; the composition root does not mirror their projections as compatibility fields.
     pub(in crate::app) analysis: AnalysisDomainStore,
-    pub origin: RwSignal<String>,
-    pub origin_entry: RwSignal<String>,
+    pub(in crate::app) origin: RwSignal<String>,
+    pub(in crate::app) origin_entry: RwSignal<String>,
     /// Legacy route locators offered to job forms. They are never used as catalogue identity.
-    pub dataset_locators: RwSignal<Vec<String>>,
+    pub(in crate::app) dataset_locators: RwSignal<Vec<String>>,
     /// Authoritative catalog ownership and tree expansion state. DOM components consume pure
     /// projections rather than independently rebuilding directory and overlay relationships.
-    pub catalog: RwSignal<CatalogStore>,
+    pub(in crate::app) catalog: RwSignal<CatalogStore>,
     /// Catalog-page state survives route changes and consumes the same authoritative catalog.
     pub(in crate::app) catalog_view: CatalogViewStore,
     /// Current route locator, retained for URLs and legacy endpoint paths only.
-    pub dataset: RwSignal<Option<String>>,
+    pub(in crate::app) dataset: RwSignal<Option<String>>,
     /// Stable catalogue identity for the current route and all open tabs.
-    pub dataset_key: RwSignal<Option<crate::catalog::CatalogDatasetKey>>,
-    pub open_datasets: RwSignal<Vec<crate::catalog::CatalogDatasetKey>>,
+    pub(in crate::app) dataset_key: RwSignal<Option<crate::catalog::CatalogDatasetKey>>,
+    pub(in crate::app) open_datasets: RwSignal<Vec<crate::catalog::CatalogDatasetKey>>,
     /// Live per-tab owners. The legacy snapshot store remains only while domain call sites are
     /// migrated; new request scopes are always attached to these owners.
     pub(in crate::app) tab_owners:
         StoredValue<dataset_tab_session::DatasetTabRegistry, LocalStorage>,
     pub(in crate::app) dataset_resources: StoredValue<DatasetResourcePool, LocalStorage>,
     pub(in crate::app) route: RouteStore,
-    pub auth_session: RwSignal<Option<AuthSession>>,
-    pub auth_checked: RwSignal<bool>,
+    pub(in crate::app) auth_session: RwSignal<Option<AuthSession>>,
+    pub(in crate::app) auth_checked: RwSignal<bool>,
     /// Identifies the currently authoritative connect attempt, including A -> B -> A races.
     pub(in crate::app) connection_generation: StoredValue<u64>,
     pub(in crate::app) auth_request_generation: StoredValue<u64>,
@@ -66,19 +67,38 @@ pub struct Session {
     /// Explicit navigation lifecycle. Dataset metadata may provide a shape before any view has
     /// chosen a focus, so shape availability cannot stand in for initialized navigation.
     /// Bumped on window resize so pane geometry recomputes.
-    pub layout_tick: RwSignal<u32>,
-    pub status: RwSignal<String>,
-    pub error: RwSignal<Option<String>>,
+    pub(in crate::app) layout_tick: RwSignal<u32>,
+    pub(in crate::app) status: RwSignal<String>,
+    pub(in crate::app) error: RwSignal<Option<String>>,
     /// A sticky note in the status line (why the renderer fell back), cleared on the next
     /// renderer or view change.
-    pub notice: RwSignal<Option<String>>,
+    pub(in crate::app) notice: RwSignal<Option<String>>,
     /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
-    pub panel_open: RwSignal<bool>,
-    pub busy: RwSignal<bool>,
+    pub(in crate::app) panel_open: RwSignal<bool>,
+    pub(in crate::app) busy: RwSignal<bool>,
+}
+
+/// Presentation-shell commands are the only write boundary exposed to Leptos views. Scientific
+/// state uses its domain stores; these commands cover only shell text/disclosure/input state.
+pub(in crate::app) enum SessionUiCommand {
+    TogglePanel,
+    LayoutChanged,
+    OriginEntryChanged(String),
+    ErrorCleared,
+    StatusChanged(String),
 }
 
 impl Session {
+    pub(in crate::app) fn dispatch_ui(self, command: SessionUiCommand) {
+        match command {
+            SessionUiCommand::TogglePanel => self.panel_open.update(|open| *open = !*open),
+            SessionUiCommand::LayoutChanged => self.layout_tick.update(|tick| *tick += 1),
+            SessionUiCommand::OriginEntryChanged(value) => self.origin_entry.set(value),
+            SessionUiCommand::ErrorCleared => self.error.set(None),
+            SessionUiCommand::StatusChanged(value) => self.status.set(value),
+        }
+    }
     pub(in crate::app) fn annotation_store(self) -> AnnotationDomainStore {
         self.tab_owners
             .with_value(|owners| owners.current().annotations)

@@ -110,14 +110,14 @@ are absent (`NotFound`). The tool supported all module moves; only the initial t
 release-wrapper became unnecessary once the release-only verifier landed and was removed.
 - [x] Split server job repository/coordinator/publication/cleanup and per-definition modules.
 - [x] Reorganize UI into core/view/services/features without semantic changes.
-- [ ] Remove empty/remnant directories and collapse genuinely trivial forwarding directories.
-- [ ] Every production Rust file remains below 5,000 lines; aim below 2,500 for active modules.
+- [x] Remove empty/remnant directories and collapse genuinely trivial forwarding directories.
+- [x] Every production Rust file remains below 5,000 lines; aim below 2,500 for active modules.
 
 Gate:
 
 - [x] Every move was performed transactionally by `rust_refactor` or documented as unsupported.
 - [x] Directly affected crates pass release checks after each batch.
-- [ ] Native and WASM phase-gate builds pass.
+- [x] Native and WASM phase-gate builds pass.
 
 UI ownership batch evidence (2026-11-02): the UI composition root was physically grouped into
 `core`, `services`, `view`, and feature-family directories while explicit `#[path]` facade
@@ -133,12 +133,18 @@ journal finalization after its verifier was interrupted and rustfmt changed the 
 Native and WASM release checks pass, and `cargo test --release -p newvolim-ui --lib` passes 54/54,
 including updated structural ownership checks against the new service paths.
 
+UI transport follow-up evidence (2026-11-02): the typed tracking endpoint builders now live in
+`api/tracking.rs` behind the existing internal API facade. `api.rs` is 2,369 lines, the child has
+explicit imports, and a focused parity test proves typed targets and URL helpers share the exact
+route contract. Focused tests pass 3/3 and minimal/default WASM release checks pass.
+
 UI logical-boundary follow-up (2026-11-02): the physical groups are now real nested Rust modules;
 `app.rs` no longer declares dozens of `#[path]` siblings. Effective historical app visibility is
 spelled `pub(in crate::app)` rather than changing accidentally with nesting. Workspace pages and
 ribbon bodies use typed mount-adapter tables, and extracted `Session`, application, and workspace
-views use explicit imports rather than `use super::*`. Three root compatibility glob bridges remain
-tracked in `PHASE_F_REMEDIATION.md`. Native release tests pass 73/73 and both default and minimal
+views use explicit imports rather than `use super::*`. The root compatibility glob bridges and
+feature path aliases are now removed; shell mutations cross a typed `SessionUiCommand`, while
+scientific state remains owned by the existing headless domain stores. Native release tests pass and both default and minimal
 WASM release checks pass. The refactor tool's import minimizer attempted a forbidden debug verifier
 and missed a sibling re-export, rolled back cleanly, and was replaced by audited patches; its debug
 artifacts were removed.
@@ -163,13 +169,22 @@ weakening the live-upload lease invariant.
 
 ## Phase C — canonical static capability registries
 
-- [ ] UI workspace/ribbon/pane/tool/job-form registry is the sole composition authority.
+- [x] UI workspace/ribbon/pane/tool/job-form registry is the sole composition authority.
 - [x] Job plugin registry is the sole definition/dispatch authority.
-- [ ] Compute backend registry is the sole backend factory authority.
+- [x] Compute backend registry is the sole backend factory authority.
 - [x] Dataset source registry is the sole source-provider authority.
-- [ ] Renderer registry is the sole selection/execution authority.
-- [ ] Overlay registry is the sole overlay discovery/composition authority.
+- [x] Renderer registry is the sole selection/execution authority.
+- [x] Overlay registry is the sole overlay discovery/loading/composition authority.
 - [x] Registry ID/version uniqueness and advertised/dispatch parity tests pass.
+
+Portable renderer authority evidence (2026-11-02): renderer-core owns stable backend order and
+execution identities; the portable crate attaches those identities to one parity-checked table of
+typed direct/scene function pointers. Demand, Palace, and WGPU have separate executor functions,
+with no backend-selection match in either execution path and no executor-driven fallback. The
+adapter/descriptor parity test and renderer exact-receipt/backend-substitution tests pass in
+release. Mechanical extraction also reduced portable `routes.rs` from 4,348 to 2,157 lines through
+three release-verifying `rust_refactor` transactions, with explicit imports replacing generated
+parent globs.
 
 ## Phase D — GUI-independent services and shared resources
 
@@ -178,7 +193,7 @@ weakening the live-upload lease invariant.
 - [x] Scene mutation/render request state machine is a headless service.
 - [x] Annotation/label/measurement/tracking operations are headless services.
 - [x] Job/catalogue/publication/cleanup operations expose narrow application services.
-- [ ] Leptos components only project snapshots and emit typed commands.
+- [x] Leptos components only project snapshots and emit typed commands.
 - [x] Resource pools are keyed by complete authority and shared safely across panes/tabs.
 - [x] Closing/replacing one pane cannot cancel another pane's leased resource.
 
@@ -228,10 +243,10 @@ semantics rather than remove a genuinely feature-owned dependency.
 ## Phase F — remove compatibility scaffolding
 
 - [ ] Old hardcoded match/dispatch paths are removed.
-- [ ] Temporary re-exports and broadened visibility are removed or explicitly justified.
+- [x] Temporary re-exports and broadened visibility are removed or explicitly justified.
 - [ ] Duplicate state authorities and legacy fallbacks are removed.
 - [ ] Minimal visibility and coupling reports pass the final policy.
-- [ ] Documentation describes capability ownership and extension workflow.
+- [x] Documentation describes capability ownership and extension workflow.
 
 Server authority cleanup evidence (2026-11-02): persisted compute IDs now cross one
 `ComputeBackendRegistry::resolve_execution` boundary and become a typed embedded-or-batch adapter.
@@ -244,6 +259,12 @@ planner's second hand-written semantic list. Actual heterogeneous overlay payloa
 separate typed dataset/session service boundary and still needs registry-owned loader adapters
 before the Phase F overlay item can close. Server release check, focused compute-registry and
 overlay-registry tests, and diff check pass.
+
+Import/visibility closure (2026-11-02): production parent-glob imports are zero and the 2,500-line
+architecture gate is part of local verification. Stable IO/render facade exports remain public
+crate contracts. Three server types retain crate visibility only where typed callback or
+request-lifetime ownership crosses sibling modules; `PHASE_F_REMEDIATION.md` records their owners
+and precise narrowing conditions.
 
 ## Final verification
 

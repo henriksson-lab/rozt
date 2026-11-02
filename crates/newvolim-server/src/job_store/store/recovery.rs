@@ -1,5 +1,17 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    append_text, canonical_reservation_record, commit_projection_transition,
+    create_durable_reservation, fs, lost_summary_from_manifest, mark_summary_lost, now_ms,
+    quarantine_corrupt_record, quarantine_output_reservation, read_backend_handle, read_json,
+    recover_projection_transition, recovery_manifest_from_summary, release_upload_lease,
+    remove_file_durable, sync_directory, validate_store_id, write_json_atomic, Arc, AtomicBool,
+    BackendCancellationIntent, BackendHandle, BackendState, BatchAdmissionState, DatasetChangeHook,
+    DatasetId, DatasetVersionValidator, DurableClearIntent, DurableClearPhase,
+    DurableOutputReservation, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
+    JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, PersistedJobBatch,
+    ResolvedJobInput, StoredJob, TerminalProjection, Value, MANIFEST_SCHEMA_VERSION,
+    OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+};
+use crate::batch_backend::JobExecutionBackend;
 
 impl JobStore {
     /// Load durable jobs and only then restart/reconcile work. Callers must install dataset-change

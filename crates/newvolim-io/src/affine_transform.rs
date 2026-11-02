@@ -1,5 +1,5 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use crate::{CoordinateTransformation, DimensionTransformation, TransformError};
+use std::collections::HashSet;
 
 fn check_operation_values(dimensions: usize, values: &[f64]) -> Result<(), TransformError> {
     if values.len() != dimensions {

@@ -1,12 +1,12 @@
 //! Canvas overlay views.
-use super::{
-    measurement_color, object_point_matches_gate, object_supports_cut, selected_object_id,
-    ui_point_in_polygon, GateEditorState, HashMap, HashSet, ObjectDisplayMode, ObjectUiState,
-    PlaneViewport, TrackOverlay,
-};
 use crate::api::{
     hashed_color, SamMaskMode, SamMaskShape, SamMaskStroke, SamMaskTilePlanes, SamPromptSet,
     SamRleMask, SAM_MASK_TILE_SIDE,
+};
+use crate::app::{
+    measurement_color, object_point_matches_gate, object_supports_cut, selected_object_id,
+    ui_point_in_polygon, GateEditorState, HashMap, HashSet, ObjectDisplayMode, ObjectUiState,
+    PlaneViewport, TrackOverlay,
 };
 use leptos::prelude::*;
 use std::fmt::Write;

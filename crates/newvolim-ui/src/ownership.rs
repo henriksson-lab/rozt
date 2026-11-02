@@ -2,6 +2,19 @@
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    fn rust_sources_below(path: &Path, sources: &mut Vec<String>) {
+        for entry in std::fs::read_dir(path).expect("read UI source directory") {
+            let path = entry.expect("read UI source entry").path();
+            if path.is_dir() {
+                rust_sources_below(&path, sources);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                sources.push(std::fs::read_to_string(path).expect("read UI source"));
+            }
+        }
+    }
+
     fn session_declaration() -> &'static str {
         let source = include_str!("app/services/session.rs");
         let (_, tail) = source
@@ -230,5 +243,41 @@ mod tests {
                 "SegmentationCommand reintroduced field-shaped {prefix} commands"
             );
         }
+    }
+
+    #[test]
+    fn ui_modules_use_explicit_interfaces_and_session_commands() {
+        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+        let mut sources = Vec::new();
+        rust_sources_below(&app.join("view"), &mut sources);
+        rust_sources_below(&app.join("features"), &mut sources);
+
+        for source in &sources {
+            assert!(
+                !source.contains("use super::*") && !source.contains("use crate::app::*"),
+                "production UI module imported its parent namespace wholesale"
+            );
+            for writer in [
+                "session.origin_entry.set(",
+                "session.layout_tick.update(",
+                "session.status.set(",
+                "session.error.set(",
+                "session.notice.set(",
+                "session.panel_open.update(",
+                "session.busy.set(",
+            ] {
+                assert!(
+                    !source.contains(writer),
+                    "view or feature bypassed SessionUiCommand with {writer}"
+                );
+            }
+        }
+
+        let features = std::fs::read_to_string(app.join("features/mod.rs"))
+            .expect("read feature composition module");
+        assert!(
+            !features.contains("#[path ="),
+            "feature modules must use their real nested filesystem ownership"
+        );
     }
 }

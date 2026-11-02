@@ -1,10 +1,10 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
     future::Future,
     io::{Read, Seek, SeekFrom, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{
-    broadcast, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore,
+    broadcast, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore,
 };
 use uuid::Uuid;
 
@@ -466,7 +466,7 @@ macro_rules! descriptor {
     };
 }
 
-// Definition modules import the descriptor constructor through their parent compatibility import.
+// Definition modules share the descriptor constructor through an explicit parent import.
 // Re-exporting the macro keeps the declarative descriptor syntax owned by this catalogue module
 // while allowing each concrete definition to live beside its execution/validation callbacks.
 pub(crate) use descriptor;

@@ -1,17 +1,17 @@
 //! Scene state and request authority service operations.
-use super::feature_store::Label3dMode;
-use super::http_client::{get_route, post_route};
-use super::{
-    api, apply_saved_pane, effective_placement, instance_overlays, load_gate, save_gate,
-    save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
-    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, RawChunkCache, RawLabelTileCache,
-    RawSourcePlanCache, Renderer, Session, WorkspaceRequestIdentity,
-};
 use crate::api::{
     AnalysisView, GateClause, LabelInspection, MovieCamera, MovieChannelState, MovieLabelState,
     MovieLayerKind, MovieLayerState, MovieOverlayState, MovieProjection, MovieSelectedLabel3dMode,
     PerPlane, SavedChannelWindow, SavedGatePlot, SavedImageInstance, SceneSnapshot, ViewerSnapshot,
     WorkspaceView, VIEWER_SNAPSHOT_VERSION,
+};
+use crate::app::feature_store::Label3dMode;
+use crate::app::http_client::{get_route, post_route};
+use crate::app::{
+    api, apply_saved_pane, effective_placement, instance_overlays, load_gate, save_gate,
+    save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
+    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, RawChunkCache, RawLabelTileCache,
+    RawSourcePlanCache, Renderer, Session, WorkspaceRequestIdentity,
 };
 use crate::lifecycle::RequestToken;
 use leptos::prelude::*;
@@ -129,7 +129,7 @@ impl Session {
             .await;
             match result {
                 Ok(snapshots) if self.accepts_workspace_request(&identity) => {
-                    segmentation.apply(super::SegmentationCommand::SnapshotsLoaded(snapshots))
+                    segmentation.apply(crate::app::SegmentationCommand::SnapshotsLoaded(snapshots))
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
@@ -348,7 +348,7 @@ impl Session {
             && self.presentation_store().renderer().get_untracked() == Renderer::Browser
         {
             self.presentation_store()
-                .apply(super::PresentationCommand::RendererSelected(
+                .apply(crate::app::PresentationCommand::RendererSelected(
                     Renderer::Server,
                 ));
             self.notice.set(Some(
@@ -357,12 +357,12 @@ impl Session {
         }
         if movie_preview {
             self.presentation_store()
-                .apply(super::PresentationCommand::MovieFrameEvaluated(Some(
+                .apply(crate::app::PresentationCommand::MovieFrameEvaluated(Some(
                     scene.clone(),
                 )));
         }
         self.presentation_store()
-            .apply(super::PresentationCommand::CameraChanged(Camera {
+            .apply(crate::app::PresentationCommand::CameraChanged(Camera {
                 orientation: scene.camera.orientation,
                 zoom: scene.camera.zoom,
                 roll_degrees: 0.0,
@@ -372,7 +372,7 @@ impl Session {
             .dispatch(DatasetCommand::FocusMoved(scene.camera.focus_xyz));
         // Explicit saved focus must survive the first image-shape response.
         self.dataset_runtime()
-            .apply(super::DatasetRuntimeCommand::NavigationSeeded);
+            .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
         self.workspace_store()
             .commands()
             .dispatch(DatasetCommand::CrosshairMoved(
@@ -382,7 +382,7 @@ impl Session {
                     .map(|value| value.max(0.0).floor() as u32),
             ));
         self.dataset_runtime()
-            .apply(super::DatasetRuntimeCommand::DepthScaleChanged(
+            .apply(crate::app::DatasetRuntimeCommand::DepthScaleChanged(
                 scene.depth_scale,
             ));
         self.workspace_store()
@@ -601,9 +601,9 @@ impl Session {
             }
         }
         self.measurement_store()
-            .apply(super::MeasurementCommand::FeatureGenerationChanged);
+            .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
         self.dataset_runtime()
-            .apply(super::DatasetRuntimeCommand::TilesInvalidated);
+            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
         if movie_preview {
             self.request_volume();
         } else {
@@ -671,7 +671,7 @@ impl Session {
             .await;
             match result {
                 Ok(movies) if self.accepts_workspace_request(&identity) => {
-                    presentation.apply(super::PresentationCommand::MoviesLoaded(movies))
+                    presentation.apply(crate::app::PresentationCommand::MoviesLoaded(movies))
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
@@ -697,10 +697,10 @@ impl Session {
                     .get_untracked()
                     .map(|editor| {
                         let (plot, x, y, color) = match editor.plot {
-                            super::GatePlotSpec::Histogram { x } => {
+                            crate::app::GatePlotSpec::Histogram { x } => {
                                 (SavedGatePlot::Histogram, x, None, None)
                             }
-                            super::GatePlotSpec::Scatter { x, y, color } => {
+                            crate::app::GatePlotSpec::Scatter { x, y, color } => {
                                 (SavedGatePlot::Scatter, x, Some(y), color)
                             }
                         };
@@ -798,7 +798,7 @@ impl Session {
             return;
         }
         self.placement_store()
-            .apply(super::PlacementCommand::OverlaySelectionsLoaded(
+            .apply(crate::app::PlacementCommand::OverlaySelectionsLoaded(
                 snapshot
                     .instance_overlays
                     .iter()
@@ -820,7 +820,7 @@ impl Session {
                     .collect(),
             ));
         self.placement_store()
-            .apply(super::PlacementCommand::OverlayRevisionAdvanced);
+            .apply(crate::app::PlacementCommand::OverlayRevisionAdvanced);
         let available_channels = self
             .workspace_store()
             .layers
@@ -881,28 +881,30 @@ impl Session {
             yz: snapshot.workspace.zoom_2d[2],
         });
         self.presentation_store()
-            .apply(super::PresentationCommand::AnalysisSplitResized(
+            .apply(crate::app::PresentationCommand::AnalysisSplitResized(
                 snapshot.workspace.analysis_split_ratio.clamp(0.2, 0.8),
             ));
         self.presentation_store()
-            .apply(super::PresentationCommand::GridSplitResized(
+            .apply(crate::app::PresentationCommand::GridSplitResized(
                 snapshot
                     .workspace
                     .grid_split_ratio
                     .map(|v| v.clamp(0.2, 0.8)),
             ));
         self.presentation_store()
-            .apply(super::PresentationCommand::CenteredZoomChanged(
+            .apply(crate::app::PresentationCommand::CenteredZoomChanged(
                 snapshot.workspace.centered_2d_zoom,
             ));
-        self.presentation_store()
-            .apply(super::PresentationCommand::ImageVolumeVisibilityChanged(
+        self.presentation_store().apply(
+            crate::app::PresentationCommand::ImageVolumeVisibilityChanged(
                 snapshot.workspace.image_volume_visible,
-            ));
-        self.dataset_runtime()
-            .apply(super::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
+            ),
+        );
+        self.dataset_runtime().apply(
+            crate::app::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
                 snapshot.workspace.time_selection_policy,
-            ));
+            ),
+        );
         let saved_windows = snapshot.slice_channel_windows.clone();
         let mut restored_windows = Vec::new();
         for layer in self.workspace_store().layers.get_untracked().iter() {
@@ -934,8 +936,8 @@ impl Session {
                 normalize,
             }) => {
                 self.measurement_store()
-                    .apply(super::MeasurementCommand::Profile(
-                        super::ProfileTransition::NormalizeSet(normalize),
+                    .apply(crate::app::MeasurementCommand::Profile(
+                        crate::app::ProfileTransition::NormalizeSet(normalize),
                     ));
                 self.request_line_profile(plane, line, level);
             }
@@ -955,15 +957,15 @@ impl Session {
                     .any(|layer| layer.summary.name == object_table)
                 {
                     let plot = match plot {
-                        SavedGatePlot::Histogram => Some(super::GatePlotSpec::Histogram { x }),
+                        SavedGatePlot::Histogram => Some(crate::app::GatePlotSpec::Histogram { x }),
                         SavedGatePlot::Scatter => {
-                            y.map(|y| super::GatePlotSpec::Scatter { x, y, color })
+                            y.map(|y| crate::app::GatePlotSpec::Scatter { x, y, color })
                         }
                     };
                     if let Some(plot) = plot {
                         self.measurement_store()
-                            .apply(super::MeasurementCommand::Gate(
-                                super::GateTransition::Open(GateEditorState {
+                            .apply(crate::app::MeasurementCommand::Gate(
+                                crate::app::GateTransition::Open(GateEditorState {
                                     object_name: object_table,
                                     plot,
                                     lut: MeasurementLut::default(),
@@ -996,7 +998,9 @@ impl Session {
                     .is_some_and(|identity| self.accepts_workspace_request(identity))
                 {
                     self.layout_tick.update(|tick| *tick += 1);
-                    runtime.apply(super::DatasetRuntimeCommand::LayoutReadinessChanged(true));
+                    runtime.apply(crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(
+                        true,
+                    ));
                 }
             });
         }
@@ -1077,9 +1081,9 @@ impl Session {
             return;
         }
         self.presentation_store()
-            .apply(super::PresentationCommand::SharedViewStaged(None));
+            .apply(crate::app::PresentationCommand::SharedViewStaged(None));
         self.presentation_store()
-            .apply(super::PresentationCommand::DefaultViewPending(false));
+            .apply(crate::app::PresentationCommand::DefaultViewPending(false));
         self.apply_viewer_snapshot(shared.snapshot);
     }
 
@@ -1148,7 +1152,7 @@ fn connection_epoch_matches(current: u64, captured: u64) -> bool {
 
 #[cfg(test)]
 mod request_authority_tests {
-    use super::connection_epoch_matches;
+    use crate::app::connection_epoch_matches;
     #[test]
     fn reconnect_rejects_prior_epoch_even_for_same_origin() {
         assert!(connection_epoch_matches(9, 9));

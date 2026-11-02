@@ -1,5 +1,13 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    json, make_owner_writable, read_json, write_json_atomic, JobManifest, JobOutputConflictPolicy,
+    JobOutputRoot, JobOutputTarget, OwnedArtifact, OwnedArtifactInventory, ResolvedSeparateOutput,
+    SamJobReview, SamWholeImageJobPayload, Value, BEAD_LAYER_DEFINITION, OUTPUT_OWNER_FILE,
+    SAM_REVIEW_SCHEMA_VERSION,
+};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
 
 pub(super) fn common_owned_artifacts(
     manifest: &JobManifest,

@@ -1,12 +1,12 @@
 //! Basic source-owned label/object inspection for a placed image; no resampled store.
 //! Annotation capability overlay.
-use super::http_client::{get_route_abortable, post_route_bytes};
-use super::request_authority::RequestAuthority;
-use super::{api, effective_placement, spawn_local, Arc, Plane, Session};
 use crate::api::{
     FeatureManifest, ImageInstanceOverlays, LayerChannelSummary, ObjectOverlayRequest,
     SelectedLabel3dRequest,
 };
+use crate::app::http_client::{get_route_abortable, post_route_bytes};
+use crate::app::request_authority::RequestAuthority;
+use crate::app::{api, effective_placement, spawn_local, Arc, Plane, Session};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 #[derive(Clone, Debug, PartialEq)]
@@ -118,7 +118,7 @@ impl Session {
         let requests = self.instance_overlay_requests();
         if requests.is_empty() {
             self.placement_store()
-                .apply(super::PlacementCommand::DisplayMarkersCleared);
+                .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
             return;
         }
         let key = InstanceOverlayKey(requests.clone());
@@ -131,7 +131,7 @@ impl Session {
             return;
         }
         self.placement_store()
-            .apply(super::PlacementCommand::DisplayMarkersCleared);
+            .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
         let target = crate::api::route_target::<
             newvolim_api_contracts::endpoints::LegacyDisplayInstanceOverlays,
         >(
@@ -152,11 +152,12 @@ impl Session {
             }
             match result {
                 Ok(markers) => {
-                    self.placement_store()
-                        .apply(super::PlacementCommand::DisplayMarkersLoaded {
+                    self.placement_store().apply(
+                        crate::app::PlacementCommand::DisplayMarkersLoaded {
                             key,
                             markers: Arc::new(markers),
-                        });
+                        },
+                    );
                     self.request_volume();
                 }
                 Err(e) => self.fail(e.to_string()),
@@ -181,12 +182,12 @@ impl Session {
             list.push(name);
         }
         self.placement_store()
-            .apply(super::PlacementCommand::OverlaySelectionChanged {
+            .apply(crate::app::PlacementCommand::OverlaySelectionChanged {
                 source: instance.to_owned(),
                 selection: Some(state),
             });
         self.placement_store()
-            .apply(super::PlacementCommand::OverlayRevisionAdvanced);
+            .apply(crate::app::PlacementCommand::OverlayRevisionAdvanced);
         self.request_volume();
     }
 }

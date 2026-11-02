@@ -67,10 +67,13 @@ mod services;
 mod view;
 
 use core::{image_group, request_authority, route_store};
-use features::{
-    annotation_editors, capability, compiled_capabilities, instance_annotations, instance_overlays,
-    placement, proofread, tracking_view, vessel_tracing, UiCapability, UiCapabilityClass,
+use features::annotations::{
+    editors as annotation_editors, instance_annotations, instance_overlays, placement,
+    vessel_tracing,
 };
+use features::labels::proofread;
+use features::tracking::view as tracking_view;
+use features::{capability, compiled_capabilities, UiCapability, UiCapabilityClass};
 use services::{
     analysis_store, annotation_store, catalog_view_store, dataset_workspace, feature_store,
     http_client, measurement_store, placement_store, plane_cache, plane_viewport, plate_store,
@@ -775,7 +778,8 @@ pub struct SamAreaContextMenu {
     pub point_index: Option<usize>,
 }
 
-use features::{label_ui_state, measurement_ui_state, object_ui_state};
+use features::labels::ui_state as label_ui_state;
+use features::measurements::{object_ui_state, ui_state as measurement_ui_state};
 use label_ui_state::LabelUiState;
 use label_ui_state::{FeatureManifestSnapshot, LayerPresentation, LayerRuntime};
 
@@ -1081,6 +1085,7 @@ fn default_sam_label_schema() -> AnnotationClassSchema {
 
 use dataset_tab_session::DatasetRuntimeCommand;
 pub use session::Session;
+use session::SessionUiCommand;
 
 // ---- the browser renderer's plumbing -------------------------------------------------------
 
@@ -1531,7 +1536,7 @@ use view::app_component;
 use analysis_components::preserve_analysis_display;
 use analysis_components::AnalysisPage;
 use analysis_components::RawPlaneSurface;
-use features::analysis_components;
+use features::analysis::components as analysis_components;
 
 #[derive(Clone, Copy)]
 struct EmbeddingCanvasTransform {
@@ -1765,10 +1770,10 @@ use catalog_components::FrontPage;
 use catalog_components::LoginPage;
 use view::catalog_components;
 
-use features::plate_components;
+use features::plates::components as plate_components;
 use plate_components::PlatesPage;
 
-use features::job_components;
+use features::jobs::components as job_components;
 use job_components::close_job_diagnostic_sections;
 use job_components::dataset_ids_from_inputs;
 use job_components::dataset_tab_identity;
@@ -1984,7 +1989,7 @@ pub(crate) struct TrackOverlay<'a> {
     pub highlight: Option<(&'a str, &'a HashSet<u64>)>,
 }
 
-use features::gating_volume_components;
+use features::measurements::gating_view as gating_volume_components;
 use gating_volume_components::axis_slider;
 use gating_volume_components::gateable_columns;
 use gating_volume_components::object_point_matches_gate;

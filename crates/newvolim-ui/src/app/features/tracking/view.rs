@@ -11,12 +11,12 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::JsCast;
 
-use super::feature_store::{FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId};
-use super::{
+use crate::api::{self, *};
+use crate::app::feature_store::{FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId};
+use crate::app::{
     download_bytes, get_route, patch_route, post_route, ObjectDisplayMode, PanePreset, Plane,
     Session,
 };
-use crate::api::{self, *};
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
@@ -372,9 +372,9 @@ impl Session {
         }
         self.sync_tracking_isolation();
         self.measurement_store()
-            .apply(super::MeasurementCommand::FeatureGenerationChanged);
+            .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
         self.dataset_runtime()
-            .apply(super::DatasetRuntimeCommand::TilesInvalidated);
+            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
     }
 
     /// Everything time-dependent the tracking views own, after a timepoint change.
@@ -398,8 +398,8 @@ impl Session {
                 });
         if changed {
             self.measurement_store()
-                .apply(super::MeasurementCommand::Gate(
-                    super::GateTransition::FrameAdvanced(t),
+                .apply(crate::app::MeasurementCommand::Gate(
+                    crate::app::GateTransition::FrameAdvanced(t),
                 ));
             self.request_gate_plot();
         }
@@ -858,8 +858,8 @@ impl Session {
     pub(in crate::app) fn set_gate_frame_scope(self, current_frame: bool) {
         let t = self.workspace_store().timepoint.get_untracked();
         self.measurement_store()
-            .apply(super::MeasurementCommand::Gate(
-                super::GateTransition::FrameScopeSet {
+            .apply(crate::app::MeasurementCommand::Gate(
+                crate::app::GateTransition::FrameScopeSet {
                     current: current_frame,
                     timepoint: t,
                 },
@@ -874,8 +874,8 @@ impl Session {
             return;
         };
         self.measurement_store()
-            .apply(super::MeasurementCommand::Gate(
-                super::GateTransition::TrackGateAdded {
+            .apply(crate::app::MeasurementCommand::Gate(
+                crate::app::GateTransition::TrackGateAdded {
                     column,
                     stat,
                     min,
@@ -1232,7 +1232,7 @@ impl Session {
                 r.selected_id = None;
                 r.trails = self.trail_overlay(
                     &request.name,
-                    super::window().device_pixel_ratio().max(0.5) as f32,
+                    crate::app::window().device_pixel_ratio().max(0.5) as f32,
                 );
                 let mut gate = r.gate.clone().unwrap_or_default();
                 gate.all.push(GateClause::Range {

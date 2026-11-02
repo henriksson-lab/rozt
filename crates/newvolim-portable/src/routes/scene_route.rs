@@ -9,22 +9,111 @@ use super::{
     NativePortableDrawRequest, RouteBackendFailure, RouteFrame, RouteRenderer,
 };
 
+type DirectRouteExecutor = fn(
+    &LocalSession,
+    &newvolim_render::NativePortableCameraDrawInput,
+    &[crate::session::PalacePhysicalRay],
+) -> Result<RouteFrame, RouteBackendFailure>;
+
+type SceneRouteExecutor = fn(
+    &LocalSession,
+    NativePortableDrawRequest,
+    bool,
+    Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
+) -> Result<RouteFrame, RouteBackendFailure>;
+
+/// Portable execution adapter installed for one renderer-core execution identity. The renderer
+/// registry remains the sole ordered capability catalogue; this table attaches crate-local typed
+/// executors without making `newvolim-render` depend back on the portable implementation.
+#[derive(Clone, Copy)]
+struct PortableRendererAdapter {
+    execution: newvolim_render::RendererExecution,
+    renderer: RouteRenderer,
+    direct: Option<DirectRouteExecutor>,
+    scene: SceneRouteExecutor,
+}
+
+const PORTABLE_RENDERER_ADAPTERS: [PortableRendererAdapter; 3] = [
+    PortableRendererAdapter {
+        execution: newvolim_render::RendererExecution::PortableDemand,
+        renderer: RouteRenderer::Demand,
+        direct: None,
+        scene: execute_demand_scene,
+    },
+    PortableRendererAdapter {
+        execution: newvolim_render::RendererExecution::PortableStatic,
+        renderer: RouteRenderer::Palace,
+        direct: Some(execute_palace_direct),
+        scene: execute_palace_scene,
+    },
+    PortableRendererAdapter {
+        execution: newvolim_render::RendererExecution::PortableWgpu,
+        renderer: RouteRenderer::Native,
+        direct: Some(execute_wgpu_direct),
+        scene: execute_wgpu_scene,
+    },
+];
+
+#[cfg(test)]
+mod adapter_registry_tests {
+    use super::*;
+
+    #[test]
+    fn every_installed_portable_renderer_has_one_exact_executor_adapter() {
+        let registry = newvolim_render::RendererRegistry::builtin();
+        for descriptor in registry.descriptors() {
+            let matching = PORTABLE_RENDERER_ADAPTERS
+                .iter()
+                .filter(|adapter| adapter.execution == descriptor.execution)
+                .collect::<Vec<_>>();
+            let is_portable = matches!(
+                descriptor.execution,
+                newvolim_render::RendererExecution::PortableDemand
+                    | newvolim_render::RendererExecution::PortableStatic
+                    | newvolim_render::RendererExecution::PortableWgpu
+            );
+            assert_eq!(matching.len(), usize::from(is_portable));
+            if let Some(adapter) = matching.first() {
+                assert_eq!(adapter.renderer.backend(), descriptor.backend);
+            }
+        }
+        for adapter in PORTABLE_RENDERER_ADAPTERS {
+            let descriptor = registry
+                .descriptors()
+                .iter()
+                .find(|descriptor| descriptor.execution == adapter.execution)
+                .expect("every portable executor is advertised by renderer-core");
+            assert_eq!(adapter.renderer.backend(), descriptor.backend);
+        }
+    }
+}
+
+fn portable_adapter(
+    descriptor: &newvolim_render::RendererDescriptor,
+) -> Result<&'static PortableRendererAdapter, String> {
+    PORTABLE_RENDERER_ADAPTERS
+        .iter()
+        .find(|adapter| adapter.execution == descriptor.execution)
+        .ok_or_else(|| format!("{} is not a portable renderer", descriptor.backend.name()))
+}
+
 fn direct_route_candidates(
     packet: &newvolim_render::NativePortableCameraDrawInput,
-) -> Vec<RouteRenderer> {
+) -> Vec<&'static PortableRendererAdapter> {
     // Palace's direct page renderer has no projected-annotation input.  Declaring that
     // capability here prevents an executor from accidentally dropping those records.
     newvolim_render::RendererRegistry::builtin()
         .descriptors()
         .iter()
-        .filter_map(|descriptor| match descriptor.execution {
-            newvolim_render::RendererExecution::PortableStatic
-                if packet.draw.annotation_words.is_empty() =>
+        .filter_map(|descriptor| {
+            let adapter = portable_adapter(descriptor).ok()?;
+            adapter.direct?;
+            if adapter.renderer == RouteRenderer::Palace && !packet.draw.annotation_words.is_empty()
             {
-                Some(RouteRenderer::Palace)
+                None
+            } else {
+                Some(adapter)
             }
-            newvolim_render::RendererExecution::PortableWgpu => Some(RouteRenderer::Native),
-            _ => None,
         })
         .collect()
 }
@@ -88,8 +177,11 @@ pub fn direct_route_frame(
         return Err("direct route rays do not match the packet".into());
     }
     let mut failures = Vec::new();
-    for renderer in direct_route_candidates(packet) {
-        match execute_direct_route_backend(session, packet, physical_rays, renderer) {
+    for adapter in direct_route_candidates(packet) {
+        let execute = adapter
+            .direct
+            .expect("direct candidates have a registered executor");
+        match execute(session, packet, physical_rays) {
             Ok(frame) => return Ok(frame),
             Err(failure) => failures.push(failure),
         }
@@ -101,58 +193,57 @@ pub fn direct_route_frame(
         .join("; "))
 }
 
-fn execute_direct_route_backend(
+fn execute_palace_direct(
     session: &LocalSession,
     packet: &newvolim_render::NativePortableCameraDrawInput,
     physical_rays: &[crate::session::PalacePhysicalRay],
-    renderer: RouteRenderer,
 ) -> Result<RouteFrame, RouteBackendFailure> {
+    let renderer = RouteRenderer::Palace;
     let fail = |message: String| RouteBackendFailure { renderer, message };
     let rays = physical_rays.iter().map(|ray| ray.ray).collect::<Vec<_>>();
-    match renderer {
-        RouteRenderer::Palace => {
-            if !packet.draw.annotation_words.is_empty() {
-                return Err(fail("projected annotation records are unsupported".into()));
-            }
-            let attachments = render_palace_portable_camera_draw(session, packet).map_err(fail)?;
-            Ok(RouteFrame {
-                attachments,
-                rays,
-                renderer,
-            })
-        }
-        RouteRenderer::Native => {
-            let frame =
-                newvolim_wgpu_frame::render_portable_camera_draw(packet, 0).map_err(fail)?;
-            let distances = frame
-                .ray_distances
-                .iter()
-                .zip(physical_rays)
-                .map(|(distance, ray)| {
-                    if distance.is_finite() {
-                        (f64::from(*distance) * ray.physical_distance_per_palace_unit) as f32
-                    } else {
-                        *distance
-                    }
-                })
-                .collect();
-            let attachments = palace_core::gpu::PortableFrameAttachments::new(
-                packet.draw.extent_pixels[0],
-                packet.draw.extent_pixels[1],
-                frame.rgba.into_iter().flatten().collect(),
-                distances,
-            )
-            .ok_or_else(|| fail("native WGPU renderer returned an invalid paired frame".into()))?;
-            Ok(RouteFrame {
-                attachments,
-                rays,
-                renderer,
-            })
-        }
-        RouteRenderer::Demand => Err(fail(
-            "demand rendering requires a scene plan, not a direct packet".into(),
-        )),
+    if !packet.draw.annotation_words.is_empty() {
+        return Err(fail("projected annotation records are unsupported".into()));
     }
+    let attachments = render_palace_portable_camera_draw(session, packet).map_err(fail)?;
+    Ok(RouteFrame {
+        attachments,
+        rays,
+        renderer,
+    })
+}
+
+fn execute_wgpu_direct(
+    _session: &LocalSession,
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+    physical_rays: &[crate::session::PalacePhysicalRay],
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let renderer = RouteRenderer::Native;
+    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let frame = newvolim_wgpu_frame::render_portable_camera_draw(packet, 0).map_err(fail)?;
+    let distances = frame
+        .ray_distances
+        .iter()
+        .zip(physical_rays)
+        .map(|(distance, ray)| {
+            if distance.is_finite() {
+                (f64::from(*distance) * ray.physical_distance_per_palace_unit) as f32
+            } else {
+                *distance
+            }
+        })
+        .collect();
+    let attachments = palace_core::gpu::PortableFrameAttachments::new(
+        packet.draw.extent_pixels[0],
+        packet.draw.extent_pixels[1],
+        frame.rgba.into_iter().flatten().collect(),
+        distances,
+    )
+    .ok_or_else(|| fail("native WGPU renderer returned an invalid paired frame".into()))?;
+    Ok(RouteFrame {
+        attachments,
+        rays: physical_rays.iter().map(|ray| ray.ray).collect(),
+        renderer,
+    })
 }
 
 /// The volume frame the scene route displays for a request, in the display's own order of
@@ -259,17 +350,11 @@ pub fn execute_scene_route_frame_for_display_with_markers(
             renderer: RouteRenderer::Native,
             message: error.to_string(),
         })?;
-    let renderer = match descriptor.execution {
-        newvolim_render::RendererExecution::PortableDemand => RouteRenderer::Demand,
-        newvolim_render::RendererExecution::PortableStatic => RouteRenderer::Palace,
-        newvolim_render::RendererExecution::PortableWgpu => RouteRenderer::Native,
-        _ => {
-            return Err(RouteBackendFailure {
-                renderer: RouteRenderer::Native,
-                message: format!("{} is not a portable scene backend", plan.backend.name()),
-            });
-        }
-    };
+    let adapter = portable_adapter(descriptor).map_err(|message| RouteBackendFailure {
+        renderer: RouteRenderer::Native,
+        message,
+    })?;
+    let renderer = adapter.renderer;
     let prepared_session = if plan.intent.overlay_free() {
         session.with_deferred_portable_annotations()
     } else if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
@@ -290,7 +375,7 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     } else {
         session.with_deferred_portable_annotations()
     };
-    let frame = execute_scene_route_backend_planned(&prepared_session, request, false, renderer)?;
+    let frame = execute_scene_route_backend_planned(&prepared_session, request, false, adapter)?;
     let backend_composition = backend_composition(session, markers, &frame.attachments);
     let execution = plan
         .executed_receipt(&registry, renderer.backend(), backend_composition.clone())
@@ -519,12 +604,10 @@ fn scene_route_frame_inner(
         let descriptor = renderer_registry
             .by_backend(attempt.backend)
             .expect("planned renderer remains installed");
-        let renderer = match descriptor.execution {
-            newvolim_render::RendererExecution::PortableDemand => RouteRenderer::Demand,
-            newvolim_render::RendererExecution::PortableStatic => RouteRenderer::Palace,
-            newvolim_render::RendererExecution::PortableWgpu => RouteRenderer::Native,
-            _ => continue,
+        let Ok(adapter) = portable_adapter(descriptor) else {
+            continue;
         };
+        let renderer = adapter.renderer;
         if renderer != RouteRenderer::Demand && packet.is_none() {
             match native_portable_scene_camera_draw_for_session(request, session) {
                 Ok(prepared) => packet = Some(prepared),
@@ -545,13 +628,7 @@ fn scene_route_frame_inner(
                 }
             }
         }
-        match execute_scene_route_backend(
-            session,
-            request,
-            include_pick_rays,
-            renderer,
-            packet.as_ref(),
-        ) {
+        match (adapter.scene)(session, request, include_pick_rays, packet.as_ref()) {
             Ok(frame) => return Ok(frame),
             Err(failure) => failures.push(failure),
         }
@@ -568,9 +645,10 @@ fn execute_scene_route_backend_planned(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     include_pick_rays: bool,
-    renderer: RouteRenderer,
+    adapter: &PortableRendererAdapter,
 ) -> Result<RouteFrame, RouteBackendFailure> {
-    let packet = if renderer == RouteRenderer::Demand {
+    let renderer = adapter.renderer;
+    let packet = if adapter.execution == newvolim_render::RendererExecution::PortableDemand {
         None
     } else {
         Some(
@@ -582,77 +660,80 @@ fn execute_scene_route_backend_planned(
             })?,
         )
     };
-    execute_scene_route_backend(
-        session,
-        request,
-        include_pick_rays,
-        renderer,
-        packet.as_ref(),
-    )
+    (adapter.scene)(session, request, include_pick_rays, packet.as_ref())
 }
 
-/// Execute exactly one backend from an already-declared scene route plan.  This function never
-/// falls back; callers must record the typed rejection before advancing the plan.
-fn execute_scene_route_backend(
+fn execute_demand_scene(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     include_pick_rays: bool,
-    renderer: RouteRenderer,
+    _packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let renderer = RouteRenderer::Demand;
+    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let (attachments, rays) =
+        demand_driven_scene_camera_draw_with_rays(session, request).map_err(fail)?;
+    let rays = if include_pick_rays {
+        rays.iter()
+            .map(|ray| {
+                newvolim_render::PickRay::new(
+                    ray.origin().map(f64::from),
+                    ray.direction().map(f64::from),
+                )
+                .map_err(|error| fail(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(RouteFrame {
+        attachments,
+        rays,
+        renderer,
+    })
+}
+
+fn execute_palace_scene(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    include_pick_rays: bool,
     packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
 ) -> Result<RouteFrame, RouteBackendFailure> {
+    let renderer = RouteRenderer::Palace;
     let fail = |message: String| RouteBackendFailure { renderer, message };
-    match renderer {
-        RouteRenderer::Demand => {
-            let (attachments, rays) =
-                demand_driven_scene_camera_draw_with_rays(session, request).map_err(fail)?;
-            let rays = if include_pick_rays {
-                rays.iter()
-                    .map(|ray| {
-                        newvolim_render::PickRay::new(
-                            ray.origin().map(f64::from),
-                            ray.direction().map(f64::from),
-                        )
-                        .map_err(|error| fail(error.to_string()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                Vec::new()
-            };
-            Ok(RouteFrame {
-                attachments,
-                rays,
-                renderer,
-            })
-        }
-        RouteRenderer::Palace => {
-            let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
-            let scene = palace_dvr_scene_from_native_camera(packet).map_err(fail)?;
-            let (attachments, _, _) =
-                palace_annotated_scene_on_adapter(session, request, &scene, None).map_err(fail)?;
-            Ok(RouteFrame {
-                attachments,
-                rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
-                renderer,
-            })
-        }
-        RouteRenderer::Native => {
-            let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
-            let frame =
-                newvolim_wgpu_frame::render_portable_scene_camera_draw(packet, 0).map_err(fail)?;
-            let attachments = palace_core::gpu::PortableFrameAttachments::new(
-                packet.draw.extent_pixels[0],
-                packet.draw.extent_pixels[1],
-                frame.rgba.into_iter().flatten().collect(),
-                frame.ray_distances,
-            )
-            .ok_or_else(|| fail("native scene renderer returned an invalid paired frame".into()))?;
-            Ok(RouteFrame {
-                attachments,
-                rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
-                renderer,
-            })
-        }
-    }
+    let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
+    let scene = palace_dvr_scene_from_native_camera(packet).map_err(fail)?;
+    let (attachments, _, _) =
+        palace_annotated_scene_on_adapter(session, request, &scene, None).map_err(fail)?;
+    Ok(RouteFrame {
+        attachments,
+        rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
+        renderer,
+    })
+}
+
+fn execute_wgpu_scene(
+    _session: &LocalSession,
+    _request: NativePortableDrawRequest,
+    include_pick_rays: bool,
+    packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let renderer = RouteRenderer::Native;
+    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
+    let frame = newvolim_wgpu_frame::render_portable_scene_camera_draw(packet, 0).map_err(fail)?;
+    let attachments = palace_core::gpu::PortableFrameAttachments::new(
+        packet.draw.extent_pixels[0],
+        packet.draw.extent_pixels[1],
+        frame.rgba.into_iter().flatten().collect(),
+        frame.ray_distances,
+    )
+    .ok_or_else(|| fail("native scene renderer returned an invalid paired frame".into()))?;
+    Ok(RouteFrame {
+        attachments,
+        rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
+        renderer,
+    })
 }
 
 fn scene_packet_rays(

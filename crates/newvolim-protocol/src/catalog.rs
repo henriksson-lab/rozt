@@ -11,6 +11,33 @@ pub fn default_catalog_source_id() -> String {
     "datasets".to_owned()
 }
 
+/// Browser-safe directory paths beneath one configured catalog source. Components are used
+/// instead of slash-delimited strings so server and browser cannot disagree about escaping.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogDirectoryList {
+    pub source_id: String,
+    pub directories: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogCreateDirectoryRequest {
+    pub source_id: String,
+    #[serde(default)]
+    pub parent: Vec<String>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogMoveDatasetsRequest {
+    pub source_id: String,
+    pub datasets: Vec<String>,
+    #[serde(default)]
+    pub destination: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CatalogScanMode {

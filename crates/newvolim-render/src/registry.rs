@@ -157,7 +157,7 @@ pub struct OverlayDescriptor {
     pub version: CapabilityVersion,
     pub semantic: CompositionSemantic,
     pub depth_mode: CompositionDepthMode,
-    pub discovery: OverlayDiscovery,
+    pub loader: OverlayLoaderAdapter,
 }
 
 /// Renderer-neutral discovery lane. It identifies the typed data contract without owning server
@@ -169,6 +169,52 @@ pub enum OverlayDiscovery {
     MarkerPoints,
     MarkerSegments,
     MaskVolumes,
+}
+
+/// Typed adapter owned by an overlay registry entry. The registry remains independent of the
+/// server's concrete payloads: an adapter supplies one associated payload enum and implements the
+/// five strongly typed loading operations. This keeps heterogeneous loading type-safe without an
+/// `Any` service locator or a second switch in each caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayLoaderAdapter {
+    ProjectedAnnotations,
+    WorldAnnotations,
+    MarkerPoints,
+    MarkerSegments,
+    MaskVolumes,
+}
+
+pub trait OverlayLoadContext {
+    type Payload;
+    type Error;
+
+    fn load_projected_annotations(&mut self) -> Result<Self::Payload, Self::Error>;
+    fn load_world_annotations(&mut self) -> Result<Self::Payload, Self::Error>;
+    fn load_marker_points(&mut self) -> Result<Self::Payload, Self::Error>;
+    fn load_marker_segments(&mut self) -> Result<Self::Payload, Self::Error>;
+    fn load_mask_volumes(&mut self) -> Result<Self::Payload, Self::Error>;
+}
+
+impl OverlayLoaderAdapter {
+    pub const fn discovery(self) -> OverlayDiscovery {
+        match self {
+            Self::ProjectedAnnotations => OverlayDiscovery::ProjectedAnnotations,
+            Self::WorldAnnotations => OverlayDiscovery::WorldAnnotations,
+            Self::MarkerPoints => OverlayDiscovery::MarkerPoints,
+            Self::MarkerSegments => OverlayDiscovery::MarkerSegments,
+            Self::MaskVolumes => OverlayDiscovery::MaskVolumes,
+        }
+    }
+
+    pub fn load<C: OverlayLoadContext>(self, context: &mut C) -> Result<C::Payload, C::Error> {
+        match self {
+            Self::ProjectedAnnotations => context.load_projected_annotations(),
+            Self::WorldAnnotations => context.load_world_annotations(),
+            Self::MarkerPoints => context.load_marker_points(),
+            Self::MarkerSegments => context.load_marker_segments(),
+            Self::MaskVolumes => context.load_mask_volumes(),
+        }
+    }
 }
 
 impl OverlayDiscovery {
@@ -199,35 +245,35 @@ pub const BUILTIN_OVERLAYS: [OverlayDescriptor; 5] = [
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::ProjectedAnnotations,
         depth_mode: CompositionDepthMode::Projected,
-        discovery: OverlayDiscovery::ProjectedAnnotations,
+        loader: OverlayLoaderAdapter::ProjectedAnnotations,
     },
     OverlayDescriptor {
         id: OverlayPluginId::new("rozt.overlay.world-annotations"),
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::WorldAnnotations,
         depth_mode: CompositionDepthMode::DepthTested,
-        discovery: OverlayDiscovery::WorldAnnotations,
+        loader: OverlayLoaderAdapter::WorldAnnotations,
     },
     OverlayDescriptor {
         id: OverlayPluginId::new("rozt.overlay.marker-points"),
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::MarkerPoints,
         depth_mode: CompositionDepthMode::DepthTested,
-        discovery: OverlayDiscovery::MarkerPoints,
+        loader: OverlayLoaderAdapter::MarkerPoints,
     },
     OverlayDescriptor {
         id: OverlayPluginId::new("rozt.overlay.marker-segments"),
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::MarkerSegments,
         depth_mode: CompositionDepthMode::DepthTested,
-        discovery: OverlayDiscovery::MarkerSegments,
+        loader: OverlayLoaderAdapter::MarkerSegments,
     },
     OverlayDescriptor {
         id: OverlayPluginId::new("rozt.overlay.mask-volumes"),
         version: CapabilityVersion::V1,
         semantic: CompositionSemantic::MaskVolumes,
         depth_mode: CompositionDepthMode::IntegratedVolume,
-        discovery: OverlayDiscovery::MaskVolumes,
+        loader: OverlayLoaderAdapter::MaskVolumes,
     },
 ];
 
@@ -308,11 +354,12 @@ impl OverlayRegistry {
         let mut installed = Vec::new();
         let mut unavailable = Vec::new();
         for descriptor in BUILTIN_OVERLAYS {
-            if !descriptor.discovery.requested(intent) {
+            let discovery = descriptor.loader.discovery();
+            if !discovery.requested(intent) {
                 continue;
             }
             match self.by_id(descriptor.id) {
-                Ok(installed_descriptor) => installed.push(installed_descriptor.discovery),
+                Ok(installed_descriptor) => installed.push(installed_descriptor.loader.discovery()),
                 Err(_) => unavailable.push(descriptor.semantic),
             }
         }
@@ -321,6 +368,35 @@ impl OverlayRegistry {
         } else {
             Err(unavailable)
         }
+    }
+
+    /// Load every requested heterogeneous payload through the exact installed descriptor. The
+    /// caller supplies only a typed context; capability selection and adapter dispatch remain in
+    /// the registry and missing entries never become silent omissions.
+    pub fn load_requested<C: OverlayLoadContext>(
+        &self,
+        intent: RenderIntent,
+        context: &mut C,
+    ) -> Result<Vec<(OverlayPluginId, C::Payload)>, OverlayLoadFailure<C::Error>> {
+        let requested = self
+            .discovery_for(intent)
+            .map_err(OverlayLoadFailure::Unavailable)?;
+        let mut payloads = Vec::with_capacity(requested.len());
+        for discovery in requested {
+            let descriptor = self
+                .by_semantic(discovery.semantic())
+                .expect("discovery_for returned an installed semantic");
+            let payload =
+                descriptor
+                    .loader
+                    .load(context)
+                    .map_err(|error| OverlayLoadFailure::Loader {
+                        plugin: descriptor.id,
+                        error,
+                    })?;
+            payloads.push((descriptor.id, payload));
+        }
+        Ok(payloads)
     }
 
     /// Build composition entries from the same installed descriptors used for discovery/loading.
@@ -338,6 +414,12 @@ impl OverlayRegistry {
             })
             .collect()
     }
+}
+
+#[derive(Debug)]
+pub enum OverlayLoadFailure<E> {
+    Unavailable(Vec<CompositionSemantic>),
+    Loader { plugin: OverlayPluginId, error: E },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -478,6 +560,75 @@ mod tests {
                 owner: CompositionOwner::FinalCompositor,
                 depth_mode: CompositionDepthMode::Projected,
             }]
+        );
+    }
+
+    #[test]
+    fn overlay_registry_owns_typed_heterogeneous_loader_dispatch() {
+        #[derive(Default)]
+        struct Context(Vec<OverlayDiscovery>);
+
+        impl OverlayLoadContext for Context {
+            type Payload = OverlayDiscovery;
+            type Error = &'static str;
+
+            fn load_projected_annotations(&mut self) -> Result<Self::Payload, Self::Error> {
+                self.0.push(OverlayDiscovery::ProjectedAnnotations);
+                Ok(OverlayDiscovery::ProjectedAnnotations)
+            }
+
+            fn load_world_annotations(&mut self) -> Result<Self::Payload, Self::Error> {
+                self.0.push(OverlayDiscovery::WorldAnnotations);
+                Ok(OverlayDiscovery::WorldAnnotations)
+            }
+
+            fn load_marker_points(&mut self) -> Result<Self::Payload, Self::Error> {
+                self.0.push(OverlayDiscovery::MarkerPoints);
+                Ok(OverlayDiscovery::MarkerPoints)
+            }
+
+            fn load_marker_segments(&mut self) -> Result<Self::Payload, Self::Error> {
+                self.0.push(OverlayDiscovery::MarkerSegments);
+                Ok(OverlayDiscovery::MarkerSegments)
+            }
+
+            fn load_mask_volumes(&mut self) -> Result<Self::Payload, Self::Error> {
+                self.0.push(OverlayDiscovery::MaskVolumes);
+                Ok(OverlayDiscovery::MaskVolumes)
+            }
+        }
+
+        let registry = OverlayRegistry::new([
+            BUILTIN_OVERLAYS[0],
+            BUILTIN_OVERLAYS[2],
+            BUILTIN_OVERLAYS[4],
+        ])
+        .unwrap();
+        let intent = RenderIntent {
+            projected_annotations: true,
+            marker_points: true,
+            mask_volumes: true,
+            ..Default::default()
+        };
+        let mut context = Context::default();
+        let loaded = registry.load_requested(intent, &mut context).unwrap();
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|(_, payload)| *payload)
+                .collect::<Vec<_>>(),
+            vec![
+                OverlayDiscovery::ProjectedAnnotations,
+                OverlayDiscovery::MarkerPoints,
+                OverlayDiscovery::MaskVolumes,
+            ]
+        );
+        assert_eq!(
+            context.0,
+            loaded
+                .iter()
+                .map(|(_, payload)| *payload)
+                .collect::<Vec<_>>()
         );
     }
 

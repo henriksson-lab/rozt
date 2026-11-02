@@ -1,11 +1,11 @@
 //! Metadata editor views.
-use super::http_client::{get_route, patch_route, put_route};
-use super::{api, spawn_local, HashSet, MetadataDraftRow, Session};
 use crate::api::{
     BulkImageMetadataPatchRequest, DatasetImageMetadata, ImageMetadataDocument,
     ImageMetadataPatchOperation, ImageMetadataPatchStatus, ImageMetadataProperty,
     ReplaceImageMetadataRequest,
 };
+use crate::app::http_client::{get_route, patch_route, put_route};
+use crate::app::{api, spawn_local, HashSet, MetadataDraftRow, Session};
 use leptos::prelude::*;
 
 fn metadata_draft(key: String, property: ImageMetadataProperty) -> MetadataDraftRow {

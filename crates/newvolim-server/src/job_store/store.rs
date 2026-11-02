@@ -1,4 +1,3 @@
-use super::lifecycle_state_name;
 use super::{
     acquire_upload_lease, add_job_scratch_artifacts, append_lifecycle_transition, append_text,
     broadcast, capability_child_path, cleanup_model_segmentation_attempt,
@@ -16,8 +15,8 @@ use super::{
     BackendLaunch, BackendState, BatchAdmissionState, BatchBackend, BuiltinJobDefinition,
     ComputeBackendId, ComputeBackendRegistry, ConversionJobProgress, ConvertOmeZarrJobPayload,
     CreateJobLaunchDraftRequest, DatasetChangeHook, DatasetId, DatasetLeaseManager,
-    DatasetPublication, DatasetVersion, DatasetVersionValidator, DurableClearIntent,
-    DurableClearPhase, DurableOutputReservation, FailureCleanupIntent, File, HashMap, HashSet,
+    DatasetPublication, DatasetVersionValidator, DurableClearIntent, DurableClearPhase,
+    DurableOutputReservation, FailureCleanupIntent, File, HashMap, HashSet,
     InspectDatasetJobPayload, JobArtifact, JobAvailability, JobBatchChild, JobBatchId,
     JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
     JobCompatibilityResult, JobDefinitionDescriptor, JobDefinitionId, JobDefinitionSummary,
@@ -37,9 +36,7 @@ use super::{
     MANIFEST_SCHEMA_VERSION, OUTPUT_OWNER_FILE, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
     SAM_REVIEW_SCHEMA_VERSION,
 };
-use fs2::FileExt;
-use newvolim_protocol::DatasetAccess;
-use std::{fs, path::Component};
+use std::fs;
 
 fn canonical_reservation_record(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {

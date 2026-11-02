@@ -1,0 +1,1123 @@
+use super::{
+    add_annotation, add_dataset_layer, annotation_layer, annotation_layers, annotation_projection,
+    annotation_roi_tables, annotation_store, append_upload, approve_job_review, auth_gate,
+    auth_guest_login, auth_login, auth_logout, auth_policy, auth_session, auth_store,
+    browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
+    cancel_job, cancel_job_batch, catalog_routes, catalog_scan_status, clear_completed_jobs,
+    clear_job, clear_physical_objects, clear_sam_work_area, compatible_job_definitions,
+    complete_upload, create_annotation_layer, create_annotation_snapshot, create_bookmark,
+    create_catalog_directory, create_job_launch_draft, create_movie, create_sam_mask_session,
+    create_sam_work_area, create_upload, dataset_channels, dataset_features,
+    dataset_image_descriptor, dataset_image_group, dataset_image_metadata,
+    dataset_instance_overlays, dataset_label_plane_ids, dataset_label_review,
+    dataset_label_review_item, dataset_label_value, dataset_lineage_annotations,
+    dataset_list_entries, dataset_object_export, dataset_object_gate_evaluate,
+    dataset_object_gate_plot, dataset_object_item, dataset_object_markers, dataset_object_review,
+    dataset_object_row, dataset_objects, dataset_plane_profile, dataset_plane_tile,
+    dataset_region_counts, dataset_segment_info, dataset_segment_map, dataset_segmentation_trash,
+    dataset_settings, dataset_thumbnail, dataset_tracking_band, dataset_tracking_lineage,
+    dataset_tracking_overview, dataset_tracking_resolve, dataset_tracking_series,
+    dataset_tracking_series_batch, dataset_tracking_track, dataset_tracking_trails,
+    dataset_xy_tile, delete_annotation, delete_annotation_layer, delete_bookmark,
+    delete_job_launch_draft, delete_movie, delete_sam_mask_session, delete_sam_work_area,
+    delete_upload, detach_annotation, detach_dataset_fragment, edit_physical_object, endpoints,
+    export_annotation_geojson, frame_socket, get_annotation_snapshot, get_bookmark, get_collection,
+    get_collection_embedding, get_collection_object_crop, get_job_launch_draft,
+    get_model_preview_artifact, get_movie, get_plate, get_sam_work_area, get_sam_work_area_preview,
+    get_shared_view, get_upload, header, health, hydrate_dataset_metadata,
+    import_annotation_geojson, import_annotation_roi, import_physical_objects,
+    instance_annotation_layers, instance_annotation_owners, invalidate_dataset,
+    isolate_view_recipe, job_artifact, job_batch_summary, job_definition_compatibility,
+    job_definitions, job_detail, job_events, job_label_preview, job_label_preview_plane_tile,
+    job_label_preview_tile, job_output_roots, job_progress, job_projection,
+    job_projection_notifications, job_stderr, job_stdout, landmark_surface_pick,
+    list_annotation_snapshots, list_bookmarks, list_catalog_directories, list_collections,
+    list_datasets, list_jobs, list_models, list_movies, list_plates, list_sam_work_areas,
+    list_shared_views, lookup_collection_objects, mark_catalog_scan_failed, merge_dataset_segments,
+    move_catalog_datasets, move_dataset_layer, movie_keyframe_thumbnail, mpsc,
+    mutate_dataset_label_review, mutate_dataset_lineage_annotations, mutate_dataset_object_review,
+    mutate_dataset_object_review_from_gate, mutate_dataset_tracking, paint_dataset_label,
+    parse_catalog_sources, parse_dataset_registry, parse_job_output_roots, patch_dataset_metadata,
+    patch_job_launch_draft, patch_sam_mask_session, pause_job, physical_objects,
+    query_collection_embedding, query_collection_histogram, read_zarr_asset,
+    redo_dataset_segment_map, refresh_collection_metadata, refresh_dataset_metadata_catalog,
+    reject_job_review, remove_dataset_layer, remove_physical_object, render_dispatcher,
+    render_frame, renest_annotation_layer, replace_annotation_state,
+    replace_dataset_image_metadata, rescan_collections, rescan_datasets,
+    restore_dataset_segmentation, restore_image_comparison, restore_persisted_catalog, resume_job,
+    retire_source_stream, retry_job, retry_job_cleanup, revoke_shared_view, sam_accept,
+    sam_cancel_propagation, sam_commit_propagation, sam_correct_propagation, sam_preview,
+    sam_propagation_slice, sam_propagation_status, sam_start_propagation, save_annotation_layer,
+    save_annotation_roi, save_annotation_to, set_annotation_visibility, set_dataset_channel,
+    set_dataset_image_display_state, set_dataset_layer_placement, set_dataset_layer_transform,
+    set_dataset_layer_visibility, set_dataset_settings, set_model_alias, set_model_archived,
+    share_bookmark, share_current_view, split_dataset_segment, submit_job, submit_job_batch,
+    trash_dataset_segmentation, undo_dataset_segment_map, unique_catalog_source_id, unix_now_ms,
+    update_annotation, update_bookmark, update_movie, update_sam_work_area, vessel_tracing,
+    with_overlay_entries, AnnotationSnapshotStore, AnnotationStore, AppState, Arc, Args, AtomicU64,
+    AuthMode, AuthStore, BaseModelRuntime, CatalogIdentityIndex, CatalogIndex,
+    CatalogScanCoordinator, CatalogScanMode, CatalogService, CatalogSourceConfig,
+    CheckpointDigestCache, CollectionCatalog, Command, CompressionLayer, CompressionLevel,
+    CorsLayer, DatasetId, DatasetPixels, DatasetVersionStore, DefaultBodyLimit, Duration,
+    FeatureStore, GuestCommand, HashMap, HashSet, HeaderName, HeaderValue, JobBackendChoice,
+    JobStore, LiveCatalogSnapshot, LocalSourcePolicy, Method, ModelCatalog, ModelJobConfig,
+    MovieStore, PalaceNativeConfig, Path, PathBuf, PersistedCatalogSnapshot, PlateCatalog,
+    RegistryConfig, Router, RwLock, Sam2Variant, SamMaskStore, SamWorker,
+    SegmentationModelRevision, ServeDir, SessionStore, SetResponseHeaderLayer, SlurmBackendConfig,
+    UploadStore, UserCommand, ViewStore, MAX_SAM_MASK_PATCH_BYTES, SCIENTIFIC_SESSION_STORE,
+    UPLOAD_CHUNK_SIZE,
+};
+use crate::ContractRouterExt;
+use axum::middleware;
+use clap::Parser;
+use newvolim_protocol::{
+    ModelTrainingScope, OrthogonalPlane, SegmentationDimensionality, SegmentationPromptCapability,
+    SegmentationTaskKind,
+};
+
+fn sam2_revision(
+    path: &Path,
+    variant: Sam2Variant,
+    digests: &mut CheckpointDigestCache,
+) -> Result<SegmentationModelRevision, String> {
+    let revision_id = digests.revision_id(path, "SAM2")?;
+    let (suffix, display_name, family) = match variant {
+        Sam2Variant::HieraTiny => ("tiny", "SAM 2.1 Hiera Tiny", "sam2.1-hiera"),
+        Sam2Variant::HieraSmall => ("small", "SAM 2.1 Hiera Small", "sam2.1-hiera-small"),
+        Sam2Variant::HieraBasePlus => {
+            ("base-plus", "SAM 2.1 Hiera Base+", "sam2.1-hiera-base-plus")
+        }
+        Sam2Variant::HieraLarge => ("large", "SAM 2.1 Hiera Large", "sam2.1-hiera-large"),
+    };
+    Ok(SegmentationModelRevision {
+        model_id: format!("sam2.1-hiera-{suffix}"),
+        revision_id,
+        display_name: display_name.into(),
+        family: family.into(),
+        runtime_id: "blockflow-sam2-rs-v1".into(),
+        tasks: vec![
+            SegmentationTaskKind::InteractiveBinaryInstance,
+            SegmentationTaskKind::AutomaticInstance,
+        ],
+        prompts: vec![
+            SegmentationPromptCapability::PositivePoints,
+            SegmentationPromptCapability::NegativePoints,
+            SegmentationPromptCapability::Boxes,
+            SegmentationPromptCapability::DenseMask,
+            SegmentationPromptCapability::PriorLogits,
+        ],
+        dimensionality: vec![
+            SegmentationDimensionality::TwoD,
+            SegmentationDimensionality::OrderedSequence,
+        ],
+        interactive_planes: vec![
+            OrthogonalPlane::Xy,
+            OrthogonalPlane::Xz,
+            OrthogonalPlane::Yz,
+        ],
+        training_scopes: vec![ModelTrainingScope::MaskDecoder],
+        label_schema: None,
+        pretrained: true,
+        archived: false,
+        deployment_aliases: Vec::new(),
+        evaluation: None,
+    })
+}
+
+fn sam1_vit_b_revision(
+    path: &Path,
+    digests: &mut CheckpointDigestCache,
+) -> Result<SegmentationModelRevision, String> {
+    let revision_id = digests.revision_id(path, "SAM1")?;
+    let file_name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (model_id, display_name) = if file_name.contains("em_organelles") {
+        (
+            "microsam-vit-b-em-organelles",
+            "microSAM ViT-B EM Organelles",
+        )
+    } else if file_name.contains("_lm") {
+        ("microsam-vit-b-lm", "microSAM ViT-B Light Microscopy")
+    } else {
+        ("sam1-vit-b", "SAM1 ViT-B")
+    };
+    Ok(SegmentationModelRevision {
+        model_id: model_id.into(),
+        revision_id,
+        display_name: display_name.into(),
+        family: "sam1-vit".into(),
+        runtime_id: "blockflow-sam1-candle-v1".into(),
+        tasks: vec![SegmentationTaskKind::InteractiveBinaryInstance],
+        prompts: vec![
+            SegmentationPromptCapability::PositivePoints,
+            SegmentationPromptCapability::NegativePoints,
+            SegmentationPromptCapability::Boxes,
+            SegmentationPromptCapability::DenseMask,
+            SegmentationPromptCapability::PriorLogits,
+        ],
+        dimensionality: vec![SegmentationDimensionality::TwoD],
+        interactive_planes: vec![
+            OrthogonalPlane::Xy,
+            OrthogonalPlane::Xz,
+            OrthogonalPlane::Yz,
+        ],
+        training_scopes: vec![ModelTrainingScope::MaskDecoder],
+        label_schema: None,
+        pretrained: true,
+        archived: false,
+        deployment_aliases: Vec::new(),
+        evaluation: None,
+    })
+}
+
+pub(super) fn default_slice_axis() -> u32 {
+    2
+}
+
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let auth_db = args
+        .auth_db
+        .clone()
+        .or_else(default_auth_db)
+        .ok_or("no writable authentication database path")?;
+    if let Some(command) = args.command {
+        let auth = AuthStore::open(
+            &auth_db,
+            false,
+            args.secure_cookie,
+            args.session_lifetime_hours,
+        )?;
+        run_admin_command(&auth, command)?;
+        return Ok(());
+    }
+    if args.allow_root.is_empty() {
+        return Err("at least one --allow-root is required when serving ROZT".into());
+    }
+    let auth = AuthStore::open(
+        &auth_db,
+        args.auth == AuthMode::Required,
+        args.secure_cookie,
+        args.session_lifetime_hours,
+    )?;
+    if auth.required() && auth.enabled_user_count()? == 0 {
+        eprintln!(
+            "warning: login is required but {} has no enabled accounts, so nobody can sign in. \
+             Add one with `newvolim-server --auth-db {} users add <name>` or offer guest access \
+             with `users guest enable`.",
+            auth_db.display(),
+            auth_db.display()
+        );
+    }
+    let (render_queue, queue_receiver) = mpsc::channel(8);
+    tokio::spawn(render_dispatcher(
+        queue_receiver,
+        PalaceNativeConfig {
+            cpu_cache_bytes: args.palace_cpu_cache_bytes,
+            gpu_cache_bytes: args.palace_gpu_cache_bytes,
+            cached_datasets: args.palace_cached_datasets,
+            devices: args.palace_device,
+        },
+    ));
+    let policy = LocalSourcePolicy::new(args.allow_root)?;
+    let output_roots = parse_job_output_roots(
+        &args.job_output_root,
+        &policy,
+        args.allow_job_output_symlinks,
+    )?;
+    let state_root = args.state_dir.clone().or_else(default_state_dir);
+    let collection_catalog = CollectionCatalog::open(state_root.as_deref())?;
+    let catalog_index = CatalogIndex::open(state_root.as_deref())?;
+    let mut sources = parse_catalog_sources(&args.catalog_source, &args.dataset_dir, &policy)?;
+    let dataset_directories = sources
+        .iter()
+        .filter_map(|source| source.root.clone())
+        .collect::<Vec<_>>();
+    let mut listing_roots = dataset_directories
+        .iter()
+        .map(|directory| policy.authorize(directory))
+        .collect::<Result<Vec<_>, _>>()?;
+    for output in &output_roots {
+        if !listing_roots.contains(&output.path) {
+            listing_roots.push(output.path.clone());
+            sources.push(CatalogSourceConfig {
+                id: unique_catalog_source_id(&output.id, &sources, &output.path),
+                display_name: output.id.clone(),
+                root: Some(output.path.clone()),
+                writable: true,
+            });
+        }
+    }
+    if !args.dataset.is_empty() {
+        sources.push(CatalogSourceConfig {
+            id: unique_catalog_source_id("explicit", &sources, Path::new("explicit")),
+            display_name: "Explicit datasets".to_owned(),
+            root: None,
+            writable: true,
+        });
+    }
+    let analysis_roots = if args.analysis_root.is_empty() {
+        output_roots.iter().map(|root| root.path.clone()).collect()
+    } else {
+        args.analysis_root
+            .iter()
+            .map(|root| policy.authorize(root))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let registry_config = RegistryConfig {
+        explicit: args.dataset.clone(),
+        directories: dataset_directories.clone(),
+        output_roots: output_roots.clone(),
+        sources: sources.clone(),
+        analysis_roots,
+        collections: collection_catalog,
+        catalog_index: catalog_index.clone(),
+        policy: policy.clone(),
+    };
+    // Bind the service without waiting for a recursive walk of every configured data root.
+    // The rescan task below performs full dataset and overlay discovery off the async runtime
+    // and atomically replaces these initial registries when it finishes.
+    let mut datasets = if args.dataset.is_empty() {
+        HashMap::new()
+    } else {
+        parse_dataset_registry(args.dataset, Vec::new(), &[], &policy)?
+    };
+    let mut overlays = HashMap::new();
+    let mut catalog_revision = 0_u64;
+    let mut persisted_entries = None;
+    let mut persisted_manifests = Vec::new();
+    let mut plate_catalog = PlateCatalog::default();
+    match catalog_index.load_snapshot::<PersistedCatalogSnapshot>() {
+        Ok(Some((revision, snapshot))) => match restore_persisted_catalog(snapshot, &policy) {
+            Ok((cached_datasets, cached_overlays, entries, plates, manifests)) => {
+                for (name, root) in cached_datasets {
+                    datasets.entry(name).or_insert(root);
+                }
+                overlays = cached_overlays
+                    .into_iter()
+                    .filter(|(name, _)| datasets.contains_key(name))
+                    .collect();
+                if !entries.is_empty() {
+                    persisted_entries = Some(entries);
+                }
+                persisted_manifests = manifests;
+                catalog_revision = revision;
+                plate_catalog = plates;
+            }
+            Err(message) => eprintln!("persistent catalog ignored: {message}"),
+        },
+        Ok(None) => {}
+        Err(message) => eprintln!("persistent catalog ignored: {message}"),
+    }
+    if !persisted_manifests.is_empty() {
+        if let Err(message) = registry_config
+            .collections
+            .replace_from_manifests(&persisted_manifests)
+        {
+            eprintln!("persistent collection catalog ignored: {message}");
+        }
+    }
+    // Re-project the live registry on every start so catalog presentation fixes (such as 0.6
+    // scene collapsing) apply immediately even when the filesystem snapshot predates them.
+    // Expensive hydrated metadata is still reused by stable dataset ID.
+    let persisted_metadata = persisted_entries
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| entry.metadata.map(|metadata| (entry.name, metadata)))
+        .collect::<HashMap<_, _>>();
+    let mut dataset_entries = with_overlay_entries(
+        dataset_list_entries(&datasets, &sources),
+        &datasets,
+        &overlays,
+        &sources,
+    );
+    for entry in &mut dataset_entries {
+        entry.metadata = persisted_metadata.get(&entry.name).cloned();
+    }
+    if catalog_revision == 0 {
+        hydrate_dataset_metadata(&mut dataset_entries, &datasets, &catalog_index, false);
+    }
+    let maximum_memory = args.job_max_memory_per_node;
+    let mut checkpoint_digests = CheckpointDigestCache::open(state_root.as_deref());
+    let sam_checkpoint = args.sam_checkpoint.clone();
+    let mut models = Vec::new();
+    if let Some(checkpoint) = sam_checkpoint.as_ref() {
+        models.push((
+            sam2_revision(checkpoint, Sam2Variant::HieraTiny, &mut checkpoint_digests)?,
+            checkpoint.clone(),
+            BaseModelRuntime::Sam2(Sam2Variant::HieraTiny),
+        ));
+    }
+    for (checkpoint, variant) in [
+        (&args.sam2_small_checkpoint, Sam2Variant::HieraSmall),
+        (&args.sam2_base_plus_checkpoint, Sam2Variant::HieraBasePlus),
+        (&args.sam2_large_checkpoint, Sam2Variant::HieraLarge),
+    ] {
+        if let Some(checkpoint) = checkpoint {
+            models.push((
+                sam2_revision(checkpoint, variant, &mut checkpoint_digests)?,
+                checkpoint.clone(),
+                BaseModelRuntime::Sam2(variant),
+            ));
+        }
+    }
+    if let Some(checkpoint) = args.sam1_checkpoint.as_ref() {
+        models.push((
+            sam1_vit_b_revision(checkpoint, &mut checkpoint_digests)?,
+            checkpoint.clone(),
+            BaseModelRuntime::Sam1VitB,
+        ));
+    }
+    let cellpose = args
+        .cellpose_job_executable
+        .clone()
+        .zip(args.cellpose_model.clone())
+        .map(|(executable, model)| ModelJobConfig {
+            executable,
+            model,
+            weights: None,
+        });
+    let stardist = args
+        .stardist_job_executable
+        .clone()
+        .zip(args.stardist_model.clone())
+        .map(|(executable, model)| ModelJobConfig {
+            executable,
+            model,
+            weights: args.stardist_weights.clone(),
+        });
+    let slurm = match args.job_backend {
+        JobBackendChoice::LocalProcess => None,
+        JobBackendChoice::Slurm => Some(SlurmBackendConfig {
+            runner: args
+                .slurm_runner
+                .clone()
+                .ok_or("--slurm-runner is required with --job-backend slurm")?,
+            sbatch: args
+                .slurm_sbatch
+                .clone()
+                .ok_or("--slurm-sbatch is required with --job-backend slurm")?,
+            squeue: args
+                .slurm_squeue
+                .clone()
+                .ok_or("--slurm-squeue is required with --job-backend slurm")?,
+            sacct: args
+                .slurm_sacct
+                .clone()
+                .ok_or("--slurm-sacct is required with --job-backend slurm")?,
+            scancel: args
+                .slurm_scancel
+                .clone()
+                .ok_or("--slurm-scancel is required with --job-backend slurm")?,
+            scontrol: args
+                .slurm_scontrol
+                .clone()
+                .ok_or("--slurm-scontrol is required with --job-backend slurm")?,
+            cluster: args.slurm_cluster.clone(),
+            partition: args.slurm_partition.clone(),
+            account: args.slurm_account.clone(),
+            qos: args.slurm_qos.clone(),
+            script_preamble: args.slurm_script_preamble.clone(),
+            poll_interval_ms: args.slurm_poll_interval_ms,
+        }),
+    };
+    let jobs = JobStore::open(
+        args.job_dir
+            .or_else(default_job_dir)
+            .ok_or("no writable job directory")?,
+        maximum_memory,
+        args.job_cpus_per_node,
+        args.job_gpus_per_node,
+        args.job_gpu_kind,
+        args.job_wall_time_seconds,
+        args.job_scratch_bytes,
+        args.job_local_concurrency,
+        args.job_local_total_memory.unwrap_or_else(|| {
+            maximum_memory.saturating_mul(args.job_local_concurrency.max(1) as u64)
+        }),
+        args.job_local_gpu_capacity
+            .unwrap_or(args.job_gpus_per_node),
+        sam_checkpoint,
+        args.sam2_small_checkpoint.clone(),
+        args.sam2_base_plus_checkpoint.clone(),
+        args.sam2_large_checkpoint.clone(),
+        args.sam1_checkpoint.clone(),
+        cellpose,
+        stardist,
+        args.registration_job_executable.clone(),
+        args.bead_job_executable.clone(),
+        slurm,
+        output_roots,
+    )?;
+    let model_catalog = ModelCatalog::new(models, jobs.model_registry_root());
+    let mut output_publications = jobs.publication_coordinator().subscribe();
+    let pixel_cache_capacity = (maximum_memory / 4).min(512 * 1024 * 1024);
+    let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
+    let sam_masks = match &state_root {
+        Some(root) => SamMaskStore::open(root.join("sam-work-areas"))?,
+        None => SamMaskStore::default(),
+    };
+    let annotation_snapshots = match &state_root {
+        Some(root) => AnnotationSnapshotStore::open(root.join("annotation-snapshots"))?,
+        None => AnnotationSnapshotStore::default(),
+    };
+    let movies = match &state_root {
+        Some(root) => MovieStore::open(root.join("movies"))?,
+        None => MovieStore::default(),
+    };
+    let views = match &state_root {
+        Some(root) => ViewStore::open(root.join("views"))?,
+        None => ViewStore::default(),
+    };
+    let uploads = UploadStore::open(
+        state_root
+            .as_ref()
+            .map(|root| root.join("uploads"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/rozt-uploads")),
+    )?;
+    let dataset_versions = DatasetVersionStore::open(state_root.as_deref())?;
+    let sessions = SessionStore::with_pixels(pixels)
+        .with_dataset_versions(dataset_versions)
+        .with_physical_state(
+            state_root
+                .as_ref()
+                .map(|root| root.join("physical-objects")),
+        );
+    SCIENTIFIC_SESSION_STORE
+        .set(sessions.clone())
+        .map_err(|_| "scientific session store was initialized twice")?;
+    if !sessions.prewarm_portable_renderer() {
+        eprintln!("portable WGPU renderer unavailable; CPU fallback remains enabled");
+    }
+    let catalog_scan = CatalogScanCoordinator::default();
+    catalog_scan.initialize(catalog_revision, datasets.len());
+    let catalog_identity = CatalogIdentityIndex::build(&datasets, &overlays)?;
+    let state = AppState {
+        catalog: Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
+            identity: catalog_identity,
+            datasets,
+            overlays,
+            fingerprints: HashMap::new(),
+            entries: dataset_entries,
+            plates: plate_catalog,
+            collections: registry_config.collections.clone(),
+            revision: catalog_revision,
+        }))),
+        catalog_scan,
+        registry_config,
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        annotations: AnnotationStore::with_session_authority(sessions.clone()),
+        sessions,
+        features: FeatureStore::with_state_root(state_root),
+        jobs,
+        uploads,
+        auth,
+        model_catalog,
+        sam: args.sam_checkpoint.map(SamWorker::start),
+        sam_masks,
+        annotation_snapshots,
+        movies,
+        views,
+    };
+    for root in state
+        .registry_config
+        .sources
+        .iter()
+        .filter(|source| source.writable)
+        .filter_map(|source| source.root.as_deref())
+    {
+        catalog_routes::recover_catalog_moves(root)?;
+    }
+    let evicting_sessions = state.sessions.clone();
+    let invalidating_features = state.features.clone();
+    let invalidating_annotations = state.annotations.clone();
+    let managed_catalog_config = state.registry_config.clone();
+    let dataset_change_hook = Arc::new(move |dataset: &DatasetId, root: &Path| {
+        catalog_routes::mark_managed_catalog_generation(&managed_catalog_config, root)?;
+        evicting_sessions.evict_dataset(dataset.as_str(), root)?;
+        let changed = HashSet::from([root.to_owned()]);
+        invalidating_features.invalidate_roots(&changed)?;
+        invalidating_annotations.invalidate_roots(&changed)?;
+        Ok(())
+    });
+    let validating_versions = state.sessions.dataset_versions.clone();
+    let input_version_validator = Arc::new(move |dataset: &DatasetId, expected| {
+        let current = validating_versions.version(dataset.as_str())?;
+        if current == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "current publication is {}, not {}",
+                current.0, expected.0
+            ))
+        }
+    });
+    state
+        .jobs
+        .recover(input_version_validator, vec![dataset_change_hook])?;
+    // Reconcile the only cross-store operation by its shared durable identity.  Prepared
+    // intents without matching SQLite tombstones never gained clear authority and are aborted;
+    // matching pairs are resumed idempotently before the API is served.
+    let clear_coordinator = state.jobs.coordinator();
+    for (clear_id, job_ids) in clear_coordinator.prepared_clear_intents()? {
+        clear_coordinator.reconcile_prepared_clear(
+            &clear_id,
+            state.auth.clear_tombstones_match(&clear_id, &job_ids)?,
+        )?;
+    }
+    state
+        .uploads
+        .reconcile_leases(&state.jobs.active_job_ids()?)?;
+    let app = app_router(state.clone(), args.cors_origin, args.page_dir);
+    // Open the socket before scheduling the expensive recursive metadata scan. This makes the
+    // page and health endpoints reachable while the initial registry is populated in the
+    // background, even when the configured root is a high-latency network filesystem.
+    let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    let registry_state = state.clone();
+    tokio::spawn(async move {
+        // The feature store is new at startup. Do not clear entries that early users load while
+        // the authoritative catalog walk is still running; they already came from current disk
+        // contents. Explicit rescans and job publications still invalidate discovery below.
+        if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+            status.running = true;
+            status.mode = CatalogScanMode::Incremental;
+            status.phase = "queued".into();
+            status.started_at_ms = Some(unix_now_ms());
+        }
+        if let Err(error) = CatalogService::new(registry_state.clone())
+            .rescan_now(false, false, CatalogScanMode::Incremental)
+            .await
+        {
+            mark_catalog_scan_failed(&registry_state, error.into_message());
+        } else {
+            for root in registry_state
+                .registry_config
+                .sources
+                .iter()
+                .filter(|source| source.writable)
+                .filter_map(|source| source.root.as_deref())
+            {
+                if let Err(error) = catalog_routes::retire_reconciled_catalog_moves(root) {
+                    eprintln!("catalog move journal reconciliation failed: {error}");
+                }
+            }
+        }
+        let mut retry_publications = tokio::time::interval(Duration::from_secs(5));
+        let mut verified_audits = tokio::time::interval(Duration::from_secs(60 * 60));
+        // `interval` ticks immediately; the startup scan just completed, so schedule the first
+        // unmanaged-root verification one hour from now instead of repeating it at once.
+        verified_audits.tick().await;
+        loop {
+            let (received, audit_due) = tokio::select! {
+                received = output_publications.recv() => (Some(received), false),
+                _ = retry_publications.tick() => (None, false),
+                _ = verified_audits.tick() => (None, true),
+            };
+            if audit_due {
+                let status = registry_state.catalog_scan.status();
+                let due = status
+                    .next_full_audit_due_ms
+                    .is_none_or(|due| due <= unix_now_ms());
+                if due && !status.running {
+                    if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+                        status.running = true;
+                        status.mode = CatalogScanMode::FullAudit;
+                        status.phase = "queued".into();
+                        status.started_at_ms = Some(unix_now_ms());
+                    }
+                    if let Err(error) = CatalogService::new(registry_state.clone())
+                        .rescan_now(true, true, CatalogScanMode::FullAudit)
+                        .await
+                    {
+                        mark_catalog_scan_failed(&registry_state, error.into_message());
+                    }
+                }
+                continue;
+            }
+            let publications = match received {
+                None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    registry_state.jobs.publication_coordinator().pending()
+                }
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Some(Ok(publication)) => vec![publication],
+            };
+            for publication in publications {
+                if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+                    status.running = true;
+                    status.mode = CatalogScanMode::Publication;
+                    status.phase = "queued".into();
+                    status.started_at_ms = Some(unix_now_ms());
+                }
+                let publication_id = publication.publication_id.clone();
+                match CatalogService::new(registry_state.clone())
+                    .publish(publication)
+                    .await
+                {
+                    Ok(_) => {
+                        if let Err(message) = registry_state
+                            .jobs
+                            .publication_coordinator()
+                            .acknowledge(&publication_id)
+                        {
+                            mark_catalog_scan_failed(&registry_state, message);
+                        }
+                    }
+                    Err(error) => mark_catalog_scan_failed(&registry_state, error.into_message()),
+                }
+            }
+        }
+    });
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}
+
+fn default_state_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|root| root.join("rozt/reviews"))
+}
+
+fn default_job_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|root| root.join("rozt/jobs"))
+}
+
+fn default_auth_db() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|root| root.join("rozt/auth.sqlite3"))
+}
+
+fn run_admin_command(auth: &AuthStore, command: Command) -> Result<(), String> {
+    match command {
+        Command::Users { command } => match command {
+            UserCommand::Add {
+                username,
+                password_stdin,
+                readonly,
+            } => auth.add_user(&username, &read_password(password_stdin, true)?, readonly)?,
+            UserCommand::Readonly { username, off } => auth.set_readonly(&username, !off)?,
+            UserCommand::Guest { command } => match command {
+                GuestCommand::Enable { writable } => auth.set_guest(true, writable)?,
+                GuestCommand::Disable => auth.set_guest(false, false)?,
+            },
+            UserCommand::SetPassword {
+                username,
+                password_stdin,
+            } => auth.set_password(&username, &read_password(password_stdin, true)?)?,
+            UserCommand::Disable { username } => auth.disable_user(&username)?,
+            UserCommand::List => {
+                for user in auth.users()? {
+                    let mut flags = vec![if user.enabled { "enabled" } else { "disabled" }];
+                    if user.readonly {
+                        flags.push("readonly");
+                    }
+                    if user.passwordless {
+                        flags.push("passwordless-guest");
+                    }
+                    println!("{}\t{}", user.username, flags.join(","));
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn read_password(from_stdin: bool, confirm: bool) -> Result<String, String> {
+    if from_stdin {
+        let mut password = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut password)
+            .map_err(|error| format!("read password: {error}"))?;
+        return Ok(password.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    let password = rpassword::prompt_password("Password: ")
+        .map_err(|error| format!("read password: {error}"))?;
+    if confirm {
+        let second = rpassword::prompt_password("Password again: ")
+            .map_err(|error| format!("read password confirmation: {error}"))?;
+        if password != second {
+            return Err("passwords do not match".into());
+        }
+    }
+    Ok(password)
+}
+
+pub(super) fn app_router(
+    state: AppState,
+    cors_origins: Vec<HeaderValue>,
+    page_dir: Option<PathBuf>,
+) -> Router {
+    let auth = state.auth.clone();
+    let view_sessions = auth.clone();
+    let router = Router::new()
+        .bound_json_route::<endpoints::Health, _, _>(health)
+        .bound_json_route::<endpoints::LegacyVesselTracingPreview, _, _>(vessel_tracing::preview)
+        .bound_json_route::<endpoints::AuthSessionRoute, _, _>(auth_session)
+        .bound_json_route::<endpoints::AuthLogin, _, _>(auth_login)
+        .bound_json_route::<endpoints::AuthGuest, _, _>(auth_guest_login)
+        .bound_json_route::<endpoints::AuthLogout, _, _>(auth_logout)
+        .bound_json_route::<endpoints::AuthPolicy, _, _>(auth_policy)
+        .bound_json_route::<endpoints::LegacyModelsList, _, _>(list_models)
+        .bound_json_route::<endpoints::LegacyModelsAliasSet, _, _>(set_model_alias)
+        .bound_json_route::<endpoints::LegacyModelsArchiveSet, _, _>(set_model_archived)
+        .bound_transport_route::<endpoints::LegacyModelsPreviewArtifact, _, _>(
+            get_model_preview_artifact,
+        )
+        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsGet, _, _>(get_annotation_snapshot)
+        .bound_transport_route::<endpoints::RenderFrame, _, _>(render_frame)
+        .bound_transport_route::<endpoints::FrameSocket, _, _>(frame_socket)
+        .bound_json_route::<endpoints::ListDatasets, _, _>(list_datasets)
+        .bound_json_route::<endpoints::InvalidateDataset, _, _>(invalidate_dataset)
+        .bound_json_route::<endpoints::CatalogDirectories, _, _>(list_catalog_directories)
+        .bound_json_route::<endpoints::CatalogCreateDirectory, _, _>(create_catalog_directory)
+        .bound_json_route::<endpoints::CatalogMove, _, _>(move_catalog_datasets)
+        .bound_json_route::<endpoints::LegacyDatasetsScanStatus, _, _>(catalog_scan_status)
+        .bound_json_route::<endpoints::LegacyDatasetsRescan, _, _>(rescan_datasets)
+        .bound_json_route::<endpoints::LegacyDatasetsMetadataRefresh, _, _>(
+            refresh_dataset_metadata_catalog,
+        )
+        .bound_json_route::<endpoints::LegacyDatasetsMetadataPatch, _, _>(patch_dataset_metadata)
+        .bound_json_route::<endpoints::LegacyCollectionsList, _, _>(list_collections)
+        .bound_json_route::<endpoints::LegacyCollectionsRescan, _, _>(rescan_collections)
+        .bound_json_route::<endpoints::LegacyCollectionsGet, _, _>(get_collection)
+        .bound_json_route::<endpoints::LegacyCollectionsRefreshMetadata, _, _>(
+            refresh_collection_metadata,
+        )
+        .bound_json_route::<endpoints::LegacyCollectionsEmbedding, _, _>(get_collection_embedding)
+        .bound_json_route::<endpoints::LegacyCollectionsQueryEmbedding, _, _>(
+            query_collection_embedding,
+        )
+        .bound_json_route::<endpoints::LegacyCollectionsQueryHistogram, _, _>(
+            query_collection_histogram,
+        )
+        .bound_json_route::<endpoints::LegacyCollectionsLookupObjects, _, _>(
+            lookup_collection_objects,
+        )
+        .bound_transport_route::<endpoints::LegacyCollectionsObjectCrop, _, _>(
+            get_collection_object_crop,
+        )
+        .bound_json_route::<endpoints::ListPlates, _, _>(list_plates)
+        .bound_json_route::<endpoints::GetPlate, _, _>(get_plate)
+        .bound_json_route::<endpoints::JobDefinitions, _, _>(job_definitions)
+        .bound_json_route::<endpoints::LegacyJobsCompatibility, _, _>(job_definition_compatibility)
+        .bound_json_route::<endpoints::CompatibleJobDefinitionsRoute, _, _>(
+            compatible_job_definitions,
+        )
+        .bound_json_route::<endpoints::CreateJobLaunchDraft, _, _>(create_job_launch_draft)
+        .bound_json_route::<endpoints::LegacyJobsDraftsGet, _, _>(get_job_launch_draft)
+        .bound_json_route::<endpoints::LegacyJobsDraftsPatch, _, _>(patch_job_launch_draft)
+        .bound_json_route::<endpoints::LegacyJobsDraftsDelete, _, _>(delete_job_launch_draft)
+        .bound_json_route::<endpoints::SubmitJobBatch, _, _>(submit_job_batch)
+        .bound_json_route::<endpoints::LegacyJobsBatchGet, _, _>(job_batch_summary)
+        .bound_json_route::<endpoints::LegacyJobsBatchCancel, _, _>(cancel_job_batch)
+        .bound_json_route::<endpoints::LegacyJobsOutputRoots, _, _>(job_output_roots)
+        .bound_json_route::<endpoints::LegacyUploadsCreate, _, _>(create_upload)
+        .bound_json_route::<endpoints::LegacyUploadsStatus, _, _>(get_upload)
+        .bound_json_route::<endpoints::LegacyUploadsDelete, _, _>(delete_upload)
+        .bound_json_route::<endpoints::LegacyUploadsComplete, _, _>(complete_upload)
+        .bound_transport_layered_route::<endpoints::LegacyUploadsAppend, _, _, _>(
+            append_upload,
+            DefaultBodyLimit::max(UPLOAD_CHUNK_SIZE),
+        )
+        .bound_json_route::<endpoints::ListJobs, _, _>(list_jobs)
+        .bound_json_route::<endpoints::SubmitJob, _, _>(submit_job)
+        .bound_json_route::<endpoints::JobProjection, _, _>(job_projection)
+        .bound_transport_route::<endpoints::LegacyJobsProjections, _, _>(
+            job_projection_notifications,
+        )
+        .bound_json_route::<endpoints::LegacyJobsClearCompleted, _, _>(clear_completed_jobs)
+        .bound_json_route::<endpoints::JobDetailRoute, _, _>(job_detail)
+        .bound_json_route::<endpoints::LegacyJobsClear, _, _>(clear_job)
+        .bound_json_route::<endpoints::LegacyJobsProgress, _, _>(job_progress)
+        .bound_json_route::<endpoints::LegacyJobsEvents, _, _>(job_events)
+        .bound_json_route::<endpoints::LegacyJobsStdout, _, _>(job_stdout)
+        .bound_json_route::<endpoints::LegacyJobsStderr, _, _>(job_stderr)
+        .bound_transport_route::<endpoints::LegacyJobsArtifact, _, _>(job_artifact)
+        .bound_json_route::<endpoints::LegacyJobsCancel, _, _>(cancel_job)
+        .bound_json_route::<endpoints::LegacyJobsPause, _, _>(pause_job)
+        .bound_json_route::<endpoints::LegacyJobsResume, _, _>(resume_job)
+        .bound_json_route::<endpoints::LegacyJobsApprove, _, _>(approve_job_review)
+        .bound_json_route::<endpoints::LegacyJobsReject, _, _>(reject_job_review)
+        .bound_json_route::<endpoints::LegacyJobsPreview, _, _>(job_label_preview)
+        .bound_transport_route::<endpoints::LegacyJobsPreviewTile, _, _>(job_label_preview_tile)
+        .bound_transport_route::<endpoints::LegacyJobsPreviewPlaneTile, _, _>(
+            job_label_preview_plane_tile,
+        )
+        .bound_json_route::<endpoints::LegacyJobsRetryCleanup, _, _>(retry_job_cleanup)
+        .bound_json_route::<endpoints::LegacyJobsRetry, _, _>(retry_job)
+        .bound_transport_route::<endpoints::LegacyDatasetZarr, _, _>(read_zarr_asset)
+        .bound_transport_route::<endpoints::LegacyDatasetTile, _, _>(dataset_xy_tile)
+        .bound_transport_route::<endpoints::LegacyDatasetsThumbnail, _, _>(dataset_thumbnail)
+        .bound_json_route::<endpoints::LegacyDatasetImageDescriptor, _, _>(dataset_image_descriptor)
+        .bound_json_route::<endpoints::LegacyDatasetMetadataGet, _, _>(dataset_image_metadata)
+        .bound_json_route::<endpoints::LegacyDatasetMetadataReplace, _, _>(
+            replace_dataset_image_metadata,
+        )
+        .bound_transport_route::<endpoints::LegacyDatasetPlaneTile, _, _>(dataset_plane_tile)
+        .bound_json_route::<endpoints::LegacyDatasetFeatures, _, _>(dataset_features)
+        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsList, _, _>(
+            list_annotation_snapshots,
+        )
+        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsCreate, _, _>(
+            create_annotation_snapshot,
+        )
+        .bound_json_route::<endpoints::LegacyMoviesList, _, _>(list_movies)
+        .bound_json_route::<endpoints::LegacyMoviesCreate, _, _>(create_movie)
+        .bound_json_route::<endpoints::LegacyMoviesGet, _, _>(get_movie)
+        .bound_json_route::<endpoints::LegacyMoviesUpdate, _, _>(update_movie)
+        .bound_json_route::<endpoints::LegacyMoviesDelete, _, _>(delete_movie)
+        .bound_transport_route::<endpoints::LegacyMoviesThumbnail, _, _>(movie_keyframe_thumbnail)
+        .bound_json_route::<endpoints::LegacyBookmarksList, _, _>(list_bookmarks)
+        .bound_json_route::<endpoints::LegacyBookmarksCreate, _, _>(create_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksGet, _, _>(get_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksUpdate, _, _>(update_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksDelete, _, _>(delete_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksShare, _, _>(share_bookmark)
+        .bound_json_route::<endpoints::LegacySharedViewsList, _, _>(list_shared_views)
+        .bound_json_route::<endpoints::LegacySharedViewsCreate, _, _>(share_current_view)
+        .bound_json_route::<endpoints::LegacySharedViewsGet, _, _>(get_shared_view)
+        .bound_json_route::<endpoints::LegacySharedViewsRevoke, _, _>(revoke_shared_view)
+        .bound_json_route::<endpoints::LegacySamWorkAreaList, _, _>(list_sam_work_areas)
+        .bound_json_route::<endpoints::LegacySamWorkAreaCreate, _, _>(create_sam_work_area)
+        .bound_json_route::<endpoints::LegacySamWorkAreaRead, _, _>(get_sam_work_area)
+        .bound_json_route::<endpoints::LegacySamWorkAreaEdit, _, _>(update_sam_work_area)
+        .bound_json_route::<endpoints::LegacySamWorkAreaDelete, _, _>(delete_sam_work_area)
+        .bound_transport_route::<endpoints::LegacySamWorkAreaPreview, _, _>(
+            get_sam_work_area_preview,
+        )
+        .bound_json_route::<endpoints::LegacySamWorkAreaClear, _, _>(clear_sam_work_area)
+        .bound_transport_route::<endpoints::LegacySamPreview, _, _>(sam_preview)
+        .bound_json_route::<endpoints::LegacySamMaskSessionCreate, _, _>(create_sam_mask_session)
+        .bound_transport_layered_route::<endpoints::LegacySamMaskSessionEdit, _, _, _>(
+            patch_sam_mask_session,
+            DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacySamMaskSessionDelete, _, _, _>(
+            delete_sam_mask_session,
+            DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES),
+        )
+        .bound_json_route::<endpoints::LegacySamAccept, _, _>(sam_accept)
+        .bound_json_route::<endpoints::LegacySamPropagationStart, _, _>(sam_start_propagation)
+        .bound_json_route::<endpoints::LegacySamPropagationStatus, _, _>(sam_propagation_status)
+        .bound_json_route::<endpoints::LegacySamPropagationCancel, _, _>(sam_cancel_propagation)
+        .bound_transport_route::<endpoints::LegacySamPropagationSlice, _, _>(sam_propagation_slice)
+        .bound_json_route::<endpoints::LegacySamPropagationCorrect, _, _>(sam_correct_propagation)
+        .bound_json_route::<endpoints::LegacySamPropagationCommit, _, _>(sam_commit_propagation)
+        .bound_transport_layered_route::<endpoints::LegacyLabelsRawPlaneTile, _, _, _>(
+            dataset_label_plane_ids,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
+        .bound_json_route::<endpoints::LegacyLabelsValue, _, _>(dataset_label_value)
+        .bound_transport_layered_route::<endpoints::LegacyObjectsQuery, _, _, _>(
+            dataset_objects,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
+        .bound_json_route::<endpoints::LegacyObjectsRow, _, _>(dataset_object_row)
+        .bound_json_route::<endpoints::TrackingTrack, _, _>(dataset_tracking_track)
+        .bound_json_route::<endpoints::TrackingLineage, _, _>(dataset_tracking_lineage)
+        .bound_json_route::<endpoints::TrackingOverview, _, _>(dataset_tracking_overview)
+        .bound_json_route::<endpoints::TrackingAnnotations, _, _>(dataset_lineage_annotations)
+        .bound_json_route::<endpoints::TrackingAnnotationsMutate, _, _>(
+            mutate_dataset_lineage_annotations,
+        )
+        .bound_json_route::<endpoints::TrackingResolve, _, _>(dataset_tracking_resolve)
+        .bound_json_route::<endpoints::TrackingTrails, _, _>(dataset_tracking_trails)
+        .bound_json_route::<endpoints::TrackingSeries, _, _>(dataset_tracking_series)
+        .bound_json_route::<endpoints::TrackingSeriesBatch, _, _>(dataset_tracking_series_batch)
+        .bound_json_route::<endpoints::TrackingBand, _, _>(dataset_tracking_band)
+        .bound_json_route::<endpoints::TrackingEdits, _, _>(mutate_dataset_tracking)
+        .bound_json_route::<endpoints::LegacyObjectsItem, _, _>(dataset_object_item)
+        .bound_json_route::<endpoints::LegacyObjectsReview, _, _>(dataset_object_review)
+        .bound_json_route::<endpoints::LegacyObjectsReviewEdit, _, _>(mutate_dataset_object_review)
+        .bound_json_route::<endpoints::ObjectGatePlot, _, _>(dataset_object_gate_plot)
+        .bound_json_route::<endpoints::ObjectGateEvaluate, _, _>(dataset_object_gate_evaluate)
+        .bound_transport_route::<endpoints::ObjectExport, _, _>(dataset_object_export)
+        .bound_json_route::<endpoints::ObjectReviewFromGate, _, _>(
+            mutate_dataset_object_review_from_gate,
+        )
+        .bound_json_route::<endpoints::LegacySegmentationsTrash, _, _>(trash_dataset_segmentation)
+        .bound_json_route::<endpoints::LegacyLabelsReview, _, _>(dataset_label_review)
+        .bound_json_route::<endpoints::LegacyLabelsReviewEdit, _, _>(mutate_dataset_label_review)
+        .bound_json_route::<endpoints::LegacyLabelsReviewItem, _, _>(dataset_label_review_item)
+        .bound_json_route::<endpoints::SegmentMapStatusRoute, _, _>(dataset_segment_map)
+        .bound_json_route::<endpoints::SegmentMapMerge, _, _>(merge_dataset_segments)
+        .bound_json_route::<endpoints::SegmentMapUndo, _, _>(undo_dataset_segment_map)
+        .bound_json_route::<endpoints::SegmentMapRedo, _, _>(redo_dataset_segment_map)
+        .bound_json_route::<endpoints::SegmentMapSplit, _, _>(split_dataset_segment)
+        .bound_json_route::<endpoints::SegmentMapDetach, _, _>(detach_dataset_fragment)
+        .bound_json_route::<endpoints::LegacyLabelsPaint, _, _>(paint_dataset_label)
+        .bound_json_route::<endpoints::SegmentInfoRoute, _, _>(dataset_segment_info)
+        .bound_json_route::<endpoints::LegacySegmentationsTrashList, _, _>(
+            dataset_segmentation_trash,
+        )
+        .bound_json_route::<endpoints::LegacySegmentationsRestore, _, _>(
+            restore_dataset_segmentation,
+        )
+        .bound_json_route::<endpoints::LegacyDatasetRegions, _, _>(dataset_region_counts)
+        .bound_json_route::<endpoints::LegacyDatasetPlaneProfile, _, _>(dataset_plane_profile)
+        .bound_json_route::<endpoints::LegacyDisplayChannels, _, _>(dataset_channels)
+        .bound_json_route::<endpoints::LegacyDisplayChannelEdit, _, _>(set_dataset_channel)
+        .bound_json_route::<endpoints::LegacyAnnotationsInstanceSources, _, _>(
+            instance_annotation_layers,
+        )
+        .bound_json_route::<endpoints::LegacyAnnotationsInstanceOwners, _, _>(
+            instance_annotation_owners,
+        )
+        .bound_json_route::<endpoints::LegacyDatasetImageGroup, _, _>(dataset_image_group)
+        .bound_json_route::<endpoints::LegacyDisplayLayerAdd, _, _>(add_dataset_layer)
+        .bound_json_route::<endpoints::LegacyDisplayLayersState, _, _>(
+            set_dataset_image_display_state,
+        )
+        .bound_json_route::<endpoints::LegacyDisplayLayerRemove, _, _>(remove_dataset_layer)
+        .bound_json_route::<endpoints::LegacyDisplayLayerVisibility, _, _>(
+            set_dataset_layer_visibility,
+        )
+        .bound_json_route::<endpoints::LegacyDisplayLayerOrder, _, _>(move_dataset_layer)
+        .bound_json_route::<endpoints::LegacyDisplayLayerTransform, _, _>(
+            set_dataset_layer_transform,
+        )
+        .bound_json_route::<endpoints::LegacyDisplayLayerPlacement, _, _>(
+            set_dataset_layer_placement,
+        )
+        .bound_json_route::<endpoints::LegacyDisplayComparisonRestore, _, _>(
+            restore_image_comparison,
+        )
+        .bound_transport_route::<endpoints::LegacyDisplayInstanceOverlays, _, _>(
+            dataset_instance_overlays,
+        )
+        .bound_transport_route::<endpoints::LegacyObjectsMarkers3d, _, _>(dataset_object_markers)
+        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsList, _, _, _>(
+            physical_objects,
+            DefaultBodyLimit::max(16 * 1024 * 1024),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsImport, _, _, _>(
+            import_physical_objects,
+            DefaultBodyLimit::max(16 * 1024 * 1024),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsClear, _, _, _>(
+            clear_physical_objects,
+            DefaultBodyLimit::max(16 * 1024 * 1024),
+        )
+        .bound_json_route::<endpoints::LegacyPhysicalObjectsDisplay, _, _>(edit_physical_object)
+        .bound_json_route::<endpoints::LegacyPhysicalObjectsDelete, _, _>(remove_physical_object)
+        .bound_json_route::<endpoints::LegacyAnnotationsLayers, _, _>(annotation_layers)
+        .bound_json_route::<endpoints::LegacyAnnotationsLayerCreate, _, _>(create_annotation_layer)
+        .bound_json_route::<endpoints::LegacyAnnotationsProjection, _, _>(annotation_projection)
+        .bound_json_route::<endpoints::LegacyLandmarksSurfacePick, _, _>(landmark_surface_pick)
+        .bound_json_route::<endpoints::LegacyAnnotationsRoiTables, _, _>(annotation_roi_tables)
+        .bound_json_route::<endpoints::LegacyAnnotationsRoiImport, _, _>(import_annotation_roi)
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsLayer, _, _, _>(
+            annotation_layer,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsAdd, _, _, _>(
+            add_annotation,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsLayerDelete, _, _, _>(
+            delete_annotation_layer,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsGeojsonExport, _, _, _>(
+            export_annotation_geojson,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsGeojsonImport, _, _, _>(
+            import_annotation_geojson,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsStateReplace, _, _, _>(
+            replace_annotation_state,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_json_route::<endpoints::LegacyDisplayAnnotationVisibility, _, _>(
+            set_annotation_visibility,
+        )
+        .bound_json_route::<endpoints::LegacyAnnotationsSave, _, _>(save_annotation_layer)
+        .bound_json_route::<endpoints::LegacyAnnotationsSaveTo, _, _>(save_annotation_to)
+        .bound_json_route::<endpoints::LegacyAnnotationsSaveRoi, _, _>(save_annotation_roi)
+        .bound_json_route::<endpoints::LegacyAnnotationsRenest, _, _>(renest_annotation_layer)
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsUpdate, _, _, _>(
+            update_annotation,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsDelete, _, _, _>(
+            delete_annotation,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_json_route::<endpoints::LegacyAnnotationsDetach, _, _>(detach_annotation)
+        .bound_json_route::<endpoints::GetSceneSettings, _, _>(dataset_settings)
+        .bound_json_route::<endpoints::SetSceneSettings, _, _>(set_dataset_settings)
+        .bound_json_route::<endpoints::LegacyPortablePlan, _, _>(browser_scene_plan)
+        .bound_json_route::<endpoints::LegacyPortableSourcePlan, _, _>(browser_source_plan)
+        .bound_transport_layered_route::<endpoints::LegacyPortableChunks, _, _, _>(
+            browser_scene_chunks,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyPortableSourceChunks, _, _, _>(
+            browser_source_chunks,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
+        .bound_json_route::<endpoints::LegacyPortableSourceStreamRetire, _, _>(retire_source_stream)
+        // A route layer, so the gate sees the matched route pattern it looks the policy up by.
+        .route_layer(middleware::from_fn_with_state(auth, auth_gate))
+        .route_layer(middleware::from_fn_with_state(
+            view_sessions,
+            isolate_view_recipe,
+        ))
+        .with_state(state)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(cors_origins)
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                ])
+                .allow_headers([
+                    header::CONTENT_TYPE,
+                    HeaderName::from_static("x-rozt-view"),
+                    HeaderName::from_static(auth_store::CSRF_HEADER_NAME),
+                ])
+                .allow_credentials(true),
+        );
+    match page_dir {
+        // Static files only where no API route matched; `index.html` for directory requests.
+        Some(dir) => router
+            .fallback_service(ServeDir::new(dir))
+            // Trunk fingerprints assets and replaces index.html atomically. Revalidation keeps a
+            // browser from pairing a cached index with assets removed by a later build. Static
+            // files still use conditional requests, so an unchanged 50 MiB Wasm file returns 304.
+            .layer(SetResponseHeaderLayer::overriding(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            )),
+        None => router,
+    }
+}

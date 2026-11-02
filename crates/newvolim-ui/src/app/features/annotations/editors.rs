@@ -1,10 +1,10 @@
 //! Parallel annotation editor workspaces. A canvas has one active tool, but each semantic panel
 //! retains its own source, layer, selection, styles and undo history.
-use super::{
+use crate::api::{AnnotationLayer, AnnotationLayerKind};
+use crate::app::{
     instance_annotations, Annotation, AnnotationCommand, AnnotationTool, AnnotationViewStyle,
     HashMap, Session,
 };
-use crate::api::{AnnotationLayer, AnnotationLayerKind};
 use leptos::prelude::*;
 #[derive(Clone, Debug)]
 pub(in crate::app) struct EditorTarget {

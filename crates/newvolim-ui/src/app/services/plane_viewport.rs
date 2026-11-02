@@ -1,7 +1,7 @@
 //! One immutable geometry service for an orthogonal image pane.
 
-use super::Plane;
 use crate::api::scale_bar_spec;
+use crate::app::Plane;
 use leptos::prelude::window;
 
 /// Coordinates are reference level-zero voxel centres; device pixels are pane-local.

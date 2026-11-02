@@ -1,8 +1,10 @@
 //! Cross-dataset analysis workspace service owner.
-use super::{AnalysisHistogramMode, AnalysisQueryKey, AnalysisStore, Arc, HashMap, RequestToken};
 use crate::api::{
     CollectionHistogram, CollectionManifest, CollectionRangePredicate, CollectionSummary,
     DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LocatedObject, ObjectRef,
+};
+use crate::app::{
+    AnalysisHistogramMode, AnalysisQueryKey, AnalysisStore, Arc, HashMap, RequestToken,
 };
 use leptos::prelude::*;
 

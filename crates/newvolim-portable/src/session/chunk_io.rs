@@ -1,5 +1,9 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{ChunkCache, MemoryBudget, SessionError};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 #[derive(Clone)]
 pub struct DatasetPixels {

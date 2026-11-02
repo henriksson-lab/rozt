@@ -1,11 +1,11 @@
 //! Workspace-scoped annotation domain service.
 
-use super::{
+use crate::annotation_domain::{AnnotationCommand as RevisionCommand, AnnotationSnapshot};
+use crate::api::{AnnotationLayer, RoiTableSummary};
+use crate::app::{
     annotation_editors, instance_annotations, Annotation, AnnotationTool, AnnotationViewStyle,
     HashMap, ObjectType, Plane,
 };
-use crate::annotation_domain::{AnnotationCommand as RevisionCommand, AnnotationSnapshot};
-use crate::api::{AnnotationLayer, RoiTableSummary};
 use crate::dataset_workspace::{DomainCommandIdentity, WorkspaceDomain};
 use leptos::prelude::*;
 

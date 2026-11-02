@@ -1,12 +1,12 @@
 //! Bookmark, shared-view and movie presentation service ownership.
 
-use super::{
-    saved_analysis_split_ratio, saved_grid_split_ratio, Camera, HashMap, PanePreset, Renderer,
-    ViewMode,
-};
 use crate::api::{
     Bookmark, BookmarkSummary, MovieProject, MovieProjectSummary, SceneSnapshot, SharedView,
     SharedViewSummary,
+};
+use crate::app::{
+    saved_analysis_split_ratio, saved_grid_split_ratio, Camera, HashMap, PanePreset, Renderer,
+    ViewMode,
 };
 use leptos::prelude::*;
 

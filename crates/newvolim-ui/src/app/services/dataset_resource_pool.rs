@@ -1,9 +1,9 @@
 //! Authority-keyed shared decoded resource service.
-use super::{
+use crate::api::DatasetImageDescriptor;
+use crate::app::{
     DatasetResource, DatasetResourceKey, HashMap, RawChunkCache, RawLabelTileCache,
     RawSourcePlanCache, RAW_CHUNK_CACHE_BYTES,
 };
-use crate::api::DatasetImageDescriptor;
 use crate::dataset_workspace::DatasetAuthority;
 
 pub(in crate::app) struct DatasetResourcePool {
@@ -14,7 +14,7 @@ pub(in crate::app) struct DatasetResourcePool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::app::*;
     use std::num::NonZeroU64;
     use std::rc::Rc;
     fn authority(name: &str) -> DatasetAuthority {

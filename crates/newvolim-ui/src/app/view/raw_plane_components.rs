@@ -1,17 +1,17 @@
 //! Shared raw-plane view surface.
-use super::http_client::{get_route_bytes, post_route, post_route_bytes};
-use super::{
+use crate::api::source_chunks_from_le_bytes;
+use crate::api::{
+    chunks_from_le_bytes, plane_tile_level, raw_plane_channel_enabled, SceneChunksRequest,
+    SourceChunkValues, SourcePlaneChunksRequest, TileDisplayRecipe,
+};
+use crate::app::http_client::{get_route_bytes, post_route, post_route_bytes};
+use crate::app::{
     api, js_error, label_supports_plane, physical_size, plane_webgl_draw, plane_webgl_has_texture,
     Annotation, AnnotationDrag, AnnotationHandle, AnnotationTool, Arc, CancellationToken, Geometry,
     HashMap, PaneId, PanePreset, Plane, PlaneChannelDisplayKey, PlaneDisplayKey,
     PlaneLabelDisplayKey, PlaneLayerMapping, PlaneRetryState, PlaneViewport, RawChunkCache,
     RawChunkRequest, RawLabelLayer, RawLabelTileKey, RawPlaneState, RawPlaneSurface, RawPlaneTile,
     RawTextureKey, RawTextureValues, Rc, RefCell, Session, SourcePlanKey, CHUNKS_PER_REQUEST,
-};
-use crate::api::source_chunks_from_le_bytes;
-use crate::api::{
-    chunks_from_le_bytes, plane_tile_level, raw_plane_channel_enabled, SceneChunksRequest,
-    SourceChunkValues, SourcePlaneChunksRequest, TileDisplayRecipe,
 };
 use futures::StreamExt;
 use leptos::prelude::*;

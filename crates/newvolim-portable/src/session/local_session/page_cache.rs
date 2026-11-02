@@ -1,4 +1,4 @@
-use super::*;
+use super::{LayerId, LocalSession, PortableScalarType, SessionError};
 
 impl LocalSession {
     /// The chunk cache's `(hits, misses, chunks, words)`.

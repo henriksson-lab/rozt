@@ -1,5 +1,14 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    append_text, capability_child_path, clone_dataset_for_output, definition_descriptor, fs, json,
+    prepare_bead_overlay, remove_owned_tree, validate_output_paths, verify_attempt_owner,
+    write_json_atomic, Arc, AtomicU64, BackendLaunch, ConversionJobProgress,
+    ConvertOmeZarrJobPayload, InspectDatasetJobPayload, JobEvent, JobExecutionBackend,
+    JobOutputConflictPolicy, JobStore, MovieRenderJobPayload, Ordering, OsString, Path, PathBuf,
+    PinnedDatasetLocator, ResolvedJobInput, SeparateOutputStaging, DEFINITION_REGISTRY,
+    OUTPUT_OWNER_FILE,
+};
+use crate::job_store::{now_ms, ComputeBackendId};
+use newvolim_protocol::{DatasetAccess, PinnedDatasetInput};
 
 impl JobStore {
     pub(in super::super) async fn run_job(&self, id: String, input: ResolvedJobInput) {

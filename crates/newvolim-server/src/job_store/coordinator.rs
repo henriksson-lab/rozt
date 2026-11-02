@@ -1,4 +1,5 @@
-use super::*;
+use super::{JobDetail, JobStore, JobSubmission, JobSummary, PinnedDatasetInput};
+use std::path::PathBuf;
 
 #[derive(Clone)]
 pub struct JobCoordinator {

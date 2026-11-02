@@ -1,14 +1,14 @@
 //! Measurement, gating and object-review domain service.
 
-use super::feature_store::{FeatureEffects, LayerId};
-use super::{
+use crate::api::{ObjectOverlayRequest, PerPlane, SelectedLabel3dRequest};
+use crate::app::feature_store::{FeatureEffects, LayerId};
+use crate::app::{
     Arc, DatasetTabId, FeatureCommand, FrameGate, GateClause, GateEditorState, GatePlotKind,
     GatePlotResponse, GatePlotSpec, HashMap, LabelPaintConflictPolicy, LineProfileResponse,
     LineProfileView, MeasurementLut, MeasurementUiState, ObjectContextMenu, ObjectManifestSnapshot,
     ObjectPresentation, ObjectRuntime, ObjectUiState, Plane, ProofTool, ProofreadState, SeedSide,
     TrackGate, TrackStat,
 };
-use crate::api::{ObjectOverlayRequest, PerPlane, SelectedLabel3dRequest};
 use crate::measurement_gate::{accepts_completion, apply_gate_command, GateCommand};
 use leptos::prelude::*;
 

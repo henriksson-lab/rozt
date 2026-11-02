@@ -48,6 +48,17 @@ the cleanup baseline: the final gate must not add compatibility globs or unexpla
 every remaining bridge/re-export must either be removed or documented with its owner and removal
 condition.
 
+The final post-split snapshot contains 285 source modules and 280 directed edges, with 4,342
+resolved cross-module references, 110 private-boundary accesses, 242 restricted-visibility bridge
+uses, and ten strongly connected components. The larger module count is intentional ownership
+extraction. The remaining cycles are facade/domain pairs (typed endpoint catalogue, IO source and
+array interpretation, portable render/session owners, protocol wire families, render
+planner/registry, scene geometry, and UI API/tracking); none is an adapter-to-domain dependency
+inversion. `scripts/check_architecture_boundaries.sh` enforces zero production parent-glob imports
+and a 2,500-line ceiling. Semantic visibility review confirms that remaining crate-public registry
+and wire values are public contracts, while the narrow job callback and dataset-lease bridges are
+documented in `PHASE_F_REMEDIATION.md`.
+
 The hard policy is `scripts/check_module_sizes.sh 5000`. Its soft warning is intentionally lower:
 files near the hard limit require a reviewed ownership split rather than an exception. Test-only
 owners may be larger when marked and kept out of the production policy.

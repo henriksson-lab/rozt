@@ -1,12 +1,4 @@
 //! Background-job views.
-use super::http_client::{get_route, post_route, put_route_binary};
-use super::{
-    api, capability, conversion_output_path, image_dataset_choices, job_kind_for_definition,
-    js_error, spawn_local, unique_conversion_output_paths, update_workspace_url,
-    valid_output_directory, ActiveLearningItem, CollectionSourceDraft, HashMap, HashSet,
-    JobFormCapability, Session, UiCapability, UiCapabilityClass, ViewMode, WorkspacePage,
-    WorkspaceRoute,
-};
 use crate::api::{
     job_artifact_url, BuildCollectionJobPayload, CatalogSource, CellposeJobPayload,
     CollectionEmbeddingComputation, CollectionId, CollectionJobEmbedding, CollectionJobSource,
@@ -17,6 +9,14 @@ use crate::api::{
     SamWholeImageJobPayload, SamWorkArea, StardistJobPayload, TrainSamDecoderJobPayload,
     UploadCreateRequest, UploadFileSpec, UploadSessionSummary,
 };
+use crate::app::http_client::{get_route, post_route, put_route_binary};
+use crate::app::{
+    api, capability, conversion_output_path, image_dataset_choices, job_kind_for_definition,
+    js_error, spawn_local, unique_conversion_output_paths, update_workspace_url,
+    valid_output_directory, ActiveLearningItem, CollectionSourceDraft, HashMap, HashSet, Session,
+    UiCapability, UiCapabilityClass, ViewMode, WorkspacePage, WorkspaceRoute,
+};
+use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{compiled_capabilities, job_form_available, job_form_for_key};
 use leptos::prelude::*;
 use newvolim_protocol::UploadInputRef;
@@ -1132,7 +1132,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                         .unwrap_or(ViewMode::Xy);
                                                     session.select_sam_work_area(Some(area_id.clone()));
                                                     session.set_view_mode(view);
-                                                    session.route.apply(super::RouteCommand::PageOpened(WorkspacePage::Dataset));
+                                                    session.route.apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Dataset));
                                                     if let Some(dataset) = session.dataset.get_untracked() {
                                                         update_workspace_url(WorkspacePage::Dataset, Some(&dataset), None);
                                                     }
@@ -1218,7 +1218,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             <p class="job-form-intro">"Segment a channel across a Z range with overlapping windows. Review keeps the result private until it is accepted."</p>
                             <div class="job-submit-grid">
                                 <h3 class="job-grid-heading">"Image and result"</h3>
-                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.segmentation_store().result_name().get() on:input=move |ev| session.segmentation_store().apply(super::SegmentationCommand::ResultNamed(event_target_value(&ev)))/></label>
+                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.segmentation_store().result_name().get() on:input=move |ev| session.segmentation_store().apply(crate::app::SegmentationCommand::ResultNamed(event_target_value(&ev)))/></label>
                                 <label>"Channel"<input type="number" min="0" prop:value=move || sam_channel.get().to_string() on:change=move |ev| set_u32_signal(sam_channel, &ev)/></label>
                                 <label>"Time"<input type="number" min="0" prop:value=move || sam_timepoint.get().to_string() on:change=move |ev| set_u32_signal(sam_timepoint, &ev)/></label>
                                 <h3 class="job-grid-heading">"Sampling"</h3>

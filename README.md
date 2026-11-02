@@ -194,3 +194,11 @@ Images explicitly placed differently or hidden independently remain separate in 
 `GET /v1/datasets/{dataset}/image-group` returns registered siblings with `sameField` and
 `defaultEnabled` flags. The existing image-layer and channel APIs retain each source's own ID;
 the unified channel list does not renumber or rewrite the stored channels.
+
+## Development
+
+ROZT's static plugin model, ownership boundaries, unavailable-capability behavior, and release
+verification workflow are documented in [CAPABILITY_EXTENSION_GUIDE.md](CAPABILITY_EXTENSION_GUIDE.md).
+The architecture migration and its auditable completion ledger live in
+[MODULAR_CAPABILITY_ARCHITECTURE.md](MODULAR_CAPABILITY_ARCHITECTURE.md) and
+[MODULAR_REFACTOR_TRACKER.md](MODULAR_REFACTOR_TRACKER.md).

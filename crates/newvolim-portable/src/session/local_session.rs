@@ -17,8 +17,8 @@ use super::{
     PalacePhysicalRay, Path, PathBuf, PickRay, PinnedDatasetVersion, PortableChannelTransfer,
     PortablePageSubmission, PortablePageUpload, PortableRendererContext, PortableScalarType,
     PortableSceneLayerInput, PortableVolumeChannel, QuPathAnnotation, QuPathGeometry, Region,
-    Scene, SelectedChannel, SessionError, SessionPageCache, SessionSummary, SpatialChunkRegion,
-    StorageBudget, TimeSelectionPolicy, ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,
+    Scene, SessionError, SessionPageCache, SessionSummary, SpatialChunkRegion, StorageBudget,
+    TimeSelectionPolicy, ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,
     VIRTUAL_SPATIAL_AXIS,
 };
 

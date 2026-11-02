@@ -1,7 +1,12 @@
 //! Analysis workspace views.
-use super::http_client::{get_route_abortable, retire_source_stream};
-use super::request_authority::RequestAuthority;
-use super::{
+use crate::api::{
+    collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
+    CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
+    EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef, SourceChunkValues,
+};
+use crate::app::http_client::{get_route_abortable, retire_source_stream};
+use crate::app::request_authority::RequestAuthority;
+use crate::app::{
     api, build_raw_plane_tiles, format_gate_axis_value, format_job_timestamp,
     metadata_property_text, physical_size, present_raw_plane_tiles, progressive_raw_plane_tiles,
     raw_plane_display_key, reproject_raw_plane_tiles, spawn_local, AnalysisHistogramMode,
@@ -10,11 +15,6 @@ use super::{
     ImageViewState, PaneRenderSession, PendingImageView, PinGuard, Plane, PlanePaneController,
     PlaneViewport, PresentedRawPlane, RawChunkKey, RawLabelLayer, RawPlaneIdentity, RawPlaneState,
     Session, PLANE_FETCH_SETTLE_MS, RAW_BULK_BATCH_CHUNKS, RAW_FIRST_BATCH_CHUNKS,
-};
-use crate::api::{
-    collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
-    CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
-    EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef, SourceChunkValues,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -184,10 +184,10 @@ fn AnalysisProjectionControls() -> impl IntoView {
             view! {
                 <div class="analysis-projection-controls">
                     <div class="analysis-view-buttons">
-                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(super::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(false, None, None); }>"2D"</button>
-                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(super::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(true, None, None); }>"3D"</button>
+                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(false, None, None); }>"2D"</button>
+                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(true, None, None); }>"3D"</button>
                         <Show when=move || has_diagnostics>
-                            <button class:active=move || session.analysis.scree_open.get() on:click=move |_|session.analysis.apply(super::AnalysisCommand::ShowScree(true))>"Scree"</button>
+                            <button class:active=move || session.analysis.scree_open.get() on:click=move |_|session.analysis.apply(crate::app::AnalysisCommand::ShowScree(true))>"Scree"</button>
                         </Show>
                     </div>
                     <For each=move || {
@@ -201,7 +201,7 @@ fn AnalysisProjectionControls() -> impl IntoView {
                         </select></label> }
                     }}/>
                     <Show when=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get()>
-                        <button class="plain-button" on:click=move |_|session.analysis.apply(super::AnalysisCommand::MoveCamera([0.65,-0.45,1.0]))>"Reset view"</button>
+                        <button class="plain-button" on:click=move |_|session.analysis.apply(crate::app::AnalysisCommand::MoveCamera([0.65,-0.45,1.0]))>"Reset view"</button>
                     </Show>
                 </div>
             }
@@ -422,7 +422,7 @@ fn AnalysisControls() -> impl IntoView {
                     <label>"Color:"
                         <select on:change=move |event| {
                             let value = event_target_value(&event);
-                            session.analysis.apply(super::AnalysisCommand::ColorColumnChosen((!value.is_empty()).then_some(value)));
+                            session.analysis.apply(crate::app::AnalysisCommand::ColorColumnChosen((!value.is_empty()).then_some(value)));
                             session.refresh_analysis_split_histograms();
                             session.refresh_analysis_query();
                             session.save_analysis_workspace();
@@ -456,7 +456,7 @@ fn AnalysisControls() -> impl IntoView {
                 view! {
                     <label title=title>"Histogram:"
                         <select on:change=move |ev| {
-                            session.analysis.apply(super::AnalysisCommand::HistogramModeChosen(AnalysisHistogramMode::from_id(&event_target_value(&ev))));
+                            session.analysis.apply(crate::app::AnalysisCommand::HistogramModeChosen(AnalysisHistogramMode::from_id(&event_target_value(&ev))));
                             session.refresh_analysis_split_histograms();
                         }>
                             <option value="single" prop:selected=move || session.analysis.histogram_mode.get() == AnalysisHistogramMode::Single>"Single histogram"</option>
@@ -505,7 +505,7 @@ fn AnalysisControls() -> impl IntoView {
                         <code>{format!("{} [{:.4}, {:.4}]", predicate.column, predicate.minimum, predicate.maximum)}</code>
                     }/>
                     <button class="plain-button" on:click=move |_| {
-                        session.analysis.apply(super::AnalysisCommand::CommitGates(Vec::new()));
+                        session.analysis.apply(crate::app::AnalysisCommand::CommitGates(Vec::new()));
                         session.refresh_analysis_query();
                         if let Some(column) = session.analysis.histogram_column.get_untracked() { session.load_analysis_histogram(column); }
                         session.save_analysis_workspace();
@@ -858,11 +858,13 @@ fn EmbeddingCanvas() -> impl IntoView {
             let Some(current) = pointer_position(&event) else {
                 return;
             };
-            session.analysis.apply(super::AnalysisCommand::MoveCamera([
-                initial[0] + (current[0] - start[0]) * 0.008,
-                (initial[1] + (current[1] - start[1]) * 0.008).clamp(-1.5, 1.5),
-                initial[2],
-            ]));
+            session
+                .analysis
+                .apply(crate::app::AnalysisCommand::MoveCamera([
+                    initial[0] + (current[0] - start[0]) * 0.008,
+                    (initial[1] + (current[1] - start[1]) * 0.008).clamp(-1.5, 1.5),
+                    initial[2],
+                ]));
             drag_current.set(Some(current));
             return;
         }
@@ -973,7 +975,7 @@ fn EmbeddingCanvas() -> impl IntoView {
         camera[2] = (camera[2] * factor).clamp(0.15, 12.0);
         session
             .analysis
-            .apply(super::AnalysisCommand::MoveCamera(camera));
+            .apply(crate::app::AnalysisCommand::MoveCamera(camera));
     };
     view! {
         <div class="embedding-canvas-wrap">
@@ -1421,7 +1423,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         let _ = session.layout_tick.get();
         Some((
             RawPlaneState {
-                tab_id: super::DatasetTabId {
+                tab_id: crate::app::DatasetTabId {
                     authority: authority.clone(),
                     tab_generation: std::num::NonZeroU64::new(pane_generation.max(1))
                         .expect("analysis pane generation is nonzero"),
@@ -1747,12 +1749,12 @@ fn source_object_pane() -> impl IntoView {
                                     .fail("Image descriptor authority did not match its request");
                                 return;
                             }
-                            session
-                                .analysis
-                                .apply(super::AnalysisCommand::ImageDescriptorCached {
+                            session.analysis.apply(
+                                crate::app::AnalysisCommand::ImageDescriptorCached {
                                     key: descriptor_key,
                                     descriptor: image.clone(),
-                                });
+                                },
+                            );
                             set_analysis_descriptor_display(
                                 &image,
                                 automatic_display.get_untracked(),

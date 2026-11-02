@@ -1,5 +1,5 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{PortableScalarType, SessionError};
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Debug)]
 pub(super) struct SessionPageCache {

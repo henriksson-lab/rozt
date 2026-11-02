@@ -48,9 +48,6 @@ pub struct DatasetSourcePlugin {
     pub capabilities: DatasetSourceCapabilities,
 }
 
-/// Temporary compatibility name. New code should use [`DatasetSourcePlugin`].
-pub type DatasetSourceProviderDescriptor = DatasetSourcePlugin;
-
 pub const LOCAL_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
     id: DatasetSourceProviderId::new("rozt.source.local"),
     version: SourceProviderVersion::V1,
@@ -85,21 +82,17 @@ pub const S3_SOURCE_PLUGIN: DatasetSourcePlugin = DatasetSourcePlugin {
     },
 };
 
-pub const LOCAL_SOURCE_PROVIDER: DatasetSourceProviderDescriptor = LOCAL_SOURCE_PLUGIN;
-pub const HTTPS_SOURCE_PROVIDER: DatasetSourceProviderDescriptor = HTTPS_SOURCE_PLUGIN;
-pub const S3_SOURCE_PROVIDER: DatasetSourceProviderDescriptor = S3_SOURCE_PLUGIN;
-
 /// Canonical source-provider catalogue. Entries are sorted by stable ID, making discovery
 /// independent of registration order. Lookup is exact: an unavailable scheme is an error and is
 /// never retried as a local path or another network transport.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DatasetSourceProviderRegistry {
-    descriptors: Vec<DatasetSourceProviderDescriptor>,
+    descriptors: Vec<DatasetSourcePlugin>,
 }
 
 impl DatasetSourceProviderRegistry {
     pub fn new(
-        descriptors: impl IntoIterator<Item = DatasetSourceProviderDescriptor>,
+        descriptors: impl IntoIterator<Item = DatasetSourcePlugin>,
     ) -> Result<Self, SourceProviderRegistryError> {
         let mut descriptors: Vec<_> = descriptors.into_iter().collect();
         descriptors.sort_by_key(|descriptor| descriptor.id);
@@ -122,23 +115,23 @@ impl DatasetSourceProviderRegistry {
     pub fn builtin() -> Self {
         let providers = vec![
             #[cfg(feature = "source-local")]
-            LOCAL_SOURCE_PROVIDER,
+            LOCAL_SOURCE_PLUGIN,
             #[cfg(feature = "source-http")]
-            HTTPS_SOURCE_PROVIDER,
+            HTTPS_SOURCE_PLUGIN,
             #[cfg(feature = "source-s3")]
-            S3_SOURCE_PROVIDER,
+            S3_SOURCE_PLUGIN,
         ];
         Self::new(providers).expect("built-in dataset source IDs and kinds are unique")
     }
 
-    pub fn descriptors(&self) -> &[DatasetSourceProviderDescriptor] {
+    pub fn descriptors(&self) -> &[DatasetSourcePlugin] {
         &self.descriptors
     }
 
     pub fn by_id(
         &self,
         id: DatasetSourceProviderId,
-    ) -> Result<&DatasetSourceProviderDescriptor, SourceProviderRegistryError> {
+    ) -> Result<&DatasetSourcePlugin, SourceProviderRegistryError> {
         self.descriptors
             .binary_search_by_key(&id, |descriptor| descriptor.id)
             .map(|index| &self.descriptors[index])
@@ -148,7 +141,7 @@ impl DatasetSourceProviderRegistry {
     pub fn by_kind(
         &self,
         kind: DatasetSourceKind,
-    ) -> Result<&DatasetSourceProviderDescriptor, SourceProviderRegistryError> {
+    ) -> Result<&DatasetSourcePlugin, SourceProviderRegistryError> {
         self.descriptors
             .iter()
             .find(|descriptor| descriptor.kind == kind)
@@ -231,12 +224,12 @@ mod tests {
     #[test]
     fn duplicate_and_missing_providers_are_rejected_without_fallback() {
         assert_eq!(
-            DatasetSourceProviderRegistry::new([LOCAL_SOURCE_PROVIDER, LOCAL_SOURCE_PROVIDER]),
+            DatasetSourceProviderRegistry::new([LOCAL_SOURCE_PLUGIN, LOCAL_SOURCE_PLUGIN]),
             Err(SourceProviderRegistryError::DuplicateId(
-                LOCAL_SOURCE_PROVIDER.id
+                LOCAL_SOURCE_PLUGIN.id
             ))
         );
-        let local = DatasetSourceProviderRegistry::new([LOCAL_SOURCE_PROVIDER]).unwrap();
+        let local = DatasetSourceProviderRegistry::new([LOCAL_SOURCE_PLUGIN]).unwrap();
         assert_eq!(
             local.by_kind(DatasetSourceKind::Https),
             Err(SourceProviderRegistryError::KindNotInstalled(
@@ -280,10 +273,7 @@ mod tests {
                 .unwrap(),
         ];
         for source in sources {
-            let advertised = registry
-                .providers()
-                .by_kind(source.provider_kind())
-                .unwrap();
+            let advertised = registry.providers.by_kind(source.provider_kind()).unwrap();
             assert_eq!(advertised.id, source.provider_id());
         }
     }
@@ -295,7 +285,7 @@ mod tests {
             LocalSourcePolicy::new([root.path().to_owned()]).unwrap(),
             RemoteSourcePolicy::new(["data.example.org".to_owned()]).unwrap(),
             1024,
-            DatasetSourceProviderRegistry::new([LOCAL_SOURCE_PROVIDER]).unwrap(),
+            DatasetSourceProviderRegistry::new([LOCAL_SOURCE_PLUGIN]).unwrap(),
         )
         .unwrap();
         assert!(matches!(

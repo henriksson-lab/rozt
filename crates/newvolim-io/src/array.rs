@@ -1,4 +1,11 @@
-use super::*;
+use crate::{ArrayInfo, DatasetMetadata, MAX_ROOT_METADATA_BYTES};
+use serde::Deserialize;
+use std::{
+    fmt,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 /// Reads OME-NGFF group attributes from a local Zarr v3 root (`zarr.json`) or legacy Zarr v2
 /// root (`.zattrs`). Array chunk loading belongs to a store implementation; this function is

@@ -1,6 +1,6 @@
 //! Workspace composition views.
 
-use super::Ribbon;
+use crate::app::view::Ribbon;
 use crate::app::{
     color_hex, normalize_profile_channels, AxisSliders, GatePanel, LayerId, LineProfileResponse,
     LineagePanel, MeasurementCommand, MeasurementLut, MoviePane, OrthoPaneLeaf, PaneContent,

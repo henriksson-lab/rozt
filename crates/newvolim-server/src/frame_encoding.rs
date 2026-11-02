@@ -1,0 +1,220 @@
+//! Bounded volume-frame encoding helpers.
+use super::{
+    FrameSize, LocalSession, MarkerSet, NativeMaskVolume, NativeProjectedMarker, PathBuf,
+    ScalarPlacement, ScalarRenderMode, ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
+    VolumeImageCodec,
+};
+
+pub(super) fn encode_portable_volume_transport(
+    attachments: &palace_core::gpu::PortableFrameAttachments,
+    wants_depth: bool,
+    codec: VolumeImageCodec,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let image = match codec {
+        VolumeImageCodec::Png => {
+            palace_png::encode_portable_for_transport(attachments, false)
+                .into_parts()
+                .0
+        }
+        VolumeImageCodec::LosslessWebp => palace_png::encode_rgba_webp_parts(
+            attachments.width,
+            attachments.height,
+            &attachments.rgba,
+        )?,
+        VolumeImageCodec::LossyWebp => palace_png::encode_rgba_webp_lossy_parts(
+            attachments.width,
+            attachments.height,
+            &attachments.rgba,
+            78.0,
+        )?,
+    };
+    let depth = if wants_depth {
+        let depth = palace_png::RayDistanceFrame::new(
+            attachments.width,
+            attachments.height,
+            attachments.first_opacity_distance.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        Some(palace_png::encode_ray_distance_pfm(&depth))
+    } else {
+        None
+    };
+    Ok((image, depth))
+}
+
+pub(super) fn encode_palace_volume_transport(
+    attachments: &palace_png::FrameAttachments,
+    wants_depth: bool,
+    codec: VolumeImageCodec,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let image = match codec {
+        VolumeImageCodec::Png => palace_png::encode_rgba(attachments.color()),
+        VolumeImageCodec::LosslessWebp => palace_png::encode_rgba_webp(attachments.color())?,
+        VolumeImageCodec::LossyWebp => palace_png::encode_rgba_webp_lossy_parts(
+            attachments.color().width(),
+            attachments.color().height(),
+            attachments.color().pixels(),
+            78.0,
+        )?,
+    };
+    let depth = wants_depth
+        .then(|| {
+            attachments
+                .ray_distance()
+                .map(palace_png::encode_ray_distance_pfm)
+        })
+        .flatten();
+    Ok((image, depth))
+}
+
+pub(super) fn palace_native_scalar_request(
+    session: &LocalSession,
+) -> Option<(PathBuf, Vec<(ScalarVolumeSource, ScalarTransfer)>)> {
+    let native = session.palace_native_scalar_channels()?;
+    let root = native.first()?.root.clone();
+    let channels = native
+        .into_iter()
+        .map(|native| {
+            let rotation = native.placement.rotation_matrix();
+            let placement = ScalarPlacement::new(std::array::from_fn(|palace_row| {
+                let xyz_row = 2 - palace_row;
+                std::array::from_fn(|column| {
+                    if column < 3 {
+                        rotation[xyz_row][2 - column] as f32
+                    } else {
+                        native.placement.translation_xyz[xyz_row] as f32
+                    }
+                })
+            }))
+            .ok()?;
+            Some((
+                ScalarVolumeSource {
+                    root: native.root,
+                    selection: ScalarVolumeSelection {
+                        source_revision: native.source_revision,
+                        source_index: native.source_index,
+                        timepoint: native.timepoint,
+                        channel_axis: native.channel_axis,
+                        time_axis: native.time_axis,
+                        spatial_axes_xyz: native.spatial_axes_xyz,
+                    },
+                },
+                ScalarTransfer {
+                    window: [
+                        native.channel.window.start as f32,
+                        native.channel.window.end as f32,
+                    ],
+                    color_srgb: native.channel.color_srgb,
+                    opacity: native.channel.opacity,
+                    inverted: native.channel.inverted,
+                    opacity_reference_scale: native.opacity_reference_scale,
+                    placement,
+                    render_mode: match native.channel.volume_mode {
+                        newvolim_scene::ChannelVolumeMode::Volume => ScalarRenderMode::Volume,
+                        newvolim_scene::ChannelVolumeMode::Isosurface => {
+                            ScalarRenderMode::Isosurface {
+                                value: native.channel.isosurface_value,
+                            }
+                        }
+                    },
+                },
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((root, channels))
+}
+
+pub(super) fn palace_native_masks(markers: &MarkerSet) -> Option<Vec<NativeMaskVolume>> {
+    markers
+        .masks
+        .iter()
+        .map(|mask| {
+            if mask.cache_id == 0
+                || mask.palette_indices.is_empty()
+                || mask
+                    .voxel_size_xyz
+                    .iter()
+                    .any(|value| !value.is_finite() || *value <= 0.0)
+            {
+                return None;
+            }
+            let rotation = mask.placement.rotation_matrix();
+            // inverse rotation is the transpose. Input columns are scene Z,Y,X while output rows
+            // are native voxel X,Y,Z, hence the explicit axis reversal.
+            let scene_zyx_to_voxel_xyz = std::array::from_fn(|native_axis| {
+                let inverse_row = std::array::from_fn::<_, 3, _>(|scene_xyz_axis| {
+                    rotation[scene_xyz_axis][native_axis]
+                });
+                std::array::from_fn(|column| {
+                    if column < 3 {
+                        (inverse_row[2 - column] / f64::from(mask.voxel_size_xyz[native_axis]))
+                            as f32
+                    } else {
+                        (-inverse_row
+                            .iter()
+                            .zip(mask.placement.translation_xyz)
+                            .map(|(coefficient, translation)| coefficient * translation)
+                            .sum::<f64>()
+                            / f64::from(mask.voxel_size_xyz[native_axis]))
+                            as f32
+                    }
+                })
+            });
+            let pack = |rgba: [u8; 4]| u32::from_le_bytes(rgba);
+            Some(NativeMaskVolume {
+                cache_id: mask.cache_id,
+                dimensions_xyz: mask.dimensions_xyz,
+                occupied_min_xyz: mask.occupied_min_xyz,
+                occupied_max_xyz: mask.occupied_max_xyz,
+                scene_zyx_to_voxel_xyz,
+                palette_indices: mask.palette_indices.clone(),
+                palette_rgba: mask
+                    .palette
+                    .iter()
+                    .copied()
+                    .map(pack)
+                    .collect::<Vec<_>>()
+                    .into(),
+                default_rgba: pack(mask.rgba),
+                shaded: mask.shaded,
+                surface_only: mask.surface_only,
+                exclude_volume_boundary: mask.exclude_volume_boundary,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn palace_native_markers(
+    markers: &MarkerSet,
+    camera: &newvolim_residency::points::ProjectionCamera,
+    size: FrameSize,
+) -> Option<Vec<NativeProjectedMarker>> {
+    if !markers.segments.is_empty() || markers.points.len() > 1_000_000 {
+        return None;
+    }
+    Some(
+        markers
+            .points
+            .iter()
+            .filter_map(|point| {
+                let projection = camera.project(point.position_zyx, size.width, size.height)?;
+                let scale = camera.pixels_per_unit(projection.forward_distance, size.height);
+                let radius = (point.radius_world.max(0.0) * scale)
+                    .max(point.radius_pixels)
+                    .clamp(
+                        newvolim_residency::points::MIN_MARKER_RADIUS_PIXELS,
+                        newvolim_residency::points::MAX_MARKER_RADIUS_PIXELS,
+                    );
+                (radius.is_finite() && scale.is_finite() && scale > 0.0).then_some(
+                    NativeProjectedMarker {
+                        center_pixel: projection.pixel,
+                        center_distance: projection.ray_distance,
+                        depth_radius: radius / scale,
+                        radius_pixels: radius,
+                        rgba: point.rgba,
+                    },
+                )
+            })
+            .collect(),
+    )
+}

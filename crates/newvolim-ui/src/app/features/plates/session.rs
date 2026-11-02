@@ -1,13 +1,13 @@
 //! Plate feature operations.
-use super::http_client::get_route;
-use super::{api, spawn_local, update_workspace_url, PlateDisplayKey, Session, WorkspacePage};
+use crate::app::http_client::get_route;
+use crate::app::{api, spawn_local, update_workspace_url, PlateDisplayKey, Session, WorkspacePage};
 use leptos::prelude::*;
 
 impl Session {
     pub(in crate::app) fn show_plates(self) {
         self.route
-            .apply(super::RouteCommand::PageOpened(WorkspacePage::Plates));
-        self.plate.apply(super::PlateCommand::ErrorCleared);
+            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Plates));
+        self.plate.apply(crate::app::PlateCommand::ErrorCleared);
         update_workspace_url(WorkspacePage::Plates, None, None);
         let origin = self.origin.get_untracked();
         let connection_generation = self.connection_generation.get_value();
@@ -38,7 +38,7 @@ impl Session {
                         ) =>
                 {
                     self.plate
-                        .apply(super::PlateCommand::OpenFailed(message.to_string()))
+                        .apply(crate::app::PlateCommand::OpenFailed(message.to_string()))
                 }
                 Err(_) => {}
             }
@@ -47,8 +47,8 @@ impl Session {
 
     pub(in crate::app) fn open_plate(self, id: String) {
         self.route
-            .apply(super::RouteCommand::PageOpened(WorkspacePage::Plates));
-        self.plate.apply(super::PlateCommand::OpenStarted);
+            .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Plates));
+        self.plate.apply(crate::app::PlateCommand::OpenStarted);
         update_workspace_url(WorkspacePage::Plates, Some(&id), None);
         let origin = self.origin.get_untracked();
         let connection_generation = self.connection_generation.get_value();
@@ -70,7 +70,8 @@ impl Session {
                     if self.accepts_connection(connection_generation, &origin)
                         && self.plate.finish_detail(request_token, &request_key) =>
                 {
-                    self.plate.apply(super::PlateCommand::PlateLoaded(plate));
+                    self.plate
+                        .apply(crate::app::PlateCommand::PlateLoaded(plate));
                 }
                 Ok(_) => return,
                 Err(message) if self.accepts_connection(connection_generation, &origin) => {
@@ -79,14 +80,14 @@ impl Session {
                             .fail_detail(request_token, &request_key, message.to_string());
                     if accepted {
                         self.plate
-                            .apply(super::PlateCommand::OpenFailed(message.to_string()));
+                            .apply(crate::app::PlateCommand::OpenFailed(message.to_string()));
                     } else {
                         return;
                     }
                 }
                 Err(_) => return,
             }
-            self.plate.apply(super::PlateCommand::LoadingFinished);
+            self.plate.apply(crate::app::PlateCommand::LoadingFinished);
         });
     }
 
@@ -144,7 +145,7 @@ impl Session {
             .min_by_key(|(distance, _, _)| *distance);
         if let Some((_, row, column)) = next {
             self.plate
-                .apply(super::PlateCommand::WellSelected(Some((row, column))));
+                .apply(crate::app::PlateCommand::WellSelected(Some((row, column))));
             request_animation_frame(|| {
                 if let Ok(Some(cell)) = document().query_selector(".plate-well.selected") {
                     cell.scroll_into_view();

@@ -1,4 +1,7 @@
-use super::*;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 /// Local filesystem capability used by desktop and server callers before opening a dataset.
 ///

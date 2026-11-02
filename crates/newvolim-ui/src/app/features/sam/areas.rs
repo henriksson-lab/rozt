@@ -1,12 +1,12 @@
 //! SAM work-area operations.
-use super::http_client::{delete_route, get_route_bytes, patch_route, post_route};
-use super::{
-    api, spawn_local, AnnotationCommand, AnnotationTool, DatasetCommand, HashMap, Plane, Session,
-};
 use crate::api::{
     decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
     AnnotationSnapshotCreate, AnnotationSnapshotSelection, SamPromptSet, SamWorkAreaCreate,
     SamWorkAreaUpdate,
+};
+use crate::app::http_client::{delete_route, get_route_bytes, patch_route, post_route};
+use crate::app::{
+    api, spawn_local, AnnotationCommand, AnnotationTool, DatasetCommand, HashMap, Plane, Session,
 };
 use leptos::prelude::*;
 
@@ -121,38 +121,45 @@ impl Session {
                 .find(|area| area.id == id)
         });
         self.segmentation_store()
-            .apply(super::SegmentationCommand::WorkAreaActivated(
+            .apply(crate::app::SegmentationCommand::WorkAreaActivated(
                 selected.clone(),
             ));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::PreviewChanged(None));
+            .apply(crate::app::SegmentationCommand::PreviewChanged(None));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+            .apply(crate::app::SegmentationCommand::CorrectionsLoaded(
+                Vec::new(),
+            ));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
+            .apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(
+                Vec::new(),
+            ));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::PromptHistoryCleared);
+            .apply(crate::app::SegmentationCommand::PromptHistoryCleared);
         self.segmentation_store()
-            .apply(super::SegmentationCommand::MaskTilesLoaded(HashMap::new()));
+            .apply(crate::app::SegmentationCommand::MaskTilesLoaded(
+                HashMap::new(),
+            ));
         if let Some(area) = selected {
             self.segmentation_store()
-                .apply(super::SegmentationCommand::ModelSelected(
+                .apply(crate::app::SegmentationCommand::ModelSelected(
                     area.model_revision_id.clone(),
                 ));
             if let (Some(schema), Some(class_id)) =
                 (area.label_schema.clone(), area.active_class_id)
             {
                 self.segmentation_store()
-                    .apply(super::SegmentationCommand::LabelSchemaChanged(schema));
-                self.segmentation_store()
-                    .apply(super::SegmentationCommand::ActiveClassChanged(class_id));
+                    .apply(crate::app::SegmentationCommand::LabelSchemaChanged(schema));
+                self.segmentation_store().apply(
+                    crate::app::SegmentationCommand::ActiveClassChanged(class_id),
+                );
             }
             self.segmentation_store()
-                .apply(super::SegmentationCommand::PromptsRestored(
+                .apply(crate::app::SegmentationCommand::PromptsRestored(
                     area.prompts.clone(),
                 ));
             self.segmentation_store()
-                .apply(super::SegmentationCommand::MaskSessionChanged(Some(
+                .apply(crate::app::SegmentationCommand::MaskSessionChanged(Some(
                     area.mask.clone(),
                 )));
             self.workspace_store()
@@ -194,12 +201,14 @@ impl Session {
                                     .as_ref()
                                     .is_some_and(|area| area.id == id)
                             {
-                                segmentation.apply(super::SegmentationCommand::CandidateSelected(
-                                    preview.selected_candidate,
-                                ));
-                                segmentation.apply(super::SegmentationCommand::PreviewChanged(
-                                    Some(preview),
-                                ));
+                                segmentation.apply(
+                                    crate::app::SegmentationCommand::CandidateSelected(
+                                        preview.selected_candidate,
+                                    ),
+                                );
+                                segmentation.apply(
+                                    crate::app::SegmentationCommand::PreviewChanged(Some(preview)),
+                                );
                             }
                         }
                     }
@@ -207,16 +216,18 @@ impl Session {
             }
         } else {
             self.segmentation_store()
-                .apply(super::SegmentationCommand::MaskSessionChanged(None));
+                .apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
             self.segmentation_store()
-                .apply(super::SegmentationCommand::PromptsRestored(SamPromptSet {
-                    revision: 0,
-                    z: self.workspace_store().crosshair.get_untracked()[2],
-                    points: Vec::new(),
-                    boxes: Vec::new(),
-                    mask_strokes: Vec::new(),
-                    mask_session: None,
-                }));
+                .apply(crate::app::SegmentationCommand::PromptsRestored(
+                    SamPromptSet {
+                        revision: 0,
+                        z: self.workspace_store().crosshair.get_untracked()[2],
+                        points: Vec::new(),
+                        boxes: Vec::new(),
+                        mask_strokes: Vec::new(),
+                        mask_session: None,
+                    },
+                ));
         }
     }
 
@@ -274,7 +285,7 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         self.segmentation_store()
-            .apply(super::SegmentationCommand::InferenceChanged(true));
+            .apply(crate::app::SegmentationCommand::InferenceChanged(true));
         self.status.set("Creating SAM work area…".into());
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
@@ -299,17 +310,19 @@ impl Session {
                     if !self.accepts_workspace_request(&request_identity) {
                         return;
                     }
-                    segmentation.apply(super::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
                     annotations.dispatch(AnnotationCommand::ClearDraft);
-                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
-                    segmentation.apply(super::SegmentationCommand::WorkAreaAdded(area.clone()));
+                    segmentation
+                        .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
+                    segmentation
+                        .apply(crate::app::SegmentationCommand::WorkAreaAdded(area.clone()));
                     self.select_sam_work_area(Some(area.id));
                 }
                 Err(message) => {
                     if !self.accepts_workspace_request(&request_identity) {
                         return;
                     }
-                    segmentation.apply(super::SegmentationCommand::InferenceChanged(false));
+                    segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
                     annotations.dispatch(AnnotationCommand::ClearDraft);
                     self.fail(message.to_string());
                 }
@@ -347,9 +360,11 @@ impl Session {
             .is_some_and(|selected| selected.id == area.id);
         let previous_tool = self.annotation_store().tool.get_untracked();
         self.segmentation_store()
-            .apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
+            .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
         self.segmentation_store()
-            .apply(super::SegmentationCommand::WorkAreaRemoved(area.id.clone()));
+            .apply(crate::app::SegmentationCommand::WorkAreaRemoved(
+                area.id.clone(),
+            ));
         if deleted_active {
             self.select_sam_work_area(None);
             self.annotation_store()
@@ -383,7 +398,8 @@ impl Session {
                     {
                         return;
                     }
-                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
+                    segmentation
+                        .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
                     self.status.set(if deleted_active {
                         "SAM work area deleted; draw or select another area".into()
                     } else {
@@ -397,8 +413,11 @@ impl Session {
                     {
                         return;
                     }
-                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
-                    segmentation.apply(super::SegmentationCommand::WorkAreaUpserted(area.clone()));
+                    segmentation
+                        .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
+                    segmentation.apply(crate::app::SegmentationCommand::WorkAreaUpserted(
+                        area.clone(),
+                    ));
                     if deleted_active
                         && self
                             .segmentation_store()
@@ -425,7 +444,7 @@ impl Session {
             return;
         }
         self.segmentation_store()
-            .apply(super::SegmentationCommand::AreaSaveDirtyChanged(true));
+            .apply(crate::app::SegmentationCommand::AreaSaveDirtyChanged(true));
         if self
             .segmentation_store()
             .area_save_inflight()
@@ -446,13 +465,19 @@ impl Session {
             .any(|class| class.class_id == class_id && !class.disabled)
         {
             self.segmentation_store()
-                .apply(super::SegmentationCommand::ActiveClassChanged(class_id));
+                .apply(crate::app::SegmentationCommand::ActiveClassChanged(
+                    class_id,
+                ));
             self.segmentation_store()
-                .apply(super::SegmentationCommand::PreviewChanged(None));
+                .apply(crate::app::SegmentationCommand::PreviewChanged(None));
             self.segmentation_store()
-                .apply(super::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+                .apply(crate::app::SegmentationCommand::CorrectionsLoaded(
+                    Vec::new(),
+                ));
             self.segmentation_store()
-                .apply(super::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
+                .apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(
+                    Vec::new(),
+                ));
             self.queue_sam_work_area_save();
         }
     }
@@ -503,15 +528,21 @@ impl Session {
         });
         schema.revision_id = format!("user-{}", js_sys::Date::now() as u64);
         self.segmentation_store()
-            .apply(super::SegmentationCommand::LabelSchemaChanged(schema));
+            .apply(crate::app::SegmentationCommand::LabelSchemaChanged(schema));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::ActiveClassChanged(class_id));
+            .apply(crate::app::SegmentationCommand::ActiveClassChanged(
+                class_id,
+            ));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::PreviewChanged(None));
+            .apply(crate::app::SegmentationCommand::PreviewChanged(None));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+            .apply(crate::app::SegmentationCommand::CorrectionsLoaded(
+                Vec::new(),
+            ));
         self.segmentation_store()
-            .apply(super::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
+            .apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(
+                Vec::new(),
+            ));
         self.queue_sam_work_area_save();
         self.status
             .set(format!("Annotation type ‘{name}’ selected"));
@@ -555,7 +586,7 @@ impl Session {
             class.name = name.clone();
             schema.revision_id = format!("user-{}", js_sys::Date::now() as u64);
             self.segmentation_store()
-                .apply(super::SegmentationCommand::LabelSchemaChanged(schema));
+                .apply(crate::app::SegmentationCommand::LabelSchemaChanged(schema));
             self.queue_sam_work_area_save();
             self.status
                 .set(format!("Annotation type renamed to ‘{name}’"));
@@ -573,8 +604,10 @@ impl Session {
         ) else {
             return;
         };
-        segmentation.apply(super::SegmentationCommand::AreaSaveDirtyChanged(false));
-        segmentation.apply(super::SegmentationCommand::AreaSaveInflightChanged(true));
+        segmentation.apply(crate::app::SegmentationCommand::AreaSaveDirtyChanged(false));
+        segmentation.apply(crate::app::SegmentationCommand::AreaSaveInflightChanged(
+            true,
+        ));
         let id = area.id.clone();
         let request = SamWorkAreaUpdate {
             expected_revision: area.revision,
@@ -605,20 +638,24 @@ impl Session {
                     if !self.accepts_workspace_request(&identity) {
                         return;
                     }
-                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
+                    segmentation
+                        .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
                     let current_prompts = segmentation.prompts().get_untracked();
                     if current_prompts.revision != saved.prompts.revision {
                         saved.prompts = current_prompts;
                     }
-                    segmentation.apply(super::SegmentationCommand::WorkAreaUpserted(saved.clone()));
+                    segmentation.apply(crate::app::SegmentationCommand::WorkAreaUpserted(
+                        saved.clone(),
+                    ));
                     if segmentation
                         .work_area()
                         .get_untracked()
                         .as_ref()
                         .is_some_and(|area| area.id == id)
                     {
-                        segmentation
-                            .apply(super::SegmentationCommand::WorkAreaActivated(Some(saved)));
+                        segmentation.apply(crate::app::SegmentationCommand::WorkAreaActivated(
+                            Some(saved),
+                        ));
                     }
                     true
                 }
@@ -631,12 +668,16 @@ impl Session {
             if !self.accepts_workspace_request(&identity) {
                 return;
             }
-            segmentation.apply(super::SegmentationCommand::AreaSaveInflightChanged(false));
+            segmentation.apply(crate::app::SegmentationCommand::AreaSaveInflightChanged(
+                false,
+            ));
             if segmentation.area_save_dirty().get_untracked() {
                 self.save_sam_work_area();
             } else if segmentation.preview_after_save() {
-                segmentation.apply(super::SegmentationCommand::PreviewAfterSaveChanged(false));
-                segmentation.apply(super::SegmentationCommand::InferenceChanged(false));
+                segmentation.apply(crate::app::SegmentationCommand::PreviewAfterSaveChanged(
+                    false,
+                ));
+                segmentation.apply(crate::app::SegmentationCommand::InferenceChanged(false));
                 if saved_ok {
                     self.request_sam_preview();
                 }

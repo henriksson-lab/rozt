@@ -1,5 +1,17 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    commit_projection_transition, decode_legacy_result, definition_descriptor, fs, now_ms,
+    read_json, read_log_slice, remove_file_durable, validate_store_id, viewer_links,
+    write_json_atomic, BatchAdmissionState, CreateJobLaunchDraftRequest, DatasetId, File, HashMap,
+    HashSet, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
+    JobBatchSummary, JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail,
+    JobEvent, JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState,
+    JobLogSlice, JobPhaseProgress, JobProgress, JobProgressTile, JobRunProgress, JobStateMachine,
+    JobStore, JobSummary, JobTileState, OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path,
+    PathBuf, PersistedJobBatch, PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid,
+    LAUNCH_DRAFT_LIFETIME_MS,
+};
+use fs2::FileExt;
+use std::path::Component;
 
 impl JobStore {
     /// Hold this guard across every launch-draft or batch read/modify/write transaction. The

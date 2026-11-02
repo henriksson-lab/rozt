@@ -30,7 +30,6 @@ use newvolim_render::{
     NativePortableFrameInput, NativePortableSceneInput, NativePortableVolumeInput,
     OverlayPrimitive, OverlayStyle, PickRay, PortableChannelTransfer, PortablePageSubmission,
     PortablePageUpload, PortableScalarType, PortableSceneLayerInput, PortableVolumeChannel,
-    SelectedChannel,
 };
 use newvolim_scene::qupath::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
 use newvolim_scene::{

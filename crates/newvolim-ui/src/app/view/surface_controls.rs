@@ -1,7 +1,7 @@
 //! Physical mapped surface controls view.
-use super::http_client::{delete_route, get_route, patch_route};
-use super::{api, spawn_local, Session, WorkspaceRequestIdentity};
 use crate::api::{color_hex, parse_color_hex};
+use crate::app::http_client::{delete_route, get_route, patch_route};
+use crate::app::{api, spawn_local, Session, WorkspaceRequestIdentity};
 use leptos::prelude::*;
 use newvolim_scene::{Annotation, AnnotationGeometry};
 #[derive(Clone)]
@@ -35,7 +35,7 @@ fn update(
         return;
     }
     rows.set(value.annotations);
-    session.error.set(None);
+    session.dispatch_ui(crate::app::SessionUiCommand::ErrorCleared);
     session.request_volume();
 }
 fn fail(session: Session, target: &Target, message: String) {

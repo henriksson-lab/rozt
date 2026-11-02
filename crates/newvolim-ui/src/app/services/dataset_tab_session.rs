@@ -4,8 +4,8 @@
 //! switching tabs moves an `Rc<DatasetTabOwner>` handle, and dropping the final handle cancels all
 //! work for that activation. Global catalog/auth/job state does not belong here.
 
-use super::http_client::retire_source_stream;
-use super::{
+use crate::app::http_client::retire_source_stream;
+use crate::app::{
     spawn_local, AnnotationDomainStore, CancellationToken, DatasetTabId, DatasetTabKey,
     DatasetWorkspace, DomainCommandIdentity, FeatureDomainStore, MeasurementDomainStore,
     PlacementDomainStore, PresentationDomainStore, RenderStore, SegmentationDomainStore,
@@ -241,17 +241,17 @@ impl DatasetTabRegistry {
                 let owner = DatasetTabOwner::new(id);
                 owner
                     .segmentation
-                    .apply(super::SegmentationCommand::ModelsLoaded(
+                    .apply(crate::app::SegmentationCommand::ModelsLoaded(
                         source.segmentation.models().get_untracked(),
                     ));
                 owner
                     .segmentation
-                    .apply(super::SegmentationCommand::ModelSelected(
+                    .apply(crate::app::SegmentationCommand::ModelSelected(
                         source.segmentation.model_revision_id().get_untracked(),
                     ));
                 owner
                     .presentation
-                    .apply(super::PresentationCommand::SharedViewStaged(
+                    .apply(crate::app::PresentationCommand::SharedViewStaged(
                         source.presentation.pending_shared_view(),
                     ));
                 Rc::new(owner)
@@ -492,7 +492,7 @@ impl DatasetTabOwner {
 
 #[cfg(test)]
 mod mutation_lane_tests {
-    use super::AnnotationMutationLanes;
+    use crate::app::AnnotationMutationLanes;
     use std::rc::Rc;
     #[test]
     fn writes_to_one_layer_share_exactly_one_ordering_lane() {

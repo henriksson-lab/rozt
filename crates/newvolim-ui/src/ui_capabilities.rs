@@ -69,6 +69,75 @@ pub enum ToolCapability {
     LandmarkRelocate,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolWorkspace {
+    Global,
+    Annotation,
+    Landmark,
+    Sam,
+}
+
+impl ToolCapability {
+    pub const fn workspace(self) -> ToolWorkspace {
+        match self {
+            Self::Pan | Self::Profile => ToolWorkspace::Global,
+            Self::LandmarkPlace | Self::LandmarkSelect | Self::LandmarkRelocate => {
+                ToolWorkspace::Landmark
+            }
+            Self::SamArea
+            | Self::SamPositive
+            | Self::SamNegative
+            | Self::SamBox
+            | Self::SamPolygon
+            | Self::SamBrushAdd
+            | Self::SamBrushSubtract
+            | Self::SamBrushErase
+            | Self::SamCorrectionAdd
+            | Self::SamCorrectionRemove
+            | Self::SamCorrectionPick => ToolWorkspace::Sam,
+            Self::Select
+            | Self::Point
+            | Self::Rectangle
+            | Self::Ellipse
+            | Self::Polygon
+            | Self::FreehandRegion
+            | Self::Polyline
+            | Self::FreehandLine => ToolWorkspace::Annotation,
+        }
+    }
+}
+
+impl PaneCapability {
+    pub const fn layout_key(self) -> &'static str {
+        match self {
+            Self::VolumeReview => "grid",
+            Self::VolumeGate => "volume-gate",
+            Self::VolumeMovie => "volume-movie",
+            Self::TwoDReview => "xy",
+            Self::TwoDGate => "2d-gate",
+            Self::TwoDProfile => "2d-profile",
+            Self::TwoDLineage => "2d-lineage",
+            Self::TwoDSeries => "2d-series",
+            Self::TwoDMovie => "2d-movie",
+        }
+    }
+
+    pub fn from_layout_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "grid" => Self::VolumeReview,
+            "volume-gate" => Self::VolumeGate,
+            "volume-movie" => Self::VolumeMovie,
+            "xy" => Self::TwoDReview,
+            "2d-gate" => Self::TwoDGate,
+            "2d-profile" => Self::TwoDProfile,
+            "2d-lineage" => Self::TwoDLineage,
+            "2d-series" => Self::TwoDSeries,
+            "2d-movie" => Self::TwoDMovie,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum JobFormCapability {
     Convert,
@@ -857,6 +926,38 @@ mod tests {
             capability(UiCapability::WorkspacePage(WorkspacePageCapability::Plates)).compiled(),
             cfg!(feature = "ui-page-plates")
         );
+    }
+
+    #[test]
+    fn pane_and_tool_adapters_are_total_and_round_trip() {
+        let panes = [
+            PaneCapability::VolumeReview,
+            PaneCapability::VolumeGate,
+            PaneCapability::VolumeMovie,
+            PaneCapability::TwoDReview,
+            PaneCapability::TwoDGate,
+            PaneCapability::TwoDProfile,
+            PaneCapability::TwoDLineage,
+            PaneCapability::TwoDSeries,
+            PaneCapability::TwoDMovie,
+        ];
+        for pane in panes {
+            assert_eq!(
+                PaneCapability::from_layout_key(pane.layout_key()),
+                Some(pane)
+            );
+        }
+        assert_eq!(PaneCapability::from_layout_key("unknown"), None);
+        assert_eq!(
+            ToolCapability::LandmarkPlace.workspace(),
+            ToolWorkspace::Landmark
+        );
+        assert_eq!(ToolCapability::SamBrushAdd.workspace(), ToolWorkspace::Sam);
+        assert_eq!(
+            ToolCapability::Rectangle.workspace(),
+            ToolWorkspace::Annotation
+        );
+        assert_eq!(ToolCapability::Pan.workspace(), ToolWorkspace::Global);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Measured-object view state.
-use super::{feature_store::LayerId, ObjectDisplayMode};
 use crate::api::{ObjectPoint, ObjectSummary, PerPlane, ReviewSummary};
+use crate::app::{feature_store::LayerId, ObjectDisplayMode};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct SelectedObjectRecord {

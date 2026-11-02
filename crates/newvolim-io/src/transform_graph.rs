@@ -1,4 +1,5 @@
-use super::*;
+use crate::{metadata::Multiscale, AffineTransform, TransformError};
+use std::collections::{HashSet, VecDeque};
 
 /// A named-coordinate-system graph. Edges are directed because an affine transform is not
 /// necessarily invertible (for example, a projection or displacement-derived transform).

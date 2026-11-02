@@ -1,10 +1,7 @@
 //! Headless state machines and authority-bound application services.
 //!
-//! The modules below are the real logical owners. The temporary parent import is intentionally
-//! confined to this boundary while their APIs are narrowed; components never declare these files
-//! as siblings of the composition root.
-
-pub(in crate::app) use super::*;
+//! Components import these owners explicitly through `crate::app`; this module exports no
+//! compatibility prelude.
 
 pub(in crate::app) mod analysis_store;
 pub(in crate::app) mod annotation_store;

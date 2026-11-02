@@ -1,4 +1,12 @@
-use super::*;
+use crate::{
+    array::{read_local_asset, LocalAssetError, ZarrV3RawArray},
+    ArrayInfo, DatasetMetadata, MetadataError,
+};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
+use url::Url;
 
 /// Largest accepted root metadata document. Metadata is untrusted input when a store is remote;
 /// this bound prevents a malformed `zarr.json` from becoming an unbounded allocation before the
@@ -60,9 +68,9 @@ impl DatasetSource {
 
     pub const fn provider_id(&self) -> DatasetSourceProviderId {
         match self {
-            Self::Local(_) => LOCAL_SOURCE_PROVIDER.id,
-            Self::Https(_) => HTTPS_SOURCE_PROVIDER.id,
-            Self::S3(_) => S3_SOURCE_PROVIDER.id,
+            Self::Local(_) => LOCAL_SOURCE_PLUGIN.id,
+            Self::Https(_) => HTTPS_SOURCE_PLUGIN.id,
+            Self::S3(_) => S3_SOURCE_PLUGIN.id,
         }
     }
 
@@ -397,12 +405,6 @@ impl SourceRegistry {
     pub fn with_s3_policy(mut self, policy: S3SourcePolicy) -> Self {
         self.s3 = policy;
         self
-    }
-
-    /// Explicit compatibility facade for existing callers. New composition code should retain
-    /// this registry and use its descriptors instead of independently listing source schemes.
-    pub fn providers(&self) -> &DatasetSourceProviderRegistry {
-        &self.providers
     }
 
     pub fn open_s3(

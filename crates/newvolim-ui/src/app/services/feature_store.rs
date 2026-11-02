@@ -1,15 +1,15 @@
 //! Dataset-derived feature domain service state.
 
-use super::tracking_view::{SeriesMode, TrackScope};
-use super::{
-    tracking_view, vessel_tracing, Arc, FeatureManifestSnapshot, LabelUiState, LayerPresentation,
-    LayerRuntime, MergePick, ObjectDisplayMode, ObjectPresentation, Plane, SeriesState,
-    TrackSelection, TrailSettings,
-};
 use crate::api::{
     BandResponse, LabelInspection, LineageComponent, LineageResponse, ObjectPoint, OrthogonalPlane,
     PaneTrails, PerPlane, RegionCount, ReviewSummary, SegmentMapStatus, SegmentationSummary,
     TrackDetail, TrackSeries, TrackingSummary, TrashEntry,
+};
+use crate::app::tracking_view::{SeriesMode, TrackScope};
+use crate::app::{
+    tracking_view, vessel_tracing, Arc, FeatureManifestSnapshot, LabelUiState, LayerPresentation,
+    LayerRuntime, MergePick, ObjectDisplayMode, ObjectPresentation, Plane, SeriesState,
+    TrackSelection, TrailSettings,
 };
 use crate::label_identity::transition_payload;
 use leptos::prelude::*;
@@ -498,7 +498,7 @@ pub(in crate::app) enum FeatureCommand {
     },
     SetObjectSelection {
         layer: LayerId,
-        value: Option<super::SelectedObjectRecord>,
+        value: Option<crate::app::SelectedObjectRecord>,
     },
     SetObjectReview {
         layer: LayerId,

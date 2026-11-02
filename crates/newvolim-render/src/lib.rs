@@ -4,24 +4,13 @@
 //! attachment are explicit, so a streamed palace Vulkan frame and a direct WebGPU frame cannot
 //! silently disagree.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    fmt,
-};
-
-use newvolim_scene::{
-    Annotation, AnnotationGeometry, AnnotationId, ChannelState, LayerId, LayerKind, LayerTransform,
-    PhysicalVec3, Scene,
-};
-use serde::Serialize;
-
 pub mod planner;
 pub mod registry;
 
 pub use registry::{
-    CapabilityVersion, OverlayDescriptor, OverlayDiscovery, OverlayPluginId, OverlayRegistry,
-    RenderRegistryError, RendererDescriptor, RendererExecution, RendererId, RendererRegistry,
-    BUILTIN_OVERLAYS,
+    CapabilityVersion, OverlayDescriptor, OverlayDiscovery, OverlayLoadContext, OverlayLoadFailure,
+    OverlayLoaderAdapter, OverlayPluginId, OverlayRegistry, RenderRegistryError,
+    RendererDescriptor, RendererExecution, RendererId, RendererRegistry, BUILTIN_OVERLAYS,
 };
 
 mod composition;
@@ -39,6 +28,10 @@ pub use annotations::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use newvolim_scene::{
+        Annotation, AnnotationGeometry, AnnotationId, ChannelState, LayerId, LayerTransform,
+        PhysicalVec3,
+    };
 
     #[test]
     fn composition_plan_requires_exactly_one_declared_owner() {

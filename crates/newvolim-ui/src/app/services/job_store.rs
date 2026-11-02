@@ -12,7 +12,7 @@ use newvolim_protocol::{
     JobProjectionEvent, JobSummary,
 };
 
-use super::{PyramidJobView, Socket};
+use crate::app::{PyramidJobView, Socket};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct PendingJobSubmission {

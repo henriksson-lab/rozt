@@ -1,18 +1,18 @@
 //! Background-job feature operations.
-use super::http_client::{delete_route, download_bytes, get_route, post_route};
-use super::{
-    api, close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
-    job_kind_for_definition, spawn_local, update_workspace_url, BuildCollectionJob,
-    BuildPyramidJob, CellposeJob, HashSet, JobDefinition, JobProjectionEvent, PendingJobSubmission,
-    PyramidJobView, Rc, RefCell, RegisterMergeJob, SamWholeImageJob, Session, Socket, StardistJob,
-    TrainSamDecoderJob, WorkspacePage,
-};
 use crate::api::{
     jobs_socket_url, BuildCollectionJobPayload, CellposeJobPayload, JobBatchSubmission,
     JobDefinitionId, JobDefinitionVersion, JobLaunchDraft, JobLifecycleState,
     JobOutputConflictPolicy, JobOutputTarget, JobSummary, ModelAliasRequest, ModelArchiveRequest,
     RegisterMergeJobPayload, RequestedJobResources, RequestedOutputPlacement,
     SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
+};
+use crate::app::http_client::{delete_route, download_bytes, get_route, post_route};
+use crate::app::{
+    api, close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
+    job_kind_for_definition, spawn_local, update_workspace_url, BuildCollectionJob,
+    BuildPyramidJob, CellposeJob, HashSet, JobDefinition, JobProjectionEvent, PendingJobSubmission,
+    PyramidJobView, Rc, RefCell, RegisterMergeJob, SamWholeImageJob, Session, Socket, StardistJob,
+    TrainSamDecoderJob, WorkspacePage,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -97,7 +97,7 @@ impl Session {
                     self.refresh_completed_in_place_job_outputs(&jobs);
                     self.job_store.catalog_loaded(definitions, output_roots);
                     self.segmentation_store()
-                        .apply(super::SegmentationCommand::ModelsLoaded(models));
+                        .apply(crate::app::SegmentationCommand::ModelsLoaded(models));
                     self.apply_dataset_list(datasets);
                     if let Some(id) = active_preview {
                         if matches!(
@@ -129,7 +129,7 @@ impl Session {
                                 }
                             }
                             self.dataset_runtime()
-                                .apply(super::DatasetRuntimeCommand::TilesInvalidated);
+                                .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                         } else {
                             self.job_store.clear_label_preview();
                         }
@@ -268,7 +268,7 @@ impl Session {
             } {
                 Ok(models) => self
                     .segmentation_store()
-                    .apply(super::SegmentationCommand::ModelsLoaded(models)),
+                    .apply(crate::app::SegmentationCommand::ModelsLoaded(models)),
                 Err(message) => self.fail(message.to_string()),
             }
         });
@@ -299,7 +299,7 @@ impl Session {
             } {
                 Ok(models) => self
                     .segmentation_store()
-                    .apply(super::SegmentationCommand::ModelsLoaded(models)),
+                    .apply(crate::app::SegmentationCommand::ModelsLoaded(models)),
                 Err(message) => self.fail(message.to_string()),
             }
         });
@@ -860,7 +860,7 @@ impl Session {
                     self.open(preview.input_dataset.0.clone());
                     self.job_store.label_preview_opened(preview);
                     self.dataset_runtime()
-                        .apply(super::DatasetRuntimeCommand::TilesInvalidated);
+                        .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                     self.status.set(if level_zero_tiles > 64 {
                         "SAM preview opened; zoom in to load completed regions (at most 64 live tiles at once)".into()
                     } else {
@@ -944,7 +944,7 @@ impl Session {
                     {
                         self.job_store.clear_label_preview();
                         self.dataset_runtime()
-                            .apply(super::DatasetRuntimeCommand::TilesInvalidated);
+                            .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                     }
                     self.job_store.clear_selection();
                     self.refresh_jobs();
@@ -1018,7 +1018,7 @@ impl Session {
         if preview_was_cleared {
             self.job_store.clear_label_preview();
             self.dataset_runtime()
-                .apply(super::DatasetRuntimeCommand::TilesInvalidated);
+                .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
         }
         self.error.set(None);
         self.status

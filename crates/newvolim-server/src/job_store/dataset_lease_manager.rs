@@ -1,5 +1,9 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{DatasetAccess, DatasetId, DatasetLeaseGuard, PinnedDatasetInput};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::RwLock;
 
 #[derive(Clone, Default)]
 pub(super) struct DatasetLeaseManager {

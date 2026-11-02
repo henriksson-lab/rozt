@@ -1,5 +1,20 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    add_job_scratch_artifacts, append_lifecycle_transition, append_text,
+    cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
+    cleanup_sam_object_table_attempt, cleanup_separate_output, commit_projection_transition,
+    decode_legacy_result, fs, marker_owned_by_job, now_ms, publish_sam_review,
+    publish_separate_output, read_backend_handle, read_json, rebase_sam_review,
+    release_upload_lease, remove_file_durable, sync_directory, validate_store_id,
+    write_json_atomic, BackendCancellationIntent, DurableClearIntent, DurableClearPhase,
+    FailureCleanupIntent, JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState,
+    JobPreviewPolicy, JobProgress, JobRetryPolicy, JobStateMachine, JobStore, JobSubmission,
+    JobSummary, OpenOptions, Ordering, OwnedArtifact, OwnedArtifactInventory, PathBuf,
+    PinnedDatasetInput, ResolvedJobInput, SamJobReview, SamWholeImageJobPayload, Uuid, Value,
+    DEFINITION_REGISTRY, OUTPUT_OWNER_FILE, SAM_REVIEW_SCHEMA_VERSION,
+};
+use crate::{batch_backend::JobExecutionBackend, job_store::lifecycle_state_name};
+use fs2::FileExt;
+use newvolim_protocol::DatasetVersion;
 
 impl JobStore {
     pub fn cancel(&self, id: &str) -> Result<JobSummary, String> {

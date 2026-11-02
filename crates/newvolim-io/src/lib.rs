@@ -4,20 +4,6 @@
 //! coordinates can therefore be mapped into a named physical coordinate system before a camera,
 //! picker, or renderer sees them.
 
-use std::collections::{HashSet, VecDeque};
-use std::fmt;
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
-#[cfg(feature = "source-http")]
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
-use url::Url;
-
-#[cfg(feature = "source-s3")]
-use opendal::{services, Operator};
-
 mod metadata;
 pub use metadata::*;
 

@@ -1,5 +1,15 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    canonical_reservation_record, cleanup_separate_output, commit_projection_transition,
+    create_durable_reservation, definition_descriptor, durable_reservation_path, fs, now_ms,
+    publish_separate_output, quarantine_output_reservation, read_json, remove_file_durable,
+    stable_output_dataset_name, validate_output_paths, write_json_atomic, DurableOutputReservation,
+    HashSet, JobDefinitionDescriptor, JobEvent, JobOutputConflictPolicy, JobOutputRoot,
+    JobOutputTarget, JobProgress, JobStateMachine, JobStore, JobSubmission, Ordering,
+    OutputReservationGuard, Path, PathBuf, ResolvedJobInput, ResolvedSeparateOutput, Value,
+    DEFINITION_REGISTRY, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+};
+use newvolim_protocol::JobLifecycleState;
+use std::path::Component;
 
 impl JobStore {
     pub(in super::super) fn resolve_separate_output(

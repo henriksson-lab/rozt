@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{now_ms, Arc, AtomicBool, AtomicU64, JobStore, Ordering};
 
 #[derive(Clone)]
 pub(super) struct ConversionJobProgress {
