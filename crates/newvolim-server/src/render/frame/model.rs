@@ -15,8 +15,12 @@ use crate::{
 
 pub(crate) struct FrameSceneAuthority {
     pub(crate) session_prepare_ms: f64,
-    pub(crate) captured_session: Option<LocalSession>,
-    pub(crate) _dataset_read_leases: Vec<crate::jobs::admission::leases::DatasetLeaseGuard>,
+    /// Immutable installed source snapshot. Camera requests share it; only cold scene preparation
+    /// clones it into the mutable recipe that applies movie/overlay state.
+    pub(crate) captured_session: Option<Arc<LocalSession>>,
+    /// Retained by the completed frame through transport, so the source revision validated at
+    /// admission cannot be replaced between rendering and presentation.
+    pub(crate) source_read_leases: Arc<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>>,
     pub(crate) prepared_scene: Option<Arc<std::sync::OnceLock<PreparedScientificScene>>>,
     pub(crate) sessions: SessionStore,
     pub(crate) annotations: AnnotationStore,
@@ -70,6 +74,7 @@ pub(crate) struct RenderedRefinement {
     pub(crate) progress: &'static str,
     pub(crate) native_timings: palace_frame::PersistentRenderTimings,
     pub(crate) queue_ms: f64,
+    pub(crate) _source_read_leases: Arc<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>>,
 }
 
 #[cfg(test)]
@@ -79,4 +84,5 @@ pub(crate) struct RenderedOrthogonal {
     pub(crate) voxel_shape_xyz: [u32; 3],
     pub(crate) crosshair_xyz: [u32; 3],
     pub(crate) viewport: bool,
+    pub(crate) _source_read_leases: Arc<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>>,
 }

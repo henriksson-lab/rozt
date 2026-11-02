@@ -7,6 +7,7 @@ use crate::render::{
     encoding::RenderedFrame,
     frame::model::{PreparedScientificScene, RenderOutput, VolumeRenderWork},
 };
+use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
     FrameProgress, FrameRequest, FrameSocketBinaryCommand, LayerSourceAuthority, RenderView,
     VolumeRenderIntent,
@@ -32,6 +33,7 @@ pub(crate) const fn socket_completion_is_current(completed: u64, current: u64) -
 #[derive(Clone)]
 struct InstalledVolumeScene {
     scene: newvolim_protocol::VolumeScene,
+    captured_session: Arc<LocalSession>,
     prepared: Arc<OnceLock<PreparedScientificScene>>,
 }
 
@@ -44,6 +46,7 @@ pub(crate) struct SocketRenderTask {
     pub(crate) work: VolumeRenderWork,
     pub(crate) prepared_scene: Arc<OnceLock<PreparedScientificScene>>,
     pub(crate) source_authorities: Vec<LayerSourceAuthority>,
+    pub(crate) captured_session: Arc<LocalSession>,
     pub(crate) delay: Option<Duration>,
 }
 
@@ -65,6 +68,7 @@ pub(crate) struct SocketRenderCompletion {
     pub(crate) work: VolumeRenderWork,
     pub(crate) prepared_scene: Arc<OnceLock<PreparedScientificScene>>,
     pub(crate) source_authorities: Vec<LayerSourceAuthority>,
+    pub(crate) captured_session: Arc<LocalSession>,
     pub(crate) result: Result<RenderOutput, RenderAdmissionError>,
 }
 
@@ -87,7 +91,6 @@ pub(crate) enum SocketPresentation {
         rendered: RenderedFrame,
         progress: FrameProgress,
         refinement: RefinementTelemetry,
-        _presentation_lease: Vec<crate::jobs::admission::leases::DatasetLeaseGuard>,
     },
 }
 
@@ -172,6 +175,30 @@ impl SocketRenderSession {
                         );
                     }
                 } else {
+                    let Some(primary) = message.scene.sources.first() else {
+                        return Self::message(
+                            None,
+                            RenderAdmissionErrorKind::Invalid,
+                            "volume scene requires a primary source",
+                        );
+                    };
+                    let (dataset, _, root) = match self
+                        .state
+                        .resolve_canonical_dataset_record(&primary.source.dataset_id)
+                    {
+                        Ok(resolved) => resolved,
+                        Err(error) => return Self::error(None, error.into()),
+                    };
+                    let captured_session = match self
+                        .state
+                        .sessions
+                        .session_for(dataset.as_str(), &root)
+                    {
+                        Ok(session) => session,
+                        Err(error) => {
+                            return Self::message(None, RenderAdmissionErrorKind::Invalid, &error)
+                        }
+                    };
                     while self.scenes.len() >= MAX_RETAINED_VOLUME_SCENES {
                         let Some(oldest) = self.scenes.keys().copied().min() else {
                             break;
@@ -182,6 +209,7 @@ impl SocketRenderSession {
                         message.scene_revision,
                         InstalledVolumeScene {
                             scene: message.scene,
+                            captured_session: Arc::new(captured_session),
                             prepared: Arc::new(OnceLock::new()),
                         },
                     );
@@ -200,18 +228,6 @@ impl SocketRenderSession {
                         "unknown volume scene revision",
                     );
                 };
-                match self.scene_is_current(&installed.scene) {
-                    Err(error) => return Self::error(Some(camera.request_id), error),
-                    Ok(false) => {
-                        self.scenes.remove(&camera.scene_revision);
-                        return Self::message(
-                            Some(camera.request_id),
-                            RenderAdmissionErrorKind::Conflict,
-                            "volume scene dataset publication changed; reinstall the scene",
-                        );
-                    }
-                    Ok(true) => {}
-                }
                 let sources = installed.scene.sources.clone();
                 let Some(primary) = sources.first() else {
                     return SocketAction::default();
@@ -263,6 +279,7 @@ impl SocketRenderSession {
                     work,
                     prepared_scene: installed.prepared,
                     source_authorities: sources,
+                    captured_session: installed.captured_session,
                     delay: None,
                 })
                 .await;
@@ -280,13 +297,6 @@ impl SocketRenderSession {
         }
         self.active = None;
         let request_id = completion.request.request_id;
-        let presentation_lease = match self
-            .validate_presentation(&completion.source_authorities)
-            .await
-        {
-            Ok(lease) => lease,
-            Err(error) => return Self::error(Some(request_id), error),
-        };
         match completion.result {
             Ok(RenderOutput::Volume(rendered)) => {
                 let final_frame = rendered.progress == "final";
@@ -304,7 +314,6 @@ impl SocketRenderSession {
                             FrameProgress::Preview
                         },
                         refinement: completion.refinement,
-                        _presentation_lease: presentation_lease,
                     });
                 }
                 let checkpoint = completion.preview_sent
@@ -318,7 +327,6 @@ impl SocketRenderSession {
                         rendered,
                         progress: FrameProgress::Refining,
                         refinement: completion.refinement,
-                        _presentation_lease: presentation_lease,
                     });
                 SocketAction::continuing(
                     presentation,
@@ -331,6 +339,7 @@ impl SocketRenderSession {
                         work: VolumeRenderWork::Refine,
                         prepared_scene: completion.prepared_scene,
                         source_authorities: completion.source_authorities,
+                        captured_session: completion.captured_session,
                         delay: Some(PALACE_REFINEMENT_IDLE),
                     },
                 )
@@ -368,6 +377,7 @@ impl SocketRenderSession {
                         work,
                         prepared_scene: completion.prepared_scene,
                         source_authorities: completion.source_authorities,
+                        captured_session: completion.captured_session,
                         delay: None,
                     },
                 )
@@ -392,6 +402,7 @@ impl SocketRenderSession {
                         work: VolumeRenderWork::Present(VolumeRenderIntent::Settled),
                         prepared_scene: completion.prepared_scene,
                         source_authorities: completion.source_authorities,
+                        captured_session: completion.captured_session,
                         delay: None,
                     },
                 )
@@ -463,30 +474,6 @@ impl SocketRenderSession {
             }
         }
         Ok(true)
-    }
-
-    async fn validate_presentation(
-        &self,
-        sources: &[LayerSourceAuthority],
-    ) -> Result<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>, RenderAdmissionError> {
-        let lease = self
-            .state
-            .jobs
-            .acquire_dataset_reads(sources.iter().map(|source| {
-                newvolim_protocol::DatasetId(source.source.dataset_id.as_str().to_owned())
-            }))
-            .await
-            .map_err(|message| {
-                RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message)
-            })?;
-        if self.sources_are_current(sources)? {
-            Ok(lease)
-        } else {
-            Err(RenderAdmissionError::new(
-                RenderAdmissionErrorKind::Conflict,
-                "volume source publication changed before presentation",
-            ))
-        }
     }
 
     fn error(request_id: Option<u64>, error: RenderAdmissionError) -> SocketAction {

@@ -529,6 +529,26 @@ though they are properties of the installed scene revision. These are the first 
 targets; source correctness must be retained through one authoritative admission check or an
 installed revision/lease handle, not several filesystem-derived checks per frame.
 
+The first correction batch made `RenderScene` consume one coherent image-layer summary, retained
+the admission read lease through frame transport, and removed redundant socket-side pre-render and
+post-render authority scans. On the same 25-camera trace, current warm wall time fell from
+24.43 / 36.74 ms p50/p95 to 18.17 / 23.91 ms, and render time from 21.64 / 33.54 ms to
+15.23 / 18.16 ms. Unattributed render work fell from 5.44 to 1.56 ms median, below the retained
+binary's 1.86 ms. Median Palace time returned to 11.03 ms. The remaining median wall difference
+from the retained binary is almost entirely admission: 1.84 ms versus 0.41 ms, so the next batch
+caches the installed scene's source session and validates its typed source authorities directly
+under one retained lease rather than recreating display-layer summaries for every camera.
+
+That second batch reduced warm session admission to 0.15 ms median (better than the retained
+binary's 0.41 ms) by sharing the installed immutable `LocalSession` behind `Arc`, cloning it only
+for cold scene preparation, and validating the installed `LayerSourceAuthority` values directly.
+Two repeated 25-camera traces measured 17.76 and 15.33 ms median wall time, versus 17.94 ms for the
+retained binary. Median render time was 16.80 and 13.87 ms, versus 16.74 ms retained. The original
+post-refactor host regression is therefore recovered. Tail latency is still variable: wall p95 was
+31.79 ms in one repeat and 21.53 ms in the next, with the excess entirely in Palace
+resolve/readback (GPU p95 24.96 and 17.01 ms). It no longer correlates with session admission,
+scene lookup, planning or encoding, and remains a separate GPU/readback outlier investigation.
+
 ### Hot-path ownership/API target
 
 If measurement shows that the refactored API repeats work, replace it with an explicit persistent

@@ -33,6 +33,8 @@ pub(crate) struct RenderedFrame {
     pub(crate) telemetry: RenderedFrameTelemetry,
     pub(crate) renderer: &'static str,
     pub(crate) progress: &'static str,
+    pub(crate) _source_read_leases:
+        std::sync::Arc<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>>,
 }
 
 pub(crate) struct RenderedFramePayload {

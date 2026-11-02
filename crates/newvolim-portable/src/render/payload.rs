@@ -462,27 +462,22 @@ fn receipt_for_renderer(
 }
 
 impl newvolim_render::planner::RenderScene for LocalSession {
-    fn visible_image_layers(&self) -> usize {
-        self.layer_channels()
-            .into_iter()
-            .filter(|layer| layer.visible && layer.channels.iter().any(|channel| channel.enabled))
-            .count()
-    }
-
-    fn enabled_channels(&self) -> usize {
-        self.layer_channels()
-            .into_iter()
-            .filter(|layer| layer.visible)
-            .flat_map(|layer| layer.channels)
-            .filter(|channel| channel.enabled)
-            .count()
-    }
-
-    fn has_transformed_layers(&self) -> bool {
-        self.layer_channels()
-            .into_iter()
-            .filter(|layer| layer.visible && layer.channels.iter().any(|channel| channel.enabled))
-            .any(|layer| layer.transform != layer.source_transform)
+    fn image_layer_semantics(&self) -> newvolim_render::planner::ImageLayerSemantics {
+        let layers = self.layer_channels();
+        let mut semantics = newvolim_render::planner::ImageLayerSemantics::default();
+        for layer in layers.iter().filter(|layer| layer.visible) {
+            let enabled = layer
+                .channels
+                .iter()
+                .filter(|channel| channel.enabled)
+                .count();
+            semantics.enabled_channels += enabled;
+            if enabled != 0 {
+                semantics.visible_image_layers += 1;
+                semantics.transformed_layers |= layer.transform != layer.source_transform;
+            }
+        }
+        semantics
     }
 }
 

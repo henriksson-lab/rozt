@@ -192,6 +192,7 @@ pub(crate) async fn enqueue_render(
         VolumeRenderWork::Present(intent),
         None,
         None,
+        None,
     )
     .await
 }
@@ -203,6 +204,7 @@ pub(crate) async fn enqueue_render_work(
     render_work: VolumeRenderWork,
     prepared_scene: Option<Arc<std::sync::OnceLock<PreparedScientificScene>>>,
     expected_sources: Option<&[newvolim_protocol::LayerSourceAuthority]>,
+    captured_scene_session: Option<Arc<newvolim_portable::session::LocalSession>>,
 ) -> Result<RenderOutput, RenderAdmissionError> {
     let session_started = Instant::now();
     validate_render_extent(request.width, request.height, request.view)
@@ -259,71 +261,94 @@ pub(crate) async fn enqueue_render_work(
         .map_err(|message| {
             RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message)
         })?;
-    let captured = state
-        .sessions
-        .session_for(&request.dataset, &root)
-        .map_err(RenderAdmissionError::invalid)?;
-    let layer_sources = captured.layer_channels();
-    let additional = layer_sources
-        .iter()
-        .map(|layer| newvolim_protocol::DatasetId(layer.dataset_id.clone()))
-        .filter(|dataset| dataset.0 != request.dataset)
-        .collect::<Vec<_>>();
+    let captured = match captured_scene_session {
+        Some(session) => session,
+        None => Arc::new(
+            state
+                .sessions
+                .session_for(&request.dataset, &root)
+                .map_err(RenderAdmissionError::invalid)?,
+        ),
+    };
+    // A socket scene already carries complete immutable source authority. Use it directly instead
+    // of rebuilding every display-layer summary on each camera. HTTP compatibility requests have
+    // no installed scene and retain the session-derived path.
+    let compatibility_layers = expected_sources
+        .is_none()
+        .then(|| captured.layer_channels());
+    let additional = if let Some(expected) = expected_sources {
+        expected
+            .iter()
+            .map(|layer| newvolim_protocol::DatasetId(layer.source.dataset_id.as_str().to_owned()))
+            .filter(|dataset| dataset.0 != request.dataset)
+            .collect::<Vec<_>>()
+    } else {
+        compatibility_layers
+            .as_ref()
+            .expect("compatibility layers exist without scene authority")
+            .iter()
+            .map(|layer| newvolim_protocol::DatasetId(layer.dataset_id.clone()))
+            .filter(|dataset| dataset.0 != request.dataset)
+            .collect::<Vec<_>>()
+    };
     dataset_read_leases.extend(state.jobs.acquire_dataset_reads(additional).await.map_err(
         |message| RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message),
     )?);
-    // The preliminary session snapshot tells us which secondary datasets need leases. A writer
-    // may have completed while those leases were being acquired, so validate every captured layer
-    // under the complete lease set before admitting any source IO.
-    for layer in &layer_sources {
-        let canonical = newvolim_protocol::CanonicalDatasetId::new(layer.dataset_id.clone())
-            .map_err(|message| {
-                RenderAdmissionError::new(RenderAdmissionErrorKind::Conflict, message)
-            })?;
-        let (dataset, _, layer_root) = state.resolve_canonical_dataset_record(&canonical)?;
-        let (publication, revision) = state
-            .sessions
-            .source_authority(dataset.as_str(), &layer_root)
-            .map_err(|message| {
-                RenderAdmissionError::new(RenderAdmissionErrorKind::Internal, message)
-            })?;
-        if publication != layer.publication || revision != layer.source_revision {
-            return Err(RenderAdmissionError::new(
-                RenderAdmissionErrorKind::Conflict,
-                format!(
-                    "image layer {} changed before render admission",
-                    layer.instance_id
-                ),
-            ));
-        }
-    }
     if let Some(expected) = expected_sources {
-        let actual = layer_sources
-            .iter()
-            .filter(|layer| layer.visible)
-            .map(|layer| {
-                captured
-                    .source_identity(
-                        newvolim_scene::LayerId(layer.layer_id),
-                        captured.timepoint(),
-                    )
-                    .map(|source| newvolim_protocol::LayerSourceAuthority {
-                        layer_id: layer.layer_id,
-                        source,
-                    })
-                    .map_err(|error| {
-                        RenderAdmissionError::new(
-                            RenderAdmissionErrorKind::Conflict,
-                            error.to_string(),
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if actual != expected {
-            return Err(RenderAdmissionError::new(
-                RenderAdmissionErrorKind::Conflict,
-                "volume scene layer publications changed before render admission",
-            ));
+        for layer in expected {
+            let (dataset, _, layer_root) =
+                state.resolve_canonical_dataset_record(&layer.source.dataset_id)?;
+            let (publication, revision) = state
+                .sessions
+                .source_authority(dataset.as_str(), &layer_root)
+                .map_err(|message| {
+                    RenderAdmissionError::new(RenderAdmissionErrorKind::Internal, message)
+                })?;
+            let captured_source = captured
+                .source_identity(
+                    newvolim_scene::LayerId(layer.layer_id),
+                    layer.source.timepoint,
+                )
+                .map_err(|error| {
+                    RenderAdmissionError::new(RenderAdmissionErrorKind::Conflict, error.to_string())
+                })?;
+            if dataset != layer.source.dataset_id
+                || publication != layer.source.publication
+                || revision != layer.source.source_revision
+                || captured_source != layer.source
+            {
+                return Err(RenderAdmissionError::new(
+                    RenderAdmissionErrorKind::Conflict,
+                    "volume scene layer publications changed before render admission",
+                ));
+            }
+        }
+    } else {
+        // Compatibility requests do not carry immutable authority, so derive and validate every
+        // layer only after the complete lease set is held.
+        for layer in
+            compatibility_layers.expect("compatibility layers exist without scene authority")
+        {
+            let canonical = newvolim_protocol::CanonicalDatasetId::new(layer.dataset_id.clone())
+                .map_err(|message| {
+                    RenderAdmissionError::new(RenderAdmissionErrorKind::Conflict, message)
+                })?;
+            let (dataset, _, layer_root) = state.resolve_canonical_dataset_record(&canonical)?;
+            let (publication, revision) = state
+                .sessions
+                .source_authority(dataset.as_str(), &layer_root)
+                .map_err(|message| {
+                    RenderAdmissionError::new(RenderAdmissionErrorKind::Internal, message)
+                })?;
+            if publication != layer.publication || revision != layer.source_revision {
+                return Err(RenderAdmissionError::new(
+                    RenderAdmissionErrorKind::Conflict,
+                    format!(
+                        "image layer {} changed before render admission",
+                        layer.instance_id
+                    ),
+                ));
+            }
         }
     }
     let captured_session = Some(captured);
@@ -341,7 +366,7 @@ pub(crate) async fn enqueue_render_work(
             scene: FrameSceneAuthority {
                 session_prepare_ms,
                 captured_session,
-                _dataset_read_leases: dataset_read_leases,
+                source_read_leases: Arc::new(dataset_read_leases),
                 prepared_scene,
                 sessions: state.sessions.clone(),
                 annotations: state.annotations.clone(),

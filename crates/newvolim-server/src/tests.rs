@@ -801,7 +801,7 @@ fn test_job_with_work(
         scene: FrameSceneAuthority {
             session_prepare_ms: 0.0,
             captured_session: None,
-            _dataset_read_leases: Vec::new(),
+            source_read_leases: Arc::new(Vec::new()),
             prepared_scene: None,
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),

@@ -179,7 +179,7 @@ fn prepare_volume_scene(scene: &FrameSceneAuthority) -> Result<PreparedScientifi
         features: &scene.features,
     }
     .prepare(
-        scene.captured_session.clone(),
+        scene.captured_session.as_deref().cloned(),
         &scene.feature_root,
         scene.movie_scene.as_ref(),
         &scene.object_overlays,
@@ -215,11 +215,11 @@ fn start_render(
                     .prepared_scene
                     .as_ref()
                     .and_then(|cell| cell.get())
-                    .map(|prepared| prepared.session.clone())
-                    .unwrap_or_else(|| scene.captured_session.clone());
+                    .and_then(|prepared| prepared.session.as_ref())
+                    .or_else(|| scene.captured_session.as_deref());
                 {
                     refine_volume_frame(
-                        session.as_ref(),
+                        session,
                         request.size,
                         request.controls,
                         palace_native.as_ref(),
@@ -237,6 +237,7 @@ fn start_render(
                             progress: if is_final { "final" } else { "preview" },
                             native_timings: refined.timings,
                             queue_ms,
+                            _source_read_leases: scene.source_read_leases.clone(),
                         })
                     })
                 }
@@ -316,6 +317,7 @@ fn start_render(
                             } else {
                                 "final"
                             },
+                            _source_read_leases: scene.source_read_leases.clone(),
                             telemetry: RenderedFrameTelemetry {
                                 render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                                 prepare_ms,
@@ -339,7 +341,8 @@ fn start_render(
                 // the CPU. Palace's Vulkan slicer remains the fallback for unsupported stores.
                 let session = scene
                     .captured_session
-                    .clone()
+                    .as_deref()
+                    .cloned()
                     .ok_or_else(|| "frame has no captured image recipe".to_owned())
                     .and_then(|mut session| {
                         if let Some(movie_scene) = &scene.movie_scene {
@@ -362,12 +365,13 @@ fn start_render(
                         voxel_shape_xyz: slices.voxel_shape_xyz,
                         crosshair_xyz: slices.crosshair_xyz,
                         viewport: true,
+                        _source_read_leases: scene.source_read_leases.clone(),
                         render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                     })),
                     // Over the per-view decode budget: the Vulkan slicer would read even more.
                     Err(portable_error)
                         if is_unrenderable(&portable_error)
-                            || scene.captured_session.as_ref().is_some_and(
+                            || scene.captured_session.as_deref().is_some_and(
                                 newvolim_portable::comparison_slice::needs_common_frame,
                             ) =>
                     {
@@ -391,6 +395,7 @@ fn start_render(
                                 voxel_shape_xyz: shape,
                                 crosshair_xyz: crosshair,
                                 viewport: false,
+                                _source_read_leases: scene.source_read_leases.clone(),
                                 render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                             })
                         })

@@ -20,12 +20,18 @@ pub use backend::RenderIntent;
 pub use backend::RenderSemantics;
 pub use backend::BACKEND_ORDER;
 
-/// The image-layer facts needed by the renderer policy.  Scene owners implement this once; route
-/// and transport layers never reconstruct renderer semantics from their own view of the scene.
+/// The camera-invariant image-layer facts needed by renderer policy.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ImageLayerSemantics {
+    pub visible_image_layers: usize,
+    pub enabled_channels: usize,
+    pub transformed_layers: bool,
+}
+
+/// Scene owners compute one coherent snapshot. Keeping this as one method prevents a caller from
+/// traversing or materializing the same layer collection once per scalar fact.
 pub trait RenderScene {
-    fn visible_image_layers(&self) -> usize;
-    fn enabled_channels(&self) -> usize;
-    fn has_transformed_layers(&self) -> bool;
+    fn image_layer_semantics(&self) -> ImageLayerSemantics;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -332,11 +338,12 @@ pub fn plan_scene_in_environment(
     overlays: OverlayIntent,
     environment: RenderEnvironment,
 ) -> RenderPlan {
+    let image = scene.image_layer_semantics();
     plan_in_environment(
         RenderIntent {
-            visible_image_layers: scene.visible_image_layers(),
-            enabled_channels: scene.enabled_channels(),
-            transformed_layers: scene.has_transformed_layers(),
+            visible_image_layers: image.visible_image_layers,
+            enabled_channels: image.enabled_channels,
+            transformed_layers: image.transformed_layers,
             projected_annotations: overlays.projected_annotations,
             world_annotations: overlays.world_annotations,
             marker_points: overlays.marker_points,
@@ -414,6 +421,7 @@ pub fn plan_with_registry(
 ))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     struct Scene {
         layers: usize,
@@ -422,14 +430,12 @@ mod tests {
     }
 
     impl RenderScene for Scene {
-        fn visible_image_layers(&self) -> usize {
-            self.layers
-        }
-        fn enabled_channels(&self) -> usize {
-            self.channels
-        }
-        fn has_transformed_layers(&self) -> bool {
-            self.transformed
+        fn image_layer_semantics(&self) -> ImageLayerSemantics {
+            ImageLayerSemantics {
+                visible_image_layers: self.layers,
+                enabled_channels: self.channels,
+                transformed_layers: self.transformed,
+            }
         }
     }
 
@@ -456,6 +462,27 @@ mod tests {
             ]
         );
         assert_eq!(plan.rejections[0].backend, RenderBackend::EmptyScene);
+    }
+
+    #[test]
+    fn planner_reads_one_coherent_image_layer_snapshot() {
+        struct CountedScene(Cell<usize>);
+        impl RenderScene for CountedScene {
+            fn image_layer_semantics(&self) -> ImageLayerSemantics {
+                self.0.set(self.0.get() + 1);
+                ImageLayerSemantics {
+                    visible_image_layers: 1,
+                    enabled_channels: 2,
+                    transformed_layers: false,
+                }
+            }
+        }
+
+        let scene = CountedScene(Cell::new(0));
+        let plan = plan_scene(&scene, OverlayIntent::default());
+        assert_eq!(scene.0.get(), 1);
+        assert_eq!(plan.intent.visible_image_layers, 1);
+        assert_eq!(plan.intent.enabled_channels, 2);
     }
 
     #[test]

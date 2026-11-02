@@ -338,7 +338,6 @@ async fn present_socket_action(
             rendered,
             progress,
             refinement,
-            _presentation_lease,
         }) => send_socket_volume(socket, &request, rendered, progress, refinement)
             .await
             .is_ok(),
@@ -366,6 +365,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, sess
                 task.work,
                 Some(task.prepared_scene.clone()),
                 Some(&task.source_authorities),
+                Some(task.captured_session.clone()),
             )
             .await;
             let _ = completed.send(SocketRenderCompletion {
@@ -377,6 +377,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, sess
                 work: task.work,
                 prepared_scene: task.prepared_scene,
                 source_authorities: task.source_authorities,
+                captured_session: task.captured_session,
                 result,
             });
         })
