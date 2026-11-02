@@ -1,5 +1,6 @@
 //! Composition owner for one browser user session.
 
+mod annotation_controller;
 mod annotation_editors;
 mod annotation_placement;
 mod annotations;
@@ -15,6 +16,7 @@ mod measurements;
 mod movies;
 mod proofread;
 mod render;
+mod render_lifecycle;
 mod requests;
 mod resources;
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
@@ -88,6 +90,8 @@ pub struct Session {
     requests: SessionRequestAuthority,
     pub(in crate::app) workspace_requests: WorkspaceRequestController,
     pub(in crate::app) gates: gating::GateController,
+    pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
+    pub(in crate::app) annotations: annotation_controller::AnnotationController,
     pub(in crate::app) job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
     /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
@@ -1003,9 +1007,11 @@ impl Session {
             .workspace()
             .voxel_shape
             .get_untracked()
-            .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
-        let request_id = self.next_request_id();
-        let presentation_key = self.frame_presentation_key();
+            .map(|shape| normalized_focus_xyz(self.render_lifecycle.effective_focus(), shape));
+        let request_id = self.render_lifecycle.allocate_request_id();
+        let presentation_key = self
+            .render_lifecycle
+            .presentation_key(self.current_scientific_scene());
         let preview_already_presented = self
             .resources
             .render()
@@ -1079,7 +1085,10 @@ impl Session {
                     scene_revision: revision,
                     scene: scene.clone(),
                 };
-                match self.socket_send_binary(FrameSocketBinaryCommand::SetVolumeScene(message)) {
+                match self
+                    .render_lifecycle
+                    .send_binary(FrameSocketBinaryCommand::SetVolumeScene(message))
+                {
                     Ok(()) => {}
                     Err(error) => {
                         self.resources
@@ -1097,11 +1106,11 @@ impl Session {
                     }
                 }
                 if let Some((previous, _)) = installed_scene {
-                    let _ = self.socket_send_binary(FrameSocketBinaryCommand::RetireVolumeScene(
-                        BinaryRetireVolumeScene {
+                    let _ = self.render_lifecycle.send_binary(
+                        FrameSocketBinaryCommand::RetireVolumeScene(BinaryRetireVolumeScene {
                             scene_revision: previous,
-                        },
-                    ));
+                        }),
+                    );
                 }
                 self.resources
                     .render()
@@ -1134,7 +1143,10 @@ impl Session {
                     .lossy_interactive_volume()
                     .get_untracked(),
         };
-        match self.socket_send_binary(FrameSocketBinaryCommand::RenderVolume(request)) {
+        match self
+            .render_lifecycle
+            .send_binary(FrameSocketBinaryCommand::RenderVolume(request))
+        {
             Ok(()) => {}
             Err(error) => {
                 self.resources
@@ -1236,7 +1248,7 @@ impl Session {
         self.resources
             .presentation()
             .apply(PresentationCommand::VolumeFocusChanged(
-                self.effective_volume_focus(),
+                self.render_lifecycle.effective_focus(),
             ));
         self.resources
             .presentation()
@@ -1270,7 +1282,7 @@ impl Session {
             std::array::from_fn(|axis| f64::from(shape[axis].max(1)) * spacing[axis].max(1e-12));
         let longest_extent = physical_extent.iter().copied().fold(0.0_f64, f64::max);
         let world_per_pixel = f64::from(camera.zoom) * longest_extent / short_side;
-        let current = self.effective_volume_focus();
+        let current = self.render_lifecycle.effective_focus();
         let next = std::array::from_fn(|axis| {
             // Both components use grab-and-drag semantics: moving the pointer right/down moves
             // the rendered volume right/down. Browser Y grows downward, whereas the camera's

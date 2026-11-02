@@ -402,78 +402,6 @@ impl Session {
         render.apply(crate::app::RenderCommand::SocketAttached(socket));
     }
 
-    pub(in crate::app) fn socket_send_binary(
-        self,
-        message: newvolim_protocol::FrameSocketBinaryCommand,
-    ) -> Result<(), String> {
-        let bytes = api::encode_websocket_binary::<newvolim_api_contracts::endpoints::FrameSocket>(
-            &message,
-        )?;
-        let Some(socket) = self.resources.render().socket() else {
-            return Ok(());
-        };
-        let mut inner = socket.borrow_mut();
-        if inner.open {
-            if let Err(error) = inner.ws.send_with_u8_array(&bytes) {
-                return Err(format!("frame socket binary send: {error:?}"));
-            }
-        } else {
-            inner.queued_binary.push(bytes);
-        }
-        Ok(())
-    }
-
-    pub(in crate::app) fn next_request_id(self) -> u64 {
-        self.resources.render().allocate_request_id()
-    }
-
-    /// The volume frame for the current camera: from the server over the socket, or rendered
-    /// here from the server's scene packet.
-    pub(in crate::app) fn frame_presentation_key(self) -> VolumePresentationKey {
-        let scene = self.current_scientific_scene();
-        let identity = self.resources.workspace().identity.get_untracked();
-        VolumePresentationKey {
-            dataset: self.dataset.get_untracked(),
-            source_revision: self.resources.workspace().source_revision.get_untracked(),
-            workspace_token: identity.as_ref().map_or(0, |identity| identity.token),
-            orientation: scene.camera.orientation.map(f32::to_bits),
-            focus: scene.camera.focus_xyz.map(f64::to_bits),
-            zoom: scene.camera.zoom.to_bits(),
-            projection: match scene.camera.projection {
-                newvolim_protocol::MovieProjection::Orthographic => 0,
-                newvolim_protocol::MovieProjection::Perspective => 1,
-            },
-            timepoint: scene.timepoint,
-            depth_scale: scene.depth_scale.to_bits(),
-            tile_revision: self.resources.runtime().tile_generation().get_untracked(),
-            label_content_revision: self
-                .resources
-                .features()
-                .label_content_revision()
-                .get_untracked(),
-            label_presentation_revision: self
-                .resources
-                .features()
-                .label_presentation_revision()
-                .get_untracked(),
-            object_presentation_revision: self
-                .resources
-                .measurements()
-                .object_presentation_revision()
-                .get_untracked(),
-            image_volume_visible: self
-                .resources
-                .presentation()
-                .image_volume_visible()
-                .get_untracked(),
-            instance_overlay_revision: self
-                .resources
-                .placement()
-                .overlay_revision()
-                .get_untracked(),
-        }
-    }
-
     /// Latency learned for one renderer/scene class must not make an unrelated class inherit its
     /// resolution. In particular, an isosurface and a translucent multi-channel volume have very
     /// different ray costs even when they share the same dataset and camera.
@@ -493,25 +421,12 @@ impl Session {
                 opacity: channel.opacity.to_bits(),
             })
             .collect::<Vec<_>>();
-        VolumeProfileKey {
-            dataset: self.dataset.get_untracked(),
-            browser: self.resources.presentation().renderer().get_untracked() == Renderer::Browser,
-            image_volume_visible: self
-                .resources
-                .presentation()
-                .image_volume_visible()
-                .get_untracked(),
-            depth_scale: self
-                .resources
-                .runtime()
-                .depth_scale()
-                .get_untracked()
-                .to_bits(),
+        self.render_lifecycle.interaction_profile_key(
             channels,
-            selected_labels: self.selected_label_overlay_requests().len(),
-            object_overlays: self.object_overlay_requests().len(),
-            instance_overlays: self.instance_overlay_requests().len(),
-        }
+            self.selected_label_overlay_requests().len(),
+            self.object_overlay_requests().len(),
+            self.instance_overlay_requests().len(),
+        )
     }
 
     /// The 3D object overlays: every visible object layer over the whole dataset extent (the
@@ -719,9 +634,11 @@ impl Session {
             .workspace()
             .voxel_shape
             .get_untracked()
-            .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
+            .map(|shape| normalized_focus_xyz(self.render_lifecycle.effective_focus(), shape));
         let origin = self.origin.get_untracked();
-        let presentation_key = self.frame_presentation_key();
+        let presentation_key = self
+            .render_lifecycle
+            .presentation_key(self.current_scientific_scene());
         let lifecycle_token = render.request_volume(presentation_key.clone(), "webgpu");
         render.apply(crate::app::RenderCommand::BrowserRequestStarted(
             lifecycle_token,
@@ -1239,7 +1156,10 @@ impl Session {
                     .rgba;
             }
         }
-        if self.frame_presentation_key() != expected_key
+        if self
+            .render_lifecycle
+            .presentation_key(self.current_scientific_scene())
+            != expected_key
             || !self
                 .resources
                 .render()
@@ -1345,7 +1265,10 @@ impl Session {
                 let decoded_ms = js_sys::Date::now();
                 if !self.workspace_requests.accepts(&identity)
                     || render.volume_decode_generation() != generation
-                    || self.frame_presentation_key() != frame.presentation_key
+                    || self
+                        .render_lifecycle
+                        .presentation_key(self.current_scientific_scene())
+                        != frame.presentation_key
                     || request_start.as_ref().is_some_and(|start| {
                         start.owner_token.cancelled()
                             || !render
@@ -1581,7 +1504,9 @@ impl Session {
                     .apply(crate::app::RenderCommand::RequestTrackingFinished);
             }
         }
-        let presentation_key = self.frame_presentation_key();
+        let presentation_key = self
+            .render_lifecycle
+            .presentation_key(self.current_scientific_scene());
         if request_start
             .as_ref()
             .is_none_or(|start| start.presentation_key != presentation_key)
@@ -1812,19 +1737,6 @@ impl Session {
         );
     }
 
-    pub(in crate::app) fn effective_volume_focus(self) -> [f64; 3] {
-        if self
-            .resources
-            .presentation()
-            .volume_center_locked()
-            .get_untracked()
-        {
-            self.resources.workspace().focus.get_untracked()
-        } else {
-            self.resources.presentation().volume_focus().get_untracked()
-        }
-    }
-
     pub(in crate::app) fn copy_view_position(self, plane: Option<Plane>) {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
@@ -1844,7 +1756,7 @@ impl Session {
         } else {
             let camera = self.resources.presentation().camera().get_untracked();
             ClipboardViewPosition::ThreeD {
-                focus: self.effective_volume_focus(),
+                focus: self.render_lifecycle.effective_focus(),
                 zoom: camera.zoom,
                 orientation: camera.orientation,
                 roll_degrees: camera.roll_degrees,

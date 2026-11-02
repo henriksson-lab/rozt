@@ -54,7 +54,7 @@ impl Session {
     pub(in crate::app) fn editor_style(self, landmarks: bool) -> AnnotationViewStyle {
         let index = Self::editor_index(landmarks);
         if self.resources.annotations().editor_active.get() == index {
-            self.current_annotation_style()
+            self.annotations.current_style()
         } else {
             self.editor_target(landmarks)
                 .layer
@@ -76,7 +76,7 @@ impl Session {
         };
         let mut styles = self.resources.annotations().styles();
         if let Some(id) = target.layer {
-            styles.insert(id, self.current_annotation_style());
+            styles.insert(id, self.annotations.current_style());
         }
         self.resources.annotations().change_editor_memory(
             index,
@@ -134,7 +134,7 @@ impl Session {
             .layer
             .filter(|id| layers.iter().any(|l| l.id == *id && l.kind == kind))
             .or_else(|| layers.iter().find(|l| l.kind == kind).map(|l| l.id));
-        self.select_annotation_layer(layer);
+        self.annotations.select_layer(layer);
         self.resources
             .annotations()
             .dispatch(AnnotationCommand::SelectObject(target.selected));

@@ -616,7 +616,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         session.resources.workspace().crosshair.get_untracked()[cut_axis] as i32;
                     let timepoint = session.resources.workspace().timepoint.get_untracked() as i32;
                     let visible = session
-                        .active_annotations()
+                        .annotations
+                        .active()
                         .into_iter()
                         .filter(|item| item.at_orthogonal_plane(plane, cut, timepoint))
                         .collect::<Vec<_>>();
@@ -666,7 +667,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             ) {
                                 let mut edited = item;
                                 if edited.geometry.insert_vertex(path, edge, at) {
-                                    session.remember_annotations();
+                                    session.annotations.remember();
                                     session.update_annotation(edited);
                                 }
                             }
@@ -674,12 +675,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             if let AnnotationHandle::Vertex(path, vertex) = handle {
                                 let mut edited = item;
                                 if edited.geometry.remove_vertex(path, vertex) {
-                                    session.remember_annotations();
+                                    session.annotations.remember();
                                     session.update_annotation(edited);
                                 }
                             }
                         } else {
-                            session.remember_annotations();
+                            session.annotations.remember();
                             annotation_drag.set_value(Some(AnnotationDrag {
                                 original: item,
                                 start: at,
@@ -925,7 +926,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         }
                         AnnotationTool::LandmarkSelect => {
                             if let Some(layer) = pending.annotation_layer {
-                                session.select_annotation_layer(Some(layer));
+                                session.annotations.select_layer(Some(layer));
                             }
                             session
                                 .resources
@@ -1500,7 +1501,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 let selected = session.resources.annotations().selected.get();
                 let layers = session.resources.annotations().layers.get();
                 let active_id = session.resources.annotations().layer.get();
-                let current_style = session.current_annotation_style();
+                let current_style = session.annotations.current_style();
                 let saved_styles = session.resources.annotations().styles();
                 let visible = layers.into_iter().filter(|layer| layer.visible).flat_map(|layer| {
                     let active = Some(layer.id) == active_id;

@@ -49,7 +49,7 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
           </select>
         </crate::app::ribbon::RibbonGroup>
         <crate::app::ribbon::RibbonGroup label="Layer">
-          <select aria-label="Tracing annotation layer" title="Ordinary annotation layer receiving the applied graph" on:change=move|e|s.select_annotation_layer(event_target_value(&e).parse::<u64>().ok())>
+          <select aria-label="Tracing annotation layer" title="Ordinary annotation layer receiving the applied graph" on:change=move|e|s.annotations.select_layer(event_target_value(&e).parse::<u64>().ok())>
             <option value="">"Select layer…"</option>
             {move||s.resources.annotations().layers.get().into_iter().filter(|l|l.kind==AnnotationLayerKind::Annotation).map(|l|{let id=l.id;view!{<option value=id.to_string() prop:selected=move||s.resources.annotations().layer.get()==Some(id)>{l.name}</option>}}).collect_view()}
           </select>

@@ -62,7 +62,8 @@ pub(in crate::app) fn PlacementControls(layer: LayerChannelSummary) -> impl Into
         let pivot = if pivot_landmark.get_untracked() {
             let id = session.resources.annotations().selected.get_untracked();
             let Some(point) = session
-                .active_annotations()
+                .annotations
+                .active()
                 .into_iter()
                 .find(|a| Some(a.id) == id)
                 .and_then(|a| match a.semantic {

@@ -255,7 +255,7 @@ fn LandmarksTab() -> impl IntoView {
         <RibbonGroup label="Layer">
             <select aria-label="Active landmark layer" on:change=move |ev| {
                 session.activate_annotation_editor(true);
-                session.select_annotation_layer(event_target_value(&ev).parse().ok());
+                session.annotations.select_layer(event_target_value(&ev).parse().ok());
                 session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect));
             }>
                 <option value="" prop:selected=move || !has_layer()>"Select layer…"</option>

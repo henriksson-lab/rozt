@@ -103,7 +103,7 @@ pub(in crate::app) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView
                 on:click=move |e: web_sys::MouseEvent| {
                     e.stop_propagation();
                     if session.activate_annotation_editor(!is_graph) && session.switch_annotation_image(instance.clone()) {
-                        session.select_annotation_layer(Some(layer));
+                        session.annotations.select_layer(Some(layer));
                         session.resources.annotations().dispatch(AnnotationCommand::SelectObject(Some(id)));
                         session.resources.annotations().dispatch(AnnotationCommand::SelectTool(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect }));
                     }

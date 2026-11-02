@@ -226,6 +226,9 @@ impl Session {
         let workspace_requests =
             super::requests::WorkspaceRequestController::new(origin, dataset, requests, resources);
         let gates = super::gating::GateController::new(workspace_requests, resources);
+        let render_lifecycle =
+            super::render_lifecycle::RenderLifecycleController::new(dataset, resources);
+        let annotations = super::annotation_controller::AnnotationController::new(resources);
         let plate = PlateDomainStore::new();
         let status = RwSignal::new("Not connected".into());
         let error = RwSignal::new(None);
@@ -252,6 +255,8 @@ impl Session {
             requests,
             workspace_requests,
             gates,
+            render_lifecycle,
+            annotations,
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),

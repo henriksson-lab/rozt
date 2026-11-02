@@ -390,7 +390,9 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
             return;
         }
         request_animation_frame(move || {
-            let wanted = session.frame_presentation_key();
+            let wanted = session
+                .render_lifecycle
+                .presentation_key(session.current_scientific_scene());
             if session
                 .resources
                 .render()

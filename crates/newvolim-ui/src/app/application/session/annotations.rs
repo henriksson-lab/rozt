@@ -115,7 +115,7 @@ impl Session {
                         .any(|layer| layer.visible && !layer.annotations.is_empty());
                     let active = annotations.layer.get_untracked();
                     if let Some(id) = active {
-                        let current = self.current_annotation_style();
+                        let current = self.annotations.current_style();
                         annotations.change_style(id, current);
                     }
                     let color_keys = layers
@@ -135,7 +135,7 @@ impl Session {
                             },
                         );
                     }
-                    self.select_annotation_layer_store(
+                    self.annotations.select_store(
                         annotations,
                         active
                             .filter(|id| {
@@ -276,100 +276,21 @@ impl Session {
         colors
     }
 
-    pub(in crate::app) fn active_annotations(self) -> Vec<Annotation> {
-        let id = self.resources.annotations().layer.get_untracked();
-        self.resources
-            .annotations()
-            .layers
-            .get_untracked()
-            .into_iter()
-            .find(|layer| Some(layer.id) == id)
-            .map(|layer| layer.annotations)
-            .unwrap_or_default()
-    }
-
-    pub(in crate::app) fn current_annotation_style(self) -> AnnotationViewStyle {
-        self.current_annotation_style_for(self.resources.annotations())
-    }
-
-    fn current_annotation_style_for(
-        self,
-        annotations: AnnotationDomainStore,
-    ) -> AnnotationViewStyle {
-        AnnotationViewStyle {
-            class: annotations.class.get(),
-            class_color: annotations.class_color.get(),
-            object_type: annotations.object_type.get(),
-            stroke_width: annotations.stroke_width.get(),
-            dense_region: annotations.dense_region.get(),
-            filter: annotations.filter.get(),
-            world_radius: annotations.world_radius.get(),
-            radius: annotations.radius.get(),
-            class_radii: annotations.class_radii.get(),
-            filled: annotations.filled.get(),
-            color_by_class: annotations.color_by_class.get(),
-            opacity: annotations.opacity.get(),
-            point_size: annotations.point_size.get(),
-            slab: annotations.slab.get(),
-        }
-    }
-
-    pub(in crate::app) fn select_annotation_layer(self, next: Option<u64>) {
-        self.select_annotation_layer_store(self.resources.annotations(), next);
-    }
-
-    fn select_annotation_layer_store(self, annotations: AnnotationDomainStore, next: Option<u64>) {
-        let previous = annotations.layer.get_untracked();
-        if previous == next {
-            return;
-        }
-        if let Some(id) = previous {
-            let style = self.current_annotation_style_for(annotations);
-            annotations.change_style(id, style);
-        }
-        let style = next
-            .and_then(|id| annotations.styles().get(&id).cloned())
-            .unwrap_or_default();
-        annotations.select_class(style.class);
-        annotations.change_class_color(style.class_color);
-        annotations.select_object_type(style.object_type);
-        annotations.change_stroke_width(style.stroke_width);
-        annotations.change_dense_region(style.dense_region);
-        annotations.change_filter(style.filter);
-        annotations.change_world_radius_mode(style.world_radius);
-        annotations.change_radius(style.radius);
-        annotations.restore_class_radii(style.class_radii);
-        annotations.change_fill(style.filled);
-        annotations.change_color_by_class(style.color_by_class);
-        annotations.change_opacity(style.opacity);
-        annotations.change_point_size(style.point_size);
-        annotations.change_slab(style.slab);
-        annotations.select_layer(next);
-        annotations.dispatch(AnnotationCommand::SelectObject(None));
-    }
-
     pub(in crate::app) fn edit_selected_annotation(self, edit: impl FnOnce(&mut Annotation)) {
         let Some(id) = self.resources.annotations().selected.get_untracked() else {
             return;
         };
         let Some(mut annotation) = self
-            .active_annotations()
+            .annotations
+            .active()
             .into_iter()
             .find(|item| item.id == id)
         else {
             return;
         };
         edit(&mut annotation);
-        self.remember_annotations();
+        self.annotations.remember();
         self.update_annotation(annotation);
-    }
-
-    pub(in crate::app) fn remember_annotations(self) {
-        let Some(layer) = self.resources.annotations().layer.get_untracked() else {
-            return;
-        };
-        let rows = self.active_annotations();
-        self.resources.annotations().remember_undo(layer, rows);
     }
 
     pub(in crate::app) fn undo_annotations(self) {
@@ -408,7 +329,7 @@ impl Session {
                         return;
                     }
                     annotations.pop_undo();
-                    self.select_annotation_layer_store(annotations, Some(layer));
+                    self.annotations.select_store(annotations, Some(layer));
                     self.set_annotation_layer_for_store(annotations, &dataset, updated);
                     annotations.dispatch(AnnotationCommand::SelectObject(None));
                     self.clear_ui_error();
@@ -642,7 +563,7 @@ impl Session {
                             ..AnnotationViewStyle::default()
                         },
                     );
-                    self.select_annotation_layer_store(annotations, Some(layer.id));
+                    self.annotations.select_store(annotations, Some(layer.id));
                     self.set_annotation_layer_for_store(annotations, &dataset, layer);
                     self.clear_ui_error();
                 }
@@ -731,7 +652,7 @@ impl Session {
                             ..AnnotationViewStyle::default()
                         },
                     );
-                    self.select_annotation_layer_store(annotations, Some(layer.id));
+                    self.annotations.select_store(annotations, Some(layer.id));
                     self.set_annotation_layer_for_store(annotations, &dataset, layer);
                     annotations
                         .dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkPlace));
@@ -811,7 +732,8 @@ impl Session {
     pub(in crate::app) fn relocate_selected_landmark(self, plane: Plane, at: [f64; 2]) {
         let native = self.annotation_pointer_xyz(plane, at);
         let is_2d = self
-            .active_annotations()
+            .annotations
+            .active()
             .into_iter()
             .find(|a| Some(a.id) == self.resources.annotations().selected.get_untracked())
             .is_some_and(|a| {
@@ -923,7 +845,9 @@ impl Session {
 
     pub(in crate::app) fn request_landmark_surface_pick(self, pixel: [u32; 2], extent: [u32; 2]) {
         let owner_instance = self.resources.annotations().instance.get_untracked();
-        let pose_key = self.frame_presentation_key();
+        let pose_key = self
+            .render_lifecycle
+            .presentation_key(self.current_scientific_scene());
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
@@ -1000,7 +924,10 @@ impl Session {
                 .get_untracked()
                 .orientation,
             zoom: self.resources.presentation().camera().get_untracked().zoom,
-            focus_xyz: Some(normalized_focus_xyz(self.effective_volume_focus(), shape)),
+            focus_xyz: Some(normalized_focus_xyz(
+                self.render_lifecycle.effective_focus(),
+                shape,
+            )),
             targets,
         };
         let origin = self.origin.get_untracked();
@@ -1030,7 +957,10 @@ impl Session {
             annotations.change_landmark_pick_state(false);
             if annotations.instance.get_untracked() != owner_instance
                 || self.dataset.get_untracked().as_ref() != Some(&dataset)
-                || self.frame_presentation_key() != pose_key
+                || self
+                    .render_lifecycle
+                    .presentation_key(self.current_scientific_scene())
+                    != pose_key
             {
                 return;
             }
@@ -1108,7 +1038,7 @@ impl Session {
                         return;
                     }
                     annotations.remove_layer(id);
-                    self.select_annotation_layer_store(
+                    self.annotations.select_store(
                         annotations,
                         annotations
                             .layers
@@ -1174,7 +1104,7 @@ impl Session {
                         if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                             return;
                         }
-                        self.select_annotation_layer_store(annotations, Some(layer.id));
+                        self.annotations.select_store(annotations, Some(layer.id));
                         self.set_annotation_layer_for_store(annotations, &dataset, layer);
                         let queued = annotations.queued();
                         annotations.restore_queued_annotations(Vec::new());
@@ -1190,7 +1120,7 @@ impl Session {
             });
             return;
         };
-        self.remember_annotations();
+        self.annotations.remember();
         let Some(write_lock) = self.resources.annotation_write_lock(layer_id) else {
             return;
         };
@@ -1302,7 +1232,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        self.remember_annotations();
+        self.annotations.remember();
         let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
@@ -1508,7 +1438,7 @@ impl Session {
                         return;
                     }
                     self.refresh_peer_annotations();
-                    self.select_annotation_layer_store(annotations, Some(layer.id));
+                    self.annotations.select_store(annotations, Some(layer.id));
                     self.set_annotation_layer_for_store(annotations, &dataset, layer);
                     debug_assert_eq!(annotations.identity().workspace, request_identity.workspace);
                     self.clear_ui_error();
@@ -1530,7 +1460,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        self.remember_annotations();
+        self.annotations.remember();
         let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
@@ -1576,7 +1506,7 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        self.remember_annotations();
+        self.annotations.remember();
         let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };

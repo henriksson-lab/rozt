@@ -742,7 +742,7 @@ fn LandmarkControls() -> impl IntoView {
             <AnnotationSourceControl landmarks=true/>
             <div class="row">
                 <select aria-label="Active landmark layer" on:change=move |ev| {
-                    session.select_annotation_layer(event_target_value(&ev).parse().ok());
+                    session.annotations.select_layer(event_target_value(&ev).parse().ok());
                     session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect));
                 }>
                     <option value="">"Select landmark layer…"</option>
@@ -884,7 +884,7 @@ fn AnnotationControls() -> impl IntoView {
         <Show when=move || session.editor_layers(false).iter().any(|layer| layer.kind == AnnotationLayerKind::Annotation)>
             <div class="row">
                 <select aria-label="Active annotation layer" on:change=move |ev| {
-                    session.select_annotation_layer(event_target_value(&ev).parse().ok());
+                    session.annotations.select_layer(event_target_value(&ev).parse().ok());
                 }>
                     {move || session.editor_layers(false).into_iter().filter(|layer| layer.kind == AnnotationLayerKind::Annotation).map(|layer| view! {
                         <option value=layer.id.to_string() prop:selected=move || session.editor_target(false).layer == Some(layer.id)>{layer.name}</option>
