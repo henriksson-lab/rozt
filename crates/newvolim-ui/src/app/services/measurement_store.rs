@@ -139,37 +139,166 @@ impl ObjectLayerStore {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::app) struct MeasurementDomainStore {
+struct FeatureEffectQueue {
+    pending: StoredValue<FeatureEffects>,
+    scheduled: StoredValue<bool>,
+}
+
+impl FeatureEffectQueue {
+    fn new() -> Self {
+        Self {
+            pending: StoredValue::new(FeatureEffects::default()),
+            scheduled: StoredValue::new(false),
+        }
+    }
+
+    fn enqueue(self, effects: FeatureEffects) -> bool {
+        self.pending
+            .update_value(|pending| *pending = pending.merge(effects));
+        if self.scheduled.get_value() {
+            false
+        } else {
+            self.scheduled.set_value(true);
+            true
+        }
+    }
+
+    fn take(self) -> FeatureEffects {
+        self.scheduled.set_value(false);
+        let effects = self.pending.get_value();
+        self.pending.set_value(FeatureEffects::default());
+        effects
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MeasurementTables {
     object_layers: ObjectLayerStore,
     measurement_tables: MeasurementTableStore,
-    object_drawn_counts: RwSignal<[HashMap<String, usize>; 3]>,
-    gate_editor: RwSignal<Option<GateEditorState>>,
-    gate_polygon_draft: RwSignal<Vec<[f64; 2]>>,
-    object_context_menu: RwSignal<Option<ObjectContextMenu>>,
-    proofread: RwSignal<ProofreadState>,
+}
+
+impl MeasurementTables {
+    fn new() -> Self {
+        Self {
+            object_layers: ObjectLayerStore::new(),
+            measurement_tables: MeasurementTableStore::new(),
+        }
+    }
+
+    fn reconcile(self, layers: Vec<ObjectUiState>, tables: Vec<MeasurementUiState>) {
+        self.object_layers.reconcile_discovery(layers);
+        self.measurement_tables.reconcile_discovery(tables);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LineProfileState {
+    profile: RwSignal<Option<LineProfileView>>,
+    normalize: RwSignal<bool>,
+    generation: StoredValue<u64>,
+}
+
+impl LineProfileState {
+    fn new() -> Self {
+        Self {
+            profile: RwSignal::new(None),
+            normalize: RwSignal::new(false),
+            generation: StoredValue::new(0),
+        }
+    }
+
+    fn reduce(self, transition: ProfileTransition) {
+        match transition {
+            ProfileTransition::Open(view) => self.profile.set(Some(view)),
+            ProfileTransition::Close => self.profile.set(None),
+            ProfileTransition::RequestStarted { generation, view } => {
+                self.generation.set_value(generation);
+                self.profile.set(Some(view));
+            }
+            ProfileTransition::RequestFinished { generation, result } => {
+                if self.generation.get_value() == generation {
+                    self.profile.update(|profile| {
+                        if let Some(profile) = profile {
+                            profile.loading = false;
+                            match result {
+                                Ok(response) => profile.response = Some(response),
+                                Err(message) => profile.error = Some(message),
+                            }
+                        }
+                    });
+                }
+            }
+            ProfileTransition::NormalizeSet(value) => self.normalize.set(value),
+            ProfileTransition::NormalizeToggled => self.normalize.update(|value| *value = !*value),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GateRequestState {
+    editor: RwSignal<Option<GateEditorState>>,
+    polygon_draft: RwSignal<Vec<[f64; 2]>>,
+    generation: StoredValue<u64>,
+    abort: StoredValue<Option<web_sys::AbortController>>,
+}
+
+impl GateRequestState {
+    fn new() -> Self {
+        Self {
+            editor: RwSignal::new(None),
+            polygon_draft: RwSignal::new(Vec::new()),
+            generation: StoredValue::new(0),
+            abort: StoredValue::new(None),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ObjectPresentationCache {
+    drawn_counts: RwSignal<[HashMap<String, usize>; 3]>,
+    context_menu: RwSignal<Option<ObjectContextMenu>>,
     review_undo_toast: RwSignal<Option<(String, u64)>>,
-    feature_loading: RwSignal<bool>,
-    feature_generation: RwSignal<u64>,
-    /// Changes when object-table content/discovery is replaced, never for presentation edits.
-    object_content_revision: RwSignal<u64>,
-    object_presentation_revision: RwSignal<u64>,
-    pending_feature_effects: StoredValue<FeatureEffects>,
-    feature_effect_scheduled: StoredValue<bool>,
-    object_query_generations: StoredValue<HashMap<String, u64>>,
-    last_plane_object_bounds: StoredValue<PerPlane<Option<[f64; 6]>>>,
+    content_revision: RwSignal<u64>,
+    presentation_revision: RwSignal<u64>,
+    query_generations: StoredValue<HashMap<String, u64>>,
+    last_plane_bounds: StoredValue<PerPlane<Option<[f64; 6]>>>,
     last_overlay_key: StoredValue<Option<(Vec<ObjectOverlayRequest>, u64)>>,
-    object_marker_cache: StoredValue<
+    marker_cache: StoredValue<
         Option<(
             ObjectMarkerCacheKey,
             Arc<newvolim_residency::points::MarkerSet>,
         )>,
     >,
-    object_marker_stats: RwSignal<Option<(u64, u64)>>,
-    line_profile: RwSignal<Option<LineProfileView>>,
-    profile_normalize: RwSignal<bool>,
-    profile_generation: StoredValue<u64>,
-    gate_generation: StoredValue<u64>,
-    gate_abort: StoredValue<Option<web_sys::AbortController>>,
+    marker_stats: RwSignal<Option<(u64, u64)>>,
+}
+
+impl ObjectPresentationCache {
+    fn new() -> Self {
+        Self {
+            drawn_counts: RwSignal::new(std::array::from_fn(|_| HashMap::new())),
+            context_menu: RwSignal::new(None),
+            review_undo_toast: RwSignal::new(None),
+            content_revision: RwSignal::new(0),
+            presentation_revision: RwSignal::new(0),
+            query_generations: StoredValue::new(HashMap::new()),
+            last_plane_bounds: StoredValue::new(PerPlane::from_fn(|_| None)),
+            last_overlay_key: StoredValue::new(None),
+            marker_cache: StoredValue::new(None),
+            marker_stats: RwSignal::new(None),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct MeasurementDomainStore {
+    tables: MeasurementTables,
+    gates: GateRequestState,
+    presentation: ObjectPresentationCache,
+    profile: LineProfileState,
+    effects: FeatureEffectQueue,
+    proofread: RwSignal<ProofreadState>,
+    feature_loading: RwSignal<bool>,
+    feature_generation: RwSignal<u64>,
 }
 
 pub(in crate::app) enum ProofreadTransition {
@@ -316,32 +445,40 @@ macro_rules! measurement_read_accessors {
 
 impl MeasurementDomainStore {
     measurement_read_accessors!(
-        (
-            object_drawn_counts,
-            object_drawn_counts,
-            [HashMap<String, usize>; 3]
-        ),
-        (gate_editor, gate_editor, Option<GateEditorState>),
-        (gate_polygon_draft, gate_polygon_draft, Vec<[f64; 2]>),
-        (
-            object_context_menu,
-            object_context_menu,
-            Option<ObjectContextMenu>
-        ),
         (proofread, proofread, ProofreadState),
-        (review_undo_toast, review_undo_toast, Option<(String, u64)>),
         (feature_loading, feature_loading, bool),
         (feature_generation, feature_generation, u64),
-        (object_content_revision, object_content_revision, u64),
-        (
-            object_presentation_revision,
-            object_presentation_revision,
-            u64
-        ),
-        (object_marker_stats, object_marker_stats, Option<(u64, u64)>),
-        (line_profile, line_profile, Option<LineProfileView>),
-        (profile_normalize, profile_normalize, bool),
     );
+    pub(in crate::app) fn object_drawn_counts(self) -> ReadSignal<[HashMap<String, usize>; 3]> {
+        self.presentation.drawn_counts.read_only()
+    }
+    pub(in crate::app) fn gate_editor(self) -> ReadSignal<Option<GateEditorState>> {
+        self.gates.editor.read_only()
+    }
+    pub(in crate::app) fn gate_polygon_draft(self) -> ReadSignal<Vec<[f64; 2]>> {
+        self.gates.polygon_draft.read_only()
+    }
+    pub(in crate::app) fn object_context_menu(self) -> ReadSignal<Option<ObjectContextMenu>> {
+        self.presentation.context_menu.read_only()
+    }
+    pub(in crate::app) fn review_undo_toast(self) -> ReadSignal<Option<(String, u64)>> {
+        self.presentation.review_undo_toast.read_only()
+    }
+    pub(in crate::app) fn object_content_revision(self) -> ReadSignal<u64> {
+        self.presentation.content_revision.read_only()
+    }
+    pub(in crate::app) fn object_presentation_revision(self) -> ReadSignal<u64> {
+        self.presentation.presentation_revision.read_only()
+    }
+    pub(in crate::app) fn object_marker_stats(self) -> ReadSignal<Option<(u64, u64)>> {
+        self.presentation.marker_stats.read_only()
+    }
+    pub(in crate::app) fn line_profile(self) -> ReadSignal<Option<LineProfileView>> {
+        self.profile.profile.read_only()
+    }
+    pub(in crate::app) fn profile_normalize(self) -> ReadSignal<bool> {
+        self.profile.normalize.read_only()
+    }
     pub(in crate::app) fn apply(self, command: MeasurementCommand) {
         match command {
             MeasurementCommand::ObjectsDiscovered {
@@ -349,60 +486,68 @@ impl MeasurementDomainStore {
                 tables,
                 changed,
             } => {
-                self.object_layers.reconcile_discovery(layers);
-                self.measurement_tables.reconcile_discovery(tables);
+                self.tables.reconcile(layers, tables);
                 if changed {
-                    self.object_content_revision
+                    self.presentation
+                        .content_revision
                         .update(|v| *v = v.wrapping_add(1));
                 }
             }
             MeasurementCommand::ObjectDrawCountsObserved { plane, counts } => {
-                if let Some(target) = self.object_drawn_counts.write().get_mut(plane) {
+                if let Some(target) = self.presentation.drawn_counts.write().get_mut(plane) {
                     *target = counts;
                 }
             }
-            MeasurementCommand::Gate(transition) => self.reduce_gate(transition),
-            MeasurementCommand::GateDraftCleared => self.gate_polygon_draft.set(Vec::new()),
+            MeasurementCommand::Gate(transition) => {
+                self.gates.reduce(transition, self.feature_generation)
+            }
+            MeasurementCommand::GateDraftCleared => self.gates.polygon_draft.set(Vec::new()),
             MeasurementCommand::GateDraftPointAdded(point) => {
-                self.gate_polygon_draft.update(|v| v.push(point))
+                self.gates.polygon_draft.update(|v| v.push(point))
             }
             MeasurementCommand::ObjectContextOpened(value) => {
-                self.object_context_menu.set(Some(value))
+                self.presentation.context_menu.set(Some(value))
             }
-            MeasurementCommand::ObjectContextClosed => self.object_context_menu.set(None),
+            MeasurementCommand::ObjectContextClosed => self.presentation.context_menu.set(None),
             MeasurementCommand::Proofread(transition) => self.reduce_proofread(transition),
-            MeasurementCommand::ReviewUndoOffered { layer, object_id } => {
-                self.review_undo_toast.set(Some((layer, object_id)))
+            MeasurementCommand::ReviewUndoOffered { layer, object_id } => self
+                .presentation
+                .review_undo_toast
+                .set(Some((layer, object_id))),
+            MeasurementCommand::ReviewUndoDismissed => {
+                self.presentation.review_undo_toast.set(None)
             }
-            MeasurementCommand::ReviewUndoDismissed => self.review_undo_toast.set(None),
             MeasurementCommand::FeatureLoadStarted => self.feature_loading.set(true),
             MeasurementCommand::FeatureLoadFinished => self.feature_loading.set(false),
             MeasurementCommand::FeatureGenerationChanged => self
                 .feature_generation
                 .update(|value| *value = value.wrapping_add(1)),
             MeasurementCommand::ObjectContentChanged => self
-                .object_content_revision
+                .presentation
+                .content_revision
                 .update(|value| *value = value.wrapping_add(1)),
             MeasurementCommand::ObjectPresentationChanged => self
-                .object_presentation_revision
+                .presentation
+                .presentation_revision
                 .update(|value| *value = value.wrapping_add(1)),
             MeasurementCommand::ObjectMarkerStatsUpdated(value) => {
-                self.object_marker_stats.set(value)
+                self.presentation.marker_stats.set(value)
             }
-            MeasurementCommand::Profile(transition) => self.reduce_profile(transition),
+            MeasurementCommand::Profile(transition) => self.profile.reduce(transition),
             MeasurementCommand::ObjectQueryStarted { key, generation } => {
-                self.object_query_generations.update_value(|values| {
+                self.presentation.query_generations.update_value(|values| {
                     values.insert(key, generation);
                 });
             }
             MeasurementCommand::PlaneBoundsObserved { plane, bounds } => self
-                .last_plane_object_bounds
+                .presentation
+                .last_plane_bounds
                 .update_value(|v| *v.get_mut(plane) = Some(bounds)),
             MeasurementCommand::OverlayRequestChanged(value) => {
-                self.last_overlay_key.set_value(value)
+                self.presentation.last_overlay_key.set_value(value)
             }
             MeasurementCommand::ObjectMarkerCacheUpdated(value) => {
-                self.object_marker_cache.set_value(value)
+                self.presentation.marker_cache.set_value(value)
             }
         }
     }
@@ -497,25 +642,27 @@ impl MeasurementDomainStore {
             }
         });
     }
+}
 
-    fn reduce_gate(self, transition: GateTransition) {
+impl GateRequestState {
+    fn reduce(self, transition: GateTransition, feature_generation: RwSignal<u64>) {
         match transition {
-            GateTransition::Open(editor) => self.gate_editor.set(Some(editor)),
+            GateTransition::Open(editor) => self.editor.set(Some(editor)),
             GateTransition::Close => {
-                if let Some(abort) = self.gate_abort.get_value() {
+                if let Some(abort) = self.abort.get_value() {
                     abort.abort();
                 }
-                self.gate_abort.set_value(None);
-                self.gate_editor.set(None);
-                self.gate_polygon_draft.set(Vec::new());
+                self.abort.set_value(None);
+                self.editor.set(None);
+                self.polygon_draft.set(Vec::new());
             }
             GateTransition::RequestStarted { generation, abort } => {
-                if let Some(previous) = self.gate_abort.get_value() {
+                if let Some(previous) = self.abort.get_value() {
                     previous.abort();
                 }
-                self.gate_generation.set_value(generation);
-                self.gate_abort.set_value(abort);
-                self.gate_editor.update(|e| {
+                self.generation.set_value(generation);
+                self.abort.set_value(abort);
+                self.editor.update(|e| {
                     if let Some(e) = e {
                         e.loading = true;
                         e.error = None;
@@ -523,9 +670,9 @@ impl MeasurementDomainStore {
                 });
             }
             GateTransition::RequestFinished { generation, result } => {
-                if accepts_completion(self.gate_generation.get_value(), generation) {
-                    self.gate_abort.set_value(None);
-                    self.gate_editor.update(|e| {
+                if accepts_completion(self.generation.get_value(), generation) {
+                    self.abort.set_value(None);
+                    self.editor.update(|e| {
                         if let Some(e) = e {
                             e.loading = false;
                             match result {
@@ -534,19 +681,19 @@ impl MeasurementDomainStore {
                             }
                         }
                     });
-                    self.feature_generation.update(|v| *v = v.wrapping_add(1));
+                    feature_generation.update(|v| *v = v.wrapping_add(1));
                 }
             }
             GateTransition::RequestScheduled(generation) => {
-                self.gate_generation.set_value(generation);
-                self.gate_editor.update(|e| {
+                self.generation.set_value(generation);
+                self.editor.update(|e| {
                     if let Some(e) = e {
                         e.loading = true;
                         e.error = None;
                     }
                 });
             }
-            GateTransition::KindSelected(value) => self.gate_editor.update(|editor| {
+            GateTransition::KindSelected(value) => self.editor.update(|editor| {
                 if let Some(editor) = editor {
                     let x = editor.plot.x().to_owned();
                     editor.plot = match value {
@@ -559,7 +706,7 @@ impl MeasurementDomainStore {
                     };
                 }
             }),
-            GateTransition::AxisSelected { axis, column } => self.gate_editor.update(|editor| {
+            GateTransition::AxisSelected { axis, column } => self.editor.update(|editor| {
                 if let Some(editor) = editor {
                     match &mut editor.plot {
                         GatePlotSpec::Histogram { x } if axis == 0 => *x = column,
@@ -569,19 +716,19 @@ impl MeasurementDomainStore {
                     }
                 }
             }),
-            GateTransition::ColorSelected(value) => self.gate_editor.update(|editor| {
+            GateTransition::ColorSelected(value) => self.editor.update(|editor| {
                 if let Some(editor) = editor {
                     if let GatePlotSpec::Scatter { color, .. } = &mut editor.plot {
                         *color = value;
                     }
                 }
             }),
-            GateTransition::LutSelected(value) => self.gate_editor.update(|e| {
+            GateTransition::LutSelected(value) => self.editor.update(|e| {
                 if let Some(e) = e {
                     e.lut = value;
                 }
             }),
-            GateTransition::FrameAdvanced(t) => self.gate_editor.update(|e| {
+            GateTransition::FrameAdvanced(t) => self.editor.update(|e| {
                 if let Some(e) = e {
                     for clause in &mut e.gate.all {
                         if let GateClause::Frame { frame } = clause {
@@ -594,7 +741,7 @@ impl MeasurementDomainStore {
                 endpoint,
                 value,
                 additive,
-            } => self.gate_editor.update(|editor| {
+            } => self.editor.update(|editor| {
                 if let Some(editor) = editor {
                     let fallback = editor
                         .response
@@ -626,49 +773,45 @@ impl MeasurementDomainStore {
                     );
                 }
             }),
-            GateTransition::PolygonSet { vertices, additive } => {
-                self.gate_editor.update(|editor| {
-                    if let Some(editor) = editor {
-                        if let GatePlotSpec::Scatter { x, y, .. } = &editor.plot {
-                            apply_gate_command(
-                                &mut editor.gate,
-                                GateCommand::PolygonSet {
-                                    x: x.clone(),
-                                    y: y.clone(),
-                                    vertices,
-                                    additive,
-                                },
-                            );
-                        }
+            GateTransition::PolygonSet { vertices, additive } => self.editor.update(|editor| {
+                if let Some(editor) = editor {
+                    if let GatePlotSpec::Scatter { x, y, .. } = &editor.plot {
+                        apply_gate_command(
+                            &mut editor.gate,
+                            GateCommand::PolygonSet {
+                                x: x.clone(),
+                                y: y.clone(),
+                                vertices,
+                                additive,
+                            },
+                        );
                     }
-                })
-            }
-            GateTransition::ClauseRemoved(index) => self.gate_editor.update(|editor| {
+                }
+            }),
+            GateTransition::ClauseRemoved(index) => self.editor.update(|editor| {
                 if let Some(editor) = editor {
                     apply_gate_command(&mut editor.gate, GateCommand::ClauseRemoved(index));
                 }
             }),
-            GateTransition::FrameScopeSet { current, timepoint } => {
-                self.gate_editor.update(|editor| {
-                    if let Some(editor) = editor {
-                        editor
-                            .gate
-                            .all
-                            .retain(|clause| !matches!(clause, GateClause::Frame { .. }));
-                        if current {
-                            editor.gate.all.push(GateClause::Frame {
-                                frame: FrameGate { t: timepoint },
-                            });
-                        }
+            GateTransition::FrameScopeSet { current, timepoint } => self.editor.update(|editor| {
+                if let Some(editor) = editor {
+                    editor
+                        .gate
+                        .all
+                        .retain(|clause| !matches!(clause, GateClause::Frame { .. }));
+                    if current {
+                        editor.gate.all.push(GateClause::Frame {
+                            frame: FrameGate { t: timepoint },
+                        });
                     }
-                })
-            }
+                }
+            }),
             GateTransition::TrackGateAdded {
                 column,
                 stat,
                 min,
                 max,
-            } => self.gate_editor.update(|editor| {
+            } => self.editor.update(|editor| {
                 if let Some(editor) = editor {
                     editor.gate.all.push(GateClause::Track {
                         track: TrackGate {
@@ -682,47 +825,23 @@ impl MeasurementDomainStore {
             }),
         }
     }
+}
 
-    fn reduce_profile(self, transition: ProfileTransition) {
-        match transition {
-            ProfileTransition::Open(view) => self.line_profile.set(Some(view)),
-            ProfileTransition::Close => self.line_profile.set(None),
-            ProfileTransition::RequestStarted { generation, view } => {
-                self.profile_generation.set_value(generation);
-                self.line_profile.set(Some(view));
-            }
-            ProfileTransition::RequestFinished { generation, result } => {
-                if self.profile_generation.get_value() == generation {
-                    self.line_profile.update(|profile| {
-                        if let Some(profile) = profile {
-                            profile.loading = false;
-                            match result {
-                                Ok(response) => profile.response = Some(response),
-                                Err(message) => profile.error = Some(message),
-                            }
-                        }
-                    });
-                }
-            }
-            ProfileTransition::NormalizeSet(value) => self.profile_normalize.set(value),
-            ProfileTransition::NormalizeToggled => self.profile_normalize.update(|v| *v = !*v),
-        }
-    }
-
+impl MeasurementDomainStore {
     pub(in crate::app) fn object_layers(self) -> ObjectLayerStore {
-        self.object_layers
+        self.tables.object_layers
     }
     pub(in crate::app) fn measurement_tables(self) -> MeasurementTableStore {
-        self.measurement_tables
+        self.tables.measurement_tables
     }
     pub(in crate::app) fn object_query_generations(self) -> HashMap<String, u64> {
-        self.object_query_generations.get_value()
+        self.presentation.query_generations.get_value()
     }
     pub(in crate::app) fn last_plane_object_bounds(self) -> PerPlane<Option<[f64; 6]>> {
-        self.last_plane_object_bounds.get_value()
+        self.presentation.last_plane_bounds.get_value()
     }
     pub(in crate::app) fn last_overlay_key(self) -> Option<(Vec<ObjectOverlayRequest>, u64)> {
-        self.last_overlay_key.get_value()
+        self.presentation.last_overlay_key.get_value()
     }
     pub(in crate::app) fn object_marker_cache(
         self,
@@ -730,60 +849,33 @@ impl MeasurementDomainStore {
         ObjectMarkerCacheKey,
         Arc<newvolim_residency::points::MarkerSet>,
     )> {
-        self.object_marker_cache.get_value()
+        self.presentation.marker_cache.get_value()
     }
     pub(in crate::app) fn profile_generation(self) -> u64 {
-        self.profile_generation.get_value()
+        self.profile.generation.get_value()
     }
     pub(in crate::app) fn gate_generation(self) -> u64 {
-        self.gate_generation.get_value()
+        self.gates.generation.get_value()
     }
     pub fn new() -> Self {
         Self {
-            object_layers: ObjectLayerStore::new(),
-            measurement_tables: MeasurementTableStore::new(),
-            object_drawn_counts: RwSignal::new(std::array::from_fn(|_| HashMap::new())),
-            gate_editor: RwSignal::new(None),
-            gate_polygon_draft: RwSignal::new(Vec::new()),
-            object_context_menu: RwSignal::new(None),
+            tables: MeasurementTables::new(),
+            gates: GateRequestState::new(),
+            presentation: ObjectPresentationCache::new(),
+            profile: LineProfileState::new(),
+            effects: FeatureEffectQueue::new(),
             proofread: RwSignal::new(ProofreadState::default()),
-            review_undo_toast: RwSignal::new(None),
             feature_loading: RwSignal::new(false),
             feature_generation: RwSignal::new(0),
-            object_content_revision: RwSignal::new(0),
-            object_presentation_revision: RwSignal::new(0),
-            pending_feature_effects: StoredValue::new(FeatureEffects::default()),
-            feature_effect_scheduled: StoredValue::new(false),
-            object_query_generations: StoredValue::new(HashMap::new()),
-            last_plane_object_bounds: StoredValue::new(PerPlane::from_fn(|_| None)),
-            last_overlay_key: StoredValue::new(None),
-            object_marker_cache: StoredValue::new(None),
-            object_marker_stats: RwSignal::new(None),
-            line_profile: RwSignal::new(None),
-            profile_normalize: RwSignal::new(false),
-            profile_generation: StoredValue::new(0),
-            gate_generation: StoredValue::new(0),
-            gate_abort: StoredValue::new(None),
         }
     }
 
     pub fn enqueue_effects(self, effects: FeatureEffects) -> bool {
-        self.pending_feature_effects
-            .update_value(|pending| *pending = pending.merge(effects));
-        if self.feature_effect_scheduled.get_value() {
-            false
-        } else {
-            self.feature_effect_scheduled.set_value(true);
-            true
-        }
+        self.effects.enqueue(effects)
     }
 
     pub fn take_effects(self) -> FeatureEffects {
-        self.feature_effect_scheduled.set_value(false);
-        let effects = self.pending_feature_effects.get_value();
-        self.pending_feature_effects
-            .set_value(FeatureEffects::default());
-        effects
+        self.effects.take()
     }
 
     /// Reduce every object presentation command against the keyed presentation authority. The
@@ -791,7 +883,7 @@ impl MeasurementDomainStore {
     pub fn dispatch(self, command: &FeatureCommand) -> FeatureEffects {
         match command {
             FeatureCommand::ToggleMeasurementExpanded { table } => {
-                self.measurement_tables.update(|tables| {
+                self.tables.measurement_tables.update(|tables| {
                     if let Some(value) =
                         tables.iter_mut().find(|value| value.summary.name == *table)
                     {
@@ -801,12 +893,13 @@ impl MeasurementDomainStore {
                 return FeatureEffects::default();
             }
             FeatureCommand::DeleteMeasurementTable { table } => {
-                self.measurement_tables
+                self.tables
+                    .measurement_tables
                     .update(|tables| tables.retain(|value| value.summary.name != *table));
                 return FeatureEffects::BOTH;
             }
             FeatureCommand::SetMeasurementColorBy { table, value } => {
-                self.measurement_tables.update(|tables| {
+                self.tables.measurement_tables.update(|tables| {
                     if let Some(target) = tables
                         .iter_mut()
                         .find(|target| target.summary.name == *table)
@@ -819,7 +912,7 @@ impl MeasurementDomainStore {
                 return FeatureEffects::PLANE;
             }
             FeatureCommand::SetMeasurementFilter { table, value } => {
-                self.measurement_tables.update(|tables| {
+                self.tables.measurement_tables.update(|tables| {
                     if let Some(target) = tables
                         .iter_mut()
                         .find(|target| target.summary.name == *table)
@@ -858,7 +951,8 @@ impl MeasurementDomainStore {
                 | FeatureCommand::SetObjectSelection { .. }
                 | FeatureCommand::SetObjectReview { .. }
         ) {
-            self.object_layers
+            self.tables
+                .object_layers
                 .update_runtime(layer, |_manifest, target| match command {
                     FeatureCommand::SetObjectPlaneData {
                         plane,
@@ -880,11 +974,14 @@ impl MeasurementDomainStore {
                     _ => unreachable!(),
                 });
         } else if let FeatureCommand::SetObjectIsolateSelected3d { value, .. } = command {
-            self.object_layers.update_all_presentations(|id, target| {
-                target.isolate_selected_3d = *value && id == layer
-            });
+            self.tables
+                .object_layers
+                .update_all_presentations(|id, target| {
+                    target.isolate_selected_3d = *value && id == layer
+                });
         } else {
-            self.object_layers
+            self.tables
+                .object_layers
                 .update_presentation(layer, |target| match command {
                     FeatureCommand::ToggleObjectExpanded { .. } => {
                         target.expanded = !target.expanded
@@ -924,7 +1021,8 @@ impl MeasurementDomainStore {
                 command,
                 FeatureCommand::SetObjectVisible { value: false, .. }
             ) {
-                self.object_layers
+                self.tables
+                    .object_layers
                     .update_runtime(layer, |_manifest, target| {
                         target.plane_points = PerPlane::from_fn(|_| Vec::new());
                         target.plane_totals = PerPlane::from_fn(|_| 0);
@@ -955,7 +1053,10 @@ mod tests {
         assert!(!source.contains(concat!("EditLine", "Profile")));
         assert!(!source.contains(concat!("EditObjectQuery", "Generations")));
         assert!(source.contains("fn reduce_proofread"));
-        assert!(source.contains("fn reduce_gate"));
-        assert!(source.contains("fn reduce_profile"));
+        assert!(source.contains("impl GateRequestState"));
+        assert!(source.contains("impl LineProfileState"));
+        assert!(source.contains("struct FeatureEffectQueue"));
+        assert!(source.contains("struct MeasurementTables"));
+        assert!(source.contains("struct ObjectPresentationCache"));
     }
 }
