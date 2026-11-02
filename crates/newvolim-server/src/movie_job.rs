@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     dataset_identity, features::store::FeatureStore, render::frame::model::PreparedScientificScene,
-    scientific_session_registry,
+    session_store::ScientificSessionProvider,
 };
 
 pub struct MovieJobContext<'a> {
@@ -36,6 +36,7 @@ pub struct MovieJobContext<'a> {
     pub feature_root: &'a Path,
     pub additional_input_roots: &'a [PathBuf],
     pub annotations: &'a [crate::annotation_store::layer::AnnotationLayer],
+    pub scientific_sessions: &'a ScientificSessionProvider,
     pub cancel: Arc<AtomicBool>,
     pub progress: &'a dyn Fn(&str, u64, u64, &str) -> Result<(), String>,
 }
@@ -55,7 +56,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
         .find(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
         .and_then(|layer| layer.source_dataset.as_deref())
         .ok_or("movie primary image has no configured dataset identity")?;
-    let sessions = scientific_session_registry::get_or_default();
+    let sessions = context.scientific_sessions;
     let current_revision = sessions.revision_for(primary_dataset, context.input_root)?;
     if current_revision != project.dataset_revision {
         return Err("dataset metadata revision changed after this movie was captured".into());
@@ -141,7 +142,9 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
     let shape = summary
         .voxel_shape_xyz
         .ok_or("movie input has no spatial voxel shape")?;
-    let feature_store = crate::features::store::FeatureStore::default();
+    let feature_store = crate::features::store::FeatureStore::with_revision_reader(
+        context.scientific_sessions.revisions(),
+    );
     validate_overlay_revisions(&project, &context, &feature_store)?;
     let spacing = session
         .portable_level_spacings()

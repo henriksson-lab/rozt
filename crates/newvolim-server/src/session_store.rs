@@ -27,6 +27,61 @@ pub(super) struct SessionStore {
     pub(super) physical_objects: physical_object_store::PhysicalObjectStore,
 }
 
+/// Read-only scientific publication identity used by feature discovery and offline jobs.
+///
+/// Keeping the session/cache owner private behind this projection prevents consumers that only
+/// need revision validation from opening sessions, mutating publication versions, or sharing a
+/// hidden process-global fallback.
+#[derive(Clone)]
+pub(super) struct DatasetRevisionReader {
+    sessions: SessionStore,
+}
+
+impl DatasetRevisionReader {
+    pub(super) fn new(sessions: SessionStore) -> Self {
+        Self { sessions }
+    }
+
+    pub(super) fn revision_for(&self, dataset: &str, root: &Path) -> Result<String, String> {
+        self.sessions.revision_for(dataset, root)
+    }
+}
+
+/// Read-only scientific session acquisition used by offline render jobs.
+///
+/// This projection exposes immutable source authority and portable read sessions without granting
+/// publication mutation, eviction, cache configuration, or direct version-store access.
+#[derive(Clone)]
+pub(super) struct ScientificSessionProvider {
+    sessions: SessionStore,
+}
+
+impl ScientificSessionProvider {
+    pub(super) fn new(sessions: SessionStore) -> Self {
+        Self { sessions }
+    }
+
+    pub(super) fn revisions(&self) -> DatasetRevisionReader {
+        DatasetRevisionReader::new(self.sessions.clone())
+    }
+
+    pub(super) fn revision_for(&self, dataset: &str, root: &Path) -> Result<String, String> {
+        self.sessions.revision_for(dataset, root)
+    }
+
+    pub(super) fn source_authority(
+        &self,
+        dataset: &str,
+        root: &Path,
+    ) -> Result<(newvolim_protocol::PinnedDatasetVersion, String), String> {
+        self.sessions.source_authority(dataset, root)
+    }
+
+    pub(super) fn session_for(&self, dataset: &str, root: &Path) -> Result<LocalSession, String> {
+        self.sessions.session_for(dataset, root)
+    }
+}
+
 impl Clone for SessionStore {
     fn clone(&self) -> Self {
         Self {

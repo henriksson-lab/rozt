@@ -12,6 +12,7 @@ use crate::jobs::{
         ModelJobConfig,
     },
 };
+use crate::session_store::ScientificSessionProvider;
 use newvolim_protocol::{JobArtifact, JobDefinitionSummary, JobResources};
 use std::{
     collections::HashMap,
@@ -45,6 +46,7 @@ pub(in crate::jobs) struct JobExecutionResources {
     pub(in crate::jobs) local_slots: Arc<Semaphore>,
     pub(in crate::jobs) local_memory: Arc<Semaphore>,
     pub(in crate::jobs) local_gpus: Arc<Semaphore>,
+    pub(in crate::jobs) scientific_sessions: Arc<OnceLock<ScientificSessionProvider>>,
 }
 
 #[derive(Clone)]

@@ -37,7 +37,6 @@ mod sam;
 mod sam_mask_store;
 mod sam_worker;
 mod scene_projection;
-mod scientific_session_registry;
 mod server_services;
 mod session_store;
 mod upload_store;

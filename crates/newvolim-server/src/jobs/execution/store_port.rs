@@ -52,6 +52,16 @@ impl ExecutionPort for JobStore {
         ExecutionDefinitionAuthority::new(self.definitions.registry)
     }
 
+    fn scientific_sessions(
+        &self,
+    ) -> Result<crate::session_store::ScientificSessionProvider, String> {
+        self.execution
+            .scientific_sessions
+            .get()
+            .cloned()
+            .ok_or_else(|| "job scientific session provider is not configured".to_owned())
+    }
+
     fn job(&self, id: &str) -> Result<ExecutionJob, String> {
         self.repository
             .lock()?

@@ -4,7 +4,6 @@ use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::scan::mark_catalog_scan_failed;
 use crate::clock::unix_now_ms;
 use crate::http::contract::ContractRouterExt;
-use crate::scientific_session_registry;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{self, owner::AnnotationStore},
@@ -594,13 +593,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .map(|root| root.join("physical-objects")),
         );
-    scientific_session_registry::install(sessions.clone())?;
+    let scientific_sessions =
+        crate::session_store::ScientificSessionProvider::new(sessions.clone());
+    jobs.install_scientific_sessions(scientific_sessions.clone())?;
     if !sessions.prewarm_portable_renderer() {
         eprintln!("portable WGPU renderer unavailable; CPU fallback remains enabled");
     }
     let catalog_scan = CatalogScanCoordinator::default();
     catalog_scan.initialize(catalog_revision, datasets.len());
     let catalog_identity = CatalogIdentityIndex::build(&datasets, &overlays)?;
+    let features =
+        FeatureStore::with_state_root_and_sessions(state_root, scientific_sessions.revisions());
     let state = AppState {
         catalog: Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
             identity: catalog_identity,
@@ -618,7 +621,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         next_session_id: Arc::new(AtomicU64::new(1)),
         annotations: AnnotationStore::with_session_authority(sessions.clone()),
         sessions,
-        features: FeatureStore::with_state_root(state_root),
+        features,
         jobs,
         uploads,
         auth,

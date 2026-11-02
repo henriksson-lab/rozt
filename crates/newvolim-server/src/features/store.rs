@@ -1,5 +1,6 @@
 use super::review::ReviewFeatures;
 use super::trash::SegmentationTrash;
+use crate::session_store::{DatasetRevisionReader, SessionStore};
 use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Clone)]
@@ -10,11 +11,15 @@ pub(crate) struct FeatureStore {
     queries: ObjectQueryStore,
     review_service: ReviewFeatures,
     trash: SegmentationTrash,
+    revisions: DatasetRevisionReader,
 }
 
 impl Default for FeatureStore {
     fn default() -> Self {
-        Self::compose(FeatureCatalog::default())
+        Self::compose(
+            FeatureCatalog::default(),
+            DatasetRevisionReader::new(SessionStore::default()),
+        )
     }
 }
 
@@ -46,7 +51,7 @@ mod overlays;
 use overlays::OverlayFeatures;
 
 impl FeatureStore {
-    fn compose(catalog: FeatureCatalog) -> Self {
+    fn compose(catalog: FeatureCatalog, revisions: DatasetRevisionReader) -> Self {
         let queries = ObjectQueryStore::with_marker_capacity(8);
         let review_gates = review_gate_store::ReviewGateStore::default();
         let reviews = ReviewFeatures::new(catalog.clone(), review_gates);
@@ -57,6 +62,7 @@ impl FeatureStore {
             labels: LabelFeatureStore::default(),
             tracking: TrackingFeatureStore::default(),
             queries,
+            revisions,
         }
     }
 
@@ -88,7 +94,11 @@ impl FeatureStore {
     }
 
     pub(crate) fn manifests(&self) -> FeatureManifestReader {
-        FeatureManifestReader::new(self.catalog.clone(), self.identity_segment_maps())
+        FeatureManifestReader::new(
+            self.catalog.clone(),
+            self.identity_segment_maps(),
+            self.revisions.clone(),
+        )
     }
 
     pub(crate) fn overlays(&self) -> OverlayFeatures {
@@ -168,7 +178,22 @@ impl FeatureStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn with_state_root(state_root: Option<PathBuf>) -> Self {
-        Self::compose(FeatureCatalog::with_state_root(state_root))
+        Self::compose(
+            FeatureCatalog::with_state_root(state_root),
+            DatasetRevisionReader::new(SessionStore::default()),
+        )
+    }
+
+    pub(crate) fn with_revision_reader(revisions: DatasetRevisionReader) -> Self {
+        Self::compose(FeatureCatalog::default(), revisions)
+    }
+
+    pub(crate) fn with_state_root_and_sessions(
+        state_root: Option<PathBuf>,
+        revisions: DatasetRevisionReader,
+    ) -> Self {
+        Self::compose(FeatureCatalog::with_state_root(state_root), revisions)
     }
 }

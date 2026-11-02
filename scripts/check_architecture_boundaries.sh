@@ -1365,6 +1365,16 @@ if rg -n '^use[[:space:]]+super::' \
     status=1
 fi
 
+# Scientific revision/session authority is composed per server instance. A process-global fallback
+# can silently create a second unconfigured cache/version authority when a movie or feature reader
+# runs before bootstrap installs the intended store.
+if [ -e crates/newvolim-server/src/scientific_session_registry.rs ] ||
+    rg -n '\bscientific_session_registry\b|static[[:space:]]+SCIENTIFIC_SESSIONS' \
+        crates/newvolim-server/src --glob '*.rs' >/dev/null; then
+    echo 'scientific session authority must be injected per server instance, never process-global' >&2
+    status=1
+fi
+
 # Persisted annotation semantics have one exhaustive projection authority. Render backends consume
 # scene/overlay primitives and must not grow type-specific Graph/Landmark branches of their own;
 # otherwise a new annotation kind can appear in one view while silently vanishing in another.

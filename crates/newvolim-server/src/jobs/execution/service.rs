@@ -73,6 +73,9 @@ impl ExecutionDefinitionAuthority {
 pub(crate) trait ExecutionPort: Clone + Send + Sync + 'static {
     fn root(&self) -> &Path;
     fn execution_definitions(&self) -> ExecutionDefinitionAuthority;
+    fn scientific_sessions(
+        &self,
+    ) -> Result<crate::session_store::ScientificSessionProvider, String>;
     fn job(&self, id: &str) -> Result<ExecutionJob, String>;
     fn install_pinned_inputs(
         &self,
@@ -465,6 +468,7 @@ impl JobExecution {
         };
         let additional_input_roots = input.additional_input_roots.clone();
         let movie_annotations = input.movie_annotations.clone().unwrap_or_default();
+        let scientific_sessions = store.scientific_sessions()?;
         let cancel = job.cancel.clone();
         tokio::task::spawn_blocking(move || {
             let progress_store = worker_store.clone();
@@ -477,6 +481,7 @@ impl JobExecution {
                     feature_root: &feature_root,
                     additional_input_roots: &additional_input_roots,
                     annotations: &movie_annotations,
+                    scientific_sessions: &scientific_sessions,
                     cancel,
                     progress: &move |phase, completed, total, message| {
                         progress_store.update_progress(

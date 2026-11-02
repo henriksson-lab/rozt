@@ -27,7 +27,7 @@ batches.
 
 Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
 
-- [ ] Add canonical concrete property key/value/schema/provenance/subject/scope/patch/predicate
+- [x] Add canonical concrete property key/value/schema/provenance/subject/scope/patch/predicate
       contracts with validation and legacy wire fixtures.
 - [ ] Add narrow schema, subject-resolution, query and mutation ports; domains implement only the
       capabilities they support.
@@ -84,7 +84,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
 - [ ] Make each registered job definition own scientific resolution/admission through a narrow
       `JobResolutionPort` and immutable `ResolvedJobPlan`; keep pinning, leasing, publication and
       persistence generic. Remove central `SubmissionPolicy` branches as definitions migrate.
-- [ ] Remove the process-global `scientific_session_registry` and fallback `SessionStore`. Inject a
+- [x] Remove the process-global `scientific_session_registry` and fallback `SessionStore`. Inject a
       `DatasetRevisionReader`/`ScientificSessionProvider` into feature manifests and movie jobs.
 - [ ] Stop exposing raw `JobStore` through route state, control and preview contexts. Add exact
       query, projection, artifact and control services so routes cannot mutate by construction.

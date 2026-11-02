@@ -4,6 +4,7 @@ use newvolim_protocol::{FeatureManifest, LabelSummary};
 use ngff_label_map::IdentityResolver;
 
 use crate::features::{model::MeasurementTable, segmentation_summary::segmentation_summaries};
+use crate::session_store::DatasetRevisionReader;
 
 use super::{
     catalog::FeatureCatalog, labels::identity::LabelIdentityResolver,
@@ -17,20 +18,25 @@ use super::{
 pub(crate) struct FeatureManifestReader {
     catalog: FeatureCatalog,
     identity_maps: IdentitySegmentMaps,
+    revisions: DatasetRevisionReader,
 }
 
 impl FeatureManifestReader {
-    pub(super) fn new(catalog: FeatureCatalog, identity_maps: IdentitySegmentMaps) -> Self {
+    pub(super) fn new(
+        catalog: FeatureCatalog,
+        identity_maps: IdentitySegmentMaps,
+        revisions: DatasetRevisionReader,
+    ) -> Self {
         Self {
             catalog,
             identity_maps,
+            revisions,
         }
     }
 
     pub(crate) fn read(&self, root: &Path) -> Result<FeatureManifest, String> {
         let data = self.catalog.dataset(root)?;
-        let content_revision =
-            crate::scientific_session_registry::get_or_default().revision_for("", root)?;
+        let content_revision = self.revisions.revision_for("", root)?;
         let segmentations = segmentation_summaries(root, &data);
         let labels = data
             .labels

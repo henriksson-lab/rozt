@@ -21,6 +21,7 @@ use crate::jobs::repository::{
     owner::{JobRepository, RepositoryDefinitionAuthority},
     persistence::{now_ms, read_json, write_json_atomic},
 };
+use crate::session_store::ScientificSessionProvider;
 use newvolim_protocol::{
     DatasetId, JobArtifact, JobDefinitionSummary, JobOutputRootSummary, JobProjectionEvent,
     JobResources,
@@ -268,6 +269,7 @@ impl JobStore {
                 local_slots: Arc::new(Semaphore::new(local_concurrency.max(1))),
                 local_memory: Arc::new(Semaphore::new(memory_permits as usize)),
                 local_gpus: Arc::new(Semaphore::new(local_gpu_capacity as usize)),
+                scientific_sessions: Default::default(),
             },
             publication: JobPublicationResources {
                 output_roots: Arc::new(configured_output_roots),
@@ -284,6 +286,16 @@ impl JobStore {
         // compatibility request.
         let _ = store.definitions();
         Ok(store)
+    }
+
+    pub(crate) fn install_scientific_sessions(
+        &self,
+        sessions: ScientificSessionProvider,
+    ) -> Result<(), String> {
+        self.execution
+            .scientific_sessions
+            .set(sessions)
+            .map_err(|_| "job scientific session provider was initialized twice".to_owned())
     }
 
     pub fn output_roots(&self) -> Vec<JobOutputRootSummary> {
