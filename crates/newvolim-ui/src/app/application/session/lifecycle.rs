@@ -240,6 +240,11 @@ impl Session {
         let proofread = super::proofread_controller::ProofreadController::new(resources);
         let plate = PlateDomainStore::new();
         let shell = super::shell_controller::SessionShellController::new();
+        let feature_manifest = super::feature_manifest_controller::FeatureManifestController::new(
+            resources,
+            workspace_requests,
+            shell,
+        );
         let reviews = super::review_controller::ReviewController::new(
             resources,
             workspace_requests,
@@ -302,6 +307,7 @@ impl Session {
             requests,
             workspace_requests,
             gates,
+            feature_manifest,
             reviews,
             object_queries,
             label_inspection,

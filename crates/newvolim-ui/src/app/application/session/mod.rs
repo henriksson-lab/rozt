@@ -9,6 +9,7 @@ mod annotation_placement;
 mod annotations;
 mod capabilities;
 pub(in crate::app) mod catalog_controller;
+mod feature_manifest_controller;
 mod gating;
 mod instance_annotations;
 pub(in crate::app) mod instance_overlays;
@@ -132,6 +133,7 @@ pub(in crate::app) struct Session {
     requests: SessionRequestAuthority,
     pub(in crate::app) workspace_requests: WorkspaceRequestController,
     pub(in crate::app) gates: gating::GateController,
+    feature_manifest: feature_manifest_controller::FeatureManifestController,
     reviews: review_controller::ReviewController,
     object_queries: object_query_controller::ObjectQueryController,
     label_inspection: label_inspection_controller::LabelInspectionController,
