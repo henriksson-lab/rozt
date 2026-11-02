@@ -1,49 +1,13 @@
 //! Metadata editor views.
 use crate::app::application::session::metadata_controller::{MetadataCommand, MetadataController};
 use crate::app::application::session::Session;
+use crate::property_ui::{PropertyEditorRow, PropertyValueText};
 use leptos::prelude::*;
 use newvolim_protocol::{
     BulkImageMetadataPatchRequest, ImageMetadataDocument, ImageMetadataPatchOperation,
     ImageMetadataPatchStatus, ImageMetadataProperty, ReplaceImageMetadataRequest,
 };
 use std::collections::HashSet;
-
-#[derive(Clone)]
-struct MetadataDraftRow {
-    key: String,
-    kind: String,
-    value: String,
-    display_name: String,
-    unit: String,
-    description: String,
-}
-
-fn metadata_draft(key: String, property: ImageMetadataProperty) -> MetadataDraftRow {
-    MetadataDraftRow {
-        key,
-        kind: property.type_name().into(),
-        value: property.value_text(),
-        display_name: property.display_name().unwrap_or_default().into(),
-        unit: property.unit().unwrap_or_default().into(),
-        description: property.description().unwrap_or_default().into(),
-    }
-}
-
-fn metadata_property(row: &MetadataDraftRow) -> Result<ImageMetadataProperty, String> {
-    let display_name =
-        (!row.display_name.trim().is_empty()).then(|| row.display_name.trim().to_owned());
-    let unit = (!row.unit.trim().is_empty()).then(|| row.unit.trim().to_owned());
-    let description =
-        (!row.description.trim().is_empty()).then(|| row.description.trim().to_owned());
-    ImageMetadataProperty::parse(
-        &row.kind,
-        row.value.clone(),
-        display_name,
-        unit,
-        description,
-    )
-    .map_err(|message| format!("{}: {message}", row.key))
-}
 
 pub(in crate::app) fn metadata_property_text(property: &ImageMetadataProperty) -> String {
     property.value_text()
@@ -58,7 +22,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
         Callback::new(move |list| session.apply_dataset_list(list)),
     );
     let snapshot = controller.snapshot();
-    let rows = RwSignal::new(Vec::<MetadataDraftRow>::new());
+    let rows = RwSignal::new(Vec::<PropertyEditorRow>::new());
     let request_error = controller.error();
     let validation_error = RwSignal::new(None::<String>);
     let dataset = StoredValue::new(dataset);
@@ -78,7 +42,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                     .document
                     .properties
                     .into_iter()
-                    .map(|(key, property)| metadata_draft(key, property))
+                    .map(|(key, property)| PropertyEditorRow::image_metadata(key, &property))
                     .collect(),
             );
         }
@@ -98,11 +62,11 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                         <div class="metadata-heading"><b>"Key"</b><b>"Type"</b><b>"Value"</b><b>"Name"</b><b>"Unit"</b><b>"Description"</b><span></span></div>
                         {move || rows.get().into_iter().enumerate().map(|(index, row)| view! {
                             <div class="metadata-row">
-                                <input value=row.key on:input=move |event| rows.update(|rows| rows[index].key = event_target_value(&event))/>
-                                <select on:change=move |event| rows.update(|rows| rows[index].kind = event_target_value(&event))>
-                                    {(["categorical", "string", "boolean", "integer", "float"]).into_iter().map(|kind| view! { <option value=kind selected=row.kind == kind>{kind}</option> }).collect_view()}
+                                <input value=row.draft.key on:input=move |event| rows.update(|rows| rows[index].draft.key = event_target_value(&event))/>
+                                <select on:change=move |event| rows.update(|rows| if let Ok(kind) = PropertyValueText::parse_legacy_metadata_kind(&event_target_value(&event)) { rows[index].draft.value_kind = kind; })>
+                                    {(["categorical", "string", "boolean", "integer", "float"]).into_iter().map(|kind| view! { <option value=kind selected=PropertyValueText::legacy_metadata_kind(row.draft.value_kind) == kind>{kind}</option> }).collect_view()}
                                 </select>
-                                <input value=row.value on:input=move |event| rows.update(|rows| rows[index].value = event_target_value(&event))/>
+                                <input value=row.draft.value on:input=move |event| rows.update(|rows| rows[index].draft.value = event_target_value(&event))/>
                                 <input value=row.display_name on:input=move |event| rows.update(|rows| rows[index].display_name = event_target_value(&event))/>
                                 <input value=row.unit on:input=move |event| rows.update(|rows| rows[index].unit = event_target_value(&event))/>
                                 <input value=row.description on:input=move |event| rows.update(|rows| rows[index].description = event_target_value(&event))/>
@@ -111,10 +75,10 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                         }).collect_view()}
                     </div>
                     <footer>
-                        <button class="plain-button" on:click=move |_| rows.update(|rows| rows.push(MetadataDraftRow { key: String::new(), kind: "categorical".into(), value: String::new(), display_name: String::new(), unit: String::new(), description: String::new() }))>"Add property"</button>
+                        <button class="plain-button" on:click=move |_| rows.update(|rows| rows.push(PropertyEditorRow::default()))>"Add property"</button>
                         <button class="accent-button" disabled=move || snapshot.get().is_none_or(|value| !value.writable) on:click=move |_| {
                             let Some(current) = snapshot.get_untracked() else { return; };
-                            let result = rows.get_untracked().into_iter().map(|row| Ok((row.key.trim().to_owned(), metadata_property(&row)?))).collect::<Result<std::collections::BTreeMap<_, _>, String>>();
+                            let result = rows.get_untracked().into_iter().map(|row| Ok((row.draft.key.trim().to_owned(), row.to_image_metadata()?))).collect::<Result<std::collections::BTreeMap<_, _>, String>>();
                             match result {
                                 Err(message) => validation_error.set(Some(message.to_string())),
                                 Ok(properties) => {
@@ -144,14 +108,7 @@ pub(in crate::app) fn BulkMetadataEditor(
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let mode = RwSignal::new("set".to_owned());
-    let row = RwSignal::new(MetadataDraftRow {
-        key: String::new(),
-        kind: "categorical".into(),
-        value: String::new(),
-        display_name: String::new(),
-        unit: String::new(),
-        description: String::new(),
-    });
+    let row = RwSignal::new(PropertyEditorRow::default());
     let controller = MetadataController::new(
         session.identity,
         session.request_authority(),
@@ -217,17 +174,17 @@ pub(in crate::app) fn BulkMetadataEditor(
                     <header><h3>{move || format!("Edit metadata for {} images", selected.get().len())}</h3><button class="plain-button" on:click=move |_| open.set(false)>"Close"</button></header>
                     <div class="bulk-metadata-form">
                         <label>"Operation"<select prop:value=move || mode.get() on:change=move |event| mode.set(event_target_value(&event))><option value="set">"Set property"</option><option value="remove">"Remove property"</option></select></label>
-                        <label>"Key"<input prop:value=move || row.get().key on:input=move |event| row.update(|row| row.key = event_target_value(&event))/></label>
+                        <label>"Key"<input prop:value=move || row.get().draft.key on:input=move |event| row.update(|row| row.draft.key = event_target_value(&event))/></label>
                         <Show when=move || mode.get() == "set">
-                            <label>"Type"<select prop:value=move || row.get().kind on:change=move |event| row.update(|row| row.kind = event_target_value(&event))>{(["categorical", "string", "boolean", "integer", "float"]).into_iter().map(|kind| view! { <option value=kind>{kind}</option> }).collect_view()}</select></label>
-                            <label>"Value"<input prop:value=move || row.get().value on:input=move |event| row.update(|row| row.value = event_target_value(&event))/></label>
+                            <label>"Type"<select prop:value=move || PropertyValueText::legacy_metadata_kind(row.get().draft.value_kind) on:change=move |event| if let Ok(kind) = PropertyValueText::parse_legacy_metadata_kind(&event_target_value(&event)) { row.update(|row| row.draft.value_kind = kind); }>{(["categorical", "string", "boolean", "integer", "float"]).into_iter().map(|kind| view! { <option value=kind>{kind}</option> }).collect_view()}</select></label>
+                            <label>"Value"<input prop:value=move || row.get().draft.value on:input=move |event| row.update(|row| row.draft.value = event_target_value(&event))/></label>
                             <label>"Display name"<input prop:value=move || row.get().display_name on:input=move |event| row.update(|row| row.display_name = event_target_value(&event))/></label>
                             <label>"Unit"<input prop:value=move || row.get().unit on:input=move |event| row.update(|row| row.unit = event_target_value(&event))/></label>
                             <label class="bulk-description">"Description"<input prop:value=move || row.get().description on:input=move |event| row.update(|row| row.description = event_target_value(&event))/></label>
                         </Show>
                     </div>
                     <div class="hint">{move || {
-                        let key = row.get().key.trim().to_owned();
+                        let key = row.get().draft.key.trim().to_owned();
                         if key.is_empty() { return "Choose a key to inspect the selection.".to_owned(); }
                         let selection = selected.get();
                         let entries = session.identity.catalog().get().entries;
@@ -239,18 +196,18 @@ pub(in crate::app) fn BulkMetadataEditor(
                     {move || message.get().map(|message| view! { <div class="hint">{message}</div> })}
                     <footer>
                         <span class="hint">"Existing values for this key will be replaced."</span>
-                        <button class="accent-button" disabled=move || busy.get() || selected.get().is_empty() || row.get().key.trim().is_empty() on:click=move |_| {
+                        <button class="accent-button" disabled=move || busy.get() || selected.get().is_empty() || row.get().draft.key.trim().is_empty() on:click=move |_| {
                             let draft = row.get_untracked();
                             let operation = if mode.get_untracked() == "remove" {
-                                Ok(ImageMetadataPatchOperation::Remove { key: draft.key.trim().to_owned() })
+                                Ok(ImageMetadataPatchOperation::Remove { key: draft.draft.key.trim().to_owned() })
                             } else {
-                                metadata_property(&draft).map(|property| ImageMetadataPatchOperation::Set { key: draft.key.trim().to_owned(), property })
+                                draft.to_image_metadata().map(|property| ImageMetadataPatchOperation::Set { key: draft.draft.key.trim().to_owned(), property })
                             };
                             let operation = match operation { Ok(operation) => operation, Err(error) => { message.set(Some(error.to_string())); return; } };
                             let ids = selected.get_untracked().into_iter().collect::<Vec<_>>();
                             let entries = session.identity.catalog().get_untracked().entries;
                             let affected = entries.iter().filter(|entry| ids.contains(&entry.name)).filter(|entry| {
-                                let existing = entry.metadata.as_ref().and_then(|metadata| metadata.properties.get(draft.key.trim()));
+                                let existing = entry.metadata.as_ref().and_then(|metadata| metadata.properties.get(draft.draft.key.trim()));
                                 match &operation {
                                     ImageMetadataPatchOperation::Set { property, .. } => existing.is_some_and(|value| value != property),
                                     ImageMetadataPatchOperation::Remove { .. } => existing.is_some(),

@@ -17,6 +17,9 @@ use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::overlay_colors::hashed_color;
+use crate::property_ui::{
+    LineagePropertyCommands, PropertyColumnDescriptor, PropertyDraft,
+};
 use crate::transport::tracking::{link_kind_name, track_reason_name};
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use newvolim_protocol::{
@@ -179,11 +182,15 @@ fn lineage_rows(lineage: &LineageResponse) -> Vec<LineageTrack> {
 }
 
 fn property_value_text(value: &LineagePropertyValue) -> String {
-    match value {
-        LineagePropertyValue::Boolean(value) => value.to_string(),
-        LineagePropertyValue::Category(value) | LineagePropertyValue::Text(value) => value.clone(),
-        LineagePropertyValue::Number(value) => value.to_string(),
-    }
+    LineagePropertyCommands::chip(String::new(), value)
+        .map(|chip| chip.value)
+        .unwrap_or_else(|_| match value {
+            LineagePropertyValue::Boolean(value) => value.to_string(),
+            LineagePropertyValue::Category(value) | LineagePropertyValue::Text(value) => {
+                value.clone()
+            }
+            LineagePropertyValue::Number(value) => value.to_string(),
+        })
 }
 
 /// The lineage pane: the selected track's lineage as bars over time, or an overview of the
@@ -204,10 +211,9 @@ pub fn LineagePanel() -> impl IntoView {
     let annotation_error = controller.annotation_error();
     let annotation_filter = RwSignal::new("all".to_owned());
     let annotation_search = RwSignal::new(String::new());
-    let track_property_key = RwSignal::new(String::new());
-    let track_property_value = RwSignal::new(String::new());
-    let lineage_property_key = RwSignal::new(String::new());
-    let lineage_property_value = RwSignal::new(String::new());
+    let track_property = RwSignal::new(PropertyDraft::default());
+    let lineage_property = RwSignal::new(PropertyDraft::default());
+    let property_validation_error = RwSignal::new(None::<String>);
     let source = Memo::new(move |_| {
         session.identity.dataset().get().zip(
             session
@@ -379,10 +385,11 @@ pub fn LineagePanel() -> impl IntoView {
                 <details class="lineage-feature-picker"><summary>{move || format!("Features ({})", chosen_features.get().len())}</summary>
                     <div class="lineage-feature-options">{move || {
                         feature_columns.get().into_iter().map(|column| {
+                            let descriptor=PropertyColumnDescriptor::from_object_column(&column,false);
                             let name = column.name;
                             let checked_name = name.clone();
                             let disabled_name = name.clone();
-                            let label = column.feature.as_ref().map(|f|f.label.clone()).unwrap_or_else(||name.clone());
+                            let label = descriptor.label;
                             let title = column.feature.as_ref().map(|f|format!("{} · {} · {}",f.source,f.unit,f.producer)).unwrap_or_else(||name.clone());
                             view! { <label title=title><input type="checkbox" prop:checked=move ||chosen_features.get().contains(&checked_name)
                                 prop:disabled=move || {let chosen=chosen_features.get(); chosen.len()>=8 && !chosen.contains(&disabled_name)}
@@ -594,8 +601,9 @@ pub fn LineagePanel() -> impl IntoView {
                                 let track_properties=snapshot.tracks.get(&track_id).cloned().unwrap_or_default();
                                 let property_chips=track_properties.into_iter().map(|(key,value)|{
                                     let remove_key=key.clone();
-                                    view!{<span class="lineage-property-chip">{format!("{key} = {}",property_value_text(&value))}<button title="Remove branch property" disabled=move||annotation_saving.get() on:click=move |_|{
-                                        save_annotation(LineageAnnotationOperation::RemoveProperty{target:LineagePropertyTarget::Track{track_id},key:remove_key.clone()});
+                                    let label=LineagePropertyCommands::chip(key.clone(),&value).map(|chip|chip.label()).unwrap_or_else(|_|format!("{key} = {}",property_value_text(&value)));
+                                    view!{<span class="lineage-property-chip">{label}<button title="Remove branch property" disabled=move||annotation_saving.get() on:click=move |_|{
+                                        save_annotation(LineagePropertyCommands::remove(LineagePropertyTarget::Track{track_id},remove_key.clone()));
                                     }>"×"</button></span>}
                                 }).collect_view();
                                 let division=if track.children.len()>1 {
@@ -639,20 +647,21 @@ pub fn LineagePanel() -> impl IntoView {
                                     </fieldset>}.into_any()
                                 } else {view!{<div class="hint">"This branch does not end in a division."</div>}.into_any()};
                                 view!{<div class="lineage-classifier-section"><h4>{format!("Branch {track_id}")}</h4><div class="lineage-property-list">{property_chips}</div>
-                                    <div class="row"><input placeholder="property" prop:value=move||track_property_key.get() on:input=move|ev|track_property_key.set(event_target_value(&ev))/><input placeholder="value" prop:value=move||track_property_value.get() on:input=move|ev|track_property_value.set(event_target_value(&ev))/><button disabled=move||annotation_saving.get()||track_property_key.get().trim().is_empty() on:click=move |_|{
-                                        let key=track_property_key.get_untracked();let value=track_property_value.get_untracked();save_annotation(LineageAnnotationOperation::SetProperty{target:LineagePropertyTarget::Track{track_id},key,value:LineagePropertyValue::Category(value)});track_property_key.set(String::new());track_property_value.set(String::new());
+                                    <div class="row"><input placeholder="property" prop:value=move||track_property.get().key on:input=move|ev|track_property.update(|draft|draft.key=event_target_value(&ev))/><input placeholder="value" prop:value=move||track_property.get().value on:input=move|ev|track_property.update(|draft|draft.value=event_target_value(&ev))/><button disabled=move||annotation_saving.get()||track_property.get().key.trim().is_empty() on:click=move |_|{
+                                        let draft=track_property.get_untracked();match LineagePropertyCommands::set(LineagePropertyTarget::Track{track_id},&draft){Ok(command)=>{property_validation_error.set(None);save_annotation(command);track_property.set(PropertyDraft::default());},Err(message)=>property_validation_error.set(Some(message))}
                                     }>"Add branch property"</button></div>{division}</div>}.into_any()
                             }}
                             {move || {
                                 let lineage_id=lineage.lineage_id;
                                 let properties=annotations.get().lineages.get(&lineage_id).cloned().unwrap_or_default();
-                                let chips=properties.into_iter().map(|(key,value)|{let remove_key=key.clone();view!{<span class="lineage-property-chip">{format!("{key} = {}",property_value_text(&value))}<button title="Remove lineage property" disabled=move||annotation_saving.get() on:click=move |_|{
-                                    save_annotation(LineageAnnotationOperation::RemoveProperty{target:LineagePropertyTarget::Lineage{lineage_id},key:remove_key.clone()});
+                                let chips=properties.into_iter().map(|(key,value)|{let remove_key=key.clone();let label=LineagePropertyCommands::chip(key.clone(),&value).map(|chip|chip.label()).unwrap_or_else(|_|format!("{key} = {}",property_value_text(&value)));view!{<span class="lineage-property-chip">{label}<button title="Remove lineage property" disabled=move||annotation_saving.get() on:click=move |_|{
+                                    save_annotation(LineagePropertyCommands::remove(LineagePropertyTarget::Lineage{lineage_id},remove_key.clone()));
                                 }>"×"</button></span>}}).collect_view();
-                                view!{<div class="lineage-classifier-section"><h4>"Whole lineage"</h4><div class="lineage-property-list">{chips}</div><div class="row"><input placeholder="property" prop:value=move||lineage_property_key.get() on:input=move|ev|lineage_property_key.set(event_target_value(&ev))/><input placeholder="value" prop:value=move||lineage_property_value.get() on:input=move|ev|lineage_property_value.set(event_target_value(&ev))/><button disabled=move||annotation_saving.get()||lineage_property_key.get().trim().is_empty() on:click=move |_|{
-                                    let key=lineage_property_key.get_untracked();let value=lineage_property_value.get_untracked();save_annotation(LineageAnnotationOperation::SetProperty{target:LineagePropertyTarget::Lineage{lineage_id},key,value:LineagePropertyValue::Category(value)});lineage_property_key.set(String::new());lineage_property_value.set(String::new());
+                                view!{<div class="lineage-classifier-section"><h4>"Whole lineage"</h4><div class="lineage-property-list">{chips}</div><div class="row"><input placeholder="property" prop:value=move||lineage_property.get().key on:input=move|ev|lineage_property.update(|draft|draft.key=event_target_value(&ev))/><input placeholder="value" prop:value=move||lineage_property.get().value on:input=move|ev|lineage_property.update(|draft|draft.value=event_target_value(&ev))/><button disabled=move||annotation_saving.get()||lineage_property.get().key.trim().is_empty() on:click=move |_|{
+                                    let draft=lineage_property.get_untracked();match LineagePropertyCommands::set(LineagePropertyTarget::Lineage{lineage_id},&draft){Ok(command)=>{property_validation_error.set(None);save_annotation(command);lineage_property.set(PropertyDraft::default());},Err(message)=>property_validation_error.set(Some(message))}
                                 }>"Add lineage property"</button></div></div>}
                             }}
+                            {move || property_validation_error.get().map(|message|view!{<div class="error">{message}</div>})}
                         </div></div>
                     }.into_any()
                 }}
@@ -719,7 +728,7 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                            <option value="population" prop:selected=move || session.resources.features().series().get().mode == SeriesMode::Population>"tracks in view (gate if shown)"</option>
                        </select></label>
                        <label class="compact-control">"Column"<select on:change=move |ev| session.tracking_actions().change_series_column(event_target_value(&ev))>
-                           {move || { let current = session.resources.features().series().get().column; columns().into_iter().map(|c| { let label=c.feature.as_ref().map(|f|f.label.clone()).unwrap_or_else(||c.name.clone()); view! { <option value=c.name.clone() prop:selected=current.as_ref() == Some(&c.name)>{label}</option> } }).collect_view() }}
+                           {move || { let current = session.resources.features().series().get().column; columns().into_iter().map(|c| { let descriptor=PropertyColumnDescriptor::from_object_column(&c,false); view! { <option value=c.name.clone() prop:selected=current.as_ref() == Some(&c.name)>{descriptor.label}</option> } }).collect_view() }}
                        </select></label>
                        <button class="plain-button" on:click=move |_| session.tracking_actions().load_series()>"Refresh"</button>
                        <button class="plain-button" on:click=export>"Export CSV"</button>

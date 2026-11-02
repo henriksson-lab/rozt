@@ -60,6 +60,7 @@ pub mod ownership;
 pub mod plane_loading;
 pub mod plane_mapping;
 pub mod plate_domain;
+pub mod property_ui;
 pub mod request_store;
 pub mod resource_cache;
 pub mod scene_requests;
