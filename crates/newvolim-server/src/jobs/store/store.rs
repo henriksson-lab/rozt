@@ -112,6 +112,7 @@ mod cleanup_coordinator;
 mod publication_coordinator;
 
 mod execution;
+use execution::JobExecution;
 
 mod repository;
 mod repository_owner;
@@ -127,6 +128,51 @@ impl JobStore {
 
     fn launch_state_lock(&self) -> &Mutex<()> {
         self.repository.launch_state_lock()
+    }
+
+    pub(in super::super) async fn run_job(&self, id: String, input: ResolvedJobInput) {
+        JobExecution::run_job(self, id, input).await
+    }
+
+    pub(in super::super) async fn run_embedded_inspection(
+        &self,
+        id: &str,
+        input_root: &Path,
+    ) -> Result<(), String> {
+        JobExecution::run_embedded_inspection(self, id, input_root).await
+    }
+
+    pub(in super::super) async fn run_embedded_movie(
+        &self,
+        id: &str,
+        input: &ResolvedJobInput,
+    ) -> Result<(), String> {
+        JobExecution::run_embedded_movie(self, id, input).await
+    }
+
+    #[cfg(feature = "job-convert")]
+    pub(in super::super) async fn run_embedded_conversion(
+        &self,
+        id: &str,
+        input: &ResolvedJobInput,
+    ) -> Result<(), String> {
+        JobExecution::run_embedded_conversion(self, id, input).await
+    }
+
+    pub(in super::super) async fn run_external_backend(
+        &self,
+        id: &str,
+        input: &ResolvedJobInput,
+    ) -> Result<(), String> {
+        JobExecution::run_external_backend(self, id, input).await
+    }
+
+    pub(in super::super) fn prepare_execution_root(
+        &self,
+        id: &str,
+        input: &ResolvedJobInput,
+    ) -> Result<PathBuf, String> {
+        JobExecution::prepare_execution_root(self, id, input)
     }
 
     /// Viewer/source reads participate in the same dataset lease graph as batch jobs. The owned

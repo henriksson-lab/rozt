@@ -159,6 +159,15 @@ while IFS=: read -r source line content; do
 done < <(rg -n '(pub\([^)]*\)[[:space:]]+(root|jobs|launch_state_lock|notification_revision|notification_lock|projection_events|projection_snapshot):|self\.(root|jobs|launch_state_lock|notification_revision|notification_lock|projection_events|projection_snapshot)([^(_a-zA-Z0-9]|$))' \
     crates/newvolim-server/src/jobs/store -g '*.rs' || true)
 
+# Execution is a collaborator selected by JobStore composition, never another scattered inherent
+# JobStore implementation owner.
+while IFS=: read -r source line content; do
+    printf '%s:%s: execution behavior returned to a scattered JobStore impl: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
+    crates/newvolim-server/src/jobs/store/store/execution.rs || true)
+
 # Portable render implementations depend on canonical model/algorithm siblings, never on the
 # public `routes` facade or a catch-all `engine` dependency bag.
 while IFS=: read -r source line content; do
@@ -250,11 +259,42 @@ while IFS=: read -r source line content; do
 done < <(rg -n 'crate::(Axis3|Xyz|Zyx|ApiProblem|NoParameters|QueryValueV1)|crate::\{[^}]*\b(Axis3|Xyz|Zyx|ApiProblem|NoParameters|QueryValueV1)\b' \
     crates/newvolim-protocol/src -g '*.rs' -g '!lib.rs' -g '!tests.rs' || true)
 
+# Array decoding consumes only the provider-neutral bounded asset port. Source construction and
+# provider registries may depend on array metadata parsers, but the array owner must never depend
+# back on the source family.
+while IFS=: read -r source line content; do
+    printf '%s:%s: array owner depends on source/provider family: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(crate|super)::source|crate::\{[^}]*source::' \
+    crates/newvolim-io/src/array.rs crates/newvolim-io/src/array -g '*.rs' 2>/dev/null || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: low-level asset port depends on a higher I/O family: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(crate|super)::(source|array|metadata)' \
+    crates/newvolim-io/src/asset.rs || true)
+
 while IFS=: read -r source line content; do
     printf '%s:%s: protocol contract must be declared in its canonical child module: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^pub (struct|enum) (Axis3|Xyz|Zyx|ApiProblem|NoParameters|QueryValueV1)\b' \
+    crates/newvolim-protocol/src/lib.rs || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: protocol child imports a source/landmark contract through crate root: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'crate::(SourceIdentity|LayerSourceAuthority|LabelContentAuthority|LandmarkCoordinateSystem|LandmarkCoordinateSpace|LandmarkPosition|LandmarkData|LandmarkSurfacePickRequest|LandmarkSurfaceTarget|LandmarkSurfacePickResponse)|crate::\{[^}]*\b(SourceIdentity|LayerSourceAuthority|LabelContentAuthority|LandmarkCoordinateSystem|LandmarkCoordinateSpace|LandmarkPosition|LandmarkData|LandmarkSurfacePickRequest|LandmarkSurfaceTarget|LandmarkSurfacePickResponse)\b' \
+    crates/newvolim-protocol/src -g '*.rs' -g '!lib.rs' -g '!tests.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: source/landmark contract must be declared in its canonical module: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^pub (struct|enum) (SourceIdentity|LayerSourceAuthority|LabelContentAuthority|LandmarkCoordinateSystem|LandmarkCoordinateSpace|LandmarkPosition|LandmarkData|LandmarkSurfacePickRequest|LandmarkSurfaceTarget|LandmarkSurfacePickResponse)\b' \
     crates/newvolim-protocol/src/lib.rs || true)
 
 exit "$status"

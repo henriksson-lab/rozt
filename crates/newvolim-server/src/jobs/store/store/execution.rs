@@ -11,9 +11,11 @@ use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
 use crate::jobs::store::{now_ms, ComputeBackendId};
 use newvolim_protocol::{DatasetAccess, PinnedDatasetInput};
 
-impl JobStore {
-    pub(in super::super) async fn run_job(&self, id: String, input: ResolvedJobInput) {
-        let manifest = self
+pub(super) struct JobExecution;
+
+impl JobExecution {
+    pub(in super::super) async fn run_job(store: &JobStore, id: String, input: ResolvedJobInput) {
+        let manifest = store
             .lock()
             .ok()
             .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.clone()));
@@ -23,7 +25,7 @@ impl JobStore {
         {
             Ok(descriptor) => descriptor,
             Err(message) => {
-                let _ = self.complete_failed_attempt(&id, message);
+                let _ = store.complete_failed_attempt(&id, message);
                 return;
             }
         };
@@ -42,7 +44,7 @@ impl JobStore {
                 // Explicit V1 compatibility: upload conversions never had a catalog dataset pin.
                 None if !descriptor.pins_catalog_input => Vec::new(),
                 None => {
-                    let _ = self.complete_failed_attempt(
+                    let _ = store.complete_failed_attempt(
                         &id,
                         "legacy unpinned job cannot execute; retry it to capture current dataset inputs"
                             .into(),
@@ -84,10 +86,10 @@ impl JobStore {
         }
         if upgraded_legacy_pins {
             let upgraded_manifest = {
-                let mut jobs = match self.lock() {
+                let mut jobs = match store.lock() {
                     Ok(jobs) => jobs,
                     Err(message) => {
-                        let _ = self.complete_failed_attempt(&id, message);
+                        let _ = store.complete_failed_attempt(&id, message);
                         return;
                     }
                 };
@@ -96,10 +98,10 @@ impl JobStore {
                 job.manifest.clone()
             };
             if let Err(message) = write_json_atomic(
-                &self.root().join(&id).join("manifest.json"),
+                &store.root().join(&id).join("manifest.json"),
                 &upgraded_manifest,
             ) {
-                let _ = self.complete_failed_attempt(
+                let _ = store.complete_failed_attempt(
                     &id,
                     format!("persist upgraded input pins: {message}"),
                 );
@@ -108,21 +110,21 @@ impl JobStore {
         }
         // Stable-order leases close the validation/use race and avoid deadlocks for multi-input
         // jobs. Guards deliberately live until execution and publication have finished.
-        let _dataset_leases = match self.dataset_leases.acquire(&pinned_inputs).await {
+        let _dataset_leases = match store.dataset_leases.acquire(&pinned_inputs).await {
             Ok(guards) => guards,
             Err(message) => {
-                let _ = self.complete_failed_attempt(&id, message);
+                let _ = store.complete_failed_attempt(&id, message);
                 return;
             }
         };
-        let validator = self
+        let validator = store
             .input_version_validator
             .get()
             .cloned()
             .ok_or_else(|| "dataset version validator is not configured".to_owned());
         for input in &pinned_inputs {
             if input.locator.image_root.as_os_str().is_empty() {
-                let _ = self.complete_failed_attempt(
+                let _ = store.complete_failed_attempt(
                     &id,
                     format!("input dataset {} has no durable locator", input.dataset_id),
                 );
@@ -130,7 +132,7 @@ impl JobStore {
             }
             let expected_revision = format!("publication:{}", input.expected_version.get());
             if input.source_revision != expected_revision {
-                let _ = self.complete_failed_attempt(
+                let _ = store.complete_failed_attempt(
                     &id,
                     format!(
                         "input dataset {} source revision {:?} does not match pinned publication {}",
@@ -148,27 +150,27 @@ impl JobStore {
                 })
             });
             if let Err(message) = validation {
-                let _ = self.complete_failed_attempt(&id, message);
+                let _ = store.complete_failed_attempt(&id, message);
                 return;
             }
         }
-        let backend = self
+        let backend = store
             .lock()
             .ok()
             .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.clone()));
         let result = match backend {
-            Some(manifest) => match self
+            Some(manifest) => match store
                 .backends
                 .resolve_execution(&manifest.backend, manifest.backend_version)
             {
                 Ok(JobExecutionBackend::Embedded(_)) => {
-                    let definition = self.lock().ok().and_then(|jobs| {
+                    let definition = store.lock().ok().and_then(|jobs| {
                         jobs.get(&id).map(|job| job.manifest.definition_id.clone())
                     });
                     match definition.as_deref() {
                         Some(definition) => {
                             match DEFINITION_REGISTRY.embedded_execution(definition) {
-                                Ok(Some(execute)) => execute(self, &id, &input).await,
+                                Ok(Some(execute)) => execute(store, &id, &input).await,
                                 Ok(None) => Err("job has no embedded handler".into()),
                                 Err(error) => Err(error),
                             }
@@ -176,49 +178,49 @@ impl JobStore {
                         None => Err("job disappeared".into()),
                     }
                 }
-                Ok(JobExecutionBackend::Batch(_)) => self.run_external_backend(&id, &input).await,
+                Ok(JobExecutionBackend::Batch(_)) => store.run_external_backend(&id, &input).await,
                 Err(error) => Err(error),
             },
             None => Err("job disappeared".into()),
         };
         if let Err(message) = result {
-            let cancelling = message == "cancelled" || self.cancel_requested(&id).unwrap_or(false);
+            let cancelling = message == "cancelled" || store.cancel_requested(&id).unwrap_or(false);
             if cancelling {
-                let _ = self.complete_cancellation(&id);
+                let _ = store.complete_cancellation(&id);
             } else {
-                let _ = self.complete_failed_attempt(&id, message);
+                let _ = store.complete_failed_attempt(&id, message);
             }
         }
     }
 
     pub(in super::super) async fn run_embedded_inspection(
-        &self,
+        store: &JobStore,
         id: &str,
         input_root: &Path,
     ) -> Result<(), String> {
-        self.check_cancelled(id)?;
-        self.claim_execution_start(id, "Waiting for an embedded execution slot")?;
-        let _permit = self
+        store.check_cancelled(id)?;
+        store.claim_execution_start(id, "Waiting for an embedded execution slot")?;
+        let _permit = store
             .local_slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| "embedded execution admission is closed".to_owned())?;
-        self.check_cancelled(id)?;
-        let job = self.lock()?.get(id).cloned().ok_or("job disappeared")?;
-        let _resource_permits = self
+        store.check_cancelled(id)?;
+        let job = store.lock()?.get(id).cloned().ok_or("job disappeared")?;
+        let _resource_permits = store
             .acquire_local_resources(&job.manifest.resources)
             .await?;
-        self.check_cancelled(id)?;
+        store.check_cancelled(id)?;
         let payload: InspectDatasetJobPayload =
             serde_json::from_value(job.manifest.payload.clone())
                 .map_err(|error| format!("stored dataset.inspect payload is invalid: {error}"))?;
-        let directory = self.root().join(id);
+        let directory = store.root().join(id);
         write_json_atomic(
             &directory.join("launch/intent.json"),
             &json!({"atMs":now_ms(),"backend":ComputeBackendId::EMBEDDED_LOCAL.as_str()}),
         )?;
-        self.update(
+        store.update(
             id,
             JobEvent::ExecutionStarted,
             "running",
@@ -253,7 +255,7 @@ impl JobStore {
             Err(message) if message == "cancelled" => return Err(message),
             Err(message) => return Err(message),
         };
-        if self.cancel_requested(id)? {
+        if store.cancel_requested(id)? {
             return Err("cancelled".into());
         }
         append_text(
@@ -266,31 +268,31 @@ impl JobStore {
                 maximum_memory_per_node
             ),
         )?;
-        self.finish_succeeded_from_result(id)
+        store.finish_succeeded_from_result(id)
     }
 
     pub(in super::super) async fn run_embedded_movie(
-        &self,
+        store: &JobStore,
         id: &str,
         input: &ResolvedJobInput,
     ) -> Result<(), String> {
-        self.check_cancelled(id)?;
-        self.claim_execution_start(id, "Waiting for a movie rendering slot")?;
-        let _permit = self
+        store.check_cancelled(id)?;
+        store.claim_execution_start(id, "Waiting for a movie rendering slot")?;
+        let _permit = store
             .local_slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| "embedded execution admission is closed".to_owned())?;
-        self.check_cancelled(id)?;
-        let job = self.lock()?.get(id).cloned().ok_or("job disappeared")?;
-        let _resource_permits = self
+        store.check_cancelled(id)?;
+        let job = store.lock()?.get(id).cloned().ok_or("job disappeared")?;
+        let _resource_permits = store
             .acquire_local_resources(&job.manifest.resources)
             .await?;
         let payload: MovieRenderJobPayload =
             serde_json::from_value(job.manifest.payload.clone())
                 .map_err(|error| format!("stored movie.render payload is invalid: {error}"))?;
-        let directory = self.root().join(id);
+        let directory = store.root().join(id);
         write_json_atomic(
             &directory.join("launch/intent.json"),
             &json!({"atMs":now_ms(),"backend":ComputeBackendId::EMBEDDED_LOCAL.as_str()}),
@@ -301,7 +303,7 @@ impl JobStore {
                 .as_ref()
                 .map_or(0.0, |project| project.duration_seconds),
         );
-        self.update(
+        store.update(
             id,
             JobEvent::ExecutionStarted,
             "rendering",
@@ -309,7 +311,7 @@ impl JobStore {
             total,
             "Rendering movie frames",
         )?;
-        let worker_store = self.clone();
+        let worker_store = store.clone();
         let worker_id = id.to_owned();
         let input_root = input.input_root.clone();
         let feature_root = if input.feature_root.as_os_str().is_empty() {
@@ -347,33 +349,33 @@ impl JobStore {
         })
         .await
         .map_err(|error| format!("movie rendering stopped: {error}"))??;
-        self.check_cancelled(id)?;
-        self.finish_succeeded_from_result(id)
+        store.check_cancelled(id)?;
+        store.finish_succeeded_from_result(id)
     }
 
     #[cfg(feature = "job-convert")]
     pub(in super::super) async fn run_embedded_conversion(
-        &self,
+        store: &JobStore,
         id: &str,
         input: &ResolvedJobInput,
     ) -> Result<(), String> {
-        self.check_cancelled(id)?;
-        self.claim_execution_start(id, "Waiting for a conversion slot")?;
-        let _slot = self
+        store.check_cancelled(id)?;
+        store.claim_execution_start(id, "Waiting for a conversion slot")?;
+        let _slot = store
             .local_slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| "embedded execution admission is closed".to_owned())?;
-        let job = self.lock()?.get(id).cloned().ok_or("job disappeared")?;
-        let _resources = self
+        let job = store.lock()?.get(id).cloned().ok_or("job disappeared")?;
+        let _resources = store
             .acquire_local_resources(&job.manifest.resources)
             .await?;
-        self.check_cancelled(id)?;
+        store.check_cancelled(id)?;
         let payload: ConvertOmeZarrJobPayload =
             serde_json::from_value(job.manifest.payload.clone())
                 .map_err(|error| format!("stored conversion payload is invalid: {error}"))?;
-        let staging_root = self.prepare_execution_root(id, input)?;
+        let staging_root = store.prepare_execution_root(id, input)?;
         let conversion_root = staging_root.join(".conversion-data");
         let source = input.input_root.join(&payload.input_file);
         if !source.is_file() {
@@ -382,7 +384,7 @@ impl JobStore {
                 source.display()
             ));
         }
-        self.update(
+        store.update(
             id,
             JobEvent::ExecutionStarted,
             "converting",
@@ -390,7 +392,7 @@ impl JobStore {
             1,
             "Reading image metadata",
         )?;
-        let worker_store = self.clone();
+        let worker_store = store.clone();
         let worker_id = id.to_owned();
         let cancel = job.cancel.clone();
         let maximum_workers =
@@ -449,7 +451,7 @@ impl JobStore {
         })
         .await
         .map_err(|error| format!("image conversion stopped: {error}"))??;
-        self.check_cancelled(id)?;
+        store.check_cancelled(id)?;
         let converted = staging_root.join(".conversion-data");
         for entry in
             fs::read_dir(&converted).map_err(|error| format!("read converted output: {error}"))?
@@ -460,23 +462,23 @@ impl JobStore {
         }
         fs::remove_dir(&converted).map_err(|error| format!("finalize conversion: {error}"))?;
         write_json_atomic(
-            &self.root().join(id).join("result.json"),
+            &store.root().join(id).join("result.json"),
             &json!({
                 "seriesWritten": report.first().map(|report| report.series_written.clone()).unwrap_or_default(),
                 "inputFile": payload.input_file,
             }),
         )?;
-        self.finish_succeeded_from_result(id)
+        store.finish_succeeded_from_result(id)
     }
 
     pub(in super::super) async fn run_external_backend(
-        &self,
+        store: &JobStore,
         id: &str,
         input: &ResolvedJobInput,
     ) -> Result<(), String> {
-        self.check_cancelled(id)?;
-        self.claim_execution_start(id, "Waiting for a batch submission slot")?;
-        let manifest = self
+        store.check_cancelled(id)?;
+        store.claim_execution_start(id, "Waiting for a batch submission slot")?;
+        let manifest = store
             .lock()?
             .get(id)
             .map(|job| job.manifest.clone())
@@ -490,25 +492,25 @@ impl JobStore {
                 manifest.definition_id
             ));
         }
-        let execution_backend = self
+        let execution_backend = store
             .backends
             .require(&manifest.backend, manifest.backend_version)?;
         execution_backend.validate(&manifest)?;
         let resources = manifest.resources.clone();
         let _local_admission = if execution_backend.uses_local_admission() {
-            let slot = self
+            let slot = store
                 .local_slots
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| "local process admission is closed".to_owned())?;
-            let resources = self.acquire_local_resources(&resources).await?;
+            let resources = store.acquire_local_resources(&resources).await?;
             Some((slot, resources))
         } else {
             None
         };
-        self.check_cancelled(id)?;
-        let preparation_store = self.clone();
+        store.check_cancelled(id)?;
+        let preparation_store = store.clone();
         let preparation_id = id.to_owned();
         let preparation_input = input.clone();
         let execution_root = tokio::task::spawn_blocking(move || {
@@ -516,8 +518,8 @@ impl JobStore {
         })
         .await
         .map_err(|error| format!("separate output preparation stopped: {error}"))??;
-        self.check_cancelled(id)?;
-        let directory = self.root().join(id);
+        store.check_cancelled(id)?;
+        let directory = store.root().join(id);
         let manifest_path = directory.join("manifest.json");
         let progress_path = directory.join("progress/blockflow.jsonl");
         let mut environment: Vec<(OsString, OsString)> = vec![
@@ -547,25 +549,25 @@ impl JobStore {
                 resources.scratch_bytes.to_string().into(),
             ),
         ];
-        if let Some(checkpoint) = &self.sam_checkpoint {
+        if let Some(checkpoint) = &store.sam_checkpoint {
             environment.push((
                 "ROZT_SAM_CHECKPOINT".into(),
                 checkpoint.as_ref().as_os_str().to_owned(),
             ));
         }
         for (name, checkpoint) in [
-            ("ROZT_SAM2_SMALL_CHECKPOINT", &self.sam2_small_checkpoint),
+            ("ROZT_SAM2_SMALL_CHECKPOINT", &store.sam2_small_checkpoint),
             (
                 "ROZT_SAM2_BASE_PLUS_CHECKPOINT",
-                &self.sam2_base_plus_checkpoint,
+                &store.sam2_base_plus_checkpoint,
             ),
-            ("ROZT_SAM2_LARGE_CHECKPOINT", &self.sam2_large_checkpoint),
+            ("ROZT_SAM2_LARGE_CHECKPOINT", &store.sam2_large_checkpoint),
         ] {
             if let Some(checkpoint) = checkpoint {
                 environment.push((name.into(), checkpoint.as_ref().as_os_str().to_owned()));
             }
         }
-        if let Some(checkpoint) = &self.sam1_checkpoint {
+        if let Some(checkpoint) = &store.sam1_checkpoint {
             environment.push((
                 "ROZT_SAM1_CHECKPOINT".into(),
                 checkpoint.as_ref().as_os_str().to_owned(),
@@ -573,9 +575,9 @@ impl JobStore {
         }
         environment.push((
             "ROZT_MODEL_REGISTRY".into(),
-            self.model_registry_root.as_os_str().to_owned(),
+            store.model_registry_root.as_os_str().to_owned(),
         ));
-        DEFINITION_REGISTRY.append_environment(self, &manifest, input, &mut environment)?;
+        DEFINITION_REGISTRY.append_environment(store, &manifest, input, &mut environment)?;
         if let Some(gpu_kind) = &resources.gpu_kind {
             environment.push(("ROZT_GPU_KIND".into(), gpu_kind.clone().into()));
         }
@@ -593,7 +595,7 @@ impl JobStore {
         })?;
         write_json_atomic(&directory.join("launch/backend.json"), &launched.handle)?;
         let running_message = execution_backend.running_message();
-        if let Err(error) = self.update(
+        if let Err(error) = store.update(
             id,
             JobEvent::ExecutionStarted,
             "running",
@@ -618,17 +620,17 @@ impl JobStore {
             return Err("cancelled".into());
         }
         let exit = launched.wait().await?;
-        if self.cancel_requested(id)? {
+        if store.cancel_requested(id)? {
             return Err("cancelled".into());
         }
         if !exit.success {
             return Err(format!("backend runner exited with {}", exit.description));
         }
-        self.finish_succeeded_from_result(id)
+        store.finish_succeeded_from_result(id)
     }
 
     pub(in super::super) fn prepare_execution_root(
-        &self,
+        store: &JobStore,
         id: &str,
         input: &ResolvedJobInput,
     ) -> Result<PathBuf, String> {
@@ -639,7 +641,7 @@ impl JobStore {
             .staging_root
             .parent()
             .ok_or("separate output staging has no parent")?;
-        let configured_root = self
+        let configured_root = store
             .output_roots
             .get(&output.configured_root_id)
             .ok_or("separate output root is no longer configured")?;
@@ -666,7 +668,7 @@ impl JobStore {
                 output.destination_root.display()
             ));
         }
-        let manifest = self
+        let manifest = store
             .lock()?
             .get(id)
             .map(|job| job.manifest.clone())
@@ -699,7 +701,7 @@ impl JobStore {
             return Ok(output.staging_root.clone());
         }
         if let Err(error) = clone_dataset_for_output(&input.input_root, &staging_root, id, || {
-            self.cancel_requested(id).unwrap_or(true)
+            store.cancel_requested(id).unwrap_or(true)
         }) {
             let _ = remove_owned_tree(&staging_root, id);
             return Err(error);
