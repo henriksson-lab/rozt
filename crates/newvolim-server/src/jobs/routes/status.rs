@@ -1,0 +1,121 @@
+use axum::{
+    body::Body,
+    extract::{Path as AxumPath, Query, State},
+    http::{header, StatusCode},
+    response::Response,
+    Json,
+};
+use newvolim_protocol::{JobDetail, JobEventPage, JobLogSlice, JobRunProgress};
+use tokio_util::io::ReaderStream;
+
+use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::{endpoints, AppState};
+pub(crate) async fn job_detail(
+    State(state): State<AppState>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobDetail>, CanonicalApiError> {
+    let id = path.id;
+    state
+        .jobs
+        .detail(&id)
+        .map(Json)
+        .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
+}
+
+pub(crate) async fn job_progress(
+    State(state): State<AppState>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<Option<JobRunProgress>>, CanonicalApiError> {
+    let id = path.id;
+    state
+        .jobs
+        .progress(&id)
+        .map(Json)
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
+}
+
+pub(crate) async fn job_events(
+    State(state): State<AppState>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::JobEventsQuery>,
+) -> Result<Json<JobEventPage>, CanonicalApiError> {
+    let id = path.id;
+    state
+        .jobs
+        .events(&id, query.since, query.limit)
+        .map(Json)
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
+}
+
+pub(crate) async fn job_stdout(
+    State(state): State<AppState>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
+) -> Result<Json<JobLogSlice>, CanonicalApiError> {
+    let id = path.id;
+    job_log(&state, &id, "stdout", query).map(Json)
+}
+
+pub(crate) async fn job_stderr(
+    State(state): State<AppState>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
+) -> Result<Json<JobLogSlice>, CanonicalApiError> {
+    let id = path.id;
+    job_log(&state, &id, "stderr", query).map(Json)
+}
+
+fn job_log(
+    state: &AppState,
+    id: &str,
+    stream: &str,
+    query: newvolim_api_contracts::endpoints::JobLogQuery,
+) -> Result<JobLogSlice, CanonicalApiError> {
+    state
+        .jobs
+        .log(id, stream, query.offset, query.limit)
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
+}
+
+pub(crate) async fn job_artifact(
+    State(state): State<AppState>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobArtifactPath>,
+) -> Result<BinaryRouteResponse<endpoints::JobsArtifact>, CanonicalApiError> {
+    let newvolim_api_contracts::endpoints::JobArtifactPath { id, name } = path;
+    let path = state
+        .jobs
+        .artifact_path(&id, &name)
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| CanonicalApiError::new(StatusCode::NOT_FOUND, error.to_string()))?;
+    let length = file
+        .metadata()
+        .await
+        .map_err(|error| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        })?
+        .len();
+    let content_type = if name.ends_with(".mp4") {
+        "video/mp4"
+    } else if name.ends_with(".webm") {
+        "video/webm"
+    } else if name.ends_with(".png") {
+        "image/png"
+    } else if name.ends_with(".csv") {
+        "text/csv; charset=utf-8"
+    } else if name.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+    let response = Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, length)
+        .header(header::CONTENT_DISPOSITION, "attachment")
+        .body(Body::from_stream(ReaderStream::new(file)))
+        .map_err(|error| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        })?;
+    BinaryRouteResponse::<endpoints::JobsArtifact>::from_response(response)
+}

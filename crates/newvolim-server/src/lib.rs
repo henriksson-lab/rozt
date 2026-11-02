@@ -113,32 +113,26 @@ use newvolim_protocol::{
     AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession, BinaryVolumeFrame,
     BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, CatalogCreateDirectoryRequest,
     CatalogDirectoryList, CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus,
-    CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, ChannelEdit, CompatibilityIssue,
-    CompatibleJobDefinition, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest,
-    DatasetCatalogMetadata, DatasetCompatibility, DatasetId, DatasetImageDescriptor,
-    DatasetInputRef, DatasetKind, DatasetList, DatasetListEntry, DatasetLocator, DatasetRecord,
-    DatasetVersion, FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest,
-    FrameSocketControlReply, FrameSocketRequest as SocketRequest, FrameTimings,
-    ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
-    ImageInstanceTransformEdit, ImageMetadataKeySummary, ImageMetadataPatchOperation,
-    ImageMetadataPatchResult, ImageMetadataPatchStatus, JobBatchMode, JobBatchSubmission,
-    JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityRequest, JobCompatibilityResult,
-    JobDefinitionContractSummary, JobDefinitionId, JobDefinitionVersion, JobDetail, JobEventPage,
-    JobInputContract, JobInputSelection, JobLabelPreviewSummary, JobLogSlice, JobOutputContract,
-    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
-    LabelTileQuery, LayerVisibility, LoginRequest, ModelAliasRequest, ModelArchiveRequest,
-    ModelTrainingScope, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
-    MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
-    PlateDetail, PlateListEntry, RenderView, RequestedOutputPlacement, ResolvedDatasetBindings,
-    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode,
-    SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate,
-    SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest,
-    ScenePlanParameters, ScenePlanRequest, SceneSettings, SegmentationModelRevision,
-    SegmentationPromptCapability, SelectedLabel3dRequest, SourceChunkScalar,
-    SourcePlaneChunksRequest, TileDisplayRecipe, TrainSamDecoderJobPayload, VolumeRenderIntent,
-    MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, ChannelEdit,
+    DatasetCatalogMetadata, DatasetId, DatasetImageDescriptor, DatasetKind, DatasetList,
+    DatasetListEntry, DatasetLocator, DatasetRecord, DatasetVersion, FrameCacheTelemetry,
+    FrameProgress, FrameRenderer, FrameRequest, FrameSocketControlReply,
+    FrameSocketRequest as SocketRequest, FrameTimings, ImageInstanceAddRequest,
+    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceTransformEdit,
+    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchResult,
+    ImageMetadataPatchStatus, LabelTileQuery, LayerVisibility, LoginRequest, ModelAliasRequest,
+    ModelArchiveRequest, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
+    ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane, PlateDetail,
+    PlateListEntry, RenderView, SamAcceptMode, SamAcceptRequest, SamAcceptResponse,
+    SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape,
+    SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
+    SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
+    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, ScenePlanParameters,
+    ScenePlanRequest, SceneSettings, SegmentationModelRevision, SegmentationPromptCapability,
+    SelectedLabel3dRequest, SourceChunkScalar, SourcePlaneChunksRequest, TileDisplayRecipe,
+    VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
@@ -155,7 +149,6 @@ use palace_frame::{
 };
 use sha2::Sha256;
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::io::ReaderStream;
 use tower_http::{
     compression::{CompressionLayer, CompressionLevel},
     cors::CorsLayer,
@@ -702,7 +695,7 @@ const MAX_SOCKET_REQUEST_BYTES: usize = 64 * 1024;
 /// local service into an unbounded file reader.
 const MAX_ZARR_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
-use http::error::{canonical_internal, CanonicalApiError};
+use http::error::CanonicalApiError;
 
 mod dataset;
 #[cfg(test)]
@@ -772,39 +765,26 @@ use view_routes::update_bookmark;
 use view_routes::update_movie;
 use view_routes::zarr_metadata_revision;
 
-use crate::jobs::routes::approve_job_review;
-use crate::jobs::routes::cancel_job;
-use crate::jobs::routes::cancel_job_batch;
-use crate::jobs::routes::clear_completed_jobs;
-use crate::jobs::routes::clear_job;
-use crate::jobs::routes::compatible_job_definitions;
+use crate::jobs::routes::admission::submit_job;
+use crate::jobs::routes::batch::{cancel_job_batch, job_batch_summary, submit_job_batch};
+use crate::jobs::routes::compatibility::{
+    compatible_job_definitions, job_definition_compatibility, job_definitions,
+};
 use crate::jobs::routes::drafts::create_job_launch_draft;
 use crate::jobs::routes::drafts::delete_job_launch_draft;
 use crate::jobs::routes::drafts::get_job_launch_draft;
 use crate::jobs::routes::drafts::patch_job_launch_draft;
-use crate::jobs::routes::job_artifact;
-use crate::jobs::routes::job_batch_summary;
-use crate::jobs::routes::job_definition_compatibility;
-use crate::jobs::routes::job_definitions;
-use crate::jobs::routes::job_detail;
-use crate::jobs::routes::job_events;
-use crate::jobs::routes::job_label_preview;
-use crate::jobs::routes::job_label_preview_plane_tile;
-use crate::jobs::routes::job_label_preview_tile;
-use crate::jobs::routes::job_output_roots;
-use crate::jobs::routes::job_progress;
-use crate::jobs::routes::job_projection;
-use crate::jobs::routes::job_projection_notifications;
-use crate::jobs::routes::job_stderr;
-use crate::jobs::routes::job_stdout;
-use crate::jobs::routes::list_jobs;
-use crate::jobs::routes::pause_job;
-use crate::jobs::routes::reject_job_review;
-use crate::jobs::routes::resume_job;
-use crate::jobs::routes::retry_job;
-use crate::jobs::routes::retry_job_cleanup;
-use crate::jobs::routes::submit_job;
-use crate::jobs::routes::submit_job_batch;
+use crate::jobs::routes::monitoring::{
+    job_output_roots, job_projection, job_projection_notifications, list_jobs,
+};
+use crate::jobs::routes::operations::{
+    approve_job_review, cancel_job, clear_completed_jobs, clear_job, job_label_preview,
+    job_label_preview_plane_tile, job_label_preview_tile, pause_job, reject_job_review, resume_job,
+    retry_job, retry_job_cleanup,
+};
+use crate::jobs::routes::status::{
+    job_artifact, job_detail, job_events, job_progress, job_stderr, job_stdout,
+};
 use crate::jobs::routes::uploads::append_upload;
 use crate::jobs::routes::uploads::complete_upload;
 use crate::jobs::routes::uploads::create_upload;
@@ -812,26 +792,26 @@ use crate::jobs::routes::uploads::delete_upload;
 use crate::jobs::routes::uploads::get_upload;
 
 #[cfg(test)]
-use crate::catalog::routes::catalog_directories;
+use crate::catalog::directories::catalog_directories;
 #[cfg(test)]
-use crate::catalog::routes::catalog_directory;
+use crate::catalog::directories::catalog_directory;
+use crate::catalog::directories::create_catalog_directory;
+use crate::catalog::directories::list_catalog_directories;
+#[cfg(test)]
+use crate::catalog::directories::validate_catalog_components;
+use crate::catalog::move_transaction::move_catalog_datasets;
 use crate::catalog::routes::catalog_scan_status;
 use crate::catalog::routes::catalog_service;
-use crate::catalog::routes::create_catalog_directory;
 #[cfg(test)]
 use crate::catalog::routes::dataset_publication_changed;
 use crate::catalog::routes::get_plate;
 use crate::catalog::routes::invalidate_dataset;
-use crate::catalog::routes::list_catalog_directories;
 use crate::catalog::routes::list_datasets;
 use crate::catalog::routes::list_plates;
 use crate::catalog::routes::mark_catalog_scan_failed;
-use crate::catalog::routes::move_catalog_datasets;
 use crate::catalog::routes::refresh_dataset_metadata_catalog;
 use crate::catalog::routes::rescan_datasets;
 use crate::catalog::routes::restore_persisted_catalog;
-#[cfg(test)]
-use crate::catalog::routes::validate_catalog_components;
 #[cfg(test)]
 use crate::catalog::storage::move_catalog_paths;
 #[cfg(test)]
@@ -879,7 +859,7 @@ use dataset::gating::{
 #[cfg(test)]
 use dataset::imaging::parse_profile_channels;
 use dataset::imaging::{
-    apply_tile_recipe, dataset_plane_profile, dataset_thumbnail, read_zarr_asset, XY_TILE_EDGE,
+    apply_tile_recipe, dataset_plane_profile, dataset_thumbnail, read_zarr_asset,
 };
 use dataset::labels::{
     dataset_features, dataset_label_plane_ids, dataset_label_value, dataset_objects,

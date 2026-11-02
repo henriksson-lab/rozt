@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
-    let jobs = include_str!("jobs/routes/mod.rs");
+    let jobs = include_str!("jobs/routes/operations.rs");
     for forbidden in [
         ".prepare_clear(",
         ".commit_prepared_clear(",
@@ -27,7 +27,7 @@ fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
 
 #[test]
 fn application_services_do_not_accept_transport_extractors_or_transport_errors() {
-    let jobs = include_str!("jobs/routes/mod.rs");
+    let jobs = include_str!("jobs/admission.rs");
     let job_service = jobs
         .split("impl JobAdmissionService")
         .nth(1)
@@ -44,7 +44,6 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
     let catalog_service = catalog
         .split("impl CatalogService")
         .nth(1)
-        .and_then(|tail| tail.split('}').next())
         .expect("catalog service source");
     for forbidden in ["State<", "Json<", "CanonicalApiError", "StatusCode"] {
         assert!(

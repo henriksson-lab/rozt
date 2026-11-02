@@ -1,12 +1,24 @@
 //! Transactional multi-job admission and submission.
+use super::compatibility::{compatibility_for, job_contracts, resolve_compatibility};
 use super::drafts::pin_current_dataset_versions;
-use super::{
-    bounded_storage, compatibility_for, job_contracts, resolve_compatibility, submit_job_impl,
-    AppState, AxumPath, CanonicalApiError, DatasetInputRef, Extension, Identity, JobBatchMode,
-    JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityRequest,
-    JobInputSelection, JobOutputTarget, JobStore, JobSubmission, Json, RequestedOutputPlacement,
-    State, StatusCode,
+use crate::jobs::admission::submit_job_impl;
+use crate::jobs::routes::admission::job_admission_error_to_api;
+use axum::{
+    extract::{Extension, Path as AxumPath, State},
+    http::StatusCode,
+    Json,
 };
+use newvolim_protocol::{
+    DatasetInputRef, JobBatchMode, JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary,
+    JobCompatibilityRequest, JobInputSelection, JobOutputTarget, JobSubmission,
+    RequestedOutputPlacement,
+};
+
+use crate::auth_store::Identity;
+use crate::http::error::CanonicalApiError;
+use crate::jobs::store::JobStore;
+use crate::server_services::bounded_storage;
+use crate::AppState;
 
 fn batch_output_target(
     placement: &RequestedOutputPlacement,
@@ -397,7 +409,7 @@ async fn coordinate_job_batch(
         let input = request.input_dataset.clone();
         let summary = match submit_job_impl(
             state.clone(),
-            identity.clone(),
+            identity.0.clone(),
             request,
             true,
             Some(reserved_job_id.clone()),
@@ -416,7 +428,7 @@ async fn coordinate_job_batch(
                     .jobs
                     .release_batch_output_reservations(&planned_child_ids);
                 let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
-                return Err(super::job_admission_error_to_api(error));
+                return Err(job_admission_error_to_api(error));
             }
         };
         children.push((summary.id, Some(input.0)));

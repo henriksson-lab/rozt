@@ -10,7 +10,7 @@ use newvolim_protocol::{
 
 use crate::{auth_store::Identity, bounded_storage, http::error::CanonicalApiError, AppState};
 
-use super::resolve_compatibility;
+use super::compatibility::resolve_compatibility;
 
 pub(crate) async fn create_job_launch_draft(
     State(state): State<AppState>,
