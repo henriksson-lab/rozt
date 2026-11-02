@@ -1,7 +1,7 @@
 use super::demand_runtime::execute::demand_driven_scene_camera_draw_with_rays;
 use super::geometry::{layer_world_box, scene_to_source_rows, source_layer_world_box};
 use super::model::{
-    desktop_frame_size, AnnotationPickPayload, ExecutedRenderReceipt, FramePayload,
+    desktop_frame_size, AnnotationPickPayload, BinaryFrameAttachments, ExecutedRenderReceipt,
     NativePortableDrawRequest, RouteBackendFailure, RouteFrame, RouteRenderer,
 };
 use super::overlays::{
@@ -939,7 +939,7 @@ pub fn palace_dvr_scene_from_native_camera(
 pub fn render_native_portable_scene_camera_draw_for_session(
     request: NativePortableDrawRequest,
     session: &LocalSession,
-) -> Result<FramePayload, String> {
+) -> Result<BinaryFrameAttachments, String> {
     // One frame decision for display and pick alike (`scene_route_frame`): renderer-driven
     // demand first — the scene pass decides which chunks it needs, so the webview-supplied chunk
     // region is not consulted — then the region-based Palace scene, then the native recorder.
@@ -956,7 +956,7 @@ pub fn render_native_portable_scene_camera_draw_for_session(
     let composition = plan.composition_for(&receipt.backend_composition);
     newvolim_render::planner::finish_composition(&composition, &mut receipt.backend_composition)
         .map_err(|error| format!("composition receipt failed: {error:?}"))?;
-    FramePayload::portable_frame_attachments(attachments)
+    BinaryFrameAttachments::portable_frame_attachments(attachments)
 }
 
 /// Composite this session's projected annotations over a Palace-rendered scene frame.

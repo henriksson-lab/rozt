@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 
+use super::frame_transport::{FramePayload, OrthogonalPayload};
 use newvolim_portable::routes::{
     annotation_placements, cache_pickable_depth, desktop_frame_size,
     direct_route_frame_with_receipt, direct_route_physical_rays,
@@ -10,9 +11,8 @@ use newvolim_portable::routes::{
     palace_slice_aspect_ratios, palace_slice_payload, pick_local_dataset_annotation,
     pick_native_portable_annotation_for_session, pick_native_portable_scene_annotation_for_session,
     project_session_annotation_words, render_native_portable_scene_camera_draw_for_session,
-    AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement, FramePayload,
-    NativePortableDrawRequest, NativePortablePickRequest, NativePortableScenePickRequest,
-    OrthogonalPayload, PickableDepthCache,
+    AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement, NativePortableDrawRequest,
+    NativePortablePickRequest, NativePortableScenePickRequest, PickableDepthCache,
 };
 use newvolim_portable::session::{LocalSession, SpatialChunkRegion};
 use newvolim_render::LayerRenderLimits;
@@ -139,9 +139,9 @@ pub(crate) fn render_native_portable_orthogonal(
     }
     let volume = &draw.volume;
     Ok(OrthogonalPayload {
-        xy: palace_slice_payload(&slice_session, volume, 2, local[2])?,
-        xz: palace_slice_payload(&slice_session, volume, 1, local[1])?,
-        yz: palace_slice_payload(&slice_session, volume, 0, local[0])?,
+        xy: palace_slice_payload(&slice_session, volume, 2, local[2])?.into(),
+        xz: palace_slice_payload(&slice_session, volume, 1, local[1])?.into(),
+        yz: palace_slice_payload(&slice_session, volume, 0, local[0])?.into(),
         aspect_ratios: palace_slice_aspect_ratios(volume),
         viewport_origin_xyz: Some(voxel_origin_xyz),
         viewport_dimensions_xyz: Some(volume.dimensions_xyz),
@@ -177,7 +177,7 @@ pub(crate) fn render_native_portable_scene_camera_draw(
     let session = session
         .lock()
         .map_err(|_| "desktop session lock was poisoned".to_owned())?;
-    render_native_portable_scene_camera_draw_for_session(request, &session)
+    render_native_portable_scene_camera_draw_for_session(request, &session).map(Into::into)
 }
 
 /// Render ordered scene layers as linked portable panes. The compositor nearest-samples each

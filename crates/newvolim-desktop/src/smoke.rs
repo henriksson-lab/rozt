@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use newvolim_portable::routes::FramePayload;
+use crate::commands::frame_transport::FramePayload;
 use newvolim_portable::session::LocalSession;
 use palace_frame::{
     render_local_zarr_attachments, render_local_zarr_orthogonal_png,

@@ -1,5 +1,5 @@
 use crate::session::LocalLayerRenderRequest;
-use base64::{engine::general_purpose::STANDARD, Engine};
+use newvolim_protocol::FrameCodec;
 use newvolim_render::{
     ColorEncoding, ColorFormat, DepthAttachment, FrameProgress, OverlayStyle, PhysicalExtent,
     RenderTarget,
@@ -33,37 +33,39 @@ pub fn desktop_frame_size(width: u32, height: u32, frame_count: u64) -> Result<F
     FrameSize::new(width, height).map_err(|error| error.to_string())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FramePayload {
-    pub mime_type: &'static str,
+/// Renderer-owned encoded attachments. Transport adapters decide whether these bytes become a
+/// binary WebSocket attachment, an IPC buffer, Base64 JSON, or something else. Keeping the bytes
+/// owned and typed here avoids the 4/3 Base64 expansion and data-URL allocation on server paths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryFrameAttachments {
+    pub codec: FrameCodec,
     pub width: u32,
     pub height: u32,
     /// Describes the colour PNG and, when supplied, the renderer-owned ray-distance sidecar.
     pub target: RenderTarget,
     pub progress: FrameProgress,
-    pub data_url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ray_distance_pfm_base64: Option<String>,
+    pub color: Vec<u8>,
+    pub ray_distance_pfm: Option<Vec<u8>>,
 }
 
-impl FramePayload {
+impl BinaryFrameAttachments {
     pub fn png(width: u32, height: u32, png: Vec<u8>) -> Self {
         let target = RenderTarget::new(
-            PhysicalExtent::new(width, height).expect("FramePayload dimensions are validated"),
+            PhysicalExtent::new(width, height)
+                .expect("BinaryFrameAttachments dimensions are validated"),
             ColorFormat::Rgba8Unorm,
             ColorEncoding::Srgb,
             DepthAttachment::None,
         )
         .expect("an sRGB RGBA8 PNG is a valid render target");
         Self {
-            mime_type: "image/png",
+            codec: FrameCodec::Png,
             width,
             height,
             target,
             progress: FrameProgress::Final,
-            data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)),
-            ray_distance_pfm_base64: None,
+            color: png,
+            ray_distance_pfm: None,
         }
     }
 
@@ -83,13 +85,13 @@ impl FramePayload {
         )
         .map_err(|error| error.to_string())?;
         Ok(Self {
-            mime_type: "image/png",
+            codec: FrameCodec::Png,
             width,
             height,
             target,
             progress: FrameProgress::Final,
-            data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)),
-            ray_distance_pfm_base64: None,
+            color: png,
+            ray_distance_pfm: None,
         })
     }
 
@@ -110,35 +112,31 @@ impl FramePayload {
         )
         .map_err(|error| error.to_string())?;
         Ok(Self {
-            mime_type: "image/png",
+            codec: FrameCodec::Png,
             width,
             height,
             target,
             progress: FrameProgress::Final,
-            data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)),
-            ray_distance_pfm_base64: Some(
-                STANDARD.encode(ray_distance_pfm.expect(
-                    "portable frame encoding always preserves its paired depth attachment",
-                )),
+            color: png,
+            ray_distance_pfm: Some(
+                ray_distance_pfm
+                    .expect("portable frame encoding always preserves its paired depth attachment"),
             ),
         })
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrthogonalPayload {
-    pub xy: FramePayload,
-    pub xz: FramePayload,
-    pub yz: FramePayload,
+#[derive(Clone, Debug, PartialEq)]
+pub struct BinaryOrthogonalAttachments {
+    pub xy: BinaryFrameAttachments,
+    pub xz: BinaryFrameAttachments,
+    pub yz: BinaryFrameAttachments,
     /// Physical horizontal-to-vertical canvas ratios in XY, XZ, YZ order. Pixel buffers retain
     /// their requested size; the webview applies this only to presentation and hit geometry.
     pub aspect_ratios: [f64; 3],
     /// Present only for the bounded portable route. Crosshair overlays use this local voxel box
     /// instead of incorrectly treating a chunk-resident pane as the whole dataset.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub viewport_origin_xyz: Option<[u64; 3]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub viewport_dimensions_xyz: Option<[u32; 3]>,
 }
 
@@ -171,6 +169,34 @@ pub struct AnnotationPickRequest {
     pub orbit_x: i32,
     pub orbit_y: i32,
     pub zoom: f32,
+}
+
+#[cfg(test)]
+mod binary_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn png_attachment_takes_ownership_without_copy_or_transport_expansion() {
+        let bytes = vec![137, 80, 78, 71, 1, 2, 3, 4];
+        let pointer = bytes.as_ptr();
+        let capacity = bytes.capacity();
+        let frame = BinaryFrameAttachments::png(2, 1, bytes);
+        assert_eq!(frame.color.as_ptr(), pointer);
+        assert_eq!(frame.color.capacity(), capacity);
+        assert_eq!(frame.color.len(), 8);
+    }
+
+    #[test]
+    fn portable_model_has_no_text_transport_owner() {
+        let source = include_str!("model.rs");
+        for forbidden in [
+            ["base", "64::"].concat(),
+            ["data:", "image"].concat(),
+            ["ray_distance_pfm_", "base", "64"].concat(),
+        ] {
+            assert!(!source.contains(&forbidden), "transport leak: {forbidden}");
+        }
+    }
 }
 
 /// Bounded input for a native portable draw packet. Pixel extent and Palace controls are kept

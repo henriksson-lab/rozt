@@ -1,6 +1,7 @@
 use super::geometry::layer_world_box;
 use super::model::{
-    desktop_frame_size, FramePayload, NativePortableDrawRequest, PortableSceneSliceSampling,
+    desktop_frame_size, BinaryFrameAttachments, NativePortableDrawRequest,
+    PortableSceneSliceSampling,
 };
 use super::overlays::project_session_annotation_words;
 use super::rays::{level_zero_spacing_xyz, portable_camera_rays_xyz, portable_scene_world_rays};
@@ -453,7 +454,7 @@ pub fn palace_slice_payload(
     volume: &newvolim_render::NativePortableVolumeInput,
     axis: u32,
     index: u32,
-) -> Result<FramePayload, String> {
+) -> Result<BinaryFrameAttachments, String> {
     let [width, height] = match axis {
         0 => [volume.dimensions_xyz[1], volume.dimensions_xyz[2]],
         1 => [volume.dimensions_xyz[0], volume.dimensions_xyz[2]],
@@ -496,7 +497,7 @@ pub fn palace_slice_payload(
     };
     let frame =
         palace_png::RgbaFrame::new(width, height, rgba).map_err(|error| error.to_string())?;
-    Ok(FramePayload::png(
+    Ok(BinaryFrameAttachments::png(
         width,
         height,
         palace_png::encode_rgba(&frame),

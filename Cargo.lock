@@ -5386,7 +5386,6 @@ dependencies = [
 name = "newvolim-portable"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "blockflow",
  "newvolim-io",
  "newvolim-protocol",

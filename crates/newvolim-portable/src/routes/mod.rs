@@ -10,8 +10,6 @@ use crate::session::{
     portable_scalar_type, LocalLayerRenderRequest, LocalSession, SpatialChunkRegion,
 };
 #[cfg(test)]
-use base64::{engine::general_purpose::STANDARD, Engine};
-#[cfg(test)]
 use newvolim_protocol::{Axis3, OrthogonalPlane, PlaneFrame, Xyz};
 #[cfg(test)]
 use newvolim_render::{
@@ -50,11 +48,12 @@ pub use crate::render::demand_runtime::prepare::{
 pub use crate::render::geometry::layer_world_box;
 pub use crate::render::model::{
     desktop_frame_size, AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement,
-    ExecutedRenderReceipt, FramePayload, NativeLayerAdmission, NativePortableDrawRequest,
-    NativePortablePickRequest, NativePortableScenePickRequest, OrthogonalPayload,
-    PortableOrthogonalSlices, PortableOrthogonalViewSlices, PortableSceneSliceSampling,
-    PortableXyCrop, RouteBackendFailure, RouteFrame, RouteRenderer, ANNOTATION_PICK_STYLE,
-    DEMAND_SCENE_MAX_ITERATIONS, LANDMARK_MIN_SCREEN_RADIUS, MAX_DESKTOP_FRAME_PIXELS,
+    BinaryFrameAttachments, BinaryOrthogonalAttachments, ExecutedRenderReceipt,
+    NativeLayerAdmission, NativePortableDrawRequest, NativePortablePickRequest,
+    NativePortableScenePickRequest, PortableOrthogonalSlices, PortableOrthogonalViewSlices,
+    PortableSceneSliceSampling, PortableXyCrop, RouteBackendFailure, RouteFrame, RouteRenderer,
+    ANNOTATION_PICK_STYLE, DEMAND_SCENE_MAX_ITERATIONS, LANDMARK_MIN_SCREEN_RADIUS,
+    MAX_DESKTOP_FRAME_PIXELS,
 };
 #[cfg(test)]
 pub(crate) use crate::render::overlays::project_session_annotation_records;

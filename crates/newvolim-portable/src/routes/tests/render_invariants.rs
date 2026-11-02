@@ -3,12 +3,10 @@ use super::{
     demand_scene_plan_only, empty_scene_frame, layer_world_box, palace_transfer_from_channel_state,
     pick_in_route_frame, pick_local_dataset_annotation, portable_orthogonal_slice_pngs_for_view,
     render_demand_driven_scene_camera_draw, render_local_zarr_with_camera_attachments,
-    scene_route_frame, session_marker_camera, Annotation, CameraControls, ChannelState,
-    ChannelWindow, DepthAttachment, FramePayload, FrameSize, LayerRenderLimits, LocalSession,
+    scene_route_frame, session_marker_camera, Annotation, BinaryFrameAttachments, CameraControls,
+    ChannelState, ChannelWindow, DepthAttachment, FrameSize, LayerRenderLimits, LocalSession,
     NativePortableDrawRequest, Path, PathBuf, PickableDepthCache, RouteFrame, RouteRenderer,
-    STANDARD,
 };
-use base64::Engine;
 
 /// The convention, stated as an invariant: the position an annotation is stored at for voxel
 /// `i` (`voxel_to_world`, NGFF's `translation + i × scale`) is the *centre* of the cell the
@@ -380,16 +378,13 @@ fn fixture_palace_attachment_reaches_the_native_depth_aware_payload() {
         CameraControls::default(),
     )
     .unwrap();
-    let payload = FramePayload::palace_attachments(attachments).unwrap();
+    let payload = BinaryFrameAttachments::palace_attachments(attachments).unwrap();
     assert_eq!((payload.width, payload.height), (32, 24));
     assert_eq!(payload.target.depth, DepthAttachment::RayDistanceF32);
     let pfm = payload
-        .ray_distance_pfm_base64
+        .ray_distance_pfm
         .expect("fixture render must preserve the paired Palace PFM");
-    assert!(STANDARD
-        .decode(pfm)
-        .unwrap()
-        .starts_with(b"Pf\n32 24\n-1.0\n"));
+    assert!(pfm.starts_with(b"Pf\n32 24\n-1.0\n"));
 }
 
 /// With its only image layer hidden, a session still answers every view: the browser plan

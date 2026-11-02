@@ -26,7 +26,6 @@ overlay-markers = ["newvolim-render/overlay-markers"]
 overlay-masks = ["newvolim-render/overlay-masks"]
 
 [dependencies]
-base64 = "0.22"
 blockflow = { path = "../../../blockflow" }
 newvolim-io = { path = "../newvolim-io", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }

@@ -2060,53 +2060,35 @@ fn desktop_frame_budget_bounds_colour_and_optional_depth_payloads() {
 }
 
 #[test]
-fn png_frame_payload_is_a_self_contained_canvas_source() {
-    let payload = FramePayload::png(2, 1, vec![137, 80, 78, 71]);
+fn png_frame_result_owns_exact_binary_attachment() {
+    let payload = BinaryFrameAttachments::png(2, 1, vec![137, 80, 78, 71]);
 
-    assert_eq!(payload.mime_type, "image/png");
+    assert_eq!(payload.codec, newvolim_protocol::FrameCodec::Png);
     assert_eq!((payload.width, payload.height), (2, 1));
     assert_eq!(payload.target.extent, PhysicalExtent::new(2, 1).unwrap());
     assert_eq!(payload.target.color_encoding, ColorEncoding::Srgb);
     assert_eq!(payload.target.depth, DepthAttachment::None);
     assert_eq!(payload.progress, FrameProgress::Final);
-    assert_eq!(payload.data_url, "data:image/png;base64,iVBORw==");
-    assert_eq!(
-        serde_json::to_value(&payload).unwrap(),
-        serde_json::json!({
-            "mimeType": "image/png",
-            "width": 2,
-            "height": 1,
-            "target": {
-                "extent": { "width": 2, "height": 1 },
-                "colorFormat": "rgba8Unorm",
-                "colorEncoding": "srgb",
-                "depth": "none",
-            },
-            "progress": "final",
-            "dataUrl": "data:image/png;base64,iVBORw==",
-        })
-    );
+    assert_eq!(payload.color, vec![137, 80, 78, 71]);
+    assert!(payload.ray_distance_pfm.is_none());
 }
 
 #[test]
 fn paired_palace_attachment_is_serialized_as_depth_aware() {
     let color = palace_png::RgbaFrame::new(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
     let depth = palace_png::RayDistanceFrame::new(2, 1, vec![0.25, f32::INFINITY]).unwrap();
-    let payload = FramePayload::palace_attachments(
+    let payload = BinaryFrameAttachments::palace_attachments(
         palace_png::FrameAttachments::new(color, Some(depth)).unwrap(),
     )
     .unwrap();
 
     assert_eq!(payload.target.depth, DepthAttachment::RayDistanceF32);
-    assert!(payload.ray_distance_pfm_base64.is_some());
-    let json = serde_json::to_value(payload).unwrap();
-    assert_eq!(json["target"]["depth"], "rayDistanceF32");
-    assert!(json["rayDistancePfmBase64"].as_str().is_some());
+    assert!(payload.ray_distance_pfm.is_some());
 }
 
 #[test]
 fn portable_frame_payload_preserves_its_paired_depth_sidecar() {
-    let payload = FramePayload::portable_frame_attachments(
+    let payload = BinaryFrameAttachments::portable_frame_attachments(
         palace_core::gpu::PortableFrameAttachments::new(
             2,
             1,
@@ -2119,9 +2101,7 @@ fn portable_frame_payload_preserves_its_paired_depth_sidecar() {
 
     assert_eq!(payload.target.depth, DepthAttachment::RayDistanceF32);
     assert_eq!(
-        STANDARD
-            .decode(payload.ray_distance_pfm_base64.unwrap())
-            .unwrap(),
+        payload.ray_distance_pfm.unwrap(),
         b"Pf\n2 1\n-1.0\n\0\0\x80>\0\0\x80\x7f"
     );
 }
@@ -2923,7 +2903,7 @@ fn palace_slice_adapter_reads_an_admitted_four_page_channel_in_order() {
     );
     let payload = palace_slice_payload(&LocalSession::default(), &volume, 2, 0).unwrap();
     assert_eq!((payload.width, payload.height), (2, 2));
-    assert!(payload.data_url.starts_with("data:image/png;base64,"));
+    assert!(payload.color.starts_with(b"\x89PNG\r\n\x1a\n"));
 }
 
 #[test]
@@ -3138,8 +3118,8 @@ fn ordered_multi_channel_slice_composites_its_distinct_page_ranges() {
     assert!(
         palace_slice_payload(&LocalSession::default(), &volume, 2, 0)
             .unwrap()
-            .data_url
-            .starts_with("data:image/png;base64,")
+            .color
+            .starts_with(b"\x89PNG\r\n\x1a\n")
     );
 }
 
@@ -4501,21 +4481,17 @@ fn scene_render_command_payload_is_the_webview_contract_over_the_route_frame() {
     };
     let payload = render_native_portable_scene_camera_draw_for_session(request, &session).unwrap();
     assert_eq!(
-        (payload.mime_type, payload.width, payload.height),
-        ("image/png", 96, 64)
+        (payload.codec, payload.width, payload.height),
+        (newvolim_protocol::FrameCodec::Png, 96, 64)
     );
     assert_eq!(payload.progress, FrameProgress::Final);
     assert_eq!(payload.target.depth, DepthAttachment::RayDistanceF32);
     assert_eq!(payload.target.color_format, ColorFormat::Rgba8Unorm);
     assert_eq!(payload.target.color_encoding, ColorEncoding::Srgb);
-    assert!(payload.data_url.starts_with("data:image/png;base64,"));
-    let pfm = STANDARD
-        .decode(
-            payload
-                .ray_distance_pfm_base64
-                .expect("scene payload carries the PFM"),
-        )
-        .unwrap();
+    assert!(payload.color.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let pfm = payload
+        .ray_distance_pfm
+        .expect("scene payload carries the PFM");
     // PFM as `palace_png` writes it: header, then rows bottom-to-top, little-endian f32.
     let header = b"Pf\n96 64\n-1.0\n";
     assert!(pfm.starts_with(header));
