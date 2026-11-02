@@ -1,12 +1,17 @@
-use std::{collections::BTreeMap, fmt};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{DatasetId, PinnedDatasetVersion};
+use crate::objects::collection::DatasetId;
+use crate::sources::version::PinnedDatasetVersion;
 
 const MAX_PROPERTY_KEY_BYTES: usize = 128;
 const MAX_PROPERTY_SOURCE_ID_BYTES: usize = 256;
+const MAX_PROPERTY_TEXT_BYTES: usize = 16 * 1024;
+const MAX_PROPERTY_OPERATIONS: usize = 256;
+const MAX_PROPERTY_PREDICATE_DEPTH: usize = 32;
 
 /// A canonical namespaced property key such as `user:phenotype` or `rozt:trace-method`.
 ///
@@ -186,6 +191,22 @@ impl PropertyValue {
             Self::Category(_) => PropertyValueKind::Category,
         }
     }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Text(value) if value.len() > MAX_PROPERTY_TEXT_BYTES => {
+                Err("property text exceeds the size limit")
+            }
+            Self::Category(value)
+                if value.trim().is_empty()
+                    || value.len() > MAX_PROPERTY_SOURCE_ID_BYTES
+                    || value.chars().any(char::is_control) =>
+            {
+                Err("property category is invalid")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(
@@ -241,6 +262,34 @@ impl PropertySubject {
             Self::GraphEdge { .. } => PropertySubjectKind::GraphEdge,
         }
     }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let valid = match self {
+            Self::Image
+            | Self::Detection { .. }
+            | Self::Track { .. }
+            | Self::Lineage { .. }
+            | Self::Division { .. }
+            | Self::TrackingLink { .. } => true,
+            Self::Annotation { annotation_id } => valid_identity(annotation_id),
+            Self::TraceGraph { graph_id } => valid_identity(graph_id),
+            Self::GraphNode { graph_id, node_id } => {
+                valid_identity(graph_id) && valid_identity(node_id)
+            }
+            Self::GraphEdge { graph_id, edge_id } => {
+                valid_identity(graph_id) && valid_identity(edge_id)
+            }
+        };
+        valid
+            .then_some(())
+            .ok_or("property subject identity is invalid")
+    }
+}
+
+fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_PROPERTY_SOURCE_ID_BYTES
+        && !value.chars().any(char::is_control)
 }
 
 /// Dataset and source authority shared by a batch of local property subjects.
@@ -305,6 +354,38 @@ pub struct PropertyProvenance {
     pub method: Option<String>,
 }
 
+impl PropertyProvenance {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let source_valid = match &self.source {
+            PropertyProvenanceSource::User { actor } => valid_identity(actor),
+            PropertyProvenanceSource::Import { format } => valid_identity(format),
+            PropertyProvenanceSource::Model { model, revision } => {
+                valid_identity(model) && revision.as_deref().map(valid_identity).unwrap_or(true)
+            }
+            PropertyProvenanceSource::Job { job_id } => valid_identity(job_id),
+        };
+        if !source_valid
+            || self
+                .recorded_at
+                .as_deref()
+                .is_some_and(|value| !valid_identity(value))
+            || self
+                .method
+                .as_deref()
+                .is_some_and(|value| !valid_identity(value))
+        {
+            return Err("property provenance identity is invalid");
+        }
+        if self
+            .confidence
+            .is_some_and(|value| !(0.0..=1.0).contains(&value.get()))
+        {
+            return Err("property provenance confidence must be between zero and one");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PropertyDefinition {
@@ -337,6 +418,17 @@ impl PropertyDefinition {
         if self.value_kind != PropertyValueKind::Category && !self.categories.is_empty() {
             return Err("only category property definitions may declare categories");
         }
+        if self.allowed_subjects.iter().collect::<BTreeSet<_>>().len()
+            != self.allowed_subjects.len()
+            || self.categories.iter().collect::<BTreeSet<_>>().len() != self.categories.len()
+            || self.categories.iter().any(|value| {
+                value.trim().is_empty()
+                    || value.len() > MAX_PROPERTY_SOURCE_ID_BYTES
+                    || value.chars().any(char::is_control)
+            })
+        {
+            return Err("property definition contains duplicate or invalid entries");
+        }
         Ok(())
     }
 }
@@ -348,6 +440,16 @@ pub struct PropertyAssignment {
     pub value: PropertyValue,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<PropertyProvenance>,
+}
+
+impl PropertyAssignment {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.value.validate()?;
+        if let Some(provenance) = &self.provenance {
+            provenance.validate()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -368,6 +470,30 @@ pub struct PropertyPatch {
     pub scope: PropertyScope,
     pub subject: PropertySubject,
     pub operations: Vec<PropertyPatchOperation>,
+}
+
+impl PropertyPatch {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.scope.validate()?;
+        self.subject.validate()?;
+        if self.operations.is_empty() || self.operations.len() > MAX_PROPERTY_OPERATIONS {
+            return Err("property patch operation count is invalid");
+        }
+        let mut keys = BTreeSet::new();
+        for operation in &self.operations {
+            let key = match operation {
+                PropertyPatchOperation::Set { assignment } => {
+                    assignment.validate()?;
+                    &assignment.key
+                }
+                PropertyPatchOperation::Remove { key } => key,
+            };
+            if !keys.insert(key) {
+                return Err("property patch changes a key more than once");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -411,6 +537,58 @@ pub enum PropertyPredicate {
     },
 }
 
+impl PropertyPredicate {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_at_depth(0)
+    }
+
+    fn validate_at_depth(&self, depth: usize) -> Result<(), &'static str> {
+        if depth >= MAX_PROPERTY_PREDICATE_DEPTH {
+            return Err("property predicate is too deeply nested");
+        }
+        match self {
+            Self::Exists { .. } => Ok(()),
+            Self::Equal { value, .. } | Self::NotEqual { value, .. } => value.validate(),
+            Self::CategoryIn { values, .. } => {
+                if values.is_empty()
+                    || values.len() > MAX_PROPERTY_OPERATIONS
+                    || values.iter().collect::<BTreeSet<_>>().len() != values.len()
+                    || values.iter().any(|value| {
+                        value.trim().is_empty()
+                            || value.len() > MAX_PROPERTY_SOURCE_ID_BYTES
+                            || value.chars().any(char::is_control)
+                    })
+                {
+                    Err("property category predicate values are invalid")
+                } else {
+                    Ok(())
+                }
+            }
+            Self::NumberRange {
+                minimum, maximum, ..
+            } => {
+                if minimum.is_none() && maximum.is_none() {
+                    return Err("property numeric range needs at least one bound");
+                }
+                if minimum.zip(*maximum).is_some_and(|(a, b)| a > b) {
+                    return Err("property numeric range is reversed");
+                }
+                Ok(())
+            }
+            Self::All { predicates } | Self::Any { predicates } => {
+                if predicates.is_empty() || predicates.len() > MAX_PROPERTY_OPERATIONS {
+                    return Err("property predicate group size is invalid");
+                }
+                for predicate in predicates {
+                    predicate.validate_at_depth(depth + 1)?;
+                }
+                Ok(())
+            }
+            Self::Not { predicate } => predicate.validate_at_depth(depth + 1),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PropertyReadRequest {
@@ -420,6 +598,24 @@ pub struct PropertyReadRequest {
     pub keys: Vec<PropertyKey>,
 }
 
+impl PropertyReadRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.scope.validate()?;
+        if self.subjects.is_empty() || self.subjects.len() > 100_000 {
+            return Err("property read subject count is invalid");
+        }
+        if self.keys.len() > MAX_PROPERTY_OPERATIONS
+            || self.keys.iter().collect::<BTreeSet<_>>().len() != self.keys.len()
+        {
+            return Err("property read keys are duplicated or exceed the limit");
+        }
+        for subject in &self.subjects {
+            subject.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PropertyQueryRequest {
@@ -427,6 +623,17 @@ pub struct PropertyQueryRequest {
     pub subject_kind: PropertySubjectKind,
     pub predicate: PropertyPredicate,
     pub limit: u64,
+}
+
+impl PropertyQueryRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.scope.validate()?;
+        self.predicate.validate()?;
+        if self.limit == 0 || self.limit > 1_000_000 {
+            return Err("property query limit is invalid");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]

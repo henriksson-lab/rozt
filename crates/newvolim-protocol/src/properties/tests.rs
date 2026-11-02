@@ -6,7 +6,7 @@ fn key(value: &str) -> PropertyKey {
 
 fn scope() -> PropertyScope {
     PropertyScope {
-        dataset_id: crate::DatasetId("dataset-a".into()),
+        dataset_id: crate::objects::collection::DatasetId("dataset-a".into()),
         publication: None,
         source_id: PropertySourceId::new("tracking/cells").unwrap(),
         source_revision: "sha256:abc".into(),
@@ -103,4 +103,58 @@ fn subject_kind_is_exhaustive_for_supported_property_subjects() {
     for (subject, expected) in cases {
         assert_eq!(subject.kind(), expected);
     }
+}
+
+#[test]
+fn patches_reject_duplicate_keys_invalid_confidence_and_invalid_subjects() {
+    let assignment = PropertyAssignment {
+        key: key("user:phenotype"),
+        value: PropertyValue::Category("mixed".into()),
+        provenance: Some(PropertyProvenance {
+            source: PropertyProvenanceSource::Model {
+                model: "classifier".into(),
+                revision: Some("v1".into()),
+            },
+            recorded_at: None,
+            confidence: Some(FinitePropertyNumber::new(1.1).unwrap()),
+            method: None,
+        }),
+    };
+    assert!(assignment.validate().is_err());
+    let patch = PropertyPatch {
+        scope: scope(),
+        subject: PropertySubject::Annotation {
+            annotation_id: " ".into(),
+        },
+        operations: vec![
+            PropertyPatchOperation::Set {
+                assignment: assignment.clone(),
+            },
+            PropertyPatchOperation::Remove {
+                key: assignment.key.clone(),
+            },
+        ],
+    };
+    assert!(patch.validate().is_err());
+}
+
+#[test]
+fn predicates_reject_empty_reversed_and_unbounded_forms() {
+    assert!(PropertyPredicate::All { predicates: vec![] }
+        .validate()
+        .is_err());
+    assert!(PropertyPredicate::NumberRange {
+        key: key("measure:area"),
+        minimum: None,
+        maximum: None,
+    }
+    .validate()
+    .is_err());
+    assert!(PropertyPredicate::NumberRange {
+        key: key("measure:area"),
+        minimum: Some(FinitePropertyNumber::new(9.0).unwrap()),
+        maximum: Some(FinitePropertyNumber::new(2.0).unwrap()),
+    }
+    .validate()
+    .is_err());
 }
