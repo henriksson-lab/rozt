@@ -43,7 +43,10 @@ enum PalaceNativeRequest {
         markers: Vec<NativeProjectedMarker>,
         mask_camera: Option<palace_frame::CameraRayBasis>,
         policy: ProgressiveFramePolicy,
-        response: std::sync::mpsc::SyncSender<Result<PersistentRenderResult, String>>,
+        response: std::sync::mpsc::SyncSender<(
+            Result<PersistentRenderResult, String>,
+            Vec<palace_frame::ProjectedAnnotationPrimitive>,
+        )>,
     },
     Refine {
         size: FrameSize,
@@ -60,6 +63,7 @@ struct PalaceNativeWorker {
     requests: std::sync::mpsc::Sender<PalaceNativeRequest>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     annotation_projection: std::sync::Mutex<newvolim_portable::routes::AnnotationProjectionScratch>,
+    annotation_packets: std::sync::Mutex<Vec<palace_frame::ProjectedAnnotationPrimitive>>,
 }
 
 #[cfg(feature = "renderer-native")]
@@ -165,7 +169,7 @@ impl PalaceNativeService {
                             if result.is_err() {
                                 renderer = make_renderer();
                             }
-                            let _ = response.send(result);
+                            let _ = response.send((result, annotations));
                         }
                         PalaceNativeRequest::Refine {
                             size,
@@ -209,6 +213,7 @@ impl PalaceNativeService {
                 requests,
                 thread: std::sync::Mutex::new(Some(thread)),
                 annotation_projection: std::sync::Mutex::new(Default::default()),
+                annotation_packets: std::sync::Mutex::new(Vec::new()),
             }),
         })
     }
@@ -227,6 +232,18 @@ impl PalaceNativeService {
             .lock()
             .map_err(|_| "Palace annotation projection scratch lock poisoned".to_owned())?;
         project(&mut scratch)
+    }
+
+    pub(crate) fn take_annotation_packets(
+        &self,
+    ) -> Result<Vec<palace_frame::ProjectedAnnotationPrimitive>, String> {
+        let mut packets = self
+            .worker
+            .annotation_packets
+            .lock()
+            .map_err(|_| "Palace annotation packet pool lock poisoned".to_owned())?;
+        packets.clear();
+        Ok(std::mem::take(&mut *packets))
     }
 
     pub(crate) fn render(
@@ -259,9 +276,16 @@ impl PalaceNativeService {
                 response,
             })
             .map_err(|_| "Palace Vulkan worker stopped".to_owned())?;
-        receive
+        let (result, mut annotations) = receive
             .recv()
-            .map_err(|_| "Palace Vulkan worker dropped a frame".to_owned())?
+            .map_err(|_| "Palace Vulkan worker dropped a frame".to_owned())?;
+        annotations.clear();
+        if let Ok(mut pool) = self.worker.annotation_packets.lock() {
+            if annotations.capacity() > pool.capacity() {
+                *pool = annotations;
+            }
+        }
+        result
     }
 
     pub(crate) fn refine(

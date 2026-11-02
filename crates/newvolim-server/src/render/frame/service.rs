@@ -130,7 +130,7 @@ pub(crate) fn render_volume_frame(
         {
             let annotation_projection_started = Instant::now();
             let annotations = service.with_annotation_projection_scratch(|scratch| {
-                let mut annotations = Vec::new();
+                let mut annotations = service.take_annotation_packets()?;
                 palace_annotation_primitives_for_route_into(
                     session,
                     root,
