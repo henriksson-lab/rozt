@@ -7,13 +7,13 @@ use axum::{
 };
 use newvolim_protocol::{JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary};
 
-use crate::app_state::AppState;
 use crate::auth_store::Identity;
 use crate::http::error::CanonicalApiError;
 use crate::jobs::application::batch::{
     cancel_job_batch as cancel_batch, submit_job_batch as submit_batch, summarize_batch,
     BatchError, BatchErrorKind,
 };
+use crate::jobs::application::context::JobRouteState;
 
 fn batch_error_to_api(error: BatchError) -> CanonicalApiError {
     let status = match error.kind {
@@ -29,7 +29,7 @@ fn batch_error_to_api(error: BatchError) -> CanonicalApiError {
 }
 
 pub(crate) async fn submit_job_batch(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     Json(submission): Json<JobBatchSubmission>,
 ) -> Result<(StatusCode, Json<JobBatchSubmissionResult>), CanonicalApiError> {
@@ -40,7 +40,7 @@ pub(crate) async fn submit_job_batch(
 }
 
 pub(crate) async fn job_batch_summary(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
@@ -50,7 +50,7 @@ pub(crate) async fn job_batch_summary(
 }
 
 pub(crate) async fn cancel_job_batch(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {

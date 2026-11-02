@@ -6,10 +6,9 @@ use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
 use crate::render::encoding::RenderedFrame;
 use crate::{
-    app_state::AppState,
-    dataset::image_group::routes::{apply_channel_edit, apply_layer_visibility},
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
     render::{
+        admission::RenderRouteState,
         context::current_view_scope,
         dispatcher::model::SessionId,
         frame::model::RenderOutput,
@@ -34,7 +33,7 @@ use newvolim_protocol::{
     BinaryVolumeFrame, FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest,
     FrameSocketControlReply, FrameSocketRequest as SocketRequest, FrameTimings, RenderView,
 };
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::Arc;
 #[cfg(test)]
 use std::{collections::HashMap, path::PathBuf};
 
@@ -55,7 +54,7 @@ fn feature_minimal_server_reports_volume_renderer_unavailable() {
 }
 
 pub(crate) async fn render_frame(
-    State(state): State<AppState>,
+    State(state): State<RenderRouteState>,
     Json(request): Json<FrameRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::RenderFrame>, CanonicalApiError> {
     if !volume_renderer_available() {
@@ -159,7 +158,7 @@ pub(crate) fn resolve_frame_dataset(
 
 pub(crate) async fn frame_socket(
     upgrade: WebSocketUpgrade,
-    State(state): State<AppState>,
+    State(state): State<RenderRouteState>,
 ) -> Response {
     if !volume_renderer_available() {
         return (
@@ -171,7 +170,7 @@ pub(crate) async fn frame_socket(
         )
             .into_response();
     }
-    let session_id = SessionId::Socket(state.next_session_id.fetch_add(1, Ordering::Relaxed));
+    let session_id = SessionId::Socket(state.next_socket_session_id());
     let Some(scope) = current_view_scope() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -316,7 +315,7 @@ async fn present_socket_action(
 
 /// Decode and encode the WebSocket contract. Generation, scene retention, cancellation, and
 /// refinement decisions are delegated to the single socket-session authority.
-async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: SessionId) {
+async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, session_id: SessionId) {
     let render_state = state.clone();
     let spawn_render: SocketRenderSpawner = Arc::new(move |task, completed| {
         let state = render_state.clone();
@@ -368,7 +367,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             SocketRequest::Channel(edit) => {
                                 let request_id = edit.request_id;
                                 let dataset = edit.dataset.clone();
-                                apply_channel_edit(&state, edit.dataset, edit.edit)
+                                    state.apply_channel_edit(edit.dataset, edit.edit)
                                     .await
                                     .map(|layers| FrameSocketControlReply::Channels {
                                         request_id,
@@ -380,8 +379,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             SocketRequest::Visibility(edit) => {
                                 let request_id = edit.request_id;
                                 let dataset = edit.dataset.clone();
-                                apply_layer_visibility(
-                                    &state,
+                                    state.apply_layer_visibility(
                                     edit.dataset,
                                     edit.layer_id,
                                     edit.visible,

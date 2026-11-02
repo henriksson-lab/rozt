@@ -9,8 +9,8 @@ use newvolim_protocol::{
 };
 
 use crate::{
-    app_state::AppState, auth_store::Identity, http::error::CanonicalApiError,
-    server_services::bounded_storage,
+    auth_store::Identity, http::error::CanonicalApiError,
+    jobs::application::context::JobRouteState, server_services::bounded_storage,
 };
 
 use crate::jobs::application::compatibility::{
@@ -29,7 +29,7 @@ fn compatibility_error_to_api(error: CompatibilityError) -> CanonicalApiError {
 }
 
 pub(crate) async fn create_job_launch_draft(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     Json(mut request): Json<CreateJobLaunchDraftRequest>,
 ) -> Result<(StatusCode, Json<JobLaunchDraft>), CanonicalApiError> {
@@ -63,7 +63,7 @@ pub(crate) async fn create_job_launch_draft(
 }
 
 pub(crate) async fn get_job_launch_draft(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
@@ -75,7 +75,7 @@ pub(crate) async fn get_job_launch_draft(
 }
 
 pub(crate) async fn patch_job_launch_draft(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Json(patch): Json<PatchJobLaunchDraftRequest>,
@@ -119,7 +119,7 @@ pub(crate) async fn patch_job_launch_draft(
 }
 
 pub(crate) async fn delete_job_launch_draft(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<StatusCode, CanonicalApiError> {

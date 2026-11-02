@@ -7,11 +7,11 @@ use newvolim_protocol::{
 use sha2::{Digest, Sha256};
 
 use super::compatibility::{compatibility_for, CompatibilityError, CompatibilityErrorKind};
-use crate::app_state::AppState;
 use crate::jobs::admission::service::resolve_submission;
+use crate::jobs::application::context::JobRouteState;
 
 fn compatibility_submission(
-    state: &AppState,
+    state: &JobRouteState,
     request: &JobCompatibilityRequest,
 ) -> Result<JobSubmission, CompatibilityError> {
     let definition = state
@@ -75,7 +75,7 @@ fn compatibility_submission(
 }
 
 pub(crate) async fn resolve_compatibility(
-    state: AppState,
+    state: JobRouteState,
     actor: &str,
     request: &JobCompatibilityRequest,
 ) -> Result<JobCompatibilityResult, CompatibilityError> {

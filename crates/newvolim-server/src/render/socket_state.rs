@@ -2,9 +2,9 @@
 //! retained scenes, cancellation, and refinement continuation.
 
 use crate::{
-    app_state::AppState,
     http::error::CanonicalApiError,
     render::{
+        admission::RenderRouteState,
         dispatcher::model::{RenderDispatchCommand, SessionId},
         encoding::RenderedFrame,
         frame::model::{PreparedScientificScene, RenderOutput, VolumeRenderWork},
@@ -120,7 +120,7 @@ impl SocketAction {
 }
 
 pub(crate) struct SocketRenderSession {
-    state: AppState,
+    state: RenderRouteState,
     session_id: SessionId,
     spawn_render: SocketRenderSpawner,
     completed: mpsc::UnboundedSender<SocketRenderCompletion>,
@@ -131,7 +131,7 @@ pub(crate) struct SocketRenderSession {
 
 impl SocketRenderSession {
     pub(crate) fn new(
-        state: AppState,
+        state: RenderRouteState,
         session_id: SessionId,
         spawn_render: SocketRenderSpawner,
     ) -> (Self, mpsc::UnboundedReceiver<SocketRenderCompletion>) {

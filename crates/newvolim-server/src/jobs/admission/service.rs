@@ -9,13 +9,13 @@ use newvolim_protocol::{
 use sha2::{Digest, Sha256};
 
 use crate::annotation_store::layer::AnnotationLayer;
-use crate::app_state::AppState;
 use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
+use crate::features::table_revision::object_table_revision;
 use crate::http::error::CanonicalApiError;
 use crate::jobs::application::compatibility::compatibility_for;
+use crate::jobs::application::context::JobRouteState;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
-use crate::features::table_revision::object_table_revision;
 
 /// The immutable result of definition evaluation.  No scheduler or persistence code is allowed
 /// to rediscover inputs from the JSON payload: it consumes this value verbatim.  Keeping the
@@ -120,7 +120,7 @@ impl JobAdmissionService {
 }
 
 pub(crate) async fn resolve_submission(
-    state: AppState,
+    state: JobRouteState,
     actor: &str,
     mut request: JobSubmission,
 ) -> Result<ResolvedSubmission, CanonicalApiError> {
@@ -752,7 +752,7 @@ pub(crate) async fn resolve_submission(
 }
 
 pub(crate) async fn submit_job_impl(
-    state: AppState,
+    state: JobRouteState,
     actor: String,
     request: JobSubmission,
     deferred: bool,

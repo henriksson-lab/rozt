@@ -7,12 +7,12 @@ use axum::{
 use newvolim_protocol::{UploadCreateRequest, UploadSessionSummary};
 
 use crate::{
-    app_state::AppState, auth_store::Identity, http::error::CanonicalApiError,
-    server_services::bounded_storage,
+    auth_store::Identity, http::error::CanonicalApiError,
+    jobs::application::context::JobRouteState, server_services::bounded_storage,
 };
 
 pub(crate) async fn create_upload(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<UploadCreateRequest>,
 ) -> Result<(StatusCode, Json<UploadSessionSummary>), CanonicalApiError> {
@@ -26,7 +26,7 @@ pub(crate) async fn create_upload(
 }
 
 pub(crate) async fn get_upload(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
@@ -41,7 +41,7 @@ pub(crate) async fn get_upload(
 }
 
 pub(crate) async fn append_upload(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadChunkPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::UploadOffsetQuery>,
@@ -58,7 +58,7 @@ pub(crate) async fn append_upload(
 }
 
 pub(crate) async fn complete_upload(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
@@ -73,7 +73,7 @@ pub(crate) async fn complete_upload(
 }
 
 pub(crate) async fn delete_upload(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<StatusCode, CanonicalApiError> {

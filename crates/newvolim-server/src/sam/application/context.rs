@@ -19,8 +19,8 @@ pub(crate) struct SamContext {
     pub(crate) masks: SamMaskStore,
 }
 
-impl SamContext {
-    pub(crate) fn from_state(state: &AppState) -> Self {
+impl axum::extract::FromRef<AppState> for SamContext {
+    fn from_ref(state: &AppState) -> Self {
         Self {
             catalog: state.catalog.clone(),
             sessions: state.sessions.clone(),
@@ -31,7 +31,9 @@ impl SamContext {
             masks: state.sam_masks.clone(),
         }
     }
+}
 
+impl SamContext {
     pub(crate) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, SamError> {
         let snapshot = self
             .catalog

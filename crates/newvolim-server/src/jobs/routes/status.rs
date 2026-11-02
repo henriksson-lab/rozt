@@ -8,11 +8,11 @@ use axum::{
 use newvolim_protocol::{JobDetail, JobEventPage, JobLogSlice, JobRunProgress};
 use tokio_util::io::ReaderStream;
 
-use crate::app_state::AppState;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::jobs::application::context::JobRouteState;
 use newvolim_api_contracts::endpoints;
 pub(crate) async fn job_detail(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobDetail>, CanonicalApiError> {
     let id = path.id;
@@ -23,7 +23,7 @@ pub(crate) async fn job_detail(
 }
 
 pub(crate) async fn job_progress(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<Option<JobRunProgress>>, CanonicalApiError> {
     let id = path.id;
@@ -34,7 +34,7 @@ pub(crate) async fn job_progress(
 }
 
 pub(crate) async fn job_events(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::JobEventsQuery>,
 ) -> Result<Json<JobEventPage>, CanonicalApiError> {
@@ -46,7 +46,7 @@ pub(crate) async fn job_events(
 }
 
 pub(crate) async fn job_stdout(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
 ) -> Result<Json<JobLogSlice>, CanonicalApiError> {
@@ -55,7 +55,7 @@ pub(crate) async fn job_stdout(
 }
 
 pub(crate) async fn job_stderr(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
 ) -> Result<Json<JobLogSlice>, CanonicalApiError> {
@@ -64,7 +64,7 @@ pub(crate) async fn job_stderr(
 }
 
 fn job_log(
-    state: &AppState,
+    state: &JobRouteState,
     id: &str,
     stream: &str,
     query: newvolim_api_contracts::endpoints::JobLogQuery,
@@ -75,7 +75,7 @@ fn job_log(
 }
 
 pub(crate) async fn job_artifact(
-    State(state): State<AppState>,
+    State(state): State<JobRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobArtifactPath>,
 ) -> Result<BinaryRouteResponse<endpoints::JobsArtifact>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::JobArtifactPath { id, name } = path;

@@ -21,7 +21,7 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(super) struct DatasetResolver {
+pub(crate) struct DatasetResolver {
     catalog: CatalogSnapshotStore,
     catalog_scan: CatalogScanCoordinator,
     registry_config: RegistryConfig,
@@ -72,13 +72,13 @@ impl DatasetResolver {
 }
 
 #[derive(Clone)]
-pub(super) struct DatasetFeatureRouteState {
+pub(crate) struct DatasetFeatureRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
 }
 
 #[derive(Clone)]
-pub(super) struct DatasetLabelRouteState {
+pub(crate) struct DatasetLabelRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
     pub(super) jobs: JobStore,
@@ -95,7 +95,7 @@ impl axum::extract::FromRef<AppState> for DatasetLabelRouteState {
 }
 
 #[derive(Clone)]
-pub(super) struct DatasetGatingRouteState {
+pub(crate) struct DatasetGatingRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
     pub(super) jobs: JobStore,
@@ -121,10 +121,9 @@ impl axum::extract::FromRef<AppState> for DatasetFeatureRouteState {
 }
 
 #[derive(Clone)]
-pub(super) struct DatasetAnnotationRouteState {
+pub(crate) struct DatasetAnnotationRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) annotations: AnnotationStore,
-    pub(super) features: FeatureStore,
 }
 
 impl axum::extract::FromRef<AppState> for DatasetAnnotationRouteState {
@@ -132,13 +131,12 @@ impl axum::extract::FromRef<AppState> for DatasetAnnotationRouteState {
         Self {
             resolver: DatasetResolver::from_app(state),
             annotations: state.annotations.clone(),
-            features: state.features.clone(),
         }
     }
 }
 
 #[derive(Clone)]
-pub(super) struct DatasetImageGroupRouteState {
+pub(crate) struct DatasetImageGroupRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
 }
@@ -153,7 +151,7 @@ impl axum::extract::FromRef<AppState> for DatasetImageGroupRouteState {
 }
 
 #[derive(Clone)]
-pub(super) struct DatasetProofreadingRouteState {
+pub(crate) struct DatasetProofreadingRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
     pub(super) jobs: JobStore,
@@ -170,7 +168,7 @@ impl axum::extract::FromRef<AppState> for DatasetProofreadingRouteState {
 }
 
 #[derive(Clone)]
-pub(super) struct DatasetSessionRouteState {
+pub(crate) struct DatasetSessionRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) jobs: JobStore,
 }

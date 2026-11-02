@@ -1,6 +1,10 @@
 //! Render admission and immutable source-authority capture shared by HTTP and socket clients.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{atomic::AtomicU64, Arc},
+    time::Instant,
+};
 
 use axum::http::StatusCode;
 use newvolim_portable::render_budget::is_unrenderable;
@@ -9,8 +13,17 @@ use palace_frame::{CameraControls, FrameSize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    annotation_store::owner::AnnotationStore,
     app_state::AppState,
+    catalog::{
+        config::RegistryConfig,
+        coordinator::CatalogScanCoordinator,
+        model::LiveCatalogSnapshot,
+        service::{CatalogAccess, CatalogSnapshotStore},
+    },
+    features::store::FeatureStore,
     http::error::CanonicalApiError,
+    jobs::store::owner::JobStore,
     render::{
         dispatcher::{
             model::{FrameAdmission, FrameJob, RenderDispatchCommand, SessionId},
@@ -22,13 +35,127 @@ use crate::{
         },
         validation::validate_render_extent,
     },
+    session_store::SessionStore,
 };
+use newvolim_portable::session::LayerChannelSummary;
+
+/// Complete authority needed to admit render work, deliberately excluding unrelated HTTP,
+/// upload, authentication, model-training, saved-view, and SAM state.
+#[derive(Clone)]
+pub(crate) struct RenderRouteState {
+    catalog: CatalogSnapshotStore,
+    catalog_scan: CatalogScanCoordinator,
+    registry_config: RegistryConfig,
+    pub(super) sessions: SessionStore,
+    annotations: AnnotationStore,
+    features: FeatureStore,
+    pub(super) jobs: JobStore,
+    pub(super) render_queue: mpsc::Sender<RenderDispatchCommand>,
+    next_session_id: Arc<AtomicU64>,
+}
+
+impl axum::extract::FromRef<AppState> for RenderRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+            annotations: state.annotations.clone(),
+            features: state.features.clone(),
+            jobs: state.jobs.clone(),
+            render_queue: state.render_queue.clone(),
+            next_session_id: state.next_session_id.clone(),
+        }
+    }
+}
+
+impl RenderRouteState {
+    fn catalog_access(&self) -> CatalogAccess<'_> {
+        CatalogAccess::new(
+            &self.catalog,
+            &self.catalog_scan,
+            &self.registry_config,
+            &self.sessions,
+        )
+    }
+
+    fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_dataset(locator)
+    }
+
+    fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_features(locator)
+    }
+
+    pub(super) fn resolve_canonical_dataset_record(
+        &self,
+        locator: &newvolim_protocol::CanonicalDatasetId,
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
+        self.catalog_access()
+            .resolve_canonical_dataset_record(locator.as_str())
+    }
+
+    fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+        self.catalog_access().snapshot()
+    }
+
+    pub(crate) fn next_socket_session_id(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        self.next_session_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) async fn apply_channel_edit(
+        &self,
+        dataset: String,
+        edit: newvolim_protocol::ChannelEdit,
+    ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
+        let root = self.resolve_dataset(&dataset)?;
+        crate::dataset::image_group::application::ImageGroupApplication::new(
+            self.sessions.clone(),
+            self.features.clone(),
+        )
+        .set_channel(dataset, root, edit)
+        .await
+        .map_err(image_group_error)
+    }
+
+    pub(crate) async fn apply_layer_visibility(
+        &self,
+        dataset: String,
+        layer_id: u64,
+        visible: bool,
+    ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
+        let root = self.resolve_dataset(&dataset)?;
+        crate::dataset::image_group::application::ImageGroupApplication::new(
+            self.sessions.clone(),
+            self.features.clone(),
+        )
+        .set_layer_visible(dataset, root, layer_id, visible)
+        .await
+        .map_err(image_group_error)
+    }
+}
+
+fn image_group_error(
+    error: crate::dataset::image_group::application::ImageGroupError,
+) -> CanonicalApiError {
+    let status = match error.kind {
+        crate::dataset::image_group::application::ImageGroupErrorKind::Invalid => {
+            StatusCode::BAD_REQUEST
+        }
+        crate::dataset::image_group::application::ImageGroupErrorKind::TaskFailed => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    CanonicalApiError::new(status, error.message)
+}
 
 /// Shares admission, extent, source authorization, and renderer controls across HTTP and
 /// WebSocket transports. The dispatcher's response is final today; the protocol makes that
 /// explicit so later preview/refining messages do not alter a client's frame contract.
 pub(crate) async fn enqueue_render(
-    state: &AppState,
+    state: &RenderRouteState,
     session_id: SessionId,
     request: FrameRequest,
 ) -> Result<RenderOutput, CanonicalApiError> {
@@ -45,7 +172,7 @@ pub(crate) async fn enqueue_render(
 }
 
 pub(crate) async fn enqueue_render_work(
-    state: &AppState,
+    state: &RenderRouteState,
     session_id: SessionId,
     request: FrameRequest,
     render_work: VolumeRenderWork,

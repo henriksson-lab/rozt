@@ -11,7 +11,7 @@ use newvolim_protocol::{
     RequestedOutputPlacement,
 };
 
-use crate::app_state::AppState;
+use crate::jobs::application::context::JobRouteState;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -118,7 +118,7 @@ fn selected_batch_datasets(inputs: &JobInputSelection) -> Result<Vec<DatasetInpu
 }
 
 fn batch_requests(
-    state: &AppState,
+    state: &JobRouteState,
     submission: &JobBatchSubmission,
 ) -> Result<(JobBatchMode, Vec<JobSubmission>), BatchError> {
     let definition = state
@@ -265,7 +265,7 @@ fn batch_requests(
 }
 
 pub(crate) async fn submit_job_batch(
-    state: AppState,
+    state: JobRouteState,
     actor: String,
     submission: JobBatchSubmission,
 ) -> Result<JobBatchSubmissionResult, BatchError> {
@@ -306,7 +306,7 @@ pub(crate) async fn submit_job_batch(
 }
 
 async fn coordinate_job_batch(
-    state: AppState,
+    state: JobRouteState,
     actor: String,
     mut submission: JobBatchSubmission,
 ) -> Result<JobBatchSubmissionResult, BatchError> {
@@ -557,7 +557,7 @@ async fn coordinate_job_batch(
 }
 
 pub(crate) fn summarize_batch(
-    state: &AppState,
+    state: &JobRouteState,
     owner: &str,
     id: &str,
 ) -> Result<JobBatchSummary, BatchError> {
@@ -567,7 +567,7 @@ pub(crate) fn summarize_batch(
 }
 
 pub(crate) async fn cancel_job_batch(
-    state: &AppState,
+    state: &JobRouteState,
     owner: &str,
     id: &str,
 ) -> Result<JobBatchSummary, BatchError> {

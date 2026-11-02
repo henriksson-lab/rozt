@@ -30,7 +30,7 @@ use super::{
 use crate::dataset::metadata_values::blockflow_metadata_document;
 
 #[derive(Clone)]
-pub(super) struct DatasetMetadataService {
+pub(crate) struct DatasetMetadataService {
     catalog: CatalogSnapshotStore,
     catalog_scan: CatalogScanCoordinator,
     registry_config: RegistryConfig,

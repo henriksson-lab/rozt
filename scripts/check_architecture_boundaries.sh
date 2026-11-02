@@ -728,6 +728,10 @@ fi
 
 # Typed transport contracts support Axum substates; cohesive route families must not regain the
 # full server authority after being migrated.
+if rg -n 'State<AppState>' crates/newvolim-server/src --glob '*.rs' >/dev/null; then
+    echo 'HTTP handlers must extract cohesive route/application state, never the AppState composition root' >&2
+    status=1
+fi
 if rg -n 'State<AppState>' crates/newvolim-server/src/views/auth.rs \
     crates/newvolim-server/src/views/models.rs \
     crates/newvolim-server/src/views/saved_views.rs \
