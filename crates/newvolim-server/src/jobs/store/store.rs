@@ -90,7 +90,7 @@ use recovery::JobRecovery;
 mod cleanup_coordinator;
 use cleanup_coordinator::JobCleanup;
 mod cleanup_port;
-use cleanup_port::CleanupPort;
+use cleanup_port::{CleanupDefinitionAuthority, CleanupPort};
 mod recovery_port;
 use recovery_port::RecoveryPort;
 
@@ -594,6 +594,10 @@ impl CleanupPort for JobStore {
 
     fn legacy_definitions(&self) -> LegacyDefinitionAuthority {
         LegacyDefinitionAuthority::new(self.definition_registry)
+    }
+
+    fn cleanup_definitions(&self) -> CleanupDefinitionAuthority {
+        CleanupDefinitionAuthority::new(self.definition_registry)
     }
 
     fn lock_jobs(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {

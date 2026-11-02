@@ -1,12 +1,12 @@
 use super::cleanup_port::CleanupPort;
 use super::{
-    JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress, JobStateMachine,
-    JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput,
-    SAM_REVIEW_SCHEMA_VERSION, SamJobReview, SamWholeImageJobPayload, Uuid, Value,
     add_job_scratch_artifacts, append_lifecycle_transition, cleanup_model_segmentation_attempt,
     cleanup_model_training_attempt, cleanup_sam_label_attempt, cleanup_sam_object_table_attempt,
     cleanup_separate_output, commit_projection_transition, fs, marker_owned_by_job,
     publish_sam_review, publish_separate_output, read_backend_handle, rebase_sam_review,
+    JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress, JobStateMachine,
+    JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput, SamJobReview,
+    SamWholeImageJobPayload, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
 };
 use crate::jobs::store::definition_model::{JobPreviewPolicy, JobRetryPolicy};
 use crate::jobs::store::legacy_result::decode_legacy_result;
@@ -21,7 +21,6 @@ use crate::jobs::store::persistence::{
 };
 use crate::jobs::store::store_policy::OUTPUT_OWNER_FILE;
 use crate::jobs::store::upload_lease::release_upload_lease;
-use crate::jobs::store::DEFINITION_REGISTRY;
 use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 
@@ -311,9 +310,7 @@ impl JobCleanup {
                     "only a running, paused, or review-pending result can be previewed".into(),
                 );
             }
-            if DEFINITION_REGISTRY
-                .persisted_descriptor(&job.manifest.definition_id, job.manifest.definition_version)?
-                .preview
+            if store.cleanup_definitions().preview_policy(&job.manifest)?
                 != JobPreviewPolicy::SamLabel
             {
                 return Err("this job does not produce a SAM label preview".into());
@@ -467,9 +464,10 @@ impl JobCleanup {
         if !job.summary.state.terminal() {
             return Err("only a terminal job can be retried".into());
         }
-        let descriptor = DEFINITION_REGISTRY
-            .persisted_descriptor(&job.manifest.definition_id, job.manifest.definition_version)?;
-        if descriptor.retry_policy == JobRetryPolicy::Never {
+        let retry = store
+            .cleanup_definitions()
+            .retry_definition(&job.manifest)?;
+        if retry.policy == JobRetryPolicy::Never {
             return Err("this job definition does not support retries".into());
         }
         let additional_inputs = job
@@ -481,8 +479,8 @@ impl JobCleanup {
             .collect();
         Ok((
             JobSubmission {
-                definition_id: descriptor
-                    .retry_definition
+                definition_id: retry
+                    .definition_id
                     .map(str::to_owned)
                     .unwrap_or_else(|| job.manifest.definition_id.clone()),
                 input_dataset: job.manifest.input_dataset.clone(),
@@ -927,8 +925,9 @@ impl JobCleanup {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared")?;
-        let descriptor = DEFINITION_REGISTRY
-            .persisted_descriptor(&manifest.definition_id, manifest.definition_version)?;
+        let owns_artifacts_directory = store
+            .cleanup_definitions()
+            .owns_artifacts_directory(&manifest)?;
         let directory = store.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let cleanup_root =
@@ -946,8 +945,7 @@ impl JobCleanup {
         let mut inventory = match read_json::<OwnedArtifactInventory>(&ownership_path) {
             Ok(inventory) => inventory,
             Err(_) => {
-                let inventory =
-                    DEFINITION_REGISTRY.owned_artifacts(&manifest.definition_id, &manifest)?;
+                let inventory = store.cleanup_definitions().owned_artifacts(&manifest)?;
                 fs::create_dir_all(directory.join("cleanup"))
                     .map_err(|error| format!("create cleanup directory: {error}"))?;
                 write_json_atomic(&ownership_path, &inventory)?;
@@ -997,8 +995,7 @@ impl JobCleanup {
                 )),
                 OwnedArtifact::JobDirectory { relative_path }
                     if relative_path == "training"
-                        || (relative_path == "artifacts"
-                            && descriptor.owns_artifacts_directory) =>
+                        || (relative_path == "artifacts" && owns_artifacts_directory) =>
                 {
                     let path = directory.join(relative_path);
                     match fs::remove_dir_all(&path) {

@@ -1181,6 +1181,12 @@ if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b|use[[:space:]]+crate::
     status=1
 fi
 
+if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b|use[[:space:]]+crate::jobs::store::\{' \
+    crates/newvolim-server/src/jobs/store/store/cleanup_coordinator.rs >/dev/null; then
+    echo 'job cleanup must use injected definition authority, not store composition' >&2
+    status=1
+fi
+
 if rg -n '\bDEFINITION_REGISTRY\b|^use[[:space:]]+super::(\{|\*)' \
     crates/newvolim-server/src/jobs/store/job_monitor.rs >/dev/null; then
     echo 'job monitor must receive a typed registration projection, not import store composition' >&2
