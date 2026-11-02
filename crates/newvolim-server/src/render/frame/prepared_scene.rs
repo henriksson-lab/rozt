@@ -95,7 +95,7 @@ fn session_object_markers(
         .into_iter()
         .next()
         .ok_or("object markers need level-zero spacing")?;
-    features.scene_markers(
+    features.overlays().scene_markers(
         root,
         overlays,
         selected_labels,

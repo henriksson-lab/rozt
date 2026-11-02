@@ -370,6 +370,7 @@ pub(crate) async fn dataset_object_markers(
             .next()
             .ok_or("object markers need level-zero spacing")?;
         features
+            .overlays()
             .scene_markers(
                 &feature_root,
                 &requests,

@@ -197,7 +197,7 @@ fn resolve_dataset_bindings(
     }
 
     if !requirements.required_features.is_empty() {
-        match state.features.manifest(&feature_root) {
+        match state.features.manifests().read(&feature_root) {
             Ok(manifest) => {
                 for requirement in &requirements.required_features {
                     use newvolim_protocol::FeatureRequirement as R;
@@ -339,7 +339,7 @@ fn resolve_payload_bindings(
         }
     }
     if let Some(label) = bindings.label {
-        match state.features.manifest(&feature_root) {
+        match state.features.manifests().read(&feature_root) {
             Ok(manifest) if manifest.labels.iter().any(|item| item.name == label) => {
                 resolved.features.insert("label".into(), label);
             }

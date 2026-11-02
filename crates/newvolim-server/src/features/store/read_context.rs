@@ -8,6 +8,7 @@ use crate::features::{model::DatasetFeatures, review::ReviewFeatures};
 use super::{
     catalog::FeatureCatalog,
     labels::{identity_segment_maps::IdentitySegmentMaps, state::LabelFeatureStore},
+    query_store::ObjectQueryStore,
     tracking::state::TrackingFeatureStore,
 };
 
@@ -21,6 +22,7 @@ pub(super) struct FeatureReadContext {
     pub(super) labels: LabelFeatureStore,
     pub(super) identity_maps: IdentitySegmentMaps,
     pub(super) reviews: ReviewFeatures,
+    pub(super) queries: ObjectQueryStore,
     pub(super) tracking: TrackingFeatureStore,
 }
 
@@ -31,5 +33,11 @@ impl FeatureReadContext {
 
     pub(super) fn state_dataset_dir(&self, root: &Path) -> Option<PathBuf> {
         self.catalog.state_dataset_dir(root)
+    }
+
+    pub(super) fn invalidate_dataset(&self, root: &Path) -> Result<(), String> {
+        self.catalog.invalidate_dataset(root)?;
+        self.queries.invalidate_dataset(root)?;
+        self.reviews.invalidate_dataset(root)
     }
 }

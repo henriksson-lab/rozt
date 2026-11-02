@@ -33,7 +33,7 @@ fn split_cuts_the_strong_membrane_and_redo_reapplies_it() {
         .segment_map_status(root.path(), "frag")
         .unwrap();
     assert!(status.region_graph);
-    assert!(store.manifest(root.path()).unwrap().labels[0].has_region_graph);
+    assert!(store.manifests().read(root.path()).unwrap().labels[0].has_region_graph);
     assert_eq!(
         store
             .segment_maps()
@@ -283,7 +283,7 @@ fn inspection_reports_fragment_and_segment() {
         .inspect_label(plain.path(), "frag", 4, 1, 0)
         .unwrap();
     assert_eq!((picked.id, picked.fragment), (2, None));
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     assert!(manifest.labels[0].has_segment_map);
 }
 
@@ -448,7 +448,7 @@ fn the_first_merge_on_a_plain_label_creates_its_map() {
     assert!(store::discover(&root.path().join("labels/frag"))
         .unwrap()
         .is_some());
-    assert!(store.manifest(root.path()).unwrap().labels[0].has_segment_map);
+    assert!(store.manifests().read(root.path()).unwrap().labels[0].has_segment_map);
     let picked = store
         .labels()
         .inspect_label(root.path(), "frag", 5, 3, 0)

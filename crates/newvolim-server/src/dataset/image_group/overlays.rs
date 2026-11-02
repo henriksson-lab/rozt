@@ -38,7 +38,7 @@ pub(crate) fn placed_instance_overlays(
         }
         let image_root = PathBuf::from(&image.source_path);
         let root = roots.get(&image.dataset_id).unwrap_or(&image_root);
-        let native = features.scene_markers(
+        let native = features.overlays().scene_markers(
             root,
             &request.objects,
             &request.labels,

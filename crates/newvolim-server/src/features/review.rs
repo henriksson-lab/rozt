@@ -54,7 +54,7 @@ impl ReviewFeatures {
         self.review_gates.invalidate_dataset(root)
     }
 
-    fn dataset(&self, root: &Path) -> Result<Arc<DatasetFeatures>, String> {
+    pub(super) fn dataset(&self, root: &Path) -> Result<Arc<DatasetFeatures>, String> {
         self.catalog.dataset(root)
     }
 

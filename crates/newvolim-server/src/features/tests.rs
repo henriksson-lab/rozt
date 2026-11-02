@@ -22,7 +22,9 @@ fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
     for collaborator in [
         "fn labels(&self) -> LabelFeatures",
         "fn tracking(&self) -> TrackingFeatures",
-        "fn segment_maps(&self) -> segment_map::SegmentMapFeatures<'_>",
+        "fn manifests(&self) -> FeatureManifestReader",
+        "fn overlays(&self) -> OverlayFeatures",
+        "fn segment_maps(&self) -> segment_map::SegmentMapFeatures",
     ] {
         assert!(store.contains(collaborator), "missing {collaborator}");
     }
@@ -36,11 +38,29 @@ fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
             "review/gate store",
             include_str!("store/review_gate_store.rs"),
         ),
+        ("overlay service", include_str!("store/overlays.rs")),
+        ("manifest reader", include_str!("store/manifest.rs")),
+        ("tracking service", include_str!("store/tracking/mod.rs")),
+        ("label service", include_str!("store/labels/mod.rs")),
     ] {
         assert!(
-            !source.contains("use super::super::{")
+            !source.contains("use super::*")
+                && !source.contains("use super::super::{")
                 && !source.contains("use super::super::super::{"),
             "{name} rebuilt a parent-module prelude"
+        );
+    }
+
+    for misplaced in [
+        "fn scene_markers(",
+        "fn object_markers(",
+        "fn manifest(",
+        "fn mutate_tracking_identity(",
+        "fn validate_identity_generation(",
+    ] {
+        assert!(
+            !store.contains(misplaced),
+            "FeatureStore regained capability implementation {misplaced}"
         );
     }
 }
@@ -182,6 +202,7 @@ fn categorical_masks_use_nearest_voxel_centres_after_placement() {
     )
     .unwrap();
     let set = store
+        .overlays()
         .scene_markers(root.path(), &[], &[request], [2., 3., 5.], 100)
         .unwrap();
     let mask = &set.masks[0];
@@ -228,7 +249,7 @@ fn timed_fixture() -> tempfile::TempDir {
 fn a_timed_label_follows_the_requested_timepoint() {
     let root = timed_fixture();
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     assert_eq!(manifest.labels[0].timepoints, 3);
     assert_eq!(manifest.labels[0].shape_xyz, [2, 2, 1]);
     let identities = manifest.labels[0].identity_graph.as_ref().unwrap();
@@ -294,7 +315,7 @@ fn a_timed_label_follows_the_requested_timepoint() {
 fn a_timed_object_table_answers_one_timepoint_at_a_time() {
     let root = timed_fixture();
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     let summary = &manifest.objects[0];
     assert_eq!(summary.time_column.as_deref(), Some("t_index"));
     assert_eq!(summary.timepoints, Some(3));
@@ -328,8 +349,12 @@ fn a_timed_object_table_answers_one_timepoint_at_a_time() {
             frame: FrameGate { t: 2 },
         }],
     };
-    let mask = FeatureStore::gate_mask(
-        FeatureStore::table(&store.dataset(root.path()).unwrap(), "detections").unwrap(),
+    let mask = super::review::ReviewFeatures::gate_mask(
+        super::review::ReviewFeatures::table(
+            &store.reviews().dataset(root.path()).unwrap(),
+            "detections",
+        )
+        .unwrap(),
         &gate,
     )
     .unwrap();
@@ -393,7 +418,7 @@ fn a_native_table_takes_time_from_its_t_index_coordinate() {
     writer.write_spatial_index(&[0, 2], &[2, 1]).unwrap();
     writer.finish().unwrap();
     let store = FeatureStore::default();
-    let summary = &store.manifest(root.path()).unwrap().objects[0];
+    let summary = &store.manifests().read(root.path()).unwrap().objects[0];
     assert_eq!(summary.time_column.as_deref(), Some("t"));
     assert_eq!(summary.timepoints, Some(2));
     let frame1 = store
@@ -440,8 +465,11 @@ fn an_overlay_dataset_keeps_features_apart_from_its_source_image() {
         Some(image.canonicalize().unwrap())
     );
     let store = FeatureStore::default();
-    assert_eq!(store.manifest(&overlay).unwrap().objects[0].name, "cells");
-    assert!(store.manifest(&image).unwrap().objects.is_empty());
+    assert_eq!(
+        store.manifests().read(&overlay).unwrap().objects[0].name,
+        "cells"
+    );
+    assert!(store.manifests().read(&image).unwrap().objects.is_empty());
     // A source that does not exist resolves to nothing.
     fs::write(
         overlay.join("zarr.json"),
@@ -503,7 +531,7 @@ pub(super) fn tracking_fixture() -> tempfile::TempDir {
 fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
     let root = tracking_fixture();
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     let metadata = manifest.labels[0].identity_graph.as_ref().unwrap();
     let domain = |role: &str| {
         metadata
@@ -518,6 +546,7 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
         .unwrap()
         .clone();
     store
+        .labels()
         .validate_identity_generation(
             root.path(),
             "cells",
@@ -526,6 +555,7 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
         )
         .unwrap();
     assert!(store
+        .labels()
         .validate_identity_generation(
             root.path(),
             "cells",
@@ -590,6 +620,7 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
     assert_eq!(at_t1.related_entities["track"].id.local_id, 1);
     assert_eq!(at_t0.related_entities["lineage"].id.local_id, 1);
     let selected_track = store
+        .overlays()
         .scene_markers(
             root.path(),
             &[],
@@ -630,7 +661,8 @@ fn tracking_edits_are_revisioned_persisted_and_rebuild_durable_tracks() {
     let state = tempfile::tempdir().unwrap();
     let store = FeatureStore::with_state_root(Some(state.path().to_owned()));
     let edit = store
-        .mutate_tracking_identity(
+        .tracking()
+        .mutate_identity(
             root.path(),
             "cells",
             TrackingEditRequest {
@@ -655,7 +687,8 @@ fn tracking_edits_are_revisioned_persisted_and_rebuild_durable_tracks() {
         .unwrap();
     assert_ne!(first.track_id, second.track_id);
     assert!(store
-        .mutate_tracking_identity(
+        .tracking()
+        .mutate_identity(
             root.path(),
             "cells",
             TrackingEditRequest {
@@ -737,6 +770,7 @@ fn trails_dash_gaps_inside_a_track_and_mark_merges() {
         ..overlay("cells")
     };
     let set = store
+        .overlays()
         .object_markers(root.path(), &[request], [1.0, 1.0, 1.0], 100)
         .unwrap();
     let xs: Vec<[f32; 2]> = set
@@ -794,7 +828,7 @@ fn trails_dash_gaps_inside_a_track_and_mark_merges() {
 fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     let root = tracking_fixture();
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     // Tracks and links are lineage, not overlays.
     assert_eq!(
         manifest
@@ -930,15 +964,18 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
             },
         }],
     };
-    let data = store.dataset(root.path()).unwrap();
-    let mask =
-        FeatureStore::gate_mask(FeatureStore::table(&data, "cells").unwrap(), &gate).unwrap();
+    let data = store.reviews().dataset(root.path()).unwrap();
+    let mask = super::review::ReviewFeatures::gate_mask(
+        super::review::ReviewFeatures::table(&data, "cells").unwrap(),
+        &gate,
+    )
+    .unwrap();
     assert_eq!(mask, [true, true, false, false, false, false, false]);
     // Without tracking, a track gate is refused.
     let plain = timed_fixture();
-    let plain_data = store.dataset(plain.path()).unwrap();
-    assert!(FeatureStore::gate_mask(
-        FeatureStore::table(&plain_data, "detections").unwrap(),
+    let plain_data = store.reviews().dataset(plain.path()).unwrap();
+    assert!(super::review::ReviewFeatures::gate_mask(
+        super::review::ReviewFeatures::table(&plain_data, "detections").unwrap(),
         &gate
     )
     .is_err());
@@ -1047,7 +1084,7 @@ fn categorical_marker_colours_are_the_label_palette() {
     assert_eq!(hashed_color(16_777_217), [110, 110, 105, 255]);
     let root = tracking_fixture();
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     let track_column = manifest.objects[0]
         .columns
         .iter()
@@ -1058,6 +1095,7 @@ fn categorical_marker_colours_are_the_label_palette() {
         ..overlay("cells")
     };
     let set = store
+        .overlays()
         .object_markers(root.path(), &[request], [1.0; 3], 100)
         .unwrap();
     let [r, g, b, _] = hashed_color(9);
@@ -1082,6 +1120,7 @@ fn trail_overlays_add_faded_track_coloured_3d_segments() {
         ..overlay("cells")
     };
     let set = store
+        .overlays()
         .object_markers(root.path(), &[request.clone()], [0.5, 0.5, 2.0], 100)
         .unwrap();
     // Track 9's two steps, and the division connectors from track 1 into 3 and 4.
@@ -1110,6 +1149,7 @@ fn trail_overlays_add_faded_track_coloured_3d_segments() {
     // No timepoint, no trails.
     let timeless = ObjectOverlayRequest { t: None, ..request };
     let set = store
+        .overlays()
         .object_markers(root.path(), &[timeless], [0.5, 0.5, 2.0], 100)
         .unwrap();
     assert!(set.segments.is_empty());
@@ -1119,7 +1159,10 @@ fn trail_overlays_add_faded_track_coloured_3d_segments() {
 fn a_table_with_track_id_but_no_tracking_declaration_stays_a_plain_overlay() {
     let root = tracking_fixture();
     fs::remove_file(root.path().join("tracking/cells/tracking-summary.json")).unwrap();
-    let manifest = FeatureStore::default().manifest(root.path()).unwrap();
+    let manifest = FeatureStore::default()
+        .manifests()
+        .read(root.path())
+        .unwrap();
     assert!(manifest.tracking.is_empty());
     assert_eq!(manifest.objects.len(), 3);
 }
@@ -1128,7 +1171,7 @@ fn a_table_with_track_id_but_no_tracking_declaration_stays_a_plain_overlay() {
 fn labels_objects_and_atlas_share_exact_coordinates_and_ids() {
     let root = fixture();
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     assert_eq!(manifest.labels[0].shape_xyz, [3, 2, 1]);
     assert_eq!(manifest.objects[0].count, 3);
     assert_eq!(manifest.objects[0].identity_column.as_deref(), Some("id"));
@@ -1553,7 +1596,7 @@ fn segmentation_trash_moves_both_groups_and_restore_rediscovers_them() {
     )
     .unwrap();
     let store = FeatureStore::default();
-    let before = store.manifest(root.path()).unwrap();
+    let before = store.manifests().read(root.path()).unwrap();
     assert!(before
         .segmentations
         .iter()
@@ -1563,7 +1606,7 @@ fn segmentation_trash_moves_both_groups_and_restore_rediscovers_them() {
     assert!(trashed.labels && trashed.objects);
     assert!(!root.path().join("labels/nuclei").exists());
     assert!(!root.path().join("tables/nuclei").exists());
-    let after = store.manifest(root.path()).unwrap();
+    let after = store.manifests().read(root.path()).unwrap();
     assert!(!after.segmentations.iter().any(|item| item.name == "nuclei"));
     assert_eq!(
         store.trash_entries(root.path()).unwrap(),
@@ -1577,7 +1620,7 @@ fn segmentation_trash_moves_both_groups_and_restore_rediscovers_them() {
     assert!(root.path().join("labels/nuclei").exists());
     assert!(root.path().join("tables/nuclei").exists());
     assert!(store.trash_entries(root.path()).unwrap().is_empty());
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     assert!(manifest
         .segmentations
         .iter()
@@ -1593,7 +1636,7 @@ fn explicit_segmentation_metadata_pairs_differently_named_groups_and_trashes_tog
     )
     .unwrap();
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     let paired = manifest
         .segmentations
         .iter()
@@ -1810,6 +1853,7 @@ fn object_markers_cover_the_table_and_decimate_deterministically_to_the_budget()
     let store = FeatureStore::default();
     let spacing = [0.5, 0.5, 2.0];
     let all = store
+        .overlays()
         .object_markers(root.path(), &[overlay("cells")], spacing, 10_000)
         .unwrap();
     assert_eq!(all.layers[0].total, 3_000);
@@ -1821,6 +1865,7 @@ fn object_markers_cover_the_table_and_decimate_deterministically_to_the_budget()
     assert_eq!(first.rgba, [10, 20, 30, 255]);
 
     let sampled = store
+        .overlays()
         .object_markers(root.path(), &[overlay("cells")], spacing, 300)
         .unwrap();
     assert_eq!(sampled.layers[0].total, 3_000);
@@ -1831,6 +1876,7 @@ fn object_markers_cover_the_table_and_decimate_deterministically_to_the_budget()
     );
     assert_eq!(sampled.layers[0].shown as usize, sampled.points.len());
     let again = store
+        .overlays()
         .object_markers(root.path(), &[overlay("cells")], spacing, 300)
         .unwrap();
     assert_eq!(sampled, again);
@@ -1851,6 +1897,7 @@ fn object_markers_cover_the_table_and_decimate_deterministically_to_the_budget()
     );
     gated.size_by = Some(1); // columns: label_id, size, score (coordinates excluded)
     let gated = store
+        .overlays()
         .object_markers(root.path(), &[gated], spacing, 10_000)
         .unwrap();
     assert_eq!(gated.layers[0].total, 1_500);
@@ -1877,6 +1924,7 @@ fn object_markers_can_isolate_one_typed_identity_before_decimation() {
     // marker_fixture assigns row 123 the stable identity 123 * 3 + 11.
     request.selected_id = Some(380);
     let selected = store
+        .overlays()
         .object_markers(root.path(), &[request], [1.0; 3], 1)
         .unwrap();
     assert_eq!(selected.layers[0].total, 1);
@@ -1888,7 +1936,7 @@ fn object_markers_can_isolate_one_typed_identity_before_decimation() {
 fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
     let root = segment_map_fixture(true);
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     let identities = manifest.labels[0].identity_graph.as_ref().unwrap();
     let path = IdentityGraph::new(identities.clone())
         .unwrap()
@@ -1903,6 +1951,7 @@ fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
         RelationKind::Partition
     );
     let selected = store
+        .overlays()
         .scene_markers(
             root.path(),
             &[],
@@ -1962,6 +2011,7 @@ fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
     assert!(!mask.shaded);
 
     let all = store
+        .overlays()
         .scene_markers(
             root.path(),
             &[],
@@ -1987,6 +2037,7 @@ fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
     assert_eq!(all.masks[0].palette[0][3], 166);
 
     let shaded = store
+        .overlays()
         .scene_markers(
             root.path(),
             &[],
@@ -2070,7 +2121,8 @@ fn physical_coordinate_tables_are_converted_to_level_zero_voxels() {
     assert_eq!(length_unit_meters("count"), None);
     // A table whose x column is not a recognized coordinate name is not an object table.
     assert!(store
-        .manifest(root.path())
+        .manifests()
+        .read(root.path())
         .unwrap()
         .objects
         .iter()
@@ -2111,7 +2163,7 @@ fn joins_exact_ids_keeps_zero_and_null_and_only_published_features() {
         "detection_id,green_sum,all_missing\n2,7,\n1,0,\n",
     );
     let store = FeatureStore::default();
-    let manifest = store.manifest(root.path()).unwrap();
+    let manifest = store.manifests().read(root.path()).unwrap();
     let columns = &manifest
         .objects
         .iter()
@@ -2158,7 +2210,8 @@ fn rejects_duplicate_ids_and_stale_masks() {
         "detection_id,green_sum,all_missing\n1,2,\n1,3,\n",
     );
     assert!(FeatureStore::default()
-        .manifest(root.path())
+        .manifests()
+        .read(root.path())
         .unwrap_err()
         .contains("duplicate measurement"));
     fs::write(
@@ -2168,7 +2221,8 @@ fn rejects_duplicate_ids_and_stale_masks() {
     .unwrap();
     fs::write(array.join("chunk"), b"changed masks").unwrap();
     assert!(FeatureStore::default()
-        .manifest(root.path())
+        .manifests()
+        .read(root.path())
         .unwrap_err()
         .contains("mask revision differs"));
 }

@@ -69,7 +69,7 @@ pub(crate) async fn mutate_dataset_tracking(
     Json(request): Json<newvolim_protocol::TrackingEditRequest>,
 ) -> Result<Json<newvolim_protocol::TrackingEditResponse>, CanonicalApiError> {
     tracking_call(state, dataset, false, move |features, root| {
-        features.mutate_tracking_identity(root, &objects, request)
+        features.tracking().mutate_identity(root, &objects, request)
     })
     .await
 }

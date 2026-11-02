@@ -391,7 +391,7 @@ fn prepare_frozen_scientific_scene(
         .next()
         .ok_or("prepared export needs level-zero spacing")?
         .map(f64::from);
-    let markers = features.object_markers(
+    let markers = features.overlays().object_markers(
         feature_root,
         &scene.object_overlays,
         spacing,
@@ -926,7 +926,7 @@ pub(crate) fn feature_revision(
     features: &crate::features::store::FeatureStore,
     root: &Path,
 ) -> Result<String, String> {
-    let manifest = features.manifest(root)?;
+    let manifest = features.manifests().read(root)?;
     let mut digest = Sha256::new();
     digest.update(b"rozt.movie-features/v1\0");
     digest.update(serde_json::to_vec(&manifest).map_err(|error| error.to_string())?);

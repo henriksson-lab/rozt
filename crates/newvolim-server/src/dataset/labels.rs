@@ -19,7 +19,7 @@ pub(crate) async fn dataset_features(
 ) -> Result<Json<features::FeatureManifest>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.manifest(&root))
+    scoped_blocking(move || features.manifests().read(&root))
         .await
         .map_err(|_| {
             (
@@ -88,7 +88,8 @@ pub(crate) async fn dataset_label_plane_ids(
     let features = state.features.clone();
     let tile = scoped_blocking(move || {
         let summary = features
-            .manifest(&root)?
+            .manifests()
+            .read(&root)?
             .labels
             .into_iter()
             .find(|candidate| candidate.name == label)

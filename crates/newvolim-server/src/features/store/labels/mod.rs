@@ -139,6 +139,51 @@ impl LabelFeatures {
     pub(super) fn new(context: FeatureReadContext) -> Self {
         Self { context }
     }
+
+    /// Refuse a tile URL whose identity generation no longer names the current relation state.
+    /// The token is exact JSON rather than a hash, so diagnostics identify the changed relation.
+    #[cfg(test)]
+    pub fn validate_identity_generation(
+        &self,
+        root: &Path,
+        name: &str,
+        color_domain: Option<&DomainId>,
+        supplied: Option<&ngff_label_map::Generation>,
+    ) -> Result<(), String> {
+        let Some(supplied) = supplied else {
+            return Ok(());
+        };
+        let data = self.context.dataset(root)?;
+        let label = data
+            .labels
+            .iter()
+            .find(|label| label.name == name)
+            .ok_or_else(|| format!("unknown label layer {name}"))?;
+        let resolver = LabelIdentityResolver {
+            segment_maps: self.context.identity_maps.clone(),
+            root,
+            data: &data,
+            label,
+        };
+        let metadata = resolver.graph().metadata();
+        let target = color_domain.unwrap_or(&metadata.default_display_domain);
+        let path = resolver
+            .graph()
+            .path(&metadata.stored_domain, target)
+            .map_err(|error| error.to_string())?;
+        let current = resolver
+            .graph()
+            .generation(&path, |relation| resolver.relation_revision(relation))
+            .map_err(|error| error.to_string())?;
+        if *supplied != current {
+            return Err(format!(
+                "stale identity generation: supplied {}, current {}",
+                serde_json::to_string(&supplied).unwrap_or_default(),
+                serde_json::to_string(&current).unwrap_or_default()
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl LabelFeatures {

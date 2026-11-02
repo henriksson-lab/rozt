@@ -1,15 +1,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use fs2::FileExt;
 use newvolim_protocol::{
     DaughterOutcome, DivisionAnnotation, DivisionOutcome, GateDefinition,
     LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
-    LineagePropertyTarget, ObjectPoint, ObjectQueryResult, RegionCount,
+    LineagePropertyTarget, ObjectPoint, ObjectQueryResult, RegionCount, TrackingEditRequest,
+    TrackingEditResponse,
 };
+use ngff_label_map::{ScopedId, TrackingIdentityState};
 
 use super::{labels::LabelFeatures, read_context::FeatureReadContext};
 use crate::features::{
@@ -27,6 +31,147 @@ pub(crate) struct TrackingFeatures {
 impl TrackingFeatures {
     pub(super) fn new(context: FeatureReadContext) -> Self {
         Self { context }
+    }
+
+    fn identity_path(&self, root: &Path, name: &str) -> PathBuf {
+        self.context
+            .state_dataset_dir(root)
+            .map(|state| {
+                state
+                    .join("tracking")
+                    .join(name)
+                    .join("identity-state.json")
+            })
+            .unwrap_or_else(|| root.join("tracking").join(name).join("identity-state.json"))
+    }
+
+    fn source_identity_path(root: &Path, name: &str) -> PathBuf {
+        root.join("tracking").join(name).join("identity-state.json")
+    }
+
+    fn synthesize_identity(
+        set: &crate::tracking::TrackingSet,
+        ids: &[u64],
+    ) -> Result<TrackingIdentityState, String> {
+        let track_of_detection = ids
+            .iter()
+            .enumerate()
+            .map(|(row, id)| {
+                Ok((
+                    ScopedId::at_time(set.time_of_row[row], *id),
+                    *set.track_of_row.get(row).ok_or("tracking row is missing")?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let mut links = BTreeMap::new();
+        for node in set.tracks.values() {
+            for pair in node.rows.windows(2) {
+                links.insert(
+                    (
+                        ScopedId::at_time(set.time_of_row[pair[0]], ids[pair[0]]),
+                        ScopedId::at_time(set.time_of_row[pair[1]], ids[pair[1]]),
+                    ),
+                    crate::tracking::KIND_CONTINUE,
+                );
+            }
+            let Some(&last) = node.rows.last() else {
+                continue;
+            };
+            for edge in &node.children {
+                let Some(&first) = set
+                    .tracks
+                    .get(&edge.track)
+                    .and_then(|child| child.rows.first())
+                else {
+                    continue;
+                };
+                links.insert(
+                    (
+                        ScopedId::at_time(set.time_of_row[last], ids[last]),
+                        ScopedId::at_time(set.time_of_row[first], ids[first]),
+                    ),
+                    edge.kind,
+                );
+            }
+        }
+        TrackingIdentityState::new(track_of_detection, set.lineage_of_track.clone(), links)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn mutate_identity(
+        &self,
+        root: &Path,
+        name: &str,
+        request: TrackingEditRequest,
+    ) -> Result<TrackingEditResponse, String> {
+        validate_feature_name(name)?;
+        let data = self.context.dataset(root)?;
+        let set = data
+            .tracking
+            .iter()
+            .find(|set| set.detections == name)
+            .ok_or("unknown tracking result")?;
+        let table = data
+            .objects
+            .iter()
+            .find(|table| table.name == name)
+            .ok_or("unknown object table")?;
+        let ids = table.ids.as_ref().ok_or("tracking table has no IDs")?;
+        let target = self.identity_path(root, name);
+        let directory = target.parent().expect("identity state has parent");
+        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(directory.join(".identity.lock"))
+            .map_err(|error| error.to_string())?;
+        FileExt::lock_exclusive(&lock).map_err(|error| error.to_string())?;
+        let source = Self::source_identity_path(root, name);
+        let mut state = if target.is_file() {
+            serde_json::from_slice(&fs::read(&target).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?
+        } else if source.is_file() {
+            serde_json::from_slice(&fs::read(source).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?
+        } else {
+            Self::synthesize_identity(set, ids)?
+        };
+        let transaction_id = request.transaction_id;
+        let mut edit = state
+            .apply(request.expected_revision, request.operation)
+            .map_err(|error| error.to_string())?;
+        edit.transaction_id = transaction_id;
+        let temporary = directory.join(".identity-state.tmp");
+        fs::write(
+            &temporary,
+            serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        fs::rename(temporary, &target).map_err(|error| error.to_string())?;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("identity-edits.jsonl"))
+            .map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut log, &edit).map_err(|error| error.to_string())?;
+        log.write_all(b"\n").map_err(|error| error.to_string())?;
+        log.sync_all().map_err(|error| error.to_string())?;
+        drop(data);
+        self.context.invalidate_dataset(root)?;
+        Ok(TrackingEditResponse {
+            revision: state.revision,
+            edit,
+        })
+    }
+}
+
+fn validate_feature_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        Err("invalid segmentation name".into())
+    } else {
+        Ok(())
     }
 }
 
