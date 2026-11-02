@@ -296,7 +296,7 @@ fn chunk_cache_serves_repeat_frames_and_level_choice_skips_levels_that_cannot_fi
 }
 
 #[test]
-fn viewer_warmed_xy_chunks_feed_the_same_sam_crop_without_source_reads() {
+fn repeated_xy_crops_reuse_decoded_chunks() {
     let dir = tempfile::tempdir().unwrap();
     let root = chunked_two_level_store(dir.path(), [(64, 64, 1), (32, 32, 1)], [1, 1, 32, 32]);
     let mut session = LocalSession::default();
@@ -304,12 +304,12 @@ fn viewer_warmed_xy_chunks_feed_the_same_sam_crop_without_source_reads() {
     session.prepare_default_portable_image_layer().unwrap();
     let cache = session.dataset_pixels().cache();
 
-    let (_, extent) = portable_xy_tile_png(&session, 0, 0, 0, 64, &[]).unwrap();
-    assert_eq!(extent, [64, 64]);
+    let first = portable_xy_crop_rgba(&session, 0, [0.0, 0.0, 64.0, 64.0], 64).unwrap();
+    assert_eq!((first.width, first.height), (64, 64));
     let warmed = cache.stats();
     assert_eq!(
         warmed.source_reads, 4,
-        "the viewer warms four source chunks"
+        "the first crop warms four source chunks"
     );
 
     let crop = portable_xy_crop_rgba(&session, 0, [0.0, 0.0, 64.0, 64.0], 64).unwrap();
@@ -318,11 +318,11 @@ fn viewer_warmed_xy_chunks_feed_the_same_sam_crop_without_source_reads() {
     assert_eq!(crop.rgba.len(), 64 * 64 * 4);
     assert_eq!(
         reused.source_reads, warmed.source_reads,
-        "SAM composition must reuse the viewer's decoded chunks"
+        "the second crop must reuse decoded chunks"
     );
     assert!(
         reused.hits_decoded > warmed.hits_decoded,
-        "the SAM crop should register decoded cache hits"
+        "the second crop should register decoded cache hits"
     );
 }
 
@@ -1721,7 +1721,7 @@ fn unique_voxel_store(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn orthogonal_tiles_and_profiles_decode_float_and_signed_pyramid_samples() {
+fn orthogonal_profiles_decode_float_and_signed_pyramid_samples() {
     // Every XYZ coordinate has a distinct fractional or signed value. Test every plane,
     // border chunks and both native/coarse levels against the original numeric samples.
     for dtype in ["<f4", "<i2", "<u2"] {
@@ -1784,38 +1784,10 @@ fn orthogonal_tiles_and_profiles_decode_float_and_signed_pyramid_samples() {
                 OrthogonalPlane::Xz,
                 OrthogonalPlane::Yz,
             ] {
-                let (png, extent) = portable_plane_tile_png(
-                    &session,
-                    plane,
-                    level,
-                    0,
-                    0,
-                    0,
-                    64,
-                    &[(0, [-100., 700.])],
-                )
-                .unwrap();
-                let mut reader = png::Decoder::new(std::io::Cursor::new(png))
-                    .read_info()
-                    .unwrap();
-                let mut rgba = vec![0; reader.output_buffer_size()];
-                reader.next_frame(&mut rgba).unwrap();
-                for v in 0..extent[1] {
-                    for u in 0..extent[0] {
-                        let xyz = plane.frame().plane_to_xyz([u as u64, v as u64], 0);
-                        let expected = ((sample(xyz) + 100.) / 800. * 255.).round() as i32;
-                        let offset = ((v * extent[0] + u) * 4) as usize;
-                        assert!(
-                            (rgba[offset + 3] as i32 - expected).abs() <= 1,
-                            "{dtype} level {level} {plane:?} {xyz:?}: alpha {} expected {expected}",
-                            rgba[offset + 3]
-                        );
-                    }
-                }
-                let end = [(extent[0] - 1) as f64, (extent[1] - 1) as f64];
                 let shape0 = [9u64, 7, 5];
                 let shape = if level == 0 { shape0 } else { [5u64, 4, 3] };
                 let (ha, va, _) = plane.frame().axis_indices();
+                let end = [(shape[ha] - 1) as f64, (shape[va] - 1) as f64];
                 let end0 = [
                     end[0] * shape0[ha] as f64 / shape[ha] as f64,
                     end[1] * shape0[va] as f64 / shape[va] as f64,

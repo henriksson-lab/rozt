@@ -24,6 +24,35 @@ fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
         );
     }
 }
+
+#[test]
+fn application_services_do_not_accept_transport_extractors_or_transport_errors() {
+    let jobs = include_str!("job_routes.rs");
+    let job_service = jobs
+        .split("impl JobAdmissionService")
+        .nth(1)
+        .and_then(|tail| tail.split("async fn resolve_submission").next())
+        .expect("job admission service source");
+    for forbidden in ["Identity", "State<", "Json<", "CanonicalApiError"] {
+        assert!(
+            !job_service.contains(forbidden),
+            "job admission service regained transport type {forbidden}"
+        );
+    }
+
+    let catalog = include_str!("catalog_routes.rs");
+    let catalog_service = catalog
+        .split("impl CatalogService")
+        .nth(1)
+        .and_then(|tail| tail.split("fn invalidate_publication_authority").next())
+        .expect("catalog service source");
+    for forbidden in ["State<", "Json<", "CanonicalApiError", "StatusCode"] {
+        assert!(
+            !catalog_service.contains(forbidden),
+            "catalog service regained transport type {forbidden}"
+        );
+    }
+}
 use axum::{
     body::{to_bytes, Body},
     http::Request,
@@ -2007,17 +2036,6 @@ async fn pending_session_bound_rejects_a_new_session_without_evicting_another() 
     ));
     assert_eq!(pending.by_session.len(), MAX_PENDING_SESSIONS);
     assert!(!pending.by_session.contains_key(&SessionId::Socket(99)));
-}
-
-#[test]
-fn xy_tile_windows_are_validated_before_rendering() {
-    assert_eq!(
-        parse_xy_tile_windows(Some("0:10:200,3:4.5:9")).unwrap(),
-        vec![(0, [10.0, 200.0]), (3, [4.5, 9.0])]
-    );
-    assert!(parse_xy_tile_windows(Some("0:200:10")).is_err());
-    assert!(parse_xy_tile_windows(Some("0:nan:10")).is_err());
-    assert!(parse_xy_tile_windows(Some("0:1")).is_err());
 }
 
 #[test]

@@ -10,12 +10,15 @@ use crate::app::{
     Annotation, AnnotationDrag, AnnotationHandle, AnnotationTool, Arc, CancellationToken, Geometry,
     HashMap, PaneId, PanePreset, Plane, PlaneChannelDisplayKey, PlaneDisplayKey,
     PlaneLabelDisplayKey, PlaneLayerMapping, PlaneRetryState, PlaneViewport, RawChunkCache,
-    RawChunkRequest, RawLabelLayer, RawLabelTileKey, RawPlaneState, RawPlaneSurface, RawPlaneTile,
-    RawTextureKey, RawTextureValues, Rc, RefCell, Session, SourcePlanKey, CHUNKS_PER_REQUEST,
+    RawChunkRequest, RawLabelLayer, RawLabelTileKey, RawPlaneState, RawPlaneTile, RawTextureKey,
+    RawTextureValues, Rc, RefCell, Session, SourcePlanKey, CHUNKS_PER_REQUEST,
 };
 use futures::StreamExt;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
+
+mod raw_plane_surface;
+pub(in crate::app) use raw_plane_surface::RawPlaneSurface;
 
 /// Shared centre-first policy for intensity chunks and label tiles. Payload planning/decoding
 /// remains format-specific; batching and concurrency do not.

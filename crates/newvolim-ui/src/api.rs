@@ -1324,74 +1324,6 @@ pub fn datasets_metadata_refresh_url(origin: &str) -> String {
     empty_route_path::<endpoints::LegacyDatasetsMetadataRefresh>(origin)
 }
 
-pub fn xy_tile_url(
-    origin: &str,
-    dataset: &str,
-    level: u32,
-    tile_x: u32,
-    tile_y: u32,
-    timepoint: u32,
-    generation: u64,
-    windows: &[(usize, [f64; 2])],
-) -> String {
-    let windows = windows
-        .iter()
-        .map(|(channel, [start, end])| format!("{channel}:{start}:{end}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{}?render=scalar-v2&t={timepoint}&v={generation}&windows={windows}",
-        route_path::<endpoints::LegacyDatasetTile>(
-            origin,
-            &endpoints::DatasetTilePath {
-                dataset: dataset.into(),
-                level,
-                tile_x,
-                tile_y
-            },
-        )
-    )
-}
-
-pub fn plane_tile_url(
-    origin: &str,
-    dataset: &str,
-    plane: OrthogonalPlane,
-    level: u32,
-    cut: u32,
-    tile_u: u32,
-    tile_v: u32,
-    tile_edge: u32,
-    timepoint: u32,
-    source_revision: &str,
-    recipe: &TileDisplayRecipe,
-) -> String {
-    // Render semantics are part of the immutable HTTP cache key. Older releases
-    // interpreted float/signed words as integers; never reuse their cached white tiles.
-    let query = serde_urlencoded::to_string(&endpoints::XyTileQuery {
-        windows: None,
-        edge: Some(tile_edge),
-        revision: Some(source_revision.to_owned()),
-        recipe: Some(newvolim_protocol::QueryValueV1(recipe.clone())),
-        t: Some(timepoint),
-    })
-    .expect("typed tile query serializes");
-    scoped_url(format!(
-        "{}?{query}",
-        route_path::<endpoints::LegacyDatasetPlaneTile>(
-            origin,
-            &endpoints::DatasetPlaneTilePath {
-                dataset: dataset.into(),
-                plane: plane.route_token().into(),
-                level,
-                cut,
-                tile_u,
-                tile_v
-            },
-        )
-    ))
-}
-
 /// Keep a source-aligned tile near one physical screen tile across zoom levels. At ordinary
 /// pyramid scales 512px tiles minimize requests; once level zero is magnified, smaller tiles
 /// prevent one request from reading and encoding a large off-screen area.
@@ -2086,22 +2018,6 @@ mod tests {
                 &[0, 2],
             ),
             "http://h/v1/datasets/a%20b/profile/yz?level=3&u0=1.5&v0=2&u1=8&v1=9.5&cut=4&channels=0,2"
-        );
-        assert_eq!(
-            plane_tile_url(
-                "http://h",
-                "a b",
-                OrthogonalPlane::Xz,
-                2,
-                7,
-                3,
-                4,
-                128,
-                0,
-                "rev 9",
-                &TileDisplayRecipe { layers: Vec::new() },
-            ),
-            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?edge=128&revision=rev+9&recipe=json-v1%3A%7B%22layers%22%3A%5B%5D%7D&t=0"
         );
         assert_eq!(adaptive_plane_tile_edge([0.5, 1.0]), 512);
         assert_eq!(adaptive_plane_tile_edge([1.1, 1.0]), 512);

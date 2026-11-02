@@ -339,26 +339,6 @@ pub struct DatasetMovieKeyframePath {
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DatasetTilePath {
-    pub dataset: String,
-    pub level: u32,
-    pub tile_x: u32,
-    pub tile_y: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DatasetPlaneTilePath {
-    pub dataset: String,
-    pub plane: String,
-    pub level: u32,
-    pub cut: u32,
-    pub tile_u: u32,
-    pub tile_v: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetPropagationSlicePath {
     pub dataset: String,
     pub id: String,
@@ -431,18 +411,6 @@ pub struct LabelValueQuery {
 pub struct RegionQuery {
     pub label: String,
     pub objects: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct XyTileQuery {
-    pub windows: Option<String>,
-    #[serde(default)]
-    pub edge: Option<u32>,
-    pub revision: Option<String>,
-    pub recipe: Option<newvolim_protocol::QueryValueV1<newvolim_protocol::TileDisplayRecipe>>,
-    #[serde(default)]
-    pub t: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -2000,22 +1968,9 @@ declare_compat_transport_route!(LegacyDatasetZarr, Get,
         handler_path = (String, String), query = NoParameters, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/*"));
-declare_compat_transport_route!(LegacyDatasetTile, Get,
-        "/v1/datasets/{dataset}/tiles/xy/{level}/{tileX}/{tileY}",
-        path_params = DatasetTilePath, handler_path = (String, u32, u32, u32),
-        query = XyTileQuery, body = (), response = Vec<u8>, access = AccessClass::Read,
-        request_content = WireContentType::Json,
-        response_content = WireContentType::Binary("image/png"));
 declare_compat_transport_route!(LegacyDatasetsThumbnail, Get,
         "/v1/datasets/{dataset}/thumbnail", path_params = DatasetPath, handler_path = String,
         query = ThumbnailQuery, body = (), response = Vec<u8>, access = AccessClass::Read,
-        request_content = WireContentType::Json,
-        response_content = WireContentType::Binary("image/png"));
-declare_compat_transport_route!(LegacyDatasetPlaneTile, Get,
-        "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tileU}/{tileV}",
-        path_params = DatasetPlaneTilePath,
-        handler_path = (String, String, u32, u32, u32, u32), query = XyTileQuery,
-        body = (), response = Vec<u8>, access = AccessClass::Read,
         request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
 declare_compat_transport_route!(LegacyLabelsRawPlaneTile, Get,

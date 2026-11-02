@@ -36,31 +36,27 @@ impl CatalogCommandError {
     }
 }
 
-impl From<CanonicalApiError> for CatalogCommandError {
-    fn from(error: CanonicalApiError) -> Self {
-        let (status, message) = error.into_parts();
-        let kind = match status {
-            StatusCode::BAD_REQUEST => CatalogCommandErrorKind::Invalid,
-            StatusCode::NOT_FOUND => CatalogCommandErrorKind::NotFound,
-            StatusCode::CONFLICT => CatalogCommandErrorKind::Conflict,
-            StatusCode::SERVICE_UNAVAILABLE => CatalogCommandErrorKind::Unavailable,
-            _ => CatalogCommandErrorKind::Internal,
-        };
-        Self { kind, message }
-    }
+fn catalog_command_error_from_api(error: CanonicalApiError) -> CatalogCommandError {
+    let (status, message) = error.into_parts();
+    let kind = match status {
+        StatusCode::BAD_REQUEST => CatalogCommandErrorKind::Invalid,
+        StatusCode::NOT_FOUND => CatalogCommandErrorKind::NotFound,
+        StatusCode::CONFLICT => CatalogCommandErrorKind::Conflict,
+        StatusCode::SERVICE_UNAVAILABLE => CatalogCommandErrorKind::Unavailable,
+        _ => CatalogCommandErrorKind::Internal,
+    };
+    CatalogCommandError { kind, message }
 }
 
-impl From<CatalogCommandError> for CanonicalApiError {
-    fn from(error: CatalogCommandError) -> Self {
-        let status = match error.kind {
-            CatalogCommandErrorKind::Invalid => StatusCode::BAD_REQUEST,
-            CatalogCommandErrorKind::NotFound => StatusCode::NOT_FOUND,
-            CatalogCommandErrorKind::Conflict => StatusCode::CONFLICT,
-            CatalogCommandErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            CatalogCommandErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self::new(status, error.message)
-    }
+pub(super) fn catalog_command_error_to_api(error: CatalogCommandError) -> CanonicalApiError {
+    let status = match error.kind {
+        CatalogCommandErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        CatalogCommandErrorKind::NotFound => StatusCode::NOT_FOUND,
+        CatalogCommandErrorKind::Conflict => StatusCode::CONFLICT,
+        CatalogCommandErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        CatalogCommandErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    CanonicalApiError::new(status, error.message)
 }
 
 impl CatalogService {
@@ -74,7 +70,7 @@ impl CatalogService {
     ) -> Result<CatalogDirectoryList, CatalogCommandError> {
         create_catalog_directory_transaction(self.state, request)
             .await
-            .map_err(Into::into)
+            .map_err(catalog_command_error_from_api)
     }
 
     async fn move_datasets(
@@ -83,7 +79,7 @@ impl CatalogService {
     ) -> Result<DatasetList, CatalogCommandError> {
         move_catalog_datasets_transaction(self.state, request)
             .await
-            .map_err(Into::into)
+            .map_err(catalog_command_error_from_api)
     }
 
     pub(super) async fn rescan_now(
@@ -94,7 +90,7 @@ impl CatalogService {
     ) -> Result<CatalogScanStatus, CatalogCommandError> {
         rescan_datasets_impl(self.state, invalidate_features, full_audit, mode)
             .await
-            .map_err(Into::into)
+            .map_err(catalog_command_error_from_api)
     }
 
     pub(super) async fn publish(
@@ -103,7 +99,7 @@ impl CatalogService {
     ) -> Result<CatalogScanStatus, CatalogCommandError> {
         publish_catalog_path_transaction(self.state, publication)
             .await
-            .map_err(Into::into)
+            .map_err(catalog_command_error_from_api)
     }
 }
 
@@ -447,7 +443,7 @@ pub(super) async fn create_catalog_directory(
         .create_directory(request)
         .await
         .map(Json)
-        .map_err(Into::into)
+        .map_err(catalog_command_error_to_api)
 }
 
 async fn create_catalog_directory_transaction(
@@ -851,7 +847,7 @@ pub(super) async fn move_catalog_datasets(
         .move_datasets(request)
         .await
         .map(Json)
-        .map_err(Into::into)
+        .map_err(catalog_command_error_to_api)
 }
 
 async fn move_catalog_datasets_transaction(

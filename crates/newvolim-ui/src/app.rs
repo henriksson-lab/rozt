@@ -1571,12 +1571,12 @@ fn keyboard_event_edits_field(ev: &web_sys::KeyboardEvent) -> bool {
 pub use app_component::App;
 use view::app_component;
 
-#[cfg(test)]
-use analysis_components::preserve_analysis_display;
 #[cfg(feature = "ui-page-analysis")]
 use analysis_components::AnalysisPage;
-use analysis_components::RawPlaneSurface;
+#[cfg(feature = "ui-page-analysis")]
 use features::analysis::components as analysis_components;
+#[cfg(test)]
+use features::analysis::display_state::preserve_analysis_display;
 
 #[derive(Clone, Copy)]
 struct EmbeddingCanvasTransform {
@@ -1873,6 +1873,7 @@ use raw_plane_components::raw_plane_display_key;
 use raw_plane_components::reproject_raw_plane_tiles;
 use raw_plane_components::selected_handle;
 use raw_plane_components::RawPlaneCanvas;
+use raw_plane_components::RawPlaneSurface;
 use view::raw_plane_components;
 
 #[derive(Clone)]

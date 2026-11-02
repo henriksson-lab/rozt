@@ -413,7 +413,7 @@ async fn coordinate_job_batch(
                     .jobs
                     .release_batch_output_reservations(&planned_child_ids);
                 let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
-                return Err(error.into());
+                return Err(super::job_admission_error_to_api(error));
             }
         };
         children.push((summary.id, Some(input.0)));

@@ -413,7 +413,7 @@ pub mod endpoints;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use newvolim_protocol::{JobSubmission, JobSummary};
+    use newvolim_protocol::{ApiProblem, JobSubmission, JobSummary};
 
     #[test]
     fn job_endpoint_contracts_are_stable() {
@@ -509,5 +509,35 @@ mod tests {
             assert_eq!(policy.codec_version, 1);
         }
         assert_eq!(<endpoints::SubmitJob as RouteContract>::COMPATIBILITY, None);
+    }
+
+    #[test]
+    fn render_inventory_contains_only_the_current_browser_transports() {
+        let paths = endpoints::inventory()
+            .map(|route| route.path)
+            .collect::<std::collections::BTreeSet<_>>();
+        for current in [
+            "/v1/datasets/{dataset}/portable/plan",
+            "/v1/datasets/{dataset}/portable/chunks",
+            "/v1/datasets/{dataset}/portable/source-plan",
+            "/v1/datasets/{dataset}/portable/source-chunks",
+            "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tileU}/{tileV}",
+        ] {
+            assert!(
+                paths.contains(current),
+                "missing current browser route {current}"
+            );
+        }
+        for retired in [
+            "/v1/datasets/{dataset}/tiles/xy/{level}/{tileX}/{tileY}",
+            "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tileU}/{tileV}",
+            "/v1/datasets/{dataset}/portable/rays",
+            "/v1/datasets/{dataset}/portable/scene",
+        ] {
+            assert!(
+                !paths.contains(retired),
+                "retired render route returned: {retired}"
+            );
+        }
     }
 }

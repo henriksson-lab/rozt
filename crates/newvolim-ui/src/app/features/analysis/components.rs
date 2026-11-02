@@ -2,19 +2,16 @@
 use crate::api::{
     collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
     CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
-    EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef, SourceChunkValues,
+    EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
 };
-use crate::app::http_client::{get_route_abortable, retire_source_stream};
+use crate::app::http_client::get_route_abortable;
 use crate::app::request_authority::RequestAuthority;
 use crate::app::{
-    api, build_raw_plane_tiles, format_gate_axis_value, format_job_timestamp,
-    metadata_property_text, physical_size, present_raw_plane_tiles, progressive_raw_plane_tiles,
-    raw_plane_display_key, reproject_raw_plane_tiles, spawn_local, AnalysisHistogramMode,
-    AnalysisImageRequestKey, AnalysisLabelPreference, Arc, ChannelColorPicker, ContrastRange,
-    Embedding3dTransform, EmbeddingCanvasTransform, EmbeddingProjector, HashMap, HashSet,
-    ImageViewState, PaneRenderSession, PendingImageView, PinGuard, Plane, PlanePaneController,
-    PlaneViewport, PresentedRawPlane, RawChunkKey, RawLabelLayer, RawPlaneIdentity, RawPlaneState,
-    Session, PLANE_FETCH_SETTLE_MS, RAW_BULK_BATCH_CHUNKS, RAW_FIRST_BATCH_CHUNKS,
+    api, format_gate_axis_value, format_job_timestamp, metadata_property_text, spawn_local,
+    AnalysisHistogramMode, AnalysisImageRequestKey, AnalysisLabelPreference, ChannelColorPicker,
+    ContrastRange, Embedding3dTransform, EmbeddingCanvasTransform, EmbeddingProjector, HashMap,
+    HashSet, ImageViewState, PendingImageView, Plane, PlanePaneController, PlaneViewport,
+    RawLabelLayer, RawPlaneState, RawPlaneSurface, Session,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -989,98 +986,6 @@ fn EmbeddingCanvas() -> impl IntoView {
     }
 }
 
-fn analysis_channel_key(channel: &ChannelSummary) -> Option<String> {
-    channel
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .map(str::to_lowercase)
-}
-
-fn analysis_default_windows(layers: &[LayerChannelSummary]) -> HashMap<(u64, usize), [f64; 2]> {
-    layers
-        .iter()
-        .flat_map(|layer| {
-            layer.channels.iter().map(move |channel| {
-                (
-                    (layer.layer_id, channel.source_index),
-                    [channel.window_start, channel.window_end],
-                )
-            })
-        })
-        .collect()
-}
-
-/// Carry an Analysis pane's display recipe to a different dataset without assuming that channel
-/// indices have the same meaning. Named channels are matched by name. Index fallback is limited
-/// to corresponding layers where at least one side is unnamed.
-pub(in crate::app) fn preserve_analysis_display(
-    previous: &[LayerChannelSummary],
-    previous_windows: &HashMap<(u64, usize), [f64; 2]>,
-    mut next: Vec<LayerChannelSummary>,
-) -> (Vec<LayerChannelSummary>, HashMap<(u64, usize), [f64; 2]>) {
-    let mut next_windows = analysis_default_windows(&next);
-    let next_layer_count = next.len();
-    for (next_layer_index, next_layer) in next.iter_mut().enumerate() {
-        let previous_layer = previous
-            .iter()
-            .find(|layer| layer.name == next_layer.name)
-            .or_else(|| {
-                (previous.len() == 1 && next_layer_count == 1)
-                    .then(|| previous.first())
-                    .flatten()
-            })
-            .or_else(|| {
-                previous
-                    .get(next_layer_index)
-                    .filter(|_| next_layer.name.is_empty())
-            });
-        if let Some(previous_layer) = previous_layer {
-            next_layer.visible = previous_layer.visible;
-        }
-        for next_channel in &mut next_layer.channels {
-            let named_match = analysis_channel_key(next_channel).and_then(|key| {
-                let mut matches = previous.iter().flat_map(|layer| {
-                    layer
-                        .channels
-                        .iter()
-                        .filter(|channel| analysis_channel_key(channel).as_deref() == Some(&key))
-                        .map(move |channel| (layer, channel))
-                });
-                let found = matches.next()?;
-                matches.next().is_none().then_some(found)
-            });
-            let index_match = previous_layer.and_then(|layer| {
-                layer
-                    .channels
-                    .iter()
-                    .find(|channel| channel.source_index == next_channel.source_index)
-                    .filter(|channel| {
-                        analysis_channel_key(next_channel).is_none()
-                            || analysis_channel_key(channel).is_none()
-                    })
-                    .map(|channel| (layer, channel))
-            });
-            let Some((old_layer, old_channel)) = named_match.or(index_match) else {
-                continue;
-            };
-            next_channel.enabled = old_channel.enabled;
-            next_channel.color_srgb = old_channel.color_srgb;
-            next_channel.opacity = old_channel.opacity;
-            next_channel.inverted = old_channel.inverted;
-            let window = previous_windows
-                .get(&(old_layer.layer_id, old_channel.source_index))
-                .copied()
-                .unwrap_or([old_channel.window_start, old_channel.window_end]);
-            next_channel.window_start = window[0];
-            next_channel.window_end = window[1];
-            next_windows.insert((next_layer.layer_id, next_channel.source_index), window);
-        }
-    }
-    (next, next_windows)
-}
-
 fn set_analysis_descriptor_display(
     image: &DatasetImageDescriptor,
     automatic: bool,
@@ -1090,10 +995,14 @@ fn set_analysis_descriptor_display(
 ) {
     let defaults = image.layers.clone();
     let (next_layers, next_windows) = if automatic || layers.get_untracked().is_empty() {
-        let windows = analysis_default_windows(&defaults);
+        let windows = super::display_state::default_windows(&defaults);
         (defaults, windows)
     } else {
-        preserve_analysis_display(&layers.get_untracked(), &windows.get_untracked(), defaults)
+        super::display_state::preserve_analysis_display(
+            &layers.get_untracked(),
+            &windows.get_untracked(),
+            defaults,
+        )
     };
     layers.set(next_layers);
     windows.set(next_windows);
@@ -1171,201 +1080,6 @@ fn AnalysisChannelRow(
                     }/><span class="slider-value">{move || format!("{:.0}%", state.get().opacity * 100.0)}</span></label>
             </Show>
         </div>
-    }
-}
-
-#[component]
-pub(in crate::app) fn RawPlaneSurface(
-    plane: Plane,
-    source: Signal<Option<(RawPlaneState, u32)>, LocalStorage>,
-) -> impl IntoView {
-    let canvas = NodeRef::<leptos::html::Canvas>::new();
-    let pane_session = PaneRenderSession::<RawPlaneIdentity>::new();
-    let pinned =
-        StoredValue::new_local(Vec::<PinGuard<RawChunkKey, Arc<SourceChunkValues>>>::new());
-    let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
-    let active_stream = StoredValue::new_local(
-        None::<(
-            String,
-            String,
-            newvolim_protocol::RenderClientId,
-            newvolim_protocol::RenderStreamId,
-        )>,
-    );
-    let error = RwSignal::new(None::<String>);
-    on_cleanup(move || {
-        if let Some((origin, dataset, render_client, stream)) = active_stream.get_value() {
-            spawn_local(async move {
-                let _ = retire_source_stream(&origin, &dataset, render_client, stream, None).await;
-            });
-        }
-        pane_session.cancel();
-        pinned.update_value(Vec::clear);
-    });
-    Effect::new(move |_| {
-        let Some((state, wanted_cut)) = source.get() else {
-            if let Some((origin, dataset, render_client, stream)) = active_stream.get_value() {
-                active_stream.set_value(None);
-                spawn_local(async move {
-                    let _ =
-                        retire_source_stream(&origin, &dataset, render_client, stream, None).await;
-                });
-            }
-            return;
-        };
-        let stream = (
-            state.origin.clone(),
-            state.dataset.clone(),
-            state.render_client,
-            state.render_stream,
-        );
-        if active_stream.get_value().as_ref() != Some(&stream) {
-            if let Some((origin, dataset, render_client, old)) = active_stream.get_value() {
-                spawn_local(async move {
-                    let _ = retire_source_stream(&origin, &dataset, render_client, old, None).await;
-                });
-            }
-            active_stream.set_value(Some(stream));
-        }
-        let Some(canvas_element) = canvas.get() else {
-            return;
-        };
-        let identity = RawPlaneIdentity {
-            tab_id: state.tab_id.clone(),
-            origin: state.origin.clone(),
-            dataset: state.dataset.clone(),
-            publication: state.publication,
-            source_revision: state.source_revision.clone(),
-            plane,
-            timepoint: state.timepoint,
-            cut: wanted_cut,
-            display_key: raw_plane_display_key(&state),
-        };
-        let (fallback_width, fallback_height) = physical_size(&canvas_element.clone().into());
-        let mut progressive_fallback = None;
-        if let Some(mut fallback) = last_presented
-            .get_value()
-            .filter(|presented| presented.identity == identity)
-        {
-            reproject_raw_plane_tiles(
-                &state,
-                plane,
-                wanted_cut,
-                [fallback_width, fallback_height],
-                &mut fallback.tiles,
-            );
-            let _ = present_raw_plane_tiles(
-                &canvas_element,
-                fallback_width,
-                fallback_height,
-                &fallback.tiles,
-                false,
-            );
-            progressive_fallback = Some(fallback.tiles);
-        }
-        let token = pane_session.request(identity.clone(), "webgl-plane");
-        let cancellation = pane_session.begin();
-        spawn_local(async move {
-            let canvas_element: web_sys::HtmlCanvasElement = canvas_element.clone();
-            let draw_cache = state.cache.clone();
-            if let Ok((width, height, tiles, desired, complete)) = build_raw_plane_tiles(
-                state.clone(),
-                plane,
-                wanted_cut,
-                &canvas_element,
-                false,
-                None,
-                &cancellation,
-            )
-            .await
-            {
-                if pane_session.accepts(token, &identity) && complete {
-                    match present_raw_plane_tiles(&canvas_element, width, height, &tiles, true) {
-                        Ok(_) => {
-                            last_presented.set_value(Some(PresentedRawPlane {
-                                identity: identity.clone(),
-                                tiles,
-                            }));
-                            let next_pins = desired
-                                .iter()
-                                .map(|request| draw_cache.pin(request))
-                                .collect();
-                            let _ = pinned.try_update_value(|current| *current = next_pins);
-                            error.set(None);
-                            pane_session.presenting(token, &identity);
-                        }
-                        Err(message) => {
-                            pane_session.fail(token, &identity, message.clone());
-                            error.set(Some(message.to_string()));
-                        }
-                    }
-                    return;
-                }
-            }
-            if !pane_session.accepts(token, &identity) {
-                return;
-            }
-            gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
-            if !pane_session.accepts(token, &identity) {
-                return;
-            }
-            let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
-            loop {
-                let result = build_raw_plane_tiles(
-                    state.clone(),
-                    plane,
-                    wanted_cut,
-                    &canvas_element,
-                    true,
-                    Some(batch_chunks),
-                    &cancellation,
-                )
-                .await;
-                if !pane_session.accepts(token, &identity) {
-                    return;
-                }
-                let (width, height, tiles, desired, complete) = match result {
-                    Ok(value) => value,
-                    Err(message) => {
-                        pane_session.fail(token, &identity, message.clone());
-                        error.set(Some(message.to_string()));
-                        return;
-                    }
-                };
-                let draw_tiles =
-                    progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
-                if let Err(message) =
-                    present_raw_plane_tiles(&canvas_element, width, height, &draw_tiles, true)
-                {
-                    pane_session.fail(token, &identity, message.clone());
-                    error.set(Some(message.to_string()));
-                    return;
-                }
-                error.set(None);
-                if complete {
-                    last_presented.set_value(Some(PresentedRawPlane {
-                        identity: identity.clone(),
-                        tiles,
-                    }));
-                    let next_pins = desired
-                        .iter()
-                        .map(|request| draw_cache.pin(request))
-                        .collect();
-                    let _ = pinned.try_update_value(|current| *current = next_pins);
-                    pane_session.presenting(token, &identity);
-                    return;
-                }
-                pane_session.refining(token, &identity);
-                batch_chunks = RAW_BULK_BATCH_CHUNKS;
-                gloo_timers::future::TimeoutFuture::new(0).await;
-            }
-        });
-    });
-    view! {
-        <canvas class="raw-plane-canvas" node_ref=canvas></canvas>
-        {move || error.get().map(|message| view! {
-            <div class="pane-empty raw-plane-error">{message}</div>
-        })}
     }
 }
 

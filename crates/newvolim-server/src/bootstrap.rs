@@ -13,12 +13,12 @@ use super::{
     dataset_label_review_item, dataset_label_value, dataset_lineage_annotations,
     dataset_list_entries, dataset_object_export, dataset_object_gate_evaluate,
     dataset_object_gate_plot, dataset_object_item, dataset_object_markers, dataset_object_review,
-    dataset_object_row, dataset_objects, dataset_plane_profile, dataset_plane_tile,
+    dataset_object_row, dataset_objects, dataset_plane_profile,
     dataset_region_counts, dataset_segment_info, dataset_segment_map, dataset_segmentation_trash,
     dataset_settings, dataset_thumbnail, dataset_tracking_band, dataset_tracking_lineage,
     dataset_tracking_overview, dataset_tracking_resolve, dataset_tracking_series,
     dataset_tracking_series_batch, dataset_tracking_track, dataset_tracking_trails,
-    dataset_xy_tile, delete_annotation, delete_annotation_layer, delete_bookmark,
+    delete_annotation, delete_annotation_layer, delete_bookmark,
     delete_job_launch_draft, delete_movie, delete_sam_mask_session, delete_sam_work_area,
     delete_upload, detach_annotation, detach_dataset_fragment, edit_physical_object, endpoints,
     export_annotation_geojson, frame_socket, get_annotation_snapshot, get_bookmark, get_collection,
@@ -858,14 +858,12 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::LegacyJobsRetryCleanup, _, _>(retry_job_cleanup)
         .bound_json_route::<endpoints::LegacyJobsRetry, _, _>(retry_job)
         .bound_transport_route::<endpoints::LegacyDatasetZarr, _, _>(read_zarr_asset)
-        .bound_transport_route::<endpoints::LegacyDatasetTile, _, _>(dataset_xy_tile)
         .bound_transport_route::<endpoints::LegacyDatasetsThumbnail, _, _>(dataset_thumbnail)
         .bound_json_route::<endpoints::LegacyDatasetImageDescriptor, _, _>(dataset_image_descriptor)
         .bound_json_route::<endpoints::LegacyDatasetMetadataGet, _, _>(dataset_image_metadata)
         .bound_json_route::<endpoints::LegacyDatasetMetadataReplace, _, _>(
             replace_dataset_image_metadata,
         )
-        .bound_transport_route::<endpoints::LegacyDatasetPlaneTile, _, _>(dataset_plane_tile)
         .bound_json_route::<endpoints::LegacyDatasetFeatures, _, _>(dataset_features)
         .bound_json_route::<endpoints::LegacyAnnotationSnapshotsList, _, _>(
             list_annotation_snapshots,

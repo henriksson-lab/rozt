@@ -1394,11 +1394,9 @@ pub use slices::portable_orthogonal_slices;
 pub use slices::portable_orthogonal_slices_for_view;
 pub use slices::portable_plane_crop_rgba;
 pub use slices::portable_plane_line_profile;
-pub use slices::portable_plane_tile_png;
 pub use slices::portable_pyramid_shapes_xyz;
 pub use slices::portable_xy_crop_rgba;
 pub use slices::portable_xy_line_profile;
-pub use slices::portable_xy_tile_png;
 pub use slices::rgba_over_black_rgb;
 
 #[derive(Clone, Debug, PartialEq)]

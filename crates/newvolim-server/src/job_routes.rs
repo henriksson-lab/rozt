@@ -621,7 +621,7 @@ async fn resolve_compatibility(
         return Ok(basic);
     }
     let submission = compatibility_submission(&state, request)?;
-    resolve_submission(state, identity, submission)
+    resolve_submission(state, &identity.0, submission)
         .await
         .map(|resolved| resolved.compatibility)
 }
@@ -980,7 +980,7 @@ pub(super) async fn submit_job(
     submit_job_impl(state, identity, request, false, None)
         .await
         .map(|summary| (StatusCode::ACCEPTED, Json(summary)))
-        .map_err(Into::into)
+        .map_err(job_admission_error_to_api)
 }
 
 /// The immutable result of definition evaluation.  No scheduler or persistence code is allowed
@@ -1012,57 +1012,50 @@ struct JobAdmissionError {
     message: String,
 }
 
-impl From<CanonicalApiError> for JobAdmissionError {
-    fn from(error: CanonicalApiError) -> Self {
-        let (status, message) = error.into_parts();
-        let kind = match status {
-            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => JobAdmissionErrorKind::Invalid,
-            StatusCode::CONFLICT => JobAdmissionErrorKind::Conflict,
-            StatusCode::SERVICE_UNAVAILABLE => JobAdmissionErrorKind::Unavailable,
-            _ => JobAdmissionErrorKind::Internal,
-        };
-        Self { kind, message }
-    }
+fn job_admission_error_from_api(error: CanonicalApiError) -> JobAdmissionError {
+    let (status, message) = error.into_parts();
+    let kind = match status {
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => JobAdmissionErrorKind::Invalid,
+        StatusCode::CONFLICT => JobAdmissionErrorKind::Conflict,
+        StatusCode::SERVICE_UNAVAILABLE => JobAdmissionErrorKind::Unavailable,
+        _ => JobAdmissionErrorKind::Internal,
+    };
+    JobAdmissionError { kind, message }
 }
 
-impl From<JobAdmissionError> for CanonicalApiError {
-    fn from(error: JobAdmissionError) -> Self {
-        let status = match error.kind {
-            JobAdmissionErrorKind::Invalid => StatusCode::BAD_REQUEST,
-            JobAdmissionErrorKind::Conflict => StatusCode::CONFLICT,
-            JobAdmissionErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            JobAdmissionErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self::new(status, error.message)
-    }
+fn job_admission_error_to_api(error: JobAdmissionError) -> CanonicalApiError {
+    let status = match error.kind {
+        JobAdmissionErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        JobAdmissionErrorKind::Conflict => StatusCode::CONFLICT,
+        JobAdmissionErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        JobAdmissionErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    CanonicalApiError::new(status, error.message)
 }
 
 #[derive(Clone)]
 struct JobAdmissionService {
-    state: AppState,
+    jobs: JobStore,
+    auth: crate::auth_store::AuthStore,
 }
 
 impl JobAdmissionService {
-    fn new(state: AppState) -> Self {
-        Self { state }
+    fn new(jobs: JobStore, auth: crate::auth_store::AuthStore) -> Self {
+        Self { jobs, auth }
     }
 
     async fn admit(
         self,
-        identity: Identity,
-        request: JobSubmission,
+        actor: String,
+        resolved: ResolvedSubmission,
         deferred: bool,
         reserved_job_id: Option<String>,
     ) -> Result<JobSummary, JobAdmissionError> {
-        let resolved = resolve_submission(self.state.clone(), &identity, request)
-            .await
-            .map_err(JobAdmissionError::from)?;
         let _admission_evidence = (
             &resolved.compatibility.compatibility_token,
             &resolved.digest,
         );
-        let actor = identity.0;
-        let jobs = self.state.jobs.clone();
+        let jobs = self.jobs.clone();
         let persisted_actor = actor.clone();
         let job = bounded_storage(move || {
             jobs.coordinator().submit_resolved(
@@ -1087,7 +1080,7 @@ impl JobAdmissionService {
             kind: JobAdmissionErrorKind::Invalid,
             message,
         })?;
-        if let Err(message) = self.state.auth.audit(&actor, "job.submit", &job.id) {
+        if let Err(message) = self.auth.audit(&actor, "job.submit", &job.id) {
             eprintln!("job submit audit failed after commit: {message}");
         }
         Ok(job)
@@ -1096,7 +1089,7 @@ impl JobAdmissionService {
 
 async fn resolve_submission(
     state: AppState,
-    identity: &Identity,
+    actor: &str,
     mut request: JobSubmission,
 ) -> Result<ResolvedSubmission, CanonicalApiError> {
     let policy = job_store::DEFINITION_REGISTRY
@@ -1115,11 +1108,7 @@ async fn resolve_submission(
             Some(project) => project,
             None => state
                 .movies
-                .get(
-                    &identity.0,
-                    request.input_dataset.as_str(),
-                    &payload.project_id,
-                )
+                .get(actor, request.input_dataset.as_str(), &payload.project_id)
                 .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
         };
         if project.revision != payload.project_revision {
@@ -1416,7 +1405,7 @@ async fn resolve_submission(
         Some(
             state
                 .uploads
-                .completed_root(&payload.upload_id, &identity.0)
+                .completed_root(&payload.upload_id, actor)
                 .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
         )
     } else {
@@ -1681,7 +1670,7 @@ async fn resolve_submission(
     // placement is intentionally absent: it is validated/reserved after scientific admission and
     // cannot change the resolved pixels, tables, model snapshot or semantic bindings.
     let compatibility_payload = serde_json::to_vec(&(
-        &identity.0,
+        actor,
         &request.definition_id,
         request.input_dataset.as_str(),
         request.input_dataset_version,
@@ -1736,8 +1725,12 @@ async fn submit_job_impl(
     deferred: bool,
     reserved_job_id: Option<String>,
 ) -> Result<JobSummary, JobAdmissionError> {
-    JobAdmissionService::new(state)
-        .admit(identity, request, deferred, reserved_job_id)
+    let actor = identity.0;
+    let resolved = resolve_submission(state.clone(), &actor, request)
+        .await
+        .map_err(job_admission_error_from_api)?;
+    JobAdmissionService::new(state.jobs.clone(), state.auth.clone())
+        .admit(actor, resolved, deferred, reserved_job_id)
         .await
 }
 
@@ -2115,7 +2108,7 @@ pub(super) async fn retry_job(
     // Compatibility-only V1 retry pins are intentionally ignored here.  Their dataset IDs remain
     // in the canonical payload, and the same definition evaluator used for new submissions
     // resolves fresh immutable pins and rejects changed/incompatible publications.
-    let resolved = resolve_submission(state.clone(), &identity, request)
+    let resolved = resolve_submission(state.clone(), &identity.0, request)
         .await
         .map_err(CanonicalApiError::from)?;
     let jobs = state.jobs.clone();

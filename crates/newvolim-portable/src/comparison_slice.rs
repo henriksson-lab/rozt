@@ -339,58 +339,6 @@ fn reference(
     ))
 }
 
-pub fn tile(
-    session: &LocalSession,
-    plane: newvolim_protocol::OrthogonalPlane,
-    level: u32,
-    cut: u32,
-    tile_u: u32,
-    tile_v: u32,
-    edge: u32,
-    windows: &[(usize, [f64; 2])],
-) -> Result<(Vec<u8>, [u32; 2]), String> {
-    let (shape, transform, zero) = reference(session, level)?;
-    let (h, v, c) = plane.frame().axis_indices();
-    let start = [
-        u64::from(tile_u) * u64::from(edge),
-        u64::from(tile_v) * u64::from(edge),
-    ];
-    if start[0] >= u64::from(shape[h]) || start[1] >= u64::from(shape[v]) {
-        return Err("comparison tile is outside reference image".into());
-    }
-    let size = [
-        (u64::from(shape[h]) - start[0]).min(u64::from(edge)) as u32,
-        (u64::from(shape[v]) - start[1]).min(u64::from(edge)) as u32,
-    ];
-    let mut coordinate = [0.; 3];
-    coordinate[h] = start[0] as f64;
-    coordinate[v] = start[1] as f64;
-    let mut origin = transform.voxel_to_world(coordinate);
-    origin[c] = zero.voxel_to_world(std::array::from_fn(|d| {
-        if d == c {
-            f64::from(cut)
-        } else {
-            0.
-        }
-    }))[c];
-    let horizontal =
-        transform.voxel_direction_to_world(std::array::from_fn(|d| if d == h { 1. } else { 0. }));
-    let vertical =
-        transform.voxel_direction_to_world(std::array::from_fn(|d| if d == v { 1. } else { 0. }));
-    let rgba = render(
-        session,
-        PhysicalSliceGrid {
-            origin,
-            horizontal,
-            vertical,
-            size,
-        },
-        windows,
-    )?;
-    let image = palace_png::RgbaFrame::new(size[0], size[1], rgba).map_err(|e| e.to_string())?;
-    Ok((palace_png::encode_rgba(&image), size))
-}
-
 pub fn viewport(
     session: &LocalSession,
     plane: newvolim_protocol::OrthogonalPlane,

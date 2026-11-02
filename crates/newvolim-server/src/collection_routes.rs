@@ -535,7 +535,8 @@ pub(super) async fn rescan_collections(
     // compatibility endpoint from exposing new collection manifests beside an old dataset map.
     CatalogService::new(state.clone())
         .rescan_now(false, true, CatalogScanMode::FullAudit)
-        .await?;
+        .await
+        .map_err(crate::catalog_routes::catalog_command_error_to_api)?;
     state
         .collection_catalog()?
         .summaries()

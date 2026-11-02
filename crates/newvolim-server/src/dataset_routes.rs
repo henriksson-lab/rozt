@@ -1,11 +1,10 @@
 use super::{
-    endpoints, feature_store, header, portable_plane_line_profile, portable_plane_tile_png,
-    portable_xy_crop_rgba, portable_xy_tile_png, scoped_blocking, tracking, zarr_asset_path,
+    endpoints, feature_store, header, portable_plane_line_profile, portable_xy_crop_rgba,
+    scoped_blocking, tracking, zarr_asset_path,
     AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, Extension, FeatureStore, HashSet,
     HeaderMap, HeaderName, HeaderValue, Identity, Instant, Json, LabelTileQuery, LabelValueQuery,
     LocalSession, ObjectsQuery, OrthogonalPlane, Path, PlaneProfileQuery, Query, RegionQuery,
-    SessionStore, State, StatusCode, ThumbnailQuery, TileDisplayRecipe, XyTileQuery,
-    MAX_ZARR_ASSET_BYTES,
+    State, StatusCode, ThumbnailQuery, TileDisplayRecipe, MAX_ZARR_ASSET_BYTES,
 };
 use axum::response::IntoResponse;
 use newvolim_portable::routes::ChannelStateInputExt;
@@ -1047,18 +1046,6 @@ pub(super) async fn dataset_region_counts(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-fn requested_tile_edge(query: &XyTileQuery) -> Result<u32, CanonicalApiError> {
-    let edge = query.edge.unwrap_or(XY_TILE_EDGE);
-    if matches!(edge, 64 | 128 | 256 | 512) {
-        Ok(edge)
-    } else {
-        Err(CanonicalApiError::from((
-            StatusCode::BAD_REQUEST,
-            "tile edge must be one of 64, 128, 256, or 512".to_owned(),
-        )))
-    }
-}
-
 pub(super) fn apply_tile_recipe(
     session: &mut LocalSession,
     recipe: Option<&TileDisplayRecipe>,
@@ -1123,28 +1110,6 @@ pub(super) fn apply_tile_recipe(
     Ok(())
 }
 
-fn validate_tile_revision(
-    sessions: &SessionStore,
-    dataset: &str,
-    root: &Path,
-    requested: Option<&str>,
-) -> Result<(), CanonicalApiError> {
-    let Some(requested) = requested else {
-        return Ok(());
-    };
-    let current = sessions
-        .revision_for(dataset, root)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    if requested == current {
-        Ok(())
-    } else {
-        Err(CanonicalApiError::from((
-            StatusCode::CONFLICT,
-            "dataset image revision changed; refresh its descriptor".to_owned(),
-        )))
-    }
-}
-
 /// A whole-field miniature. Rendering is deliberately separate from plate metadata so opening
 /// the file browser or plate layout never reads image chunks. The browser requests these images
 /// lazily for visible wells and its HTTP cache reuses them across plate visits.
@@ -1187,139 +1152,6 @@ pub(super) async fn dataset_thumbnail(
             (
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, max-age=86400"),
-            ),
-        ],
-        png,
-    )
-}
-
-pub(super) fn parse_xy_tile_windows(
-    encoded: Option<&str>,
-) -> Result<Vec<(usize, [f64; 2])>, String> {
-    let Some(encoded) = encoded.filter(|value| !value.is_empty()) else {
-        return Ok(Vec::new());
-    };
-    encoded
-        .split(',')
-        .map(|entry| {
-            let mut fields = entry.split(':');
-            let channel = fields
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| format!("invalid 2D channel window {entry:?}"))?;
-            let start: f64 = fields
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| format!("invalid 2D channel window {entry:?}"))?;
-            let end: f64 = fields
-                .next()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| format!("invalid 2D channel window {entry:?}"))?;
-            if fields.next().is_some() || !start.is_finite() || !end.is_finite() || start >= end {
-                return Err(format!("invalid 2D channel window {entry:?}"));
-            }
-            Ok((channel, [start, end]))
-        })
-        .collect()
-}
-
-pub(super) async fn dataset_xy_tile(
-    State(state): State<AppState>,
-    AxumPath((dataset, level, tile_x, tile_y)): AxumPath<(String, u32, u32, u32)>,
-    Query(query): Query<XyTileQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetTile>, CanonicalApiError> {
-    let tile_edge = requested_tile_edge(&query)?;
-    let root = state.resolve_dataset(&dataset)?;
-    let windows = parse_xy_tile_windows(query.windows.as_deref())
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    let sessions = state.sessions.clone();
-    validate_tile_revision(&sessions, &dataset, &root, query.revision.as_deref())?;
-    let recipe = query.recipe;
-    let timepoint = query.t;
-    let png = scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        apply_tile_recipe(&mut session, recipe.as_ref().map(|value| &value.0))?;
-        if let Some(timepoint) = timepoint {
-            session
-                .set_timepoint(timepoint)
-                .map_err(|error| error.to_string())?;
-        }
-        portable_xy_tile_png(&session, level, tile_x, tile_y, tile_edge, &windows)
-            .map(|(png, _)| png)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "tile task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    BinaryRouteResponse::<endpoints::LegacyDatasetTile>::from_parts(
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=31536000, immutable"),
-            ),
-        ],
-        png,
-    )
-}
-
-pub(super) async fn dataset_plane_tile(
-    State(state): State<AppState>,
-    AxumPath((dataset, plane, level, cut, tile_u, tile_v)): AxumPath<(
-        String,
-        String,
-        u32,
-        u32,
-        u32,
-        u32,
-    )>,
-    Query(query): Query<XyTileQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetPlaneTile>, CanonicalApiError> {
-    let tile_edge = requested_tile_edge(&query)?;
-    let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "plane must be xy, xz, or yz".to_owned(),
-        )
-    })?;
-    let root = state.resolve_dataset(&dataset)?;
-    let windows = parse_xy_tile_windows(query.windows.as_deref())
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    let sessions = state.sessions.clone();
-    validate_tile_revision(&sessions, &dataset, &root, query.revision.as_deref())?;
-    let recipe = query.recipe;
-    let timepoint = query.t;
-    let png = scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        apply_tile_recipe(&mut session, recipe.as_ref().map(|value| &value.0))?;
-        if let Some(timepoint) = timepoint {
-            session
-                .set_timepoint(timepoint)
-                .map_err(|error| error.to_string())?;
-        }
-        portable_plane_tile_png(
-            &session, plane, level, cut, tile_u, tile_v, tile_edge, &windows,
-        )
-        .map(|(png, _)| png)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "tile task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    BinaryRouteResponse::<endpoints::LegacyDatasetPlaneTile>::from_parts(
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=31536000, immutable"),
             ),
         ],
         png,

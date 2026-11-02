@@ -787,9 +787,9 @@ use newvolim_portable::{
     routes::{
         composite_scene_overlays, demand_scene_plan_only, empty_scene_frame,
         execute_portable_render_plan, palace_annotation_primitives, planned_scene_route_frame,
-        portable_plane_crop_rgba, portable_plane_line_profile, portable_plane_tile_png,
-        portable_pyramid_shapes_xyz, portable_xy_crop_rgba, portable_xy_tile_png,
-        rgba_over_black_rgb, scene_render_plan, source_chunk_plan_only, ChannelStateInput,
+        portable_plane_crop_rgba, portable_plane_line_profile, portable_pyramid_shapes_xyz,
+        portable_xy_crop_rgba, rgba_over_black_rgb, scene_render_plan, source_chunk_plan_only,
+        ChannelStateInput,
         ChannelStateInputExt, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
@@ -2219,7 +2219,6 @@ use dataset_routes::dataset_object_review;
 use dataset_routes::dataset_object_row;
 use dataset_routes::dataset_objects;
 use dataset_routes::dataset_plane_profile;
-use dataset_routes::dataset_plane_tile;
 use dataset_routes::dataset_region_counts;
 use dataset_routes::dataset_segment_info;
 use dataset_routes::dataset_segment_map;
@@ -2233,7 +2232,6 @@ use dataset_routes::dataset_tracking_series;
 use dataset_routes::dataset_tracking_series_batch;
 use dataset_routes::dataset_tracking_track;
 use dataset_routes::dataset_tracking_trails;
-use dataset_routes::dataset_xy_tile;
 use dataset_routes::detach_dataset_fragment;
 use dataset_routes::merge_dataset_segments;
 use dataset_routes::mutate_dataset_label_review;
@@ -2244,8 +2242,6 @@ use dataset_routes::mutate_dataset_tracking;
 use dataset_routes::paint_dataset_label;
 #[cfg(test)]
 use dataset_routes::parse_profile_channels;
-#[cfg(test)]
-use dataset_routes::parse_xy_tile_windows;
 use dataset_routes::read_zarr_asset;
 use dataset_routes::redo_dataset_segment_map;
 use dataset_routes::restore_dataset_segmentation;
@@ -2256,7 +2252,6 @@ use dataset_routes::XY_TILE_EDGE;
 
 type LabelValueQuery = endpoints::LabelValueQuery;
 type RegionQuery = endpoints::RegionQuery;
-type XyTileQuery = endpoints::XyTileQuery;
 type ThumbnailQuery = endpoints::ThumbnailQuery;
 type PlaneProfileQuery = endpoints::PlaneProfileQuery;
 
