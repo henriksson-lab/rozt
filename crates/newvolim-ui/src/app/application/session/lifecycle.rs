@@ -256,6 +256,12 @@ impl Session {
             workspace_requests,
             shell,
         );
+        let segmentation_trash =
+            super::segmentation_trash_controller::SegmentationTrashController::new(
+                resources,
+                workspace_requests,
+                shell,
+            );
         let annotation_mutations =
             super::annotation_mutation_controller::AnnotationMutationController::new(
                 dataset,
@@ -299,6 +305,7 @@ impl Session {
             reviews,
             object_queries,
             label_inspection,
+            segmentation_trash,
             render_lifecycle,
             annotations,
             annotation_mutations,

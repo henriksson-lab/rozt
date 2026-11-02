@@ -12,9 +12,7 @@ use crate::app::features::measurements::object_ui_state::typed_object_record;
 use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
 use crate::app::features::measurements::ui_state::MeasurementUiState;
 use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
-use crate::app::services::http_client::{
-    delete_route, download_bytes, get_route, post_route, post_route_bytes,
-};
+use crate::app::services::http_client::{download_bytes, get_route, post_route_bytes};
 use crate::label_presentation::{Label3dMode, MergePick};
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
 use crate::overlay_colors::assign_distinct_colors;
@@ -433,26 +431,7 @@ impl Session {
     }
 
     pub(in crate::app) fn trash_segmentation(self, name: String) {
-        let segmentation = self
-            .resources
-            .features()
-            .segmentations()
-            .get_untracked()
-            .into_iter()
-            .find(|segmentation| segmentation.name == name);
-        let contents = segmentation
-            .map(|segmentation| {
-                let mut groups = Vec::new();
-                if let Some(label) = segmentation.label {
-                    groups.push(format!("labels/{label}"));
-                }
-                if let Some(objects) = segmentation.objects {
-                    groups.push(format!("tables/{objects} (including review state)"));
-                }
-                groups.join(" and ")
-            })
-            .filter(|groups| !groups.is_empty())
-            .unwrap_or_else(|| "its label, object, and review groups".into());
+        let contents = self.segmentation_trash.contents_description(&name);
         if !window()
             .confirm_with_message(&format!(
                 "Move segmentation result ‘{name}’ to this dataset's trash?\n\nThis moves {contents}."
@@ -461,107 +440,33 @@ impl Session {
         {
             return;
         }
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let store = self.resources.measurements();
-        let empty = newvolim_protocol::NoParameters {};
-        let target = crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentationsTrash,
-        >(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetSegmentationPath {
-                dataset: identity.route_name.clone(),
-                name: name.clone(),
-            },
-            &empty,
-        );
-        spawn_local(async move {
-            let result = match target {
-                Ok(target) => delete_route(&target).await,
-                Err(error) => Err(error.into()),
-            };
-            if !self.workspace_requests.accepts(&identity) {
-                return;
-            }
-            match result {
-                Ok(_) => {
-                    if store
-                        .gate_editor()
-                        .get_untracked()
-                        .is_some_and(|editor| editor.object_name == name)
-                    {
-                        self.close_gate_editor();
-                    }
-                    self.refresh_features();
-                    self.refresh_segmentation_trash();
+        self.segmentation_trash.trash(
+            name,
+            Callback::new(move |effect| match effect {
+                super::segmentation_trash_controller::SegmentationTrashEffect::CloseGate => {
+                    self.close_gate_editor()
                 }
-                Err(message) => self.fail(message.to_string()),
-            }
-        });
+                super::segmentation_trash_controller::SegmentationTrashEffect::RefreshFeatures => {
+                    self.refresh_features()
+                }
+            }),
+        );
     }
 
     pub(in crate::app) fn refresh_segmentation_trash(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let features = self.resources.features();
-        let target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentationsTrashList,
-        >(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: identity.route_name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            let result = get_route(&target).await;
-            if !self.workspace_requests.accepts(&identity) {
-                return;
-            }
-            match result {
-                Ok(entries) => {
-                    features.dispatch_domain(FeatureDomainCommand::LoadSegmentationTrash(entries));
-                }
-                Err(message) => self.fail(format!("segmentation trash: {message}")),
-            }
-        });
+        self.segmentation_trash.refresh();
     }
 
     pub(in crate::app) fn restore_segmentation(self, id: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentationsRestore,
-        >(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetItemPath {
-                dataset: identity.route_name.clone(),
-                id: id.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            let result = post_route(&target, &()).await;
-            if !self.workspace_requests.accepts(&identity) {
-                return;
-            }
-            match result {
-                Ok(_) => {
-                    self.refresh_features();
-                    self.refresh_segmentation_trash();
+        self.segmentation_trash.restore(
+            id,
+            Callback::new(move |effect| match effect {
+                super::segmentation_trash_controller::SegmentationTrashEffect::RefreshFeatures => {
+                    self.refresh_features()
                 }
-                Err(message) => self.fail(message.to_string()),
-            }
-        });
+                super::segmentation_trash_controller::SegmentationTrashEffect::CloseGate => {}
+            }),
+        );
     }
 
     pub(in crate::app) fn open_gate_editor(self, name: String) {

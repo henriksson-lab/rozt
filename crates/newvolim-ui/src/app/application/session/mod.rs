@@ -35,6 +35,7 @@ mod review_controller;
 mod sam;
 mod scene;
 mod segment_map_controller;
+mod segmentation_trash_controller;
 mod shell_controller;
 pub(in crate::app) mod surface_controller;
 #[cfg(any(
@@ -134,6 +135,7 @@ pub(in crate::app) struct Session {
     reviews: review_controller::ReviewController,
     object_queries: object_query_controller::ObjectQueryController,
     label_inspection: label_inspection_controller::LabelInspectionController,
+    segmentation_trash: segmentation_trash_controller::SegmentationTrashController,
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
     annotation_mutations: annotation_mutation_controller::AnnotationMutationController,
