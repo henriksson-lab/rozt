@@ -168,6 +168,14 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
     crates/newvolim-server/src/jobs/store/store/execution.rs || true)
 
+# Recovery is likewise an explicit collaborator behind the JobStore composition boundary.
+while IFS=: read -r source line content; do
+    printf '%s:%s: recovery behavior returned to a scattered JobStore impl: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
+    crates/newvolim-server/src/jobs/store/store/recovery.rs || true)
+
 # Portable render implementations depend on canonical model/algorithm siblings, never on the
 # public `routes` facade or a catch-all `engine` dependency bag.
 while IFS=: read -r source line content; do

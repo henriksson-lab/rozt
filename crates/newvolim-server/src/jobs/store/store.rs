@@ -106,6 +106,7 @@ enum TerminalProjection {
 }
 
 mod recovery;
+use recovery::JobRecovery;
 
 mod cleanup_coordinator;
 
@@ -173,6 +174,34 @@ impl JobStore {
         input: &ResolvedJobInput,
     ) -> Result<PathBuf, String> {
         JobExecution::prepare_execution_root(self, id, input)
+    }
+
+    pub fn recover(
+        &self,
+        validator: DatasetVersionValidator,
+        dataset_change_hooks: Vec<DatasetChangeHook>,
+    ) -> Result<(), String> {
+        JobRecovery::recover(self, validator, dataset_change_hooks)
+    }
+
+    pub(crate) fn recover_clear_intents(&self) -> Result<(), String> {
+        JobRecovery::recover_clear_intents(self)
+    }
+
+    pub(crate) fn recover_incomplete_batch_admissions(&self) -> Result<(), String> {
+        JobRecovery::recover_incomplete_batch_admissions(self)
+    }
+
+    pub(in super::super) async fn reconcile_backend(&self, id: String, handle: BackendHandle) {
+        JobRecovery::reconcile_backend(self, id, handle).await
+    }
+
+    pub(super) async fn supervise_cancellation(&self, id: String, handle: BackendHandle) {
+        JobRecovery::supervise_cancellation(self, id, handle).await
+    }
+
+    pub(in super::super) fn finish_lost(&self, id: &str, message: &str) -> Result<(), String> {
+        JobRecovery::finish_lost(self, id, message)
     }
 
     /// Viewer/source reads participate in the same dataset lease graph as batch jobs. The owned

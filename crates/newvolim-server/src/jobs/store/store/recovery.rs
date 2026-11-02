@@ -14,26 +14,30 @@ use super::{
 };
 use crate::batch_backend::JobExecutionBackend;
 
-impl JobStore {
+pub(super) struct JobRecovery;
+
+impl JobRecovery {
     /// Load durable jobs and only then restart/reconcile work. Callers must install dataset-change
     /// hooks and the input-version validator before invoking this method.
     pub fn recover(
-        &self,
+        store: &JobStore,
         validator: DatasetVersionValidator,
         dataset_change_hooks: Vec<DatasetChangeHook>,
     ) -> Result<(), String> {
-        self.input_version_validator
+        store
+            .input_version_validator
             .set(validator)
             .map_err(|_| "job input validator was already installed".to_owned())?;
-        self.dataset_change_hooks
+        store
+            .dataset_change_hooks
             .set(dataset_change_hooks)
             .map_err(|_| "job dataset-change hooks were already installed".to_owned())?;
-        self.recover_incomplete_batch_admissions()?;
-        self.recover_clear_intents()?;
-        self.reap_retired_jobs()?;
-        let entries = fs::read_dir(self.root())
-            .map_err(|error| format!("read job root {}: {error}", self.root().display()))?;
-        let mut jobs = self.lock()?;
+        store.recover_incomplete_batch_admissions()?;
+        store.recover_clear_intents()?;
+        Self::reap_retired_jobs(store)?;
+        let entries = fs::read_dir(store.root())
+            .map_err(|error| format!("read job root {}: {error}", store.root().display()))?;
+        let mut jobs = store.lock()?;
         let mut reconcile = Vec::new();
         let mut restart = Vec::new();
         let mut recover_cancelled = Vec::new();
@@ -54,7 +58,7 @@ impl JobStore {
                 })
         }) {
             let directory = entry.path();
-            recover_projection_transition(&directory, &self.root())?;
+            recover_projection_transition(&directory, &store.root())?;
             let manifest_path = directory.join("manifest.json");
             let status_path = directory.join("status.json");
             let manifest_result = read_json::<JobManifest>(&manifest_path);
@@ -68,7 +72,7 @@ impl JobStore {
                         format!("Job status record is corrupt: {error}"),
                     );
                     commit_projection_transition(
-                        &self.root(),
+                        &store.root(),
                         &summary,
                         Some("corrupt"),
                         summary.error.as_deref(),
@@ -87,7 +91,7 @@ impl JobStore {
                     let manifest = recovery_manifest_from_summary(&summary);
                     write_json_atomic(&manifest_path, &manifest)?;
                     commit_projection_transition(
-                        &self.root(),
+                        &store.root(),
                         &summary,
                         Some("corrupt"),
                         summary.error.as_deref(),
@@ -120,7 +124,7 @@ impl JobStore {
                         payload_version: 0,
                         payload: Value::Null,
                         output: JobOutputTarget::default(),
-                        resources: self.profile.clone(),
+                        resources: store.profile.clone(),
                         artifact: None,
                         implementation_artifact: None,
                         model_artifact: None,
@@ -135,7 +139,7 @@ impl JobStore {
                     );
                     write_json_atomic(&manifest_path, &manifest)?;
                     commit_projection_transition(
-                        &self.root(),
+                        &store.root(),
                         &summary,
                         Some("corrupt"),
                         summary.error.as_deref(),
@@ -157,8 +161,8 @@ impl JobStore {
                     let output = resolved.separate_output.as_ref().ok_or_else(|| {
                         "prepared publication has no immutable separate-output plan".to_owned()
                     })?;
-                    publish_separate_output(self.output_root_for(output)?, output, &summary.id)?;
-                    publication = self.mark_publication_installed(&summary.id, publication)?;
+                    publish_separate_output(store.output_root_for(output)?, output, &summary.id)?;
+                    publication = store.mark_publication_installed(&summary.id, publication)?;
                 }
                 if publication.phase == DatasetPublicationPhase::Installed {
                     // A crash may occur after installation but before result augmentation. Repair
@@ -171,7 +175,7 @@ impl JobStore {
                     let result_path = directory.join("result.json");
                     if !output.destination_root.is_dir() || !result_path.is_file() {
                         cleanup_separate_output(
-                            self.output_root_for(output)?,
+                            store.output_root_for(output)?,
                             output,
                             &summary.id,
                         )?;
@@ -204,7 +208,7 @@ impl JobStore {
                         message.push_str(&format!("; quarantine failed: {quarantine}"));
                     }
                 }
-                mark_summary_lost(&self.root(), &mut summary, &message)?;
+                mark_summary_lost(&store.root(), &mut summary, &message)?;
                 true
             } else {
                 false
@@ -218,7 +222,7 @@ impl JobStore {
                     summary.progress.message =
                         "Recovered acknowledged publication finalization".into();
                     commit_projection_transition(
-                        &self.root(),
+                        &store.root(),
                         &summary,
                         Some("finalizingPublication"),
                         Some("Recovered acknowledged publication finalization"),
@@ -236,21 +240,21 @@ impl JobStore {
                     summary.progress.message =
                         "Recovered output awaiting catalog publication".into();
                     commit_projection_transition(
-                        &self.root(),
+                        &store.root(),
                         &summary,
                         Some("publishing"),
                         Some("Recovered output awaiting catalog publication"),
                         None,
                     )?;
                     if let Some(publication) = installed_publication.take() {
-                        self.mark_publication_ready(&summary.id, publication)?;
+                        store.mark_publication_ready(&summary.id, publication)?;
                     }
                 } else if summary.state == JobLifecycleState::AwaitingReview {
                     if !directory.join("review/artifacts.json").is_file()
                         || !directory.join("result.json").is_file()
                     {
                         mark_summary_lost(
-                            &self.root(),
+                            &store.root(),
                             &mut summary,
                             "Prepared review artifacts are unavailable after restart",
                         )?;
@@ -262,7 +266,7 @@ impl JobStore {
                     match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
                         Ok(_) => recover_cancelled.push(summary.id.clone()),
                         Err(error) => mark_summary_lost(
-                            &self.root(),
+                            &store.root(),
                             &mut summary,
                             &format!("Cleanup input is unavailable after restart: {error}"),
                         )?,
@@ -280,7 +284,7 @@ impl JobStore {
                     {
                         recover_succeeded.push(summary.id.clone());
                     } else if let Ok(handle) = handle {
-                        let backend = match self.backend_for_handle(&handle) {
+                        let backend = match store.backend_for_handle(&handle) {
                             Ok(backend) => Some(backend),
                             Err(error) => {
                                 // Availability is a property of this server incarnation, not a
@@ -300,7 +304,7 @@ impl JobStore {
                                 summary.progress.message = message.clone();
                                 summary.error = Some(message.clone());
                                 commit_projection_transition(
-                                    &self.root(),
+                                    &store.root(),
                                     &summary,
                                     Some(phase),
                                     Some(&message),
@@ -317,7 +321,7 @@ impl JobStore {
                                     summary.progress.message =
                                         "Reattached to running backend job".into();
                                     commit_projection_transition(
-                                        &self.root(),
+                                        &store.root(),
                                         &summary,
                                         Some("running"),
                                         Some("Reattached to running backend job"),
@@ -334,7 +338,7 @@ impl JobStore {
                                         recover_cancelled.push(summary.id.clone());
                                     } else {
                                         mark_summary_lost(
-                                        &self.root(),
+                                        &store.root(),
                                         &mut summary,
                                         "Cancelled backend ended but its output location is unavailable",
                                     )?;
@@ -342,7 +346,7 @@ impl JobStore {
                                 }
                                 Ok(BackendState::Exited) => {
                                     mark_summary_lost(
-                                        &self.root(),
+                                        &store.root(),
                                         &mut summary,
                                         "Backend job ended without durable terminal evidence",
                                     )?;
@@ -355,7 +359,7 @@ impl JobStore {
                                     summary.progress.message = message.clone();
                                     summary.error = Some(message.clone());
                                     commit_projection_transition(
-                                        &self.root(),
+                                        &store.root(),
                                         &summary,
                                         Some("backendUnavailable"),
                                         Some(&message),
@@ -366,7 +370,8 @@ impl JobStore {
                             }
                         }
                     } else if matches!(
-                        self.backends
+                        store
+                            .backends
                             .resolve_execution(&manifest.backend, manifest.backend_version),
                         Ok(JobExecutionBackend::Embedded(_))
                     ) && summary.state == JobLifecycleState::Cancelling
@@ -374,7 +379,7 @@ impl JobStore {
                         match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
                             Ok(_) => recover_cancelled.push(summary.id.clone()),
                             Err(error) => mark_summary_lost(
-                                &self.root(),
+                                &store.root(),
                                 &mut summary,
                                 &format!("Cancelled embedded job input is unavailable: {error}"),
                             )?,
@@ -385,7 +390,7 @@ impl JobStore {
                         match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
                             Ok(_) => recover_cancelled.push(summary.id.clone()),
                             Err(error) => mark_summary_lost(
-                                &self.root(),
+                                &store.root(),
                                 &mut summary,
                                 &format!("Cancelled queued job input is unavailable: {error}"),
                             )?,
@@ -405,7 +410,7 @@ impl JobStore {
                                 summary.progress.phase = "accepted".into();
                                 summary.progress.message = "Recovered queued job".into();
                                 commit_projection_transition(
-                                    &self.root(),
+                                    &store.root(),
                                     &summary,
                                     Some("accepted"),
                                     Some("Recovered queued job"),
@@ -414,14 +419,14 @@ impl JobStore {
                                 restart.push((summary.id.clone(), input));
                             }
                             Err(error) => mark_summary_lost(
-                                &self.root(),
+                                &store.root(),
                                 &mut summary,
                                 &format!("Queued job input is unavailable after restart: {error}"),
                             )?,
                         }
                     } else {
                         mark_summary_lost(
-                            &self.root(),
+                            &store.root(),
                             &mut summary,
                             "Local process handle is missing after restart",
                         )?;
@@ -449,13 +454,13 @@ impl JobStore {
             );
         }
         drop(jobs);
-        self.recover_batch_cancellations()?;
+        Self::recover_batch_cancellations(store)?;
         // A crash may happen after committing a terminal projection but before releasing its
         // upload lease. Recovery makes that release idempotent before accepting new deletions.
-        if let Ok(jobs) = self.lock() {
+        if let Ok(jobs) = store.lock() {
             for (id, _job) in jobs.iter().filter(|(_, job)| job.summary.state.terminal()) {
                 if let Ok(input) =
-                    read_json::<ResolvedJobInput>(&self.root().join(id).join("launch/input.json"))
+                    read_json::<ResolvedJobInput>(&store.root().join(id).join("launch/input.json"))
                 {
                     release_upload_lease(&input.input_root, id);
                 }
@@ -465,13 +470,13 @@ impl JobStore {
         // restarting any queued or reattached work so a new submission cannot claim the same
         // destination during recovery.
         {
-            let jobs = self.lock()?;
+            let jobs = store.lock()?;
             let active_ids = jobs
                 .iter()
                 .filter(|(_, job)| !job.summary.state.terminal())
                 .map(|(id, _)| id.clone())
                 .collect::<HashSet<_>>();
-            if let Ok(entries) = fs::read_dir(self.output_reservation_root.as_ref()) {
+            if let Ok(entries) = fs::read_dir(store.output_reservation_root.as_ref()) {
                 for entry in entries {
                     let entry =
                         entry.map_err(|error| format!("read output reservation entry: {error}"))?;
@@ -496,7 +501,7 @@ impl JobStore {
                         }
                         Err(error) => {
                             quarantine_output_reservation(
-                                &self.output_reservation_root,
+                                &store.output_reservation_root,
                                 &entry.path(),
                             )?;
                             eprintln!(
@@ -512,17 +517,17 @@ impl JobStore {
                     }
                 }
             }
-            let mut reservations = self
+            let mut reservations = store
                 .output_reservations
                 .lock()
                 .map_err(|_| "output reservation lock was poisoned".to_owned())?;
             for (id, _job) in jobs.iter().filter(|(_, job)| !job.summary.state.terminal()) {
                 if let Ok(input) =
-                    read_json::<ResolvedJobInput>(&self.root().join(id).join("launch/input.json"))
+                    read_json::<ResolvedJobInput>(&store.root().join(id).join("launch/input.json"))
                 {
                     if let Some(output) = input.separate_output {
                         create_durable_reservation(
-                            &self.output_reservation_root,
+                            &store.output_reservation_root,
                             &output.destination_root,
                             id,
                         )?;
@@ -532,42 +537,47 @@ impl JobStore {
             }
         }
         for (id, handle) in reconcile {
-            let store = self.clone();
+            let store = store.clone();
             tokio::spawn(async move { store.reconcile_backend(id, handle).await });
         }
         for (id, input) in restart {
-            let store = self.clone();
+            let store = store.clone();
             tokio::spawn(async move { store.run_job(id, input).await });
         }
         for id in recover_cancelled {
-            if self.root().join(&id).join("cleanup/failure.json").is_file() {
-                let _ = self.resume_failed_cleanup(&id);
+            if store
+                .root()
+                .join(&id)
+                .join("cleanup/failure.json")
+                .is_file()
+            {
+                let _ = store.resume_failed_cleanup(&id);
             } else {
-                let _ = self.complete_cancellation(&id);
+                let _ = store.complete_cancellation(&id);
             }
         }
         for id in recover_succeeded {
-            let _ = self.finish_succeeded_from_result(&id);
+            let _ = store.finish_succeeded_from_result(&id);
         }
         for id in recover_publication_finalization {
-            if let Err(error) = self.finalize_acknowledged_publication(&id) {
+            if let Err(error) = store.finalize_acknowledged_publication(&id) {
                 let _ = append_text(
-                    &self.root().join(&id).join("stderr.log"),
+                    &store.root().join(&id).join("stderr.log"),
                     &format!("publication finalization recovery failed: {error}\n"),
                 );
             }
         }
-        self.start_output_reservation_reaper();
-        self.notify();
+        store.start_output_reservation_reaper();
+        store.notify();
         Ok(())
     }
 
-    pub(crate) fn recover_clear_intents(&self) -> Result<(), String> {
-        let intents = self.root().join("clear-intents");
+    pub(crate) fn recover_clear_intents(store: &JobStore) -> Result<(), String> {
+        let intents = store.root().join("clear-intents");
         let Ok(entries) = fs::read_dir(&intents) else {
             return Ok(());
         };
-        let retired = self.root().join(".cleared");
+        let retired = store.root().join(".cleared");
         fs::create_dir_all(&retired)
             .map_err(|error| format!("create recovered clear directory: {error}"))?;
         for entry in entries.flatten().filter(|entry| {
@@ -609,7 +619,7 @@ impl JobStore {
                 continue;
             }
             for id in &intent.job_ids {
-                let source = self.root().join(&id);
+                let source = store.root().join(&id);
                 let destination = retired.join(&id);
                 if source.is_dir() && !destination.exists() {
                     fs::rename(&source, &destination)
@@ -617,7 +627,7 @@ impl JobStore {
                 }
             }
             sync_directory(&retired)?;
-            sync_directory(&self.root())?;
+            sync_directory(&store.root())?;
             intent.phase = DurableClearPhase::Retired;
             write_json_atomic(&path, &intent)?;
             let paths = intent
@@ -644,8 +654,8 @@ impl JobStore {
         Ok(())
     }
 
-    fn reap_retired_jobs(&self) -> Result<(), String> {
-        let retired = self.root().join(".cleared");
+    fn reap_retired_jobs(store: &JobStore) -> Result<(), String> {
+        let retired = store.root().join(".cleared");
         let Ok(entries) = fs::read_dir(&retired) else {
             return Ok(());
         };
@@ -663,8 +673,8 @@ impl JobStore {
         sync_directory(&retired)
     }
 
-    pub(crate) fn recover_incomplete_batch_admissions(&self) -> Result<(), String> {
-        let directory = self.root().join("launch-batches");
+    pub(crate) fn recover_incomplete_batch_admissions(store: &JobStore) -> Result<(), String> {
+        let directory = store.root().join("launch-batches");
         let Ok(entries) = fs::read_dir(&directory) else {
             return Ok(());
         };
@@ -683,7 +693,7 @@ impl JobStore {
                 .map(|child| child.job_id.0.clone())
                 .collect::<Vec<_>>();
             for child in &persisted.result.jobs {
-                let child_directory = self.root().join(&child.job_id.0);
+                let child_directory = store.root().join(&child.job_id.0);
                 if child_directory.is_dir() {
                     fs::remove_dir_all(&child_directory).map_err(|error| {
                         format!(
@@ -693,16 +703,16 @@ impl JobStore {
                     })?;
                 }
             }
-            self.release_batch_output_reservations(&child_ids)?;
+            store.release_batch_output_reservations(&child_ids)?;
             remove_file_durable(&path)
                 .map_err(|error| format!("remove incomplete batch {}: {error}", path.display()))?;
         }
         sync_directory(&directory)?;
-        sync_directory(&self.root())
+        sync_directory(&store.root())
     }
 
-    fn recover_batch_cancellations(&self) -> Result<(), String> {
-        let directory = self.root().join("launch-batches");
+    fn recover_batch_cancellations(store: &JobStore) -> Result<(), String> {
+        let directory = store.root().join("launch-batches");
         let Ok(entries) = fs::read_dir(&directory) else {
             return Ok(());
         };
@@ -720,33 +730,37 @@ impl JobStore {
             .collect::<Vec<_>>();
         for (batch_id, children) in pending {
             for child_id in children {
-                if self
+                if store
                     .detail(&child_id)
                     .is_ok_and(|detail| !detail.summary.state.terminal())
                 {
-                    self.cancel(&child_id)?;
+                    store.cancel(&child_id)?;
                 }
-                self.record_batch_cancellation_dispatched(&batch_id, &child_id)?;
+                store.record_batch_cancellation_dispatched(&batch_id, &child_id)?;
             }
         }
         Ok(())
     }
 
-    pub(in super::super) async fn reconcile_backend(&self, id: String, handle: BackendHandle) {
-        let backend = match self.backend_for_handle(&handle) {
+    pub(in super::super) async fn reconcile_backend(
+        store: &JobStore,
+        id: String,
+        handle: BackendHandle,
+    ) {
+        let backend = match store.backend_for_handle(&handle) {
             Ok(backend) => backend,
             Err(error) => {
-                let _ = self.finish_lost(&id, &error);
+                let _ = store.finish_lost(&id, &error);
                 return;
             }
         };
-        let cancelling_now = self
+        let cancelling_now = store
             .lock()
             .ok()
             .and_then(|jobs| jobs.get(&id).map(|job| job.summary.state))
             == Some(JobLifecycleState::Cancelling);
         if cancelling_now {
-            self.supervise_cancellation(id, handle).await;
+            store.supervise_cancellation(id, handle).await;
             return;
         }
         let mut unavailable_attempts = 0_u32;
@@ -760,17 +774,17 @@ impl JobStore {
                         "Backend status temporarily unavailable; reconciliation will retry: {error}"
                     );
                     let _ = append_text(
-                        &self.root().join(&id).join("stderr.log"),
+                        &store.root().join(&id).join("stderr.log"),
                         &format!("{message}\n"),
                     );
-                    if let Ok(mut jobs) = self.lock() {
+                    if let Ok(mut jobs) = store.lock() {
                         if let Some(job) = jobs.get_mut(&id) {
                             let mut next = job.summary.clone();
                             next.progress.phase = "backendUnavailable".into();
                             next.progress.message = message.clone();
                             next.error = Some(message.clone());
                             if commit_projection_transition(
-                                &self.root(),
+                                &store.root(),
                                 &next,
                                 Some("backendUnavailable"),
                                 Some(&message),
@@ -789,8 +803,8 @@ impl JobStore {
                 .min(30_000);
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
-        let terminal = read_json::<Value>(&self.root().join(&id).join("launch/terminal.json"));
-        let cancelling = self
+        let terminal = read_json::<Value>(&store.root().join(&id).join("launch/terminal.json"));
+        let cancelling = store
             .lock()
             .ok()
             .and_then(|jobs| {
@@ -820,27 +834,31 @@ impl JobStore {
                 "Reattached local process ended without terminal evidence".into(),
             )
         };
-        self.retry_terminal_projection(&id, projection).await;
+        Self::retry_terminal_projection(store, &id, projection).await;
     }
 
     /// Drive a durable cancellation intent until the backend has actually exited.  Retrying is
     /// harmless for the supported backends and closes the gap where one failed signal left a job
     /// in `Cancelling` forever.
-    pub(super) async fn supervise_cancellation(&self, id: String, handle: BackendHandle) {
-        let backend = match self.backend_for_handle(&handle) {
+    pub(super) async fn supervise_cancellation(
+        store: &JobStore,
+        id: String,
+        handle: BackendHandle,
+    ) {
+        let backend = match store.backend_for_handle(&handle) {
             Ok(backend) => backend,
             Err(error) => {
                 let _ = append_text(
-                    &self.root().join(&id).join("stderr.log"),
+                    &store.root().join(&id).join("stderr.log"),
                     &format!("cannot supervise backend cancellation: {error}\n"),
                 );
                 return;
             }
         };
-        let intent_path = self.root().join(&id).join("cleanup/cancel-intent.json");
+        let intent_path = store.root().join(&id).join("cleanup/cancel-intent.json");
         let mut intent = read_json::<BackendCancellationIntent>(&intent_path).unwrap_or_default();
         loop {
-            let state = self
+            let state = store
                 .lock()
                 .ok()
                 .and_then(|jobs| jobs.get(&id).map(|job| job.summary.state));
@@ -849,7 +867,7 @@ impl JobStore {
             }
             match backend.poll(&handle) {
                 Ok(BackendState::Exited) => {
-                    self.retry_terminal_projection(&id, TerminalProjection::Cancelled)
+                    Self::retry_terminal_projection(store, &id, TerminalProjection::Cancelled)
                         .await;
                     return;
                 }
@@ -860,7 +878,7 @@ impl JobStore {
                     let _ = write_json_atomic(&intent_path, &intent);
                     if let Some(error) = &intent.last_error {
                         let _ = append_text(
-                            &self.root().join(&id).join("stderr.log"),
+                            &store.root().join(&id).join("stderr.log"),
                             &format!(
                                 "backend cancellation attempt {} failed: {error}\n",
                                 intent.attempts
@@ -884,10 +902,10 @@ impl JobStore {
     /// Terminal evidence is durable, therefore projection into the in-memory summary must be
     /// retried live until it succeeds or another actor has already made the job terminal.  A
     /// transient filesystem/lock failure can no longer strand a completed backend indefinitely.
-    async fn retry_terminal_projection(&self, id: &str, projection: TerminalProjection) {
+    async fn retry_terminal_projection(store: &JobStore, id: &str, projection: TerminalProjection) {
         let mut attempts = 0_u32;
         loop {
-            let already_terminal = self
+            let already_terminal = store
                 .lock()
                 .ok()
                 .and_then(|jobs| jobs.get(id).map(|job| job.summary.state.terminal()))
@@ -896,16 +914,16 @@ impl JobStore {
                 return;
             }
             let result = match &projection {
-                TerminalProjection::Succeeded => self.finish_succeeded_from_result(id),
-                TerminalProjection::Cancelled => self.complete_cancellation(id),
-                TerminalProjection::Lost(message) => self.finish_lost(id, message),
+                TerminalProjection::Succeeded => store.finish_succeeded_from_result(id),
+                TerminalProjection::Cancelled => store.complete_cancellation(id),
+                TerminalProjection::Lost(message) => store.finish_lost(id, message),
             };
             match result {
                 Ok(()) => return,
                 Err(error) => {
                     attempts = attempts.saturating_add(1);
                     let _ = append_text(
-                        &self.root().join(id).join("stderr.log"),
+                        &store.root().join(id).join("stderr.log"),
                         &format!(
                             "terminal projection attempt {attempts} failed; retrying: {error}\n"
                         ),
@@ -917,14 +935,18 @@ impl JobStore {
         }
     }
 
-    pub(in super::super) fn finish_lost(&self, id: &str, message: &str) -> Result<(), String> {
-        let mut jobs = self.lock()?;
+    pub(in super::super) fn finish_lost(
+        store: &JobStore,
+        id: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        let mut jobs = store.lock()?;
         let job = jobs.get_mut(id).ok_or("job disappeared")?;
         let mut next = job.summary.clone();
-        mark_summary_lost(&self.root(), &mut next, message)?;
+        mark_summary_lost(&store.root(), &mut next, message)?;
         job.summary = next;
         drop(jobs);
-        self.notify();
+        store.notify();
         Ok(())
     }
 }
