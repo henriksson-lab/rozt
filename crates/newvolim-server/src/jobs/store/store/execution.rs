@@ -9,12 +9,12 @@ use super::{
 use super::{AtomicU64, ConvertOmeZarrJobPayload};
 use crate::jobs::store::{
     dataset_lease_manager::DatasetLeaseGuard,
-    definition_descriptor,
-    definition_model::SeparateOutputStaging,
+    definition_model::{ExternalExecution, JobDefinitionDescriptor, SeparateOutputStaging},
+    definition_registry::DefinitionRegistry,
     model::ResolvedJobInput,
     persistence::{append_text, now_ms, write_json_atomic},
     store_policy::OUTPUT_OWNER_FILE,
-    ComputeBackendId, DEFINITION_REGISTRY,
+    ComputeBackendId,
 };
 use newvolim_protocol::{DatasetAccess, JobManifest, PinnedDatasetInput};
 use std::future::Future;
@@ -27,8 +27,38 @@ pub(super) struct ExecutionJob {
     pub(super) cancel: Arc<AtomicBool>,
 }
 
+/// Installed-definition capabilities used while launching a durable job. Execution receives this
+/// authority from store composition and cannot reach admission or registry globals.
+#[derive(Clone, Copy)]
+pub(super) struct ExecutionDefinitionAuthority {
+    registry: &'static DefinitionRegistry,
+}
+
+impl ExecutionDefinitionAuthority {
+    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+        Self { registry }
+    }
+
+    fn persisted_descriptor(
+        self,
+        manifest: &JobManifest,
+    ) -> Result<JobDefinitionDescriptor, String> {
+        self.registry
+            .persisted_descriptor(&manifest.definition_id, manifest.definition_version)
+    }
+
+    fn descriptor(self, definition_id: &str) -> Result<JobDefinitionDescriptor, String> {
+        self.registry.descriptor(definition_id)
+    }
+
+    fn external_execution(self, definition_id: &str) -> Result<Option<ExternalExecution>, String> {
+        self.registry.external_execution(definition_id)
+    }
+}
+
 pub(super) trait ExecutionPort: Clone + Send + Sync + 'static {
     fn root(&self) -> &Path;
+    fn execution_definitions(&self) -> ExecutionDefinitionAuthority;
     fn job(&self, id: &str) -> Result<ExecutionJob, String>;
     fn install_pinned_inputs(
         &self,
@@ -162,8 +192,9 @@ impl JobExecution {
     ) {
         let Ok(job) = store.job(&id) else { return };
         let manifest = job.manifest;
-        let descriptor = match DEFINITION_REGISTRY
-            .persisted_descriptor(&manifest.definition_id, manifest.definition_version)
+        let descriptor = match store
+            .execution_definitions()
+            .persisted_descriptor(&manifest)
         {
             Ok(descriptor) => descriptor,
             Err(message) => {
@@ -573,7 +604,11 @@ impl JobExecution {
         store.check_cancelled(id)?;
         store.claim_execution_start(id, "Waiting for a batch submission slot")?;
         let manifest = store.job(id)?.manifest;
-        if crate::jobs::store::external_execution_for(&manifest.definition_id)?.is_none() {
+        if store
+            .execution_definitions()
+            .external_execution(&manifest.definition_id)?
+            .is_none()
+        {
             return Err(format!(
                 "definition {} has no external runner",
                 manifest.definition_id
@@ -720,7 +755,10 @@ impl JobExecution {
             ));
         }
         let manifest = store.job(id)?.manifest;
-        let staging = definition_descriptor(&manifest.definition_id)?.separate_output_staging;
+        let staging = store
+            .execution_definitions()
+            .descriptor(&manifest.definition_id)?
+            .separate_output_staging;
         if staging != SeparateOutputStaging::CloneInput {
             match capability.as_ref() {
                 Some(capability) => capability.create_child_directory(

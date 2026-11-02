@@ -57,6 +57,9 @@ pub(crate) type EmbeddedExecution = for<'a> fn(
     &'a ResolvedJobInput,
 ) -> EmbeddedExecutionFuture<'a>;
 
+pub(crate) type ExternalExecution =
+    for<'a> fn(&crate::jobs::execution_contract::RunnerContext<'a>) -> Result<(), String>;
+
 pub(super) type ValidationCallback = fn(Value) -> Result<Value, String>;
 pub(super) type LaunchValidationCallback = fn(&str, Value) -> Result<Value, String>;
 pub(super) type ContractCallback =

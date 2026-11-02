@@ -8,6 +8,12 @@ cd "$(dirname "$0")/.."
 scripts/check_module_sizes.sh
 scripts/check_physical_layout.sh
 scripts/check_architecture_boundaries.sh
+# The semantic cycle audit uses the adjacent release-built rust_refactor tool. Keep ordinary
+# product verification usable in standalone checkouts, while making the stricter audit automatic
+# wherever that reviewed tool is available.
+if [ -x "${RUST_REFACTOR_BIN:-../rust_refactor/target/release/rust-refactor}" ]; then
+    scripts/check_module_cycles.sh
+fi
 cargo fmt --check
 scripts/check_actionable_lints.sh
 cargo test --offline --release --workspace -q

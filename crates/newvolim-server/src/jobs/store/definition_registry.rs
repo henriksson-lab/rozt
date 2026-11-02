@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use super::definition_model::{
     ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,
-    JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback, ModelArtifactCallback,
-    PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback, ResultDecoderCallback,
-    SubmissionPolicy, ValidationCallback,
+    ExternalExecution, JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback,
+    ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback,
+    ResultDecoderCallback, SubmissionPolicy, ValidationCallback,
 };
 use super::model::{OwnedArtifactInventory, ResolvedJobInput};
 
@@ -27,6 +27,7 @@ pub(super) struct RegisteredDefinition {
     pub(super) decode_result: ResultDecoderCallback,
     pub(super) environment: EnvironmentCallback,
     pub(super) execute_embedded: Option<EmbeddedExecution>,
+    pub(super) execute_external: Option<ExternalExecution>,
     pub(super) catalog_advertised: bool,
     pub(super) resolve_payload: ResolvePayloadCallback,
     pub(super) submission_policy: SubmissionPolicy,
@@ -64,9 +65,10 @@ impl DefinitionRegistry {
                 ));
             }
             let embedded = entry.execute_embedded.is_some();
+            let external = entry.execute_external.is_some();
             match descriptor.execution {
-                JobExecutionClass::Embedded if embedded => {}
-                JobExecutionClass::Batch if !embedded => {}
+                JobExecutionClass::Embedded if embedded && !external => {}
+                JobExecutionClass::Batch if !embedded && external => {}
                 _ => {
                     return Err(format!(
                         "advertised/dispatch mismatch for job plugin {id}@{}",
@@ -243,6 +245,10 @@ impl DefinitionRegistry {
 
     pub(super) fn embedded_execution(self, id: &str) -> Result<Option<EmbeddedExecution>, String> {
         Ok(self.entry(id)?.execute_embedded)
+    }
+
+    pub(super) fn external_execution(self, id: &str) -> Result<Option<ExternalExecution>, String> {
+        Ok(self.entry(id)?.execute_external)
     }
 }
 
