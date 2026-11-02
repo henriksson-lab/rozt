@@ -5,30 +5,45 @@ use axum::extract::FromRef;
 use crate::{
     app_state::AppState,
     jobs::{
+        application::capabilities::{
+            JobArtifactService, JobDiscoveryService, JobProjectionService, JobQueryService,
+        },
         application::context::{
-            DatasetResolverContext, JobAdmissionContext, JobBatchContext, JobCompatibilityContext,
-            JobControlContext, JobDraftContext, JobDraftStoreContext, JobPreviewContext,
-            JobResolutionContext, JobRetryContext,
+            DatasetResolverContext, JobAdmissionContext, JobBatchContext, JobBatchControlContext,
+            JobCompatibilityContext, JobControlContext, JobDraftContext, JobDraftStoreContext,
+            JobPreviewContext, JobResolutionContext, JobRetryContext,
         },
         application::uploads::UploadApplicationContext,
-        store::owner::JobStore,
     },
 };
 
-/// Exact route authority for job-store-only endpoints.
-///
-/// The wrapper keeps Axum extraction off the durable [`JobStore`] owner itself, so transport
-/// wiring cannot become another implementation site for the store's domain type.
-#[derive(Clone)]
-pub(crate) struct JobStoreRouteState {
-    pub(crate) jobs: JobStore,
+impl FromRef<AppState> for JobQueryService {
+    fn from_ref(state: &AppState) -> Self {
+        Self::new(state.jobs.clone())
+    }
 }
 
-impl FromRef<AppState> for JobStoreRouteState {
+impl FromRef<AppState> for JobArtifactService {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            jobs: state.jobs.clone(),
-        }
+        Self::new(state.jobs.clone())
+    }
+}
+
+impl FromRef<AppState> for JobProjectionService {
+    fn from_ref(state: &AppState) -> Self {
+        Self::new(state.jobs.clone())
+    }
+}
+
+impl FromRef<AppState> for JobDiscoveryService {
+    fn from_ref(state: &AppState) -> Self {
+        Self::new(state.jobs.clone())
+    }
+}
+
+impl FromRef<AppState> for JobBatchControlContext {
+    fn from_ref(state: &AppState) -> Self {
+        Self::new(state.jobs.clone())
     }
 }
 
@@ -40,19 +55,13 @@ impl FromRef<AppState> for UploadApplicationContext {
 
 impl FromRef<AppState> for JobControlContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            jobs: state.jobs.clone(),
-            auth: state.auth.clone(),
-        }
+        Self::new(state.jobs.clone(), state.auth.clone())
     }
 }
 
 impl FromRef<AppState> for JobPreviewContext {
     fn from_ref(state: &AppState) -> Self {
-        Self {
-            jobs: state.jobs.clone(),
-            features: state.features.clone(),
-        }
+        Self::new(state.jobs.clone(), state.features.clone())
     }
 }
 

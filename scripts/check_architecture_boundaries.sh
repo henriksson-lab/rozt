@@ -138,6 +138,24 @@ while IFS=: read -r source line content; do
 done < <(rg -n '(begin_batch_admission|reserve_batch_outputs|commit_batch_admission|resolve_submission|pin_current_dataset_versions|JobBatchStore|staged_label_(levels|tile|plane_tile)|\.coordinator\(\)\.(clear_completed|clear_one))' \
     crates/newvolim-server/src/jobs/routes -g '*.rs' || true)
 
+# HTTP job adapters receive operation-specific capabilities. Extracting the durable owner (even
+# through a nominal route-state wrapper) or constructing the broad application store would let a
+# read-only endpoint mutate unrelated job state by construction.
+while IFS=: read -r source line content; do
+    printf '%s:%s: job route exposes broad durable-store authority: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(JobStoreRouteState|store::owner::JobStore|\bJobApplicationStore\b)' \
+    crates/newvolim-server/src/jobs/routes -g '*.rs' || true)
+
+# Control and preview bundles are application capabilities, not public bags of owners. Keeping
+# these fields private makes it impossible for route modules to bypass their use-case functions.
+if rg -n 'pub\(crate\)[[:space:]]+(jobs:[[:space:]]*JobStore|features:[[:space:]]*FeatureStore|auth:[[:space:]]*AuthStore)' \
+    crates/newvolim-server/src/jobs/application/context.rs >/dev/null; then
+    echo 'job control/preview contexts must not expose raw store authority' >&2
+    status=1
+fi
+
 while IFS=: read -r source line content; do
     printf '%s:%s: launch-draft route contains blocking/storage orchestration: %s\n' \
         "$source" "$line" "$content" >&2

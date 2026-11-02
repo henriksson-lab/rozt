@@ -58,42 +58,18 @@ pub(crate) async fn mutate_job(
     id: String,
     mutation: JobMutation,
 ) -> Result<JobSummary, OperationsError> {
-    let jobs = state.jobs.clone();
-    let auth = state.auth.clone();
+    let store = state.store().clone();
+    let auth = state.auth().clone();
     let action = mutation.audit_action();
     let subject = id.clone();
     bounded_storage(move || {
         let result = match mutation {
-            JobMutation::Cancel => {
-                crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-                    .coordinator()
-                    .cancel(&id)
-            }
-            JobMutation::Pause => {
-                crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-                    .coordinator()
-                    .pause(&id)
-            }
-            JobMutation::Resume => {
-                crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-                    .coordinator()
-                    .resume(&id)
-            }
-            JobMutation::ApproveReview => {
-                crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-                    .coordinator()
-                    .approve_review(&id)
-            }
-            JobMutation::RejectReview => {
-                crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-                    .coordinator()
-                    .reject_review(&id)
-            }
-            JobMutation::RetryCleanup => {
-                crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-                    .coordinator()
-                    .retry_cleanup(&id)
-            }
+            JobMutation::Cancel => store.coordinator().cancel(&id),
+            JobMutation::Pause => store.coordinator().pause(&id),
+            JobMutation::Resume => store.coordinator().resume(&id),
+            JobMutation::ApproveReview => store.coordinator().approve_review(&id),
+            JobMutation::RejectReview => store.coordinator().reject_review(&id),
+            JobMutation::RetryCleanup => store.coordinator().retry_cleanup(&id),
         };
         if result.is_ok() {
             if let Err(message) = auth.audit(&actor, action, &subject) {
@@ -111,12 +87,12 @@ pub(crate) async fn label_preview_summary(
     state: &JobPreviewContext,
     id: String,
 ) -> Result<JobLabelPreviewSummary, OperationsError> {
-    let (staging, input_dataset) =
-        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
-            .coordinator()
-            .review_label_staging(&id)
-            .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    let features = state.features.clone();
+    let (staging, input_dataset) = state
+        .store()
+        .coordinator()
+        .review_label_staging(&id)
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
+    let features = state.features().clone();
     let levels = scoped_blocking(move || features.labels().staged_label_levels(&staging))
         .await
         .map_err(|_| {
@@ -148,11 +124,11 @@ pub(crate) async fn label_preview_xy_tile(
     tile_y: u32,
     query: LabelTileQuery,
 ) -> Result<Vec<u8>, OperationsError> {
-    let (staging, _) =
-        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
-            .review_label_staging(&id)
-            .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    let features = state.features.clone();
+    let (staging, _) = state
+        .store()
+        .review_label_staging(&id)
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
+    let features = state.features().clone();
     scoped_blocking(move || {
         features.labels().staged_label_tile(
             &staging,
@@ -185,11 +161,11 @@ pub(crate) async fn label_preview_plane_tile(
     tile_v: u32,
     query: LabelTileQuery,
 ) -> Result<Vec<u8>, OperationsError> {
-    let (staging, _) =
-        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
-            .review_label_staging(&id)
-            .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    let features = state.features.clone();
+    let (staging, _) = state
+        .store()
+        .review_label_staging(&id)
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
+    let features = state.features().clone();
     scoped_blocking(move || {
         features.labels().staged_label_plane_tile(
             &staging,
@@ -259,10 +235,8 @@ pub(crate) async fn clear_job(
     actor: String,
     id: String,
 ) -> Result<(), OperationsError> {
-    let coordinator =
-        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
-            .coordinator();
-    let auth = state.auth.clone();
+    let coordinator = state.store().coordinator();
+    let auth = state.auth().clone();
     let completion = bounded_storage(move || {
         coordinator.clear_one(&id, |transaction, details| {
             let detail = details
@@ -274,7 +248,8 @@ pub(crate) async fn clear_job(
     .await
     .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
     .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
+    state
+        .store()
         .coordinator()
         .finish_clear_in_background(completion);
     Ok(())
@@ -284,10 +259,8 @@ pub(crate) async fn clear_completed_jobs(
     state: &JobControlContext,
     actor: String,
 ) -> Result<Vec<String>, OperationsError> {
-    let coordinator =
-        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
-            .coordinator();
-    let auth = state.auth.clone();
+    let coordinator = state.store().coordinator();
+    let auth = state.auth().clone();
     let completion = bounded_storage(move || {
         coordinator.clear_completed(|transaction, planned| {
             auth.record_job_tombstones(transaction, planned, &actor)
@@ -301,7 +274,8 @@ pub(crate) async fn clear_completed_jobs(
         .iter()
         .map(|detail| detail.summary.id.clone())
         .collect();
-    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
+    state
+        .store()
         .coordinator()
         .finish_clear_in_background(completion);
     Ok(cleared)

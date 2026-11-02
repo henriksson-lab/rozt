@@ -20,6 +20,8 @@ use crate::{
     upload_store::UploadStore,
 };
 
+use super::store_service::JobApplicationStore;
+
 #[derive(Clone)]
 pub(crate) struct DatasetResolverContext {
     catalog: CatalogSnapshotStore,
@@ -199,11 +201,7 @@ impl JobResolutionContext {
     pub(crate) fn resolver(&self) -> &DatasetResolverContext {
         self.compatibility.resolver()
     }
-    pub(crate) fn completed_upload_root(
-        &self,
-        id: &str,
-        owner: &str,
-    ) -> Result<PathBuf, String> {
+    pub(crate) fn completed_upload_root(&self, id: &str, owner: &str) -> Result<PathBuf, String> {
         self.uploads.completed_root(id, owner)
     }
     pub(crate) fn annotation_snapshot(
@@ -352,12 +350,61 @@ impl JobDraftStoreContext {
 
 #[derive(Clone)]
 pub(crate) struct JobControlContext {
-    pub(crate) jobs: JobStore,
-    pub(crate) auth: AuthStore,
+    store: JobApplicationStore,
+    auth: AuthStore,
+}
+
+impl JobControlContext {
+    pub(crate) fn new(jobs: JobStore, auth: AuthStore) -> Self {
+        Self {
+            store: JobApplicationStore::new(jobs),
+            auth,
+        }
+    }
+
+    pub(in crate::jobs::application) fn store(&self) -> &JobApplicationStore {
+        &self.store
+    }
+
+    pub(in crate::jobs::application) fn auth(&self) -> &AuthStore {
+        &self.auth
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobPreviewContext {
-    pub(crate) jobs: JobStore,
-    pub(crate) features: FeatureStore,
+    store: JobApplicationStore,
+    features: FeatureStore,
+}
+
+impl JobPreviewContext {
+    pub(crate) fn new(jobs: JobStore, features: FeatureStore) -> Self {
+        Self {
+            store: JobApplicationStore::new(jobs),
+            features,
+        }
+    }
+
+    pub(in crate::jobs::application) fn store(&self) -> &JobApplicationStore {
+        &self.store
+    }
+
+    pub(in crate::jobs::application) fn features(&self) -> &FeatureStore {
+        &self.features
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct JobBatchControlContext {
+    jobs: JobStore,
+}
+
+impl JobBatchControlContext {
+    pub(crate) fn new(jobs: JobStore) -> Self {
+        Self { jobs }
+    }
+
+    pub(in crate::jobs::application) fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
 }

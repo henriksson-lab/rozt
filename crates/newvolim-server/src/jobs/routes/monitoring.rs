@@ -8,43 +8,45 @@ use axum::{
 use newvolim_protocol::{JobOutputRootSummary, JobSummary};
 
 use crate::http::error::{canonical_internal, CanonicalApiError};
-use crate::jobs::{routes::context::JobStoreRouteState, store::owner::JobStore};
+use crate::jobs::application::capabilities::{
+    JobDiscoveryService, JobProjectionService, JobQueryService,
+};
 use newvolim_api_contracts::endpoints;
 
 pub(crate) async fn job_output_roots(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(discovery): State<JobDiscoveryService>,
 ) -> Json<Vec<JobOutputRootSummary>> {
-    Json(jobs.output_roots())
+    Json(discovery.output_roots())
 }
 
 pub(crate) async fn list_jobs(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(jobs): State<JobQueryService>,
 ) -> Result<Json<Vec<JobSummary>>, CanonicalApiError> {
-    crate::jobs::application::store_service::JobApplicationStore::new(jobs)
-        .list()
-        .map(Json)
-        .map_err(canonical_internal)
+    jobs.list().map(Json).map_err(canonical_internal)
 }
 
 pub(crate) async fn job_projection(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(projections): State<JobProjectionService>,
 ) -> Result<Json<newvolim_protocol::JobProjectionEvent>, CanonicalApiError> {
-    jobs.job_projection().map(Json).map_err(canonical_internal)
+    projections.current().map(Json).map_err(canonical_internal)
 }
 
 pub(crate) async fn job_projection_notifications(
     upgrade: WebSocketUpgrade,
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(projections): State<JobProjectionService>,
 ) -> Response {
     upgrade
-        .on_upgrade(move |socket| serve_job_projection_notifications(socket, jobs))
+        .on_upgrade(move |socket| serve_job_projection_notifications(socket, projections))
         .into_response()
 }
 
-async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStore) {
+async fn serve_job_projection_notifications(
+    mut socket: WebSocket,
+    projections: JobProjectionService,
+) {
     use crate::http::websocket::{receive_ws, send_ws_text, InboundWebSocket};
-    let mut changes = jobs.subscribe_projection();
-    let Ok(initial) = jobs.job_projection() else {
+    let mut changes = projections.subscribe();
+    let Ok(initial) = projections.current() else {
         return;
     };
     if send_ws_text::<endpoints::JobsProjections>(&mut socket, &initial)
@@ -61,7 +63,7 @@ async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStor
             },
             event = changes.recv() => match event {
                 Ok(event) => Some(event),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => jobs.job_projection().ok(),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => projections.current().ok(),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
         };

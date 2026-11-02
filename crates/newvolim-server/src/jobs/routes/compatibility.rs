@@ -8,17 +8,17 @@ use newvolim_protocol::{
 };
 
 use crate::auth_store::Identity;
+use crate::jobs::application::capabilities::JobDiscoveryService;
 use crate::jobs::application::compatibility::{
     compatibility_for, compatible_job_definitions as compatible_definitions,
 };
 use crate::jobs::application::context::JobResolutionContext;
 use crate::jobs::application::resolution::resolve_compatibility;
-use crate::jobs::routes::context::JobStoreRouteState;
 
 pub(crate) async fn job_definitions(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(discovery): State<JobDiscoveryService>,
 ) -> Json<Vec<newvolim_protocol::JobDefinitionSummary>> {
-    Json(jobs.definitions())
+    Json(discovery.definitions())
 }
 
 pub(crate) async fn job_definition_compatibility(

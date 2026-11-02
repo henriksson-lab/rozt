@@ -9,44 +9,41 @@ use newvolim_protocol::{JobDetail, JobEventPage, JobLogSlice, JobRunProgress};
 use tokio_util::io::ReaderStream;
 
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::jobs::{routes::context::JobStoreRouteState, store::owner::JobStore};
+use crate::jobs::application::capabilities::{JobArtifactService, JobQueryService};
 use newvolim_api_contracts::endpoints;
 pub(crate) async fn job_detail(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(jobs): State<JobQueryService>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobDetail>, CanonicalApiError> {
     let id = path.id;
-    crate::jobs::application::store_service::JobApplicationStore::new(jobs)
-        .detail(&id)
+    jobs.detail(&id)
         .map(Json)
         .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
 }
 
 pub(crate) async fn job_progress(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(jobs): State<JobQueryService>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<Option<JobRunProgress>>, CanonicalApiError> {
     let id = path.id;
-    crate::jobs::application::store_service::JobApplicationStore::new(jobs)
-        .progress(&id)
+    jobs.progress(&id)
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(crate) async fn job_events(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(jobs): State<JobQueryService>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::JobEventsQuery>,
 ) -> Result<Json<JobEventPage>, CanonicalApiError> {
     let id = path.id;
-    crate::jobs::application::store_service::JobApplicationStore::new(jobs)
-        .events(&id, query.since, query.limit)
+    jobs.events(&id, query.since, query.limit)
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(crate) async fn job_stdout(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(jobs): State<JobQueryService>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
 ) -> Result<Json<JobLogSlice>, CanonicalApiError> {
@@ -55,7 +52,7 @@ pub(crate) async fn job_stdout(
 }
 
 pub(crate) async fn job_stderr(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(jobs): State<JobQueryService>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
 ) -> Result<Json<JobLogSlice>, CanonicalApiError> {
@@ -64,23 +61,22 @@ pub(crate) async fn job_stderr(
 }
 
 fn job_log(
-    jobs: &JobStore,
+    jobs: &JobQueryService,
     id: &str,
     stream: &str,
     query: newvolim_api_contracts::endpoints::JobLogQuery,
 ) -> Result<JobLogSlice, CanonicalApiError> {
-    crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-        .log(id, stream, query.offset, query.limit)
+    jobs.log(id, stream, query.offset, query.limit)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(crate) async fn job_artifact(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(artifacts): State<JobArtifactService>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobArtifactPath>,
 ) -> Result<BinaryRouteResponse<endpoints::JobsArtifact>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::JobArtifactPath { id, name } = path;
-    let path = crate::jobs::application::store_service::JobApplicationStore::new(jobs)
-        .artifact_path(&id, &name)
+    let path = artifacts
+        .path(&id, &name)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let file = tokio::fs::File::open(&path)
         .await

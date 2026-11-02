@@ -11,7 +11,7 @@ use newvolim_protocol::{
     RequestedOutputPlacement,
 };
 
-use crate::jobs::application::context::JobBatchContext;
+use crate::jobs::application::context::{JobBatchContext, JobBatchControlContext};
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -561,21 +561,21 @@ async fn coordinate_job_batch(
 }
 
 pub(crate) fn summarize_batch(
-    jobs: &crate::jobs::store::owner::JobStore,
+    state: &JobBatchControlContext,
     owner: &str,
     id: &str,
 ) -> Result<JobBatchSummary, BatchError> {
-    crate::jobs::application::batch_store::JobBatchStore::from_store(jobs)
+    crate::jobs::application::batch_store::JobBatchStore::from_store(state.jobs())
         .batch_summary(owner, id)
         .map_err(|message| BatchError::new(BatchErrorKind::NotFound, message))
 }
 
 pub(crate) async fn cancel_job_batch(
-    jobs: &crate::jobs::store::owner::JobStore,
+    state: &JobBatchControlContext,
     owner: &str,
     id: &str,
 ) -> Result<JobBatchSummary, BatchError> {
-    let jobs = jobs.clone();
+    let jobs = state.jobs().clone();
     let cancel_jobs = jobs.clone();
     let owner = owner.to_owned();
     let cancel_owner = owner.clone();
@@ -588,5 +588,5 @@ pub(crate) async fn cancel_job_batch(
     .await
     .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
     .map_err(|message| BatchError::new(BatchErrorKind::Invalid, message))?;
-    summarize_batch(&jobs, &owner, id)
+    summarize_batch(state, &owner, id)
 }

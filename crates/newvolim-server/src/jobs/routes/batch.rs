@@ -13,8 +13,7 @@ use crate::jobs::application::batch::{
     cancel_job_batch as cancel_batch, submit_job_batch as submit_batch, summarize_batch,
     BatchError, BatchErrorKind,
 };
-use crate::jobs::application::context::JobBatchContext;
-use crate::jobs::routes::context::JobStoreRouteState;
+use crate::jobs::application::context::{JobBatchContext, JobBatchControlContext};
 
 fn batch_error_to_api(error: BatchError) -> CanonicalApiError {
     let status = match error.kind {
@@ -41,21 +40,21 @@ pub(crate) async fn submit_job_batch(
 }
 
 pub(crate) async fn job_batch_summary(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(state): State<JobBatchControlContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
-    summarize_batch(&jobs, &identity.0, &path.id)
+    summarize_batch(&state, &identity.0, &path.id)
         .map(Json)
         .map_err(batch_error_to_api)
 }
 
 pub(crate) async fn cancel_job_batch(
-    State(JobStoreRouteState { jobs }): State<JobStoreRouteState>,
+    State(state): State<JobBatchControlContext>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
-    cancel_batch(&jobs, &identity.0, &path.id)
+    cancel_batch(&state, &identity.0, &path.id)
         .await
         .map(Json)
         .map_err(batch_error_to_api)

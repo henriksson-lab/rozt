@@ -1,5 +1,6 @@
 pub(crate) mod batch;
 pub(crate) mod batch_store;
+pub(crate) mod capabilities;
 pub(crate) mod compatibility;
 pub(crate) mod context;
 pub(crate) mod drafts;
