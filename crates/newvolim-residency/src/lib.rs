@@ -19,11 +19,8 @@ pub use newvolim_protocol::{
     PlanChannel, PlanLayer, RayCamera, ScenePlan, SourcePlan, SourcePlanChannel, SourcePlanLayer,
 };
 
-/// The residency map the demand route builds: 4096 slots, 16 probes.
-pub const PAGE_TABLE_CAPACITY: usize = 4_096;
-pub const PAGE_TABLE_PROBES: usize = 16;
-/// The demand route's bound on feedback iterations per frame.
-pub const MAX_ITERATIONS: usize = 24;
+mod limits;
+pub use limits::{MAX_ITERATIONS, PAGE_TABLE_CAPACITY, PAGE_TABLE_PROBES};
 
 #[cfg(test)]
 fn identity_scene_to_source() -> [[f32; 4]; 3] {
@@ -52,6 +49,13 @@ mod tests {
     use palace_core::gpu::{
         PortableFeedbackKey, PortableRayInterval, PortableResidencyTag, PortableTransferFunction,
     };
+
+    #[test]
+    fn stable_limits_are_canonical_exports() {
+        assert_eq!(PAGE_TABLE_CAPACITY, crate::limits::PAGE_TABLE_CAPACITY);
+        assert_eq!(PAGE_TABLE_PROBES, crate::limits::PAGE_TABLE_PROBES);
+        assert_eq!(MAX_ITERATIONS, crate::limits::MAX_ITERATIONS);
+    }
 
     fn source(dataset: &str, revision: &str, timepoint: u32) -> SourceIdentity {
         SourceIdentity {

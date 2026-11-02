@@ -9,10 +9,11 @@ use palace_core::gpu::{
     PortableTensorPage, PortableTransferFunction, SceneDvrDispatch,
 };
 
-use crate::{
-    assemble_pages, rays_from_words, ChunkCache, ChunkRequest, StepOutcome, MAX_ITERATIONS,
-    PAGE_TABLE_CAPACITY, PAGE_TABLE_PROBES,
-};
+use crate::chunk_cache::ChunkCache;
+use crate::limits::{MAX_ITERATIONS, PAGE_TABLE_CAPACITY, PAGE_TABLE_PROBES};
+use crate::page_assembly::assemble_pages;
+use crate::rays::rays_from_words;
+use crate::request::{ChunkRequest, StepOutcome};
 
 struct ChannelLoop {
     layer: usize,

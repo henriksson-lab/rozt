@@ -24,7 +24,7 @@ pub struct ChunkRequest {
 pub enum StepOutcome {
     /// No channel missed anything: the last frame is final.
     Complete,
-    /// At least one channel planned more chunks; fetch what [`crate::ClientResidency::missing_chunks`]
+    /// At least one channel planned more chunks; fetch what [`crate::client::ClientResidency::missing_chunks`]
     /// lists and dispatch again.
     Planned,
     /// A channel's working set does not fit the four pages at this level; replan coarser.

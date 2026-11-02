@@ -380,4 +380,27 @@ if rg -n 'use super::camera' crates/newvolim-residency/src/points/math.rs >/dev/
     status=1
 fi
 
+# The residency root is an external compatibility surface, not an internal dependency facade.
+while IFS=: read -r source line content; do
+    printf '%s:%s: residency child imports a contract through crate root: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'use crate::\{|crate::(PAGE_TABLE_CAPACITY|PAGE_TABLE_PROBES|MAX_ITERATIONS|ClientResidency|assemble_pages|rays_from_words|ChunkCache|ChunkRequest|StepOutcome)' \
+    crates/newvolim-residency/src -g '*.rs' -g '!lib.rs' || true)
+
+if rg -n '^pub const (PAGE_TABLE_CAPACITY|PAGE_TABLE_PROBES|MAX_ITERATIONS)\b' \
+    crates/newvolim-residency/src/lib.rs >/dev/null; then
+    echo 'residency limits must remain owned by limits.rs' >&2
+    status=1
+fi
+
+# JobStore is a composition root. All inherent methods live in its canonical owner file; durable
+# repository and state-machine behavior belongs to collaborators.
+while IFS=: read -r source line content; do
+    printf '%s:%s: scattered JobStore impl outside canonical store.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
+    crates/newvolim-server/src/jobs/store -g '*.rs' -g '!store.rs' || true)
+
 exit "$status"
