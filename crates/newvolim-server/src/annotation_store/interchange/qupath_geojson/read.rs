@@ -7,7 +7,7 @@
 //! write together, and this half cannot make it alone.
 
 use anyhow::{bail, Context, Result};
-use newvolim_scene::qupath::{Annotation, Geometry, ObjectType, Plane};
+use newvolim_scene::authoring::{Annotation, AnnotationRole, Geometry, Plane};
 use serde_json::{Map, Value};
 
 use super::schema::{DENSE_REGION, ORTHOGONAL_PLANE, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT};
@@ -136,7 +136,7 @@ fn read_properties(properties: &Map<String, Value>, into: &mut Annotation) {
         .and_then(newvolim_protocol::OrthogonalPlane::from_route_token)
         .unwrap_or_default();
     if let Some(kind) = properties.get("objectType").and_then(Value::as_str) {
-        into.object_type = ObjectType::parse(kind);
+        into.object_type = AnnotationRole::parse(kind);
     }
     into.name = properties
         .get("name")

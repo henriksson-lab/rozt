@@ -13,7 +13,7 @@ mod tests {
         AnnotationSemantic, Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData,
         LandmarkPosition, OrthogonalPlane,
     };
-    use newvolim_scene::qupath::{Annotation, Geometry, Plane};
+    use newvolim_scene::authoring::{Annotation, Geometry, Plane};
 
     #[test]
     fn qupath_geojson_round_trips_holes_classes_and_plane() {

@@ -1,4 +1,5 @@
-use crate::{labels::label_map, tracking::lineage::LineagePropertyValue};
+use super::lineage::LineagePropertyValue;
+use crate::labels::label_map;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

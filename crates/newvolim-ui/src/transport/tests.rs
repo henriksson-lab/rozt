@@ -1,8 +1,12 @@
 #[cfg(test)]
 mod tests {
-    use crate::transport::{
-        annotations::*, auth_catalog::*, collections::*, core, jobs::*, render::*, views::*,
-    };
+    use crate::transport::annotations::*;
+    use crate::transport::auth_catalog::*;
+    use crate::transport::collections::*;
+    use crate::transport::core;
+    use crate::transport::jobs::*;
+    use crate::transport::render::*;
+    use crate::transport::views::*;
     use crate::{measurement_gate::default_size_column, overlay_colors::*, plane_mapping::*};
     use newvolim_protocol::{
         decode_source_chunks_binary as source_chunks_from_le_bytes,

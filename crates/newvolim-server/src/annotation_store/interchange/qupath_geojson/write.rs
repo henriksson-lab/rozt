@@ -6,7 +6,7 @@
 //! the smaller file is the one a human can read.
 
 use anyhow::{Context, Result};
-use newvolim_scene::qupath::Annotation;
+use newvolim_scene::authoring::Annotation;
 use serde_json::{json, Map, Value};
 
 use super::schema::{
