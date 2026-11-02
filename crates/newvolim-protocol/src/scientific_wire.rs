@@ -821,8 +821,8 @@ pub struct GateEvaluateResponse {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TypedPopulation {
-    pub domain: ngff_label_map::DomainId,
-    pub generation: ngff_label_map::Generation,
+    pub domain: crate::label_map::DomainId,
+    pub generation: crate::label_map::Generation,
     pub count: usize,
     pub token: String,
 }
@@ -925,7 +925,7 @@ pub struct ReviewSummary {
     #[serde(default = "default_true")]
     pub total_known: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<ngff_label_map::DomainId>,
+    pub domain: Option<crate::label_map::DomainId>,
 }
 
 fn default_true() -> bool {
@@ -943,7 +943,7 @@ pub enum SegmentSeedRef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SegmentMapEdit {
     pub revision: u64,
-    pub op: ngff_label_map::EditOp,
+    pub op: crate::label_map::EditOp,
     pub segments: Vec<u64>,
     pub moved_fragments: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

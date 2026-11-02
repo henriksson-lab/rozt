@@ -397,4 +397,29 @@ mod tests {
         assert!(feature.contains("#[cfg(feature = \"ui-page-analysis\")]"));
         assert!(feature.contains("mod components"));
     }
+
+    #[test]
+    fn jobs_presentation_is_cfg_gated_and_does_not_own_shared_support() {
+        let feature = include_str!("app/features/jobs/mod.rs");
+        assert!(feature.contains("#[cfg(feature = \"ui-page-jobs\")]"));
+        assert!(feature.contains("mod components"));
+
+        let presentation = include_str!("app/features/jobs/components.rs");
+        for shared in [
+            "fn job_dataset_inputs",
+            "fn dataset_tab_identity",
+            "fn saved_catalog_source",
+            "fn format_job_timestamp",
+            "fn job_state_name",
+            "fn close_job_diagnostic_sections",
+        ] {
+            assert!(
+                !presentation.contains(shared),
+                "jobs presentation still owns {shared}"
+            );
+        }
+
+        assert!(include_str!("app/core/job_support.rs").contains("fn job_dataset_inputs"));
+        assert!(include_str!("app/core/catalog_persistence.rs").contains("fn dataset_tab_identity"));
+    }
 }

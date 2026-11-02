@@ -3,68 +3,20 @@ use crate::api::{
     depth_scale_from_slider, slider_from_depth_scale, GateClause, GatePlotKind, GatePlotResponse,
     GateReviewOperation, ObjectPoint, TimeSelectionPolicy, TrackStat, TrackingSummary,
 };
+#[cfg(feature = "ui-pane-gating")]
+use crate::app::GateScopeControls;
 use crate::app::{
     css_display_size, format_gate_axis_value, is_identity_column, measurement_lut_color,
     measurement_lut_gradient, physical_size, sam_mask_svg_path, selected_object_id, AnnotationTool,
-    BuildPyramidAction, CubeView, GateEditorState, GateScopeControls, MeasurementLut,
-    ObjectDisplayMode, ObjectUiState, PanePreset, Renderer, Session, VOLUME_WHEEL_ZOOM_FACTOR,
+    BuildPyramidAction, CubeView, GateEditorState, MeasurementLut, ObjectDisplayMode,
+    ObjectUiState, PanePreset, Renderer, Session, VOLUME_WHEEL_ZOOM_FACTOR,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 
-pub(in crate::app) fn object_point_matches_gate(
-    layer: &ObjectUiState,
-    point: &ObjectPoint,
-    editor: &GateEditorState,
-) -> bool {
-    if layer.summary.name != editor.object_name {
-        return false;
-    }
-    let value = |name: &str| {
-        layer
-            .summary
-            .columns
-            .iter()
-            .position(|column| column.name == name)
-            .and_then(|index| point.values.get(index).copied().flatten())
-    };
-    editor.gate.all.iter().all(|clause| match clause {
-        GateClause::Range { range } => value(&range.column).is_some_and(|number| {
-            number.is_finite()
-                && number >= range.min.min(range.max)
-                && number <= range.min.max(range.max)
-        }),
-        GateClause::Polygon { polygon } => value(&polygon.x)
-            .zip(value(&polygon.y))
-            .is_some_and(|point| ui_point_in_polygon([point.0, point.1], &polygon.vertices)),
-        // Points are already queried for the current timepoint; a frame clause cannot exclude
-        // any of them.
-        GateClause::Frame { .. } => true,
-        // A track statistic needs the whole track, which only the server holds; "Gated" display
-        // mode is filtered by the server, so the local highlight does not exclude here.
-        GateClause::Track { .. } => true,
-    })
-}
-
-pub(in crate::app) fn ui_point_in_polygon(point: [f64; 2], vertices: &[[f64; 2]]) -> bool {
-    if vertices.len() < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut previous = vertices.len() - 1;
-    for current in 0..vertices.len() {
-        let a = vertices[current];
-        let b = vertices[previous];
-        if (a[1] > point[1]) != (b[1] > point[1])
-            && point[0] < (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0]
-        {
-            inside = !inside;
-        }
-        previous = current;
-    }
-    inside
-}
-
+#[cfg(feature = "ui-pane-gating")]
+use super::gating_state::gateable_columns;
+#[cfg(feature = "ui-pane-gating")]
 fn current_polygon_vertices(editor: &GateEditorState) -> Vec<[f64; 2]> {
     let Some(y) = editor.plot.y() else {
         return Vec::new();
@@ -84,6 +36,7 @@ fn current_polygon_vertices(editor: &GateEditorState) -> Vec<[f64; 2]> {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "ui-pane-gating")]
 fn gate_pointer_value(
     ev: &web_sys::PointerEvent,
     x_range: [f64; 2],
@@ -103,21 +56,7 @@ fn gate_pointer_value(
     ])
 }
 
-pub(in crate::app) fn gateable_columns(
-    layer: &ObjectUiState,
-    tracking: &[TrackingSummary],
-) -> Vec<String> {
-    layer
-        .summary
-        .columns
-        .iter()
-        .filter(|column| {
-            column.numeric && !is_identity_column(&column.name, &layer.summary, tracking)
-        })
-        .map(|column| column.name.clone())
-        .collect()
-}
-
+#[cfg(feature = "ui-pane-gating")]
 #[component]
 fn GateScatterCanvas(
     response: Option<GatePlotResponse>,
@@ -224,6 +163,7 @@ fn GateScatterCanvas(
     view! { <canvas class="gate-scatter-canvas" node_ref=canvas_ref></canvas> }
 }
 
+#[cfg(feature = "ui-pane-gating")]
 fn select_nearest_gate_point(
     session: Session,
     event: &web_sys::MouseEvent,
@@ -265,6 +205,7 @@ fn select_nearest_gate_point(
     }
 }
 
+#[cfg(feature = "ui-pane-gating")]
 #[component]
 pub(in crate::app) fn GatePanel() -> impl IntoView {
     let session = expect_context::<Session>();

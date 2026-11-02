@@ -17,6 +17,11 @@ pub mod channel_groups;
 pub mod cube;
 pub mod dataset_workspace;
 pub mod job_projection;
+extern crate self as ngff_label_map;
+#[cfg(not(feature = "ui-label-identities"))]
+pub use newvolim_protocol::label_map::*;
+#[cfg(feature = "ui-label-identities")]
+pub use ngff_label_map_impl::*;
 pub mod label_identity;
 pub mod lifecycle;
 pub mod measurement_gate;

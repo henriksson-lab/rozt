@@ -796,9 +796,6 @@ dependencies = [
 [[package]]
 name = "blockflow-label-edit"
 version = "0.1.0"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "blockflow-progress"
@@ -5414,7 +5411,6 @@ dependencies = [
 name = "newvolim-protocol"
 version = "0.1.0"
 dependencies = [
- "blockflow-label-edit",
  "ngff-label-map",
  "rmp-serde",
  "schemars 1.2.2",

@@ -28,8 +28,8 @@ ui-ribbon-annotations = []
 ui-ribbon-landmarks = []
 ui-ribbon-vessel = []
 ui-ribbon-sam = []
-ui-ribbon-tracking = []
-ui-ribbon-labels = []
+ui-ribbon-tracking = ["ui-label-identities"]
+ui-ribbon-labels = ["ui-label-identities"]
 ui-pane-gating = []
 ui-pane-profile = []
 ui-pane-tracking = []
@@ -37,7 +37,9 @@ ui-pane-movies = []
 ui-overlay-annotations = []
 ui-overlay-landmarks = []
 ui-overlay-sam = []
-ui-overlay-labels = []
+ui-overlay-labels = ["ui-label-edit"]
+ui-label-edit = ["dep:blockflow-label-edit"]
+ui-label-identities = ["dep:ngff-label-map-impl", "newvolim-protocol/label-map-types", "newvolim-api-contracts/label-map-types"]
 ui-overlay-measurements = []
 ui-overlay-tracking = []
 ui-overlay-movies = []
@@ -53,10 +55,10 @@ serde_json = "1"
 futures = "0.3"
 newvolim-scene = { path = "../newvolim-scene" }
 newvolim-cache = { path = "../newvolim-cache" }
-blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit" }
-newvolim-protocol = { path = "../newvolim-protocol" }
-newvolim-api-contracts = { path = "../newvolim-api-contracts" }
-ngff-label-map = { path = "../../../blockflow/crates/ngff-label-map", default-features = false }
+blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit", optional = true }
+newvolim-protocol = { path = "../newvolim-protocol", default-features = false }
+newvolim-api-contracts = { path = "../newvolim-api-contracts", default-features = false }
+ngff-label-map-impl = { package = "ngff-label-map", path = "../../../blockflow/crates/ngff-label-map", default-features = false, optional = true }
 serde_urlencoded = "0.7"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

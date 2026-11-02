@@ -5,12 +5,13 @@ use crate::api::{
     MovieOutputFormat, MovieTrack, ReviewOperation,
 };
 use crate::app::feature_store::{label3d_mode_control, FeatureCommand, Label3dMode, LayerId};
+#[cfg(feature = "ui-overlay-tracking")]
+use crate::app::TrackingControls;
 use crate::app::{
     is_identity_column, job_state_name, js_error, selected_object_id, show_share_link, spawn_local,
     AnnotationCommand, AnnotationSourceControl, AnnotationTool, ChannelRow, ImageGroupControls,
     ImageMetadataEditor, InstanceOverlaysControl, MergePick, ObjectDisplayMode, ObjectType,
-    PlacementControls, Plane, Session, SurfaceControls, TrackingControls, WorkspacePage,
-    BUILD_PYRAMID_DEFINITION,
+    PlacementControls, Plane, Session, SurfaceControls, WorkspacePage, BUILD_PYRAMID_DEFINITION,
 };
 use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
 use leptos::prelude::*;
@@ -21,6 +22,14 @@ use wasm_bindgen::prelude::*;
 pub(in crate::app) fn Sidebar() -> impl IntoView {
     let session = expect_context::<Session>();
     let add_choice = RwSignal::new(String::new());
+    #[cfg(feature = "ui-overlay-tracking")]
+    let tracking_controls = view! {
+        <Show when=move || compiled(UiCapability::Overlay(OverlayCapability::Tracking))>
+            <TrackingControls/>
+        </Show>
+    };
+    #[cfg(not(feature = "ui-overlay-tracking"))]
+    let tracking_controls = ();
     view! {
         <aside class="control-panel" class:hidden=move || !session.panel_open.get()>
             <div class="layer-block layer-block-first">
@@ -43,7 +52,7 @@ pub(in crate::app) fn Sidebar() -> impl IntoView {
             <Show when=move || compiled(UiCapability::Overlay(OverlayCapability::Movies))><MovieControls/></Show>
             <FeatureControls/>
             <Show when=move || compiled(UiCapability::Overlay(OverlayCapability::SamObjects))><SamObjectControls/></Show>
-            <Show when=move || compiled(UiCapability::Overlay(OverlayCapability::Tracking))><TrackingControls/></Show>
+            {tracking_controls}
             <Show when=move || compiled(UiCapability::Overlay(OverlayCapability::Landmarks))><div class="layer-block add-layer">
                 <LandmarkControls/>
             </div></Show>

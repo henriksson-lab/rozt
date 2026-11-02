@@ -5,7 +5,7 @@ use crate::api::{
     PaneTrails, PerPlane, RegionCount, ReviewSummary, SegmentMapStatus, SegmentationSummary,
     TrackDetail, TrackSeries, TrackingSummary, TrashEntry,
 };
-use crate::app::tracking_view::{SeriesMode, TrackScope};
+use crate::app::tracking_state::{self, SeriesMode, TrackScope};
 use crate::app::{
     tracking_view, vessel_tracing, Arc, FeatureManifestSnapshot, LabelUiState, LayerPresentation,
     LayerRuntime, MergePick, ObjectDisplayMode, ObjectPresentation, Plane, SeriesState,
@@ -540,7 +540,7 @@ pub(in crate::app) struct FeatureDomainStore {
     track_lineage: RwSignal<Option<LineageResponse>>,
     lineage_overview: RwSignal<Vec<LineageComponent>>,
     trail_settings: RwSignal<TrailSettings>,
-    tracking_label_styles: StoredValue<Option<tracking_view::TrackingLabelStyles>>,
+    tracking_label_styles: StoredValue<Option<tracking_state::TrackingLabelStyles>>,
     trails: RwSignal<PerPlane<PaneTrails>>,
     series: RwSignal<SeriesState>,
     trail_generation: StoredValue<PerPlane<u64>>,
@@ -599,7 +599,7 @@ pub(in crate::app) enum FeatureDomainCommand {
         mode: SeriesMode,
         result: Result<(Vec<TrackSeries>, Option<BandResponse>), String>,
     },
-    TrackingLabelStylesChanged(Option<tracking_view::TrackingLabelStyles>),
+    TrackingLabelStylesChanged(Option<tracking_state::TrackingLabelStyles>),
     BindVesselWorkspace(vessel_tracing::TraceWorkspace),
     InvalidateVessel,
     BeginVesselPreview(u64),
@@ -829,7 +829,7 @@ impl FeatureDomainStore {
                 self.trail_settings.update(|settings| {
                     settings.enabled = *enabled;
                     settings.in_3d = *enabled;
-                    settings.span = tracking_view::TrailSpan::WholeTracks;
+                    settings.span = tracking_state::TrailSpan::WholeTracks;
                 })
             }
             FeatureDomainCommand::TrailIsolationChanged(enabled) => self
@@ -1009,7 +1009,7 @@ impl FeatureDomainStore {
     }
     pub(in crate::app) fn tracking_label_styles(
         self,
-    ) -> Option<tracking_view::TrackingLabelStyles> {
+    ) -> Option<tracking_state::TrackingLabelStyles> {
         self.tracking_label_styles.get_value()
     }
     pub(in crate::app) fn trail_generation(self) -> PerPlane<u64> {

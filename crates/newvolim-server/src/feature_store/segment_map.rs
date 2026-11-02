@@ -26,9 +26,12 @@ use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
 use super::{FeatureStore, LabelLayer};
 use blockflow_label_edit::{
-    dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, ConflictPolicy, Plane,
+    dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, Plane,
 };
-use newvolim_protocol::{LabelPaintRequest, LabelPaintResponse, LabelPaintTarget, OrthogonalPlane};
+use newvolim_protocol::{
+    LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
+    OrthogonalPlane,
+};
 pub use newvolim_protocol::{
     SegmentDetachRequest, SegmentInfo, SegmentMapEdit, SegmentMapEditResponse, SegmentMapStatus,
     SegmentMergeRequest, SegmentSeedRef as SeedRef, SegmentSplitRequest, SegmentSplitResponse,
@@ -335,7 +338,7 @@ impl FeatureStore {
         let mut moved = 0usize;
         let response =
             self.edit_segment_map(root, name, request.expected_revision, author, |state| {
-                if request.conflict_policy == ConflictPolicy::PreserveExisting {
+                if request.conflict_policy == LabelPaintConflictPolicy::PreserveExisting {
                     fragments.retain(|fragment| {
                         let owner = state.map().get(*fragment);
                         owner == 0 || owner == target
@@ -479,7 +482,7 @@ impl FeatureStore {
             if old == target {
                 continue;
             }
-            if request.conflict_policy == ConflictPolicy::PreserveExisting
+            if request.conflict_policy == LabelPaintConflictPolicy::PreserveExisting
                 && target != 0
                 && old != 0
                 && old != target

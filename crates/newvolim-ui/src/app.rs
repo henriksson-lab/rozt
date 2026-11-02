@@ -67,12 +67,13 @@ mod services;
 mod view;
 
 use crate::ui_capabilities::{project_persisted, CapabilityProjection};
-use core::{image_group, request_authority, route_store};
+use core::{catalog_persistence, image_group, job_support, request_authority, route_store};
 use features::annotations::{
     editors as annotation_editors, instance_annotations, instance_overlays, placement,
     vessel_tracing,
 };
 use features::labels::proofread;
+use features::tracking::state as tracking_state;
 use features::tracking::view as tracking_view;
 use features::{capability, compiled_capabilities, UiCapability, UiCapabilityClass};
 use services::{
@@ -116,10 +117,13 @@ use scene_mutation::{SceneMutation, SceneMutationTicket};
 use segmentation_store::{SamPromptEdit, SegmentationCommand, SegmentationDomainStore};
 use services::PendingJobSubmission;
 use surface_controls::SurfaceControls;
-use tracking_view::{
-    is_identity_column, GateScopeControls, SeriesMode, SeriesState, TrackScope, TrackSelection,
-    TrackingControls, TrailSettings,
+use tracking_state::{
+    is_identity_column, SeriesMode, SeriesState, TrackScope, TrackSelection, TrailSettings,
 };
+#[cfg(feature = "ui-pane-gating")]
+use tracking_view::GateScopeControls;
+#[cfg(feature = "ui-overlay-tracking")]
+use tracking_view::TrackingControls;
 #[cfg(feature = "ui-pane-tracking")]
 use tracking_view::{LineagePanel, TimeSeriesPanel};
 
@@ -1815,23 +1819,19 @@ use features::plates::components as plate_components;
 #[cfg(feature = "ui-page-plates")]
 use plate_components::PlatesPage;
 
+use catalog_persistence::{
+    dataset_tab_identity, save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
+    save_open_datasets, saved_catalog_expanded_paths, saved_catalog_source, saved_metadata_columns,
+    saved_open_datasets,
+};
+#[cfg(feature = "ui-page-jobs")]
 use features::jobs::components as job_components;
-use job_components::close_job_diagnostic_sections;
-use job_components::dataset_ids_from_inputs;
-use job_components::dataset_tab_identity;
-use job_components::format_job_timestamp;
-use job_components::job_dataset_inputs;
-use job_components::job_state_name;
-use job_components::save_catalog_expanded_paths;
-use job_components::save_catalog_source;
-use job_components::save_metadata_columns;
-use job_components::save_open_datasets;
-use job_components::saved_catalog_expanded_paths;
-use job_components::saved_catalog_source;
-use job_components::saved_metadata_columns;
-use job_components::saved_open_datasets;
 #[cfg(feature = "ui-page-jobs")]
 use job_components::JobsPage;
+use job_support::{
+    close_job_diagnostic_sections, dataset_ids_from_inputs, format_job_timestamp,
+    job_dataset_inputs, job_state_name,
+};
 
 #[derive(Clone)]
 struct ActiveLearningItem {
@@ -2033,11 +2033,11 @@ pub(crate) struct TrackOverlay<'a> {
     pub highlight: Option<(&'a str, &'a HashSet<u64>)>,
 }
 
+use features::measurements::gating_state::{
+    gateable_columns, object_point_matches_gate, point_in_polygon as ui_point_in_polygon,
+};
 use features::measurements::gating_view as gating_volume_components;
 use gating_volume_components::axis_slider;
-use gating_volume_components::gateable_columns;
-use gating_volume_components::object_point_matches_gate;
-use gating_volume_components::ui_point_in_polygon;
 use gating_volume_components::AxisSliders;
 #[cfg(feature = "ui-pane-gating")]
 use gating_volume_components::GatePanel;

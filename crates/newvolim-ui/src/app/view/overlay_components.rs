@@ -219,21 +219,19 @@ pub(in crate::app) fn apply_sam_preview_corrections(
                 f64::from(mask.width) / mask.extent_xy[0],
                 f64::from(mask.height) / mask.extent_xy[1],
             ];
-            blockflow_label_edit::rasterize_brush(
+            rasterize_label_brush(
                 [mask.width, mask.height],
-                &blockflow_label_edit::BrushStroke {
-                    points: stroke
-                        .points
-                        .iter()
-                        .map(|point| {
-                            [
-                                (point[0] - mask.origin_xy[0]) * scale[0],
-                                (point[1] - mask.origin_xy[1]) * scale[1],
-                            ]
-                        })
-                        .collect(),
-                    diameter: stroke.radius_level_zero * 2.0 * scale[0].min(scale[1]),
-                },
+                stroke
+                    .points
+                    .iter()
+                    .map(|point| {
+                        [
+                            (point[0] - mask.origin_xy[0]) * scale[0],
+                            (point[1] - mask.origin_xy[1]) * scale[1],
+                        ]
+                    })
+                    .collect(),
+                stroke.radius_level_zero * 2.0 * scale[0].min(scale[1]),
             )
             .into_iter()
             .map(|point| (point[0], point[1]))
@@ -329,21 +327,19 @@ pub(in crate::app) fn sam_mask_value_at(
                     f64::from(mask.width) / mask.extent_xy[0],
                     f64::from(mask.height) / mask.extent_xy[1],
                 ];
-                blockflow_label_edit::rasterize_brush(
+                rasterize_label_brush(
                     [mask.width, mask.height],
-                    &blockflow_label_edit::BrushStroke {
-                        points: stroke
-                            .points
-                            .iter()
-                            .map(|p| {
-                                [
-                                    (p[0] - mask.origin_xy[0]) * scale[0],
-                                    (p[1] - mask.origin_xy[1]) * scale[1],
-                                ]
-                            })
-                            .collect(),
-                        diameter: stroke.radius_level_zero * 2.0 * scale[0].min(scale[1]),
-                    },
+                    stroke
+                        .points
+                        .iter()
+                        .map(|p| {
+                            [
+                                (p[0] - mask.origin_xy[0]) * scale[0],
+                                (p[1] - mask.origin_xy[1]) * scale[1],
+                            ]
+                        })
+                        .collect(),
+                    stroke.radius_level_zero * 2.0 * scale[0].min(scale[1]),
                 )
                 .contains(&[x, y])
             }
@@ -455,16 +451,10 @@ pub(in crate::app) fn rasterize_sam_mask_tiles(
             0.0
         };
         let brush_pixels = (stroke.shape == SamMaskShape::Brush).then(|| {
-            blockflow_label_edit::rasterize_brush(
-                image_size,
-                &blockflow_label_edit::BrushStroke {
-                    points: stroke.points.clone(),
-                    diameter: radius * 2.0,
-                },
-            )
-            .into_iter()
-            .map(|point| (point[0], point[1]))
-            .collect::<HashSet<_>>()
+            rasterize_label_brush(image_size, stroke.points.clone(), radius * 2.0)
+                .into_iter()
+                .map(|point| (point[0], point[1]))
+                .collect::<HashSet<_>>()
         });
         let bounds = stroke.points.iter().fold(
             [
@@ -796,4 +786,20 @@ pub(in crate::app) fn draw_object_overlay(
     }
     context.set_global_alpha(1.0);
     drawn
+}
+#[cfg(feature = "ui-label-edit")]
+fn rasterize_label_brush(shape: [u32; 2], points: Vec<[f64; 2]>, diameter: f64) -> Vec<[u32; 2]> {
+    blockflow_label_edit::rasterize_brush(
+        shape,
+        &blockflow_label_edit::BrushStroke { points, diameter },
+    )
+}
+
+#[cfg(not(feature = "ui-label-edit"))]
+fn rasterize_label_brush(
+    _shape: [u32; 2],
+    _points: Vec<[f64; 2]>,
+    _diameter: f64,
+) -> Vec<[u32; 2]> {
+    Vec::new()
 }

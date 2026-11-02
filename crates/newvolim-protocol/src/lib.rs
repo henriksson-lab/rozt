@@ -7,6 +7,26 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(feature = "label-map-types"))]
+mod label_map_wire;
+
+#[cfg(feature = "label-map-types")]
+pub mod label_map {
+    pub use ngff_label_map_impl::{
+        DomainId, EditOp, EntityKey, Generation, IdScope, IdentityDomain, IdentityGraph,
+        IdentityGraphMetadata, RelationDescriptor, RelationGeneration, RelationKind, ScopedId,
+        TrackingEdit, TrackingEditOperation, UnmappedBehavior,
+    };
+}
+#[cfg(not(feature = "label-map-types"))]
+pub mod label_map {
+    pub use crate::label_map_wire::{
+        DomainId, EditOp, EntityKey, Generation, IdScope, IdentityDomain, IdentityGraph,
+        IdentityGraphMetadata, RelationDescriptor, RelationGeneration, RelationKind, ScopedId,
+        TrackingEdit, TrackingEditOperation, UnmappedBehavior,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoParameters {}
@@ -82,7 +102,13 @@ mod view;
 pub use trace_graph::*;
 
 pub use annotation_contract::*;
-pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LabelPaintConflictPolicy {
+    #[default]
+    Overwrite,
+    PreserveExisting,
+}
 pub use catalog::*;
 pub use collection::*;
 pub use feature_contract::*;
@@ -808,7 +834,7 @@ pub type SamPlane = OrthogonalPlane;
 pub enum LabelPaintTarget {
     PickAtStart,
     Background,
-    Entity { entity: ngff_label_map::EntityKey },
+    Entity { entity: label_map::EntityKey },
 }
 
 /// One brush drag. Coordinates and diameter are level-zero voxels in `plane`.
@@ -1394,7 +1420,7 @@ pub struct ReviewMutation {
     pub ids: Vec<u64>,
     #[serde(default)]
     #[schemars(with = "Vec<serde_json::Value>")]
-    pub entities: Vec<ngff_label_map::EntityKey>,
+    pub entities: Vec<label_map::EntityKey>,
     pub operation: ReviewOperation,
 }
 
@@ -1405,14 +1431,14 @@ pub struct TrackingEditRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_id: Option<String>,
     #[schemars(with = "serde_json::Value")]
-    pub operation: ngff_label_map::TrackingEditOperation,
+    pub operation: label_map::TrackingEditOperation,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackingEditResponse {
     pub revision: u64,
-    pub edit: ngff_label_map::TrackingEdit,
+    pub edit: label_map::TrackingEdit,
 }
 
 /// A sparse, user-defined property attached to a track or a complete lineage. Keeping the
@@ -1580,7 +1606,7 @@ pub struct LabelTileQuery {
     pub selected: Option<u64>,
     /// Typed entity selection carried through the explicit legacy-query codec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_entity: Option<QueryValueV1<ngff_label_map::EntityKey>>,
+    pub selected_entity: Option<QueryValueV1<label_map::EntityKey>>,
     #[serde(default = "default_label_opacity")]
     pub opacity: f32,
     #[serde(default)]
@@ -1608,10 +1634,10 @@ pub struct LabelTileQuery {
     pub segment_map_revision: Option<u64>,
     /// Identity domain used to color the displayed label IDs, for example tracks or lineages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_domain: Option<ngff_label_map::DomainId>,
+    pub color_domain: Option<label_map::DomainId>,
     /// Typed generation for the complete stored-to-color path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_generation: Option<QueryValueV1<ngff_label_map::Generation>>,
+    pub identity_generation: Option<QueryValueV1<label_map::Generation>>,
     /// Also draw the boundaries between fragments of one segment (a label with a segment map),
     /// lighter than segment boundaries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1670,13 +1696,13 @@ pub struct SelectedLabel3dSelection {
     /// Typed selection. When absent, `id` is in the layer's display domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Value>")]
-    pub entity: Option<ngff_label_map::EntityKey>,
+    pub entity: Option<label_map::EntityKey>,
     /// Explicit colour. `None` uses the label layer's categorical colour for this identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Value>")]
-    pub identity_generation: Option<ngff_label_map::Generation>,
+    pub identity_generation: Option<label_map::Generation>,
 }
 
 /// Selected integer labels rendered as one categorical 3D mask volume. All selections from one
@@ -1695,7 +1721,7 @@ pub struct SelectedLabel3dRequest {
     /// Identity domain whose label colour should be used when `color` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
-    pub color_domain: Option<ngff_label_map::DomainId>,
+    pub color_domain: Option<label_map::DomainId>,
     /// Apply directional lighting from the label surface normal.
     #[serde(default)]
     pub shaded: bool,
@@ -2050,8 +2076,8 @@ mod tests {
             toggled_only: true,
             review_revision: Some(7),
             segment_map_revision: Some(4),
-            color_domain: Some(ngff_label_map::DomainId::new("cells.tracks").unwrap()),
-            identity_generation: Some(QueryValueV1(ngff_label_map::Generation(Vec::new()))),
+            color_domain: Some(label_map::DomainId::new("cells.tracks").unwrap()),
+            identity_generation: Some(QueryValueV1(label_map::Generation(Vec::new()))),
             fragments: true,
             gate: None,
             highlight_gate: None,
@@ -2071,9 +2097,9 @@ mod tests {
 
     #[test]
     fn identity_mutations_are_one_shared_strict_camel_case_contract() {
-        let entity = ngff_label_map::EntityKey {
-            domain: ngff_label_map::DomainId::new("cells.detections").unwrap(),
-            id: ngff_label_map::ScopedId::at_time(3, 42),
+        let entity = label_map::EntityKey {
+            domain: label_map::DomainId::new("cells.detections").unwrap(),
+            id: label_map::ScopedId::at_time(3, 42),
         };
         let review = ReviewMutation {
             expected_revision: 7,
@@ -2094,9 +2120,9 @@ mod tests {
         let edit = TrackingEditRequest {
             expected_revision: 2,
             transaction_id: Some("tx-1".into()),
-            operation: ngff_label_map::TrackingEditOperation::Unlink {
-                from: ngff_label_map::ScopedId::at_time(0, 1),
-                to: ngff_label_map::ScopedId::at_time(1, 2),
+            operation: label_map::TrackingEditOperation::Unlink {
+                from: label_map::ScopedId::at_time(0, 1),
+                to: label_map::ScopedId::at_time(1, 2),
             },
         };
         let wire = serde_json::to_value(&edit).unwrap();

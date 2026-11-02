@@ -1,19 +1,22 @@
 //! Background-job views.
 use crate::api::{
-    job_artifact_url, BuildCollectionJobPayload, CatalogSource, CellposeJobPayload,
+    job_artifact_url, BuildCollectionJobPayload, CellposeJobPayload,
     CollectionEmbeddingComputation, CollectionId, CollectionJobEmbedding, CollectionJobSource,
-    DatasetId, DatasetInputRef, DatasetListEntry, EmbeddingId, InputRole, JobInputSelection,
-    JobLaunchDraft, JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSummary,
-    LocatorCoordinateSpace, MeasureLabelsJobPayload, ModelTrainingScope, OrthogonalPlane,
-    RegisterMergeJobPayload, RequestedJobResources, RequestedOutputPlacement,
-    SamWholeImageJobPayload, SamWorkArea, StardistJobPayload, TrainSamDecoderJobPayload,
-    UploadCreateRequest, UploadFileSpec, UploadSessionSummary,
+    DatasetId, EmbeddingId, JobInputSelection, JobLaunchDraft, JobLifecycleState,
+    JobOutputConflictPolicy, JobOutputTarget, JobSummary, LocatorCoordinateSpace,
+    MeasureLabelsJobPayload, ModelTrainingScope, OrthogonalPlane, RegisterMergeJobPayload,
+    RequestedJobResources, RequestedOutputPlacement, SamWholeImageJobPayload, SamWorkArea,
+    StardistJobPayload, TrainSamDecoderJobPayload, UploadCreateRequest, UploadFileSpec,
+    UploadSessionSummary,
+};
+use crate::app::core::job_support::{
+    dataset_ids_from_inputs, format_job_timestamp, job_state_name,
 };
 use crate::app::http_client::{get_route, post_route, put_route_binary};
 use crate::app::{
     api, capability, conversion_output_path, image_dataset_choices, job_kind_for_definition,
     js_error, spawn_local, unique_conversion_output_paths, update_workspace_url,
-    valid_output_directory, ActiveLearningItem, CollectionSourceDraft, HashMap, HashSet, Session,
+    valid_output_directory, ActiveLearningItem, CollectionSourceDraft, HashMap, Session,
     UiCapability, UiCapabilityClass, ViewMode, WorkspacePage, WorkspaceRoute,
 };
 use crate::ui_capabilities::JobFormCapability;
@@ -333,48 +336,6 @@ fn refresh_registration_channels(
 
 fn indexed_strings(values: Vec<String>) -> Vec<(usize, String)> {
     values.into_iter().enumerate().collect()
-}
-
-pub(in crate::app) fn job_dataset_inputs(
-    definition_id: &str,
-    dataset_ids: &[String],
-) -> JobInputSelection {
-    let datasets = dataset_ids
-        .iter()
-        .enumerate()
-        .map(|(ordinal, dataset_id)| DatasetInputRef {
-            dataset_id: DatasetId(dataset_id.clone()),
-            // Zero asks the server to pin the current catalog revision. The returned draft carries
-            // the authoritative version and submission revalidates it.
-            expected_version: None,
-            role: InputRole(
-                if definition_id == "dataset.register-merge" {
-                    if ordinal == 0 {
-                        "fixed"
-                    } else {
-                        "moving"
-                    }
-                } else {
-                    "source"
-                }
-                .to_owned(),
-            ),
-            ordinal: ordinal as u32,
-        })
-        .collect();
-    JobInputSelection::Datasets { datasets }
-}
-
-pub(in crate::app) fn dataset_ids_from_inputs(inputs: &JobInputSelection) -> Vec<String> {
-    let JobInputSelection::Datasets { datasets } = inputs else {
-        return Vec::new();
-    };
-    let mut datasets = datasets.clone();
-    datasets.sort_by_key(|input| input.ordinal);
-    datasets
-        .into_iter()
-        .map(|input| input.dataset_id.0)
-        .collect()
 }
 
 #[component]
@@ -1605,13 +1566,6 @@ fn format_duration_ms(milliseconds: u64) -> String {
     }
 }
 
-pub(in crate::app) fn format_job_timestamp(milliseconds: u64) -> String {
-    js_sys::Date::new(&JsValue::from_f64(milliseconds as f64))
-        .to_locale_string("en-GB", &JsValue::UNDEFINED)
-        .as_string()
-        .unwrap_or_else(|| milliseconds.to_string())
-}
-
 fn job_timing_summary(job: &JobSummary) -> String {
     let now = js_sys::Date::now().max(0.0) as u64;
     let queued_until = job.started_at_ms.or(job.finished_at_ms).unwrap_or(now);
@@ -1645,32 +1599,6 @@ fn job_output_name(output: &JobOutputTarget) -> String {
     }
 }
 
-pub(in crate::app) fn job_state_name(state: JobLifecycleState) -> &'static str {
-    match state {
-        JobLifecycleState::Accepted => "accepted",
-        JobLifecycleState::Starting => "starting",
-        JobLifecycleState::Running => "running",
-        JobLifecycleState::Paused => "paused",
-        JobLifecycleState::AwaitingReview => "awaiting-review",
-        JobLifecycleState::Cancelling => "cancelling",
-        JobLifecycleState::Cleaning => "cleaning",
-        JobLifecycleState::CleanupFailed => "cleanup-failed",
-        JobLifecycleState::Cancelled => "cancelled",
-        JobLifecycleState::Succeeded => "succeeded",
-        JobLifecycleState::Failed => "failed",
-        JobLifecycleState::Lost => "lost",
-    }
-}
-
-/// Native `<details>` elements retain their open property when Leptos reuses the detail subtree
-/// for another selected job. Reset diagnostics after selection; subsequent user clicks still
-/// control the elements normally.
-pub(in crate::app) fn close_job_diagnostic_sections() {
-    while let Ok(Some(element)) = document().query_selector(".job-detail details[open]") {
-        let _ = element.remove_attribute("open");
-    }
-}
-
 fn format_bytes(bytes: u64) -> String {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
@@ -1679,112 +1607,4 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} MiB", bytes as f64 / MIB as f64)
     }
-}
-
-pub(in crate::app) fn saved_metadata_columns() -> HashSet<String> {
-    window()
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|storage| {
-            storage
-                .get_item("rozt.catalogMetadataColumns")
-                .ok()
-                .flatten()
-        })
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default()
-}
-
-pub(in crate::app) fn saved_catalog_source() -> Option<String> {
-    window()
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|storage| storage.get_item("rozt.catalogSource").ok().flatten())
-}
-
-pub(in crate::app) fn saved_open_datasets() -> Vec<crate::catalog::CatalogDatasetKey> {
-    window()
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|storage| storage.get_item("rozt.openDatasets").ok().flatten())
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default()
-}
-
-pub(in crate::app) fn save_open_datasets(datasets: &[crate::catalog::CatalogDatasetKey]) {
-    if let (Ok(Some(storage)), Ok(value)) =
-        (window().local_storage(), serde_json::to_string(datasets))
-    {
-        let _ = storage.set_item("rozt.openDatasets", &value);
-    }
-}
-
-pub(in crate::app) fn saved_catalog_expanded_paths() -> HashMap<String, HashSet<String>> {
-    window()
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|storage| storage.get_item("rozt.catalogExpandedPaths").ok().flatten())
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default()
-}
-
-pub(in crate::app) fn save_catalog_expanded_paths(paths: &HashMap<String, HashSet<String>>) {
-    if let (Ok(Some(storage)), Ok(value)) = (window().local_storage(), serde_json::to_string(paths))
-    {
-        let _ = storage.set_item("rozt.catalogExpandedPaths", &value);
-    }
-}
-
-pub(in crate::app) fn save_catalog_source(source: &str) {
-    if let Ok(Some(storage)) = window().local_storage() {
-        let _ = storage.set_item("rozt.catalogSource", source);
-    }
-}
-
-pub(in crate::app) fn save_metadata_columns(columns: &HashSet<String>) {
-    if let (Ok(Some(storage)), Ok(value)) =
-        (window().local_storage(), serde_json::to_string(columns))
-    {
-        let _ = storage.set_item("rozt.catalogMetadataColumns", &value);
-    }
-}
-
-/// Human-facing tab text and its unabridged catalog location. Dataset IDs remain the stable keys
-/// used by routes and caches; they are often flattened or prefixed and make poor tab labels.
-pub(in crate::app) fn dataset_tab_identity(
-    entries: &[DatasetListEntry],
-    sources: &[CatalogSource],
-    dataset: &crate::catalog::CatalogDatasetKey,
-) -> (String, String) {
-    let Some(entry) = entries.iter().find(|entry| {
-        entry.source_id == dataset.source_id && entry.dataset_id == dataset.dataset_id
-    }) else {
-        let id = dataset.dataset_id.as_str().to_owned();
-        return (id.clone(), id);
-    };
-    let label = entry
-        .path
-        .last()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .unwrap_or_else(|| entry.name.clone());
-    if let Some(path) = entry.absolute_path.as_ref() {
-        return (label, path.clone());
-    }
-    let path = entry.path.join("/");
-    let source = sources
-        .iter()
-        .find(|source| source.id == entry.source_id)
-        .map(|source| source.display_name.as_str())
-        .unwrap_or(entry.source_id.as_str());
-    let title = if path.is_empty() {
-        source.to_owned()
-    } else {
-        format!("{source}/{path}")
-    };
-    (label, title)
 }
