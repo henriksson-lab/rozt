@@ -639,4 +639,23 @@ mod tests {
             include_str!("app/features/jobs/mod.rs").contains("#[cfg(feature = \"ui-page-jobs\")]")
         );
     }
+
+    #[test]
+    fn image_group_transport_and_presentation_have_separate_owners() {
+        let controller = include_str!("app/application/image_group_controller.rs");
+        assert!(controller.contains("struct ImageGroupController"));
+        assert!(controller.contains("RequestAuthority"));
+        assert!(controller.contains("get_route_abortable"));
+        assert!(!controller.contains("#[component]"));
+        assert!(!controller.contains("view!"));
+
+        let view = include_str!("app/view/image_group_controls.rs");
+        assert!(view.contains("fn ImageGroupControls"));
+        assert!(!view.contains("route_target"));
+        assert!(!view.contains("get_route"));
+        assert!(!view.contains("spawn_local"));
+
+        let core = include_str!("app/core/mod.rs");
+        assert!(!core.contains("image_group"));
+    }
 }
