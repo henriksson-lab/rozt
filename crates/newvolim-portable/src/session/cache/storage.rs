@@ -1,10 +1,10 @@
-use super::{PortableScalarType, SessionError};
+use super::super::{PortableScalarType, SessionError};
 use std::{collections::HashMap, path::PathBuf};
 
 /// Complete immutable identity of packed scalar pages. Mutable display state is deliberately
 /// absent; every source/publication/array/scalar field that can change page bytes is present.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct PackedPageKey {
+pub(in crate::session) struct PackedPageKey {
     pub root: PathBuf,
     pub layer_id: u64,
     pub instance_id: String,
@@ -19,27 +19,27 @@ pub(super) struct PackedPageKey {
 }
 
 #[derive(Debug)]
-pub(super) struct SessionPageCache {
+pub(in crate::session) struct SessionPageCache {
     /// Several camera working sets may exist for the same source channel. Keeping the plan in
     /// the entry identity lets an orbit return to a recently visible set without repacking and
     /// re-uploading it; the previous map keyed only by source silently replaced that set on every
     /// camera change.
-    pub(super) entries: std::collections::VecDeque<(
+    pub(in crate::session) entries: std::collections::VecDeque<(
         PackedPageKey,
         palace_core::gpu::PortableChunkPlan,
         Vec<palace_core::gpu::PortableTensorPage>,
         blockflow::budget::Lease,
     )>,
-    pub(super) scalar_ranges: HashMap<(PackedPageKey, u32), [f32; 2]>,
-    pub(super) total_words: usize,
-    pub(super) hits: u64,
-    pub(super) misses: u64,
+    pub(in crate::session) scalar_ranges: HashMap<(PackedPageKey, u32), [f32; 2]>,
+    pub(in crate::session) total_words: usize,
+    pub(in crate::session) hits: u64,
+    pub(in crate::session) misses: u64,
 }
 
 impl SessionPageCache {
-    pub(super) const BUDGET_WORDS: usize = 64 * 1024 * 1024; // 256 MiB, separate from decoded chunks.
+    pub(in crate::session) const BUDGET_WORDS: usize = 64 * 1024 * 1024; // 256 MiB, separate from decoded chunks.
 
-    pub(super) fn get(
+    pub(in crate::session) fn get(
         &mut self,
         key: &PackedPageKey,
         plan: &palace_core::gpu::PortableChunkPlan,
@@ -60,7 +60,7 @@ impl SessionPageCache {
         }
     }
 
-    pub(super) fn most_recent_plan(
+    pub(in crate::session) fn most_recent_plan(
         &self,
         key: &PackedPageKey,
     ) -> Option<palace_core::gpu::PortableChunkPlan> {
@@ -71,7 +71,7 @@ impl SessionPageCache {
             .map(|(_, plan, _, _)| plan.clone())
     }
 
-    pub(super) fn insert(
+    pub(in crate::session) fn insert(
         &mut self,
         key: PackedPageKey,
         plan: &palace_core::gpu::PortableChunkPlan,
@@ -103,7 +103,7 @@ impl SessionPageCache {
         }
     }
 
-    pub(super) fn invalidate_layer(&mut self, layer_id: u64) {
+    pub(in crate::session) fn invalidate_layer(&mut self, layer_id: u64) {
         self.entries.retain(|(key, _, pages, _)| {
             if key.layer_id == layer_id {
                 self.total_words -= pages.iter().map(|page| page.words().len()).sum::<usize>();
@@ -116,11 +116,11 @@ impl SessionPageCache {
             .retain(|(key, _), _| key.layer_id != layer_id);
     }
 
-    pub(super) fn stats(&self) -> (u64, u64, usize, usize) {
+    pub(in crate::session) fn stats(&self) -> (u64, u64, usize, usize) {
         (self.hits, self.misses, self.entries.len(), self.total_words)
     }
 
-    pub(super) fn scalar_ranges_for_plan(
+    pub(in crate::session) fn scalar_ranges_for_plan(
         &mut self,
         key: &PackedPageKey,
         plan: &palace_core::gpu::PortableChunkPlan,

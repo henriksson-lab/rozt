@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     fs, level_transform, portable_axis_aligned_transform, Annotation, AnnotationDocument,
     AnnotationGeometry, AnnotationId, LocalSession, Path, Scene, SessionError,
     ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,

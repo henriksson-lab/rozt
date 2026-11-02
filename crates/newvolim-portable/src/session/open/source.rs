@@ -1,4 +1,4 @@
-use super::{DatasetMetadata, LocalChunkKeyEncoding, SessionError, VIRTUAL_SPATIAL_AXIS};
+use super::super::{DatasetMetadata, LocalChunkKeyEncoding, SessionError, VIRTUAL_SPATIAL_AXIS};
 use newvolim_io::read_array_info;
 use serde::Serialize;
 use std::path::Path;
@@ -38,13 +38,13 @@ impl LocalOmeZarrSource {
             .map_or(1, |axis| self.chunk_shape[axis])
     }
 
-    pub(super) fn logical_extent_xyz(&self, extent: &[u64], xyz: usize) -> u64 {
+    pub(in crate::session) fn logical_extent_xyz(&self, extent: &[u64], xyz: usize) -> u64 {
         self.spatial_axis(xyz).map_or(1, |axis| extent[axis])
     }
 }
 
 impl LocalOmeZarrSource {
-    pub(super) fn level_zero(
+    pub(in crate::session) fn level_zero(
         root: &Path,
         metadata: &DatasetMetadata,
     ) -> Result<Self, SessionError> {

@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     assess_storage, default_publication, portable_axis_aligned_transform, portable_dtype_width,
     ChannelState, ChannelSummary, ChannelWindow, HashMap, ImageInstanceDisplayState,
     LayerChannelSummary, LayerId, LayerRenderLimits, LayerTransform, LevelGeometry,

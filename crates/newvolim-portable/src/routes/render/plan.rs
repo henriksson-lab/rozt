@@ -1,9 +1,9 @@
-use super::{
+use super::super::{
     orthogonal_decode_message, portable_linear_premultiplied_to_srgb8, LayerRenderLimits,
     LocalLayerRenderRequest, LocalSession, MAX_ORTHOGONAL_VIEW_DECODE_BYTES,
 };
 
-pub(super) fn portable_orthogonal_view_plane(
+pub(in crate::routes) fn portable_orthogonal_view_plane(
     session: &LocalSession,
     base: &LocalLayerRenderRequest,
     shape0: [u64; 3],
@@ -32,7 +32,7 @@ pub(super) fn portable_orthogonal_view_plane(
 /// one — this is what lets a store whose fine levels have huge shards but whose coarse levels
 /// do not (a pyramid added in place) show its fitted views. Only a view still over budget at
 /// the coarsest levels is refused, with the budget's message.
-pub(super) fn plan_orthogonal_views_within_budget(
+pub(in crate::routes) fn plan_orthogonal_views_within_budget(
     session: &LocalSession,
     base: &LocalLayerRenderRequest,
     shape0: [u64; 3],
@@ -77,8 +77,8 @@ pub(super) fn plan_orthogonal_views_within_budget(
 
 /// One orthogonal viewport's level and the chunks it crosses: everything decided before any
 /// chunk is decoded, so a view's total decode can be judged first.
-pub(super) struct OrthogonalPlanePlan {
-    pub(super) level: u32,
+pub(in crate::routes) struct OrthogonalPlanePlan {
+    pub(in crate::routes) level: u32,
     request: LocalLayerRenderRequest,
     shape0: [u64; 3],
     shape: [u64; 3],
@@ -106,7 +106,7 @@ impl OrthogonalPlanePlan {
 
 /// Exact screen-selected plan retained for coordinate and budget regression tests.
 #[cfg(test)]
-pub(super) fn plan_orthogonal_view_plane(
+pub(in crate::routes) fn plan_orthogonal_view_plane(
     session: &LocalSession,
     base: &LocalLayerRenderRequest,
     shape0: [u64; 3],
@@ -251,7 +251,7 @@ fn plan_orthogonal_view_plane_coarsened(
 /// [`MAX_ORTHOGONAL_VIEW_DECODE_BYTES`]: distinct chunks (planes share some) × channels × the
 /// chunk's stored bytes. Cheap — shapes only — and run before any chunk is read, so a store
 /// with huge shards and no pyramid is reported instead of decoded for minutes.
-pub(super) fn check_orthogonal_view_decode(
+pub(in crate::routes) fn check_orthogonal_view_decode(
     session: &LocalSession,
     plans: &[OrthogonalPlanePlan],
 ) -> Result<(), String> {
@@ -293,7 +293,7 @@ pub(super) fn check_orthogonal_view_decode(
     ))
 }
 
-pub(super) fn render_orthogonal_view_plane(
+pub(in crate::routes) fn render_orthogonal_view_plane(
     session: &LocalSession,
     plan: &OrthogonalPlanePlan,
 ) -> Result<((u32, u32, Vec<u8>), u32), String> {

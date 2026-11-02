@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     annotation_overlay, camera_ray_for_local_zarr, desktop_frame_size, layer_world_box,
     pick_annotation_overlays, project_annotation_overlays, Annotation, AnnotationPickPayload,
     AnnotationPlacement, CameraControls, FittedAnnotationProjector, FrameSize, HashMap,
@@ -42,7 +42,7 @@ pub fn palace_annotation_primitives(
 
 // The native Vulkan route consumes a world graph packet separately. Portable
 // fallback routes do not, so their compositor must retain projected graph paths.
-pub(super) fn palace_annotation_primitives_for_route(
+pub(in crate::routes) fn palace_annotation_primitives_for_route(
     session: &LocalSession,
     root: &Path,
     size: FrameSize,
@@ -135,7 +135,7 @@ fn annotation_opacities(session: &LocalSession) -> HashMap<u32, f32> {
 /// The fitted camera for the session's level-zero geometry and the level-zero XYZ spacing it
 /// was fitted with. It depends on dataset metadata only — not on which layers are visible — so
 /// overlays keep their placement when the image is hidden.
-pub(super) fn fitted_session_basis(
+pub(in crate::routes) fn fitted_session_basis(
     session: &LocalSession,
     controls: CameraControls,
 ) -> Result<(palace_frame::CameraRayBasis, [f32; 3]), String> {
@@ -191,7 +191,7 @@ pub fn empty_scene_frame(
 
 /// The browser plan with no image layer visible: the fitted level-zero camera and scene box and
 /// no layers. A client draws an empty frame from it and composites overlays as usual.
-pub(super) fn hidden_scene_plan(
+pub(in crate::routes) fn hidden_scene_plan(
     session: &LocalSession,
     request: NativePortableDrawRequest,
 ) -> Result<newvolim_residency::ScenePlan, String> {
@@ -327,7 +327,7 @@ fn project_session_annotation_records_impl(
 
 /// Camera-facing display ribbons at true graph depth, admitted as volume surface events.
 /// Width is a screen-space style, not an estimate of vessel caliber.
-pub(super) fn embedded_graph_ribbons(
+pub(in crate::routes) fn embedded_graph_ribbons(
     records: &[newvolim_render::PortableAnnotationPrimitive],
 ) -> Vec<newvolim_render::PortableAnnotationPrimitive> {
     use newvolim_render::{PortableAnnotationPrimitiveKind as Kind, ProjectedAnnotationVertex};

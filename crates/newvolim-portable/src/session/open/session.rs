@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     default_publication, image_layer_for_dataset, layer_timeline, local_source_identity,
     portable_axis_aligned_transform, read_array_info, read_dataset_metadata,
     scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Arc,
@@ -289,7 +289,7 @@ impl LocalSession {
 
     /// The dataset an image layer reads: its own when it was added with its own root, else the
     /// opened dataset.
-    pub(super) fn layer_dataset(
+    pub(in crate::session) fn layer_dataset(
         &self,
         layer_id: LayerId,
     ) -> Result<(&Path, &DatasetMetadata), SessionError> {
@@ -369,7 +369,10 @@ impl LocalSession {
         self.summary_with_shape(self.voxel_shape_xyz)
     }
 
-    pub(super) fn summary_with_shape(&self, voxel_shape_xyz: Option<[u64; 3]>) -> SessionSummary {
+    pub(in crate::session) fn summary_with_shape(
+        &self,
+        voxel_shape_xyz: Option<[u64; 3]>,
+    ) -> SessionSummary {
         let metadata = self.metadata.as_ref();
         SessionSummary {
             dataset_root: self

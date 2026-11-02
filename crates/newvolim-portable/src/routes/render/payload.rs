@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     demand_driven_scene_camera_draw_with_rays, depth_aware_annotation_pick, desktop_frame_size,
     layer_world_box, native_portable_scene_camera_draw_for_session,
     palace_annotated_scene_on_adapter, palace_annotation_primitives,
@@ -161,7 +161,7 @@ pub fn direct_route_physical_rays(
 /// voxel-space ray parameter; they are converted per ray to physical here, so the transported
 /// PFM and the pick share one unit, as `newvolim-render`'s `RayDistanceF32` contract requires.
 #[cfg(test)]
-pub(super) fn direct_route_frame(
+pub(in crate::routes) fn direct_route_frame(
     session: &LocalSession,
     packet: &newvolim_render::NativePortableCameraDrawInput,
     physical_rays: &[crate::session::PalacePhysicalRay],
@@ -610,7 +610,7 @@ fn backend_composition(
     executed
 }
 
-pub(super) fn overlay_camera_controls(
+pub(in crate::routes) fn overlay_camera_controls(
     request: NativePortableDrawRequest,
 ) -> Result<CameraControls, String> {
     CameraControls {

@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     desktop_frame_size, level_zero_spacing_xyz, portable_camera_rays_xyz,
     portable_scene_world_rays, project_session_annotation_words, scene_opacity_reference,
     CameraControls, FramePayload, FrameSize, LayerRenderLimits, LocalSession,
@@ -529,7 +529,7 @@ pub(crate) fn portable_scalar_value(
     }
 }
 
-pub(super) fn palace_scalar_encoding(
+pub(in crate::routes) fn palace_scalar_encoding(
     scalar_type: newvolim_render::PortableScalarType,
 ) -> palace_core::gpu::PortableScalarEncoding {
     match scalar_type {
@@ -756,7 +756,7 @@ pub fn layer_world_box(
 
 /// A channel's scalar pages remain in their authored physical box. Scene bounds
 /// use layer_world_box; sampling uses this unplaced box plus an inverse rigid map.
-pub(super) fn source_layer_world_box(
+pub(in crate::routes) fn source_layer_world_box(
     mut transform: newvolim_scene::LayerTransform,
     origin: [u64; 3],
     dimensions: [u32; 3],
@@ -765,7 +765,7 @@ pub(super) fn source_layer_world_box(
     layer_world_box(transform, origin, dimensions)
 }
 
-pub(super) fn scene_to_source_rows(
+pub(in crate::routes) fn scene_to_source_rows(
     transform: newvolim_scene::LayerTransform,
 ) -> Result<[[f32; 4]; 3], String> {
     let inverse = transform.placement.inverse()?;

@@ -428,20 +428,21 @@ impl AnnotationProjector for FittedAnnotationProjector {
     }
 }
 
-mod annotation_projection;
-pub use annotation_projection::annotation_placements;
-pub use annotation_projection::depth_aware_annotation_pick;
+mod render;
+
+pub use render::overlays::annotation_placements;
+pub use render::overlays::depth_aware_annotation_pick;
 #[cfg(test)]
-use annotation_projection::embedded_graph_ribbons;
-pub use annotation_projection::empty_scene_frame;
-use annotation_projection::fitted_session_basis;
-use annotation_projection::hidden_scene_plan;
-pub use annotation_projection::palace_annotation_primitives;
-use annotation_projection::palace_annotation_primitives_for_route;
-pub use annotation_projection::pick_local_dataset_annotation;
-pub use annotation_projection::project_session_annotation_records;
-pub use annotation_projection::project_session_annotation_words;
-pub use annotation_projection::session_marker_camera;
+use render::overlays::embedded_graph_ribbons;
+pub use render::overlays::empty_scene_frame;
+use render::overlays::fitted_session_basis;
+use render::overlays::hidden_scene_plan;
+pub use render::overlays::palace_annotation_primitives;
+use render::overlays::palace_annotation_primitives_for_route;
+pub use render::overlays::pick_local_dataset_annotation;
+pub use render::overlays::project_session_annotation_records;
+pub use render::overlays::project_session_annotation_words;
+pub use render::overlays::session_marker_camera;
 
 /// A channel's transfer state as the webview sends it. The scene's own `ChannelState`
 /// serializes snake_case; this is the camelCase wire form, converted here so the page and the
@@ -468,29 +469,28 @@ impl ChannelStateInputExt for ChannelStateInput {
     }
 }
 
-mod direct;
-pub use direct::layer_world_box;
-pub use direct::native_portable_camera_draw_for_session;
-pub use direct::native_portable_draw_for_session;
-pub use direct::native_portable_scene_camera_draw_for_session;
-pub use direct::palace_dvr_packet_from_native_camera;
-use direct::palace_scalar_encoding;
-pub use direct::palace_scene_slice_rgba;
-pub use direct::palace_scene_slice_rgba_with_sampling;
-pub use direct::palace_slice_aspect_ratios;
-pub use direct::palace_slice_layout_and_channel_pages;
-pub use direct::palace_slice_layout_and_pages;
-pub use direct::palace_slice_payload;
-pub use direct::palace_slice_words_from_admitted_volume;
-pub use direct::palace_slice_words_from_admitted_volume_with_local_wgpu;
-pub use direct::palace_slice_words_from_channel_with_local_wgpu;
-pub use direct::palace_transfer_from_native_camera;
-pub use direct::palace_transfer_from_native_volume;
-pub use direct::portable_linear_premultiplied_to_srgb8;
-pub(crate) use direct::portable_scalar_value;
-pub use direct::render_palace_portable_camera_draw;
-use direct::scene_to_source_rows;
-use direct::source_layer_world_box;
+pub use render::projection::layer_world_box;
+pub use render::projection::native_portable_camera_draw_for_session;
+pub use render::projection::native_portable_draw_for_session;
+pub use render::projection::native_portable_scene_camera_draw_for_session;
+pub use render::projection::palace_dvr_packet_from_native_camera;
+use render::projection::palace_scalar_encoding;
+pub use render::projection::palace_scene_slice_rgba;
+pub use render::projection::palace_scene_slice_rgba_with_sampling;
+pub use render::projection::palace_slice_aspect_ratios;
+pub use render::projection::palace_slice_layout_and_channel_pages;
+pub use render::projection::palace_slice_layout_and_pages;
+pub use render::projection::palace_slice_payload;
+pub use render::projection::palace_slice_words_from_admitted_volume;
+pub use render::projection::palace_slice_words_from_admitted_volume_with_local_wgpu;
+pub use render::projection::palace_slice_words_from_channel_with_local_wgpu;
+pub use render::projection::palace_transfer_from_native_camera;
+pub use render::projection::palace_transfer_from_native_volume;
+pub use render::projection::portable_linear_premultiplied_to_srgb8;
+pub(crate) use render::projection::portable_scalar_value;
+pub use render::projection::render_palace_portable_camera_draw;
+use render::projection::scene_to_source_rows;
+use render::projection::source_layer_world_box;
 
 /// Which renderer produced a route's frame. Kept so a test can assert that a pick was tested
 /// against the frame the display actually used, not merely against *a* frame.
@@ -512,32 +512,31 @@ pub struct RouteBackendFailure {
     pub message: String,
 }
 
-mod scene_route;
-pub use scene_route::composite_palace_scene_annotations;
-pub use scene_route::composite_scene_overlays;
+pub use render::payload::composite_palace_scene_annotations;
+pub use render::payload::composite_scene_overlays;
 #[cfg(test)]
-use scene_route::direct_route_frame;
-pub use scene_route::direct_route_frame_with_receipt;
-pub use scene_route::direct_route_physical_rays;
-pub use scene_route::execute_portable_render_plan;
-pub use scene_route::execute_scene_route_frame_for_display_with_markers;
+use render::payload::direct_route_frame;
+pub use render::payload::direct_route_frame_with_receipt;
+pub use render::payload::direct_route_physical_rays;
+pub use render::payload::execute_portable_render_plan;
+pub use render::payload::execute_scene_route_frame_for_display_with_markers;
 #[cfg(test)]
-use scene_route::overlay_camera_controls;
-pub use scene_route::palace_annotation_composite_on_adapter;
-pub use scene_route::palace_dvr_scene_from_native_camera;
-pub use scene_route::pick_in_route_frame;
-pub use scene_route::planned_scene_route_frame;
-pub use scene_route::render_native_portable_scene_camera_draw_for_session;
-pub use scene_route::scene_overlays_need_depth;
-pub use scene_route::scene_render_plan;
+use render::payload::overlay_camera_controls;
+pub use render::payload::palace_annotation_composite_on_adapter;
+pub use render::payload::palace_dvr_scene_from_native_camera;
+pub use render::payload::pick_in_route_frame;
+pub use render::payload::planned_scene_route_frame;
+pub use render::payload::render_native_portable_scene_camera_draw_for_session;
+pub use render::payload::scene_overlays_need_depth;
+pub use render::payload::scene_render_plan;
 #[cfg(test)]
-pub use scene_route::scene_route_frame;
+pub use render::payload::scene_route_frame;
 #[cfg(test)]
-pub use scene_route::scene_route_frame_for_display;
+pub use render::payload::scene_route_frame_for_display;
 #[cfg(test)]
-pub use scene_route::scene_route_frame_for_display_with_markers;
+pub use render::payload::scene_route_frame_for_display_with_markers;
 #[cfg(test)]
-pub use scene_route::scene_route_frame_for_display_with_markers_report;
+pub use render::payload::scene_route_frame_for_display_with_markers_report;
 
 impl std::fmt::Display for RouteBackendFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1387,17 +1386,16 @@ pub struct PortableOrthogonalSlices {
     pub crosshair_xyz: [u32; 3],
 }
 
-mod slices;
-pub use slices::portable_orthogonal_slice_pngs;
-pub use slices::portable_orthogonal_slice_pngs_for_view;
-pub use slices::portable_orthogonal_slices;
-pub use slices::portable_orthogonal_slices_for_view;
-pub use slices::portable_plane_crop_rgba;
-pub use slices::portable_plane_line_profile;
-pub use slices::portable_pyramid_shapes_xyz;
-pub use slices::portable_xy_crop_rgba;
-pub use slices::portable_xy_line_profile;
-pub use slices::rgba_over_black_rgb;
+pub use render::slices::portable_orthogonal_slice_pngs;
+pub use render::slices::portable_orthogonal_slice_pngs_for_view;
+pub use render::slices::portable_orthogonal_slices;
+pub use render::slices::portable_orthogonal_slices_for_view;
+pub use render::slices::portable_plane_crop_rgba;
+pub use render::slices::portable_plane_line_profile;
+pub use render::slices::portable_pyramid_shapes_xyz;
+pub use render::slices::portable_xy_crop_rgba;
+pub use render::slices::portable_xy_line_profile;
+pub use render::slices::rgba_over_black_rgb;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PortableOrthogonalViewSlices {
@@ -1428,25 +1426,23 @@ pub struct PortableXyCrop {
 
 /// Render one screen-sized orthogonal viewport. Pyramid selection is based on physical output
 /// pixels, while only chunks intersecting the visible rectangle and cut plane are decoded.
-mod orthogonal_plan;
 #[cfg(test)]
-use orthogonal_plan::{check_orthogonal_view_decode, plan_orthogonal_view_plane};
-use orthogonal_plan::{
+use render::plan::{check_orthogonal_view_decode, plan_orthogonal_view_plane};
+use render::plan::{
     plan_orthogonal_views_within_budget, portable_orthogonal_view_plane,
     render_orthogonal_view_plane,
 };
 
-mod demand_plan;
-pub use demand_plan::demand_scene_layer_level;
-pub use demand_plan::demand_scene_level;
-pub use demand_plan::demand_scene_levels;
-pub use demand_plan::demand_scene_plan;
-pub use demand_plan::demand_scene_plan_only;
-pub use demand_plan::full_level_scene_inputs_fitting;
-pub use demand_plan::layer_chunk_native;
-pub use demand_plan::layer_chunk_native_plane;
-pub use demand_plan::layer_chunk_words;
-pub use demand_plan::source_chunk_plan_only;
+pub use render::demand::demand_scene_layer_level;
+pub use render::demand::demand_scene_level;
+pub use render::demand::demand_scene_levels;
+pub use render::demand::demand_scene_plan;
+pub use render::demand::demand_scene_plan_only;
+pub use render::demand::full_level_scene_inputs_fitting;
+pub use render::demand::layer_chunk_native;
+pub use render::demand::layer_chunk_native_plane;
+pub use render::demand::layer_chunk_words;
+pub use render::demand::source_chunk_plan_only;
 
 /// Owner identifiers reserved per channel, so two channels' planned pages can never alias.
 pub const DEMAND_SCENE_OWNERS_PER_CHANNEL: u64 = 1_000_000;

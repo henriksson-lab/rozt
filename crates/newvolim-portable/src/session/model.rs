@@ -1,26 +1,9 @@
 use super::{
-    annotation_overlay, assemble_portable_xyz_tiles, assess_storage, blockflow_dtype,
-    chunk_address, default_publication, fs, image_layer_for_dataset, layer_timeline,
-    level_transform, linear_chunk_index, local_source_identity, native_chunk_scalar,
-    native_chunk_words, native_layer_descriptors, portable_axis_aligned_transform,
-    portable_dimensions_xyz, portable_dtype_width, portable_native_bytes_xyz, portable_scalar_type,
-    portable_words_xyz, read_array_info, read_array_region, read_dataset_metadata,
-    scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Annotation,
-    AnnotationDocument, AnnotationGeometry, AnnotationId, AnnotationOverlay, Arc, ArrayPolicy,
-    AtomicU64, CachePublicationProof, ChannelState, ChannelSummary, ChannelWindow,
-    ChunkTransportBudget, CoordinateTransformation, DatasetMetadata, DatasetPixels, DepthScale,
-    HashMap, HashSet, ImageInstanceDisplayState, ImageLayerRenderRequest, LayerChannelSummary,
-    LayerDataset, LayerId, LayerRenderLimits, LayerRenderPlan, LayerTransform, LevelGeometry,
-    LoadedLocalChunk, LocalLayerChunkPlan, LocalLayerRenderRequest, LocalOmeZarrSource,
-    MetadataError, Mutex, NativeChunkScalar, NativeLayerDescriptor, NativePortableFrameInput,
-    NativePortableSceneInput, NativePortableVolumeInput, Ordering, OverlayPrimitive, OverlayStyle,
-    PackedPageKey, PalaceNativeScalarChannel, PalacePhysicalRay, Path, PathBuf, PickRay,
-    PinnedDatasetVersion, PortableChannelTransfer, PortablePageSubmission, PortablePageUpload,
-    PortableRendererContext, PortableScalarType, PortableSceneLayerInput, PortableVolumeChannel,
-    QuPathAnnotation, QuPathGeometry, Region, Scene, SessionError, SessionPageCache,
-    SessionSummary, SpatialChunkRegion, StorageBudget, TimeSelectionPolicy,
-    ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES, VIRTUAL_SPATIAL_AXIS,
+    AnnotationId, AnnotationOverlay, DatasetMetadata, DatasetPixels, DepthScale, HashMap, HashSet,
+    LayerDataset, LayerId, LocalOmeZarrSource, Mutex, PortableRendererContext, Scene,
+    SessionPageCache, TimeSelectionPolicy,
 };
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalSession {
@@ -74,20 +57,6 @@ pub struct LocalSession {
     pub(super) packed_pages: Arc<Mutex<SessionPageCache>>,
 }
 
-mod renderer_context;
-
-mod source_open;
-
 mod layers_timeline;
-
-mod annotations;
-
-mod layer_plans;
-
-mod page_cache;
-
-mod chunk_io;
-
 mod ray_context;
-
-mod annotation_io;
+mod renderer_context;

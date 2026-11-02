@@ -1,4 +1,4 @@
-use super::{DatasetPixels, LayerId, LocalSession, PortableRendererContext, SessionError};
+use super::super::{DatasetPixels, LayerId, LocalSession, PortableRendererContext, SessionError};
 
 impl LocalSession {
     pub fn with_dataset_pixels(pixels: DatasetPixels) -> Self {

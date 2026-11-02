@@ -1,4 +1,4 @@
-use super::{ChunkCache, LocalArrayFetcher, MemoryBudget, SessionError};
+use super::super::{ChunkCache, LocalArrayFetcher, MemoryBudget, SessionError};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -14,7 +14,7 @@ struct LocalArrayReaderCache {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct LocalArrayReaderPool(Arc<Mutex<LocalArrayReaderCache>>);
+pub(in crate::session) struct LocalArrayReaderPool(Arc<Mutex<LocalArrayReaderCache>>);
 
 impl LocalArrayReaderPool {
     fn reader(
@@ -42,7 +42,7 @@ impl LocalArrayReaderPool {
         Ok(readers.insert(identity.to_owned(), opened))
     }
 
-    pub(super) fn read_region(
+    pub(in crate::session) fn read_region(
         &self,
         identity: &str,
         root: &Path,
@@ -86,8 +86,8 @@ impl LocalArrayReaderCache {
 
 #[derive(Clone)]
 pub struct DatasetPixels {
-    pub(super) cache: Arc<ChunkCache>,
-    pub(super) budget: MemoryBudget,
+    pub(in crate::session) cache: Arc<ChunkCache>,
+    pub(in crate::session) budget: MemoryBudget,
     readers: LocalArrayReaderPool,
 }
 
@@ -141,11 +141,11 @@ impl DatasetPixels {
         self.budget.clone()
     }
 
-    pub(super) fn cache_lease(&self, bytes: u64) -> Option<blockflow::budget::Lease> {
+    pub(in crate::session) fn cache_lease(&self, bytes: u64) -> Option<blockflow::budget::Lease> {
         self.budget.try_acquire_opportunistic(bytes)
     }
 
-    pub(super) fn local_fetcher(
+    pub(in crate::session) fn local_fetcher(
         &self,
         identity: &str,
         root: &Path,

@@ -44,8 +44,15 @@ use std::sync::{
     Arc, Mutex,
 };
 
-mod local_session;
-pub use local_session::LocalSession;
+mod annotations;
+mod cache;
+mod chunks;
+mod model;
+mod open;
+
+pub use chunks::DatasetPixels;
+pub use model::LocalSession;
+pub use open::LocalOmeZarrSource;
 
 #[cfg(feature = "gpu-runtime")]
 mod renderer_context;
@@ -56,14 +63,11 @@ pub use renderer_context::PortableRendererContext;
 #[cfg(not(feature = "gpu-runtime"))]
 pub use renderer_context_disabled::PortableRendererContext;
 
-mod page_cache;
-use page_cache::{PackedPageKey, SessionPageCache};
-
-mod chunk_io;
-pub use chunk_io::DatasetPixels;
+use cache::{PackedPageKey, SessionPageCache};
+use chunks::LocalArrayReaderPool;
 
 struct LocalArrayFetcher {
-    readers: chunk_io::LocalArrayReaderPool,
+    readers: LocalArrayReaderPool,
     identity: String,
     root: PathBuf,
     array_path: String,
@@ -352,9 +356,6 @@ pub struct PalaceNativeScalarChannel {
     pub time_axis: Option<u32>,
     pub spatial_axes_xyz: [u32; 3],
 }
-
-mod source_open;
-pub use source_open::LocalOmeZarrSource;
 
 /// A missing Z axis is represented as a virtual singleton dimension. NGFF permits 2D
 /// multiscales (`c,y,x`), while the renderer always consumes XYZ volumes.

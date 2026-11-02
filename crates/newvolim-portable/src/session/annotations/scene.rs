@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     annotation_overlay, level_transform, portable_axis_aligned_transform, Annotation,
     AnnotationGeometry, AnnotationId, AnnotationOverlay, Arc, AtomicU64, HashMap, HashSet,
     LocalSession, Ordering, OverlayPrimitive, OverlayStyle, QuPathAnnotation, QuPathGeometry,
