@@ -305,4 +305,18 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^pub (struct|enum) (SourceIdentity|LayerSourceAuthority|LabelContentAuthority|LandmarkCoordinateSystem|LandmarkCoordinateSpace|LandmarkPosition|LandmarkData|LandmarkSurfacePickRequest|LandmarkSurfaceTarget|LandmarkSurfacePickResponse)\b' \
     crates/newvolim-protocol/src/lib.rs || true)
 
+while IFS=: read -r source line content; do
+    printf '%s:%s: protocol child imports a plane/render/object contract through crate root: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'crate::(OrthogonalPlane|PlaneFrame|PerPlane|SamPlane|SamRleMask|RenderClientId|RenderStreamId|RenderStreamRetireQuery|VolumeRenderIntent|ObjectsQuery|ObjectOverlayRequest|SelectedLabel3dRequest|SelectedLabel3dSelection|ObjectMarkersQuery|TrailOverlay|AnnotationLayerKind|AnnotationLayerCreateRequest|LineagePropertyValue)|crate::\{[^}]*\b(OrthogonalPlane|PlaneFrame|PerPlane|SamPlane|SamRleMask|RenderClientId|RenderStreamId|RenderStreamRetireQuery|VolumeRenderIntent|ObjectsQuery|ObjectOverlayRequest|SelectedLabel3dRequest|SelectedLabel3dSelection|ObjectMarkersQuery|TrailOverlay|AnnotationLayerKind|AnnotationLayerCreateRequest|LineagePropertyValue)\b' \
+    crates/newvolim-protocol/src -g '*.rs' -g '!lib.rs' -g '!tests.rs' -g '!bin/*.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: plane/render/object contract must be declared in its canonical module: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^pub (struct|enum|type) (OrthogonalPlane|PlaneFrame|PerPlane|SamPlane|SamRleMask|RenderClientId|RenderStreamId|RenderStreamRetireQuery|VolumeRenderIntent|ObjectsQuery|ObjectOverlayRequest|SelectedLabel3dRequest|SelectedLabel3dSelection|ObjectMarkersQuery|TrailOverlay|AnnotationLayerKind|AnnotationLayerCreateRequest|LineagePropertyValue)\b' \
+    crates/newvolim-protocol/src/lib.rs || true)
+
 exit "$status"

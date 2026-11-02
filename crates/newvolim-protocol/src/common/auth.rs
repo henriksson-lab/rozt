@@ -1,4 +1,4 @@
-use crate::RenderClientId;
+use crate::render::stream::RenderClientId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

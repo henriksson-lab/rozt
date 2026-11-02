@@ -9,12 +9,20 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::common::annotation::AnnotationLayerKind;
 use crate::common::problem::QueryValueV1;
+use crate::coordinates::placement::{ImageInstanceOverlays, RigidPlacement};
+use crate::coordinates::plane::OrthogonalPlane;
+use crate::jobs::launch::PinnedDatasetVersion;
+use crate::objects::features::{
+    LabelSummary, MeasurementSummary, ObjectSummary, SegmentationSummary,
+};
+use crate::objects::query::{ObjectOverlayRequest, SelectedLabel3dRequest};
+use crate::render::movie::SceneSnapshot;
+use crate::render::stream::{RenderClientId, RenderStreamId, VolumeRenderIntent};
 use crate::sources::authority::{LayerSourceAuthority, SourceIdentity};
 use crate::tracking::landmarks::LandmarkCoordinateSystem;
-use crate::{
-    LabelSummary, LineagePropertyValue, MeasurementSummary, ObjectSummary, SegmentationSummary,
-};
+use crate::tracking::lineage::LineagePropertyValue;
 
 fn identity_scene_to_source() -> [[f32; 4]; 3] {
     [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]
@@ -205,15 +213,15 @@ pub struct HealthResponse {
 pub struct LayerTransformValue {
     pub scale: [f64; 3],
     pub translation: [f64; 3],
-    #[serde(default, skip_serializing_if = "crate::RigidPlacement::is_identity")]
-    pub placement: crate::RigidPlacement,
+    #[serde(default, skip_serializing_if = "RigidPlacement::is_identity")]
+    pub placement: RigidPlacement,
 }
 
 impl LayerTransformValue {
     pub const IDENTITY: Self = Self {
         scale: [1.0; 3],
         translation: [0.0; 3],
-        placement: crate::RigidPlacement::IDENTITY,
+        placement: RigidPlacement::IDENTITY,
     };
 
     /// Map an authored voxel coordinate into the shared physical scene. Keeping this operation
@@ -339,7 +347,7 @@ pub struct LayerChannelSummary {
     pub layer_id: u64,
     pub instance_id: String,
     pub dataset_id: String,
-    pub publication: crate::PinnedDatasetVersion,
+    pub publication: PinnedDatasetVersion,
     pub source_revision: String,
     pub source_path: String,
     pub name: String,
@@ -352,11 +360,11 @@ pub struct LayerChannelSummary {
 }
 
 impl LayerChannelSummary {
-    pub fn canonical_placement(&self) -> crate::RigidPlacement {
+    pub fn canonical_placement(&self) -> RigidPlacement {
         let delta = std::array::from_fn(|d| {
             self.transform.translation[d] - self.source_transform.translation[d]
         });
-        crate::RigidPlacement::new([0., 0., 0., 1.], delta)
+        RigidPlacement::new([0., 0., 0., 1.], delta)
             .expect("valid source origin")
             .then(self.transform.placement)
             .expect("valid source placement")
@@ -368,7 +376,7 @@ impl LayerChannelSummary {
 pub struct DatasetImageDescriptor {
     pub source_id: String,
     pub dataset_id: String,
-    pub publication: crate::PinnedDatasetVersion,
+    pub publication: PinnedDatasetVersion,
     pub source_revision: String,
     pub voxel_shape_xyz: [u32; 3],
     pub pyramid_shapes_xyz: Vec<[u32; 3]>,
@@ -425,7 +433,7 @@ pub struct AnnotationLayerWire<Annotations> {
     pub dirty: bool,
     pub save_target: String,
     #[serde(default)]
-    pub kind: crate::AnnotationLayerKind,
+    pub kind: AnnotationLayerKind,
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
@@ -474,7 +482,7 @@ pub struct TileDisplayRecipe {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TileLayerRecipe {
     pub layer_id: u64,
-    pub placement: Option<crate::RigidPlacement>,
+    pub placement: Option<RigidPlacement>,
     pub source_revision: Option<String>,
     pub visible: bool,
     pub channels: Vec<TileChannelRecipe>,
@@ -565,7 +573,7 @@ pub struct ProfileChannel {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LineProfile {
     pub level: u32,
-    pub plane: crate::OrthogonalPlane,
+    pub plane: OrthogonalPlane,
     pub cut: u32,
     pub z: u32,
     pub pixel_length: f64,
@@ -632,12 +640,12 @@ pub struct FrameRequest {
     pub dataset: String,
     /// Server-issued browser-document authority. Unlike the view cookie this is not shared by
     /// separate tabs, so HTTP render streams cannot supersede one another accidentally.
-    pub render_client: crate::RenderClientId,
+    pub render_client: RenderClientId,
     /// Stable pane authority within the server-issued view session. HTTP requests use this as
     /// part of scheduler ownership; WebSocket sessions already provide an isolated transport
     /// authority but carry the field for one shared request contract.
-    #[serde(default, skip_serializing_if = "crate::RenderStreamId::is_default")]
-    pub render_stream: crate::RenderStreamId,
+    #[serde(default, skip_serializing_if = "RenderStreamId::is_default")]
+    pub render_stream: RenderStreamId,
     pub width: u32,
     pub height: u32,
     #[serde(default)]
@@ -659,7 +667,7 @@ pub struct FrameRequest {
     #[serde(default)]
     pub view: RenderView,
     #[serde(default)]
-    pub render_intent: crate::VolumeRenderIntent,
+    pub render_intent: VolumeRenderIntent,
     #[serde(default, skip_serializing_if = "is_false")]
     pub depth: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -675,13 +683,13 @@ pub struct FrameRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_zooms: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub object_overlays: Vec<crate::ObjectOverlayRequest>,
+    pub object_overlays: Vec<ObjectOverlayRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub selected_label_overlays: Vec<crate::SelectedLabel3dRequest>,
+    pub selected_label_overlays: Vec<SelectedLabel3dRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub movie_scene: Option<crate::SceneSnapshot>,
+    pub movie_scene: Option<SceneSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instance_overlays: Vec<crate::ImageInstanceOverlays>,
+    pub instance_overlays: Vec<ImageInstanceOverlays>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -1350,9 +1358,9 @@ mod tests {
     #[test]
     fn frame_gate_and_segment_contracts_are_strict_and_round_trip() {
         let frame = FrameRequest {
-            render_client: crate::RenderClientId::new(std::num::NonZeroU64::MIN),
+            render_client: RenderClientId::new(std::num::NonZeroU64::MIN),
             dataset: "cells / one".into(),
-            render_stream: crate::RenderStreamId::VOLUME,
+            render_stream: RenderStreamId::VOLUME,
             width: 320,
             height: 200,
             orbit_x: 4,
@@ -1364,7 +1372,7 @@ mod tests {
             view_generation: 3,
             scene_revision: 7,
             view: RenderView::Volume,
-            render_intent: crate::VolumeRenderIntent::Interactive,
+            render_intent: VolumeRenderIntent::Interactive,
             depth: false,
             lossy_interactive: true,
             x: None,

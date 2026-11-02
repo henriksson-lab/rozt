@@ -40,14 +40,22 @@ pub use common::problem::{ApiProblem, NoParameters, QueryValueV1};
 pub use common::view::*;
 pub use coordinates::axis::{Axis3, Xyz, Zyx};
 pub use coordinates::placement::*;
+pub use coordinates::plane::{OrthogonalPlane, PerPlane, PlaneFrame, SamPlane};
 pub use jobs::definition::*;
 pub use jobs::launch::*;
 pub use jobs::result::*;
 pub use jobs::runtime::*;
 pub use objects::collection::*;
 pub use objects::features::*;
+pub use objects::query::{
+    ObjectMarkersQuery, ObjectOverlayRequest, ObjectsQuery, SelectedLabel3dRequest,
+    SelectedLabel3dSelection, TrailOverlay, DEFAULT_3D_OBJECT_BUDGET, DEFAULT_OBJECT_LIMIT,
+};
 pub use render::movie::*;
 pub use render::scientific::*;
+pub use render::stream::{
+    RenderClientId, RenderStreamId, RenderStreamRetireQuery, VolumeRenderIntent,
+};
 pub use render::wire::*;
 pub use sam::contracts::*;
 pub use sources::authority::{LabelContentAuthority, LayerSourceAuthority, SourceIdentity};
@@ -57,6 +65,7 @@ pub use tracking::landmarks::{
     LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
 };
+pub use tracking::lineage::LineagePropertyValue;
 pub use tracking::trace_graph::*;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,20 +73,6 @@ pub enum LabelPaintConflictPolicy {
     #[default]
     Overwrite,
     PreserveExisting,
-}
-
-/// Why a client is requesting a volume frame. Interactive requests produce one bounded preview;
-/// settled requests let the server own progressive convergence and push a final frame unless a
-/// newer camera supersedes them.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum VolumeRenderIntent {
-    Interactive,
-    #[default]
-    Settled,
-    /// A matching interactive preview is already visible. Refine without transporting another
-    /// preview, then push only the full-resolution final frame.
-    Final,
 }
 
 /// Typed semantic extension on a compatibility annotation geometry.
@@ -92,177 +87,6 @@ pub enum AnnotationSemantic {
     Landmark(LandmarkData),
     /// A connected or disconnected vessel/neuron trace, with explicit topology.
     Graph(TraceGraphData),
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AnnotationLayerKind {
-    #[default]
-    Annotation,
-    Landmark,
-}
-
-/// Create either an ordinary annotation layer or a typed landmark layer.  This request lives in
-/// the shared protocol crate so the browser and server cannot independently choose different
-/// serde field spellings for the landmark coordinate system.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AnnotationLayerCreateRequest {
-    pub name: String,
-    #[serde(default)]
-    pub kind: AnnotationLayerKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coordinate_system: Option<LandmarkCoordinateSystem>,
-}
-
-/// One of the three axis-aligned slice planes.
-///
-/// This is shared by rendering, labels, annotations, profiles, and segmentation. Features that
-/// support fewer planes declare that as a capability rather than defining another plane enum.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Deserialize,
-    Eq,
-    Hash,
-    JsonSchema,
-    Ord,
-    PartialEq,
-    PartialOrd,
-    Serialize,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum OrthogonalPlane {
-    #[default]
-    Xy,
-    Xz,
-    Yz,
-}
-
-impl OrthogonalPlane {
-    /// Horizontal, vertical, and cut axes in XYZ order.
-    pub const fn axes(self) -> (usize, usize, usize) {
-        match self {
-            Self::Xy => (0, 1, 2),
-            Self::Xz => (0, 2, 1),
-            Self::Yz => (1, 2, 0),
-        }
-    }
-
-    pub const fn frame(self) -> PlaneFrame {
-        match self {
-            Self::Xy => PlaneFrame::new(self, Axis3::X, Axis3::Y, Axis3::Z),
-            Self::Xz => PlaneFrame::new(self, Axis3::X, Axis3::Z, Axis3::Y),
-            Self::Yz => PlaneFrame::new(self, Axis3::Y, Axis3::Z, Axis3::X),
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Xy => 0,
-            Self::Xz => 1,
-            Self::Yz => 2,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Xy => "XY",
-            Self::Xz => "XZ",
-            Self::Yz => "YZ",
-        }
-    }
-
-    pub const fn route_token(self) -> &'static str {
-        match self {
-            Self::Xy => "xy",
-            Self::Xz => "xz",
-            Self::Yz => "yz",
-        }
-    }
-
-    pub const fn from_route_token(value: &str) -> Option<Self> {
-        match value.as_bytes() {
-            b"xy" => Some(Self::Xy),
-            b"xz" => Some(Self::Xz),
-            b"yz" => Some(Self::Yz),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct RenderStreamId(pub u64);
-
-impl RenderStreamId {
-    /// The single volume pane owned by one server-qualified dataset workspace.
-    pub const VOLUME: Self = Self(0);
-
-    pub const fn is_default(value: &Self) -> bool {
-        value.0 == 0
-    }
-
-    /// Stable identity for one pane within a workspace.
-    pub const fn pane(pane: u8) -> Self {
-        Self(pane as u64 + 1)
-    }
-
-    pub const fn workspace_pane(workspace_token: u64, pane: u8) -> Self {
-        Self((workspace_token << 9) | pane as u64 + 1)
-    }
-
-    pub const fn workspace_volume(workspace_token: u64) -> Self {
-        Self((workspace_token << 9) | 0x1ff)
-    }
-
-    pub const fn analysis_pane(pane: u8) -> Self {
-        Self((1_u64 << 63) | pane as u64 + 1)
-    }
-
-    /// `workspace_volume` is also the typed retirement marker for the complete workspace stream
-    /// namespace. Individual pane IDs never need to be enumerated by lifecycle code.
-    pub const fn workspace_retirement_token(self) -> Option<u64> {
-        if self.0 & (1_u64 << 63) == 0 && self.0 & 0x1ff == 0x1ff {
-            Some(self.0 >> 9)
-        } else {
-            None
-        }
-    }
-
-    pub const fn belongs_to_workspace(self, workspace_token: u64) -> bool {
-        self.0 & (1_u64 << 63) == 0 && self.0 >> 9 == workspace_token
-    }
-}
-
-/// Server-issued identity for one browser document. A view-session cookie is intentionally shared
-/// by tabs, so it cannot by itself own scheduler streams.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct RenderClientId(std::num::NonZeroU64);
-
-impl RenderClientId {
-    pub const fn new(value: std::num::NonZeroU64) -> Self {
-        Self(value)
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RenderStreamRetireQuery {
-    pub render_client: RenderClientId,
-    pub render_stream: RenderStreamId,
-    /// Retire scheduler history no newer than this activation generation. Omission is reserved
-    /// for final pane destruction where the stream ID will not be reused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub through_generation: Option<u64>,
 }
 
 /// One immutable source-plane request shared by browser and server. Unknown fields are rejected:
@@ -449,61 +273,6 @@ pub fn decode_source_chunks_binary(
     Ok(chunks)
 }
 
-/// Derived coordinate frame for an orthogonal plane. It is never serialized: the plane is the
-/// single source of truth and this descriptor centralizes every axis permutation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PlaneFrame {
-    pub plane: OrthogonalPlane,
-    pub horizontal: Axis3,
-    pub vertical: Axis3,
-    pub cut: Axis3,
-}
-
-impl PlaneFrame {
-    const fn new(plane: OrthogonalPlane, horizontal: Axis3, vertical: Axis3, cut: Axis3) -> Self {
-        Self {
-            plane,
-            horizontal,
-            vertical,
-            cut,
-        }
-    }
-
-    pub const fn axis_indices(self) -> (usize, usize, usize) {
-        (
-            self.horizontal.index(),
-            self.vertical.index(),
-            self.cut.index(),
-        )
-    }
-
-    pub fn plane_to_xyz<T: Copy>(self, uv: [T; 2], cut: T) -> [T; 3] {
-        self.plane_to_xyz_typed(uv, cut).into_array()
-    }
-
-    pub fn plane_to_xyz_typed<T: Copy>(self, uv: [T; 2], cut: T) -> Xyz<T> {
-        let mut xyz = Xyz([cut; 3]);
-        xyz[self.horizontal] = uv[0];
-        xyz[self.vertical] = uv[1];
-        xyz
-    }
-
-    pub fn xyz_to_plane<T: Copy>(self, xyz: [T; 3]) -> ([T; 2], T) {
-        self.xyz_to_plane_typed(Xyz(xyz))
-    }
-
-    pub fn xyz_to_plane_typed<T: Copy>(self, xyz: Xyz<T>) -> ([T; 2], T) {
-        ([xyz[self.horizontal], xyz[self.vertical]], xyz[self.cut])
-    }
-
-    pub fn plane_values<T: Copy>(self, xyz: [T; 3]) -> [T; 2] {
-        [xyz[self.horizontal.index()], xyz[self.vertical.index()]]
-    }
-}
-
-/// Compatibility name for stored SAM contracts. New code should use `OrthogonalPlane`.
-pub type SamPlane = OrthogonalPlane;
-
 /// How the immutable target of a label paint transaction is chosen. A client resolves
 /// `PickAtStart` before showing a preview; the server resolves it again from the exact stored ID.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -541,51 +310,6 @@ pub struct LabelPaintResponse {
     /// Exclusive maximum.
     pub dirty_max_xyz: [u32; 3],
     pub dirty_tiles: Vec<[u32; 2]>,
-}
-
-/// A fixed value for each orthogonal plane. This prevents a pane index or an array ordering from
-/// becoming a second, implicit plane contract.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PerPlane<T> {
-    pub xy: T,
-    pub xz: T,
-    pub yz: T,
-}
-
-impl<T> PerPlane<T> {
-    pub fn get(&self, plane: OrthogonalPlane) -> &T {
-        match plane {
-            OrthogonalPlane::Xy => &self.xy,
-            OrthogonalPlane::Xz => &self.xz,
-            OrthogonalPlane::Yz => &self.yz,
-        }
-    }
-
-    pub fn get_mut(&mut self, plane: OrthogonalPlane) -> &mut T {
-        match plane {
-            OrthogonalPlane::Xy => &mut self.xy,
-            OrthogonalPlane::Xz => &mut self.xz,
-            OrthogonalPlane::Yz => &mut self.yz,
-        }
-    }
-
-    pub fn from_fn(mut value: impl FnMut(OrthogonalPlane) -> T) -> Self {
-        Self {
-            xy: value(OrthogonalPlane::Xy),
-            xz: value(OrthogonalPlane::Xz),
-            yz: value(OrthogonalPlane::Yz),
-        }
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (OrthogonalPlane, &T)> {
-        [
-            (OrthogonalPlane::Xy, &self.xy),
-            (OrthogonalPlane::Xz, &self.xz),
-            (OrthogonalPlane::Yz, &self.yz),
-        ]
-        .into_iter()
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -721,16 +445,6 @@ pub struct SamMaskCandidate {
     /// Closed level-zero XY boundary. The production predictor may use a compact binary mask
     /// transport; this boundary keeps the deterministic development predictor inspectable.
     pub boundary: Vec<[f64; 2]>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SamRleMask {
-    pub width: u32,
-    pub height: u32,
-    pub origin_xy: [f64; 2],
-    pub extent_xy: [f64; 2],
-    pub runs: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1041,40 +755,8 @@ pub struct SamAcceptResponse {
     pub foreground_voxels: u64,
 }
 
-pub const DEFAULT_OBJECT_LIMIT: usize = 100_000;
-
-const fn default_object_limit() -> usize {
-    DEFAULT_OBJECT_LIMIT
-}
-
 const fn default_label_opacity() -> f32 {
     0.65
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ObjectsQuery {
-    pub x0: f64,
-    pub x1: f64,
-    pub y0: f64,
-    pub y1: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub z0: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub z1: Option<f64>,
-    #[serde(default = "default_object_limit")]
-    pub max: usize,
-    #[serde(default)]
-    pub toggled_only: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate: Option<QueryValueV1<GateDefinition>>,
-    /// Include every measurement column in every returned point. Plane overlays normally need
-    /// only position/identity; gate highlighting opts in while its editor is open.
-    #[serde(default)]
-    pub include_values: bool,
-    /// Timepoint: a timed table returns only that timepoint's objects.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub t: Option<u32>,
 }
 
 /// Domain-aware durable review mutation shared by browser and server. Numeric `ids` are the
@@ -1116,23 +798,6 @@ pub struct TrackingEditRequest {
 pub struct TrackingEditResponse {
     pub revision: u64,
     pub edit: label_map::TrackingEdit,
-}
-
-/// A sparse, user-defined property attached to a track or a complete lineage. Keeping the
-/// value typed avoids turning later filtering into string parsing while still permitting new
-/// classifications without a schema migration.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "camelCase",
-    deny_unknown_fields
-)]
-pub enum LineagePropertyValue {
-    Boolean(bool),
-    Category(String),
-    Number(f64),
-    Text(String),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1324,152 +989,6 @@ pub struct LabelTileQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight_gate: Option<QueryValueV1<GateDefinition>>,
 }
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ObjectOverlayRequest {
-    pub name: String,
-    pub color: [u8; 3],
-    #[serde(default = "default_opacity")]
-    pub opacity: f32,
-    pub bounds: [f64; 6],
-    #[serde(default)]
-    pub toggled_only: bool,
-    /// Restrict this 3D overlay to one table identity. This is a typed identity filter rather
-    /// than a synthetic numeric gate, so it also works when the identity column is textual on
-    /// disk and was normalized by the object-table loader.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate: Option<GateDefinition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_by: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_range: Option<[f64; 2]>,
-    /// Numeric column holding each object's voxel count: the 3D marker becomes a sphere of
-    /// that physical volume (radius ∝ ∛count) instead of a constant-size disc.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size_by: Option<usize>,
-    /// On-screen marker radius in frame pixels (the minimum radius with `size_by`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub radius_pixels: Option<f32>,
-    /// Timepoint: a timed table contributes only that timepoint's markers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub t: Option<u32>,
-    /// Colour `color_by` as categories (an id hashed to a colour, exactly as label layers hash
-    /// their ids) rather than on a continuous ramp over `color_range`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub categorical: bool,
-    /// Draw the track trails of a tracking detections table in 3D around `t`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trails: Option<TrailOverlay>,
-}
-
-/// One identity within a batched selected-label volume.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SelectedLabel3dSelection {
-    pub id: u64,
-    /// Typed selection. When absent, `id` is in the layer's display domain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<serde_json::Value>")]
-    pub entity: Option<label_map::EntityKey>,
-    /// Explicit colour. `None` uses the label layer's categorical colour for this identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<[u8; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<serde_json::Value>")]
-    pub identity_generation: Option<label_map::Generation>,
-}
-
-/// Selected integer labels rendered as one categorical 3D mask volume. All selections from one
-/// label layer are deliberately batched: the server scans the label pyramid once and the renderer
-/// traverses one volume per ray, independently of how many identities the batch contains.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SelectedLabel3dRequest {
-    pub name: String,
-    /// Render every nonzero identity in the layer. `selections` may additionally carry a
-    /// highlighted subset as a second request for the same layer.
-    #[serde(default)]
-    pub all: bool,
-    #[serde(deserialize_with = "crate::render::wire::deserialize_scene_selections")]
-    pub selections: Vec<SelectedLabel3dSelection>,
-    /// Identity domain whose label colour should be used when `color` is absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
-    pub color_domain: Option<label_map::DomainId>,
-    /// Apply directional lighting from the label surface normal.
-    #[serde(default)]
-    pub shaded: bool,
-    /// Alpha applied to this mask volume after categorical colours have been resolved.
-    #[serde(default = "default_opacity")]
-    pub opacity: f32,
-    /// Keep only boundary voxels from the selected mask. The image volume remains visible.
-    #[serde(default)]
-    pub surface_only: bool,
-    /// Do not classify a mask voxel as surface merely because it touches the volume extent.
-    #[serde(default)]
-    pub exclude_volume_boundary: bool,
-    #[serde(default)]
-    pub t: u32,
-    /// Makes marker caches follow edits to the fragment -> segment map.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub segment_map_revision: Option<u64>,
-}
-
-/// Versioned query contract for the legacy binary 3D marker endpoint. Complex values use
-/// [`QueryValueV1`] so a query decoder produces the domain types directly; callers and handlers
-/// never exchange unvalidated JSON strings inside a URL.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ObjectMarkersQuery {
-    #[serde(rename = "render", default, skip_serializing_if = "Option::is_none")]
-    pub render: Option<String>,
-    pub overlays: QueryValueV1<Vec<ObjectOverlayRequest>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub labels: Option<QueryValueV1<Vec<SelectedLabel3dRequest>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget: Option<usize>,
-    /// Client cache generation; the server intentionally does not interpret it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub v: Option<u64>,
-}
-
-fn default_opacity() -> f32 {
-    1.0
-}
-
-/// Track trails drawn with an object overlay's 3D markers: each track in its categorical
-/// colour, fading with distance from the shown timepoint.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TrailOverlay {
-    /// Timepoints behind and ahead of the overlay's `t`.
-    pub back: u32,
-    pub forward: u32,
-    /// Move every trail point into the shown timepoint's stage position.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub drift: bool,
-    /// Line width in frame pixels.
-    pub width_pixels: f32,
-    /// Most tracks drawn; above it a deterministic hash of the track ID picks a subset.
-    pub max_tracks: u32,
-    /// Only these tracks (over the whole window), instead of every track present at `t`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::render::wire::deserialize_optional_scene_selections"
-    )]
-    pub only: Option<Vec<u64>>,
-    /// Every track in view at any time in the window, instead of those present at `t`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub any_time: bool,
-}
-
-/// Default number of 3D object markers drawn per frame across all overlays; above it, a
-/// deterministic hash of each object's identity selects an unbiased subset.
-pub const DEFAULT_3D_OBJECT_BUDGET: usize = 250_000;
 
 #[cfg(test)]
 mod tests;

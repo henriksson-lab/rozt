@@ -6,6 +6,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::objects::query::ObjectOverlayRequest;
+
 pub const MOVIE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -121,7 +123,7 @@ pub struct SceneSnapshot {
         default,
         deserialize_with = "crate::render::wire::deserialize_scene_overlays"
     )]
-    pub object_overlays: Vec<crate::ObjectOverlayRequest>,
+    pub object_overlays: Vec<ObjectOverlayRequest>,
     #[serde(default)]
     pub slices_xyz: [f64; 3],
     #[serde(default = "default_depth_scale")]

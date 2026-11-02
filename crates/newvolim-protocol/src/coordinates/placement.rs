@@ -3,6 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::objects::query::{ObjectOverlayRequest, SelectedLabel3dRequest};
+
 #[derive(Clone, Copy, Debug, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RigidPlacement {
@@ -284,10 +286,10 @@ pub struct ImageInstanceOverlays {
         default,
         deserialize_with = "crate::render::wire::deserialize_scene_overlays"
     )]
-    pub objects: Vec<crate::ObjectOverlayRequest>,
+    pub objects: Vec<ObjectOverlayRequest>,
     #[serde(
         default,
         deserialize_with = "crate::render::wire::deserialize_scene_overlays"
     )]
-    pub labels: Vec<crate::SelectedLabel3dRequest>,
+    pub labels: Vec<SelectedLabel3dRequest>,
 }

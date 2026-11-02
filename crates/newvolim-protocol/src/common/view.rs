@@ -3,7 +3,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{RigidPlacement, SceneSnapshot, TimeSelectionPolicy};
+use crate::coordinates::placement::{ImageInstanceOverlays, RigidPlacement};
+use crate::coordinates::plane::OrthogonalPlane;
+use crate::render::movie::SceneSnapshot;
+use crate::render::scientific::TimeSelectionPolicy;
 
 pub const VIEWER_SNAPSHOT_VERSION: u32 = 2;
 
@@ -21,7 +24,7 @@ pub struct ViewerSnapshot {
     #[serde(default)]
     pub image_instances: Vec<SavedImageInstance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instance_overlays: Vec<crate::ImageInstanceOverlays>,
+    pub instance_overlays: Vec<ImageInstanceOverlays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<AnalysisView>,
 }
@@ -358,7 +361,7 @@ impl Default for PersistedUiCapability {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum AnalysisView {
     LineProfile {
-        plane: crate::OrthogonalPlane,
+        plane: OrthogonalPlane,
         line: [[f64; 2]; 2],
         level: u32,
         #[serde(default)]

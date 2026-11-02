@@ -7,6 +7,12 @@ use std::marker::PhantomData;
 
 use serde::de::{SeqAccess, Visitor};
 
+use crate::coordinates::placement::ImageInstanceOverlays;
+#[cfg(test)]
+use crate::jobs::launch::{DatasetVersion, PinnedDatasetVersion};
+use crate::objects::query::{ObjectOverlayRequest, SelectedLabel3dRequest};
+use crate::render::movie::SceneSnapshot;
+use crate::render::stream::VolumeRenderIntent;
 use crate::sources::authority::LayerSourceAuthority;
 #[cfg(test)]
 use crate::sources::authority::SourceIdentity;
@@ -604,13 +610,13 @@ pub struct VolumeScene {
     #[serde(deserialize_with = "deserialize_scene_sources")]
     pub sources: Vec<LayerSourceAuthority>,
     #[serde(default, deserialize_with = "deserialize_scene_overlays")]
-    pub object_overlays: Vec<crate::ObjectOverlayRequest>,
+    pub object_overlays: Vec<ObjectOverlayRequest>,
     #[serde(default, deserialize_with = "deserialize_scene_overlays")]
-    pub selected_label_overlays: Vec<crate::SelectedLabel3dRequest>,
+    pub selected_label_overlays: Vec<SelectedLabel3dRequest>,
     #[serde(default)]
-    pub movie_scene: Option<crate::SceneSnapshot>,
+    pub movie_scene: Option<SceneSnapshot>,
     #[serde(default, deserialize_with = "deserialize_scene_instances")]
-    pub instance_overlays: Vec<crate::ImageInstanceOverlays>,
+    pub instance_overlays: Vec<ImageInstanceOverlays>,
 }
 
 impl VolumeScene {
@@ -696,7 +702,7 @@ fn bounded(name: &str, actual: usize, limit: usize) -> Result<(), String> {
     }
 }
 
-fn validate_label_overlays(overlays: &[crate::SelectedLabel3dRequest]) -> Result<(), String> {
+fn validate_label_overlays(overlays: &[SelectedLabel3dRequest]) -> Result<(), String> {
     for overlay in overlays {
         bounded(
             "selected label identities",
@@ -707,7 +713,7 @@ fn validate_label_overlays(overlays: &[crate::SelectedLabel3dRequest]) -> Result
     Ok(())
 }
 
-fn validate_object_overlays(overlays: &[crate::ObjectOverlayRequest]) -> Result<(), String> {
+fn validate_object_overlays(overlays: &[ObjectOverlayRequest]) -> Result<(), String> {
     for overlay in overlays {
         if let Some(gate) = &overlay.gate {
             validate_gate(gate)?;
@@ -842,7 +848,7 @@ pub struct BinaryRenderVolume {
     pub zoom: f32,
     pub focus_xyz: Option<[f32; 3]>,
     pub orientation: [f32; 4],
-    pub render_intent: crate::VolumeRenderIntent,
+    pub render_intent: VolumeRenderIntent,
     pub depth: bool,
     /// Request a lossy WebP only for an interactive, supersedable frame. Servers ignore this for
     /// settled/final requests.
@@ -909,9 +915,9 @@ impl BinaryRenderVolume {
             put_f32(&mut header, value);
         }
         header.push(match self.render_intent {
-            crate::VolumeRenderIntent::Interactive => 0,
-            crate::VolumeRenderIntent::Settled => 1,
-            crate::VolumeRenderIntent::Final => 2,
+            VolumeRenderIntent::Interactive => 0,
+            VolumeRenderIntent::Settled => 1,
+            VolumeRenderIntent::Final => 2,
         });
         header.push(u8::from(self.depth));
         header.push(u8::from(self.lossy_interactive));
@@ -940,9 +946,9 @@ impl BinaryRenderVolume {
         let focus = [cursor.f32()?, cursor.f32()?, cursor.f32()?];
         let orientation = [cursor.f32()?, cursor.f32()?, cursor.f32()?, cursor.f32()?];
         let render_intent = match cursor.u8()? {
-            0 => crate::VolumeRenderIntent::Interactive,
-            1 => crate::VolumeRenderIntent::Settled,
-            2 => crate::VolumeRenderIntent::Final,
+            0 => VolumeRenderIntent::Interactive,
+            1 => VolumeRenderIntent::Settled,
+            2 => VolumeRenderIntent::Final,
             value => return Err(format!("invalid volume render intent {value}")),
         };
         let strict_bool = |value, name| match value {
@@ -1372,7 +1378,7 @@ mod tests {
             zoom: 2.5,
             focus_xyz: Some([0.1, 0.2, 0.3]),
             orientation: [0.0, 0.0, 0.0, 1.0],
-            render_intent: crate::VolumeRenderIntent::Interactive,
+            render_intent: VolumeRenderIntent::Interactive,
             depth: false,
             lossy_interactive: true,
         };
@@ -1401,14 +1407,13 @@ mod tests {
                 layer_id: 0,
                 source: SourceIdentity {
                     dataset_id: crate::CanonicalDatasetId::new("ds_fixture".into()).unwrap(),
-                    publication: crate::PinnedDatasetVersion::try_from(crate::DatasetVersion(7))
-                        .unwrap(),
+                    publication: PinnedDatasetVersion::try_from(DatasetVersion(7)).unwrap(),
                     source_revision: "fixture-revision".into(),
                     layer_instance: "primary".into(),
                     timepoint: 0,
                 },
             }],
-            object_overlays: vec![crate::ObjectOverlayRequest {
+            object_overlays: vec![ObjectOverlayRequest {
                 name: "cells".into(),
                 color: [12, 34, 56],
                 opacity: 0.7,

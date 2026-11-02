@@ -181,6 +181,20 @@ fn landmark_contract_is_typed_strict_and_camel_case() {
 
 #[test]
 fn object_query_has_one_strict_camel_case_wire_contract() {
+    let canonical: crate::objects::query::ObjectsQuery = ObjectsQuery {
+        x0: 0.0,
+        x1: 1.0,
+        y0: 0.0,
+        y1: 1.0,
+        z0: None,
+        z1: None,
+        max: 1,
+        toggled_only: false,
+        gate: None,
+        include_values: false,
+        t: None,
+    };
+    let _: ObjectsQuery = canonical;
     let query = ObjectsQuery {
         x0: 1.0,
         x1: 2.0,
@@ -591,6 +605,9 @@ fn annotation_types_require_user_names_and_stable_unique_ids() {
 
 #[test]
 fn orthogonal_plane_frames_round_trip_axis_permutations() {
+    let canonical_plane: crate::coordinates::plane::OrthogonalPlane = OrthogonalPlane::Xy;
+    let root_plane: OrthogonalPlane = canonical_plane;
+    assert_eq!(root_plane, OrthogonalPlane::Xy);
     // The crate-root names are deliberate compatibility exports of the canonical contracts,
     // rather than parallel definitions that can drift in schema or behavior.
     let canonical_axis: crate::coordinates::axis::Axis3 = Axis3::X;

@@ -1,6 +1,16 @@
-use crate::{OrthogonalPlane, SamRleMask};
+use crate::coordinates::plane::OrthogonalPlane;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamRleMask {
+    pub width: u32,
+    pub height: u32,
+    pub origin_xy: [f64; 2],
+    pub extent_xy: [f64; 2],
+    pub runs: Vec<u32>,
+}
 
 /// What a segmentation model revision can produce. A revision may expose more than one task.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
