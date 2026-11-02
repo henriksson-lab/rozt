@@ -45,8 +45,8 @@ impl ConnectionCoordinator {
         self.requests
     }
 
-    pub(in crate::app) fn begin_connection(self) -> u64 {
-        self.requests.begin_connection()
+    pub(in crate::app) fn begin_connection(self, origin: String) -> u64 {
+        self.requests.begin_connection(origin)
     }
 
     pub(in crate::app) fn accepts_connection(self, generation: u64, origin: &str) -> bool {

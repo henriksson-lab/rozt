@@ -2,8 +2,11 @@
 
 use super::resources::WorkspaceContextAuthority;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
-use crate::lifecycle::{ConnectionRequestGeneration, RequestToken};
-use leptos::prelude::{GetUntracked, GetValue, LocalStorage, ReadSignal, SetValue, StoredValue};
+use crate::latest_request::LatestRequestAuthority;
+use crate::lifecycle::RequestToken;
+use leptos::prelude::{
+    GetUntracked, LocalStorage, ReadSignal, StoredValue, UpdateValue, WithValue,
+};
 
 /// Copyable handle to the request epochs owned by one browser session.
 ///
@@ -11,60 +14,69 @@ use leptos::prelude::{GetUntracked, GetValue, LocalStorage, ReadSignal, SetValue
 /// keeps reconnect and latest-request admission monotonic across views and feature controllers.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SessionRequestAuthority {
-    connection: StoredValue<u64, LocalStorage>,
-    auth: StoredValue<u64, LocalStorage>,
-    catalog: StoredValue<u64, LocalStorage>,
+    connection: StoredValue<LatestRequestAuthority<String>, LocalStorage>,
+    auth: StoredValue<LatestRequestAuthority<u64>, LocalStorage>,
+    catalog: StoredValue<LatestRequestAuthority<u64>, LocalStorage>,
 }
 
 impl SessionRequestAuthority {
     pub(in crate::app) fn new() -> Self {
         Self {
-            connection: StoredValue::new_local(0),
-            auth: StoredValue::new_local(0),
-            catalog: StoredValue::new_local(0),
+            connection: StoredValue::new_local(LatestRequestAuthority::default()),
+            auth: StoredValue::new_local(LatestRequestAuthority::default()),
+            catalog: StoredValue::new_local(LatestRequestAuthority::default()),
         }
     }
 
     pub(in crate::app) fn connection_generation(self) -> u64 {
-        self.connection.get_value()
+        self.connection
+            .with_value(LatestRequestAuthority::current_generation)
     }
 
-    pub(in crate::app) fn begin_connection(self) -> u64 {
-        let generation = self.connection_generation().wrapping_add(1).max(1);
-        self.connection.set_value(generation);
+    pub(in crate::app) fn begin_connection(self, origin: String) -> u64 {
+        self.auth.update_value(LatestRequestAuthority::cancel);
+        self.catalog.update_value(LatestRequestAuthority::cancel);
+        let mut generation = 0;
+        self.connection.update_value(|requests| {
+            generation = requests.issue(origin).generation();
+        });
         generation
     }
 
     pub(in crate::app) fn accepts_connection(self, generation: u64) -> bool {
-        self.connection_generation() == generation
+        self.connection
+            .with_value(|requests| requests.accepts_generation(generation))
     }
 
     pub(in crate::app) fn begin_auth(self) -> (u64, u64) {
         let connection = self.connection_generation();
-        let request = self.auth.get_value().wrapping_add(1).max(1);
-        self.auth.set_value(request);
+        let mut request = 0;
+        self.auth.update_value(|requests| {
+            request = requests.issue(connection).generation();
+        });
         (connection, request)
     }
 
     pub(in crate::app) fn accepts_auth(self, connection: u64, request: u64) -> bool {
-        ConnectionRequestGeneration {
-            connection: self.connection_generation(),
-            request: self.auth.get_value(),
-        }
-        .is_current(ConnectionRequestGeneration {
-            connection,
-            request,
-        })
+        self.accepts_connection(connection)
+            && self
+                .auth
+                .with_value(|requests| requests.accepts_parts(request, &connection))
     }
 
     pub(in crate::app) fn begin_catalog(self) -> u64 {
-        let generation = self.catalog.get_value().wrapping_add(1).max(1);
-        self.catalog.set_value(generation);
+        let connection = self.connection_generation();
+        let mut generation = 0;
+        self.catalog.update_value(|requests| {
+            generation = requests.issue(connection).generation();
+        });
         generation
     }
 
     pub(in crate::app) fn accepts_catalog(self, generation: u64) -> bool {
-        self.catalog.get_value() == generation
+        let connection = self.connection_generation();
+        self.catalog
+            .with_value(|requests| requests.accepts_parts(generation, &connection))
     }
 }
 

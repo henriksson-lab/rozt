@@ -6,6 +6,7 @@
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
 use crate::job_projection::JobProjection;
+use crate::latest_request::LatestRequestAuthority;
 use leptos::prelude::*;
 use newvolim_protocol::{
     JobDefinitionSummary, JobDetail, JobLabelPreviewSummary, JobOutputRootSummary,
@@ -47,13 +48,12 @@ pub(in crate::app) struct JobDomainProjection {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct JobRequestLifecycle {
-    selected_generation: StoredValue<u64>,
-    selected_target: StoredValue<Option<String>>,
+    selected_request: StoredValue<LatestRequestAuthority<String>, LocalStorage>,
     diagnostics_loaded_for: StoredValue<Option<String>>,
     refresh_inflight: StoredValue<bool>,
     socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
     socket_generation: StoredValue<u64>,
-    model_mutation_generation: StoredValue<u64>,
+    model_mutation: StoredValue<LatestRequestAuthority<()>, LocalStorage>,
 }
 
 #[derive(Clone, Copy)]
@@ -156,45 +156,49 @@ impl JobDomainProjection {
 impl JobRequestLifecycle {
     fn new() -> Self {
         Self {
-            selected_generation: StoredValue::new(0),
-            selected_target: StoredValue::new(None),
+            selected_request: StoredValue::new_local(LatestRequestAuthority::default()),
             diagnostics_loaded_for: StoredValue::new(None),
             refresh_inflight: StoredValue::new(false),
             socket: StoredValue::new_local(None),
             socket_generation: StoredValue::new(0),
-            model_mutation_generation: StoredValue::new(0),
+            model_mutation: StoredValue::new_local(LatestRequestAuthority::default()),
         }
     }
 
     pub(in crate::app) fn begin_model_mutation(self) -> u64 {
-        let generation = self
-            .model_mutation_generation
-            .get_value()
-            .wrapping_add(1)
-            .max(1);
-        self.model_mutation_generation.set_value(generation);
+        let mut generation = 0;
+        self.model_mutation.update_value(|requests| {
+            generation = requests.issue(()).generation();
+        });
         generation
     }
 
     pub(in crate::app) fn model_mutation_matches(self, generation: u64) -> bool {
-        self.model_mutation_generation.get_value() == generation
+        self.model_mutation
+            .with_value(|requests| requests.accepts_parts(generation, &()))
     }
 
     pub(in crate::app) fn begin_selected_request(self, id: String) -> u64 {
-        self.selected_target.set_value(Some(id));
-        let generation = self.selected_generation.get_value().wrapping_add(1);
-        self.selected_generation.set_value(generation);
+        let mut generation = 0;
+        self.selected_request.update_value(|requests| {
+            generation = requests.issue(id).generation();
+        });
         generation
     }
     pub(in crate::app) fn selected_request_matches(self, generation: u64, id: &str) -> bool {
-        self.selected_generation.get_value() == generation
-            && self.selected_target.get_value().as_deref() == Some(id)
+        self.selected_request
+            .with_value(|requests| requests.accepts_parts(generation, id))
     }
     pub(in crate::app) fn selected_request_generation(self) -> u64 {
-        self.selected_generation.get_value()
+        self.selected_request
+            .with_value(LatestRequestAuthority::current_generation)
     }
     pub(in crate::app) fn selection_targets(self, id: &str) -> bool {
-        self.selected_target.get_value().as_deref() == Some(id)
+        self.selected_request.with_value(|requests| {
+            requests
+                .current_key()
+                .is_some_and(|selected| selected == id)
+        })
     }
     pub(in crate::app) fn diagnostics_loaded(self, id: &str) -> bool {
         self.diagnostics_loaded_for.get_value().as_deref() == Some(id)
@@ -240,9 +244,8 @@ impl JobRequestLifecycle {
     }
 
     pub(in crate::app) fn invalidate_selected_request(self) {
-        self.selected_target.set_value(None);
-        self.selected_generation
-            .update_value(|generation| *generation = generation.wrapping_add(1));
+        self.selected_request
+            .update_value(LatestRequestAuthority::cancel);
     }
 
     fn clear_diagnostics_claim(self) {
@@ -255,6 +258,8 @@ impl JobRequestLifecycle {
         self.disconnect_socket();
         self.refresh_inflight.set_value(false);
         self.invalidate_selected_request();
+        self.model_mutation
+            .update_value(LatestRequestAuthority::cancel);
         self.clear_diagnostics_claim();
     }
 }

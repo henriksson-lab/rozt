@@ -257,7 +257,7 @@ impl Session {
                 .apply(SegmentationCommand::ModelSelected(None));
         }
         self.job_store.reset_authority(authority_changed);
-        let connection_generation = self.connection.begin_connection();
+        let connection_generation = self.connection.begin_connection(origin.clone());
         // A reconnect is a new authority epoch even when its URL is unchanged.  Retire the old
         // render client and revoke every dataset request before installing credentials for the
         // replacement connection.

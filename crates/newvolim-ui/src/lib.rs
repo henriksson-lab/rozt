@@ -54,6 +54,7 @@ mod label_map_compat {
 }
 pub mod label_identity;
 pub mod lifecycle;
+pub mod latest_request;
 pub mod measurement_gate;
 pub mod navigation;
 pub mod overlay_colors;
