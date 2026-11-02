@@ -56,11 +56,12 @@ pub use crate::render::model::{
     PortableXyCrop, RouteBackendFailure, RouteFrame, RouteRenderer, ANNOTATION_PICK_STYLE,
     DEMAND_SCENE_MAX_ITERATIONS, LANDMARK_MIN_SCREEN_RADIUS, MAX_DESKTOP_FRAME_PIXELS,
 };
+#[cfg(test)]
+pub(crate) use crate::render::overlays::project_session_annotation_records;
 pub use crate::render::overlays::{
     annotation_placements, empty_scene_frame, palace_annotation_primitives,
     palace_annotation_primitives_for_route_into, pick_local_dataset_annotation,
-    project_session_annotation_records, project_session_annotation_words, session_marker_camera,
-    AnnotationProjectionScratch,
+    project_session_annotation_words, session_marker_camera, AnnotationProjectionScratch,
 };
 pub use crate::render::palace::{
     palace_demand_scene_feedback_on_adapter, palace_demand_scene_on_adapter,
@@ -85,7 +86,6 @@ pub use crate::render::picking::{
     cache_pickable_depth, pick_native_portable_annotation_for_session,
     pick_native_portable_scene_annotation_for_session, PickableDepth, PickableDepthCache,
 };
-pub(crate) use crate::render::projection::portable_scalar_value;
 pub use crate::render::projection::{
     native_portable_camera_draw_for_session, native_portable_draw_for_session,
     native_portable_scene_camera_draw_for_session, palace_dvr_packet_from_native_camera,

@@ -1,6 +1,10 @@
 //! Bounded on-demand sampling of image instances into one physical reference plane.
 //! The source arrays/chunk cache remain native; only the requested RGBA plane is produced.
 use crate::{
+    render::{
+        model::PortableXyCrop,
+        projection::{portable_linear_premultiplied_to_srgb8, portable_scalar_value},
+    },
     render_budget::MAX_ORTHOGONAL_VIEW_DECODE_BYTES,
     session::{portable_scalar_type, LocalLayerRenderRequest, LocalSession},
 };
@@ -164,7 +168,7 @@ impl Loaded {
             });
             let offset = (local[0] + logical[0] * (local[1] + logical[1] * local[2])) as usize;
             let word = *self.words.get(channel)?.get(position)?.get(offset)?;
-            value += w * f64::from(crate::routes::portable_scalar_value(self.scalar, word));
+            value += w * f64::from(portable_scalar_value(self.scalar, word));
         }
         Some(value)
     }
@@ -300,9 +304,7 @@ pub fn render(
                 output[d] = colour[d] + output[d] * (1. - colour[3]);
             }
         }
-        rgba.extend(crate::routes::portable_linear_premultiplied_to_srgb8(
-            output,
-        ));
+        rgba.extend(portable_linear_premultiplied_to_srgb8(output));
     }
     Ok(rgba)
 }
@@ -388,7 +390,7 @@ pub fn crop(
     cut: u32,
     bounds: [f64; 4],
     side: u32,
-) -> Result<crate::routes::PortableXyCrop, String> {
+) -> Result<PortableXyCrop, String> {
     let (shape, transform, _) = reference(session, 0)?;
     let (h, v) = match cut_axis {
         2 => (0, 1),
@@ -433,7 +435,7 @@ pub fn crop(
         })),
         size,
     };
-    Ok(crate::routes::PortableXyCrop {
+    Ok(PortableXyCrop {
         width: size[0],
         height: size[1],
         rgba: render(session, grid, &[])?,

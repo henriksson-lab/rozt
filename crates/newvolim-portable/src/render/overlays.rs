@@ -237,7 +237,8 @@ pub(crate) fn hidden_scene_plan(
     })
 }
 
-pub fn project_session_annotation_records(
+#[cfg(test)]
+pub(crate) fn project_session_annotation_records(
     session: &LocalSession,
     root: &Path,
     size: FrameSize,
