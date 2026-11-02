@@ -7,7 +7,7 @@ use std::{
 
 use newvolim_protocol::GateDefinition;
 
-use crate::features::{EvaluatedGate, ReviewDisk};
+use crate::features::model::{EvaluatedGate, ReviewDisk};
 
 type ReviewKey = (PathBuf, String);
 

@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::cache::BoundedLru;
-use crate::features::DatasetFeatures;
+use crate::features::model::DatasetFeatures;
 
 type DatasetFeatureSlot = Arc<Mutex<Option<Arc<DatasetFeatures>>>>;
 

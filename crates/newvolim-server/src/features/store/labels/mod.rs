@@ -21,7 +21,8 @@ use crate::features::discovery::hashed_domain_color;
 use crate::features::store::FeatureStore;
 use crate::features::{
     discovery::{decode_ids, open_staged_label},
-    render_staged_label_plane_tile, LabelIdentityResolver, LabelLayer,
+    model::LabelLayer,
+    render_staged_label_plane_tile, LabelIdentityResolver,
 };
 use state::CachedLabelArray;
 

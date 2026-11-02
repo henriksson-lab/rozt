@@ -2,12 +2,17 @@
 //! Values are joined once at discovery, so every existing numeric-column consumer (including
 //! gates and population series) sees the same values. Never join on track ID or row position.
 use super::{
-    table_region, BTreeMap, BTreeSet, ColumnValues, DatasetFeatures, FeatureMetadata, HashMap,
-    Path, PathBuf,
+    model::{ColumnValues, DatasetFeatures},
+    table_region,
 };
+use newvolim_protocol::FeatureMetadata;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

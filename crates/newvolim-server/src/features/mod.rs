@@ -3,323 +3,38 @@
 //! The image renderer treats intensities as floats. Labels deliberately use a separate path so
 //! an id above 2^24 is never rounded on its way to picking, outlining, or an atlas lookup.
 
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
-    path::{Path, PathBuf},
-    sync::{atomic::AtomicU64, Arc},
-    time::Instant,
-};
+use std::{collections::HashMap, fs, path::Path};
 
-use newvolim_protocol::{
-    FeatureMetadata, GateDefinition, MeasurementSummary, ObjectColumn, ObjectSummary,
-    OrthogonalPlane, SegmentationSummary,
-};
 #[cfg(test)]
 use newvolim_protocol::{FrameGate, GatePlotKind, PolygonGate, RangeGate, TrackGate};
+use newvolim_protocol::{OrthogonalPlane, SegmentationSummary};
 use ngff_label_map::{
     DomainId, EntityKey, Error as IdentityError, IdScope, IdentityGraph, IdentityResolver,
-    LoadedSegmentMap, RelationDescriptor, RelationKind, RelationPath, ScopedId, ScopedRelation,
+    LoadedSegmentMap, RelationDescriptor, RelationKind, RelationPath, ScopedId,
 };
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
-use serde::{Deserialize, Serialize};
 
 mod dense_label_edits;
 mod measured_features;
 mod overlay_loader;
 use store::segment_map;
 
-/// Stable only for this server process, exactly matching the lifetime of Palace's GPU caches.
-/// Zero remains reserved for masks decoded from an external wire payload without cache identity.
-static NEXT_MASK_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 pub(crate) use segment_map::fixture as segment_map_fixture;
 #[cfg(test)]
 pub(crate) use segment_map::split_fixture as segment_map_split_fixture;
 
-#[derive(Clone, Debug)]
-struct LabelLayer {
-    name: String,
-    root: PathBuf,
-    paths: Vec<String>,
-    levels: Vec<[u32; 3]>,
-    axes: Vec<String>,
-    /// Extent of the `t` axis, equal at every level; 1 when the label has none.
-    timepoints: u32,
-    colors: HashMap<u64, [u8; 4]>,
-    properties: HashMap<u64, AtlasEntry>,
-    /// The fragment -> segment map store the label group declares, if any.
-    segment_map: Option<PathBuf>,
-    /// The supervoxel region adjacency graph (`attributes.region_graph`), if declared.
-    region_graph: Option<PathBuf>,
-    identity_graph: Option<IdentityGraph>,
-    /// Explicit compound-key relations for timepoint-scoped external IDs.
-    scoped_relations: BTreeMap<String, ScopedRelation>,
-}
-
-#[derive(Clone, Debug)]
-enum ColumnValues {
-    Number(Vec<f64>),
-    Text(Vec<String>),
-}
-
-impl ColumnValues {
-    fn as_numbers(&self) -> Option<&[f64]> {
-        match self {
-            Self::Number(values) => Some(values),
-            Self::Text(_) => None,
-        }
-    }
-}
-
-fn source_flag(
-    columns: &[(String, ColumnValues)],
-    name: &str,
-    rows: usize,
-    default: bool,
-) -> Vec<bool> {
-    columns
-        .iter()
-        .find(|(column, _)| column.eq_ignore_ascii_case(name))
-        .map(|(_, values)| match values {
-            ColumnValues::Number(values) => values.iter().map(|value| *value != 0.0).collect(),
-            ColumnValues::Text(values) => values
-                .iter()
-                .map(|value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes"
-                    )
-                })
-                .collect(),
-        })
-        .filter(|values: &Vec<bool>| values.len() == rows)
-        .unwrap_or_else(|| vec![default; rows])
-}
-
-fn logical_review_flags(table: &ObjectTable, review: &ReviewDisk, row: usize) -> (bool, bool) {
-    if let (Some(toggled), Some(deleted)) =
-        (review.toggled_dense.get(row), review.deleted_dense.get(row))
-    {
-        return (*toggled, *deleted);
-    }
-    let overlay = table
-        .ids
-        .as_ref()
-        .and_then(|ids| ids.get(row))
-        .and_then(|id| review.states.get(id))
-        .copied()
-        .unwrap_or_default();
-    (
-        overlay.toggled.unwrap_or(table.source_toggled[row]),
-        overlay.deleted.unwrap_or(table.source_deleted[row]),
-    )
-}
-
-fn rebuild_review_bitsets(table: &ObjectTable, review: &mut ReviewDisk) {
-    review.toggled_dense.clone_from(&table.source_toggled);
-    review.deleted_dense.clone_from(&table.source_deleted);
-    let Some(ids) = &table.ids else { return };
-    for (row, id) in ids.iter().enumerate() {
-        if let Some(flags) = review.states.get(id) {
-            if let Some(toggled) = flags.toggled {
-                review.toggled_dense[row] = toggled;
-            }
-            if let Some(deleted) = flags.deleted {
-                review.deleted_dense[row] = deleted;
-            }
-        }
-    }
-}
-
-fn normalize_review_overlay(table: &ObjectTable, review: &mut ReviewDisk) {
-    let Some(ids) = &table.ids else { return };
-    for (row, id) in ids.iter().copied().enumerate() {
-        let Some(flags) = review.states.get_mut(&id) else {
-            continue;
-        };
-        let toggled = *flags.toggled.get_or_insert(table.source_toggled[row]);
-        let deleted = *flags.deleted.get_or_insert(table.source_deleted[row]);
-        if toggled == table.source_toggled[row] && deleted == table.source_deleted[row] {
-            review.states.remove(&id);
-        }
-    }
-}
-
-fn point_in_polygon(point: [f64; 2], vertices: &[[f64; 2]]) -> bool {
-    let mut inside = false;
-    let mut previous = vertices.len() - 1;
-    for current in 0..vertices.len() {
-        let a = vertices[current];
-        let b = vertices[previous];
-        if (a[1] > point[1]) != (b[1] > point[1])
-            && point[0] < (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0]
-        {
-            inside = !inside;
-        }
-        previous = current;
-    }
-    inside
-}
-
-#[derive(Clone, Debug)]
-struct ObjectTable {
-    name: String,
-    positions: Vec<[f64; 3]>,
-    has_z: bool,
-    columns: Vec<(String, ColumnValues)>,
-    identity_column: Option<String>,
-    identity_domain: Option<DomainId>,
-    ids: Option<Vec<u64>>,
-    rows_by_id: HashMap<u64, usize>,
-    source_toggled: Vec<bool>,
-    source_deleted: Vec<bool>,
-    grid: ObjectGrid,
-    /// The length unit of `positions` as read, when the source declared physical coordinates
-    /// (`x_um`-style column names, or a native coordinate column with a length unit). Discovery
-    /// converts such positions to level-zero voxels and clears this.
-    position_unit: Option<String>,
-    /// The column holding each row's timepoint: a native table's `t` index coordinate, or a
-    /// `t` / `t_index` column of a CSV or Parquet table. Set at read time.
-    time_column: Option<String>,
-    /// Each row's timepoint, derived from `time_column` by discovery ([`assign_times`]). `None`
-    /// for a table without time: it is shown at every timepoint, as before.
-    times: Option<Vec<u32>>,
-    /// The table's declared tracking role (`extensions["tracking"]` of a native table).
-    extension: Option<crate::tracking::TrackingExtension>,
-    /// For a detections table: its tracks, lineage and drift, attached by discovery.
-    tracking: Option<Arc<crate::tracking::TrackingSet>>,
-}
-
-#[derive(Clone, Debug)]
-struct ObjectGrid {
-    origin: [f64; 2],
-    cell: [f64; 2],
-    shape: [usize; 2],
-    offsets: Vec<u32>,
-    rows: Vec<u32>,
-}
-
-impl ObjectGrid {
-    fn build(positions: &[[f64; 3]]) -> Self {
-        let mut lo = [f64::INFINITY; 2];
-        let mut hi = [f64::NEG_INFINITY; 2];
-        for p in positions {
-            lo[0] = lo[0].min(p[1]);
-            lo[1] = lo[1].min(p[2]);
-            hi[0] = hi[0].max(p[1]);
-            hi[1] = hi[1].max(p[2]);
-        }
-        if !lo[0].is_finite() {
-            lo = [0.0; 2];
-            hi = [1.0; 2]
-        }
-        let target = ((positions.len() as f64 / 64.0).sqrt().ceil() as usize).clamp(1, 512);
-        let cell = [
-            ((hi[0] - lo[0]).max(1.0)) / target as f64,
-            ((hi[1] - lo[1]).max(1.0)) / target as f64,
-        ];
-        let shape = [target, target];
-        let bucket_count = target * target;
-        let mut offsets = vec![0u32; bucket_count + 1];
-        for p in positions {
-            let (by, bx) = Self::bucket(lo, cell, shape, p[1], p[2]);
-            offsets[by * target + bx + 1] += 1;
-        }
-        for bucket in 0..bucket_count {
-            offsets[bucket + 1] += offsets[bucket];
-        }
-        let mut cursor = offsets[..bucket_count].to_vec();
-        let mut rows = vec![0u32; positions.len()];
-        for (row, p) in positions.iter().enumerate() {
-            let (by, bx) = Self::bucket(lo, cell, shape, p[1], p[2]);
-            let bucket = by * target + bx;
-            rows[cursor[bucket] as usize] = row as u32;
-            cursor[bucket] += 1;
-        }
-        Self {
-            origin: lo,
-            cell,
-            shape,
-            offsets,
-            rows,
-        }
-    }
-    fn bucket(
-        origin: [f64; 2],
-        cell: [f64; 2],
-        shape: [usize; 2],
-        y: f64,
-        x: f64,
-    ) -> (usize, usize) {
-        (
-            (((y - origin[0]) / cell[0]).floor().max(0.0) as usize).min(shape[0] - 1),
-            (((x - origin[1]) / cell[1]).floor().max(0.0) as usize).min(shape[1] - 1),
-        )
-    }
-    fn candidates(&self, y0: f64, y1: f64, x0: f64, x1: f64) -> impl Iterator<Item = u32> + '_ {
-        let (by0, bx0) = Self::bucket(self.origin, self.cell, self.shape, y0, x0);
-        let (by1, bx1) = Self::bucket(self.origin, self.cell, self.shape, y1, x1);
-        (by0..=by1).flat_map(move |by| {
-            (bx0..=bx1).flat_map(move |bx| {
-                let bucket = by * self.shape[1] + bx;
-                self.rows[self.offsets[bucket] as usize..self.offsets[bucket + 1] as usize]
-                    .iter()
-                    .copied()
-            })
-        })
-    }
-}
-
-#[derive(Clone, Debug)]
-struct MeasurementTable {
-    name: String,
-    region: Option<String>,
-    ids: Vec<u64>,
-    rows_by_id: HashMap<u64, usize>,
-    columns: Vec<(String, Vec<Option<f64>>)>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct AtlasEntry {
-    name: Option<String>,
-    acronym: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct DatasetFeatures {
-    labels: Vec<LabelLayer>,
-    objects: Vec<ObjectTable>,
-    tables: Vec<MeasurementTable>,
-    atlas: HashMap<u64, AtlasEntry>,
-    feature_metadata: HashMap<(String, String), FeatureMetadata>,
-    /// Tracking results, one per detections table (which also carries it).
-    tracking: Vec<Arc<crate::tracking::TrackingSet>>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReviewDisk {
-    revision: u64,
-    /// Domain of every numeric ID in this store. Missing only in legacy stores until rewritten.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    domain: Option<DomainId>,
-    states: HashMap<u64, ReviewFlags>,
-    #[serde(skip)]
-    scoped_states: HashMap<ScopedId, ReviewFlags>,
-    #[serde(default)]
-    deleted_order: Vec<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    undo_states: Option<HashMap<u64, ReviewFlags>>,
-    #[serde(skip)]
-    toggled_dense: Vec<bool>,
-    #[serde(skip)]
-    deleted_dense: Vec<bool>,
-}
+mod model;
+use self::model::{DatasetFeatures, LabelLayer, ObjectTable};
+#[cfg(test)]
+use self::model::{ReviewDisk, ReviewFlags};
+mod operations;
+#[cfg(test)]
+use operations::decimation_threshold;
 
 #[cfg(test)]
 impl ReviewDisk {
-    fn flags(&self, id: u64, timepoint: Option<u32>) -> ReviewFlags {
+    pub(super) fn flags(&self, id: u64, timepoint: Option<u32>) -> ReviewFlags {
         timepoint
             .and_then(|timepoint| {
                 self.scoped_states
@@ -331,16 +46,8 @@ impl ReviewDisk {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct ReviewFlags {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    toggled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    deleted: Option<bool>,
-}
-
 #[cfg(test)]
-enum LabelReviewFilter<'a> {
+pub(super) enum LabelReviewFilter<'a> {
     Objects(
         &'a ObjectTable,
         ReviewDisk,
@@ -616,15 +323,6 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
     }
 }
 
-#[derive(Clone)]
-struct EvaluatedGate {
-    dataset: PathBuf,
-    result: String,
-    review_revision: u64,
-    gate: GateDefinition,
-    expires: Instant,
-}
-
 pub(crate) mod store;
 use store::FeatureStore;
 
@@ -707,178 +405,6 @@ fn render_staged_label_plane_tile(
     }
     let frame = palace_png::RgbaFrame::new(width, height, rgba).map_err(|e| e.to_string())?;
     Ok(palace_png::encode_rgba(&frame))
-}
-
-/// SplitMix64 finalizer: a well-mixed 64-bit hash of an object identity.
-fn splitmix64(value: u64) -> u64 {
-    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// The decimation key of one row: the hash of its stable object identity (the table's ID
-/// column, or the row number for a table without one). It does not depend on position, so a
-/// threshold on it selects an unbiased sample in space and in every measurement.
-fn decimation_key(table: &ObjectTable, row: usize) -> u64 {
-    splitmix64(
-        table
-            .ids
-            .as_ref()
-            .and_then(|ids| ids.get(row).copied())
-            .unwrap_or(row as u64),
-    )
-}
-
-/// The key threshold that keeps about `budget` of `total` objects, or `None` to keep all.
-///
-/// The keep fraction is quantized to quarter octaves (`2^(-j/4)`, the largest not above
-/// `budget / total`), so small changes in what is in view do not change the threshold and the
-/// displayed subset does not flicker while panning; and because a smaller threshold selects a
-/// subset of a larger one, zooming in only ever adds objects. The expected count lies between
-/// 84% and 100% of the budget; callers still truncate at the budget.
-pub(crate) fn decimation_threshold(total: usize, budget: usize) -> Option<u64> {
-    if total <= budget {
-        return None;
-    }
-    if budget == 0 {
-        return Some(0);
-    }
-    let target = budget as f64 / total as f64;
-    let steps = (-4.0 * target.log2()).ceil().max(1.0);
-    let fraction = (-steps / 4.0).exp2();
-    Some((fraction * u64::MAX as f64) as u64)
-}
-
-fn object_measurement_color(value: f64) -> [u8; 3] {
-    let value = value.clamp(0.0, 1.0);
-    let stops = [[42., 24., 98.], [33., 145., 140.], [246., 211., 69.]];
-    let (left, right, t) = if value < 0.5 {
-        (stops[0], stops[1], value * 2.0)
-    } else {
-        (stops[1], stops[2], (value - 0.5) * 2.0)
-    };
-    std::array::from_fn(|axis| (left[axis] + (right[axis] - left[axis]) * t).round() as u8)
-}
-
-impl ObjectTable {
-    fn identity_domain(&self) -> DomainId {
-        self.identity_domain.clone().unwrap_or_else(|| {
-            let safe = self
-                .name
-                .bytes()
-                .map(|byte| {
-                    if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
-                        byte as char
-                    } else {
-                        '_'
-                    }
-                })
-                .collect::<String>();
-            DomainId::new(format!("objects.{safe}")).expect("sanitized table domain is valid")
-        })
-    }
-
-    fn population_generation(&self, review_revision: u64) -> ngff_label_map::Generation {
-        let mut revision = 0xcbf2_9ce4_8422_2325_u64;
-        let mut mix = |value: u64| {
-            revision = (revision ^ value).wrapping_mul(0x100_0000_01b3);
-        };
-        for id in self.ids.iter().flatten() {
-            mix(*id);
-        }
-        for (_, values) in &self.columns {
-            match values {
-                ColumnValues::Number(values) => {
-                    values.iter().for_each(|value| mix(value.to_bits()))
-                }
-                ColumnValues::Text(values) => values
-                    .iter()
-                    .flat_map(|value| value.bytes())
-                    .for_each(|byte| mix(u64::from(byte))),
-            }
-        }
-        ngff_label_map::Generation(vec![
-            ngff_label_map::RelationGeneration {
-                relation: format!("table.{}", self.name),
-                revision,
-            },
-            ngff_label_map::RelationGeneration {
-                relation: "review".into(),
-                revision: review_revision,
-            },
-        ])
-    }
-
-    fn summary(&self) -> ObjectSummary {
-        ObjectSummary {
-            name: self.name.clone(),
-            content_revision: String::new(),
-            count: self.positions.len(),
-            has_z: self.has_z,
-            identity_column: self.identity_column.clone(),
-            identity_domain: self.ids.as_ref().map(|_| self.identity_domain()),
-            time_column: self.times.as_ref().and(self.time_column.clone()),
-            timepoints: self
-                .times
-                .as_ref()
-                .map(|times| times.iter().copied().max().map_or(0, |t| t + 1)),
-            columns: self
-                .columns
-                .iter()
-                .map(|(name, v)| match v {
-                    ColumnValues::Number(values) => {
-                        let mut lo = f64::INFINITY;
-                        let mut hi = f64::NEG_INFINITY;
-                        for n in values.iter().filter(|v| v.is_finite()) {
-                            lo = lo.min(*n);
-                            hi = hi.max(*n)
-                        }
-                        ObjectColumn {
-                            feature: None,
-                            name: name.clone(),
-                            numeric: true,
-                            range: (lo <= hi).then_some([lo, hi]),
-                        }
-                    }
-                    ColumnValues::Text(_) => ObjectColumn {
-                        feature: None,
-                        name: name.clone(),
-                        numeric: false,
-                        range: None,
-                    },
-                })
-                .collect(),
-        }
-    }
-}
-
-impl MeasurementTable {
-    fn summary(&self) -> MeasurementSummary {
-        MeasurementSummary {
-            name: self.name.clone(),
-            count: self.ids.len(),
-            region: self.region.clone(),
-            columns: self
-                .columns
-                .iter()
-                .map(|(name, values)| {
-                    let mut lo = f64::INFINITY;
-                    let mut hi = f64::NEG_INFINITY;
-                    for v in values.iter().flatten().filter(|v| v.is_finite()) {
-                        lo = lo.min(*v);
-                        hi = hi.max(*v)
-                    }
-                    ObjectColumn {
-                        feature: None,
-                        name: name.clone(),
-                        numeric: true,
-                        range: (lo <= hi).then_some([lo, hi]),
-                    }
-                })
-                .collect(),
-        }
-    }
 }
 
 fn segmentation_summaries(root: &Path, data: &DatasetFeatures) -> Vec<SegmentationSummary> {
@@ -1027,8 +553,6 @@ use object_io::trail_event_color;
 fn read_csv_table(path: &Path, name: String) -> Result<ObjectTable, String> {
     read_csv_table_with_identity(path, name, None)
 }
-
-const OBJECT_CACHE_MAGIC: &[u8; 8] = b"ROZTOBJ3";
 
 #[cfg(test)]
 mod tests;

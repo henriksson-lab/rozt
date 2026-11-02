@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use blockflow::ops::rag::Rag;
 use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
-use crate::features::{store::FeatureStore, LabelLayer};
+use crate::features::{model::LabelLayer, store::FeatureStore};
 use blockflow_label_edit::{dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, Plane};
 use newvolim_protocol::{
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,

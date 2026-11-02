@@ -13,8 +13,8 @@ use newvolim_protocol::{
 
 use crate::features::store::FeatureStore;
 use crate::features::{
-    decimation_key, decimation_threshold, logical_review_flags, splitmix64, ColumnValues,
-    DatasetFeatures, ObjectTable,
+    model::{ColumnValues, DatasetFeatures, ObjectTable},
+    operations::{decimation_key, decimation_threshold, logical_review_flags, splitmix64},
 };
 
 pub(super) mod state;

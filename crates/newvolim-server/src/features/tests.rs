@@ -4,7 +4,7 @@ use super::discovery::{
 use super::*;
 use newvolim_protocol::{
     DaughterOutcome, DivisionOutcome, ExportPopulation, ExportRequest, GateClause,
-    GateEvaluateRequest, GatePlotRequest, GateReviewMutation, GateReviewOperation,
+    GateDefinition, GateEvaluateRequest, GatePlotRequest, GateReviewMutation, GateReviewOperation,
     LineageAnnotationMutation, LineageAnnotationOperation, LineagePropertyTarget,
     ObjectOverlayRequest, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
     TrackingEditRequest,
@@ -35,6 +35,38 @@ fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
             !source.contains("use super::super::{")
                 && !source.contains("use super::super::super::{"),
             "{name} rebuilt a parent-module prelude"
+        );
+    }
+}
+
+#[test]
+fn feature_models_and_operations_have_one_way_ownership() {
+    let model = include_str!("model.rs");
+    let operations = include_str!("operations.rs");
+    assert!(!model.contains("use super::*"));
+    assert!(!model.contains("FeatureStore"));
+    assert!(!model.contains("discovery::") && !model.contains("object_io::"));
+    assert!(operations.contains("use super::model::"));
+    assert!(!operations.contains("FeatureStore"));
+
+    for (name, source) in [
+        ("discovery", include_str!("discovery.rs")),
+        ("object I/O", include_str!("object_io.rs")),
+        ("measurements", include_str!("measured_features.rs")),
+        ("feature store", include_str!("store.rs")),
+        ("catalog", include_str!("store/catalog.rs")),
+        (
+            "review/gate store",
+            include_str!("store/review_gate_store.rs"),
+        ),
+    ] {
+        assert!(
+            source.contains("model::"),
+            "{name} does not import its domain model owner directly"
+        );
+        assert!(
+            !source.contains("use super::*"),
+            "{name} rebuilt the feature parent as a prelude"
         );
     }
 }

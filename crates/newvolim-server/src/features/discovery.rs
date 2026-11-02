@@ -15,11 +15,12 @@ use serde::Deserialize;
 
 use super::{
     measured_features,
+    model::{AtlasEntry, DatasetFeatures, LabelLayer, ObjectGrid, ObjectTable},
     object_io::{
         read_atlas, read_csv_table_with_identity, read_measurement_csv, read_measurement_parquet,
         read_native_object_table, read_parquet_table_with_identity,
     },
-    segment_map, AtlasEntry, DatasetFeatures, LabelLayer, ObjectGrid, ObjectTable,
+    segment_map,
 };
 
 pub(super) fn discover(root: &Path) -> Result<DatasetFeatures, String> {

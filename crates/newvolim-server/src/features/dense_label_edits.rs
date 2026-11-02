@@ -10,7 +10,7 @@ use std::{
 use newvolim_protocol::OrthogonalPlane;
 use serde::{Deserialize, Serialize};
 
-use super::{store::FeatureStore, LabelLayer};
+use super::{model::LabelLayer, store::FeatureStore};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 struct Voxel {

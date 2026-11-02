@@ -1,9 +1,13 @@
 use super::discovery::{discover, hashed_color, hashed_domain_color};
 use super::{
-    decimation_key, decimation_threshold, logical_review_flags, normalize_review_overlay,
-    object_measurement_color, point_in_polygon, rebuild_review_bitsets, segmentation_summaries,
-    trail_event_color, ColumnValues, DatasetFeatures, LabelIdentityResolver, MeasurementTable,
-    ObjectTable, ReviewDisk, ReviewFlags, NEXT_MASK_CACHE_ID,
+    model::{
+        ColumnValues, DatasetFeatures, MeasurementTable, ObjectTable, ReviewDisk, ReviewFlags,
+    },
+    operations::{
+        decimation_key, decimation_threshold, logical_review_flags, normalize_review_overlay,
+        object_measurement_color, point_in_polygon, rebuild_review_bitsets,
+    },
+    segmentation_summaries, trail_event_color, LabelIdentityResolver,
 };
 use fs2::FileExt;
 use newvolim_protocol::{
@@ -27,6 +31,10 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// Stable only for this server process, exactly matching the lifetime of Palace's GPU caches.
+/// Zero remains reserved for masks decoded from an external wire payload without cache identity.
+static NEXT_MASK_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct FeatureStore {

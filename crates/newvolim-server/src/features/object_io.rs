@@ -1,7 +1,8 @@
 use super::discovery::{length_unit_meters, physical_column_unit};
 use super::{
-    measured_features, source_flag, AtlasEntry, ColumnValues, MeasurementTable, NativeDType,
-    NativeTableReader, ObjectGrid, ObjectTable, OBJECT_CACHE_MAGIC,
+    measured_features,
+    model::{AtlasEntry, ColumnValues, MeasurementTable, ObjectGrid, ObjectTable},
+    NativeDType, NativeTableReader,
 };
 use ngff_label_map::{IdentityGraph, IdentityGraphMetadata};
 use std::{
@@ -10,6 +11,33 @@ use std::{
     io::{BufReader, BufWriter, Read, Write},
     path::Path,
 };
+
+const OBJECT_CACHE_MAGIC: &[u8; 8] = b"ROZTOBJ3";
+
+fn source_flag(
+    columns: &[(String, ColumnValues)],
+    name: &str,
+    rows: usize,
+    default: bool,
+) -> Vec<bool> {
+    columns
+        .iter()
+        .find(|(column, _)| column.eq_ignore_ascii_case(name))
+        .map(|(_, values)| match values {
+            ColumnValues::Number(values) => values.iter().map(|value| *value != 0.0).collect(),
+            ColumnValues::Text(values) => values
+                .iter()
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes"
+                    )
+                })
+                .collect(),
+        })
+        .filter(|values: &Vec<bool>| values.len() == rows)
+        .unwrap_or_else(|| vec![default; rows])
+}
 
 fn native_column_numbers(
     reader: &NativeTableReader,
