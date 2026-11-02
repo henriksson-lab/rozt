@@ -1,0 +1,198 @@
+use crate::{annotation_store::AnnotationStore, session_store::SessionStore};
+use newvolim_portable::session::LocalSession;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
+
+/// Build ephemeral display geometry for every loaded image instance while all
+/// native annotations remain in their owning dataset's coordinate system/store.
+pub(super) fn scene_layer_transform(
+    value: newvolim_protocol::LayerTransformValue,
+) -> newvolim_scene::LayerTransform {
+    newvolim_scene::LayerTransform {
+        scale: value.scale,
+        translation: value.translation,
+        placement: value.placement,
+    }
+}
+pub(crate) fn bind_instance_annotations(
+    session: &mut LocalSession,
+    sessions: &SessionStore,
+    annotations: &AnnotationStore,
+    roots: &HashMap<String, PathBuf>,
+    scene_layers: Option<&[newvolim_protocol::MovieLayerState]>,
+) -> Result<(), String> {
+    let binding_started = Instant::now();
+    let images = session.layer_channels();
+    let mut revisions = Vec::new();
+    for image in images.iter().filter(|image| image.visible) {
+        let image_root = PathBuf::from(&image.source_path);
+        let annotation_root = roots.get(&image.dataset_id).unwrap_or(&image_root);
+        revisions.push((
+            image.dataset_id.clone(),
+            annotation_root.to_string_lossy().into_owned(),
+            annotations.revision(&image.dataset_id, annotation_root)?,
+        ));
+    }
+    let binding_key = serde_json::to_vec(&(&images, &revisions, scene_layers.unwrap_or_default()))
+        .map_err(|error| format!("annotation binding cache key: {error}"))?;
+    let revisions_ms = binding_started.elapsed().as_secs_f64() * 1_000.0;
+    if let Some(prepared) = annotations.cached_prepared_binding(&binding_key) {
+        session.install_prepared_annotation_binding(&prepared);
+        return Ok(());
+    }
+    if let Some(display) = annotations.cached_binding(&binding_key) {
+        // The common image-only interaction must not clone and rebuild the complete Scene just
+        // to install an already-known empty annotation list. Registered physical surfaces use
+        // the high ID namespace and are intentionally ignored by this check.
+        if display.is_empty()
+            && session
+                .annotations()
+                .iter()
+                .all(|annotation| annotation.id.0 >= (1_u64 << 31))
+        {
+            return Ok(());
+        }
+        session
+            .set_instance_annotation_display(display.as_ref().clone())
+            .map_err(|error| error.to_string())?;
+        annotations.cache_prepared_binding(binding_key, session.clone());
+        return Ok(());
+    }
+
+    let mut display = Vec::new();
+    for image in images {
+        if !image.visible {
+            continue;
+        }
+        let image_root = PathBuf::from(&image.source_path);
+        let annotation_root = roots.get(&image.dataset_id).unwrap_or(&image_root);
+        let layers_started = Instant::now();
+        let layers = annotations.layers(&image.dataset_id, annotation_root)?;
+        let layers_ms = layers_started.elapsed().as_secs_f64() * 1_000.0;
+        let mut native = sessions.session_for(&image.dataset_id, &image_root)?;
+        // Source calibration and fallback channel colour belong to the image instance, not to
+        // individual graph primitives. `layer_channels()` also computes storage diagnostics;
+        // doing that inside the primitive loop made a 37k-segment cold binding take 45 seconds.
+        let source_transform = native
+            .layer_channels()
+            .into_iter()
+            .find(|summary| summary.layer_id == 0)
+            .ok_or("annotation source calibration is absent")?
+            .source_transform;
+        let fallback_color = image
+            .channels
+            .first()
+            .filter(|channel| channel.color_srgb != [255; 3])
+            .map(|channel| channel.color_srgb);
+        for layer in layers {
+            let key = format!("annotation:{}:{}", image.instance_id, layer.id);
+            let visible = scene_layers
+                .and_then(|layers| {
+                    layers.iter().find(|s| {
+                        s.stable_key == key
+                            || (image.instance_id == "primary"
+                                && s.stable_key == format!("annotation:{}", layer.id))
+                    })
+                })
+                .map_or(layer.visible, |state| state.visible);
+            if !visible {
+                continue;
+            }
+            for item in layer.annotations.iter() {
+                if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
+                    if graph.coordinate_system.dataset_id != image.dataset_id
+                        || graph.coordinate_system.source_revision != image.source_revision
+                    {
+                        return Err(
+                            "trace graph belongs to a different source image revision".into()
+                        );
+                    }
+                }
+            }
+            let layer_started = Instant::now();
+            native
+                .set_qupath_annotations(&layer.annotations)
+                .map_err(|e| e.to_string())?;
+            let geometry_ms = layer_started.elapsed().as_secs_f64() * 1_000.0;
+            let copy_started = Instant::now();
+            let implicit_color_ids = layer
+                .annotations
+                .iter()
+                .filter(|annotation| annotation.effective_color().is_none())
+                .map(|annotation| annotation.id)
+                .collect::<HashSet<_>>();
+            for original in native
+                .annotations()
+                .iter()
+                .filter(|a| a.id.0 < (1u64 << 31))
+            {
+                let Some(source_id) = native.source_annotation_id(original.id) else {
+                    continue;
+                };
+                let landmark = native.is_landmark_annotation(original.id);
+                let mut annotation = original.clone();
+                annotation.geometry = annotation.geometry.mapped_between_images(
+                    scene_layer_transform(source_transform),
+                    scene_layer_transform(image.transform),
+                );
+                if implicit_color_ids.contains(&source_id) {
+                    if let Some(color) = fallback_color {
+                        annotation.color_srgb = color;
+                    }
+                }
+                let owner = newvolim_protocol::ImageAnnotationOwner {
+                    instance_id: image.instance_id.clone(),
+                    image_layer_id: image.layer_id,
+                    dataset_id: image.dataset_id.clone(),
+                    source_revision: image.source_revision.clone(),
+                    annotation_layer_id: layer.id,
+                    annotation_id: source_id,
+                };
+                let through_volume = native.graph_volume_mode(original.id);
+                display.push((annotation, landmark, through_volume, owner));
+            }
+            let copy_ms = copy_started.elapsed().as_secs_f64() * 1_000.0;
+            if geometry_ms + copy_ms >= 100.0 {
+                eprintln!(
+                    "annotation cold binding layer={} geometry={geometry_ms:.1}ms copy={copy_ms:.1}ms output={}",
+                    layer.name,
+                    display.len()
+                );
+            }
+        }
+        if layers_ms >= 100.0 {
+            eprintln!(
+                "annotation cold binding dataset={} load={layers_ms:.1}ms layers",
+                image.dataset_id
+            );
+        }
+    }
+    let display = Arc::new(display);
+    annotations.cache_binding(binding_key.clone(), display.clone());
+    if display.is_empty()
+        && session
+            .annotations()
+            .iter()
+            .all(|annotation| annotation.id.0 >= (1_u64 << 31))
+    {
+        return Ok(());
+    }
+    let install_started = Instant::now();
+    session
+        .set_instance_annotation_display(display.as_ref().clone())
+        .map_err(|e| e.to_string())?;
+    let install_ms = install_started.elapsed().as_secs_f64() * 1_000.0;
+    let total_ms = binding_started.elapsed().as_secs_f64() * 1_000.0;
+    if total_ms >= 100.0 {
+        eprintln!(
+            "annotation cold binding complete revisions={revisions_ms:.1}ms install={install_ms:.1}ms total={total_ms:.1}ms annotations={}",
+            display.len()
+        );
+    }
+    annotations.cache_prepared_binding(binding_key, session.clone());
+    Ok(())
+}

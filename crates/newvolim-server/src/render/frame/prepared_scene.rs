@@ -10,7 +10,9 @@ use newvolim_residency::points::MarkerSet;
 
 use crate::{
     annotation_store::AnnotationStore,
-    dataset::{annotations::bind_instance_annotations, image_group::placed_instance_overlays},
+    dataset::{
+        annotations::binding::bind_instance_annotations, image_group::placed_instance_overlays,
+    },
     features::store::FeatureStore,
     movie_job,
     render::frame::model::PreparedScientificScene,

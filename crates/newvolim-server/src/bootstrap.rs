@@ -38,7 +38,7 @@ use crate::{
     },
     collection_store::CollectionCatalog,
     dataset::{
-        annotations::{
+        annotations::routes::{
             add_annotation, annotation_layer, annotation_layers, annotation_projection,
             annotation_roi_tables, clear_physical_objects, create_annotation_layer,
             delete_annotation, delete_annotation_layer, detach_annotation, edit_physical_object,
@@ -88,6 +88,7 @@ use crate::{
     features::store::FeatureStore,
     http::health::health,
     jobs::{
+        repository::domain::ModelJobConfig,
         routes::{
             admission::submit_job,
             batch::{cancel_job_batch, job_batch_summary, submit_job_batch},
@@ -109,7 +110,6 @@ use crate::{
             status::{job_artifact, job_detail, job_events, job_progress, job_stderr, job_stdout},
             uploads::{append_upload, complete_upload, create_upload, delete_upload, get_upload},
         },
-        store::model::ModelJobConfig,
     },
     model_catalog::{BaseModelRuntime, ModelCatalog},
     movie_store::MovieStore,
