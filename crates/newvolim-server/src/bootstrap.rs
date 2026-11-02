@@ -66,7 +66,7 @@ use crate::{
             dataset_channels, dataset_image_descriptor, dataset_image_metadata,
             patch_dataset_metadata, replace_dataset_image_metadata,
         },
-        proofreading::{
+        proofreading::routes::{
             dataset_label_review, dataset_label_review_item, dataset_object_item,
             dataset_object_review, dataset_object_row, dataset_segment_info, dataset_segment_map,
             detach_dataset_fragment, merge_dataset_segments, mutate_dataset_label_review,

@@ -1,12 +1,5 @@
-//! Read-only bounded source-grid tracing adapter. Numerical work lives in Blockflow.
-use crate::{
-    app_state::AppState, http::error::CanonicalApiError, server_services::scoped_blocking,
-};
-use axum::{
-    extract::{Path as AxumPath, State},
-    http::StatusCode,
-    Json,
-};
+//! Read-only bounded source-grid tracing application service. Numerical work lives in Blockflow.
+use super::source_reader::decode_scalar;
 use blockflow::ops::vessel_trace::{
     candidate_branches, fit_paths_with_required_points, trace_with_required_points,
     wall_supported_mask, RequiredPoint, TraceConfig,
@@ -16,26 +9,12 @@ use newvolim_protocol::{
     Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, TraceGraphData, TraceGraphEdge,
     TraceGraphNode,
 };
-pub type PreviewRequest = newvolim_api_contracts::endpoints::VesselTracingPreviewRequest;
-fn scalar(bytes: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
-    macro_rules! decode {
-        ($n:expr,$t:ty) => {
-            Ok(bytes
-                .chunks_exact($n)
-                .map(|b| <$t>::from_le_bytes(b.try_into().unwrap()) as f32)
-                .collect())
-        };
-    }
-    match dtype {
-        "uint8" | "|u1" | "u1" => Ok(bytes.iter().map(|&v| v as f32).collect()),
-        "uint16" | "<u2" | "u2" => decode!(2, u16),
-        "int16" | "<i2" | "i2" => decode!(2, i16),
-        "float32" | "<f4" | "f4" => decode!(4, f32),
-        "float64" | "<f8" | "f8" => decode!(8, f64),
-        _ => Err(format!("tracing does not support intensity dtype {dtype}")),
-    }
-}
-fn run(root: &std::path::Path, dataset: &str, r: PreviewRequest) -> Result<TraceGraphData, String> {
+pub(super) type PreviewRequest = newvolim_api_contracts::endpoints::VesselTracingPreviewRequest;
+pub(super) fn run(
+    root: &std::path::Path,
+    dataset: &str,
+    r: PreviewRequest,
+) -> Result<TraceGraphData, String> {
     if (r.existing_graph.is_none()
         && (r.source_group.is_empty()
             || r.source_group.len() > 64
@@ -210,7 +189,7 @@ fn run(root: &std::path::Path, dataset: &str, r: PreviewRequest) -> Result<Trace
         }
     }
     let bytes = read_array_region(root, &level.path, &start, &extent)?;
-    let values = scalar(&bytes, &info.dtype)?;
+    let values = decode_scalar(&bytes, &info.dtype)?;
     if values.len() != n {
         return Err("decoded ROI length mismatch".into());
     }
@@ -432,33 +411,11 @@ fn run(root: &std::path::Path, dataset: &str, r: PreviewRequest) -> Result<Trace
     g.validate()?;
     Ok(g)
 }
-pub async fn preview(
-    State(state): State<AppState>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::DatasetPath>,
-    Json(body): Json<PreviewRequest>,
-) -> Result<Json<TraceGraphData>, CanonicalApiError> {
-    let dataset = path.dataset;
-    let root = state.resolve_dataset(&dataset)?;
-    let revision = state
-        .sessions
-        .revision_for(&dataset, &root)
-        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
-    if revision != body.source_revision {
-        return Err(CanonicalApiError::from((
-            StatusCode::CONFLICT,
-            "source revision changed; refresh endpoints before tracing".into(),
-        )));
-    }
-    let graph = scoped_blocking(move || run(&root, &dataset, body))
-        .await
-        .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(graph))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{run, PreviewRequest};
+    use newvolim_protocol::TraceGraphData;
+
     #[test]
     fn cropped_zyx_to_xyz_curved_trace_roundtrip() {
         let root = std::env::temp_dir().join(format!("rozt-vessel-trace-{}", std::process::id()));
