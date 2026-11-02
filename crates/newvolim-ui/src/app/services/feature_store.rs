@@ -5,16 +5,21 @@ use crate::api::{
     PaneTrails, PerPlane, RegionCount, ReviewSummary, SegmentMapStatus, SegmentationSummary,
     TrackDetail, TrackSeries, TrackingSummary, TrashEntry,
 };
-use crate::app::{
-    Arc, FeatureManifestSnapshot, LabelUiState, LayerPresentation, LayerRuntime, ObjectDisplayMode,
-    ObjectPresentation, Plane, SeriesState, TrackSelection, TrailSettings,
+use crate::app::features::labels::ui_state::{
+    FeatureManifestSnapshot, LabelUiState, LayerPresentation, LayerRuntime,
 };
+use crate::app::features::measurements::object_ui_state::ObjectPresentation;
 use crate::label_identity::transition_payload;
 use crate::label_presentation::{Label3dMode, MergePick};
+use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_state::{self, SeriesMode, TrackScope};
+use crate::tracking_state::{SeriesState, TrackSelection, TrailSettings};
 use leptos::prelude::*;
 use newvolim_protocol::TraceGraphData;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use newvolim_protocol::OrthogonalPlane as Plane;
 
 /// Stable identity for a feature layer inside one published dataset workspace. Layer names are
 /// part of the NGFF path contract; display labels must never be used as mutation selectors.

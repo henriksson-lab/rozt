@@ -12,13 +12,13 @@ use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::http_client::{get_route, post_route};
 use crate::app::services::measurement_store::{decode_gate, encode_gate};
 use crate::app::services::presentation_store::{encode_pane_preset, PresentationCommand};
-use crate::app::spawn_local;
 use crate::dataset_workspace::DatasetCommand;
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
 use crate::ui_capabilities::{project_persisted, CapabilityProjection, UiCapability};
 use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use std::collections::{HashMap, HashSet};
 
 fn apply_saved_pane(session: Session, saved: crate::api::PersistedUiCapability) {

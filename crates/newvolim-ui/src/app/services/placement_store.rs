@@ -3,8 +3,9 @@ use crate::api::RigidPlacement;
 use crate::app::features::annotations::instance_overlays::{
     InstanceOverlayKey, SourceOverlaySelection,
 };
-use crate::app::{Arc, HashMap, HashSet};
 use leptos::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(in crate::app) enum PlacementCommand {

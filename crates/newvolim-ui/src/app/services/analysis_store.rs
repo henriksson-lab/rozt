@@ -4,8 +4,11 @@ use crate::api::{
     DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LocatedObject, ObjectRef,
 };
 use crate::app::features::analysis::model::AnalysisHistogramMode;
-use crate::app::{AnalysisQueryKey, AnalysisStore, Arc, HashMap, RequestToken};
+use crate::lifecycle::RequestToken;
+use crate::request_store::{AnalysisQueryKey, AnalysisStore};
 use leptos::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::app) struct AnalysisImageRequestKey {

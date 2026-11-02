@@ -36,6 +36,7 @@ mod vessel_tracing;
 
 use crate::api::render::api_origin;
 use crate::app::core::camera::rotate_xyz;
+use crate::app::core::catalog_persistence::save_open_datasets;
 use crate::app::core::render_policy::{
     fit_size_to_aspect, nearest_interaction_scale_bucket, scaled_preview_size,
     INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
@@ -61,21 +62,20 @@ use crate::app::services::{
     render_store::{RenderCommand, RenderStore, VolumeInteractionProfile, VolumeRequestStart},
     segmentation_store::{SegmentationCommand, SegmentationDomainStore},
 };
-use crate::app::{
-    css_display_size, drag_orientation, normalized_focus_xyz, physical_size, roll_orientation,
-    save_open_datasets, spawn_local, update_workspace_url,
-};
+use crate::app::view::browser_geometry::{css_display_size, physical_size};
 use crate::catalog::CatalogStore;
 use crate::dataset_workspace::DatasetCommand;
 use crate::navigation::{VoxelFocus, VoxelIndex};
+use crate::plane_mapping::{drag_orientation, normalized_focus_xyz, roll_orientation};
 use crate::scene_requests::SceneMutation;
 use crate::session_shell::SessionShellState;
 use crate::tracking_state::SeriesMode;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
-use crate::workspace_route::{WorkspacePage, WorkspaceRoute};
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use capabilities::SessionCapabilities;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use newvolim_protocol::{
     AuthSession, BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene,
     BuildPyramidJob, ChannelEdit, ChannelStateInput, FrameSocketBinaryCommand,

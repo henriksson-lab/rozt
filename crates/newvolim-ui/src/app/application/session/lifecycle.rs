@@ -12,7 +12,6 @@ use crate::app::services::http_client::{delete_route, post_route};
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::job_store::JobStore;
 use crate::app::services::plate_store::PlateDomainStore;
-use crate::app::spawn_local;
 use crate::catalog::CatalogStore;
 use crate::dataset_workspace::{DatasetAuthority, DatasetCommand};
 use crate::lifecycle::ResourcePhase;
@@ -21,6 +20,7 @@ use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as Ann
 use crate::workspace_presentation::{PaneId, ViewMode};
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;

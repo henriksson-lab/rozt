@@ -1,19 +1,23 @@
 //! Measurement, gating and object-review domain service.
 
 use crate::api::{
-    FrameGate, GateClause, GateDefinition, ObjectOverlayRequest, PerPlane, PolygonGate, RangeGate,
-    SavedGateClause, SavedGateDefinition, SelectedLabel3dRequest, TrackGate, TrackStat,
+    FrameGate, GateClause, GateDefinition, GatePlotKind, GatePlotResponse,
+    LabelPaintConflictPolicy, LineProfileResponse, ObjectOverlayRequest, PerPlane, PolygonGate,
+    RangeGate, SavedGateClause, SavedGateDefinition, SelectedLabel3dRequest, TrackGate, TrackStat,
 };
-use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
-use crate::app::services::feature_store::{FeatureEffects, LayerId};
-use crate::app::{
-    Arc, DatasetTabId, FeatureCommand, GateEditorState, GatePlotKind, GatePlotResponse,
-    GatePlotSpec, HashMap, LabelPaintConflictPolicy, LineProfileResponse, MeasurementLut,
-    MeasurementUiState, ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime, ObjectUiState,
-    Plane, ProofTool, ProofreadState, SeedSide,
+use crate::app::features::labels::proofread::{ProofTool, ProofreadState, SeedSide};
+use crate::app::features::measurements::object_ui_state::{
+    ObjectContextMenu, ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime, ObjectUiState,
 };
+use crate::app::features::measurements::ui_state::MeasurementUiState;
+use crate::app::services::feature_store::{FeatureCommand, FeatureEffects, LayerId};
+use crate::dataset_workspace::DatasetTabId;
 use crate::measurement_gate::{accepts_completion, apply_gate_command, GateCommand};
+use crate::measurement_gate::{GateEditorState, GatePlotSpec, MeasurementLut};
 use leptos::prelude::*;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(in crate::app) fn encode_gate(gate: &GateDefinition) -> SavedGateDefinition {
     SavedGateDefinition {

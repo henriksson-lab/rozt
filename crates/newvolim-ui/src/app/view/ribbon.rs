@@ -11,6 +11,8 @@ use crate::api::{
 use crate::app::application::session::Session;
 use crate::app::core::sam_mask_raster::sam_prompts_can_preview;
 use crate::app::core::Camera;
+#[cfg(feature = "ui-ribbon-vessel")]
+use crate::app::features::annotations::vessel_tracing::VesselTraceTab;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::feature_store::LayerId;
@@ -64,7 +66,7 @@ fn mount_landmarks_tab(_: Signal<bool>) -> AnyView {
 }
 #[cfg(feature = "ui-ribbon-vessel")]
 fn mount_vessel_tab(_: Signal<bool>) -> AnyView {
-    view! { <crate::app::vessel_tracing::VesselTraceTab/> }.into_any()
+    view! { <VesselTraceTab/> }.into_any()
 }
 #[cfg(feature = "ui-ribbon-sam")]
 fn mount_sam_tab(_: Signal<bool>) -> AnyView {

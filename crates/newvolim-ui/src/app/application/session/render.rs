@@ -13,6 +13,10 @@ use crate::api::{
     TileDisplayRecipe,
 };
 use crate::app::core::camera::Camera;
+use crate::app::core::render_identity::{
+    VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
+    VolumeRenderingMode,
+};
 use crate::app::core::render_policy::{
     interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE,
     INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
@@ -20,10 +24,6 @@ use crate::app::core::render_policy::{
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
-use crate::app::render_identity::{
-    VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
-    VolumeRenderingMode,
-};
 use crate::app::services::browser_clipboard::{
     read_view_position_text, write_browser_clipboard, write_legacy_browser_clipboard,
     ClipboardViewPosition,

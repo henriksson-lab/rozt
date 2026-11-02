@@ -2,7 +2,7 @@
 
 use super::resources::SessionResources;
 use crate::api::SceneSnapshot;
-use crate::app::render_identity::{
+use crate::app::core::render_identity::{
     VolumeChannelProfileKey, VolumePresentationKey, VolumeProfileKey,
 };
 use crate::workspace_presentation::Renderer;

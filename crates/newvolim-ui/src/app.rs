@@ -1,251 +1,80 @@
-//! The page: session state, the server connection, and the components.
+//! WASM application composition root.
 //!
-//! Layout follows `omezarr_viewers-rs`: a tab strip, then the viewer shell (floating tool
-//! strip, the 2×2 grid of XY / XZ / YZ slices and the orientation box — or one pane alone —
-//! axis sliders, a status line) beside a sidebar of layer cards. All state is a set of signals
-//! in [`Session`], and every server interaction is latest-only: while a frame is in flight a
-//! newer camera or crosshair only marks the kind dirty, and the reply triggers the next
-//! request, so the page never queues more work than the renderer can drain.
-
-use std::rc::Rc;
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
-
-use self::feature_store::{FeatureCommand, FeatureDomainCommand, FeatureEffects};
-use leptos::prelude::*;
-use leptos::task::spawn_local;
-use newvolim_protocol::{
-    BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene, BinaryVolumeFrame,
-    BuildCollectionJob, BuildPyramidJob, CellposeJob, FrameSocketBinaryCommand, JobDefinition,
-    JobProjectionEvent, RegisterMergeJob, RenderMovieJob, SamWholeImageJob, StardistJob,
-    TrainSamDecoderJob, VolumeScene,
-};
-use newvolim_scene::qupath::{Annotation, Geometry, ObjectType, Plane as AnnotationPlane};
-use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
-
-use crate::api::{
-    color_hex, drag_orientation, normalize_profile_channels, normalized_focus_xyz,
-    roll_orientation, AnnotationClassDefinition, AnnotationClassSchema, AuthSession, Axis3,
-    ChannelEdit, ChannelStateInput, CollectionRangePredicate, DatasetImageDescriptor, FrameGate,
-    GateClause, GateDefinition, GatePlotKind, GatePlotResponse, ImageInstanceAddRequest,
-    ImageInstanceOrderEdit, JobLifecycleState, JobOutputTarget, LabelSummary, LayerChannelSummary,
-    LineProfileResponse, ObjectRef, OrthogonalPlane, PaneTrails, PersistedUiCapability,
-    PolygonGate, ProfileSample, RangeGate, ReviewOperation, SavedGateClause, SavedGateDefinition,
-    SourceChunkValues, TimeSelectionPolicy, TrackGate, TrackStat,
-};
-use crate::catalog::{
-    CatalogProjection, CatalogQuery, CatalogRowKind, CatalogStore, CatalogTreeState,
-    MetadataOperator, MetadataPredicate,
-};
-use crate::catalog_choices::{
-    catalog_job_definition, image_dataset_choices, job_kind_for_definition,
-    selected_image_dataset_ids,
-};
-use crate::cube::CubeView;
-use crate::dataset_workspace::{
-    DatasetCommand, DatasetTabId, DatasetTabKey, DatasetWorkspaceIdentity, DomainCommandIdentity,
-    WorkspaceDomain,
-};
-use crate::lifecycle::{CancellationToken, RequestToken, ResourcePhase};
-use crate::navigation::{VoxelFocus, VoxelIndex};
-use crate::plane_loading::{PlaneRetryState, RawChunkCache, RawChunkKey, RawChunkRequest};
-use crate::request_store::{
-    AnalysisConnectionAuthority, AnalysisQueryKey, AnalysisStore, PlateDisplayKey,
-};
-use crate::resource_cache::PinGuard;
-pub use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
-use crate::workspace_route::{WorkspacePage, WorkspaceRoute};
+//! This module owns only the UI module graph and mounted component. Internal consumers import
+//! models, services, policies, and adapters from their canonical owners.
 
 mod application;
 mod core;
 mod features;
 mod services;
+mod tool_icon;
 mod view;
 
-use crate::tracking_state;
-use crate::ui_capabilities::{project_persisted, CapabilityProjection};
-use core::workspace_request::WorkspaceRequestIdentity;
-use core::{catalog_persistence, image_group, job_support, request_authority, route_store};
-#[cfg(feature = "ui-ribbon-vessel")]
-use features::annotations::vessel_tracing;
-use features::annotations::{
-    editors as annotation_editors, instance_annotations, instance_overlays, placement,
+pub use view::app_component::App;
+
+// Transitional qualified names still used by session/view call sites. These are crate-private
+// and should disappear as those call sites move to their canonical owners.
+pub(in crate::app) use crate::dataset_workspace::DatasetTabId;
+pub(in crate::app) use crate::measurement_gate::GatePlotSpec;
+pub(in crate::app) use crate::workspace_presentation::PaneId;
+pub(in crate::app) use application::session::SessionUiCommand;
+pub(in crate::app) use core::route_store::RouteCommand;
+pub(in crate::app) use core::workspace_request::WorkspaceRequestIdentity;
+pub(in crate::app) use features::measurements::object_ui_state::SelectedObjectRecord;
+pub(in crate::app) use services::analysis_store::AnalysisCommand;
+pub(in crate::app) use services::catalog_view_store::CatalogViewCommand;
+pub(in crate::app) use services::dataset_tab_session::DatasetRuntimeCommand;
+pub(in crate::app) use services::dataset_workspace::DatasetWorkspace;
+pub(in crate::app) use services::measurement_store::{
+    GateTransition, MeasurementCommand, ProfileTransition, ProofreadTransition,
 };
-use features::labels::proofread;
-#[cfg(any(
-    feature = "ui-ribbon-tracking",
-    feature = "ui-pane-gating",
-    feature = "ui-pane-tracking",
-    feature = "ui-overlay-tracking"
-))]
-use features::tracking::view as tracking_view;
-use features::{capability, compiled_capabilities, UiCapability, UiCapabilityClass};
-use services::{
-    analysis_store, annotation_store, catalog_view_store, dataset_workspace, feature_store,
-    http_client, measurement_store, placement_store, plane_viewport, plate_store,
-    presentation_store, render_store, segmentation_store,
-};
-use view::{ribbon, surface_controls};
-
-use crate::overlay_colors::assign_distinct_colors;
-use crate::plane_loading::{
-    RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache, SharedPlaneCaches, SourcePlanKey,
-};
-use crate::plane_mapping::PlaneLayerMapping;
-use crate::scene_requests::{SceneMutation, SceneMutationTicket};
-use analysis_store::{AnalysisCommand, AnalysisDomainStore, AnalysisImageRequestKey};
-use annotation_store::{AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle};
-use catalog_view_store::{CatalogViewCommand, CatalogViewStore};
-use dataset_workspace::DatasetWorkspace;
-use dataset_workspace::VolumeChannelMode;
-use feature_store::{FeatureDomainStore, LayerId};
-use http_client::*;
-use image_group::ImageGroupControls;
-use instance_annotations::{AnnotationSourceControl, PeerAnnotations};
-use instance_overlays::{InstanceOverlayPlane, InstanceOverlaysControl};
-use measurement_store::{
-    GateTransition, LineProfileView, MeasurementCommand, MeasurementDomainStore, ProfileTransition,
-    ProofreadTransition,
-};
-use newvolim_protocol::LabelPaintConflictPolicy;
-use placement::{effective_placement, PlacementControls};
-use placement_store::{PlacementCommand, PlacementDomainStore};
-use plane_viewport::PlaneViewport;
-#[cfg(feature = "ui-page-plates")]
-use plate_store::PlateDisplayMode;
-use plate_store::{PlateCommand, PlateDomainStore};
-use presentation_store::{PresentationCommand, PresentationDomainStore};
-use proofread::{ProofContext, ProofTool, ProofreadState, SeedSide};
-use render_store::{PaneRenderSession, RenderCommand, RenderStore};
-use route_store::{RouteCommand, RouteStore};
-use segmentation_store::{SegmentationCommand, SegmentationDomainStore};
-use services::job_store::PendingJobSubmission;
-use services::job_store::PyramidJobView;
-use services::socket::Socket;
-use surface_controls::SurfaceControls;
-use tracking_state::{
-    is_identity_column, SeriesMode, SeriesState, TrackScope, TrackSelection, TrailSettings,
-};
-#[cfg(feature = "ui-pane-gating")]
-use tracking_view::GateScopeControls;
-#[cfg(feature = "ui-overlay-tracking")]
-use tracking_view::TrackingControls;
-#[cfg(feature = "ui-pane-tracking")]
-use tracking_view::{LineagePanel, TimeSeriesPanel};
-
-// Start with four centre-first fragments so a cold pane obtains useful pixels promptly, then
-// amortize HTTP/session/packing overhead over a larger bulk request. A fixed tiny batch made a
-// 50-chunk side plane pay the route overhead 13 times; a fixed large batch delayed first paint.
-/// Coalesce wheel/pan bursts before starting immutable chunk I/O. Cached tiles are still drawn
-/// immediately; only a generation which remains current may create new server work.
-pub(in crate::app) use crate::workspace_presentation::{
-    PaneContent, PaneId, PaneLayout, PaneSplitId, Renderer, SplitAxis, ViewMode,
-};
-
-mod tool_icon;
-
-pub use core::Camera;
-
-pub(in crate::app) use crate::measurement_gate::{
-    GateEditorState, GatePlotSpec, MeasurementLut, ObjectDisplayMode,
-};
-
-use features::labels::ui_state as label_ui_state;
-use features::measurements::{object_ui_state, ui_state as measurement_ui_state};
-use label_ui_state::LabelUiState;
-use label_ui_state::{FeatureManifestSnapshot, LayerPresentation, LayerRuntime};
-
-use object_ui_state::ObjectUiState;
-use object_ui_state::{
-    ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime, SelectedObjectRecord,
-};
-
-use object_ui_state::{object_supports_cut, selected_object_id};
-
-pub use measurement_ui_state::MeasurementUiState;
-
-use application::session;
-use core::render_identity;
-use dataset_resource_pool::DatasetResourcePool;
-use render_identity::*;
-use services::{dataset_resource_pool, dataset_tab_session};
-
-/// UI name retained while the implementation migrates to the shared protocol vocabulary.
-pub type Plane = OrthogonalPlane;
-
-/// Two-dimensional label sources have no Z samples and therefore expose only their XY plane.
-use core::plane_support::label_supports_plane;
-
-use core::job_support::BUILD_PYRAMID_DEFINITION;
-
-use dataset_tab_session::DatasetRuntimeCommand;
-pub(in crate::app) use session::Session;
-use session::SessionUiCommand;
-
-use crate::workspace_route::show_share_link;
-
-use crate::workspace_route::update_workspace_url;
-
-use crate::workspace_route::open_jobs_launch_url;
-
-/// A pane's size in physical pixels: the renderer's targets are sized in device pixels.
-use view::browser_geometry::{css_display_size, physical_size};
-
-use view::input_policy::keyboard_event_edits_field;
-
-// ---- components ---------------------------------------------------------------------------
-
-pub use app_component::App;
-use view::app_component;
-
-#[cfg(feature = "ui-page-analysis")]
-use analysis_components::AnalysisPage;
-#[cfg(feature = "ui-page-analysis")]
-use features::analysis::components as analysis_components;
-#[cfg(test)]
-use features::analysis::display_state::preserve_analysis_display;
+pub(in crate::app) use services::placement_store::{PlacementCommand, PlacementDomainStore};
+pub(in crate::app) use services::plate_store::PlateCommand;
+pub(in crate::app) use services::presentation_store::PresentationCommand;
+pub(in crate::app) use services::render_store::{RenderCommand, RenderStore};
+pub(in crate::app) use services::segmentation_store::SegmentationCommand;
 
 #[cfg(test)]
-mod analysis_display_tests {
-    use super::*;
-    use newvolim_protocol::ChannelSummary;
+mod composition_regression_tests {
+    use super::core::render_policy::should_present_server_volume_frame;
+    use super::features::analysis::display_state::preserve_analysis_display;
+    use super::view::raw_plane_components::implicitly_inspects_lineage;
+    use crate::api::{LayerChannelSummary, OrthogonalPlane};
+    use crate::plane_loading::SourcePlanKey;
+    use crate::ui_capabilities::{PaneCapability, ToolCapability};
+    use newvolim_protocol::{ChannelSummary, FrameProgress};
+    use std::collections::HashMap;
 
     #[test]
     fn xy_lineage_pan_tool_reserves_clicks_for_cell_inspection() {
         assert!(implicitly_inspects_lineage(
-            PanePreset::TwoDLineage,
-            Plane::Xy,
-            AnnotationTool::Pan,
-            false,
+            PaneCapability::TwoDLineage,
+            OrthogonalPlane::Xy,
+            ToolCapability::Pan,
+            false
         ));
         assert!(!implicitly_inspects_lineage(
-            PanePreset::TwoDLineage,
-            Plane::Xz,
-            AnnotationTool::Pan,
-            false,
+            PaneCapability::TwoDLineage,
+            OrthogonalPlane::Xz,
+            ToolCapability::Pan,
+            false
         ));
         assert!(!implicitly_inspects_lineage(
-            PanePreset::TwoDLineage,
-            Plane::Xy,
-            AnnotationTool::Rectangle,
-            false,
+            PaneCapability::TwoDLineage,
+            OrthogonalPlane::Xy,
+            ToolCapability::Rectangle,
+            false
         ));
         assert!(!implicitly_inspects_lineage(
-            PanePreset::TwoDLineage,
-            Plane::Xy,
-            AnnotationTool::Pan,
-            true,
+            PaneCapability::TwoDLineage,
+            OrthogonalPlane::Xy,
+            ToolCapability::Pan,
+            true
         ));
     }
 
     #[test]
     fn interactive_previews_remain_visible_after_renderer_service_rate_is_exceeded() {
-        use newvolim_protocol::FrameProgress;
-
         assert!(should_present_server_volume_frame(
             FrameProgress::Preview,
             false
@@ -337,92 +166,3 @@ mod analysis_display_tests {
         assert_ne!(first, different_placement);
     }
 }
-
-use catalog_components::auth_blocked;
-use catalog_components::dataset_refused;
-use catalog_components::FrontPage;
-use catalog_components::LoginPage;
-use view::catalog_components;
-
-#[cfg(feature = "ui-page-plates")]
-use features::plates::components as plate_components;
-#[cfg(feature = "ui-page-plates")]
-use plate_components::PlatesPage;
-
-use catalog_persistence::{
-    dataset_tab_identity, save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
-    save_open_datasets, saved_catalog_expanded_paths, saved_catalog_source, saved_metadata_columns,
-    saved_open_datasets,
-};
-#[cfg(feature = "ui-page-jobs")]
-use features::jobs::components as job_components;
-#[cfg(feature = "ui-page-jobs")]
-use job_components::JobsPage;
-use job_support::{
-    close_job_diagnostic_sections, dataset_ids_from_inputs, format_job_timestamp,
-    job_dataset_inputs, job_state_name,
-};
-
-use view::workspace_components;
-use workspace_components::format_gate_axis_value;
-use workspace_components::measurement_color;
-use workspace_components::measurement_lut_color;
-use workspace_components::measurement_lut_gradient;
-use workspace_components::profile_length_label;
-use workspace_components::ViewerShell;
-
-use core::annotation_geometry::{annotation_geometry, annotation_svg_path};
-use raw_plane_components::annotation_z_fade;
-use raw_plane_components::build_raw_plane_tiles;
-use raw_plane_components::closest_annotation_edge;
-use raw_plane_components::implicitly_inspects_lineage;
-use raw_plane_components::is_rectangle_annotation;
-use raw_plane_components::move_annotation_drag;
-use raw_plane_components::present_raw_plane_tiles;
-use raw_plane_components::progressive_raw_plane_tiles;
-use raw_plane_components::raw_plane_display_key;
-use raw_plane_components::reproject_raw_plane_tiles;
-use raw_plane_components::selected_handle;
-use raw_plane_components::RawPlaneCanvas;
-use raw_plane_components::RawPlaneSurface;
-use view::raw_plane_components;
-
-use ortho_components::OrthoPaneLeaf;
-use view::ortho_components;
-
-use core::sam_mask_raster::rasterize_sam_mask_tiles;
-use core::sam_mask_raster::sam_prompts_can_preview;
-use overlay_components::apply_sam_preview_corrections;
-use overlay_components::draw_object_overlay;
-use overlay_components::draw_sam_mask_preview;
-use overlay_components::sam_mask_svg_path;
-use overlay_components::sam_mask_value_at;
-use view::overlay_components;
-
-use features::measurements::gating_state::{
-    gateable_columns, object_point_matches_gate, point_in_polygon as ui_point_in_polygon,
-};
-use features::measurements::gating_view as gating_volume_components;
-use gating_volume_components::axis_slider;
-use gating_volume_components::AxisSliders;
-#[cfg(feature = "ui-pane-gating")]
-use gating_volume_components::GatePanel;
-use gating_volume_components::VolumePane;
-use gating_volume_components::YAxisSlider;
-
-use sidebar_components::BuildPyramidAction;
-use sidebar_components::LayerCard;
-#[cfg(feature = "ui-pane-movies")]
-use sidebar_components::MoviePane;
-use sidebar_components::Sidebar;
-use view::sidebar_components;
-
-use metadata_components::metadata_property_text;
-use metadata_components::BulkMetadataEditor;
-use metadata_components::ImageMetadataEditor;
-use view::metadata_components;
-
-use channel_components::ChannelColorPicker;
-use channel_components::ChannelRow;
-use channel_components::ContrastRange;
-use view::channel_components;

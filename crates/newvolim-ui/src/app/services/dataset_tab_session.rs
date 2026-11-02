@@ -4,17 +4,22 @@
 //! switching tabs moves an `Rc<DatasetTabOwner>` handle, and dropping the final handle cancels all
 //! work for that activation. Global catalog/auth/job state does not belong here.
 
+use crate::app::services::annotation_store::AnnotationDomainStore;
+use crate::app::services::dataset_workspace::DatasetWorkspace;
+use crate::app::services::feature_store::FeatureDomainStore;
 use crate::app::services::http_client::retire_source_stream;
-use crate::app::{
-    spawn_local, AnnotationDomainStore, CancellationToken, DatasetTabId, DatasetTabKey,
-    DatasetWorkspace, DomainCommandIdentity, FeatureDomainStore, MeasurementDomainStore,
-    PlacementDomainStore, PresentationDomainStore, RenderStore, SegmentationDomainStore,
-    WorkspaceDomain,
-};
+use crate::app::services::measurement_store::MeasurementDomainStore;
+use crate::app::services::placement_store::PlacementDomainStore;
+use crate::app::services::presentation_store::PresentationDomainStore;
+use crate::app::services::render_store::RenderStore;
+use crate::app::services::segmentation_store::SegmentationDomainStore;
 use crate::catalog::CatalogDatasetKey;
-use crate::dataset_workspace::DatasetAuthority;
-use crate::lifecycle::{CancellationSource, RequestToken, ResourceLifecycle};
+use crate::dataset_workspace::{
+    DatasetAuthority, DatasetTabId, DatasetTabKey, DomainCommandIdentity, WorkspaceDomain,
+};
+use crate::lifecycle::{CancellationSource, CancellationToken, RequestToken, ResourceLifecycle};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use newvolim_protocol::{CanonicalDatasetId, PinnedDatasetVersion, TimeSelectionPolicy};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 

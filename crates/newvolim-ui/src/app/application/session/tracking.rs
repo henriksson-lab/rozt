@@ -1057,7 +1057,10 @@ impl Session {
                 r.selected_id = None;
                 r.trails = self.trail_overlay(
                     &request.name,
-                    crate::app::window().device_pixel_ratio().max(0.5) as f32,
+                    web_sys::window()
+                        .map(|window| window.device_pixel_ratio())
+                        .unwrap_or(1.0)
+                        .max(0.5) as f32,
                 );
                 let mut gate = r.gate.clone().unwrap_or_default();
                 gate.all.push(GateClause::Range {

@@ -1,7 +1,7 @@
 //! Reactive service owner for the active dataset tab.
 
+use crate::api::LayerChannelSummary;
 use crate::api::PerPlane;
-use crate::app::LayerChannelSummary;
 use crate::dataset_workspace::{
     DatasetCommand, DatasetCommandBus, DatasetWorkspaceIdentity, WorkspaceCommand,
 };

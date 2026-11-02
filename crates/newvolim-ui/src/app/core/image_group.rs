@@ -1,9 +1,14 @@
 //! Same-field image groups are presented as ordinary channels with independent source bindings.
 //! This is a shared core view model.
 use crate::api::{GroupImage, ImageInstanceAddRequest, LayerChannelSummary};
+use crate::app::application::session::Session;
 use crate::app::services::http_client::get_route;
-use crate::app::{spawn_local, ChannelRow, HashSet, LayerCard, SceneMutation, Session};
+use crate::app::view::channel_components::ChannelRow;
+use crate::app::view::sidebar_components::LayerCard;
+use crate::scene_requests::SceneMutation;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::HashSet;
 
 #[component]
 pub(in crate::app) fn ImageGroupControls() -> impl IntoView {

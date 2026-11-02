@@ -3,7 +3,9 @@
 //! Keeping these signals outside the page component prevents an in-flight refresh or a page/tab
 //! round trip from silently replacing the user's source, selection, filters, or tree projection.
 
-use crate::app::{saved_catalog_expanded_paths, saved_catalog_source, saved_metadata_columns};
+use crate::app::core::catalog_persistence::{
+    saved_catalog_expanded_paths, saved_catalog_source, saved_metadata_columns,
+};
 use crate::catalog::{CatalogDatasetKey, MetadataPredicate};
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};

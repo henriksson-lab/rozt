@@ -1,8 +1,8 @@
 //! One immutable geometry service for an orthogonal image pane.
 
 use crate::api::scale_bar_spec;
-use crate::app::Plane;
 use leptos::prelude::window;
+use newvolim_protocol::OrthogonalPlane as Plane;
 
 /// Coordinates are reference level-zero voxel centres; device pixels are pane-local.
 #[derive(Clone, Copy, Debug)]

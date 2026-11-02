@@ -4,10 +4,13 @@ use crate::api::{
     Bookmark, BookmarkSummary, MovieProject, MovieProjectSummary, SceneSnapshot, SharedView,
     SharedViewSummary,
 };
-use crate::app::{Camera, HashMap, PanePreset, Renderer, ViewMode};
+use crate::app::core::camera::Camera;
+use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::ui_capabilities::{capability, UiCapability};
+use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
 use newvolim_protocol::PersistedUiCapability;
+use std::collections::HashMap;
 
 fn saved_analysis_split_ratio() -> f64 {
     window()
