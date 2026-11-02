@@ -1,16 +1,33 @@
 use super::super::{
     assemble_portable_xyz_tiles, chunk_address, native_layer_descriptors,
     portable_axis_aligned_transform, portable_dimensions_xyz, portable_scalar_type,
-    portable_words_xyz, ImageLayerRenderRequest, LayerId, LayerRenderLimits, LayerRenderPlan,
-    LayerTransform, LoadedLocalChunk, LocalLayerChunkPlan, LocalLayerRenderRequest,
-    LocalOmeZarrSource, LocalSession, NativeLayerDescriptor, NativePortableFrameInput,
-    NativePortableSceneInput, NativePortableVolumeInput, PortableChannelTransfer,
+    portable_words_xyz, DatasetMetadata, ImageLayerRenderRequest, LayerId, LayerRenderLimits,
+    LayerRenderPlan, LayerTransform, LoadedLocalChunk, LocalLayerChunkPlan,
+    LocalLayerRenderRequest, LocalOmeZarrSource, NativeLayerDescriptor, NativePortableFrameInput,
+    NativePortableSceneInput, NativePortableVolumeInput, Path, PortableChannelTransfer,
     PortablePageSubmission, PortablePageUpload, PortableSceneLayerInput, PortableVolumeChannel,
     SessionError, SpatialChunkRegion,
 };
+use super::ChunkSessionView;
 use newvolim_render::SelectedChannel;
 
-impl LocalSession {
+impl ChunkSessionView<'_> {
+    pub(in crate::session) fn layer_dataset(
+        &self,
+        layer_id: LayerId,
+    ) -> Result<(&Path, &DatasetMetadata), SessionError> {
+        if let Some(dataset) = self.layers.datasets.get(&layer_id) {
+            return Ok((&dataset.root, &dataset.metadata));
+        }
+        let root = self.dataset.root().ok_or_else(|| {
+            SessionError::LayerSource("open a local OME-Zarr dataset before rendering".into())
+        })?;
+        let metadata = self.dataset.metadata().ok_or_else(|| {
+            SessionError::LayerSource("opened dataset has no parsed metadata".into())
+        })?;
+        Ok((root, metadata))
+    }
+
     /// Translate the session-owned scene state into the bounded request consumed by a local
     /// renderer.  The host owns this policy boundary so the webview cannot quietly select a
     /// different layer order or channel page from the persisted scene.
@@ -18,8 +35,8 @@ impl LocalSession {
         &self,
         limits: LayerRenderLimits,
     ) -> Result<LayerRenderPlan, SessionError> {
-        let mut scene = self.annotation_scene.scene.clone();
-        for (id, dataset) in &self.layer_scene.datasets {
+        let mut scene = self.annotations.scene.clone();
+        for (id, dataset) in &self.layers.datasets {
             if !dataset.time_visible {
                 if let Some(layer) = scene.layer_mut(*id) {
                     layer.visible = false;
@@ -27,30 +44,6 @@ impl LocalSession {
             }
         }
         Ok(LayerRenderPlan::from_scene(&scene, limits)?)
-    }
-
-    /// Bind an existing image layer to level zero of the currently opened local OME-Zarr root.
-    /// Callers that add another source must bind it explicitly; a layer ID alone never implies a
-    /// filesystem path or channel-axis convention.
-    pub fn bind_layer_to_open_dataset(&mut self, layer_id: LayerId) -> Result<(), SessionError> {
-        let layer = self.annotation_scene.scene.layer(layer_id).ok_or_else(|| {
-            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
-        })?;
-        if layer.kind != newvolim_scene::LayerKind::Image {
-            return Err(SessionError::LayerSource(format!(
-                "layer {} is not an image layer",
-                layer_id.0
-            )));
-        }
-        let root = self.dataset_source.root().ok_or_else(|| {
-            SessionError::LayerSource("open a local OME-Zarr dataset before binding a layer".into())
-        })?;
-        let metadata = self.dataset_source.metadata().ok_or_else(|| {
-            SessionError::LayerSource("opened dataset has no parsed metadata".into())
-        })?;
-        let source = LocalOmeZarrSource::level_zero(root, metadata)?;
-        self.layer_scene.sources.insert(layer_id, source);
-        Ok(())
     }
 
     /// Produce renderer-ready image requests coupled to their authorized local OME-Zarr array.
@@ -64,7 +57,7 @@ impl LocalSession {
         plan.image_layers
             .into_iter()
             .map(|layer| {
-                let source = self.layer_scene.sources.get(&layer.layer_id).cloned().ok_or_else(|| {
+                let source = self.layers.sources.get(&layer.layer_id).cloned().ok_or_else(|| {
                     SessionError::LayerSource(format!(
                         "image layer {} has no bound local OME-Zarr source",
                         layer.layer_id.0
@@ -138,7 +131,7 @@ impl LocalSession {
         level: u32,
         source_index: u32,
     ) -> Result<LocalLayerRenderRequest, SessionError> {
-        let layer = self.annotation_scene.scene.layer(layer_id).ok_or_else(|| {
+        let layer = self.annotations.scene.layer(layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
         })?;
         if layer.kind != newvolim_scene::LayerKind::Image {
@@ -160,7 +153,7 @@ impl LocalSession {
         let (root, metadata) = self.layer_dataset(layer_id)?;
         let mut source = LocalOmeZarrSource::for_level(root, metadata, level)?;
         source.timepoint = self
-            .layer_scene
+            .layers
             .sources
             .get(&layer_id)
             .map_or(0, |bound| bound.timepoint);
@@ -280,7 +273,7 @@ impl LocalSession {
 
     /// The physical transform of one pyramid level, for a renderer choosing a level per frame.
     pub fn portable_level_transform(&self, level: u32) -> Result<LayerTransform, SessionError> {
-        let metadata = self.dataset_source.metadata().ok_or_else(|| {
+        let metadata = self.dataset.metadata().ok_or_else(|| {
             SessionError::LayerSource("opened dataset has no parsed metadata".into())
         })?;
         let multiscale = metadata.multiscales.first().ok_or_else(|| {
@@ -300,8 +293,8 @@ impl LocalSession {
             SessionError::LayerSource("dataset has no multiscale metadata".into())
         })?;
         let mut transform = portable_axis_aligned_transform(multiscale, level as usize)?;
-        if let Some(layer) = self.annotation_scene.scene.layer(layer_id) {
-            if let Some(source) = self.layer_scene.datasets.get(&layer_id) {
+        if let Some(layer) = self.annotations.scene.layer(layer_id) {
+            if let Some(source) = self.layers.datasets.get(&layer_id) {
                 for d in 0..3 {
                     transform.scale[d] *= source.scene_unit_scale[d];
                     transform.translation[d] *= source.scene_unit_scale[d];
@@ -925,7 +918,7 @@ impl LocalSession {
     /// different factors per level, which is exactly the case the committed anisotropic fixture
     /// covers, so reusing level zero's spacing would choose the wrong level.
     pub fn portable_level_spacings(&self) -> Result<Vec<[f32; 3]>, SessionError> {
-        let metadata = self.dataset_source.metadata().ok_or_else(|| {
+        let metadata = self.dataset.metadata().ok_or_else(|| {
             SessionError::LayerSource("open a local OME-Zarr dataset before reading levels".into())
         })?;
         let multiscale = metadata.multiscales.first().ok_or_else(|| {

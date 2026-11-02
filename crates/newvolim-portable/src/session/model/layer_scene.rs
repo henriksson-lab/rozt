@@ -1,7 +1,7 @@
 use super::super::{
-    scene_time_in_layer_units, select_timeline_index, ChannelState, ChannelWindow, HashMap,
-    LayerDataset, LayerId, LayerTransform, LocalOmeZarrSource, Scene, SessionError,
-    TimeSelectionPolicy,
+    scene_time_in_layer_units, select_timeline_index, CachePublicationProof, ChannelState,
+    ChannelWindow, HashMap, LayerDataset, LayerId, LayerTransform, LocalOmeZarrSource,
+    PackedPageKey, Scene, SessionError, TimeSelectionPolicy,
 };
 
 /// Image-layer scene state with one mutation and timeline lifetime.
@@ -22,6 +22,62 @@ pub(in crate::session) struct LayerSceneState {
 }
 
 impl LayerSceneState {
+    pub(in crate::session) fn packed_page_key(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+        channel: u32,
+    ) -> Result<Option<PackedPageKey>, SessionError> {
+        let source = self.sources.get(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("image layer {} has no admitted source", layer_id.0))
+        })?;
+        let dataset = self.datasets.get(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!(
+                "image layer {} has no dataset identity",
+                layer_id.0
+            ))
+        })?;
+        if dataset.dataset_id.is_empty() || dataset.source_revision.is_empty() {
+            return Err(SessionError::LayerSource(format!(
+                "image layer {} lacks immutable dataset/source identity",
+                layer_id.0
+            )));
+        }
+        if dataset.cache_publication != CachePublicationProof::PinnedPublication {
+            return Ok(None);
+        }
+        Ok(Some(PackedPageKey {
+            root: dataset.root.clone(),
+            layer_id: layer_id.0,
+            instance_id: dataset.instance_id.clone(),
+            dataset_id: dataset.dataset_id.clone(),
+            publication: dataset.publication.get(),
+            source_revision: dataset.source_revision.clone(),
+            array_path: source.array_path.clone(),
+            dtype: source.dtype.clone(),
+            level,
+            timepoint: source.timepoint,
+            channel,
+        }))
+    }
+
+    pub(in crate::session) fn source_identity(
+        &self,
+        layer_id: LayerId,
+        timepoint: u32,
+    ) -> Result<newvolim_protocol::SourceIdentity, SessionError> {
+        let source = self.datasets.get(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
+        })?;
+        Ok(newvolim_protocol::SourceIdentity {
+            dataset_id: newvolim_protocol::CanonicalDatasetId::new(source.dataset_id.clone())
+                .map_err(|message| SessionError::LayerSource(message.to_owned()))?,
+            publication: source.publication,
+            source_revision: source.source_revision.clone(),
+            layer_instance: source.instance_id.clone(),
+            timepoint,
+        })
+    }
     pub(in crate::session) fn reset_for_dataset(&mut self) {
         self.sources.clear();
         self.datasets.clear();

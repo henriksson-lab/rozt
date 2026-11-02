@@ -2,10 +2,11 @@ use super::super::{
     blockflow_dtype, linear_chunk_index, native_chunk_scalar, native_chunk_words,
     portable_dtype_width, portable_native_bytes_xyz, portable_words_xyz, read_array_region, Arc,
     ArrayPolicy, CachePublicationProof, ChunkTransportBudget, LayerId, LayerRenderLimits,
-    LoadedLocalChunk, LocalLayerChunkPlan, LocalSession, NativeChunkScalar, Region, SessionError,
+    LoadedLocalChunk, LocalLayerChunkPlan, NativeChunkScalar, Region, SessionError,
 };
+use super::ChunkSessionView;
 
-impl LocalSession {
+impl ChunkSessionView<'_> {
     /// Native-width X-fastest XYZ chunks from the shared decoded source cache.
     pub fn layer_chunk_native_cached(
         &self,
@@ -60,7 +61,7 @@ impl LocalSession {
         )?;
         let root = self.layer_dataset(layer_id)?.0.to_path_buf();
         let cache_publication = self
-            .layer_scene
+            .layers
             .datasets
             .get(&layer_id)
             .map(|dataset| dataset.cache_publication)
@@ -109,7 +110,7 @@ impl LocalSession {
         // invalidation boundary shared with browser caches. Include it here so neither an opened
         // codec pipeline nor decoded chunks can survive such a replacement under the old key.
         let source_revision = self
-            .layer_scene
+            .layers
             .datasets
             .get(&layer_id)
             .map_or("", |dataset| dataset.source_revision.as_str());
@@ -122,12 +123,12 @@ impl LocalSession {
             source.chunk_shape,
             source.dtype
         );
-        let fetcher =
-            self.chunk_runtime
-                .pixels()
-                .local_fetcher(&identity, &root, &source.array_path);
+        let fetcher = self
+            .runtime
+            .pixels()
+            .local_fetcher(&identity, &root, &source.array_path);
         let array = self
-            .chunk_runtime
+            .runtime
             .pixels()
             .cache
             .register_shared(
@@ -174,7 +175,7 @@ impl LocalSession {
                     .collect::<Vec<_>>();
                 let region = Region::new(&start, &shape);
                 let bytes = self
-                    .chunk_runtime
+                    .runtime
                     .pixels()
                     .cache
                     .read_region_bytes(array, &region)

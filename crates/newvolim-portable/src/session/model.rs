@@ -16,9 +16,7 @@ mod annotation_scene;
 mod chunk_runtime;
 mod dataset_source;
 mod layer_scene;
-mod layers_timeline;
 mod ray_context;
-mod renderer_context;
 
 pub(in crate::session) use annotation_scene::AnnotationSceneState;
 pub(in crate::session) use chunk_runtime::ChunkRuntime;

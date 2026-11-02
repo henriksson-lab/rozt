@@ -49,6 +49,7 @@ mod cache;
 mod chunks;
 mod model;
 mod open;
+mod orchestration;
 
 pub use chunks::DatasetPixels;
 pub use model::LocalSession;
