@@ -1,4 +1,11 @@
 //! Render request and presentation orchestration for the active session.
+mod clipboard_controller;
+mod scene_mutation_transport;
+mod scene_request;
+
+use clipboard_controller::{ClipboardWrite, ViewClipboardController};
+use scene_mutation_transport::SceneMutationTransport;
+use scene_request::SceneRequestBuilder;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -18,18 +25,13 @@ use crate::app::core::render_policy::{
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
-use crate::app::services::browser_clipboard::{
-    read_view_position_text, write_browser_clipboard, write_legacy_browser_clipboard,
-    ClipboardViewPosition,
-};
+use crate::app::services::browser_clipboard::ClipboardViewPosition;
 use crate::app::services::browser_geometry::physical_size;
 use crate::app::services::browser_gpu::{
     dispatch_on_gpu, install_shader, projected_annotations_from_words, scene_webgpu_present,
 };
 use crate::app::services::chunk_transport::fetch_chunks;
-use crate::app::services::http_client::{
-    delete_route, get_route, get_route_bytes, post_route, put_route,
-};
+use crate::app::services::http_client::{get_route, get_route_bytes, post_route};
 use crate::app::services::measurement_store::ObjectMarkerCacheKey;
 use crate::app::services::render_store::{
     should_present_server_volume_frame, unrenderable_text, CachedVolumeFrame,
@@ -49,94 +51,11 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{BinaryVolumeFrame, OrthogonalPlane as Plane};
 use newvolim_protocol::{
-    ChannelEdit, FrameSocketControlReply as SocketReply, GateClause, GateDefinition,
-    ImageChannelDisplayState, ImageInstanceDisplayState, ImageInstanceDisplayStateRequest,
-    LayerChannelSummary, LayerVisibility, MovieLayerState, ObjectOverlayRequest, RangeGate,
+    FrameSocketControlReply as SocketReply, GateClause, GateDefinition, ImageChannelDisplayState,
+    ImageInstanceDisplayState, ImageInstanceDisplayStateRequest, ObjectOverlayRequest, RangeGate,
     SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest, TileDisplayRecipe,
 };
 use wasm_bindgen::prelude::*;
-
-#[allow(clippy::too_many_arguments)]
-fn scene_plan_target(
-    origin: &str,
-    dataset: &str,
-    width: u32,
-    height: u32,
-    zoom: f32,
-    orientation: [f32; 4],
-    focus_xyz: Option<[f32; 3]>,
-    excluded_channels: &[(u64, usize)],
-    isosurfaces: &[(u64, usize, f32)],
-    levels: Option<&[u32]>,
-    recipe: &TileDisplayRecipe,
-    authorities: &[newvolim_protocol::LayerSourceAuthority],
-    timepoint: u32,
-) -> Result<
-    (
-        crate::transport::core::RouteTarget<newvolim_api_contracts::endpoints::PortablePlan>,
-        newvolim_protocol::ScenePlanRequest,
-    ),
-    String,
-> {
-    let target =
-        crate::transport::core::route_target::<newvolim_api_contracts::endpoints::PortablePlan>(
-            origin,
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: dataset.to_owned(),
-            },
-            &newvolim_protocol::NoParameters {},
-        )?;
-    let body = newvolim_protocol::ScenePlanRequest::new(newvolim_protocol::ScenePlanParameters {
-        authorities: authorities.to_vec(),
-        recipe: Some(recipe.clone()),
-        width,
-        height,
-        timepoint: Some(timepoint),
-        orbit_x: 0,
-        orbit_y: 0,
-        zoom,
-        orientation: Some(orientation),
-        focus_xyz,
-        levels: levels.map(<[u32]>::to_vec),
-        excluded_channels: (!excluded_channels.is_empty()).then(|| excluded_channels.to_vec()),
-        isosurfaces: (!isosurfaces.is_empty()).then(|| isosurfaces.to_vec()),
-    })?;
-    Ok((target, body))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn annotation_projection_target(
-    origin: &str,
-    dataset: &str,
-    width: u32,
-    height: u32,
-    zoom: f32,
-    orientation: [f32; 4],
-    focus_xyz: Option<[f32; 3]>,
-    recipe: &TileDisplayRecipe,
-    layers: &[MovieLayerState],
-) -> Result<
-    crate::transport::core::RouteTarget<newvolim_api_contracts::endpoints::AnnotationsProjection>,
-    String,
-> {
-    crate::transport::core::route_target::<newvolim_api_contracts::endpoints::AnnotationsProjection>(
-        origin,
-        &newvolim_api_contracts::endpoints::DatasetPath {
-            dataset: dataset.to_owned(),
-        },
-        &newvolim_protocol::AnnotationSceneQuery {
-            annotation_visibility: Some(newvolim_protocol::QueryValueV1(layers.to_vec())),
-            recipe: Some(newvolim_protocol::QueryValueV1(recipe.clone())),
-            width,
-            height,
-            orbit_x: 0,
-            orbit_y: 0,
-            zoom,
-            orientation: Some(newvolim_protocol::QueryValueV1(orientation)),
-            focus_xyz: focus_xyz.map(newvolim_protocol::QueryValueV1),
-        },
-    )
-}
 
 impl Session {
     pub(in crate::app) fn refresh_settings(self) {
@@ -836,7 +755,7 @@ impl Session {
             .into_iter()
             .map(|((layer, channel), value)| (layer, channel, value))
             .collect::<Vec<_>>();
-        let (plan_target, plan_body) = scene_plan_target(
+        let (plan_target, plan_body) = SceneRequestBuilder::plan(
             origin,
             dataset,
             width,
@@ -893,7 +812,7 @@ impl Session {
         let mut client = ClientResidency::new(plan, &ray_words, cache)?;
         // Filled imported surfaces belong in the ray march: volume in front attenuates them and
         // they attenuate volume behind. Other primitives remain screen overlays.
-        let projection_target = annotation_projection_target(
+        let projection_target = SceneRequestBuilder::annotation_projection(
             origin,
             dataset,
             width,
@@ -1012,7 +931,7 @@ impl Session {
                                     plan.levels
                                 )
                             })?;
-                    let (target, body) = scene_plan_target(
+                    let (target, body) = SceneRequestBuilder::plan(
                         origin,
                         dataset,
                         width,
@@ -1186,7 +1105,7 @@ impl Session {
             let primitives = match annotation_primitives {
                 Some(primitives) => primitives,
                 None => {
-                    let target = annotation_projection_target(
+                    let target = SceneRequestBuilder::annotation_projection(
                         origin,
                         dataset,
                         width,
@@ -1844,36 +1763,28 @@ impl Session {
                 timepoint: self.resources.workspace().timepoint.get_untracked(),
             }
         };
-        let Ok(text) = serde_json::to_string(&position) else {
-            self.fail("could not encode the view position");
-            return;
-        };
         spawn_local(async move {
-            if write_browser_clipboard(&text).await.is_ok() {
-                if self.workspace_requests.accepts(&identity) {
-                    self.shell.status("View position copied");
-                    self.shell.clear_error();
-                }
-                return;
-            }
             if !self.workspace_requests.accepts(&identity) {
                 return;
             }
-            let Some(window) = web_sys::window() else {
-                self.fail("browser window is unavailable");
-                return;
-            };
-            match write_legacy_browser_clipboard(&text) {
-                Ok(()) => {
+            match ViewClipboardController::write(&position).await {
+                Ok(method) => {
                     self.shell.status("View position copied");
                     self.shell.clear_error();
-                    let _ = window.alert_with_message("View position copied to the clipboard.");
+                    if matches!(method, ClipboardWrite::Legacy) {
+                        if let Some(window) = web_sys::window() {
+                            let _ =
+                                window.alert_with_message("View position copied to the clipboard.");
+                        }
+                    }
                 }
                 Err(message) => {
                     self.fail(format!("Could not copy view position: {message}"));
-                    let _ = window.alert_with_message(
-                        "The browser refused clipboard access. Use HTTPS or allow clipboard access and try again.",
-                    );
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.alert_with_message(
+                            "The browser refused clipboard access. Use HTTPS or allow clipboard access and try again.",
+                        );
+                    }
                 }
             }
         });
@@ -1886,11 +1797,11 @@ impl Session {
         let workspace = self.resources.workspace();
         let presentation = self.resources.presentation();
         spawn_local(async move {
-            let Some(text) = (match read_view_position_text().await {
-                Ok(text) => text,
+            let Some(position) = (match ViewClipboardController::read().await {
+                Ok(position) => position,
                 Err(message) => {
                     if self.workspace_requests.accepts(&identity) {
-                        self.fail(message.to_string());
+                        self.fail(message);
                     }
                     return;
                 }
@@ -1900,13 +1811,6 @@ impl Session {
             if !self.workspace_requests.accepts(&identity) {
                 return;
             }
-            let position = match serde_json::from_str::<ClipboardViewPosition>(text.trim()) {
-                Ok(position) => position,
-                Err(error) => {
-                    self.fail(format!("Invalid ROZT view JSON: {error}"));
-                    return;
-                }
-            };
             match (target_plane, position) {
                 (
                     Some(target_plane),
@@ -2140,9 +2044,12 @@ impl Session {
     ) {
         self.update_busy();
         spawn_local(async move {
-            let result = self
-                .send_scene_mutation(&identity.origin, &identity.route_name, &ticket.mutation)
-                .await;
+            let result = SceneMutationTransport::send(
+                &identity.origin,
+                &identity.route_name,
+                &ticket.mutation,
+            )
+            .await;
             // The originating coordinator must observe every terminal result. Whether its tab is
             // currently visible controls presentation only, never state-machine cleanup.
             let Some(completion) = render
@@ -2224,138 +2131,6 @@ impl Session {
                 self.request_volume();
             }
         });
-    }
-
-    async fn send_scene_mutation(
-        self,
-        origin: &str,
-        dataset: &str,
-        mutation: &SceneMutation,
-    ) -> Result<Vec<LayerChannelSummary>, String> {
-        let empty = newvolim_protocol::NoParameters {};
-        let dataset_path = newvolim_api_contracts::endpoints::DatasetPath {
-            dataset: dataset.to_owned(),
-        };
-        match mutation {
-            SceneMutation::Channel(edit) => {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayChannelEdit,
-                >(origin, &dataset_path, &empty)?;
-                post_route(&target, edit)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            SceneMutation::Visibility { layer, visible } => {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayLayerVisibility,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
-                put_route(&target, &LayerVisibility { visible: *visible })
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            SceneMutation::Add(request) | SceneMutation::AddCompanion { request, .. } => {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayLayerAdd,
-                >(origin, &dataset_path, &empty)?;
-                let mut layers = post_route(&target, request)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if matches!(
-                    mutation,
-                    SceneMutation::AddCompanion {
-                        default_enabled: false,
-                        ..
-                    }
-                ) {
-                    let channels = layers
-                        .iter()
-                        .filter(|layer| layer.dataset_id == request.dataset_id)
-                        .flat_map(|layer| {
-                            layer
-                                .channels
-                                .iter()
-                                .map(move |channel| (layer.layer_id, channel.clone()))
-                        })
-                        .collect::<Vec<_>>();
-                    for (layer_id, channel) in channels {
-                        let mut state = channel.to_input();
-                        state.enabled = false;
-                        let edit = ChannelEdit {
-                            layer_id,
-                            channel: channel.source_index,
-                            state,
-                        };
-                        let target = crate::transport::core::route_target::<
-                            newvolim_api_contracts::endpoints::DisplayChannelEdit,
-                        >(origin, &dataset_path, &empty)?;
-                        layers = post_route(&target, &edit)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                    }
-                }
-                Ok(layers)
-            }
-            SceneMutation::Remove { layer } => {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayLayerRemove,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
-                delete_route(&target)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            SceneMutation::Order { layer, edit } => {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayLayerOrder,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
-                put_route(&target, edit)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            SceneMutation::Placement { layer, edit, .. } => {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayLayerPlacement,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
-                put_route(&target, edit)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            SceneMutation::CompleteState(request) => {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayLayersState,
-                >(origin, &dataset_path, &empty)?;
-                put_route(&target, request)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-        }
     }
 
     /// Commit a complete image recipe after restoring a bookmark/shared view. Sending one
