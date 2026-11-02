@@ -28,6 +28,7 @@ use identity::LabelIdentityResolver;
 use state::CachedLabelArray;
 
 pub(super) mod identity;
+pub(super) mod identity_segment_maps;
 pub(in crate::features) mod segment_map;
 pub(super) mod state;
 
@@ -235,7 +236,7 @@ impl LabelFeatures<'_> {
             )?;
         }
         let resolver = LabelIdentityResolver {
-            store: self.store,
+            segment_maps: self.store.identity_segment_maps(),
             root,
             data: &data,
             label,
@@ -292,7 +293,7 @@ impl LabelFeatures<'_> {
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
         let identity_resolver = LabelIdentityResolver {
-            store: self.store,
+            segment_maps: self.store.identity_segment_maps(),
             root,
             data: &data,
             label,
@@ -688,7 +689,7 @@ impl LabelFeatures<'_> {
             values[0]
         };
         let resolver = LabelIdentityResolver {
-            store: self.store,
+            segment_maps: self.store.identity_segment_maps(),
             root,
             data: &data,
             label,

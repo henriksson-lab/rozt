@@ -47,6 +47,7 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let model = include_str!("model.rs");
     let operations = include_str!("operations.rs");
     let identity = include_str!("store/labels/identity.rs");
+    let segment_maps = include_str!("store/labels/identity_segment_maps.rs");
     let segmentation_summary = include_str!("segmentation_summary.rs");
     let root = include_str!("mod.rs");
     assert!(!model.contains("use super::*"));
@@ -54,9 +55,13 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!model.contains("discovery::") && !model.contains("object_io::"));
     assert!(operations.contains("use super::model::"));
     assert!(!operations.contains("FeatureStore"));
-    assert!(identity.contains("store::FeatureStore"));
+    assert!(identity.contains("identity_segment_maps::IdentitySegmentMaps"));
+    assert!(!identity.contains("FeatureStore"));
     assert!(identity.contains("model::{DatasetFeatures, LabelLayer, ObjectTable}"));
     assert!(!identity.contains("use super::*"));
+    assert!(segment_maps.contains("struct IdentitySegmentMaps"));
+    assert!(segment_maps.contains("cache: SegmentMapCache"));
+    assert!(segment_maps.contains("state_root: Option<Arc<PathBuf>>"));
     assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
     assert!(!segmentation_summary.contains("use super::*"));
     assert!(!root.contains("LabelIdentityResolver"));

@@ -5,13 +5,12 @@ use ngff_label_map::{
     LoadedSegmentMap, RelationDescriptor, RelationKind, RelationPath, ScopedId,
 };
 
-use crate::features::{
-    model::{DatasetFeatures, LabelLayer, ObjectTable},
-    store::FeatureStore,
-};
+use crate::features::model::{DatasetFeatures, LabelLayer, ObjectTable};
+
+use super::identity_segment_maps::IdentitySegmentMaps;
 
 pub(in crate::features::store) struct LabelIdentityResolver<'a> {
-    pub(in crate::features::store) store: &'a FeatureStore,
+    pub(in crate::features::store) segment_maps: IdentitySegmentMaps,
     pub(in crate::features::store) root: &'a Path,
     pub(in crate::features::store) data: &'a DatasetFeatures,
     pub(in crate::features::store) label: &'a LabelLayer,
@@ -124,8 +123,7 @@ impl LabelIdentityResolver<'_> {
         });
         if needs_map {
             if let Some(result) =
-                self.store
-                    .segment_maps()
+                self.segment_maps
                     .with_segment_map(self.root, self.label, |loaded| {
                         self.resolve_tile_ids_with_map(ids, timepoint, &path, Some(loaded))
                     })?
@@ -151,8 +149,7 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
         }
         match relation.kind {
             RelationKind::Partition => self
-                .store
-                .segment_maps()
+                .segment_maps
                 .with_segment_map(self.root, self.label, |map| map.revision())
                 .map_err(Self::invalid)
                 .map(|revision| revision.unwrap_or(0)),
@@ -174,8 +171,7 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
         }
         let mapped = match relation.kind {
             RelationKind::Partition => self
-                .store
-                .segment_maps()
+                .segment_maps
                 .with_segment_map(self.root, self.label, |map| map.map().get(source.local_id))
                 .map_err(Self::invalid)?
                 .unwrap_or(source.local_id),
@@ -223,8 +219,7 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
         }
         let ids = match relation.kind {
             RelationKind::Partition => self
-                .store
-                .segment_maps()
+                .segment_maps
                 .with_segment_map(self.root, self.label, |map| {
                     map.map().fragments_of(target.local_id)
                 })

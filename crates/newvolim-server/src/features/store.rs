@@ -63,6 +63,7 @@ mod cache;
 
 mod labels;
 use labels::identity::LabelIdentityResolver;
+use labels::identity_segment_maps::IdentitySegmentMaps;
 use labels::state::LabelFeatureStore;
 use labels::LabelFeatures;
 
@@ -78,6 +79,13 @@ use tracking::state::TrackingFeatureStore;
 use tracking::TrackingFeatures;
 
 impl FeatureStore {
+    fn identity_segment_maps(&self) -> IdentitySegmentMaps {
+        IdentitySegmentMaps::new(
+            self.labels.segment_maps.clone(),
+            self.catalog.state_root.clone(),
+        )
+    }
+
     pub(crate) fn labels(&self) -> LabelFeatures<'_> {
         LabelFeatures::new(self)
     }
@@ -236,7 +244,7 @@ impl FeatureStore {
             .find(|label| label.name == request.name)
             .ok_or_else(|| format!("unknown label layer {}", request.name))?;
         let resolver = LabelIdentityResolver {
-            store: self,
+            segment_maps: self.identity_segment_maps(),
             root,
             data,
             label,
@@ -1109,7 +1117,7 @@ impl FeatureStore {
             .iter()
             .map(|label| {
                 let resolver = LabelIdentityResolver {
-                    store: self,
+                    segment_maps: self.identity_segment_maps(),
                     root,
                     data: &data,
                     label,
@@ -1183,7 +1191,7 @@ impl FeatureStore {
             .find(|label| label.name == name)
             .ok_or_else(|| format!("unknown label layer {name}"))?;
         let resolver = LabelIdentityResolver {
-            store: self,
+            segment_maps: self.identity_segment_maps(),
             root,
             data: &data,
             label,

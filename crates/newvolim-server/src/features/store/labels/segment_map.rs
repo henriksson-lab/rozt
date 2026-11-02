@@ -40,51 +40,7 @@ use ngff_label_map::{
     EditMeta, EditRecord, IdentityResolver, LoadedSegmentMap, SegmentMap, SegmentMapState,
 };
 
-type Slot = Arc<Mutex<Option<CachedMap>>>;
-
-/// Loaded maps by `(dataset root, label name)`. Each map has its own lock, so tiles of
-/// different labels never wait for each other; tiles of one label hold it only to refresh
-/// (one `stat` when nothing changed) and remap their distinct ids.
-#[derive(Clone, Default)]
-pub(in crate::features::store) struct SegmentMapCache {
-    slots: Arc<Mutex<HashMap<(PathBuf, String), Slot>>>,
-}
-
-struct CachedMap {
-    dir: PathBuf,
-    loaded: LoadedSegmentMap,
-}
-
-impl SegmentMapCache {
-    pub(in crate::features::store) fn clear(&self) -> Result<(), String> {
-        self.slots
-            .lock()
-            .map_err(|_| "segment map cache lock was poisoned")?
-            .clear();
-        Ok(())
-    }
-
-    pub(in crate::features::store) fn remove_roots(
-        &self,
-        roots: &std::collections::HashSet<PathBuf>,
-    ) -> Result<(), String> {
-        self.slots
-            .lock()
-            .map_err(|_| "segment map cache lock was poisoned")?
-            .retain(|(root, _), _| !roots.contains(root));
-        Ok(())
-    }
-
-    fn slot(&self, root: &Path, name: &str) -> Result<Slot, String> {
-        Ok(self
-            .slots
-            .lock()
-            .map_err(|_| "segment map cache lock was poisoned")?
-            .entry((root.to_owned(), name.to_owned()))
-            .or_default()
-            .clone())
-    }
-}
+use super::identity_segment_maps::current;
 
 /// The `attributes.region_graph` of a label group, resolved to the file, if declared and valid.
 pub(in crate::features) fn discover_region_graph(label_dir: &Path) -> Option<PathBuf> {
@@ -549,7 +505,7 @@ impl SegmentMapFeatures<'_> {
             .find(|item| item.name == label.name)
             .ok_or("unknown label layer")?;
         let resolver = super::identity::LabelIdentityResolver {
-            store: self.store,
+            segment_maps: self.store.identity_segment_maps(),
             root,
             data: &data,
             label: authoritative,
@@ -609,34 +565,9 @@ impl SegmentMapFeatures<'_> {
         label: &LabelLayer,
         f: impl FnOnce(&LoadedSegmentMap) -> R,
     ) -> Result<Option<R>, String> {
-        let Some((store, _)) = self.active_segment_map(root, label) else {
-            return Ok(None);
-        };
-        let slot = self.store.labels.segment_maps.slot(root, &label.name)?;
-        let mut cached = slot.lock().map_err(|_| "segment map lock was poisoned")?;
-        let loaded = Self::current(&mut cached, &store)?;
-        Ok(Some(f(loaded)))
-    }
-
-    /// The cached map for `store`, loaded or refreshed from disk.
-    fn current<'a>(
-        cached: &'a mut Option<CachedMap>,
-        store: &SegmentMapStore,
-    ) -> Result<&'a mut LoadedSegmentMap, String> {
-        match cached {
-            Some(entry) if entry.dir == store.dir() => {
-                store
-                    .refresh(&mut entry.loaded)
-                    .map_err(|error| error.to_string())?;
-            }
-            _ => {
-                *cached = Some(CachedMap {
-                    dir: store.dir().to_owned(),
-                    loaded: store.load().map_err(|error| error.to_string())?,
-                });
-            }
-        }
-        Ok(&mut cached.as_mut().expect("just filled").loaded)
+        self.store
+            .identity_segment_maps()
+            .with_segment_map(root, label, f)
     }
 
     fn label_layer(&self, root: &Path, name: &str) -> Result<LabelLayer, String> {
@@ -746,7 +677,7 @@ impl SegmentMapFeatures<'_> {
         let (store, storage) = self.writable_segment_map(root, &label)?;
         let slot = self.store.labels.segment_maps.slot(root, &label.name)?;
         let mut cached = slot.lock().map_err(|_| "segment map lock was poisoned")?;
-        let loaded = Self::current(&mut cached, &store)?;
+        let loaded = current(&mut cached, &store)?;
         let record = store
             .edit(
                 loaded,
