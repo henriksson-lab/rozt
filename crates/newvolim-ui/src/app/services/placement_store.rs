@@ -1,11 +1,28 @@
 //! Multi-image placement and instance-overlay service ownership.
-use crate::api::RigidPlacement;
-use crate::app::features::annotations::instance_overlays::{
-    InstanceOverlayKey, SourceOverlaySelection,
-};
+use crate::api::{ImageInstanceOverlays, RigidPlacement};
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct InstanceOverlayKey(pub Vec<ImageInstanceOverlays>);
+
+#[derive(Clone)]
+pub(in crate::app) struct SourceOverlaySelection {
+    pub labels: Vec<String>,
+    pub objects: Vec<String>,
+    pub opacity: f32,
+}
+
+impl Default for SourceOverlaySelection {
+    fn default() -> Self {
+        Self {
+            labels: Vec::new(),
+            objects: Vec::new(),
+            opacity: 0.5,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::app) enum PlacementCommand {

@@ -14,10 +14,8 @@ use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::feature_store::LayerId;
-use crate::app::services::http_client::{get_route, post_route};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 pub(in crate::app) fn typed_display_entity(
     summary: &LabelSummary,

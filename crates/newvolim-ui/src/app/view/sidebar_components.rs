@@ -28,7 +28,6 @@ use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
 use crate::workspace_route::{show_share_link, WorkspacePage};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_scene::qupath;
 use newvolim_scene::qupath::ObjectType;
 use wasm_bindgen::prelude::*;

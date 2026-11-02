@@ -1,15 +1,262 @@
 use super::Session;
-use crate::api::{ImageInstanceOverlays, ObjectOverlayRequest, SelectedLabel3dRequest};
-use crate::app::core::request_authority::RequestAuthority;
-use crate::app::features::annotations::instance_overlays::{
-    InstanceManifestKey, InstanceOverlayKey,
+use crate::api::{
+    FeatureManifest, ImageInstanceOverlays, ObjectOverlayRequest, SelectedLabel3dRequest,
 };
+use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
+use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::annotations::placement::effective_placement;
-use crate::app::services::http_client::{get_route_abortable, post_route_bytes};
+use crate::app::services::http_client::{
+    get_route_abortable, js_error, post_route_bytes_abortable,
+};
+use crate::app::services::placement_store::InstanceOverlayKey;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::sync::Arc;
-use wasm_bindgen::prelude::*;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InstanceManifestKey {
+    origin: String,
+    connection_generation: u64,
+    dataset: String,
+    instance_id: String,
+    source_revision: String,
+}
+
+pub(in crate::app) enum InstanceManifestCommand {
+    DisclosureChanged(bool),
+    Retire,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct InstanceManifestController {
+    session: Session,
+    instance_id: StoredValue<String>,
+    manifest: RwSignal<Option<FeatureManifest>>,
+    held_key: StoredValue<Option<InstanceManifestKey>>,
+    requested_key: StoredValue<Option<InstanceManifestKey>>,
+    requests: RequestAuthority<InstanceManifestKey>,
+}
+
+impl InstanceManifestController {
+    pub(in crate::app) fn new(session: Session, instance_id: String) -> Self {
+        Self {
+            session,
+            instance_id: StoredValue::new(instance_id),
+            manifest: RwSignal::new(None),
+            held_key: StoredValue::new(None),
+            requested_key: StoredValue::new(None),
+            requests: RequestAuthority::new(),
+        }
+    }
+
+    pub(in crate::app) fn manifest(self) -> RwSignal<Option<FeatureManifest>> {
+        self.manifest
+    }
+
+    pub(in crate::app) fn dispatch(self, command: InstanceManifestCommand) {
+        match command {
+            InstanceManifestCommand::DisclosureChanged(true) => self.synchronize(),
+            InstanceManifestCommand::DisclosureChanged(false) | InstanceManifestCommand::Retire => {
+                self.retire()
+            }
+        }
+    }
+
+    fn synchronize(self) {
+        let Some(source) = self
+            .session
+            .resources
+            .workspace()
+            .layers
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.instance_id == self.instance_id.get_value())
+        else {
+            self.retire();
+            self.held_key.set_value(None);
+            self.manifest.set(None);
+            return;
+        };
+        let key = InstanceManifestKey {
+            origin: self.session.origin.get_untracked(),
+            connection_generation: self.session.request_authority().connection_generation(),
+            dataset: source.dataset_id,
+            instance_id: source.instance_id,
+            source_revision: source.source_revision,
+        };
+        if self.held_key.get_value().as_ref() == Some(&key)
+            || self.requested_key.get_value().as_ref() == Some(&key)
+        {
+            return;
+        }
+        let target =
+            crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
+                &key.origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: key.dataset.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
+        let ticket = match self.requests.issue(key.clone()) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.session.fail(js_error(error));
+                return;
+            }
+        };
+        self.requested_key.set_value(Some(key.clone()));
+        spawn_local(async move {
+            let result = match target {
+                Ok(target) => get_route_abortable(&target, ticket.signal()).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts(&key, &ticket) {
+                return;
+            }
+            self.requests.finish(&ticket);
+            self.requested_key.set_value(None);
+            match result {
+                Ok(manifest) => {
+                    self.held_key.set_value(Some(key));
+                    self.manifest.set(Some(manifest));
+                }
+                Err(error) => self.session.fail(error.to_string()),
+            }
+        });
+    }
+
+    fn accepts(
+        self,
+        key: &InstanceManifestKey,
+        ticket: &RequestTicket<InstanceManifestKey>,
+    ) -> bool {
+        self.session
+            .accepts_connection(key.connection_generation, &key.origin)
+            && self.requests.accepts(ticket)
+    }
+
+    fn retire(self) {
+        self.requests.retire();
+        self.requested_key.set_value(None);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InstanceOverlayRenderKey {
+    workspace: WorkspaceRequestIdentity,
+    request_json: String,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct InstanceOverlayRenderController {
+    requests: RequestAuthority<InstanceOverlayRenderKey>,
+    requested_key: StoredValue<Option<InstanceOverlayRenderKey>, LocalStorage>,
+}
+
+impl InstanceOverlayRenderController {
+    pub(in crate::app) fn new() -> Self {
+        Self {
+            requests: RequestAuthority::new(),
+            requested_key: StoredValue::new_local(None),
+        }
+    }
+
+    pub(in crate::app) fn refresh(self, session: Session) {
+        let Some(identity) = session.workspace_requests.identity() else {
+            self.retire();
+            return;
+        };
+        let overlays = session.instance_overlay_requests();
+        if overlays.is_empty() {
+            self.retire();
+            session.resources.placement().apply(
+                crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared,
+            );
+            return;
+        }
+        let overlay_key = InstanceOverlayKey(overlays.clone());
+        if session
+            .resources
+            .placement()
+            .display_markers()
+            .get_untracked()
+            .is_some_and(|(held, _)| held == overlay_key)
+        {
+            self.retire();
+            return;
+        }
+        let request_json = match serde_json::to_string(&overlays) {
+            Ok(request) => request,
+            Err(error) => {
+                session.fail(format!("Could not identify source overlays: {error}"));
+                return;
+            }
+        };
+        let request_key = InstanceOverlayRenderKey {
+            workspace: identity.clone(),
+            request_json,
+        };
+        if self.requested_key.get_value().as_ref() == Some(&request_key) {
+            return;
+        }
+        let ticket = match self.requests.issue(request_key.clone()) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                session.fail(js_error(error));
+                return;
+            }
+        };
+        self.requested_key.set_value(Some(request_key.clone()));
+        session
+            .resources
+            .placement()
+            .apply(crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared);
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::DisplayInstanceOverlays,
+        >(
+            &identity.origin,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: identity.route_name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
+        spawn_local(async move {
+            let result = match target {
+                Ok(target) => post_route_bytes_abortable(&target, &overlays, ticket.signal()).await,
+                Err(error) => Err(error.into()),
+            }
+            .and_then(|bytes| {
+                newvolim_residency::points::MarkerSet::decode(&bytes).map_err(Into::into)
+            });
+            if !self.requests.accepts(&ticket)
+                || !session.workspace_requests.accepts_metadata(&identity)
+                || session.instance_overlay_key() != overlay_key
+            {
+                return;
+            }
+            self.requests.finish(&ticket);
+            self.requested_key.set_value(None);
+            match result {
+                Ok(markers) => {
+                    session.resources.placement().apply(
+                        crate::app::services::placement_store::PlacementCommand::DisplayMarkersLoaded {
+                            key: overlay_key,
+                            markers: Arc::new(markers),
+                        },
+                    );
+                    session.request_volume();
+                }
+                Err(error) => session.fail(error.to_string()),
+            }
+        });
+    }
+
+    pub(in crate::app) fn retire(self) {
+        self.requests.retire();
+        self.requested_key.set_value(None);
+    }
+}
+
 impl Session {
     pub(in crate::app) fn instance_overlay_requests(self) -> Vec<ImageInstanceOverlays> {
         let states = self.resources.placement().overlay_states().get_untracked();
@@ -89,62 +336,7 @@ impl Session {
         InstanceOverlayKey(self.instance_overlay_requests())
     }
     pub(in crate::app) fn refresh_instance_overlays(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let requests = self.instance_overlay_requests();
-        if requests.is_empty() {
-            self.resources.placement().apply(
-                crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared,
-            );
-            return;
-        }
-        let key = InstanceOverlayKey(requests.clone());
-        if self
-            .resources
-            .placement()
-            .display_markers()
-            .get_untracked()
-            .is_some_and(|(held, _)| held == key)
-        {
-            return;
-        }
-        self.resources
-            .placement()
-            .apply(crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared);
-        let target = crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::DisplayInstanceOverlays,
-        >(
-            &self.origin.get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: identity.route_name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
-        spawn_local(async move {
-            let result = match target {
-                Ok(target) => post_route_bytes(&target, &requests).await,
-                Err(error) => Err(error.into()),
-            }
-            .and_then(|b| newvolim_residency::points::MarkerSet::decode(&b).map_err(Into::into));
-            if !self.workspace_requests.accepts_metadata(&identity)
-                || self.instance_overlay_key() != key
-            {
-                return;
-            }
-            match result {
-                Ok(markers) => {
-                    self.resources.placement().apply(
-                        crate::app::services::placement_store::PlacementCommand::DisplayMarkersLoaded {
-                            key,
-                            markers: Arc::new(markers),
-                        },
-                    );
-                    self.request_volume();
-                }
-                Err(e) => self.fail(e.to_string()),
-            }
-        });
+        self.instance_overlay_render.refresh(self);
     }
     pub(in crate::app) fn set_instance_overlay(
         self,

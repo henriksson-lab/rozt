@@ -244,6 +244,8 @@ impl Session {
         let render_lifecycle =
             super::render_lifecycle::RenderLifecycleController::new(dataset, resources);
         let annotations = super::annotation_controller::AnnotationController::new(resources);
+        let instance_overlay_render =
+            super::instance_overlays::InstanceOverlayRenderController::new();
         let proofread = super::proofread_controller::ProofreadController::new(resources);
         let plate = PlateDomainStore::new();
         let status = RwSignal::new("Not connected".into());
@@ -276,6 +278,7 @@ impl Session {
             gates,
             render_lifecycle,
             annotations,
+            instance_overlay_render,
             proofread,
             shell,
             job_store: JobStore::new(),

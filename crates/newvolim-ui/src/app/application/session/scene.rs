@@ -7,10 +7,11 @@ use crate::api::{
     WorkspaceView, VIEWER_SNAPSHOT_VERSION,
 };
 use crate::app::core::{camera::Camera, workspace_request::WorkspaceRequestIdentity};
-use crate::app::features::annotations::{instance_overlays, placement::effective_placement};
+use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::http_client::{get_route, post_route};
 use crate::app::services::measurement_store::{decode_gate, encode_gate};
+use crate::app::services::placement_store::SourceOverlaySelection;
 use crate::app::services::presentation_store::{encode_pane_preset, PresentationCommand};
 use crate::dataset_workspace::DatasetCommand;
 use crate::label_presentation::Label3dMode;
@@ -852,7 +853,7 @@ impl Session {
                     .map(|o| {
                         (
                             o.instance_id.clone(),
-                            instance_overlays::SourceOverlaySelection {
+                            SourceOverlaySelection {
                                 labels: o.labels.iter().map(|l| l.name.clone()).collect(),
                                 objects: o.objects.iter().map(|l| l.name.clone()).collect(),
                                 opacity: o

@@ -24,6 +24,11 @@ use palace_frame::CameraControls;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::{
+    dataset_identity, features::store::FeatureStore, render::model::PreparedScientificScene,
+    scientific_session_registry,
+};
+
 pub struct MovieJobContext<'a> {
     pub job_id: &'a str,
     pub job_dir: &'a Path,
@@ -50,8 +55,8 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
         .find(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
         .and_then(|layer| layer.source_dataset.as_deref())
         .ok_or("movie primary image has no configured dataset identity")?;
-    let current_revision =
-        crate::published_scientific_revision(primary_dataset, context.input_root)?;
+    let sessions = scientific_session_registry::get_or_default();
+    let current_revision = sessions.revision_for(primary_dataset, context.input_root)?;
     if current_revision != project.dataset_revision {
         return Err("dataset metadata revision changed after this movie was captured".into());
     }
@@ -76,7 +81,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
             .source_dataset
             .as_deref()
             .ok_or("movie image layer has no configured dataset identity")?;
-        if crate::published_scientific_revision(dataset, root)? != expected {
+        if sessions.revision_for(dataset, root)? != expected {
             return Err(format!(
                 "movie image layer {:?} changed after capture",
                 layer.source_dataset
@@ -95,7 +100,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
         .source_dataset
         .as_deref()
         .ok_or("movie primary image has no configured dataset identity")?;
-    let mut session = crate::published_scientific_session(primary_id, context.input_root)?;
+    let mut session = sessions.session_for(primary_id, context.input_root)?;
     let summary = session.summary();
     for (layer, root) in captured_images
         .iter()
@@ -110,8 +115,10 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
             .source_revision
             .as_deref()
             .ok_or("movie image layer has no frozen dataset revision")?;
-        let (stable_dataset_id, publication, current_revision) =
-            crate::published_scientific_source_identity(dataset_id, root)?;
+        let stable_dataset_id = dataset_identity::stable_dataset_id(root)?
+            .as_str()
+            .to_owned();
+        let (publication, current_revision) = sessions.source_authority(dataset_id, root)?;
         if current_revision != source_revision {
             return Err(format!(
                 "movie source revision changed for {dataset_id}: {current_revision}"
@@ -168,7 +175,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
             let scene = project
                 .evaluate_output_frame(frame_index, &payload.settings)
                 .map_err(|error| error.to_string())?;
-            let prepared = crate::prepare_frozen_scientific_scene(
+            let prepared = prepare_frozen_scientific_scene(
                 session,
                 &scene,
                 context.annotations,
@@ -347,6 +354,53 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
     )
     .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Frozen jobs already carry the exact annotation layers captured at submission. They still use
+/// the same prepared-scene boundary as interactive and thumbnail rendering; only the annotation
+/// provider differs from the live store.
+fn prepare_frozen_scientific_scene(
+    mut session: LocalSession,
+    scene: &newvolim_protocol::SceneSnapshot,
+    annotations: &[crate::annotation_store::AnnotationLayer],
+    features: &FeatureStore,
+    feature_root: &Path,
+) -> Result<PreparedScientificScene, String> {
+    apply_scene(&mut session, scene)?;
+    let visible = annotations
+        .iter()
+        .filter(|layer| {
+            scene
+                .layers
+                .iter()
+                .find(|state| {
+                    state.stable_key == format!("annotation:{}", layer.id)
+                        || state.stable_key == format!("annotation:primary:{}", layer.id)
+                })
+                .map_or(layer.visible, |state| state.visible)
+        })
+        .flat_map(|layer| layer.annotations.iter().cloned())
+        .collect::<Vec<_>>();
+    session
+        .set_qupath_annotations(&visible)
+        .map_err(|error| error.to_string())?;
+    let spacing = session
+        .portable_level_spacings()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .ok_or("prepared export needs level-zero spacing")?
+        .map(f64::from);
+    let markers = features.object_markers(
+        feature_root,
+        &scene.object_overlays,
+        spacing,
+        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+    )?;
+    Ok(PreparedScientificScene {
+        session: Some(session),
+        markers,
+    })
 }
 
 struct Encoder {

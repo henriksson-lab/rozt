@@ -15,3 +15,16 @@ pub(crate) fn install(store: SessionStore) -> Result<(), &'static str> {
 pub(crate) fn get_or_default() -> &'static SessionStore {
     SCIENTIFIC_SESSIONS.get_or_init(SessionStore::default)
 }
+
+#[cfg(test)]
+mod ownership_tests {
+    #[test]
+    fn movie_execution_depends_on_session_authority_not_server_adapters() {
+        let movie = include_str!("movie_job.rs");
+        let services = include_str!("server_services.rs");
+        assert!(movie.contains("scientific_session_registry::get_or_default()"));
+        assert!(!movie.contains("server_services"));
+        assert!(!movie.contains("crate::published_scientific_"));
+        assert!(!services.contains("movie_job"));
+    }
+}

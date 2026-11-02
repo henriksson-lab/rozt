@@ -13,7 +13,6 @@ use crate::app::features::analysis::model::{
     EmbeddingProjector, ImageViewState, PlanePaneController,
 };
 use crate::app::services::analysis_store::AnalysisImageRequestKey;
-use crate::app::services::http_client::get_route_abortable;
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::raw_plane_pipeline::{RawLabelLayer, RawPlaneState};
@@ -22,7 +21,6 @@ use crate::app::view::metadata_components::metadata_property_text;
 use crate::app::view::raw_plane_components::RawPlaneSurface;
 use crate::app::view::workspace_components::format_gate_axis_value;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
 

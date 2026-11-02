@@ -1,11 +1,9 @@
 //! Shared server service adapters and route registration helpers.
 use super::{
-    annotation_store, dataset_identity, delete, get, movie_job, patch, post, put, AuthStore, Body,
-    FeatureStore, Handler, HashMap, LocalSession, Path, PreparedScientificScene, Request, Response,
-    Router, State, StatusCode,
+    delete, get, patch, post, put, AuthStore, Body, Handler, HashMap, Request, Response, Router,
+    State, StatusCode,
 };
 use crate::render::context::{current_view_scope, REQUEST_VIEW_SCOPE};
-use crate::scientific_session_registry;
 use axum::{middleware, response::IntoResponse};
 
 /// The only method/path registration primitive. It is intentionally not a `Router` extension:
@@ -27,27 +25,6 @@ where
         HttpMethod::Delete => delete(handler),
     };
     router.route(R::PATH, method)
-}
-
-pub(super) fn published_scientific_session(
-    dataset: &str,
-    root: &Path,
-) -> Result<LocalSession, String> {
-    scientific_session_registry::get_or_default().session_for(dataset, root)
-}
-
-pub(crate) fn published_scientific_revision(dataset: &str, root: &Path) -> Result<String, String> {
-    scientific_session_registry::get_or_default().revision_for(dataset, root)
-}
-
-pub(crate) fn published_scientific_source_identity(
-    dataset: &str,
-    root: &Path,
-) -> Result<(String, newvolim_protocol::PinnedDatasetVersion, String), String> {
-    let store = scientific_session_registry::get_or_default();
-    let stable = dataset_identity::stable_dataset_id(root)?;
-    let (publication, revision) = store.source_authority(dataset, root)?;
-    Ok((stable.as_str().to_owned(), publication, revision))
 }
 
 pub(super) fn scoped_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
@@ -108,51 +85,4 @@ pub(super) async fn isolate_view_recipe(
         None => None,
     };
     REQUEST_VIEW_SCOPE.scope(scope, next.run(request)).await
-}
-
-/// Frozen jobs already carry the exact annotation layers captured at submission. They still use
-/// the same prepared-scene boundary as interactive and thumbnail rendering; only the annotation
-/// provider differs from the live store.
-pub(crate) fn prepare_frozen_scientific_scene(
-    mut session: LocalSession,
-    scene: &newvolim_protocol::SceneSnapshot,
-    annotations: &[annotation_store::AnnotationLayer],
-    features: &FeatureStore,
-    feature_root: &Path,
-) -> Result<PreparedScientificScene, String> {
-    movie_job::apply_scene(&mut session, scene)?;
-    let visible = annotations
-        .iter()
-        .filter(|layer| {
-            scene
-                .layers
-                .iter()
-                .find(|state| {
-                    state.stable_key == format!("annotation:{}", layer.id)
-                        || state.stable_key == format!("annotation:primary:{}", layer.id)
-                })
-                .map_or(layer.visible, |state| state.visible)
-        })
-        .flat_map(|layer| layer.annotations.iter().cloned())
-        .collect::<Vec<_>>();
-    session
-        .set_qupath_annotations(&visible)
-        .map_err(|error| error.to_string())?;
-    let spacing = session
-        .portable_level_spacings()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .next()
-        .ok_or("prepared export needs level-zero spacing")?
-        .map(f64::from);
-    let markers = features.object_markers(
-        feature_root,
-        &scene.object_overlays,
-        spacing,
-        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
-    )?;
-    Ok(PreparedScientificScene {
-        session: Some(session),
-        markers,
-    })
 }

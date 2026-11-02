@@ -10,7 +10,7 @@ mod capabilities;
 pub(in crate::app) mod catalog_controller;
 mod gating;
 mod instance_annotations;
-mod instance_overlays;
+pub(in crate::app) mod instance_overlays;
 mod jobs;
 mod labels;
 mod layer_loader;
@@ -129,6 +129,7 @@ pub(in crate::app) struct Session {
     pub(in crate::app) gates: gating::GateController,
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
+    instance_overlay_render: instance_overlays::InstanceOverlayRenderController,
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
     pub(in crate::app) shell: shell_effects::SessionShellEffects,
     pub(in crate::app) job_store: JobStore,

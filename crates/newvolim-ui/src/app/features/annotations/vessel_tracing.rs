@@ -5,11 +5,9 @@ use crate::api::OrthogonalPlane as Plane;
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::services::feature_store::FeatureDomainCommand;
-use crate::app::services::http_client::post_route;
 use crate::app::view::ribbon::RibbonGroup;
 use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
 use newvolim_scene::qupath::Annotation;
 #[component]

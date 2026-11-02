@@ -494,6 +494,26 @@ where
     send_bytes::<R>("POST", request, url).await
 }
 
+pub(in crate::app) async fn post_route_bytes_abortable<R>(
+    target: &crate::api::core::RouteTarget<R>,
+    body: &R::Body,
+    signal: &web_sys::AbortSignal,
+) -> Result<Vec<u8>, RouteClientError<R::Error>>
+where
+    R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>
+        + newvolim_api_contracts::PostRouteContract,
+    R::Query: serde::Serialize,
+    R::Body: serde::Serialize,
+    R::Error: serde::de::DeserializeOwned,
+{
+    let url = target.as_str();
+    let request = mutation_request(gloo_net::http::Request::post(url))
+        .abort_signal(Some(signal))
+        .json(body)
+        .map_err(|error| transport_error("POST", url, error))?;
+    send_bytes::<R>("POST", request, url).await
+}
+
 pub(in crate::app) async fn post_route_abortable<R>(
     target: &crate::api::core::RouteTarget<R>,
     body: &R::Body,

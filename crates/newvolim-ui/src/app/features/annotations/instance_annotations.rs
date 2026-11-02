@@ -6,10 +6,8 @@ use crate::api::{LandmarkPosition, LayerChannelSummary};
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::services::annotation_store::AnnotationCommand;
-use crate::app::services::http_client::get_route;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_scene::qupath::{Annotation, Geometry};
 use std::collections::HashMap;
 pub(in crate::app) type AnnotationDatasetSource =
