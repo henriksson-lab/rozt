@@ -140,7 +140,13 @@ check_type \
     crates/newvolim-ui/src/app/application/session/mod.rs \
     '(.file | startswith("crates/newvolim-ui/src/app/application/session/"))' || status=1
 check_type \
-    "$ui_report" SessionCapabilities \
+    "$ui_report" AnalysisActions \
+    crates/newvolim-ui/src/app/application/session/capabilities.rs \
+    '(.file == "crates/newvolim-ui/src/app/application/session/capabilities.rs" or
+      (.file | startswith("crates/newvolim-ui/src/app/application/session/capabilities/")))' \
+    || status=1
+check_type \
+    "$ui_report" PlateActions \
     crates/newvolim-ui/src/app/application/session/capabilities.rs \
     '(.file == "crates/newvolim-ui/src/app/application/session/capabilities.rs" or
       (.file | startswith("crates/newvolim-ui/src/app/application/session/capabilities/")))' \
