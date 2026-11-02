@@ -1,9 +1,12 @@
-use super::super::{
-    palace_scene_slice_rgba, plan_orthogonal_views_within_budget, portable_orthogonal_view_plane,
-    portable_scalar_type, portable_scalar_value, render_orthogonal_view_plane, LayerRenderLimits,
-    LineProfile, LocalLayerRenderRequest, LocalSession, OrthogonalPlane, PortableOrthogonalSlices,
-    PortableOrthogonalViewSlices, PortableXyCrop, ProfileChannel, ProfileSample,
+use super::model::{PortableOrthogonalSlices, PortableOrthogonalViewSlices, PortableXyCrop};
+use super::plan::{
+    plan_orthogonal_views_within_budget, portable_orthogonal_view_plane,
+    render_orthogonal_view_plane,
 };
+use super::projection::{palace_scene_slice_rgba, portable_scalar_value};
+use crate::session::{portable_scalar_type, LocalLayerRenderRequest, LocalSession};
+use newvolim_protocol::{LineProfile, OrthogonalPlane, ProfileChannel, ProfileSample};
+use newvolim_render::LayerRenderLimits;
 
 pub fn portable_orthogonal_slices(
     session: &LocalSession,

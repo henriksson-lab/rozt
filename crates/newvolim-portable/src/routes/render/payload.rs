@@ -1,13 +1,23 @@
-use super::super::{
-    demand_driven_scene_camera_draw_with_rays, depth_aware_annotation_pick, desktop_frame_size,
-    layer_world_box, native_portable_scene_camera_draw_for_session,
-    palace_annotated_scene_on_adapter, palace_annotation_primitives,
-    palace_annotation_primitives_for_route, palace_scalar_encoding, portable_opacity_reference,
-    portable_world_camera, render_palace_portable_camera_draw, scene_to_source_rows,
-    session_marker_camera, source_layer_world_box, Annotation, AnnotationPickPayload,
-    CameraControls, ExecutedRenderReceipt, FramePayload, FrameSize, LocalSession,
+use super::demand_runtime::execute::demand_driven_scene_camera_draw_with_rays;
+use super::geometry::{layer_world_box, scene_to_source_rows, source_layer_world_box};
+use super::model::{
+    desktop_frame_size, AnnotationPickPayload, ExecutedRenderReceipt, FramePayload,
     NativePortableDrawRequest, RouteBackendFailure, RouteFrame, RouteRenderer,
 };
+use super::overlays::{
+    depth_aware_annotation_pick, palace_annotation_primitives,
+    palace_annotation_primitives_for_route, session_marker_camera,
+};
+use super::palace::palace_annotated_scene_on_adapter;
+use super::projection::{
+    native_portable_scene_camera_draw_for_session, palace_scalar_encoding,
+    render_palace_portable_camera_draw,
+};
+use super::rays::portable_world_camera;
+use super::transfer::portable_opacity_reference;
+use crate::session::LocalSession;
+use newvolim_scene::Annotation;
+use palace_frame::{CameraControls, FrameSize};
 
 type DirectRouteExecutor = fn(
     &LocalSession,

@@ -1,7 +1,7 @@
-use super::super::{
-    orthogonal_decode_message, portable_linear_premultiplied_to_srgb8, LayerRenderLimits,
-    LocalLayerRenderRequest, LocalSession, MAX_ORTHOGONAL_VIEW_DECODE_BYTES,
-};
+use super::projection::portable_linear_premultiplied_to_srgb8;
+use crate::render_budget::{orthogonal_decode_message, MAX_ORTHOGONAL_VIEW_DECODE_BYTES};
+use crate::session::{LocalLayerRenderRequest, LocalSession};
+use newvolim_render::LayerRenderLimits;
 
 pub(in crate::routes) fn portable_orthogonal_view_plane(
     session: &LocalSession,

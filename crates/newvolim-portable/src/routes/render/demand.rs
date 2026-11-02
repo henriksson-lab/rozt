@@ -1,11 +1,18 @@
-use super::super::{
-    coarsen_levels, demand_scene_level_counts, demand_scene_levels_fitting, demand_world_ray,
-    desktop_frame_size, fixed_reference_geometry, full_level_scene_inputs, hidden_scene_plan,
-    layer_world_box, palace_scalar_encoding, portable_scalar_type, prepare_demand_scene_inner,
-    scene_to_source_rows, source_layer_world_box, Axis3, CameraControls, ChannelState,
-    ChannelWindow, FrameSize, LayerRenderLimits, LocalSession, NativePortableDrawRequest,
-    PlaneFrame, Xyz, DEMAND_EXCEEDS_PAGE_BOUND,
+use super::demand_runtime::execute::{
+    coarsen_levels, demand_scene_level_counts, demand_scene_levels_fitting,
+    full_level_scene_inputs, DEMAND_EXCEEDS_PAGE_BOUND,
 };
+use super::demand_runtime::prepare::prepare_demand_scene_inner;
+use super::geometry::{scene_to_source_rows, source_layer_world_box};
+use super::model::{desktop_frame_size, NativePortableDrawRequest};
+use super::overlays::hidden_scene_plan;
+use super::projection::palace_scalar_encoding;
+use super::rays::fixed_reference_geometry;
+use crate::session::{portable_scalar_type, LocalSession};
+use newvolim_protocol::{Axis3, PlaneFrame, Xyz};
+use newvolim_render::LayerRenderLimits;
+use newvolim_scene::{ChannelState, ChannelWindow};
+use palace_frame::CameraControls;
 
 /// [`full_level_scene_inputs`] at the camera's levels, stepped coarser until every layer's whole
 /// level fits the four static pages — the same retry the demand route makes — returning the
@@ -502,139 +509,4 @@ pub fn layer_chunk_native_plane(
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok((scalar, planes))
-}
-
-/// One pyramid level per visible image layer, in plan order, chosen from the camera.
-pub fn demand_scene_levels(
-    session: &LocalSession,
-    size: FrameSize,
-    controls: CameraControls,
-) -> Result<Vec<u32>, String> {
-    let requests = session
-        .local_layer_render_requests(LayerRenderLimits::new(4, 4))
-        .map_err(|error| error.to_string())?;
-    let reference = requests
-        .first()
-        .ok_or_else(|| "demand-driven level selection needs at least one image layer".to_owned())?
-        .layer
-        .layer_id;
-    requests
-        .iter()
-        .map(|request| {
-            let level = demand_scene_layer_level(
-                session,
-                request.layer.layer_id,
-                reference,
-                size,
-                controls,
-            )?;
-            // Never sample a level whose chunks exceed a GPU page: no 3D route can place them.
-            // A store whose fine levels have huge shards but whose added coarse levels do not
-            // (an in-place pyramid build) then renders zoomed-in from its finest usable level.
-            let finest = session
-                .layer_storage_budget(request.layer.layer_id)
-                .ok()
-                .and_then(|budget| budget.finest_3d_level)
-                .unwrap_or(0);
-            Ok(level.max(finest))
-        })
-        .collect()
-}
-
-/// The first image layer's level: the scene's reference, and what the single-layer callers and
-/// tests mean by "the level".
-pub fn demand_scene_level(
-    session: &LocalSession,
-    size: FrameSize,
-    controls: CameraControls,
-) -> Result<u32, String> {
-    demand_scene_levels(session, size, controls)?
-        .first()
-        .copied()
-        .ok_or_else(|| "demand-driven level selection needs at least one image layer".to_owned())
-}
-
-/// Choose the pyramid level one layer should sample under the scene's camera.
-///
-/// The camera is fitted to the reference layer's geometry — it is the scene's camera — and the
-/// footprint is measured between two horizontally neighbouring centre-row pixel rays where the
-/// centre ray enters *this* layer's box. Two traps are recorded on the helpers used: a footprint
-/// measured at the eye is zero, and two rays clipped independently do not share a
-/// parameterization, so the rays are unclipped and only the centre ray's entry is taken.
-pub fn demand_scene_layer_level(
-    session: &LocalSession,
-    layer_id: newvolim_scene::LayerId,
-    reference_layer_id: newvolim_scene::LayerId,
-    size: FrameSize,
-    controls: CameraControls,
-) -> Result<u32, String> {
-    let spacings = session
-        .portable_layer_level_spacings(layer_id)
-        .map_err(|error| error.to_string())?;
-    if spacings.len() == 1 {
-        return Ok(0);
-    }
-    let requests = session
-        .local_layer_render_requests_at_level(LayerRenderLimits::new(4, 4), 0)
-        .map_err(|error| error.to_string())?;
-    let geometry = |id: newvolim_scene::LayerId| -> Result<([u32; 3], newvolim_scene::LayerTransform), String> {
-        let request = requests
-            .iter()
-            .find(|request| request.layer.layer_id == id)
-            .ok_or_else(|| format!("layer {} is not in the render plan", id.0))?;
-        let source = &request.source;
-        let dimensions_zyx = [
-            source.spatial_shape(2) as u32,
-            source.spatial_shape(1) as u32,
-            source.spatial_shape(0) as u32,
-        ];
-        let transform = session
-            .portable_layer_level_transform(id, 0)
-            .map_err(|error| error.to_string())?;
-        Ok((dimensions_zyx, transform))
-    };
-    let (reference_dimensions_zyx, reference_transform) = geometry(reference_layer_id)?;
-    let (dimensions_zyx, transform) = geometry(layer_id)?;
-    let reference_spacing_zyx = [
-        reference_transform.scale[2].abs() as f32,
-        reference_transform.scale[1].abs() as f32,
-        reference_transform.scale[0].abs() as f32,
-    ];
-    let centre = [size.width / 2, size.height / 2];
-    if centre[0] + 1 >= size.width {
-        return Ok(0);
-    }
-    // The physical box is level-invariant, so level zero's box is the box.
-    let (minimum, maximum) = layer_world_box(
-        transform,
-        [0; 3],
-        std::array::from_fn(|axis| dimensions_zyx[2 - axis]),
-    );
-    let ray = |x: u32| {
-        demand_world_ray(
-            reference_dimensions_zyx,
-            reference_spacing_zyx,
-            reference_transform,
-            size,
-            controls,
-            [x, centre[1]],
-        )
-    };
-    let first = ray(centre[0])?;
-    let second = ray(centre[0] + 1)?;
-    let Some(entry) = first
-        .clipped_to_aabb(minimum, maximum)
-        .map(|clipped| clipped.near())
-        .filter(|near| near.is_finite() && *near > 0.0)
-    else {
-        // The centre ray misses this layer, so there is nothing to size a level against.
-        return Ok(0);
-    };
-    let footprint = palace_core::gpu::portable_pixel_footprint(first, second, entry)
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| "demand-driven pixel footprint is not measurable".to_owned())?;
-    let direction = first.direction();
-    let selected = palace_core::gpu::select_portable_level(&spacings, &[direction], footprint, 1.0)
-        .ok_or_else(|| "demand-driven level selection rejected its input".to_owned())?;
-    u32::try_from(selected).map_err(|_| "selected level does not fit the wire contract".to_owned())
 }

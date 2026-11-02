@@ -1,10 +1,17 @@
-use super::super::{
-    annotation_overlay, camera_ray_for_local_zarr, desktop_frame_size, layer_world_box,
-    pick_annotation_overlays, project_annotation_overlays, Annotation, AnnotationPickPayload,
-    AnnotationPlacement, CameraControls, FittedAnnotationProjector, FrameSize, HashMap,
-    LocalSession, NativePortableDrawRequest, Path, PhysicalExtent, ANNOTATION_PICK_STYLE,
-    LANDMARK_MIN_SCREEN_RADIUS,
+use super::geometry::layer_world_box;
+use super::model::{
+    desktop_frame_size, AnnotationPickPayload, AnnotationPlacement, NativePortableDrawRequest,
+    ANNOTATION_PICK_STYLE, LANDMARK_MIN_SCREEN_RADIUS,
 };
+use super::projector::FittedAnnotationProjector;
+use super::rays::fitted_session_basis;
+use crate::session::LocalSession;
+use newvolim_render::{
+    annotation_overlay, pick_annotation_overlays, project_annotation_overlays, PhysicalExtent,
+};
+use newvolim_scene::Annotation;
+use palace_frame::{camera_ray_for_local_zarr, CameraControls, FrameSize};
+use std::{collections::HashMap, path::Path};
 
 pub fn project_session_annotation_words(
     session: &LocalSession,
@@ -130,36 +137,6 @@ fn annotation_opacities(session: &LocalSession) -> HashMap<u32, f32> {
         }
     }
     opacities
-}
-
-/// The fitted camera for the session's level-zero geometry and the level-zero XYZ spacing it
-/// was fitted with. It depends on dataset metadata only — not on which layers are visible — so
-/// overlays keep their placement when the image is hidden.
-pub(in crate::routes) fn fitted_session_basis(
-    session: &LocalSession,
-    controls: CameraControls,
-) -> Result<(palace_frame::CameraRayBasis, [f32; 3]), String> {
-    let shape = session
-        .summary()
-        .voxel_shape_xyz
-        .ok_or("annotation projection needs level-zero XYZ shape")?;
-    let dimensions_zyx = [shape[2], shape[1], shape[0]]
-        .map(|value| u32::try_from(value).map_err(|_| "annotation volume dimension exceeds u32"))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-    let spacing = session
-        .portable_level_spacings()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .next()
-        .ok_or("annotation projection needs level-zero spacing")?;
-    let basis = palace_frame::camera_ray_basis_for_geometry(
-        [dimensions_zyx[0], dimensions_zyx[1], dimensions_zyx[2]],
-        [spacing[2], spacing[1], spacing[0]],
-        controls,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok((basis, spacing))
 }
 
 /// The camera that 3D detection markers are projected with: the same level-zero fit as
@@ -446,4 +423,78 @@ pub fn annotation_placements(session: &LocalSession) -> Vec<AnnotationPlacement>
             voxel_points: session.annotation_voxel_points(annotation).ok(),
         })
         .collect()
+}
+#[cfg(test)]
+mod embedded_graph_tests {
+    use super::embedded_graph_ribbons;
+    use super::*;
+    use newvolim_render::{
+        PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind as Kind,
+        ProjectedAnnotationVertex as Vertex,
+    };
+    #[test]
+    fn graph_ribbons_enter_the_surface_lane_at_real_depth() {
+        let point = |x, y, d| Vertex {
+            pixel: [x, y],
+            ray_distance: d,
+        };
+        let record = PortableAnnotationPrimitive {
+            kind: Kind::Segment,
+            annotation_id: 12,
+            color_srgb: [51, 230, 255],
+            radius: 1.0,
+            vertices: [
+                point(10., 20., 30.),
+                point(50., 20., 70.),
+                point(0., 0., 0.),
+            ],
+        };
+        let triangles = embedded_graph_ribbons(&[record]);
+        assert_eq!(triangles.len(), 2);
+        for triangle in &triangles {
+            assert_eq!(triangle.kind, Kind::Triangle);
+            assert_eq!(triangle.annotation_id, 12 | (1 << 31));
+            assert_eq!(triangle.color_srgb, record.color_srgb);
+            for v in triangle.vertices {
+                assert_eq!(v.ray_distance, if v.pixel[0] == 10. { 30. } else { 70. });
+            }
+        }
+        let primitives = triangles
+            .iter()
+            .map(|r| {
+                palace_core::gpu::ProjectedAnnotationPrimitive::triangle(
+                    u64::from(r.annotation_id),
+                    r.color_srgb,
+                    r.vertices.map(|v| [v.pixel[0], v.pixel[1], v.ray_distance]),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let events =
+            palace_core::gpu::projected_triangle_surface_events(64, 64, &primitives).unwrap();
+        let crossing = events[20 * 64 + 20].expect("graph must enter the volume ray at its depth");
+        assert!((40.0..42.0).contains(&crossing.distance));
+        assert_eq!(crossing.color_srgb, record.color_srgb);
+    }
+    #[test]
+    fn isolated_graph_node_has_a_nonzero_area_at_its_real_depth() {
+        let v = Vertex {
+            pixel: [10., 20.],
+            ray_distance: 30.,
+        };
+        let record = PortableAnnotationPrimitive {
+            kind: Kind::Point,
+            annotation_id: 1,
+            color_srgb: [0, 255, 255],
+            radius: 1.5,
+            vertices: [v; 3],
+        };
+        let triangles = embedded_graph_ribbons(&[record]);
+        assert_eq!(triangles.len(), 2);
+        for triangle in triangles {
+            for v in triangle.vertices {
+                assert_eq!(v.ray_distance, 30.);
+            }
+        }
+    }
 }
