@@ -95,6 +95,7 @@ pub(in crate::app) fn BuildPyramidAction(dataset: String) -> impl IntoView {
     let available = move || {
         session
             .job_store
+            .domain()
             .definitions()
             .get()
             .iter()
@@ -104,7 +105,7 @@ pub(in crate::app) fn BuildPyramidAction(dataset: String) -> impl IntoView {
         <Show when=available>
             {move || {
                 let target = dataset.get_value();
-                let job = session.job_store.pyramid().get().filter(|job| job.dataset == target);
+                let job = session.job_store.presentation().pyramid().get().filter(|job| job.dataset == target);
                 let has_levels = session.resources.workspace().layers
                     .get()
                     .first()

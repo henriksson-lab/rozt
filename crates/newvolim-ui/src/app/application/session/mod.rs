@@ -724,7 +724,7 @@ impl Session {
         ) {
             return;
         }
-        self.job_store.track_pyramid(PyramidJobView {
+        self.job_store.presentation().track_pyramid(PyramidJobView {
             id: String::new(),
             dataset: dataset.clone(),
             state: JobLifecycleState::Accepted,

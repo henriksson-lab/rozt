@@ -32,7 +32,7 @@ use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(in crate::app) fn refresh_jobs(self) {
-        if !self.job_store.begin_refresh() {
+        if !self.job_store.requests().begin_refresh() {
             return;
         }
         let origin = self.origin.get_untracked();
@@ -82,9 +82,10 @@ impl Session {
                     let jobs = self
                         .job_store
                         .apply_projection(projection)
-                        .unwrap_or_else(|| self.job_store.jobs().get_untracked());
+                        .unwrap_or_else(|| self.job_store.domain().jobs().get_untracked());
                     let active_preview = self
                         .job_store
+                        .presentation()
                         .label_preview()
                         .get_untracked()
                         .map(|preview| preview.job_id);
@@ -93,6 +94,7 @@ impl Session {
                         .and_then(|id| jobs.iter().find(|job| &job.id == id).map(|job| job.state));
                     if self
                         .job_store
+                        .domain()
                         .pending_submission()
                         .get_untracked()
                         .is_some_and(|pending| {
@@ -103,11 +105,13 @@ impl Session {
                                     .all(|id| jobs.iter().any(|job| &job.id == id))
                         })
                     {
-                        self.job_store.clear_submission();
+                        self.job_store.domain().clear_submission();
                     }
                     self.track_pyramid_job(&jobs);
                     self.refresh_completed_in_place_job_outputs(&jobs);
-                    self.job_store.catalog_loaded(definitions, output_roots);
+                    self.job_store
+                        .domain()
+                        .catalog_loaded(definitions, output_roots);
                     self.resources
                         .segmentation()
                         .apply(crate::app::SegmentationCommand::ModelsLoaded(models));
@@ -135,7 +139,7 @@ impl Session {
                                     Err(error) => Err(error.into()),
                                 } {
                                     if self.accepts_connection(connection_generation, &origin) {
-                                        self.job_store.label_preview_opened(preview);
+                                        self.job_store.presentation().label_preview_opened(preview);
                                     } else {
                                         return;
                                     }
@@ -145,7 +149,7 @@ impl Session {
                                 .runtime()
                                 .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                         } else {
-                            self.job_store.clear_label_preview();
+                            self.job_store.presentation().clear_label_preview();
                         }
                     }
                     // A selected job has its own lightweight progress/detail poll. Re-selecting it
@@ -157,7 +161,7 @@ impl Session {
                 | (_, _, _, Err(message), _)
                 | (_, _, _, _, Err(message)) => self.fail(message.to_string()),
             }
-            self.job_store.finish_refresh();
+            self.job_store.requests().finish_refresh();
         });
     }
 
@@ -217,6 +221,7 @@ impl Session {
         };
         if self
             .job_store
+            .domain()
             .pending_submission()
             .get_untracked()
             .is_some_and(|pending| {
@@ -227,7 +232,7 @@ impl Session {
                         .all(|id| jobs.iter().any(|job| &job.id == id))
             })
         {
-            self.job_store.clear_submission();
+            self.job_store.domain().clear_submission();
         }
         self.track_pyramid_job(&jobs);
         self.refresh_completed_in_place_job_outputs(&jobs);
@@ -244,11 +249,11 @@ impl Session {
             if job.state != JobLifecycleState::Succeeded
                 || job.input_dataset.0 != active
                 || !matches!(job.output, JobOutputTarget::InInputDataset { .. })
-                || self.job_store.output_seen(&job.id)
+                || self.job_store.domain().output_seen(&job.id)
             {
                 continue;
             }
-            self.job_store.mark_output_seen(job.id.clone());
+            self.job_store.domain().mark_output_seen(job.id.clone());
             refresh = true;
         }
         if !refresh {
@@ -321,8 +326,8 @@ impl Session {
     }
 
     pub(in crate::app) fn open_jobs_socket(self) {
-        let generation = self.job_store.advance_socket_generation();
-        self.job_store.disconnect_socket();
+        let generation = self.job_store.requests().advance_socket_generation();
+        self.job_store.requests().disconnect_socket();
         let origin = self.origin.get_untracked();
         let connection_generation = self.request_authority().connection_generation();
         let url = jobs_socket_url(&origin);
@@ -352,7 +357,7 @@ impl Session {
         closures.push(on_open);
         let message_origin = origin.clone();
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-            if self.job_store.socket_generation() != generation
+            if self.job_store.requests().socket_generation() != generation
                 || !self.accepts_connection(connection_generation, &message_origin)
             {
                 return;
@@ -372,14 +377,14 @@ impl Session {
         ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         closures.push(on_message);
         let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if self.job_store.socket_generation() != generation {
+            if self.job_store.requests().socket_generation() != generation {
                 return;
             }
-            self.job_store.socket_closed();
+            self.job_store.requests().socket_closed();
             let origin = origin.clone();
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(1_500).await;
-                if self.job_store.socket_generation() == generation
+                if self.job_store.requests().socket_generation() == generation
                     && self.accepts_connection(connection_generation, &origin)
                     && self
                         .auth_session
@@ -393,7 +398,7 @@ impl Session {
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         closures.push(on_close);
         socket.borrow_mut()._closures = closures;
-        self.job_store.install_socket(socket);
+        self.job_store.requests().install_socket(socket);
     }
 
     /// Close the editor synchronously and put an acknowledgement in the job list before the
@@ -402,6 +407,7 @@ impl Session {
     pub(in crate::app) fn begin_job_submission(self, definition_id: &str, count: usize) -> bool {
         if self
             .job_store
+            .domain()
             .pending_submission()
             .get_untracked()
             .is_some()
@@ -410,6 +416,7 @@ impl Session {
         }
         let display_name = self
             .job_store
+            .domain()
             .definitions()
             .get_untracked()
             .into_iter()
@@ -417,17 +424,19 @@ impl Session {
             .map(|definition| definition.name)
             .unwrap_or_else(|| definition_id.to_owned());
         let form_kind = job_kind_for_definition(definition_id);
-        self.job_store.begin_submission(PendingJobSubmission {
-            display_name,
-            message: format!(
-                "Submitting {count} job{}…",
-                if count == 1 { "" } else { "s" }
-            ),
-            count,
-            expected_job_ids: Vec::new(),
-            form_kind,
-        });
-        self.job_store.close_form();
+        self.job_store
+            .domain()
+            .begin_submission(PendingJobSubmission {
+                display_name,
+                message: format!(
+                    "Submitting {count} job{}…",
+                    if count == 1 { "" } else { "s" }
+                ),
+                count,
+                expected_job_ids: Vec::new(),
+                form_kind,
+            });
+        self.job_store.presentation().close_form();
         self.job_store.clear_selection();
         self.clear_ui_error();
         true
@@ -436,13 +445,14 @@ impl Session {
     pub(in crate::app) fn job_submission_failed(self, message: String) {
         if let Some(form) = self
             .job_store
+            .domain()
             .pending_submission()
             .get_untracked()
             .and_then(|pending| pending.form_kind)
         {
-            self.job_store.select_form(form);
+            self.job_store.presentation().select_form(form);
         }
-        self.job_store.clear_submission();
+        self.job_store.domain().clear_submission();
         self.fail(message.to_string());
     }
 
@@ -458,6 +468,7 @@ impl Session {
     ) {
         let Some(definition) = self
             .job_store
+            .domain()
             .definitions()
             .get_untracked()
             .into_iter()
@@ -515,7 +526,7 @@ impl Session {
             }
             match result {
                 Ok(batch) => {
-                    self.job_store.accept_submission(
+                    self.job_store.domain().accept_submission(
                         batch.jobs.iter().map(|job| job.job_id.0.clone()).collect(),
                         format!(
                             "Accepted {} job{}; loading status…",
@@ -533,7 +544,7 @@ impl Session {
     /// Follow the viewer's pyramid job through a fresh job list: progress while it runs, and on
     /// success reopen the dataset (the server has already dropped its cached session).
     pub(in crate::app) fn track_pyramid_job(self, jobs: &[JobSummary]) {
-        let Some(tracked) = self.job_store.pyramid().get_untracked() else {
+        let Some(tracked) = self.job_store.presentation().pyramid().get_untracked() else {
             return;
         };
         let Some(job) = jobs.iter().find(|job| {
@@ -553,7 +564,7 @@ impl Session {
             tracked
         };
         if job.state == JobLifecycleState::Succeeded {
-            self.job_store.clear_pyramid();
+            self.job_store.presentation().clear_pyramid();
             self.notice
                 .set(Some(format!("Pyramid built: {}", job.progress.message)));
             if self.dataset.get_untracked().as_deref() == Some(tracked.dataset.as_str()) {
@@ -561,7 +572,7 @@ impl Session {
             }
             return;
         }
-        self.job_store.track_pyramid(PyramidJobView {
+        self.job_store.presentation().track_pyramid(PyramidJobView {
             state: job.state,
             percent: (job.progress.total > 0)
                 .then(|| job.progress.completed as f64 / job.progress.total as f64),
@@ -638,6 +649,7 @@ impl Session {
         }
         let Some(definition) = self
             .job_store
+            .domain()
             .definitions()
             .get_untracked()
             .into_iter()
@@ -700,7 +712,7 @@ impl Session {
             }
             match result {
                 Ok(batch) => {
-                    self.job_store.accept_submission(
+                    self.job_store.domain().accept_submission(
                         batch.jobs.iter().map(|job| job.job_id.0.clone()).collect(),
                         "Accepted job; loading status…".into(),
                     );
@@ -715,7 +727,7 @@ impl Session {
     pub(in crate::app) fn select_job(self, id: String) {
         update_workspace_url(WorkspacePage::Jobs, None, Some(&id));
         close_job_diagnostic_sections();
-        let generation = self.job_store.begin_selected_request(id.clone());
+        let generation = self.job_store.requests().begin_selected_request(id.clone());
         self.job_store.clear_selected_detail();
         let origin = self.origin.get_untracked();
         let detail_id = id.clone();
@@ -735,12 +747,14 @@ impl Session {
                 Ok(mut detail)
                     if self
                         .job_store
+                        .requests()
                         .selected_request_matches(generation, &detail_id) =>
                 {
                     // The projection can advance while static detail is in flight. Never let its
                     // embedded snapshot roll lifecycle/progress/capabilities back.
                     if let Some(summary) = self
                         .job_store
+                        .domain()
                         .jobs()
                         .get_untracked()
                         .into_iter()
@@ -748,12 +762,13 @@ impl Session {
                     {
                         detail.summary = summary;
                     }
-                    self.job_store.selected_detail_loaded(detail);
+                    self.job_store.presentation().selected_detail_loaded(detail);
                     request_animation_frame(close_job_diagnostic_sections);
                 }
                 Err(message)
                     if self
                         .job_store
+                        .requests()
                         .selected_request_matches(generation, &detail_id) =>
                 {
                     self.fail(message.to_string())
@@ -766,14 +781,14 @@ impl Session {
     /// Diagnostics are intentionally lazy. Merely selecting a job transfers only its static
     /// detail; logs and Blockflow events load when the user opens the corresponding panel.
     pub(in crate::app) fn load_job_diagnostics(self, id: String) {
-        if !self.job_store.selection_targets(&id) {
+        if !self.job_store.requests().selection_targets(&id) {
             return;
         }
-        if self.job_store.diagnostics_loaded(&id) {
+        if self.job_store.requests().diagnostics_loaded(&id) {
             return;
         }
-        self.job_store.claim_diagnostics(id.clone());
-        let generation = self.job_store.selected_request_generation();
+        self.job_store.requests().claim_diagnostics(id.clone());
+        let generation = self.job_store.requests().selected_request_generation();
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let path = newvolim_api_contracts::endpoints::JobPath { id: id.clone() };
@@ -804,8 +819,12 @@ impl Session {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            if self.job_store.selected_request_matches(generation, &id) {
-                self.job_store.diagnostics_completed(
+            if self
+                .job_store
+                .requests()
+                .selected_request_matches(generation, &id)
+            {
+                self.job_store.presentation().diagnostics_completed(
                     events.map(|page| page.events).unwrap_or_default(),
                     stdout.map(|slice| slice.text).unwrap_or_default(),
                     stderr.map(|slice| slice.text).unwrap_or_default(),
@@ -872,7 +891,7 @@ impl Session {
                     let level_zero_tiles = preview.shape_xyz[0].div_ceil(512) as u64
                         * preview.shape_xyz[1].div_ceil(512) as u64;
                     self.open(preview.input_dataset.0.clone());
-                    self.job_store.label_preview_opened(preview);
+                    self.job_store.presentation().label_preview_opened(preview);
                     self.resources
                         .runtime()
                         .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
@@ -954,12 +973,13 @@ impl Session {
                 Ok(_) => {
                     if self
                         .job_store
+                        .presentation()
                         .label_preview()
                         .get_untracked()
                         .as_ref()
                         .is_some_and(|preview| preview.job_id == id)
                     {
-                        self.job_store.clear_label_preview();
+                        self.job_store.presentation().clear_label_preview();
                         self.resources
                             .runtime()
                             .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
@@ -1003,6 +1023,7 @@ impl Session {
         let connection_generation = self.request_authority().connection_generation();
         let completed = self
             .job_store
+            .domain()
             .jobs()
             .get_untracked()
             .iter()
@@ -1016,9 +1037,10 @@ impl Session {
         // Clearing job directories can involve substantial diagnostic output. Reflect the
         // requested state immediately; the DELETE response is authoritative and carries the IDs
         // that were actually retired, so a second broad jobs/datasets/models refresh is needless.
-        self.job_store.jobs_retired(&completed);
+        self.job_store.domain().jobs_retired(&completed);
         let selected_was_cleared = self
             .job_store
+            .presentation()
             .selected()
             .get_untracked()
             .as_ref()
@@ -1029,12 +1051,13 @@ impl Session {
         }
         let preview_was_cleared = self
             .job_store
+            .presentation()
             .label_preview()
             .get_untracked()
             .as_ref()
             .is_some_and(|preview| completed.contains(&preview.job_id));
         if preview_was_cleared {
-            self.job_store.clear_label_preview();
+            self.job_store.presentation().clear_label_preview();
             self.resources
                 .runtime()
                 .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
@@ -1057,7 +1080,7 @@ impl Session {
             match result {
                 Ok(cleared) => {
                     let cleared = cleared.into_iter().collect::<HashSet<_>>();
-                    self.job_store.jobs_retired(&cleared);
+                    self.job_store.domain().jobs_retired(&cleared);
                     self.status
                         .set(format!("Cleared {} completed jobs", cleared.len()));
                 }

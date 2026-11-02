@@ -298,7 +298,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
         let dataset_ids = selected_image_dataset_ids(&entries, &selected_now);
         // Refresh when the installed definition registry changes; the compatibility endpoint is
         // authoritative for contracts and catalog advertising.
-        let _definitions_revision = session.job_store.definitions().get();
+        let _definitions_revision = session.job_store.domain().definitions().get();
         compatibility_generation.update(|generation| *generation += 1);
         let generation = compatibility_generation.get_untracked();
         compatible_jobs.set(Vec::new());
@@ -462,7 +462,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                 match match target { Ok(target) => post_route(&target, &request).await, Err(error) => Err(error.into()) } {
                                     Ok(draft) if session.accepts_connection(connection, &origin) && launch_generation.get_value() == generation => {
                                         if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
-                                            session.job_store.select_form(kind);
+                                            session.job_store.presentation().select_form(kind);
                                             session.job_store.clear_selection();
                                             open_jobs_launch_url(&draft.id.0);
                                             session.route.apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));

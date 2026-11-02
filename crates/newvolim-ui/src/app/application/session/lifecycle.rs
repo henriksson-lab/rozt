@@ -674,7 +674,7 @@ impl Session {
         }
         self.dataset.set(None);
         self.dataset_key.set(None);
-        self.job_store.clear_label_preview();
+        self.job_store.presentation().clear_label_preview();
         self.resources
             .runtime()
             .apply(crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(
@@ -688,11 +688,12 @@ impl Session {
     }
 
     pub(in crate::app) fn show_jobs(self) {
-        self.job_store.close_form();
+        self.job_store.presentation().close_form();
         self.route
             .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));
         let selected = self
             .job_store
+            .presentation()
             .selected()
             .get_untracked()
             .map(|detail| detail.summary.id);
@@ -749,6 +750,7 @@ impl Session {
 
     pub(in crate::app) fn show_upload(self) {
         self.job_store
+            .presentation()
             .select_form(crate::ui_capabilities::JobFormCapability::Convert);
         self.job_store.clear_selection();
         self.route

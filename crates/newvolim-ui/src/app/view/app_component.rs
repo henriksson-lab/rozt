@@ -457,7 +457,7 @@ pub fn App() -> impl IntoView {
                 <Show when=move || page_is_compiled(WorkspacePage::Jobs)>
                     <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Jobs on:click=move |_| session.show_jobs()>
                     {move || {
-                        let jobs = session.job_store.jobs().get();
+                        let jobs = session.job_store.domain().jobs().get();
                         let active = jobs.iter().filter(|job| !job.state.terminal()).count();
                         let failed = jobs.iter().filter(|job| matches!(job.state,
                             JobLifecycleState::Failed | JobLifecycleState::Lost | JobLifecycleState::CleanupFailed)).count();
