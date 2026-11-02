@@ -200,7 +200,7 @@ impl Session {
             let updated = if edge.is_empty() {
                 preview
             } else {
-                match newvolim_scene::vessel_trace_edit::replace_edge_path(
+                match newvolim_scene::graph_annotation::replace_edge_path(
                     &current,
                     &edge,
                     preview.edges[0].points.clone(),

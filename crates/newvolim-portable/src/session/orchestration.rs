@@ -1916,7 +1916,7 @@ impl LocalSession {
         let mut next_id = 0_u64;
         for item in items {
             if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
-                let geometries = newvolim_scene::trace_graph::physical_geometry(graph, |p| {
+                let geometries = newvolim_scene::graph_annotation::physical_geometry(graph, |p| {
                     self.voxel_point_physical_f64(p).map_err(|e| e.to_string())
                 })
                 .map_err(SessionError::Annotation)?;

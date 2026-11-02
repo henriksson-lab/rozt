@@ -8,11 +8,11 @@ use std::{collections::HashSet, fmt, sync::Arc};
 pub use newvolim_protocol::RigidPlacement;
 use serde::{Deserialize, Serialize};
 
+pub mod graph_annotation;
 /// QuPath-compatible vector annotations, shared by the browser editor and server storage.
 pub mod qupath;
 /// Read and write QuPath's GeoJSON FeatureCollection dialect.
 pub mod qupath_geojson;
-pub mod trace_graph;
 
 /// Stable identifier for a layer within one viewing session.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -984,6 +984,3 @@ mod tests {
         assert!(scene.remove_annotation(AnnotationId(9)).is_some());
     }
 }
-
-/// Explicit topology-preserving vessel trace edits.
-pub mod vessel_trace_edit;
