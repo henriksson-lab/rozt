@@ -24,7 +24,7 @@
 
 use newvolim_protocol::{AnnotationSemantic, LandmarkPosition, OrthogonalPlane};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A world-pixel coordinate pair, `[x, y]`.
 ///
@@ -649,7 +649,7 @@ impl Annotation {
             if t != self.plane.t {
                 return None;
             }
-            return crate::trace_graph::slice_geometry(graph, target, cut, slab);
+            return graph_slice_geometry(graph, target, cut, slab);
         }
         if let Some(AnnotationSemantic::Landmark(landmark)) = &self.semantic {
             if !landmark.enabled || t != self.plane.t {
@@ -813,6 +813,64 @@ impl Annotation {
             _ => &self.label,
         }
     }
+}
+
+/// Clip a semantic graph to one source-voxel slab without projecting remote branches into it.
+/// This returns QuPath geometry, so it belongs with the annotation projection authority rather
+/// than making the typed graph adapter depend back on this module.
+fn graph_slice_geometry(
+    graph: &newvolim_protocol::TraceGraphData,
+    plane: OrthogonalPlane,
+    cut: f64,
+    slab: f64,
+) -> Option<Geometry> {
+    if !graph.enabled || !cut.is_finite() || !slab.is_finite() {
+        return None;
+    }
+    let frame = plane.frame();
+    let axis = frame.axis_indices().2;
+    let half = slab.max(0.0);
+    let mut lines = Vec::new();
+    for path in graph.edge_polylines().ok()? {
+        for pair in path.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let delta = b[axis] - a[axis];
+            let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+            if delta.abs() < f64::EPSILON {
+                if (a[axis] - cut).abs() > half {
+                    continue;
+                }
+            } else {
+                let x = (cut - half - a[axis]) / delta;
+                let y = (cut + half - a[axis]) / delta;
+                lo = lo.max(x.min(y));
+                hi = hi.min(x.max(y));
+                if lo > hi {
+                    continue;
+                }
+            }
+            let point = |t: f64| {
+                frame
+                    .xyz_to_plane(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
+                    .0
+            };
+            lines.push(vec![point(lo), point(hi)]);
+        }
+    }
+    let used: BTreeSet<_> = graph
+        .edges
+        .iter()
+        .flat_map(|edge| [edge.source.as_str(), edge.target.as_str()])
+        .collect();
+    for node in &graph.nodes {
+        if (graph.show_nodes || !used.contains(node.id.as_str()))
+            && (node.position[axis] - cut).abs() <= half
+        {
+            let uv = frame.xyz_to_plane(node.position).0;
+            lines.push(vec![uv, uv]);
+        }
+    }
+    (!lines.is_empty()).then_some(Geometry::MultiLineString(lines))
 }
 
 fn segment_crossing(a: Point, b: Point, axis: usize, cut: f64) -> Option<f64> {
@@ -1029,6 +1087,36 @@ mod tests {
     fn class_colours_are_stable_by_name() {
         assert_eq!(class_color("vessel"), class_color("vessel"));
         assert_ne!(class_color("vessel"), class_color("cell"));
+    }
+
+    #[test]
+    fn graph_clipping_does_not_project_a_remote_branch_into_a_slice() {
+        let graph: newvolim_protocol::TraceGraphData = serde_json::from_value(serde_json::json!({
+            "graphId":"trace",
+            "coordinateSystem":{"id":"source","datasetId":"d","sourceRevision":"r","axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+            "nodes":[{"id":"a","position":[0.,0.,0.]},{"id":"b","position":[10.,0.,10.]},{"id":"c","position":[2.,9.,5.]}],
+            "edges":[{"id":"ab","source":"a","target":"b"}]
+        })).unwrap();
+        let annotation = Annotation {
+            semantic: Some(AnnotationSemantic::Graph(graph)),
+            ..Annotation::default()
+        };
+        let Some(Geometry::MultiLineString(lines)) =
+            annotation.geometry_in_orthogonal_plane(OrthogonalPlane::Xy, 5.0, 0, 0.5)
+        else {
+            panic!("graph should intersect the XY slab");
+        };
+        assert_eq!(lines[0], vec![[4.5, 0.], [5.5, 0.]]);
+        assert_eq!(lines[1], vec![[2., 9.], [2., 9.]]);
+        assert!(annotation
+            .geometry_in_orthogonal_plane(OrthogonalPlane::Xy, 20.0, 0, 0.5)
+            .is_none());
+        let Some(Geometry::MultiLineString(lines)) =
+            annotation.geometry_in_orthogonal_plane(OrthogonalPlane::Yz, 5.0, 0, 0.5)
+        else {
+            panic!("graph should intersect the YZ slab");
+        };
+        assert_eq!(lines[0], vec![[0., 4.5], [0., 5.5]]);
     }
 
     fn square(x0: f64, y0: f64, size: f64) -> Vec<Point> {

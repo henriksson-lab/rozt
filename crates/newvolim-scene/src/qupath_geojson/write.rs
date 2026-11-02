@@ -9,7 +9,7 @@ use crate::qupath::Annotation;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 
-use super::{
+use super::schema::{
     DENSE_REGION, ORTHOGONAL_PLANE, ROZT_SCHEMA, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT,
 };
 

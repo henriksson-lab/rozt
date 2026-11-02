@@ -1,4 +1,4 @@
-use super::{
+use super::core::{
     route_inventory_entry, CompatibilityPolicy, DeleteRouteContract, Endpoint, GetRouteContract,
     HttpMethod, PatchRouteContract, PostRouteContract, PutRouteContract, RouteContract,
     RouteInventoryEntry, TypedJsonRouteContract, WebSocketRouteContract, WireContentType,

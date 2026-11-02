@@ -1,4 +1,4 @@
-use crate::annotations::{PortableAnnotationPrimitive, RayDistanceError};
+use crate::annotations::packet::PortableAnnotationPrimitive;
 use newvolim_scene::{ChannelState, LayerId, LayerKind, LayerTransform, PhysicalVec3, Scene};
 use serde::Serialize;
 use std::fmt;
@@ -53,6 +53,24 @@ pub enum DepthAttachment {
 /// becoming an unbounded annotation pick.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayDistance(f32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RayDistanceError {
+    Invalid(f32),
+}
+
+impl fmt::Display for RayDistanceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(value) => write!(
+                formatter,
+                "ray distance must be non-negative finite or +infinity, got {value}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RayDistanceError {}
 
 impl RayDistance {
     pub fn new(value: f32) -> Result<Self, RayDistanceError> {

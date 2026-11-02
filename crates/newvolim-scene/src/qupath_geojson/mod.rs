@@ -1,18 +1,11 @@
 //! QuPath GeoJSON reader and writer ported from `omezarr_viewers-rs`.
 
 mod read;
+mod schema;
 mod write;
 
 pub use read::parse;
 pub use write::write;
-
-const Z_EXTENT: &str = "zExtent";
-const T_EXTENT: &str = "tExtent";
-const STROKE_WIDTH: &str = "strokeWidth";
-const DENSE_REGION: &str = "denseRegion";
-const ORTHOGONAL_PLANE: &str = "roztOrthogonalPlane";
-const SEMANTIC: &str = "roztSemantic";
-const ROZT_SCHEMA: &str = "roztAnnotationSchema";
 
 #[cfg(test)]
 mod tests {
@@ -60,7 +53,7 @@ mod tests {
         };
         let bytes = super::write(&[side]).unwrap();
         let encoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(encoded[super::ROZT_SCHEMA], 2);
+        assert_eq!(encoded[super::schema::ROZT_SCHEMA], 2);
         let decoded = super::parse(&bytes).unwrap();
         assert_eq!(decoded[0].orthogonal_plane, OrthogonalPlane::Yz);
         assert_eq!(decoded[0].plane.z, 7);

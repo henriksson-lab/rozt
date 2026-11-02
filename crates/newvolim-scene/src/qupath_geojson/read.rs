@@ -10,7 +10,7 @@ use crate::qupath::{Annotation, Geometry, ObjectType, Plane};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
-use super::{DENSE_REGION, ORTHOGONAL_PLANE, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT};
+use super::schema::{DENSE_REGION, ORTHOGONAL_PLANE, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT};
 
 /// Parse a `FeatureCollection` — or a bare feature, or an array of them.
 ///

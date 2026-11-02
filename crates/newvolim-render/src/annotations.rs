@@ -34,14 +34,10 @@ pub struct AnnotationOverlay {
     pub primitives: Vec<OverlayPrimitive>,
 }
 
-/// One physical annotation position after the active camera has projected it into the frame.
-/// `ray_distance` is measured from the same ray origin and in the same physical units as the
-/// volume's [`DepthAttachment::RayDistanceF32`] attachment.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ProjectedAnnotationVertex {
-    pub pixel: [f32; 2],
-    pub ray_distance: f32,
-}
+pub(crate) mod packet;
+pub use packet::PortableAnnotationPrimitive;
+pub use packet::PortableAnnotationPrimitiveKind;
+pub use packet::ProjectedAnnotationVertex;
 
 /// Camera-specific projection supplied by either the native or browser renderer. Keeping this
 /// as a small trait prevents a backend matrix convention from leaking into persisted scene data.
@@ -52,57 +48,6 @@ pub trait AnnotationProjector {
     /// This keeps anisotropic and perspective cameras from treating a world-unit radius as a
     /// CSS or framebuffer-pixel radius by accident.
     fn project_radius(&self, position: PhysicalVec3, radius: f32) -> Option<f32>;
-}
-
-/// Fixed portable GPU record shared with Palace's bounded WGPU annotation pass.
-///
-/// Its thirteen words are `{kind, nonzero_id, 0x00RRGGBB, radius_bits, ax, ay, ad, bx, by, bd,
-/// cx, cy, cd}`, where every float is IEEE-754 bits. `nonzero_id` is the reversible scene ID
-/// plus one because zero remains the GPU attachment's no-annotation sentinel. Per-vertex depth
-/// permits the GPU to interpolate slanted lines and triangles before comparing them to
-/// first-opacity depth.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PortableAnnotationPrimitive {
-    pub kind: PortableAnnotationPrimitiveKind,
-    pub annotation_id: u32,
-    pub color_srgb: [u8; 3],
-    pub radius: f32,
-    pub vertices: [ProjectedAnnotationVertex; 3],
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum PortableAnnotationPrimitiveKind {
-    Point = 1,
-    Segment = 2,
-    Triangle = 3,
-}
-
-impl PortableAnnotationPrimitive {
-    pub const WORDS: usize = 13;
-
-    pub const fn words(self) -> [u32; Self::WORDS] {
-        [
-            self.kind as u32,
-            self.annotation_id,
-            u32::from_be_bytes([
-                0,
-                self.color_srgb[0],
-                self.color_srgb[1],
-                self.color_srgb[2],
-            ]),
-            self.radius.to_bits(),
-            self.vertices[0].pixel[0].to_bits(),
-            self.vertices[0].pixel[1].to_bits(),
-            self.vertices[0].ray_distance.to_bits(),
-            self.vertices[1].pixel[0].to_bits(),
-            self.vertices[1].pixel[1].to_bits(),
-            self.vertices[1].ray_distance.to_bits(),
-            self.vertices[2].pixel[0].to_bits(),
-            self.vertices[2].pixel[1].to_bits(),
-            self.vertices[2].ray_distance.to_bits(),
-        ]
-    }
 }
 
 /// Project expanded physical annotation geometry into the portable Palace/WGPU record layout.
@@ -708,24 +653,6 @@ pub enum PickError {
     NonFiniteRay,
     ZeroDirection,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RayDistanceError {
-    Invalid(f32),
-}
-
-impl fmt::Display for RayDistanceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(value) => write!(
-                formatter,
-                "ray distance must be non-negative finite or +infinity, got {value}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RayDistanceError {}
 
 impl fmt::Display for PickError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
