@@ -17,7 +17,7 @@ Progress checkpoints:
 - [x] Record the complete Session implementation ownership inventory.
 - [x] Replace the server crate-root `include!("main.rs")` with an ordinary `lib.rs`.
 - [x] Complete the first production semantic relocation (`sam_routes` to `sam/routes`).
-- [ ] Finish server application/storage separation and namespace relocation.
+- [x] Finish server application/storage separation and namespace relocation.
 - [ ] Finish the Session ownership overhaul and capability adapters.
 - [ ] Normalize portable, protocol, residency, I/O, UI, app, and tool layouts.
 - [ ] Remove forwarding facades and dependency bags.
