@@ -1,3 +1,7 @@
+use super::identity_store::SessionIdentityStore;
+use super::requests::SessionRequestAuthority;
+use super::resources::SessionResources;
+use super::shell_controller::SessionShellController;
 use super::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
@@ -28,7 +32,10 @@ pub(in crate::app) enum InstanceManifestCommand {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct InstanceManifestController {
-    session: Session,
+    resources: SessionResources,
+    identity: SessionIdentityStore,
+    session_requests: SessionRequestAuthority,
+    shell: SessionShellController,
     instance_id: StoredValue<String>,
     manifest: RwSignal<Option<FeatureManifest>>,
     held_key: StoredValue<Option<InstanceManifestKey>>,
@@ -37,9 +44,18 @@ pub(in crate::app) struct InstanceManifestController {
 }
 
 impl InstanceManifestController {
-    pub(in crate::app) fn new(session: Session, instance_id: String) -> Self {
+    pub(in crate::app) fn new(
+        resources: SessionResources,
+        identity: SessionIdentityStore,
+        session_requests: SessionRequestAuthority,
+        shell: SessionShellController,
+        instance_id: String,
+    ) -> Self {
         Self {
-            session,
+            resources,
+            identity,
+            session_requests,
+            shell,
             instance_id: StoredValue::new(instance_id),
             manifest: RwSignal::new(None),
             held_key: StoredValue::new(None),
@@ -48,8 +64,8 @@ impl InstanceManifestController {
         }
     }
 
-    pub(in crate::app) fn manifest(self) -> RwSignal<Option<FeatureManifest>> {
-        self.manifest
+    pub(in crate::app) fn manifest(self) -> ReadSignal<Option<FeatureManifest>> {
+        self.manifest.read_only()
     }
 
     pub(in crate::app) fn dispatch(self, command: InstanceManifestCommand) {
@@ -63,7 +79,6 @@ impl InstanceManifestController {
 
     fn synchronize(self) {
         let Some(source) = self
-            .session
             .resources
             .workspace()
             .layers
@@ -77,8 +92,8 @@ impl InstanceManifestController {
             return;
         };
         let key = InstanceManifestKey {
-            origin: self.session.identity.origin().get_untracked(),
-            connection_generation: self.session.request_authority().connection_generation(),
+            origin: self.identity.origin().get_untracked(),
+            connection_generation: self.session_requests.connection_generation(),
             dataset: source.dataset_id,
             instance_id: source.instance_id,
             source_revision: source.source_revision,
@@ -100,7 +115,7 @@ impl InstanceManifestController {
         let ticket = match self.requests.issue(key.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
-                self.session.fail(js_error(error));
+                self.shell.fail(js_error(error));
                 return;
             }
         };
@@ -120,7 +135,7 @@ impl InstanceManifestController {
                     self.held_key.set_value(Some(key));
                     self.manifest.set(Some(manifest));
                 }
-                Err(error) => self.session.fail(error.to_string()),
+                Err(error) => self.shell.fail(error.to_string()),
             }
         });
     }
@@ -130,8 +145,9 @@ impl InstanceManifestController {
         key: &InstanceManifestKey,
         ticket: &RequestTicket<InstanceManifestKey>,
     ) -> bool {
-        self.session
-            .accepts_connection(key.connection_generation, &key.origin)
+        self.session_requests
+            .accepts_connection(key.connection_generation)
+            && self.identity.origin().get_untracked() == key.origin
             && self.requests.accepts(ticket)
     }
 

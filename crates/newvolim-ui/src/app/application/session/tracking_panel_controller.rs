@@ -1,9 +1,11 @@
 //! Authority-bound controller for the lineage panel's asynchronous projections.
 
-use crate::app::application::session::Session;
+use super::requests::WorkspaceRequestController;
+use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::FeatureDomainStore;
 use crate::app::services::http_client::{
     download_bytes, get_route, get_route_abortable, patch_route, post_route,
 };
@@ -73,7 +75,9 @@ pub(in crate::app) enum TrackingPanelCommand {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct TrackingPanelController {
-    session: Session,
+    workspace_requests: WorkspaceRequestController,
+    features: FeatureDomainStore,
+    shell: SessionShellController,
     annotations_request: RequestAuthority<AnnotationRequestKey>,
     features_request: RequestAuthority<FeatureRequestKey>,
     overview_request: RequestAuthority<OverviewRequestKey>,
@@ -89,9 +93,15 @@ pub(in crate::app) struct TrackingPanelController {
 }
 
 impl TrackingPanelController {
-    pub(in crate::app) fn new(session: Session) -> Self {
+    pub(in crate::app) fn new(
+        workspace_requests: WorkspaceRequestController,
+        features: FeatureDomainStore,
+        shell: SessionShellController,
+    ) -> Self {
         Self {
-            session,
+            workspace_requests,
+            features,
+            shell,
             annotations_request: RequestAuthority::new(),
             features_request: RequestAuthority::new(),
             overview_request: RequestAuthority::new(),
@@ -196,7 +206,7 @@ impl TrackingPanelController {
             series.column.clone().unwrap_or_else(|| "value".into())
         );
         if let Err(message) = download_bytes(csv.as_bytes(), &filename) {
-            self.session.fail(message);
+            self.shell.fail(message);
         }
     }
 
@@ -217,9 +227,7 @@ impl TrackingPanelController {
 
     fn clear_overview(self) {
         self.overview_request.retire();
-        self.session
-            .resources
-            .features()
+        self.features
             .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
         self.overview_loading.set(false);
         self.overview_error.set(None);
@@ -230,7 +238,7 @@ impl TrackingPanelController {
         self.annotation_error.set(None);
         self.annotation_saving.set(false);
         self.annotation_loading.set(true);
-        let Some(identity) = self.session.workspace_requests.identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             self.annotation_loading.set(false);
             return;
         };
@@ -252,7 +260,7 @@ impl TrackingPanelController {
                 Ok(target) => get_route_abortable(&target, ticket.signal()).await,
                 Err(error) => Err(error.into()),
             };
-            if !self.session.workspace_requests.accepts(&identity)
+            if !self.workspace_requests.accepts(&identity)
                 || !self.annotations_request.accepts(&ticket)
             {
                 return;
@@ -272,7 +280,7 @@ impl TrackingPanelController {
         objects: String,
         change: LineageAnnotationOperation,
     ) {
-        let Some(identity) = self.session.workspace_requests.identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             self.annotation_error.set(Some(
                 "The dataset tab closed before the lineage edit started".into(),
             ));
@@ -315,7 +323,7 @@ impl TrackingPanelController {
                     }
                     Err(error) => Err(error.into()),
                 };
-            if !self.session.workspace_requests.accepts(&identity)
+            if !self.workspace_requests.accepts(&identity)
                 || !self.annotations_request.accepts(&ticket)
             {
                 return;
@@ -326,14 +334,14 @@ impl TrackingPanelController {
                 Err(error) => {
                     if let Ok(target) = target {
                         if let Ok(snapshot) = get_route(&target).await {
-                            if self.session.workspace_requests.accepts(&identity)
+                            if self.workspace_requests.accepts(&identity)
                                 && self.annotations_request.accepts(&ticket)
                             {
                                 self.annotations.set(snapshot);
                             }
                         }
                     }
-                    if self.session.workspace_requests.accepts(&identity)
+                    if self.workspace_requests.accepts(&identity)
                         && self.annotations_request.accepts(&ticket)
                     {
                         self.annotation_error.set(Some(error.to_string()));
@@ -358,7 +366,7 @@ impl TrackingPanelController {
             self.features_request.retire();
             return;
         }
-        let Some(identity) = self.session.workspace_requests.identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let key = FeatureRequestKey {
@@ -387,7 +395,7 @@ impl TrackingPanelController {
                 }
                 Err(error) => Err(error.into()),
             };
-            if !self.session.workspace_requests.accepts(&identity)
+            if !self.workspace_requests.accepts(&identity)
                 || !self.features_request.accepts(&ticket)
             {
                 return;
@@ -402,13 +410,11 @@ impl TrackingPanelController {
     }
 
     fn load_overview(self, dataset: String, objects: String, query: TrackingOverviewQuery) {
-        self.session
-            .resources
-            .features()
+        self.features
             .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
         self.overview_error.set(None);
         self.overview_loading.set(true);
-        let Some(identity) = self.session.workspace_requests.identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             self.overview_loading.set(false);
             return;
         };
@@ -437,16 +443,14 @@ impl TrackingPanelController {
                 Ok(target) => get_route_abortable(&target, ticket.signal()).await,
                 Err(error) => Err(error.into()),
             };
-            if !self.session.workspace_requests.accepts(&identity)
+            if !self.workspace_requests.accepts(&identity)
                 || !self.overview_request.accepts(&ticket)
             {
                 return;
             }
             match result {
                 Ok(list) => {
-                    self.session
-                        .resources
-                        .features()
+                    self.features
                         .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(list));
                 }
                 Err(error) => self.overview_error.set(Some(error.to_string())),

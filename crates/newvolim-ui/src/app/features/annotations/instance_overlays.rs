@@ -14,7 +14,13 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
     let session = expect_context::<Session>();
     let instance_id = StoredValue::new(instance_id);
     let open = RwSignal::new(false);
-    let controller = InstanceManifestController::new(session, instance_id.get_value());
+    let controller = InstanceManifestController::new(
+        session.resources,
+        session.identity,
+        session.request_authority(),
+        session.shell,
+        instance_id.get_value(),
+    );
     let manifest = controller.manifest();
     on_cleanup(move || controller.dispatch(InstanceManifestCommand::Retire));
     Effect::new(move |_| {

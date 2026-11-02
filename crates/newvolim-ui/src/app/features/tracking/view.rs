@@ -194,7 +194,11 @@ fn property_value_text(value: &LineagePropertyValue) -> String {
 #[component]
 pub fn LineagePanel() -> impl IntoView {
     let session = expect_context::<Session>();
-    let controller = TrackingPanelController::new(session);
+    let controller = TrackingPanelController::new(
+        session.workspace_requests,
+        session.resources.features(),
+        session.shell,
+    );
     let min_branches = RwSignal::new(1usize);
     let bubbles_only = RwSignal::new(false);
     let bubble_frames = RwSignal::new(3u32);
@@ -669,7 +673,11 @@ pub fn LineagePanel() -> impl IntoView {
 #[component]
 pub fn TimeSeriesPanel() -> impl IntoView {
     let session = expect_context::<Session>();
-    let controller = TrackingPanelController::new(session);
+    let controller = TrackingPanelController::new(
+        session.workspace_requests,
+        session.resources.features(),
+        session.shell,
+    );
     let columns = move || {
         let objects = session
             .resources
