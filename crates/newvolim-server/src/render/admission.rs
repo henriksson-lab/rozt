@@ -12,10 +12,12 @@ use crate::{
     app_state::AppState,
     http::error::CanonicalApiError,
     render::{
-        dispatcher::pending::{PENDING_SESSION_LIMIT_MESSAGE, SUPERSEDED_MESSAGE},
-        model::{
-            FrameAdmission, FrameJob, FrameRenderRequest, FrameSceneAuthority,
-            PreparedScientificScene, RenderDispatchCommand, RenderOutput, SessionId,
+        dispatcher::{
+            model::{FrameAdmission, FrameJob, RenderDispatchCommand, SessionId},
+            pending::{PENDING_SESSION_LIMIT_MESSAGE, SUPERSEDED_MESSAGE},
+        },
+        frame::model::{
+            FrameRenderRequest, FrameSceneAuthority, PreparedScientificScene, RenderOutput,
             VolumeRenderWork,
         },
         validation::validate_render_extent,

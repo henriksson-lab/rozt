@@ -6,7 +6,7 @@ pub(crate) use crate::render::admission::request_crosshair;
 use crate::render::admission::{enqueue_render, enqueue_render_work};
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
-use crate::render::model::RenderedFrame;
+use crate::render::encoding::RenderedFrame;
 #[cfg(test)]
 pub(crate) use crate::render::socket_state::socket_completion_is_current;
 use crate::{
@@ -15,7 +15,8 @@ use crate::{
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
     render::{
         context::current_view_scope,
-        model::{RenderOutput, SessionId},
+        dispatcher::model::SessionId,
+        frame::model::RenderOutput,
         socket_state::{
             RefinementTelemetry, SocketAction, SocketPresentation, SocketRenderCompletion,
             SocketRenderSession, SocketRenderSpawner,

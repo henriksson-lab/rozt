@@ -22,14 +22,18 @@ use crate::render::encoding::{
     encode_palace_volume_transport, palace_native_markers, palace_native_masks,
     palace_native_scalar_request,
 };
-#[cfg(feature = "renderer-native")]
-use crate::render::model::{PALACE_INTERACTIVE_BUDGET, PALACE_SETTLED_BUDGET};
 use crate::render::{
     completion::RenderStageRelease,
     encoding::encode_portable_volume_transport,
-    model::{PortablePhaseTelemetry, RenderCacheTelemetry, VolumeImageCodec, VolumeRenderFrame},
+    encoding::{VolumeImageCodec, VolumeRenderFrame},
     native::service::PalaceNativeService,
+    telemetry::{PortablePhaseTelemetry, RenderCacheTelemetry},
 };
+
+#[cfg(feature = "renderer-native")]
+const PALACE_INTERACTIVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
+#[cfg(feature = "renderer-native")]
+const PALACE_SETTLED_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(crate) fn render_volume_frame(
     session: Option<&LocalSession>,

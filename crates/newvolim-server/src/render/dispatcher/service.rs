@@ -1,40 +1,42 @@
+use crate::render::dispatcher::model::{FrameJob, RenderDispatchCommand, SessionId};
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
-use crate::render::frame::service::render_volume_frame;
-use crate::render::model::{
-    FrameJob, FrameSceneAuthority, RenderedFrame, RenderedFramePayload, RenderedFrameTelemetry,
-    RenderedObjectCounts,
-};
 #[cfg(feature = "renderer-native")]
-use crate::render::{encoding::palace_native_scalar_request, model::PALACE_REFINEMENT_BUDGET};
+use crate::render::encoding::palace_native_scalar_request;
+use crate::render::encoding::{RenderedFrame, RenderedFramePayload, VolumeImageCodec};
+use crate::render::frame::model::{
+    FrameSceneAuthority, PreparedScientificScene, RenderOutput, RenderedRefinement,
+    VolumeRenderWork,
+};
+use crate::render::frame::service::render_volume_frame;
+use crate::render::telemetry::{RenderedFrameTelemetry, RenderedObjectCounts};
 #[cfg(test)]
-use crate::{movie_job, render::model::RenderedOrthogonal};
-#[cfg(test)]
-use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
-#[cfg(test)]
-use palace_frame::render_local_zarr_orthogonal_at_png;
+use crate::{movie_job, render::frame::model::RenderedOrthogonal};
 use crate::{
     render::{
         completion::{RenderCompletion, RenderStageRelease},
         dispatcher::pending::PendingJobs,
         frame::prepared_scene::PreparedSceneBuilder,
-        model::{
-            PreparedScientificScene, RenderDispatchCommand, RenderOutput, RenderedRefinement,
-            SessionId, VolumeImageCodec, VolumeRenderWork,
-        },
         native::service::{PalaceNativeConfig, PalaceNativeService},
     },
     server_services::scoped_blocking,
 };
 #[cfg(test)]
 use newvolim_portable::render_budget::is_unrenderable;
+#[cfg(test)]
+use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{RenderView, VolumeRenderIntent};
+#[cfg(test)]
+use palace_frame::render_local_zarr_orthogonal_at_png;
 use palace_frame::{CameraControls, FrameSize, PersistentRefineResult};
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
 };
 use tokio::sync::mpsc;
+
+#[cfg(feature = "renderer-native")]
+const PALACE_REFINEMENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[cfg(test)]
 use crate::render::validation::dataset_xyz_extent;

@@ -8,8 +8,8 @@ use crate::{
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
     movie_job,
     render::{
-        completion::RenderStageRelease, frame::prepared_scene::PreparedSceneBuilder,
-        model::VolumeImageCodec,
+        completion::RenderStageRelease, encoding::VolumeImageCodec,
+        frame::prepared_scene::PreparedSceneBuilder,
     },
     sam::application::preview::apply_sam_image_recipe,
     server_services::scoped_blocking,

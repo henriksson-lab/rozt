@@ -1,5 +1,5 @@
-use crate::render::model::VolumeRenderWork;
-use crate::render::model::{FrameJob, SessionId};
+use crate::render::dispatcher::model::{FrameJob, SessionId};
+use crate::render::frame::model::VolumeRenderWork;
 use newvolim_protocol::VolumeRenderIntent;
 use std::collections::{HashMap, VecDeque};
 

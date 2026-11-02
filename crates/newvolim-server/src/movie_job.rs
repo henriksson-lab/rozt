@@ -25,7 +25,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    dataset_identity, features::store::FeatureStore, render::model::PreparedScientificScene,
+    dataset_identity, features::store::FeatureStore, render::frame::model::PreparedScientificScene,
     scientific_session_registry,
 };
 

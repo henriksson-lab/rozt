@@ -4,9 +4,10 @@
 use crate::{
     app_state::AppState,
     http::error::CanonicalApiError,
-    render::model::{
-        PreparedScientificScene, RenderDispatchCommand, RenderOutput, RenderedFrame, SessionId,
-        VolumeRenderWork, DEFAULT_SLICE_AXIS, PALACE_REFINEMENT_IDLE,
+    render::{
+        dispatcher::model::{RenderDispatchCommand, SessionId},
+        encoding::RenderedFrame,
+        frame::model::{PreparedScientificScene, RenderOutput, VolumeRenderWork},
     },
 };
 use axum::http::StatusCode;
@@ -24,6 +25,8 @@ use tokio::sync::mpsc;
 const MAX_REFINEMENT_PASSES: u16 = 128;
 const REFINEMENT_CHECKPOINT_MS: f64 = 600.0;
 const MAX_RETAINED_VOLUME_SCENES: usize = 8;
+const DEFAULT_SLICE_AXIS: u32 = 2;
+const PALACE_REFINEMENT_IDLE: Duration = Duration::from_millis(120);
 
 #[cfg(test)]
 pub(crate) const fn socket_completion_is_current(completed: u64, current: u64) -> bool {

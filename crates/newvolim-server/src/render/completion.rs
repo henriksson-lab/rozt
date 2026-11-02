@@ -1,6 +1,6 @@
 use tokio::sync::{mpsc, oneshot};
 
-use crate::render::model::RenderResult;
+use crate::render::frame::model::RenderResult;
 
 pub(crate) struct RenderCompletion {
     pub(crate) dispatch_id: u64,

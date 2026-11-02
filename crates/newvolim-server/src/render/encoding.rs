@@ -1,5 +1,62 @@
 //! Bounded volume-frame encoding helpers.
-use crate::render::model::VolumeImageCodec;
+use crate::render::telemetry::{
+    PortablePhaseTelemetry, RenderCacheTelemetry, RenderedFrameTelemetry, RenderedObjectCounts,
+};
+use newvolim_protocol::FrameCodec;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VolumeImageCodec {
+    Png,
+    LosslessWebp,
+    LossyWebp,
+}
+
+impl VolumeImageCodec {
+    pub(crate) const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::LosslessWebp | Self::LossyWebp => "image/webp",
+        }
+    }
+    pub(crate) const fn wire_codec(self) -> FrameCodec {
+        match self {
+            Self::Png => FrameCodec::Png,
+            Self::LosslessWebp => FrameCodec::LosslessWebp,
+            Self::LossyWebp => FrameCodec::LossyWebp,
+        }
+    }
+}
+
+pub(crate) struct RenderedFrame {
+    pub(crate) payload: RenderedFramePayload,
+    pub(crate) objects: RenderedObjectCounts,
+    pub(crate) telemetry: RenderedFrameTelemetry,
+    pub(crate) renderer: &'static str,
+    pub(crate) progress: &'static str,
+}
+
+pub(crate) struct RenderedFramePayload {
+    pub(crate) color: Vec<u8>,
+    pub(crate) mime_type: &'static str,
+    pub(crate) codec: FrameCodec,
+    pub(crate) depth: Option<Vec<u8>>,
+}
+
+pub(crate) struct VolumeRenderFrame {
+    pub(crate) png: Vec<u8>,
+    pub(crate) mime_type: &'static str,
+    pub(crate) codec: VolumeImageCodec,
+    pub(crate) ray_distance_pfm: Option<Vec<u8>>,
+    pub(crate) renderer: &'static str,
+    pub(crate) native_timings: Option<palace_frame::PersistentRenderTimings>,
+    pub(crate) portable_gpu_ms: f64,
+    pub(crate) attachment_ms: f64,
+    pub(crate) overlay_ms: f64,
+    pub(crate) encode_ms: f64,
+    pub(crate) annotation_projection_ms: f64,
+    pub(crate) cache: RenderCacheTelemetry,
+    pub(crate) portable_phases: PortablePhaseTelemetry,
+}
 #[cfg(feature = "renderer-native")]
 use newvolim_portable::session::LocalSession;
 #[cfg(feature = "renderer-native")]
