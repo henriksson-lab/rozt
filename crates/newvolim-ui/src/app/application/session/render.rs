@@ -196,7 +196,7 @@ impl Session {
     pub(in crate::app) fn queue_settings(self) {
         let settings = self.current_settings();
         let render = self.resources.render();
-        if render.settings_inflight() {
+        if render.invalidation().settings_inflight() {
             render.apply(crate::app::RenderCommand::SettingsQueued(settings));
             return;
         }
@@ -239,7 +239,7 @@ impl Session {
             let active = self.workspace_requests.accepts(&identity);
             match result {
                 Ok(settings) => {
-                    if render.settings_dirty().is_none() {
+                    if render.invalidation().settings_dirty().is_none() {
                         runtime.apply(crate::app::DatasetRuntimeCommand::DepthScaleChanged(
                             settings.depth_scale,
                         ));
@@ -267,7 +267,7 @@ impl Session {
             // may suppress presentation, but can never strand that owner's state machine.
             render.apply(crate::app::RenderCommand::SettingsWriteFinished);
             self.update_busy();
-            if let Some(next) = render.settings_dirty() {
+            if let Some(next) = render.invalidation().settings_dirty() {
                 render.apply(crate::app::RenderCommand::SettingsQueueDrained);
                 self.post_settings_for_owner(identity, workspace, runtime, render, next);
             } else if active {
@@ -283,7 +283,7 @@ impl Session {
             return;
         };
         let render = self.resources.render();
-        let generation = render.begin_socket_session();
+        let generation = render.transport().begin_session();
         // The server's immutable scene map belongs to one WebSocket connection. Never carry the
         // client's "installed" memo across a replacement socket, even when the dataset and scene
         // happen to be byte-for-byte identical.
@@ -306,7 +306,7 @@ impl Session {
             let socket = socket.clone();
             let identity = identity.clone();
             Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-                if render.socket_generation() != generation
+                if render.transport().generation() != generation
                     || !self.workspace_requests.accepts(&identity)
                 {
                     return;
@@ -323,7 +323,7 @@ impl Session {
 
         let message_identity = identity.clone();
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-            if render.socket_generation() != generation
+            if render.transport().generation() != generation
                 || !self.workspace_requests.accepts(&message_identity)
             {
                 return;
@@ -356,7 +356,7 @@ impl Session {
 
         let close_identity = identity.clone();
         let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if render.socket_generation() != generation {
+            if render.transport().generation() != generation {
                 return;
             }
             render.apply(crate::app::RenderCommand::SocketDetached);
@@ -376,7 +376,7 @@ impl Session {
             let reconnect_identity = close_identity.clone();
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(750).await;
-                if render.socket_generation() == generation
+                if render.transport().generation() == generation
                     && self.workspace_requests.accepts(&reconnect_identity)
                 {
                     self.open_socket();
@@ -389,7 +389,7 @@ impl Session {
 
         let error_identity = identity;
         let on_error = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if render.socket_generation() == generation
+            if render.transport().generation() == generation
                 && self.workspace_requests.accepts(&error_identity)
             {
                 self.status.set("Frame socket error; reconnecting…".into());
@@ -593,11 +593,13 @@ impl Session {
         if self
             .resources
             .render()
+            .transport()
             .browser_request()
             .is_some_and(|(token, key)| {
                 self.resources
                     .render()
-                    .volume_lifecycle()
+                    .transport()
+                    .lifecycle()
                     .accepts(token, &key)
             })
         {
@@ -606,18 +608,28 @@ impl Session {
                 .apply(crate::app::RenderCommand::BrowserInvalidated);
             return;
         }
-        let Some(canvas) = self.resources.render().volume_canvas().get_untracked() else {
+        let Some(canvas) = self
+            .resources
+            .render()
+            .nodes()
+            .volume_canvas()
+            .get_untracked()
+        else {
             return;
         };
         let (width, height) = self
             .resources
             .render()
+            .nodes()
             .volume_pane()
             .get_untracked()
             .map(|pane| {
                 let size = physical_size(&pane);
-                if self.resources.render().volume_preview() {
-                    scaled_preview_size(size, self.resources.render().volume_interactive_scale())
+                if self.resources.render().presentation().preview() {
+                    scaled_preview_size(
+                        size,
+                        self.resources.render().interaction().interactive_scale(),
+                    )
                 } else {
                     size
                 }
@@ -639,7 +651,9 @@ impl Session {
         let presentation_key = self
             .render_lifecycle
             .presentation_key(self.current_scientific_scene());
-        let lifecycle_token = render.request_volume(presentation_key.clone(), "webgpu");
+        let lifecycle_token = render
+            .transport()
+            .request(presentation_key.clone(), "webgpu");
         render.apply(crate::app::RenderCommand::BrowserRequestStarted(
             lifecycle_token,
             presentation_key.clone(),
@@ -663,7 +677,8 @@ impl Session {
                 )
                 .await;
             let owned = render
-                .volume_lifecycle()
+                .transport()
+                .lifecycle()
                 .accepts(lifecycle_token, &presentation_key);
             if !owned {
                 return;
@@ -681,7 +696,7 @@ impl Session {
                     self.update_busy();
                     self.error.set(None);
                     self.status.set(summary);
-                    if render.browser_dirty() {
+                    if render.invalidation().browser_dirty() {
                         self.request_volume();
                     }
                 }
@@ -1163,7 +1178,8 @@ impl Session {
             || !self
                 .resources
                 .render()
-                .volume_lifecycle()
+                .transport()
+                .lifecycle()
                 .accepts(lifecycle_token, &expected_key)
         {
             return Ok("Discarded a superseded image/camera recipe".into());
@@ -1191,7 +1207,7 @@ impl Session {
         if self.resources.presentation().renderer().get_untracked() != Renderer::Server {
             return;
         }
-        let Some(frame) = self.resources.render().volume_cached_frame() else {
+        let Some(frame) = self.resources.render().presentation().cached_frame() else {
             return;
         };
         self.present_binary_volume_frame(
@@ -1226,7 +1242,7 @@ impl Session {
         // switch cannot redirect terminal bookkeeping into the newly active dataset.
         let render = self.resources.render();
         let measurements = self.resources.measurements();
-        let generation = render.begin_frame_decode();
+        let generation = render.presentation().begin_decode();
         let frame = CachedVolumeFrame {
             color,
             codec,
@@ -1264,7 +1280,7 @@ impl Session {
                 }
                 let decoded_ms = js_sys::Date::now();
                 if !self.workspace_requests.accepts(&identity)
-                    || render.volume_decode_generation() != generation
+                    || render.presentation().decode_generation() != generation
                     || self
                         .render_lifecycle
                         .presentation_key(self.current_scientific_scene())
@@ -1272,7 +1288,8 @@ impl Session {
                     || request_start.as_ref().is_some_and(|start| {
                         start.owner_token.cancelled()
                             || !render
-                                .volume_lifecycle()
+                                .transport()
+                                .lifecycle()
                                 .accepts(start.lifecycle_token, &start.presentation_key)
                     })
                 {
@@ -1281,7 +1298,7 @@ impl Session {
                         VolumeFramePresentation::Superseded,
                     );
                 }
-                let Some(canvas) = render.volume_server_canvas().get_untracked() else {
+                let Some(canvas) = render.nodes().volume_server_canvas().get_untracked() else {
                     // A fast first frame can beat the reactive pane mount (or arrive while a
                     // layout change remounts it). Keep the valid frame; VolumePane observes its
                     // own canvas mount and repaints it. Treating this as an error used to leave
@@ -1327,7 +1344,8 @@ impl Session {
                     self.error.set(None);
                     let presented_ms = js_sys::Date::now();
                     let present_fps = render
-                        .volume_last_presented_ms()
+                        .interaction()
+                        .last_presented_ms()
                         .map(|previous| 1_000.0 / (presented_ms - previous).max(1.0));
                     render.apply(crate::app::RenderCommand::FramePresentedAt(presented_ms));
                     let (visible_ms, delivery_ms) = request_start
@@ -1342,7 +1360,7 @@ impl Session {
                     let fps = present_fps
                         .map(|fps| format!("; presented {fps:.0} fps"))
                         .unwrap_or_default();
-                    let dropped = render.volume_superseded_frames();
+                    let dropped = render.interaction().superseded_frames();
                     let dropped = (dropped > 0)
                         .then(|| format!("; {dropped} superseded"))
                         .unwrap_or_default();
@@ -1372,24 +1390,27 @@ impl Session {
         let expected_scene = self
             .resources
             .render()
-            .volume_wire_scene()
+            .transport()
+            .wire_scene()
             .map(|(revision, _)| revision);
         let request_start = self
             .resources
             .render()
-            .volume_request_start()
+            .transport()
+            .request_start()
             .filter(|start| start.request_id == request_id);
         let latest_request = request_start.as_ref().is_some_and(|start| {
             !start.owner_token.cancelled()
                 && self
                     .resources
                     .render()
-                    .volume_lifecycle()
+                    .transport()
+                    .lifecycle()
                     .accepts(start.lifecycle_token, &start.presentation_key)
         });
         if frame.view_generation != request_id
             || expected_scene != Some(frame.scene_revision)
-            || request_id <= self.resources.render().volume_last_presented_request()
+            || request_id <= self.resources.render().transport().last_presented_request()
         {
             self.resources
                 .render()
@@ -1429,7 +1450,8 @@ impl Session {
                     let scale = self
                         .resources
                         .render()
-                        .volume_interaction_profiles()
+                        .interaction()
+                        .profiles()
                         .get(&profile_key)
                         .map_or(INTERACTION_SCALE_RANGE.0, |profile| profile.scale);
                     (profile_key, scale, server_ms.max(0.1), 0.0)
@@ -1439,7 +1461,8 @@ impl Session {
             let old_profile = self
                 .resources
                 .render()
-                .volume_interaction_profiles()
+                .interaction()
+                .profiles()
                 .get(&profile_key)
                 .copied();
             let smoothed_wall = old_profile
@@ -1519,7 +1542,8 @@ impl Session {
         let first_frame_for_key = self
             .resources
             .render()
-            .volume_presented_key()
+            .presentation()
+            .presented_key()
             .get_untracked()
             .as_ref()
             != Some(&presentation_key);
@@ -1551,7 +1575,7 @@ impl Session {
                 server_total_ms,
             );
             let interaction = self.resources.render()
-                .volume_interaction_telemetry()
+                .interaction().telemetry()
                 .map(|value| {
                     format!(
                         "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
@@ -1636,7 +1660,7 @@ impl Session {
             ));
         }
         self.update_busy();
-        if latest_request && self.resources.render().volume_dirty() {
+        if latest_request && self.resources.render().invalidation().volume_dirty() {
             self.request_volume();
         }
     }
@@ -1661,7 +1685,8 @@ impl Session {
                 let start = self
                     .resources
                     .render()
-                    .volume_request_start()
+                    .transport()
+                    .request_start()
                     .filter(|start| {
                         request_id == Some(start.request_id)
                             && self.active_volume_request_id() == Some(start.request_id)
@@ -1912,7 +1937,7 @@ impl Session {
         // one complete network round trip between every frame even though the renderer itself can
         // sustain interactive rates. Pointer events are coalesced per browser paint; the socket
         // and global render queue then discard superseded poses and retain the newest one.
-        if !render.volume_interactive_raf_pending() {
+        if !render.presentation().interactive_raf_pending() {
             render.apply(crate::app::RenderCommand::InteractiveFrameScheduled);
             let frame_identity = identity.clone();
             request_animation_frame(move || {
@@ -1926,13 +1951,14 @@ impl Session {
         let settle_ms = self
             .resources
             .render()
-            .volume_interaction_profiles()
+            .interaction()
+            .profiles()
             .get(&profile_key)
             .and_then(|profile| profile.settled_ms);
         let settle_ms = interaction_settle_delay_ms(settle_ms);
         spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(settle_ms).await;
-            if render.volume_preview_generation() == generation
+            if render.presentation().preview_generation() == generation
                 && self.workspace_requests.accepts(&identity)
             {
                 render.apply(crate::app::RenderCommand::InteractivePreviewFinished);
@@ -2013,7 +2039,12 @@ impl Session {
     }
 
     pub(in crate::app) fn queue_scene_mutation(self, mutation: SceneMutation) {
-        let Some(ticket) = self.resources.render().enqueue_scene_mutation(mutation) else {
+        let Some(ticket) = self
+            .resources
+            .render()
+            .invalidation()
+            .enqueue_scene_mutation(mutation)
+        else {
             self.update_busy();
             return;
         };
@@ -2049,7 +2080,10 @@ impl Session {
                 .await;
             // The originating coordinator must observe every terminal result. Whether its tab is
             // currently visible controls presentation only, never state-machine cleanup.
-            let Some(completion) = render.complete_scene_mutation(ticket.revision) else {
+            let Some(completion) = render
+                .invalidation()
+                .complete_scene_mutation(ticket.revision)
+            else {
                 return;
             };
             let active = self.workspace_requests.accepts(&identity);
@@ -2112,7 +2146,7 @@ impl Session {
                 );
                 return;
             }
-            if render.channel_tile_dirty() {
+            if render.invalidation().channel_tile_dirty() {
                 render.apply(crate::app::RenderCommand::ChannelTilesSynchronized);
                 runtime.apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                 if active {

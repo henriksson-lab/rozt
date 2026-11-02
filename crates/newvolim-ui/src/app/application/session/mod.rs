@@ -583,7 +583,7 @@ impl Session {
         {
             if let Some(owner) = existing {
                 owner.block_for_publication_conflict();
-                if let Some(socket) = owner.render.socket() {
+                if let Some(socket) = owner.render.transport().socket() {
                     let _ = socket.borrow().ws.close();
                 }
                 owner.render.apply(RenderCommand::SocketDetached);
@@ -600,7 +600,7 @@ impl Session {
         {
             let render = existing.expect("checked above").render;
             render.cancel_async_presentations();
-            if let Some(socket) = render.socket() {
+            if let Some(socket) = render.transport().socket() {
                 let _ = socket.borrow().ws.close();
             }
             render.apply(RenderCommand::SocketDetached);
@@ -932,11 +932,12 @@ impl Session {
         if self.resources.presentation().renderer().get_untracked() == Renderer::Browser {
             return self.render_in_browser(dataset);
         }
-        let interactive = self.resources.render().volume_preview();
+        let interactive = self.resources.render().presentation().preview();
         let in_flight_interactive = self
             .resources
             .render()
-            .volume_request_start()
+            .transport()
+            .request_start()
             .filter(|request| self.active_volume_request_id() == Some(request.request_id))
             .is_some_and(|request| request.interactive);
         if self.active_volume_request_id().is_some()
@@ -953,7 +954,8 @@ impl Session {
         let profile = self
             .resources
             .render()
-            .volume_interaction_profiles()
+            .interaction()
+            .profiles()
             .get(&profile_key)
             .copied()
             .unwrap_or(VolumeInteractionProfile {
@@ -975,6 +977,7 @@ impl Session {
         let (width, height) = self
             .resources
             .render()
+            .nodes()
             .volume_pane()
             .get_untracked()
             .map(|pane| {
@@ -1019,7 +1022,8 @@ impl Session {
         let preview_already_presented = self
             .resources
             .render()
-            .volume_presented_key()
+            .presentation()
+            .presented_key()
             .get_untracked()
             .as_ref()
             == Some(&presentation_key);
@@ -1027,7 +1031,8 @@ impl Session {
         let input_started_ms = self
             .resources
             .render()
-            .volume_input_started_ms()
+            .interaction()
+            .input_started_ms()
             .unwrap_or(started_ms);
         if !interactive {
             self.resources
@@ -1037,7 +1042,8 @@ impl Session {
         let lifecycle_token = self
             .resources
             .render()
-            .request_volume(presentation_key.clone(), "server");
+            .transport()
+            .request(presentation_key.clone(), "server");
         let owner_token = self
             .resources
             .with_tabs(|owners| owners.active().map(|owner| owner.request_token()))
@@ -1080,11 +1086,15 @@ impl Session {
             instance_overlays: self.instance_overlay_requests(),
             movie_scene,
         };
-        let installed_scene = self.resources.render().volume_wire_scene();
+        let installed_scene = self.resources.render().transport().wire_scene();
         let scene_revision = match installed_scene.clone() {
             Some((revision, installed)) if installed == scene => revision,
             _ => {
-                let revision = self.resources.render().allocate_scene_revision();
+                let revision = self
+                    .resources
+                    .render()
+                    .transport()
+                    .allocate_scene_revision();
                 let message = BinarySetVolumeScene {
                     scene_revision: revision,
                     scene: scene.clone(),
@@ -1273,6 +1283,7 @@ impl Session {
         let (width, height) = self
             .resources
             .render()
+            .nodes()
             .volume_pane()
             .get_untracked()
             .map(|pane| physical_size(&pane))

@@ -27,7 +27,7 @@ impl RenderLifecycleController {
     }
 
     pub(in crate::app) fn allocate_request_id(self) -> u64 {
-        self.resources.render().allocate_request_id()
+        self.resources.render().transport().allocate_request_id()
     }
 
     pub(in crate::app) fn send_binary(
@@ -37,7 +37,7 @@ impl RenderLifecycleController {
         let bytes = crate::api::encode_websocket_binary::<
             newvolim_api_contracts::endpoints::FrameSocket,
         >(&message)?;
-        let Some(socket) = self.resources.render().socket() else {
+        let Some(socket) = self.resources.render().transport().socket() else {
             return Ok(());
         };
         let mut inner = socket.borrow_mut();

@@ -20,40 +20,299 @@ use crate::app::{
 };
 
 #[derive(Clone, Copy)]
-pub(in crate::app) struct RenderStore {
-    volume_lifecycle: StoredValue<ResourceLifecycle<VolumePresentationKey>>,
+pub(in crate::app) struct VolumeTransportState {
+    lifecycle: StoredValue<ResourceLifecycle<VolumePresentationKey>>,
     browser_request: StoredValue<Option<(RequestToken, VolumePresentationKey)>>,
+    socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
+    generation: StoredValue<u64>,
+    next_request: StoredValue<u64>,
+    request_start: StoredValue<Option<VolumeRequestStart>, LocalStorage>,
+    last_presented_request: StoredValue<u64>,
+    wire_scene: StoredValue<Option<(u64, newvolim_protocol::VolumeScene)>>,
+    next_scene_revision: StoredValue<u64>,
+}
+
+impl VolumeTransportState {
+    fn new() -> Self {
+        Self {
+            lifecycle: StoredValue::new(ResourceLifecycle::default()),
+            browser_request: StoredValue::new(None),
+            socket: StoredValue::new_local(None),
+            generation: StoredValue::new(0),
+            next_request: StoredValue::new(1),
+            request_start: StoredValue::new_local(None),
+            last_presented_request: StoredValue::new(0),
+            wire_scene: StoredValue::new(None),
+            next_scene_revision: StoredValue::new(1),
+        }
+    }
+
+    pub(in crate::app) fn request(
+        self,
+        key: VolumePresentationKey,
+        backend: &'static str,
+    ) -> RequestToken {
+        let mut token = None;
+        self.lifecycle
+            .update_value(|lifecycle| token = Some(lifecycle.request(key, backend)));
+        token.expect("volume lifecycle owner must be live while its session is live")
+    }
+
+    pub(in crate::app) fn begin_session(self) -> u64 {
+        let next = self.generation.get_value().wrapping_add(1);
+        self.generation.set_value(next);
+        self.last_presented_request.set_value(0);
+        self.wire_scene.set_value(None);
+        next
+    }
+
+    pub(in crate::app) fn allocate_request_id(self) -> u64 {
+        let id = self.next_request.get_value();
+        self.next_request.set_value(id.wrapping_add(1).max(1));
+        id
+    }
+
+    pub(in crate::app) fn allocate_scene_revision(self) -> u64 {
+        let revision = self.next_scene_revision.get_value();
+        self.next_scene_revision
+            .set_value(revision.wrapping_add(1).max(1));
+        revision
+    }
+
+    pub(in crate::app) fn socket(self) -> Option<Rc<RefCell<Socket>>> {
+        self.socket.get_value()
+    }
+    pub(in crate::app) fn generation(self) -> u64 {
+        self.generation.get_value()
+    }
+    pub(in crate::app) fn lifecycle(self) -> ResourceLifecycle<VolumePresentationKey> {
+        self.lifecycle.get_value()
+    }
+    pub(in crate::app) fn browser_request(self) -> Option<(RequestToken, VolumePresentationKey)> {
+        self.browser_request.get_value()
+    }
+    pub(in crate::app) fn request_start(self) -> Option<VolumeRequestStart> {
+        self.request_start.get_value()
+    }
+    pub(in crate::app) fn last_presented_request(self) -> u64 {
+        self.last_presented_request.get_value()
+    }
+    pub(in crate::app) fn wire_scene(self) -> Option<(u64, newvolim_protocol::VolumeScene)> {
+        self.wire_scene.get_value()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct VolumePresentationState {
+    presented_key: RwSignal<Option<VolumePresentationKey>>,
+    cached_frame: StoredValue<Option<CachedVolumeFrame>>,
+    decode_generation: StoredValue<u64>,
+    preview: StoredValue<bool>,
+    preview_generation: StoredValue<u64>,
+    interactive_raf_pending: StoredValue<bool>,
+}
+
+impl VolumePresentationState {
+    fn new() -> Self {
+        Self {
+            presented_key: RwSignal::new(None),
+            cached_frame: StoredValue::new(None),
+            decode_generation: StoredValue::new(0),
+            preview: StoredValue::new(false),
+            preview_generation: StoredValue::new(0),
+            interactive_raf_pending: StoredValue::new(false),
+        }
+    }
+
+    pub(in crate::app) fn begin_decode(self) -> u64 {
+        let generation = self.decode_generation.get_value().wrapping_add(1);
+        self.decode_generation.set_value(generation);
+        generation
+    }
+
+    pub(in crate::app) fn cancel_async(self) {
+        self.preview_generation
+            .update_value(|value| *value = value.wrapping_add(1));
+        self.preview.set_value(false);
+    }
+
+    pub(in crate::app) fn presented_key(self) -> ReadSignal<Option<VolumePresentationKey>> {
+        self.presented_key.read_only()
+    }
+    pub(in crate::app) fn cached_frame(self) -> Option<CachedVolumeFrame> {
+        self.cached_frame.get_value()
+    }
+    pub(in crate::app) fn decode_generation(self) -> u64 {
+        self.decode_generation.get_value()
+    }
+    pub(in crate::app) fn preview(self) -> bool {
+        self.preview.get_value()
+    }
+    pub(in crate::app) fn preview_generation(self) -> u64 {
+        self.preview_generation.get_value()
+    }
+    pub(in crate::app) fn interactive_raf_pending(self) -> bool {
+        self.interactive_raf_pending.get_value()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct RenderInvalidationState {
     volume_dirty: StoredValue<bool>,
     ortho_dirty: StoredValue<bool>,
     browser_dirty: StoredValue<bool>,
-    socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
-    socket_generation: StoredValue<u64>,
-    next_request: StoredValue<u64>,
-    volume_request_start: StoredValue<Option<VolumeRequestStart>, LocalStorage>,
-    volume_input_started_ms: StoredValue<Option<f64>>,
-    volume_last_presented_ms: StoredValue<Option<f64>>,
-    volume_last_presented_request: StoredValue<u64>,
-    volume_superseded_frames: StoredValue<u64>,
-    volume_interactive_scale: StoredValue<f64>,
-    volume_interaction_telemetry: StoredValue<Option<VolumeInteractionTelemetry>>,
-    volume_interaction_profiles: StoredValue<HashMap<VolumeProfileKey, VolumeInteractionProfile>>,
-    volume_wire_scene: StoredValue<Option<(u64, newvolim_protocol::VolumeScene)>>,
-    next_volume_scene_revision: StoredValue<u64>,
-    volume_presented_key: RwSignal<Option<VolumePresentationKey>>,
-    volume_cached_frame: StoredValue<Option<CachedVolumeFrame>>,
-    volume_decode_generation: StoredValue<u64>,
-    volume_preview: StoredValue<bool>,
-    volume_preview_generation: StoredValue<u64>,
-    volume_interactive_raf_pending: StoredValue<bool>,
-    scene_mutations: StoredValue<SceneMutationCoordinator>,
     channel_tile_dirty: StoredValue<bool>,
     settings_inflight: StoredValue<bool>,
     settings_dirty: StoredValue<Option<SceneSettings>>,
-    chunk_cache: StoredValue<Option<newvolim_residency::ChunkCache>>,
+    scene_mutations: StoredValue<SceneMutationCoordinator>,
+}
+
+impl RenderInvalidationState {
+    fn new() -> Self {
+        Self {
+            volume_dirty: StoredValue::new(false),
+            ortho_dirty: StoredValue::new(false),
+            browser_dirty: StoredValue::new(false),
+            channel_tile_dirty: StoredValue::new(false),
+            settings_inflight: StoredValue::new(false),
+            settings_dirty: StoredValue::new(None),
+            scene_mutations: StoredValue::new(SceneMutationCoordinator::default()),
+        }
+    }
+
+    pub(in crate::app) fn enqueue_scene_mutation(
+        self,
+        mutation: SceneMutation,
+    ) -> Option<SceneMutationTicket> {
+        self.scene_mutations
+            .try_update_value(|coordinator| {
+                match coordinator.apply(SceneMutationCommand::Enqueue(mutation)) {
+                    SceneMutationEffect::Started(ticket) => ticket,
+                    _ => unreachable!(),
+                }
+            })
+            .flatten()
+    }
+
+    pub(in crate::app) fn complete_scene_mutation(
+        self,
+        revision: u64,
+    ) -> Option<SceneMutationCompletion> {
+        self.scene_mutations
+            .try_update_value(|coordinator| {
+                match coordinator.apply(SceneMutationCommand::Complete { revision }) {
+                    SceneMutationEffect::Completed(completion) => completion,
+                    _ => unreachable!(),
+                }
+            })
+            .flatten()
+    }
+
+    pub(in crate::app) fn scene_mutation_busy(self) -> bool {
+        self.scene_mutations
+            .try_with_value(SceneMutationCoordinator::busy)
+            .unwrap_or(false)
+    }
+
+    pub(in crate::app) fn volume_dirty(self) -> bool {
+        self.volume_dirty.get_value()
+    }
+    pub(in crate::app) fn browser_dirty(self) -> bool {
+        self.browser_dirty.get_value()
+    }
+    pub(in crate::app) fn channel_tile_dirty(self) -> bool {
+        self.channel_tile_dirty.get_value()
+    }
+    pub(in crate::app) fn settings_inflight(self) -> bool {
+        self.settings_inflight.get_value()
+    }
+    pub(in crate::app) fn settings_dirty(self) -> Option<SceneSettings> {
+        self.settings_dirty.get_value()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct InteractionTelemetry {
+    input_started_ms: StoredValue<Option<f64>>,
+    last_presented_ms: StoredValue<Option<f64>>,
+    superseded_frames: StoredValue<u64>,
+    interactive_scale: StoredValue<f64>,
+    telemetry: StoredValue<Option<VolumeInteractionTelemetry>>,
+    profiles: StoredValue<HashMap<VolumeProfileKey, VolumeInteractionProfile>>,
+}
+
+impl InteractionTelemetry {
+    fn new() -> Self {
+        Self {
+            input_started_ms: StoredValue::new(None),
+            last_presented_ms: StoredValue::new(None),
+            superseded_frames: StoredValue::new(0),
+            interactive_scale: StoredValue::new(INTERACTION_SCALE_RANGE.0),
+            telemetry: StoredValue::new(None),
+            profiles: StoredValue::new(HashMap::new()),
+        }
+    }
+
+    pub(in crate::app) fn input_started_ms(self) -> Option<f64> {
+        self.input_started_ms.get_value()
+    }
+    pub(in crate::app) fn last_presented_ms(self) -> Option<f64> {
+        self.last_presented_ms.get_value()
+    }
+    pub(in crate::app) fn superseded_frames(self) -> u64 {
+        self.superseded_frames.get_value()
+    }
+    pub(in crate::app) fn interactive_scale(self) -> f64 {
+        self.interactive_scale.get_value()
+    }
+    pub(in crate::app) fn telemetry(self) -> Option<VolumeInteractionTelemetry> {
+        self.telemetry.get_value()
+    }
+    pub(in crate::app) fn profiles(self) -> HashMap<VolumeProfileKey, VolumeInteractionProfile> {
+        self.profiles.get_value()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct PresentationNodes {
     volume_canvas: NodeRef<leptos::html::Canvas>,
     volume_server_canvas: NodeRef<leptos::html::Canvas>,
     volume_pane: NodeRef<leptos::html::Div>,
     ortho_panes: PerPlane<NodeRef<leptos::html::Div>>,
+}
+
+impl PresentationNodes {
+    fn new() -> Self {
+        Self {
+            volume_canvas: NodeRef::new(),
+            volume_server_canvas: NodeRef::new(),
+            volume_pane: NodeRef::new(),
+            ortho_panes: PerPlane::from_fn(|_| NodeRef::new()),
+        }
+    }
+
+    pub(in crate::app) fn volume_canvas(self) -> NodeRef<leptos::html::Canvas> {
+        self.volume_canvas
+    }
+    pub(in crate::app) fn volume_server_canvas(self) -> NodeRef<leptos::html::Canvas> {
+        self.volume_server_canvas
+    }
+    pub(in crate::app) fn volume_pane(self) -> NodeRef<leptos::html::Div> {
+        self.volume_pane
+    }
+    pub(in crate::app) fn ortho_panes(self) -> PerPlane<NodeRef<leptos::html::Div>> {
+        self.ortho_panes
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct RenderStore {
+    transport: VolumeTransportState,
+    presentation: VolumePresentationState,
+    invalidation: RenderInvalidationState,
+    interaction: InteractionTelemetry,
+    nodes: PresentationNodes,
+    chunk_cache: StoredValue<Option<newvolim_residency::ChunkCache>>,
 }
 
 /// Exhaustive lifecycle transitions accepted by the render owner.  Callers describe an event;
@@ -106,240 +365,126 @@ pub(in crate::app) enum RenderCommand {
     ChannelTilesSynchronized,
 }
 
-macro_rules! render_reads {
-    ($(($read:ident, $field:ident, $ty:ty)),+ $(,)?) => {$(
-        pub(in crate::app) fn $read(self) -> $ty { self.$field.get_value() }
-    )+};
-}
-
 impl RenderStore {
-    pub(in crate::app) fn enqueue_scene_mutation(
-        self,
-        mutation: SceneMutation,
-    ) -> Option<SceneMutationTicket> {
-        self.scene_mutations
-            .try_update_value(|coordinator| {
-                match coordinator.apply(SceneMutationCommand::Enqueue(mutation)) {
-                    SceneMutationEffect::Started(ticket) => ticket,
-                    _ => unreachable!(),
-                }
-            })
-            .flatten()
+    pub(in crate::app) fn transport(self) -> VolumeTransportState {
+        self.transport
     }
-
-    pub(in crate::app) fn complete_scene_mutation(
-        self,
-        revision: u64,
-    ) -> Option<SceneMutationCompletion> {
-        self.scene_mutations
-            .try_update_value(|coordinator| {
-                match coordinator.apply(SceneMutationCommand::Complete { revision }) {
-                    SceneMutationEffect::Completed(completion) => completion,
-                    _ => unreachable!(),
-                }
-            })
-            .flatten()
+    pub(in crate::app) fn presentation(self) -> VolumePresentationState {
+        self.presentation
     }
-
-    pub(in crate::app) fn scene_mutation_busy(self) -> bool {
-        self.scene_mutations
-            .try_with_value(SceneMutationCoordinator::busy)
-            .unwrap_or(false)
+    pub(in crate::app) fn invalidation(self) -> RenderInvalidationState {
+        self.invalidation
     }
-
-    pub(in crate::app) fn request_volume(
-        self,
-        key: VolumePresentationKey,
-        backend: &'static str,
-    ) -> RequestToken {
-        let mut token = None;
-        self.volume_lifecycle
-            .update_value(|lifecycle| token = Some(lifecycle.request(key, backend)));
-        token.expect("volume lifecycle owner must be live while its session is live")
+    pub(in crate::app) fn interaction(self) -> InteractionTelemetry {
+        self.interaction
     }
-    render_reads!(
-        (
-            volume_lifecycle,
-            volume_lifecycle,
-            ResourceLifecycle<VolumePresentationKey>
-        ),
-        (
-            browser_request,
-            browser_request,
-            Option<(RequestToken, VolumePresentationKey)>
-        ),
-        (volume_dirty, volume_dirty, bool),
-        (browser_dirty, browser_dirty, bool),
-        (socket_generation, socket_generation, u64),
-        (
-            volume_input_started_ms,
-            volume_input_started_ms,
-            Option<f64>
-        ),
-        (
-            volume_last_presented_ms,
-            volume_last_presented_ms,
-            Option<f64>
-        ),
-        (
-            volume_last_presented_request,
-            volume_last_presented_request,
-            u64
-        ),
-        (volume_superseded_frames, volume_superseded_frames, u64),
-        (volume_interactive_scale, volume_interactive_scale, f64),
-        (
-            volume_interaction_telemetry,
-            volume_interaction_telemetry,
-            Option<VolumeInteractionTelemetry>
-        ),
-        (
-            volume_interaction_profiles,
-            volume_interaction_profiles,
-            HashMap<VolumeProfileKey, VolumeInteractionProfile>
-        ),
-        (
-            volume_wire_scene,
-            volume_wire_scene,
-            Option<(u64, newvolim_protocol::VolumeScene)>
-        ),
-        (
-            volume_cached_frame,
-            volume_cached_frame,
-            Option<CachedVolumeFrame>
-        ),
-        (volume_decode_generation, volume_decode_generation, u64),
-        (volume_preview, volume_preview, bool),
-        (volume_preview_generation, volume_preview_generation, u64),
-        (
-            volume_interactive_raf_pending,
-            volume_interactive_raf_pending,
-            bool
-        ),
-        (channel_tile_dirty, channel_tile_dirty, bool),
-        (settings_inflight, settings_inflight, bool),
-        (settings_dirty, settings_dirty, Option<SceneSettings>),
-        (
-            chunk_cache,
-            chunk_cache,
-            Option<newvolim_residency::ChunkCache>
-        )
-    );
-
-    pub(in crate::app) fn begin_socket_session(self) -> u64 {
-        let next = self.socket_generation.get_value().wrapping_add(1);
-        self.socket_generation.set_value(next);
-        self.volume_last_presented_request.set_value(0);
-        self.volume_wire_scene.set_value(None);
-        next
+    pub(in crate::app) fn nodes(self) -> PresentationNodes {
+        self.nodes
     }
-
-    pub(in crate::app) fn allocate_request_id(self) -> u64 {
-        let id = self.next_request.get_value();
-        self.next_request.set_value(id.wrapping_add(1).max(1));
-        id
-    }
-
-    pub(in crate::app) fn allocate_scene_revision(self) -> u64 {
-        let revision = self.next_volume_scene_revision.get_value();
-        self.next_volume_scene_revision
-            .set_value(revision.wrapping_add(1).max(1));
-        revision
-    }
-
-    pub(in crate::app) fn begin_frame_decode(self) -> u64 {
-        let generation = self.volume_decode_generation.get_value().wrapping_add(1);
-        self.volume_decode_generation.set_value(generation);
-        generation
+    pub(in crate::app) fn chunk_cache(self) -> Option<newvolim_residency::ChunkCache> {
+        self.chunk_cache.get_value()
     }
 
     pub(in crate::app) fn begin_interactive_preview(self, now_ms: f64) -> u64 {
-        let generation = self.volume_preview_generation.get_value().wrapping_add(1);
-        self.volume_input_started_ms.set_value(Some(now_ms));
-        self.volume_preview.set_value(true);
-        self.volume_preview_generation.set_value(generation);
+        let generation = self
+            .presentation
+            .preview_generation
+            .get_value()
+            .wrapping_add(1);
+        self.interaction.input_started_ms.set_value(Some(now_ms));
+        self.presentation.preview.set_value(true);
+        self.presentation.preview_generation.set_value(generation);
         generation
     }
 
     pub(in crate::app) fn cancel_async_presentations(self) {
-        self.volume_preview_generation
-            .update_value(|v| *v = v.wrapping_add(1));
-        self.socket_generation
-            .update_value(|v| *v = v.wrapping_add(1));
-        self.volume_preview.set_value(false);
+        self.presentation.cancel_async();
+        self.transport
+            .generation
+            .update_value(|value| *value = value.wrapping_add(1));
     }
 
     pub(in crate::app) fn apply(self, command: RenderCommand) {
         match command {
-            RenderCommand::SettingsQueued(v) => self.settings_dirty.set_value(Some(v)),
-            RenderCommand::SettingsWriteStarted => self.settings_inflight.set_value(true),
-            RenderCommand::SettingsWriteFinished => self.settings_inflight.set_value(false),
-            RenderCommand::SettingsQueueDrained => self.settings_dirty.set_value(None),
-            RenderCommand::OrthoSynchronized => self.ortho_dirty.set_value(false),
-            RenderCommand::SocketAttached(v) => self.socket.set_value(Some(v)),
-            RenderCommand::SocketDetached => self.socket.set_value(None),
-            RenderCommand::SocketSceneCleared => self.volume_wire_scene.set_value(None),
+            RenderCommand::SettingsQueued(v) => self.invalidation.settings_dirty.set_value(Some(v)),
+            RenderCommand::SettingsWriteStarted => {
+                self.invalidation.settings_inflight.set_value(true)
+            }
+            RenderCommand::SettingsWriteFinished => {
+                self.invalidation.settings_inflight.set_value(false)
+            }
+            RenderCommand::SettingsQueueDrained => self.invalidation.settings_dirty.set_value(None),
+            RenderCommand::OrthoSynchronized => self.invalidation.ortho_dirty.set_value(false),
+            RenderCommand::SocketAttached(v) => self.transport.socket.set_value(Some(v)),
+            RenderCommand::SocketDetached => self.transport.socket.set_value(None),
+            RenderCommand::SocketSceneCleared => self.transport.wire_scene.set_value(None),
             RenderCommand::SocketSceneInstalled(revision, scene) => {
-                self.volume_wire_scene.set_value(Some((revision, scene)))
+                self.transport.wire_scene.set_value(Some((revision, scene)))
             }
-            RenderCommand::LifecycleReset => {
-                self.volume_lifecycle.update_value(ResourceLifecycle::reset)
-            }
+            RenderCommand::LifecycleReset => self
+                .transport
+                .lifecycle
+                .update_value(ResourceLifecycle::reset),
             RenderCommand::LifecyclePresenting(token, key) => {
-                self.volume_lifecycle.update_value(|v| {
+                self.transport.lifecycle.update_value(|v| {
                     v.presenting(token, &key);
                 });
             }
             RenderCommand::LifecycleRefining(token, key) => {
-                self.volume_lifecycle.update_value(|v| {
+                self.transport.lifecycle.update_value(|v| {
                     v.refining(token, &key);
                 });
             }
             RenderCommand::LifecycleFailed(token, key, error) => {
-                self.volume_lifecycle.update_value(|v| {
+                self.transport.lifecycle.update_value(|v| {
                     v.fail(token, &key, error);
                 });
             }
-            RenderCommand::BrowserInvalidated => self.browser_dirty.set_value(true),
+            RenderCommand::BrowserInvalidated => self.invalidation.browser_dirty.set_value(true),
             RenderCommand::BrowserRequestStarted(token, key) => {
-                self.browser_request.set_value(Some((token, key)));
-                self.browser_dirty.set_value(false);
+                self.transport.browser_request.set_value(Some((token, key)));
+                self.invalidation.browser_dirty.set_value(false);
             }
-            RenderCommand::BrowserRequestFinished => self.browser_request.set_value(None),
-            RenderCommand::VolumeInvalidated => self.volume_dirty.set_value(true),
-            RenderCommand::VolumeSchedulingStarted => self.volume_dirty.set_value(false),
+            RenderCommand::BrowserRequestFinished => self.transport.browser_request.set_value(None),
+            RenderCommand::VolumeInvalidated => self.invalidation.volume_dirty.set_value(true),
+            RenderCommand::VolumeSchedulingStarted => {
+                self.invalidation.volume_dirty.set_value(false)
+            }
             RenderCommand::RequestTrackingStarted(v) => {
-                self.volume_request_start.set_value(Some(v))
+                self.transport.request_start.set_value(Some(v))
             }
-            RenderCommand::RequestTrackingFinished => self.volume_request_start.set_value(None),
+            RenderCommand::RequestTrackingFinished => self.transport.request_start.set_value(None),
             RenderCommand::PresentedRequestAdvanced(v) => {
-                self.volume_last_presented_request.set_value(v)
+                self.transport.last_presented_request.set_value(v)
             }
-            RenderCommand::PresentedKeyChanged(v) => self.volume_presented_key.set(v),
-            RenderCommand::CachedFrameChanged(v) => self.volume_cached_frame.set_value(v),
-            RenderCommand::FramePresentedAt(v) => self.volume_last_presented_ms.set_value(Some(v)),
+            RenderCommand::PresentedKeyChanged(v) => self.presentation.presented_key.set(v),
+            RenderCommand::CachedFrameChanged(v) => self.presentation.cached_frame.set_value(v),
+            RenderCommand::FramePresentedAt(v) => {
+                self.interaction.last_presented_ms.set_value(Some(v))
+            }
             RenderCommand::SupersededFrameObserved => self
-                .volume_superseded_frames
+                .interaction
+                .superseded_frames
                 .update_value(|v| *v = v.saturating_add(1)),
             RenderCommand::InteractionProfileSelected { scale, telemetry } => {
-                self.volume_interactive_scale.set_value(scale);
-                self.volume_interaction_telemetry.set_value(telemetry);
+                self.interaction.interactive_scale.set_value(scale);
+                self.interaction.telemetry.set_value(telemetry);
             }
-            RenderCommand::SettledInputStarted => self.volume_input_started_ms.set_value(None),
+            RenderCommand::SettledInputStarted => self.interaction.input_started_ms.set_value(None),
             RenderCommand::InteractionProfileSampled {
                 key,
                 profile,
                 scale,
                 telemetry,
             } => {
-                self.volume_interaction_profiles.update_value(|profiles| {
+                self.interaction.profiles.update_value(|profiles| {
                     profiles.insert(key, profile);
                 });
-                self.volume_interactive_scale.set_value(scale);
-                self.volume_interaction_telemetry.set_value(Some(telemetry));
+                self.interaction.interactive_scale.set_value(scale);
+                self.interaction.telemetry.set_value(Some(telemetry));
             }
             RenderCommand::SettledProfileSampled { key, wall_ms } => {
-                self.volume_interaction_profiles.update_value(|profiles| {
+                self.interaction.profiles.update_value(|profiles| {
                     let profile = profiles.entry(key).or_insert(VolumeInteractionProfile {
                         scale: INTERACTION_SCALE_RANGE.0,
                         telemetry: None,
@@ -352,78 +497,34 @@ impl RenderStore {
                     );
                 })
             }
-            RenderCommand::InteractivePreviewFinished => self.volume_preview.set_value(false),
+            RenderCommand::InteractivePreviewFinished => self.presentation.preview.set_value(false),
             RenderCommand::InteractiveFrameScheduled => {
-                self.volume_interactive_raf_pending.set_value(true)
+                self.presentation.interactive_raf_pending.set_value(true)
             }
             RenderCommand::InteractiveFrameDispatched => {
-                self.volume_interactive_raf_pending.set_value(false)
+                self.presentation.interactive_raf_pending.set_value(false)
             }
-            RenderCommand::ChannelTilesInvalidated => self.channel_tile_dirty.set_value(true),
-            RenderCommand::ChannelTilesSynchronized => self.channel_tile_dirty.set_value(false),
+            RenderCommand::ChannelTilesInvalidated => {
+                self.invalidation.channel_tile_dirty.set_value(true)
+            }
+            RenderCommand::ChannelTilesSynchronized => {
+                self.invalidation.channel_tile_dirty.set_value(false)
+            }
         }
     }
 }
 
 impl RenderStore {
-    pub(in crate::app) fn volume_presented_key(self) -> ReadSignal<Option<VolumePresentationKey>> {
-        self.volume_presented_key.read_only()
-    }
-    pub(in crate::app) fn socket(self) -> Option<Rc<RefCell<Socket>>> {
-        self.socket.get_value()
-    }
-    pub(in crate::app) fn volume_request_start(self) -> Option<VolumeRequestStart> {
-        self.volume_request_start.get_value()
-    }
-    pub(in crate::app) fn volume_canvas(self) -> NodeRef<leptos::html::Canvas> {
-        self.volume_canvas
-    }
-    pub(in crate::app) fn volume_server_canvas(self) -> NodeRef<leptos::html::Canvas> {
-        self.volume_server_canvas
-    }
-    pub(in crate::app) fn volume_pane(self) -> NodeRef<leptos::html::Div> {
-        self.volume_pane
-    }
-    pub(in crate::app) fn ortho_panes(self) -> PerPlane<NodeRef<leptos::html::Div>> {
-        self.ortho_panes
-    }
     pub fn new() -> Self {
         Self {
-            volume_lifecycle: StoredValue::new(ResourceLifecycle::default()),
-            browser_request: StoredValue::new(None),
-            volume_dirty: StoredValue::new(false),
-            ortho_dirty: StoredValue::new(false),
-            browser_dirty: StoredValue::new(false),
-            socket: StoredValue::new_local(None),
-            socket_generation: StoredValue::new(0),
-            next_request: StoredValue::new(1),
-            volume_request_start: StoredValue::new_local(None),
-            volume_input_started_ms: StoredValue::new(None),
-            volume_last_presented_ms: StoredValue::new(None),
-            volume_last_presented_request: StoredValue::new(0),
-            volume_superseded_frames: StoredValue::new(0),
-            volume_interactive_scale: StoredValue::new(INTERACTION_SCALE_RANGE.0),
-            volume_interaction_telemetry: StoredValue::new(None),
-            volume_interaction_profiles: StoredValue::new(HashMap::new()),
-            volume_wire_scene: StoredValue::new(None),
-            next_volume_scene_revision: StoredValue::new(1),
-            volume_presented_key: RwSignal::new(None),
-            volume_cached_frame: StoredValue::new(None),
-            volume_decode_generation: StoredValue::new(0),
-            volume_preview: StoredValue::new(false),
-            volume_preview_generation: StoredValue::new(0),
-            volume_interactive_raf_pending: StoredValue::new(false),
-            scene_mutations: StoredValue::new(SceneMutationCoordinator::default()),
-            channel_tile_dirty: StoredValue::new(false),
-            settings_inflight: StoredValue::new(false),
-            settings_dirty: StoredValue::new(None),
+            transport: VolumeTransportState::new(),
+            presentation: VolumePresentationState::new(),
+            invalidation: RenderInvalidationState::new(),
+            interaction: InteractionTelemetry::new(),
+            nodes: PresentationNodes::new(),
             chunk_cache: StoredValue::new(Some(newvolim_residency::ChunkCache::new(
                 CHUNK_CACHE_WORDS,
             ))),
-            volume_canvas: NodeRef::new(),
-            volume_server_canvas: NodeRef::new(),
-            volume_pane: NodeRef::new(),
-            ortho_panes: PerPlane::from_fn(|_| NodeRef::new()),
         }
     }
 
@@ -432,33 +533,40 @@ impl RenderStore {
     /// Cache keys intentionally remain compact dataset-local identities. Replacing the complete
     /// cache bundle here makes it impossible to reuse data from a previous origin accidentally.
     pub fn reset_authority(self) {
-        self.socket_generation
+        self.transport
+            .generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
-        if let Some(socket) = self.socket.get_value() {
+        if let Some(socket) = self.transport.socket.get_value() {
             let _ = socket.borrow().ws.close();
         }
-        self.socket.set_value(None);
-        self.volume_lifecycle.update_value(ResourceLifecycle::reset);
-        self.volume_decode_generation
+        self.transport.socket.set_value(None);
+        self.transport
+            .lifecycle
+            .update_value(ResourceLifecycle::reset);
+        self.presentation
+            .decode_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
-        self.volume_preview_generation
+        self.presentation
+            .preview_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
-        self.browser_request.set_value(None);
-        self.volume_dirty.set_value(false);
-        self.ortho_dirty.set_value(false);
-        self.browser_dirty.set_value(false);
-        self.volume_wire_scene.set_value(None);
-        self.volume_presented_key.set(None);
-        self.volume_cached_frame.set_value(None);
-        self.volume_request_start.set_value(None);
-        self.volume_preview.set_value(false);
-        self.volume_interactive_raf_pending.set_value(false);
-        self.scene_mutations.update_value(|coordinator| {
-            coordinator.apply(SceneMutationCommand::Reset);
-        });
-        self.channel_tile_dirty.set_value(false);
-        self.settings_inflight.set_value(false);
-        self.settings_dirty.set_value(None);
+        self.transport.browser_request.set_value(None);
+        self.invalidation.volume_dirty.set_value(false);
+        self.invalidation.ortho_dirty.set_value(false);
+        self.invalidation.browser_dirty.set_value(false);
+        self.transport.wire_scene.set_value(None);
+        self.presentation.presented_key.set(None);
+        self.presentation.cached_frame.set_value(None);
+        self.transport.request_start.set_value(None);
+        self.presentation.preview.set_value(false);
+        self.presentation.interactive_raf_pending.set_value(false);
+        self.invalidation
+            .scene_mutations
+            .update_value(|coordinator| {
+                coordinator.apply(SceneMutationCommand::Reset);
+            });
+        self.invalidation.channel_tile_dirty.set_value(false);
+        self.invalidation.settings_inflight.set_value(false);
+        self.invalidation.settings_dirty.set_value(None);
         self.chunk_cache
             .set_value(Some(newvolim_residency::ChunkCache::new(CHUNK_CACHE_WORDS)));
     }

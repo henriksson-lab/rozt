@@ -284,33 +284,34 @@ impl Session {
 
     pub(in crate::app) fn volume_lifecycle_pending(self) -> bool {
         matches!(
-            self.resources.render().volume_lifecycle().phase(),
+            self.resources.render().transport().lifecycle().phase(),
             ResourcePhase::Requested { .. } | ResourcePhase::Refining { .. }
         )
     }
 
     pub(in crate::app) fn volume_lifecycle_refining(self) -> bool {
         matches!(
-            self.resources.render().volume_lifecycle().phase(),
+            self.resources.render().transport().lifecycle().phase(),
             ResourcePhase::Refining { .. }
         )
     }
 
     pub(in crate::app) fn active_volume_request_id(self) -> Option<u64> {
-        let start = self.resources.render().volume_request_start()?;
+        let start = self.resources.render().transport().request_start()?;
         (!start.owner_token.cancelled()
             && self
                 .resources
                 .render()
-                .volume_lifecycle()
+                .transport()
+                .lifecycle()
                 .accepts(start.lifecycle_token, &start.presentation_key))
         .then_some(start.request_id)
     }
 
     pub(in crate::app) fn update_busy(self) {
         let busy = self.volume_lifecycle_pending()
-            || self.resources.render().scene_mutation_busy()
-            || self.resources.render().settings_inflight()
+            || self.resources.render().invalidation().scene_mutation_busy()
+            || self.resources.render().invalidation().settings_inflight()
             || self.resources.annotations().loading.get_untracked()
             || self
                 .resources
@@ -642,7 +643,7 @@ impl Session {
             .get_untracked()
             .is_none();
         closing_render.cancel_async_presentations();
-        if let Some(socket) = closing_render.socket() {
+        if let Some(socket) = closing_render.transport().socket() {
             let _ = socket.borrow().ws.close();
         }
         closing_render.apply(crate::app::RenderCommand::SocketDetached);

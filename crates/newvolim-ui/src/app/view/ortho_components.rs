@@ -63,7 +63,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         crate::ui_capabilities::PaneCapability::TwoDProfile,
     ));
     let pane_index = plane.index();
-    let node_ref = *session.resources.render().ortho_panes().get(plane);
+    let node_ref = *session.resources.render().nodes().ortho_panes().get(plane);
     let object_canvas = NodeRef::<leptos::html::Canvas>::new();
     let sam_preview_canvas = NodeRef::<leptos::html::Canvas>::new();
     let hidden = move || {

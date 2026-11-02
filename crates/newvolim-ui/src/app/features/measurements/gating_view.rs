@@ -383,6 +383,7 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
         let canvas_mounted = session
             .resources
             .render()
+            .nodes()
             .volume_server_canvas()
             .get()
             .is_some();
@@ -396,7 +397,8 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
             if session
                 .resources
                 .render()
-                .volume_presented_key()
+                .presentation()
+                .presented_key()
                 .get_untracked()
                 .as_ref()
                 == Some(&wanted)
@@ -406,7 +408,8 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
             if session
                 .resources
                 .render()
-                .volume_cached_frame()
+                .presentation()
+                .cached_frame()
                 .is_some_and(|frame| frame.presentation_key == wanted)
             {
                 session.repaint_cached_volume_frame();
@@ -480,7 +483,13 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
         {
             return;
         }
-        let Some(pane) = session.resources.render().volume_pane().get_untracked() else {
+        let Some(pane) = session
+            .resources
+            .render()
+            .nodes()
+            .volume_pane()
+            .get_untracked()
+        else {
             return;
         };
         let rect = pane.get_bounding_client_rect();
@@ -518,16 +527,16 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
             class:panning=move || panning.get()
             class:movie-framing=move || session.resources.presentation().movie().get().is_some()
             class:hidden-pane=hidden
-            node_ref=session.resources.render().volume_pane()
+            node_ref=session.resources.render().nodes().volume_pane()
             on:pointerdown=on_down
             on:pointermove=on_move
             on:pointerup=on_up
             on:pointercancel=on_cancel
             on:wheel=on_wheel
         >
-            <canvas class="pane-canvas" node_ref=session.resources.render().volume_canvas() hidden=move || session.resources.presentation().renderer().get() != Renderer::Browser || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
-            <canvas class="pane-canvas" node_ref=session.resources.render().volume_server_canvas() hidden=move || session.resources.presentation().renderer().get() != Renderer::Server || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
-            {move || match (session.resources.presentation().renderer().get(), session.resources.render().volume_presented_key().get()) {
+            <canvas class="pane-canvas" node_ref=session.resources.render().nodes().volume_canvas() hidden=move || session.resources.presentation().renderer().get() != Renderer::Browser || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
+            <canvas class="pane-canvas" node_ref=session.resources.render().nodes().volume_server_canvas() hidden=move || session.resources.presentation().renderer().get() != Renderer::Server || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
+            {move || match (session.resources.presentation().renderer().get(), session.resources.render().presentation().presented_key().get()) {
                 _ if session.resources.runtime().volume_unrenderable().get().is_some() => view! {
                     <div class="pane-empty pane-unrenderable">
                         <div class="error">{session.resources.runtime().volume_unrenderable().get().unwrap_or_default()}</div>
@@ -715,7 +724,12 @@ fn CubePane() -> impl IntoView {
             session.resources.workspace().voxel_shape.get(),
             hover.get(),
             session.resources.presentation().view_mode().get(),
-            session.resources.render().volume_presented_key().get(),
+            session
+                .resources
+                .render()
+                .presentation()
+                .presented_key()
+                .get(),
         );
         let Some(canvas) = canvas_ref.get() else {
             return;
