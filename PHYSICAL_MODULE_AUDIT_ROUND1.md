@@ -83,10 +83,11 @@ ownership.
       composition without duplicating or partitioning shared cache owners.
 - [x] Semantically decompose `JobsPage` into typed draft owners/components, one launch coordinator,
       and a job-detail projection; eliminate its 62 unrelated local signals.
-- [ ] Split `MeasurementDomainStore`, `RenderStore`, and UI `JobStore` by domain state, request/
+- [x] Split `MeasurementDomainStore`, `RenderStore`, and UI `JobStore` by domain state, request/
       transport lifecycle, presentation cache, DOM handles, and GPU resource ownership.
-      Progress: `MeasurementDomainStore` and `RenderStore` are decomposed into real typed owners;
-      the shared chunk cache remains explicitly shared. UI `JobStore` remains.
+      `MeasurementDomainStore` and `RenderStore` are decomposed into real typed owners; the shared
+      chunk cache remains explicitly shared. UI `JobStore` now has domain/projection, request
+      lifecycle, and presentation owners with four explicit cross-owner coordinators.
 - [ ] Continue moving feature request/mutation workflows off Session while retaining dataset/tab
       lifecycle and genuine cross-capability coordination.
 - [ ] Complete typed shell ownership for notice, busy, layout, status, and error; remove raw writable
@@ -101,3 +102,41 @@ ownership.
 Round two must rerun independent audits after these items are fixed; it is not a reclassification of
 this list. Every actionable finding is fixed or explicitly justified before the main reorganization
 plan can be marked complete.
+
+## Rendering/data-path correctness follow-up
+
+The parallel data-path audit found additional ownership defects that must be fixed before round two:
+
+- [x] Replace serialized source-plan/display/volume cache keys with typed identities containing
+      server origin, complete dataset/source authority, placement, level, timepoint, and pane stream.
+      `SourcePlanKey`, `PlaneDisplayKey`, and `VolumePresentationKey` are typed; source plans include
+      placement bits and authority, while volume owners use a unique authority-scoped workspace.
+- [x] Namespace resource pools, tab workspace snapshots, and render caches by server origin and
+      dataset authority; an origin change must atomically retire the old authority's resources.
+      `DatasetAuthority`, `DatasetTabKey`, and `DatasetResourcePool::current_by_authority` now own
+      that invariant, and shared raw caches carry the complete authority in every key.
+- [x] Make raw-label loading progressive and bounded: plan, claim, fetch center-first concurrently,
+      present a first batch, then continue bulk work.
+      Intensity and label tiles now share `ProgressivePlaneFetchPolicy`; labels are planned and
+      priority-sorted before bounded four-way fetches, then assembled from whatever is resident.
+- [x] Split label content, label presentation, and object presentation revisions so style changes
+      cannot invalidate immutable raw label IDs.
+- [x] Carry a typed per-pane `RenderStreamId` through 2D and 3D chunk requests and server batch
+      supersession keys.
+- [x] Replace JSON-inside-JSON label/object query fields with typed body contracts or an explicitly
+      versioned legacy query codec.
+      MessagePack/body contracts now carry typed gates directly; retained GET queries use the
+      strict `QueryValueV1<T>` codec rather than unvalidated strings.
+- [x] Establish one immutable `PlaneViewport` authority for projection, inverse projection, visible
+      bounds, scale bars, tile placement, and input hit radii across XY/XZ/YZ.
+- [x] Consolidate bounded-LRU and single-flight policy into a reusable synchronization-independent
+      cache core with separate browser/server adapters.
+      `newvolim-cache::BoundedCachePolicy` is shared by residency, browser resources, server
+      feature caches, and dataset-resource pooling; threading adapters remain local.
+- [x] Remove unused legacy PNG-label, complete browser-scene, and ray endpoints after confirming
+      that no external consumer depends on them.
+- [x] Unify server and portable render planning into one typed plan/receipt authority.
+      `newvolim-render::planner::{PlannedRender, ExecutedRenderReceipt}` is the shared authority.
+- [x] Bound and retire source-chunk scheduler generation entries by connection/stream lifecycle.
+      The scheduler keys by client and typed stream, tracks active leases/retirement, and applies a
+      4,096-entry bound plus five-minute inactivity expiry.
