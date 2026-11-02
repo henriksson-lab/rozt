@@ -30,7 +30,7 @@ impl AdmissionStorePort {
     }
 
     pub(crate) fn application(&self) -> JobApplicationStore {
-        self.store.application()
+        crate::jobs::application::store_service::JobApplicationStore::new(self.store.clone())
     }
 
     pub(crate) fn registry(&self) -> &'static DefinitionRegistry {

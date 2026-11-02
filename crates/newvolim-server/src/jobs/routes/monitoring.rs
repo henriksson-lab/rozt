@@ -21,9 +21,7 @@ pub(crate) async fn job_output_roots(
 pub(crate) async fn list_jobs(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<JobSummary>>, CanonicalApiError> {
-    state
-        .jobs
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
         .list()
         .map(Json)
         .map_err(canonical_internal)

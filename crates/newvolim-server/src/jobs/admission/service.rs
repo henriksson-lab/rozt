@@ -88,18 +88,20 @@ impl JobAdmissionService {
         let jobs = self.jobs.clone();
         let persisted_actor = actor.clone();
         let job = bounded_storage(move || {
-            jobs.application().coordinator().submit_resolved(
-                resolved.request,
-                resolved.input_root,
-                resolved.feature_root,
-                resolved.additional_input_roots,
-                resolved.additional_inputs,
-                resolved.movie_annotations,
-                persisted_actor,
-                None,
-                deferred,
-                reserved_job_id,
-            )
+            crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
+                .coordinator()
+                .submit_resolved(
+                    resolved.request,
+                    resolved.input_root,
+                    resolved.feature_root,
+                    resolved.additional_input_roots,
+                    resolved.additional_inputs,
+                    resolved.movie_annotations,
+                    persisted_actor,
+                    None,
+                    deferred,
+                    reserved_job_id,
+                )
         })
         .await
         .map_err(|message| JobAdmissionError {

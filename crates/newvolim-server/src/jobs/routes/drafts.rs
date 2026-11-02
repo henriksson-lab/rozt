@@ -50,8 +50,11 @@ pub(crate) async fn create_job_launch_draft(
     let jobs = state.jobs.clone();
     let owner = identity.0;
     bounded_storage(move || {
-        jobs.batches()
-            .create_launch_draft(&owner, request, compatibility)
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&jobs).create_launch_draft(
+            &owner,
+            request,
+            compatibility,
+        )
     })
     .await
     .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
@@ -65,9 +68,7 @@ pub(crate) async fn get_job_launch_draft(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
     let id = path.id;
-    state
-        .jobs
-        .batches()
+    crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
         .launch_draft(&identity.0, &id)
         .map(Json)
         .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
@@ -80,9 +81,7 @@ pub(crate) async fn patch_job_launch_draft(
     Json(patch): Json<PatchJobLaunchDraftRequest>,
 ) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
     let id = path.id;
-    let current = state
-        .jobs
-        .batches()
+    let current = crate::jobs::application::batch_store::JobBatchStore::from_store(&state.jobs)
         .launch_draft(&identity.0, &id)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let compatibility = resolve_compatibility(
@@ -106,8 +105,12 @@ pub(crate) async fn patch_job_launch_draft(
     let jobs = state.jobs.clone();
     let owner = identity.0;
     bounded_storage(move || {
-        jobs.batches()
-            .patch_launch_draft(&owner, &id, patch, compatibility)
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&jobs).patch_launch_draft(
+            &owner,
+            &id,
+            patch,
+            compatibility,
+        )
     })
     .await
     .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
@@ -123,9 +126,12 @@ pub(crate) async fn delete_job_launch_draft(
     let id = path.id;
     let jobs = state.jobs.clone();
     let owner = identity.0;
-    bounded_storage(move || jobs.batches().delete_launch_draft(&owner, &id))
-        .await
-        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
-        .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
+    bounded_storage(move || {
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&jobs)
+            .delete_launch_draft(&owner, &id)
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map(|()| StatusCode::NO_CONTENT)
+    .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }

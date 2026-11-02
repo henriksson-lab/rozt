@@ -59,25 +59,6 @@ impl JobStore {
             .acquire_reads(datasets)
             .await
     }
-    pub const MAX_BATCH_JOBS: usize =
-        crate::jobs::admission::scheduler::JobAdmissionScheduler::MAX_BATCH_JOBS;
-
-    pub(crate) fn admission(&self) -> crate::jobs::admission::scheduler::JobAdmissionScheduler {
-        crate::jobs::admission::scheduler::JobAdmissionScheduler::new(
-            crate::jobs::admission::store_port::AdmissionStorePort::new(self.clone()),
-        )
-    }
-
-    pub(crate) fn application(
-        &self,
-    ) -> crate::jobs::application::store_service::JobApplicationStore {
-        crate::jobs::application::store_service::JobApplicationStore::new(self.clone())
-    }
-
-    pub(crate) fn batches(&self) -> crate::jobs::application::batch_store::JobBatchStore {
-        crate::jobs::application::batch_store::JobBatchStore::new(self.repository.clone())
-    }
-
     pub(crate) fn open_with_registry(
         definition_registry: &'static DefinitionRegistry,
         mut root: PathBuf,

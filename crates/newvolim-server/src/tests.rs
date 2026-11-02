@@ -2455,13 +2455,13 @@ fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_ab
         .unwrap();
     crate::jobs::recovery::service::JobRecovery::recover_clear_intents(&jobs).unwrap();
     assert_eq!(
-        jobs.application()
+        crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
             .coordinator()
             .prepared_clear_intents()
             .unwrap(),
         vec![(clear_id.clone(), vec!["job-visible".into()])]
     );
-    jobs.application()
+    crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
         .coordinator()
         .reconcile_prepared_clear(&clear_id, false)
         .unwrap();

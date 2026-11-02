@@ -1,4 +1,5 @@
 use crate::jobs::repository::owner::JobRepository;
+use crate::jobs::store::JobStore;
 use newvolim_protocol::{
     CreateJobLaunchDraftRequest, JobBatchId, JobBatchMode, JobBatchSubmissionResult,
     JobBatchSummary, JobCompatibilityResult, JobLaunchDraft, PatchJobLaunchDraftRequest,
@@ -12,6 +13,10 @@ pub(crate) struct JobBatchStore {
 impl JobBatchStore {
     pub(crate) fn new(repository: JobRepository) -> Self {
         Self { repository }
+    }
+
+    pub(crate) fn from_store(store: &JobStore) -> Self {
+        Self::new(store.repository.clone())
     }
 
     pub fn create_launch_draft(

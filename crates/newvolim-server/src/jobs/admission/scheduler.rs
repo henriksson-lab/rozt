@@ -9,6 +9,7 @@ use crate::jobs::repository::{
     records::StoredJob,
     upload_lease::{acquire_upload_lease, release_upload_lease},
 };
+use crate::jobs::store::JobStore;
 use newvolim_protocol::{
     BuiltinJobDefinition, JobDefinitionVersion, JobEvent, JobLifecycleState, JobManifest,
     JobProgress, JobStateMachine, JobSubmission, JobSummary, PinnedDatasetInput,
@@ -36,6 +37,10 @@ impl JobAdmissionScheduler {
 
     pub(crate) fn new(port: AdmissionStorePort) -> Self {
         Self { port }
+    }
+
+    pub(crate) fn from_store(store: JobStore) -> Self {
+        Self::new(AdmissionStorePort::new(store))
     }
 
     /// Perform the durable store's validation and output admission checks without creating a

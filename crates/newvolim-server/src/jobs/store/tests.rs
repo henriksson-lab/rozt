@@ -202,8 +202,7 @@ fn stale_output_reservations_are_reaped_and_corruption_is_quarantined() {
     fs::write(&corrupt, b"not json").unwrap();
 
     assert_eq!(
-        store
-            .application()
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
             .reap_stale_output_reservations()
             .unwrap(),
         1
@@ -340,8 +339,7 @@ async fn submission_requires_a_pinned_input_before_starting_a_job() {
         payload: json!({}),
         output: JobOutputTarget::default(),
     };
-    let error = store
-        .admission()
+    let error = crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
         .submit(
             request,
             root.path().join("source.ome.zarr"),
@@ -354,7 +352,12 @@ async fn submission_requires_a_pinned_input_before_starting_a_job() {
         )
         .unwrap_err();
     assert!(error.contains("pinned input dataset version"), "{error}");
-    assert!(store.application().list().unwrap().is_empty());
+    assert!(
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .list()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[cfg(unix)]
@@ -379,36 +382,41 @@ async fn multi_input_job_does_not_start_when_any_pinned_version_mismatches() {
     let stale = root.path().join("stale.ome.zarr");
     fs::create_dir_all(&primary).unwrap();
     fs::create_dir_all(&stale).unwrap();
-    let summary = store
-        .admission()
-        .submit_deferred(
-            JobSubmission {
-                definition_id: BuiltinJobDefinition::InspectDataset.id().into(),
-                input_dataset: DatasetId("primary".into()),
-                input_dataset_version: Some(DatasetVersion(7)),
-                payload: json!({}),
-                output: JobOutputTarget::default(),
-            },
-            primary.clone(),
-            primary,
-            vec![stale],
-            vec![PinnedDatasetInput {
-                dataset_id: DatasetId("stale".into()),
-                expected_version: DatasetVersion(8).try_into().unwrap(),
-                locator: PinnedDatasetLocator::default(),
-                source_revision: String::new(),
-                access: DatasetAccess::Read,
-            }],
-            None,
-            "test".into(),
-            None,
-        )
+    let summary =
+        crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
+            .submit_deferred(
+                JobSubmission {
+                    definition_id: BuiltinJobDefinition::InspectDataset.id().into(),
+                    input_dataset: DatasetId("primary".into()),
+                    input_dataset_version: Some(DatasetVersion(7)),
+                    payload: json!({}),
+                    output: JobOutputTarget::default(),
+                },
+                primary.clone(),
+                primary,
+                vec![stale],
+                vec![PinnedDatasetInput {
+                    dataset_id: DatasetId("stale".into()),
+                    expected_version: DatasetVersion(8).try_into().unwrap(),
+                    locator: PinnedDatasetLocator::default(),
+                    source_revision: String::new(),
+                    access: DatasetAccess::Read,
+                }],
+                None,
+                "test".into(),
+                None,
+            )
+            .unwrap();
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
+        .launch_deferred(&summary.id)
         .unwrap();
-    store.admission().launch_deferred(&summary.id).unwrap();
 
     let failed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
-            let detail = store.application().detail(&summary.id).unwrap();
+            let detail =
+                crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+                    .detail(&summary.id)
+                    .unwrap();
             if detail.summary.state == JobLifecycleState::Failed {
                 break detail;
             }
@@ -441,8 +449,7 @@ fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
         group_issues: Vec::new(),
         compatibility_token: "test-token".into(),
     };
-    let created = store
-        .batches()
+    let created = crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
         .create_launch_draft(
             "alice",
             CreateJobLaunchDraftRequest {
@@ -457,24 +464,28 @@ fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
         )
         .unwrap();
     assert_eq!(created.revision, 1);
-    assert!(store.batches().launch_draft("bob", &created.id.0).is_err());
-    assert!(store
-        .batches()
-        .patch_launch_draft(
-            "alice",
-            &created.id.0,
-            PatchJobLaunchDraftRequest {
-                expected_revision: 0,
-                inputs: None,
-                payload: None,
-                output: None,
-            },
-            compatibility.clone(),
-        )
-        .unwrap_err()
-        .contains("revision changed"));
-    let patched = store
-        .batches()
+    assert!(
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
+            .launch_draft("bob", &created.id.0)
+            .is_err()
+    );
+    assert!(
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
+            .patch_launch_draft(
+                "alice",
+                &created.id.0,
+                PatchJobLaunchDraftRequest {
+                    expected_revision: 0,
+                    inputs: None,
+                    payload: None,
+                    output: None,
+                },
+                compatibility.clone(),
+            )
+            .unwrap_err()
+            .contains("revision changed")
+    );
+    let patched = crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
         .patch_launch_draft(
             "alice",
             &created.id.0,
@@ -491,8 +502,7 @@ fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
     drop(store);
     let reopened = bead_store(root.path(), false);
     assert_eq!(
-        reopened
-            .batches()
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&reopened)
             .launch_draft("alice", &created.id.0)
             .unwrap()
             .payload["levels"],
@@ -665,8 +675,7 @@ fn failed_batch_reservation_creates_no_children_and_leaves_no_reservations() {
         ),
     ];
 
-    let error = store
-        .application()
+    let error = crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
         .reserve_batch_outputs(&children)
         .unwrap_err();
     assert!(error.contains("same output destination"), "{error}");
@@ -676,7 +685,12 @@ fn failed_batch_reservation_creates_no_children_and_leaves_no_reservations() {
         .lock()
         .unwrap()
         .is_empty());
-    assert!(store.application().list().unwrap().is_empty());
+    assert!(
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .list()
+            .unwrap()
+            .is_empty()
+    );
     assert!(!store.root().join("batch-child-a").exists());
     assert!(!store.root().join("batch-child-b").exists());
 }
@@ -685,8 +699,7 @@ fn failed_batch_reservation_creates_no_children_and_leaves_no_reservations() {
 fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);
-    let admission = store
-        .batches()
+    let admission = crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
         .begin_batch_admission(
             "owner",
             CONVERT_OMEZARR_DEFINITION,
@@ -713,7 +726,12 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
         .join("launch-batches")
         .join(format!("{}.json", admission.batch_id.0))
         .exists());
-    assert!(store.application().list().unwrap().is_empty());
+    assert!(
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .list()
+            .unwrap()
+            .is_empty()
+    );
     assert!(store
         .publication
         .output_reservations
@@ -726,8 +744,7 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
 fn batch_cancellation_checkpoints_each_dispatched_child() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);
-    let batch = store
-        .batches()
+    let batch = crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
         .save_batch(
             "owner",
             CONVERT_OMEZARR_DEFINITION,
@@ -738,33 +755,30 @@ fn batch_cancellation_checkpoints_each_dispatched_child() {
         .unwrap();
 
     assert_eq!(
-        store
-            .batches()
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
             .prepare_batch_cancellation("owner", &batch.batch_id.0)
             .unwrap(),
         vec!["child-a".to_owned(), "child-b".to_owned()]
     );
-    store
-        .batches()
+    crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
         .record_batch_cancellation_dispatched(&batch.batch_id.0, "child-a")
         .unwrap();
     assert_eq!(
-        store
-            .batches()
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
             .batch_cancellation_remaining(&batch.batch_id.0)
             .unwrap()
             .unwrap(),
         vec!["child-b".to_owned()]
     );
-    store
-        .batches()
+    crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
         .record_batch_cancellation_dispatched(&batch.batch_id.0, "child-b")
         .unwrap();
-    assert!(store
-        .batches()
-        .batch_cancellation_remaining(&batch.batch_id.0)
-        .unwrap()
-        .is_none());
+    assert!(
+        crate::jobs::application::batch_store::JobBatchStore::from_store(&store)
+            .batch_cancellation_remaining(&batch.batch_id.0)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -779,12 +793,10 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
         &json!({"id":"upload", "complete":true}),
     )
     .unwrap();
-    store
-        .admission()
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
         .claim_batch_capacity("owner", &[job_id.to_owned()])
         .unwrap();
-    store
-        .admission()
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
         .submit_deferred_for_batch(
             conversion_request("published.ome.zarr"),
             upload_root.clone(),
@@ -825,12 +837,15 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     )
     .unwrap();
 
-    store
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
         .finish_succeeded_from_result(job_id)
         .unwrap();
 
-    let publishing = store.application().detail(job_id).unwrap().summary;
+    let publishing =
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .detail(job_id)
+            .unwrap()
+            .summary;
     assert_eq!(publishing.state, JobLifecycleState::Running);
     assert_eq!(publishing.progress.phase, "publishing");
     assert!(publishing.finished_at_ms.is_none());
@@ -843,13 +858,16 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
         1
     );
 
-    store
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
         .publication_coordinator()
         .acknowledge(job_id)
         .unwrap();
 
-    let published = store.application().detail(job_id).unwrap().summary;
+    let published =
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .detail(job_id)
+            .unwrap()
+            .summary;
     assert_eq!(published.state, JobLifecycleState::Succeeded);
     assert_eq!(published.progress.phase, "complete");
     assert!(published.finished_at_ms.is_some());
@@ -875,12 +893,10 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
         &json!({"id":"upload", "complete":true}),
     )
     .unwrap();
-    store
-        .admission()
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
         .claim_batch_capacity("owner", &[job_id.to_owned()])
         .unwrap();
-    store
-        .admission()
+    crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
         .submit_deferred_for_batch(
             conversion_request("rolled-back.ome.zarr"),
             upload_root.clone(),
@@ -910,14 +926,15 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
 
     let prepared = store.persist_publication_intent(job_id, &output).unwrap();
     publish_separate_output(
-        store.application().output_root_for(&output).unwrap(),
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .output_root_for(&output)
+            .unwrap(),
         &output,
         job_id,
     )
     .unwrap();
     let installed = store.mark_publication_installed(job_id, prepared).unwrap();
-    store
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
         .rollback_installed_publication(job_id, &output)
         .unwrap();
     fs::remove_file(store.root().join(job_id).join("result.json")).unwrap();
@@ -934,17 +951,22 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
     .unwrap();
     drop(store);
     let reopened = bead_store(root.path(), false);
-    assert!(reopened.application().detail(job_id).is_ok());
+    assert!(
+        crate::jobs::application::store_service::JobApplicationStore::new(reopened.clone())
+            .detail(job_id)
+            .is_ok()
+    );
     assert!(!reopened
         .root()
         .join(job_id)
         .join("publication.json")
         .exists());
-    assert!(reopened
-        .application()
-        .publication_coordinator()
-        .pending()
-        .is_empty());
+    assert!(
+        crate::jobs::application::store_service::JobApplicationStore::new(reopened.clone())
+            .publication_coordinator()
+            .pending()
+            .is_empty()
+    );
 }
 
 #[cfg(unix)]
@@ -960,12 +982,10 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
     )
     .unwrap();
     let submit = |id: &str, name: &str| {
-        store
-            .admission()
+        crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
             .claim_batch_capacity("owner", &[id.to_owned()])
             .unwrap();
-        store
-            .admission()
+        crate::jobs::admission::scheduler::JobAdmissionScheduler::from_store(store.clone())
             .submit_deferred_for_batch(
                 conversion_request(name),
                 upload_root.clone(),
@@ -1000,7 +1020,9 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
     .unwrap();
     let prepared = store.persist_publication_intent(bad_id, &output).unwrap();
     publish_separate_output(
-        store.application().output_root_for(&output).unwrap(),
+        crate::jobs::application::store_service::JobApplicationStore::new(store.clone())
+            .output_root_for(&output)
+            .unwrap(),
         &output,
         bad_id,
     )
@@ -1042,22 +1064,28 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
         Vec::new(),
     );
     assert_eq!(
-        reopened.application().detail(bad_id).unwrap().summary.state,
+        crate::jobs::application::store_service::JobApplicationStore::new(reopened.clone())
+            .detail(bad_id)
+            .unwrap()
+            .summary
+            .state,
         JobLifecycleState::Lost
     );
     assert_eq!(
-        reopened
-            .application()
+        crate::jobs::application::store_service::JobApplicationStore::new(reopened.clone())
             .detail("corrupt-publication")
             .unwrap()
             .summary
             .state,
         JobLifecycleState::Lost
     );
-    assert!(reopened.application().detail("healthy-recovery").is_ok());
+    assert!(
+        crate::jobs::application::store_service::JobApplicationStore::new(reopened.clone())
+            .detail("healthy-recovery")
+            .is_ok()
+    );
     assert_eq!(
-        reopened
-            .application()
+        crate::jobs::application::store_service::JobApplicationStore::new(reopened.clone())
             .detail("healthy-recovery")
             .unwrap()
             .summary

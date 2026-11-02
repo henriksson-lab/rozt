@@ -16,9 +16,7 @@ pub(crate) async fn job_detail(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobDetail>, CanonicalApiError> {
     let id = path.id;
-    state
-        .jobs
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
         .detail(&id)
         .map(Json)
         .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
@@ -29,9 +27,7 @@ pub(crate) async fn job_progress(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<Option<JobRunProgress>>, CanonicalApiError> {
     let id = path.id;
-    state
-        .jobs
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
         .progress(&id)
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
@@ -43,9 +39,7 @@ pub(crate) async fn job_events(
     Query(query): Query<newvolim_api_contracts::endpoints::JobEventsQuery>,
 ) -> Result<Json<JobEventPage>, CanonicalApiError> {
     let id = path.id;
-    state
-        .jobs
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
         .events(&id, query.since, query.limit)
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
@@ -75,9 +69,7 @@ fn job_log(
     stream: &str,
     query: newvolim_api_contracts::endpoints::JobLogQuery,
 ) -> Result<JobLogSlice, CanonicalApiError> {
-    state
-        .jobs
-        .application()
+    crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
         .log(id, stream, query.offset, query.limit)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
@@ -87,11 +79,10 @@ pub(crate) async fn job_artifact(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobArtifactPath>,
 ) -> Result<BinaryRouteResponse<endpoints::JobsArtifact>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::JobArtifactPath { id, name } = path;
-    let path = state
-        .jobs
-        .application()
-        .artifact_path(&id, &name)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
+    let path =
+        crate::jobs::application::store_service::JobApplicationStore::new(state.jobs.clone())
+            .artifact_path(&id, &name)
+            .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|error| CanonicalApiError::new(StatusCode::NOT_FOUND, error.to_string()))?;
