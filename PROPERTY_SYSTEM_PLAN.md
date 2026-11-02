@@ -229,11 +229,11 @@ exist, otherwise users could corrupt operational attributes.
 
 ## 8. Implementation sequence
 
-- [ ] Inventory persisted keys/schemas and commit legacy wire fixtures for lineage, metadata,
+- [x] Inventory persisted keys/schemas and commit legacy wire fixtures for lineage, metadata,
       annotations and graphs.
 - [x] Add canonical key, finite value, definition, provenance, subject/scope, patch and predicate
       types with validation and serde tests.
-- [ ] Add compatibility projections for existing representations; remove duplicated formatting and
+- [x] Add compatibility projections for existing representations; remove duplicated formatting and
       conversion code without changing storage.
 - [x] Add the narrow schema, resolver, query and mutation traits plus typed errors. Document which
       domains implement each capability.

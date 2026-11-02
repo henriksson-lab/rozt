@@ -148,21 +148,20 @@ impl ImageMetadataProperty {
     }
 
     pub fn value_text(&self) -> String {
-        match self {
-            Self::Categorical { value, .. } | Self::String { value, .. } => value.clone(),
-            Self::Boolean { value, .. } => value.to_string(),
-            Self::Integer { value, .. } => value.to_string(),
-            Self::Float { value, .. } => value.to_string(),
-        }
+        self.property_value().map_or_else(
+            |_| match self {
+                // Programmatically constructed non-finite legacy floats cannot be represented in
+                // JSON, but retaining their old text avoids changing this infallible API.
+                Self::Float { value, .. } => value.to_string(),
+                _ => unreachable!("only non-finite legacy floats fail canonical conversion"),
+            },
+            |value| value.display_text(),
+        )
     }
 
     pub fn matches_text(&self, candidate: &str) -> bool {
-        match self {
-            Self::Categorical { value, .. } | Self::String { value, .. } => value == candidate,
-            Self::Boolean { value, .. } => candidate.parse::<bool>().is_ok_and(|v| v == *value),
-            Self::Integer { value, .. } => candidate.parse::<i64>().is_ok_and(|v| v == *value),
-            Self::Float { value, .. } => candidate.parse::<f64>().is_ok_and(|v| v == *value),
-        }
+        self.property_value()
+            .is_ok_and(|value| value.matches_text(candidate))
     }
 
     pub fn has_display_value(&self) -> bool {
@@ -176,11 +175,9 @@ impl ImageMetadataProperty {
 
     /// Value used by categorical dataset-level coloring. Numeric values remain numeric columns.
     pub fn category_text(&self) -> Option<String> {
-        match self {
-            Self::Categorical { value, .. } | Self::String { value, .. } => Some(value.clone()),
-            Self::Boolean { value, .. } => Some(value.to_string()),
-            Self::Integer { .. } | Self::Float { .. } => None,
-        }
+        self.property_value()
+            .ok()
+            .and_then(|value| value.category_text())
     }
 
     pub fn display_name(&self) -> Option<&str> {
@@ -576,7 +573,6 @@ mod tests {
     use super::*;
     use crate::properties::ports::{PropertySchemaSource, PropertySubjectResolver};
     use crate::{DatasetId, PropertySourceId};
-    use serde_json::json;
 
     fn scope() -> PropertyScope {
         PropertyScope {
@@ -589,23 +585,11 @@ mod tests {
 
     #[test]
     fn legacy_wire_is_unchanged_and_projects_to_canonical_properties() {
-        let fixture = json!({
-            "schemaVersion": 1,
-            "properties": {
-                "genotype": {
-                    "type": "categorical",
-                    "value": "WT",
-                    "displayName": "Genotype",
-                    "description": "experimental genotype"
-                },
-                "exposure-ms": {
-                    "type": "float",
-                    "value": 12.5,
-                    "unit": "ms"
-                }
-            },
-            "provenance": { "writer": "rozt", "updatedAtMs": 42 }
-        });
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/property_compat/image-metadata-v1.json"
+        )))
+        .unwrap();
         let document: ImageMetadataDocument = serde_json::from_value(fixture.clone()).unwrap();
         assert_eq!(serde_json::to_value(&document).unwrap(), fixture);
 

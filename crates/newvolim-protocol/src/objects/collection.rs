@@ -836,6 +836,18 @@ mod tests {
     }
 
     #[test]
+    fn legacy_collection_column_and_image_property_fixture_is_stable() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/property_compat/object-collection-v1.json"
+        )))
+        .unwrap();
+        let manifest: CollectionManifest = serde_json::from_value(fixture.clone()).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(serde_json::to_value(manifest).unwrap(), fixture);
+    }
+
+    #[test]
     fn embedding_computation_json_is_typed_and_strict() {
         let value = serde_json::json!({
             "kind": "umap",

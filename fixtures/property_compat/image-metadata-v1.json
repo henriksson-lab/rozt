@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "properties": {
+    "genotype": {
+      "type": "categorical",
+      "value": "WT",
+      "displayName": "Genotype",
+      "description": "experimental genotype"
+    },
+    "exposure-ms": {
+      "type": "float",
+      "value": 12.5,
+      "unit": "ms"
+    }
+  },
+  "provenance": {"writer": "rozt", "updatedAtMs": 42}
+}

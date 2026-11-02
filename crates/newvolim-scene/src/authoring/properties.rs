@@ -20,36 +20,6 @@ use super::Annotation;
 pub const ANNOTATION_MEASUREMENT_NAMESPACE: &str = "measurement";
 pub const ANNOTATION_METADATA_NAMESPACE: &str = "metadata";
 
-fn encode_legacy_key(namespace: &str, key: &str) -> Result<PropertyKey, &'static str> {
-    let mut encoded = String::with_capacity(key.len().saturating_mul(2).saturating_add(2));
-    encoded.push('k');
-    for byte in key.as_bytes() {
-        use std::fmt::Write as _;
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    PropertyKey::new(format!("{namespace}:{encoded}"))
-}
-
-fn decode_legacy_key<'a>(key: &'a PropertyKey, namespace: &str) -> Option<Result<String, String>> {
-    let (actual, encoded) = key.as_str().split_once(':')?;
-    if actual != namespace {
-        return None;
-    }
-    let encoded = encoded.strip_prefix('k')?;
-    if encoded.len() % 2 != 0 {
-        return Some(Err("encoded annotation property key has odd length".into()));
-    }
-    let bytes = (0..encoded.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&encoded[offset..offset + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "encoded annotation property key is not hexadecimal".to_owned());
-    Some(bytes.and_then(|bytes| {
-        String::from_utf8(bytes)
-            .map_err(|_| "encoded annotation property key is not UTF-8".to_owned())
-    }))
-}
-
 impl PropertySubjectAdapter for Annotation {
     fn property_subject(&self) -> PropertySubject {
         PropertySubject::Annotation {
@@ -65,8 +35,7 @@ impl Annotation {
         );
         for (key, value) in &self.measurements {
             let assignment = PropertyAssignment {
-                key: encode_legacy_key(ANNOTATION_MEASUREMENT_NAMESPACE, key)
-                    .map_err(str::to_owned)?,
+                key: PropertyKey::encode_legacy(ANNOTATION_MEASUREMENT_NAMESPACE, key)?,
                 value: PropertyValue::Number(
                     FinitePropertyNumber::new(*value).map_err(str::to_owned)?,
                 ),
@@ -77,8 +46,7 @@ impl Annotation {
         }
         for (key, value) in &self.metadata {
             let assignment = PropertyAssignment {
-                key: encode_legacy_key(ANNOTATION_METADATA_NAMESPACE, key)
-                    .map_err(str::to_owned)?,
+                key: PropertyKey::encode_legacy(ANNOTATION_METADATA_NAMESPACE, key)?,
                 value: PropertyValue::Text(value.clone()),
                 provenance: None,
             };
@@ -111,8 +79,9 @@ impl Annotation {
         for operation in &patch.operations {
             match operation {
                 PropertyPatchOperation::Set { assignment } => {
-                    if let Some(decoded) =
-                        decode_legacy_key(&assignment.key, ANNOTATION_MEASUREMENT_NAMESPACE)
+                    if let Some(decoded) = assignment
+                        .key
+                        .decode_legacy(ANNOTATION_MEASUREMENT_NAMESPACE)
                     {
                         let key = decoded?;
                         let PropertyValue::Number(value) = &assignment.value else {
@@ -126,7 +95,7 @@ impl Annotation {
                         }
                         changed |= next.measurements.insert(key, value.get()) != Some(value.get());
                     } else if let Some(decoded) =
-                        decode_legacy_key(&assignment.key, ANNOTATION_METADATA_NAMESPACE)
+                        assignment.key.decode_legacy(ANNOTATION_METADATA_NAMESPACE)
                     {
                         let key = decoded?;
                         let PropertyValue::Text(value) = &assignment.value else {
@@ -158,12 +127,9 @@ impl Annotation {
                     }
                 }
                 PropertyPatchOperation::Remove { key } => {
-                    if let Some(decoded) = decode_legacy_key(key, ANNOTATION_MEASUREMENT_NAMESPACE)
-                    {
+                    if let Some(decoded) = key.decode_legacy(ANNOTATION_MEASUREMENT_NAMESPACE) {
                         changed |= next.measurements.remove(&decoded?).is_some();
-                    } else if let Some(decoded) =
-                        decode_legacy_key(key, ANNOTATION_METADATA_NAMESPACE)
-                    {
+                    } else if let Some(decoded) = key.decode_legacy(ANNOTATION_METADATA_NAMESPACE) {
                         changed |= next.metadata.remove(&decoded?).is_some();
                     } else {
                         if key.as_str().starts_with("measurement:")
@@ -191,8 +157,9 @@ pub fn annotation_property_definitions(
         for assignment in annotation.property_assignments()? {
             let value_kind = assignment.value.kind();
             let key = assignment.key.clone();
-            let display_name = decode_legacy_key(&key, ANNOTATION_MEASUREMENT_NAMESPACE)
-                .or_else(|| decode_legacy_key(&key, ANNOTATION_METADATA_NAMESPACE))
+            let display_name = key
+                .decode_legacy(ANNOTATION_MEASUREMENT_NAMESPACE)
+                .or_else(|| key.decode_legacy(ANNOTATION_METADATA_NAMESPACE))
                 .transpose()?
                 .unwrap_or_else(|| key.as_str().to_owned());
             let candidate = PropertyDefinition {

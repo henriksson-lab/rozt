@@ -1,0 +1,30 @@
+{
+  "type": "FeatureCollection",
+  "qupathVersion": "0.6-foreign",
+  "vendorRoot": {"nested": [1, true, "x"]},
+  "features": [{
+    "type": "Feature",
+    "id": "foreign-uuid",
+    "vendorFeature": {"token": 17},
+    "geometry": {
+      "type": "Point",
+      "coordinates": [2.5, 4.5],
+      "vendorGeometry": ["preserve", 9]
+    },
+    "nucleusGeometry": {
+      "type": "Point",
+      "coordinates": [2.0, 4.0],
+      "vendorNucleus": {"quality": "raw"}
+    },
+    "properties": {
+      "objectType": "annotation",
+      "classification": {"name": "cell", "vendorClass": {"ontology": "x:1"}},
+      "measurements": {"Area µm²": 12.25},
+      "metadata": {"Reviewer Name": "Ada"},
+      "vendorProperty": {"opaque": [3, 2, 1]},
+      "roztProperties": {
+        "user:phenotype": {"value": {"kind": "category", "value": "mitotic"}}
+      }
+    }
+  }]
+}

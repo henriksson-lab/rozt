@@ -173,7 +173,11 @@ mod tests {
 
     #[test]
     fn legacy_snapshot_reader_and_writer_keep_the_v0_shape() {
-        let legacy = r#"{"revision":2,"tracks":{"7":{"state":{"kind":"category","value":"alive"}}},"divisions":{},"lineages":{}}"#;
+        let legacy = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/property_compat/lineage-v0.json"
+        ))
+        .trim();
         let snapshot: LineageAnnotationSnapshot = serde_json::from_str(legacy).unwrap();
         assert!(snapshot.division_properties.is_empty());
         assert!(snapshot.tracking_link_properties.is_empty());

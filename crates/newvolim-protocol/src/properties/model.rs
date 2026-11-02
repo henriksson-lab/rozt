@@ -42,6 +42,38 @@ impl PropertyKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Reversibly project an unrestricted legacy UTF-8 key into a reserved canonical namespace.
+    pub fn encode_legacy(namespace: &str, stored: &str) -> Result<Self, String> {
+        let mut encoded = String::with_capacity(stored.len().saturating_mul(2).saturating_add(1));
+        encoded.push('k');
+        for byte in stored.as_bytes() {
+            use std::fmt::Write as _;
+            write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        Self::new(format!("{namespace}:{encoded}")).map_err(str::to_owned)
+    }
+
+    /// Decode a key produced by [`PropertyKey::encode_legacy`]. `None` means another namespace.
+    pub fn decode_legacy(&self, namespace: &str) -> Option<Result<String, String>> {
+        let (actual, encoded) = self.as_str().split_once(':')?;
+        if actual != namespace {
+            return None;
+        }
+        let encoded = encoded.strip_prefix('k')?;
+        if encoded.len() % 2 != 0 {
+            return Some(Err("encoded legacy property key has odd length".into()));
+        }
+        let bytes = (0..encoded.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&encoded[offset..offset + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "encoded legacy property key is not hexadecimal".to_owned());
+        Some(bytes.and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| "encoded legacy property key is not UTF-8".to_owned())
+        }))
+    }
 }
 
 fn valid_key_part(value: &str) -> bool {
@@ -205,6 +237,40 @@ impl PropertyValue {
                 Err("property category is invalid")
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Stable plain-text projection used by compatibility adapters and compact table cells.
+    ///
+    /// This is deliberately separate from serde: persisted property values remain tagged JSON,
+    /// while legacy metadata/search APIs continue to exchange an untagged scalar string.
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Boolean(value) => value.to_string(),
+            Self::Integer(value) => value.to_string(),
+            Self::Number(value) => value.get().to_string(),
+            Self::Text(value) | Self::Category(value) => value.clone(),
+        }
+    }
+
+    /// Compare a legacy text query using this value's canonical scalar type.
+    pub fn matches_text(&self, candidate: &str) -> bool {
+        match self {
+            Self::Boolean(value) => candidate.parse::<bool>().is_ok_and(|item| item == *value),
+            Self::Integer(value) => candidate.parse::<i64>().is_ok_and(|item| item == *value),
+            Self::Number(value) => candidate
+                .parse::<f64>()
+                .is_ok_and(|item| item == value.get()),
+            Self::Text(value) | Self::Category(value) => candidate == value,
+        }
+    }
+
+    /// Legacy categorical projection. Numeric values intentionally stay numeric columns.
+    pub fn category_text(&self) -> Option<String> {
+        match self {
+            Self::Text(value) | Self::Category(value) => Some(value.clone()),
+            Self::Boolean(value) => Some(value.to_string()),
+            Self::Integer(_) | Self::Number(_) => None,
         }
     }
 }

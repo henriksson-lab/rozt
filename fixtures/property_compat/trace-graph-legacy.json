@@ -1,0 +1,31 @@
+{
+  "graphId": "network",
+  "coordinateSystem": {
+    "id": "source",
+    "datasetId": "sample",
+    "sourceRevision": "rev1",
+    "axes": ["x", "y", "z"],
+    "units": [null, null, null],
+    "space": "levelZeroVoxelCenter"
+  },
+  "nodes": [{
+    "id": "n1",
+    "position": [0.0, 0.0, 0.0],
+    "attributes": {"Reviewer Name": "Ada"}
+  }],
+  "edges": [{
+    "id": "e1",
+    "source": "n1",
+    "target": "n1",
+    "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+    "attributes": {"edge score": "0.7"}
+  }],
+  "directed": false,
+  "enabled": true,
+  "showNodes": false,
+  "showThroughVolume": false,
+  "attributes": {
+    "traceRequest": "{\"channel\":2}",
+    "producerNote": "legacy vessel graph"
+  }
+}

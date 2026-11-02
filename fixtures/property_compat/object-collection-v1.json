@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "cells-v1",
+  "displayName": "Legacy cells",
+  "observationCount": 1,
+  "sources": [{
+    "datasetId": "image-a",
+    "tableId": "cells",
+    "identityDomain": "label/cells",
+    "revision": "table-r1",
+    "locatorSpace": "voxel",
+    "observationPath": "tables/cells",
+    "imageMetadataRevision": "metadata-r1",
+    "imageMetadata": {
+      "genotype": {"type": "categorical", "value": "WT"}
+    }
+  }],
+  "columns": [{
+    "name": "area",
+    "dataType": "float",
+    "role": "measurement",
+    "scope": "observation",
+    "displayName": "Area",
+    "unit": "um2",
+    "nullable": false
+  }],
+  "embeddings": [],
+  "displayRecipes": [],
+  "datasetDisplayRecipes": [],
+  "provenance": {"createdAtMs": 42}
+}

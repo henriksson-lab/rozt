@@ -24,11 +24,44 @@ fn canonical_property_keys_are_namespaced_and_validated_on_decode() {
 }
 
 #[test]
+fn legacy_property_key_codec_is_reversible_and_namespace_scoped() {
+    let key = PropertyKey::encode_legacy("metadata", "Area µm²").unwrap();
+    assert_eq!(key.as_str(), "metadata:k4172656120c2b56dc2b2");
+    assert_eq!(key.decode_legacy("metadata").unwrap().unwrap(), "Area µm²");
+    assert!(key.decode_legacy("measurement").is_none());
+}
+
+#[test]
 fn finite_numbers_reject_nonfinite_messagepack_values() {
     assert!(FinitePropertyNumber::new(f64::NAN).is_err());
     assert!(FinitePropertyNumber::new(f64::INFINITY).is_err());
     let bytes = rmp_serde::to_vec(&f64::NAN).unwrap();
     assert!(rmp_serde::from_slice::<FinitePropertyNumber>(&bytes).is_err());
+}
+
+#[test]
+fn canonical_scalar_text_projection_is_typed_and_stable() {
+    let cases = [
+        (PropertyValue::Boolean(true), "true", true),
+        (PropertyValue::Integer(17), "17", true),
+        (
+            PropertyValue::Number(FinitePropertyNumber::new(12.5).unwrap()),
+            "12.5",
+            true,
+        ),
+        (PropertyValue::Text("017".into()), "017", true),
+        (PropertyValue::Category("WT".into()), "WT", true),
+    ];
+    for (value, text, matches) in cases {
+        assert_eq!(value.display_text(), text);
+        assert_eq!(value.matches_text(text), matches);
+    }
+    assert!(!PropertyValue::Integer(17).matches_text("17.0"));
+    assert_eq!(
+        PropertyValue::Boolean(false).category_text().as_deref(),
+        Some("false")
+    );
+    assert_eq!(PropertyValue::Integer(17).category_text(), None);
 }
 
 #[test]

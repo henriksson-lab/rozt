@@ -108,41 +108,11 @@ mod tests {
 
     #[test]
     fn unknown_qupath_members_and_native_typed_properties_round_trip_losslessly() {
-        let source = serde_json::json!({
-            "type": "FeatureCollection",
-            "qupathVersion": "0.6-foreign",
-            "vendorRoot": {"nested": [1, true, "x"]},
-            "features": [{
-                "type": "Feature",
-                "id": "foreign-uuid",
-                "vendorFeature": {"token": 17},
-                "geometry": {
-                    "type": "Point",
-                    "coordinates": [2.5, 4.5],
-                    "vendorGeometry": ["preserve", 9]
-                },
-                "nucleusGeometry": {
-                    "type": "Point",
-                    "coordinates": [2.0, 4.0],
-                    "vendorNucleus": {"quality": "raw"}
-                },
-                "properties": {
-                    "objectType": "annotation",
-                    "classification": {
-                        "name": "cell",
-                        "vendorClass": {"ontology": "x:1"}
-                    },
-                    "measurements": {"Area µm²": 12.25},
-                    "metadata": {"Reviewer Name": "Ada"},
-                    "vendorProperty": {"opaque": [3, 2, 1]},
-                    "roztProperties": {
-                        "user:phenotype": {
-                            "value": {"kind": "category", "value": "mitotic"}
-                        }
-                    }
-                }
-            }]
-        });
+        let source: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/property_compat/qupath-foreign.geojson"
+        )))
+        .unwrap();
         let document = super::parse_document(&serde_json::to_vec(&source).unwrap()).unwrap();
         assert_eq!(document.annotations[0].measurements["Area µm²"], 12.25);
         assert_eq!(document.annotations[0].metadata["Reviewer Name"], "Ada");

@@ -59,35 +59,6 @@ impl PropertySubjectAdapter for TraceGraphPropertySubject<'_> {
     }
 }
 
-fn encode_legacy_key(namespace: &str, key: &str) -> Result<PropertyKey, String> {
-    let mut encoded = String::with_capacity(key.len().saturating_mul(2).saturating_add(2));
-    encoded.push('k');
-    for byte in key.as_bytes() {
-        use std::fmt::Write as _;
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    PropertyKey::new(format!("{namespace}:{encoded}")).map_err(str::to_owned)
-}
-
-fn decode_legacy_key(key: &PropertyKey, namespace: &str) -> Option<Result<String, String>> {
-    let (actual, encoded) = key.as_str().split_once(':')?;
-    if actual != namespace {
-        return None;
-    }
-    let encoded = encoded.strip_prefix('k')?;
-    if encoded.len() % 2 != 0 {
-        return Some(Err("encoded graph property key has odd length".into()));
-    }
-    let bytes = (0..encoded.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&encoded[offset..offset + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "encoded graph property key is not hexadecimal".to_owned());
-    Some(bytes.and_then(|bytes| {
-        String::from_utf8(bytes).map_err(|_| "encoded graph property key is not UTF-8".to_owned())
-    }))
-}
-
 fn assignments(
     properties: &PropertyBag,
     attributes: &BTreeMap<String, String>,
@@ -113,7 +84,7 @@ fn assignments(
             continue;
         }
         values.push(PropertyAssignment {
-            key: encode_legacy_key(namespace, key)?,
+            key: PropertyKey::encode_legacy(namespace, key)?,
             value: PropertyValue::Text(value.clone()),
             provenance: None,
         });
@@ -265,7 +236,7 @@ pub fn apply_property_patch(
     for operation in &patch.operations {
         match operation {
             PropertyPatchOperation::Set { assignment } => {
-                if let Some(decoded) = decode_legacy_key(&assignment.key, namespace) {
+                if let Some(decoded) = assignment.key.decode_legacy(namespace) {
                     let key = decoded?;
                     if OPERATIONAL_ATTRIBUTES.contains(&key.as_str()) {
                         return Err(
@@ -298,7 +269,7 @@ pub fn apply_property_patch(
                 }
             }
             PropertyPatchOperation::Remove { key } => {
-                if let Some(decoded) = decode_legacy_key(key, namespace) {
+                if let Some(decoded) = key.decode_legacy(namespace) {
                     let key = decoded?;
                     if OPERATIONAL_ATTRIBUTES.contains(&key.as_str()) {
                         return Err(
@@ -478,9 +449,15 @@ mod tests {
 
     #[test]
     fn legacy_attributes_roundtrip_but_operational_state_is_not_editable_property_data() {
-        let graph = graph();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/property_compat/trace-graph-legacy.json"
+        )))
+        .unwrap();
+        let graph: TraceGraphData = serde_json::from_value(fixture.clone()).unwrap();
         let wire = serde_json::to_vec(&graph).unwrap();
         let decoded: TraceGraphData = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), fixture);
         assert_eq!(decoded.attributes, graph.attributes);
         let graph_values = graph_property_assignments(
             &graph,
@@ -489,7 +466,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(graph_values.is_empty());
+        assert_eq!(graph_values.len(), 1);
+        assert_eq!(
+            graph_values[0].value,
+            PropertyValue::Text("legacy vessel graph".into())
+        );
         let node_values = graph_property_assignments(
             &graph,
             &PropertySubject::GraphNode {
