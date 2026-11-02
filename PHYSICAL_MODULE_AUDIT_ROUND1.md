@@ -39,16 +39,21 @@ ownership.
       `JobRepository` owns durable records, drafts, batches, query/log/artifact access, locking, and
       projections; execution, recovery, cleanup, publication, and output publication have dedicated
       collaborators. Only canonical `store.rs` declares `impl JobStore`.
-- [ ] Replace scattered `FeatureStore` implementations with label, tracking, segment-map, and query
-      collaborators. Keep one canonical composition implementation.
-      Progress: `ReviewGateStore` now owns review-cache locking, revision-checked persistence, and
-      evaluated-gate token lifetime/scope. Label, tracking, segment-map, and query owners remain.
+- [x] Replace scattered `FeatureStore` implementations with label, tracking, segment-map, and query
+      collaborators. Keep one canonical composition implementation. `FeatureStore` now composes
+      four explicit owners (`FeatureCatalog`, `LabelFeatureStore`, `TrackingFeatureStore`, and
+      `ObjectQueryStore`); label, tracking, and segment-map operations are reached through typed
+      borrowed services, while review/gate lifetime remains owned by `ReviewGateStore`. Only
+      `features/store.rs` declares an inherent `FeatureStore` implementation, enforced by the
+      architecture guard.
 - [x] Move job compatibility, batch admission, and operation use cases out of `jobs/routes` into
       application services returning typed domain errors.
 - [x] Move catalog rescan, publication-change processing, restore, and snapshot persistence out of
       route adapters. Pass a narrow catalog context rather than full `AppState`.
-- [ ] Review `FrameJob` and `RenderedFrame` field clusters. Extract request/scene authorities and
-      payload/telemetry substructures where they prevent inconsistent states.
+- [x] Review `FrameJob` and `RenderedFrame` field clusters. `FrameJob` now composes
+      `FrameAdmission`, `FrameSceneAuthority`, and `FrameRenderRequest`; `RenderedFrame` composes
+      payload, object-count, and telemetry owners. Callers construct and consume these typed
+      groups instead of maintaining parallel request and result fields.
 
 ## P2
 
