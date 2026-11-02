@@ -62,6 +62,7 @@ use model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
 #[cfg(test)]
 pub const CONVERT_OMEZARR_DEFINITION: &str = BuiltinJobDefinition::ConvertOmeZarr.id();
+#[cfg(test)]
 pub const BEAD_LAYER_DEFINITION: &str = BuiltinJobDefinition::BeadLayerDistance.id();
 
 impl JobDefinitionDescriptor {

@@ -886,4 +886,10 @@ if rg -n '^use[[:space:]]+super::(\{|\*)|super::REGISTERED_DEFINITIONS' \
     status=1
 fi
 
+if rg -n '^use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-server/src/jobs/store/artifact_ownership.rs >/dev/null; then
+    echo 'artifact ownership must name lower model and protocol owners, not the store composition prelude' >&2
+    status=1
+fi
+
 exit "$status"

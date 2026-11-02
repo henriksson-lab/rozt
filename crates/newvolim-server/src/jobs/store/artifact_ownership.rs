@@ -1,10 +1,12 @@
 use super::model::{JobOutputRoot, OwnedArtifact, OwnedArtifactInventory, ResolvedSeparateOutput};
 use super::persistence::{read_json, write_json_atomic};
 use super::store_policy::OUTPUT_OWNER_FILE;
-use super::{
-    json, JobManifest, JobOutputConflictPolicy, JobOutputTarget, SamJobReview,
-    SamWholeImageJobPayload, Value, BEAD_LAYER_DEFINITION, SAM_REVIEW_SCHEMA_VERSION,
+use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
+use newvolim_protocol::{
+    BuiltinJobDefinition, JobManifest, JobOutputConflictPolicy, JobOutputTarget,
+    SamWholeImageJobPayload,
 };
+use serde_json::{json, Value};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
@@ -302,7 +304,7 @@ pub(super) fn prepare_bead_overlay(
                     "derivedOutput": {
                         "version": 1,
                         "baseDatasetId": input_dataset,
-                        "definitionId": BEAD_LAYER_DEFINITION,
+                        "definitionId": BuiltinJobDefinition::BeadLayerDistance.id(),
                         "definitionVersion": definition_version,
                         "jobId": job_id,
                         "generationId": job_id,
