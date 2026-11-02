@@ -15,6 +15,12 @@ use ngff_label_map::{IdentityGraph, RelationKind as EngineRelationKind};
 use std::collections::BTreeSet;
 use std::fs;
 
+fn contains_rust_identifier(source: &str, wanted: &str) -> bool {
+    source
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .any(|identifier| identifier == wanted)
+}
+
 #[test]
 fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
     let store = include_str!("store.rs");
@@ -84,12 +90,12 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let segmentation_summary = include_str!("segmentation_summary.rs");
     let root = include_str!("mod.rs");
     assert!(!model.contains("use super::*"));
-    assert!(!model.contains("FeatureStore"));
+    assert!(!contains_rust_identifier(model, "FeatureStore"));
     assert!(!model.contains("discovery::") && !model.contains("object_io::"));
     assert!(operations.contains("use super::model::"));
-    assert!(!operations.contains("FeatureStore"));
+    assert!(!contains_rust_identifier(operations, "FeatureStore"));
     assert!(identity.contains("identity_segment_maps::IdentitySegmentMaps"));
-    assert!(!identity.contains("FeatureStore"));
+    assert!(!contains_rust_identifier(identity, "FeatureStore"));
     assert!(identity.contains("model::{DatasetFeatures, LabelLayer, ObjectTable}"));
     assert!(!identity.contains("use super::*"));
     assert!(segment_maps.contains("struct IdentitySegmentMaps"));
@@ -98,14 +104,17 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(proofreading.contains("catalog: FeatureCatalog"));
     assert!(proofreading.contains("labels: LabelFeatureStore"));
     assert!(proofreading.contains("identity_maps: IdentitySegmentMaps"));
-    assert!(!proofreading.contains("FeatureStore"));
-    assert!(!segment_map_service.contains("FeatureStore"));
+    assert!(!contains_rust_identifier(proofreading, "FeatureStore"));
+    assert!(!contains_rust_identifier(
+        segment_map_service,
+        "FeatureStore"
+    ));
     assert!(!segment_map_service.contains("self.store"));
     assert!(!segment_map_service.contains("mod tests"));
-    assert!(!dense_edits.contains("FeatureStore"));
+    assert!(!contains_rust_identifier(dense_edits, "FeatureStore"));
     assert!(!feature_store.contains("FeatureReadContext"));
-    assert!(!label_service.contains("FeatureStore"));
-    assert!(!tracking_service.contains("FeatureStore"));
+    assert!(!contains_rust_identifier(label_service, "FeatureStore"));
+    assert!(!contains_rust_identifier(tracking_service, "FeatureStore"));
     assert!(!label_service.contains("self.store"));
     assert!(!tracking_service.contains("self.store"));
     assert!(label_service.contains("fn render_staged_label_plane_tile"));
@@ -120,7 +129,7 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!object_io.contains("discovery::"));
     assert!(!object_io.contains("measured_features"));
     assert!(!measurements.contains("object_io::"));
-    assert!(!measurements.contains("FeatureStore"));
+    assert!(!contains_rust_identifier(measurements, "FeatureStore"));
     assert!(!measurements.contains("tracking_fixture"));
     assert!(label_metadata.contains("fn discover_region_graph"));
     assert!(!include_str!("discovery.rs").contains("segment_map::discover_region_graph"));
@@ -131,12 +140,13 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
     assert!(!segmentation_summary.contains("use super::*"));
     assert!(!root.contains("LabelIdentityResolver"));
+    // The composition root wires feature services; it must not depend on their domain records.
+    assert!(!feature_store.contains("model::"));
 
     for (name, source) in [
         ("discovery", include_str!("discovery.rs")),
         ("object I/O", include_str!("object_io.rs")),
         ("measurements", include_str!("measured_features.rs")),
-        ("feature store", include_str!("store.rs")),
         ("catalog", include_str!("store/catalog.rs")),
         (
             "review/gate store",
@@ -154,8 +164,13 @@ fn feature_models_and_operations_have_one_way_ownership() {
     }
 }
 
+fn write_dataset_group(root: &std::path::Path) {
+    fs::write(root.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+}
+
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
+    write_dataset_group(root.path());
     let label = root.path().join("labels/nuclei");
     fs::create_dir_all(label.join("0")).unwrap();
     fs::create_dir_all(root.path().join("tables/cells")).unwrap();
@@ -215,6 +230,7 @@ fn categorical_masks_use_nearest_voxel_centres_after_placement() {
 /// holds `100 * (t + 1) + 1` everywhere except a background pixel.
 fn timed_fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
+    write_dataset_group(root.path());
     let label = root.path().join("labels/cells");
     fs::create_dir_all(label.join("0")).unwrap();
     fs::write(label.join(".zattrs"),r#"{"multiscales":[{"axes":[{"name":"t","type":"time"},{"name":"y"},{"name":"x"}],"datasets":[{"path":"0"}]}]}"#).unwrap();
@@ -377,6 +393,7 @@ fn a_native_table_takes_time_from_its_t_index_coordinate() {
         ColumnRole, ColumnSpec, CoordinateColumn, DType, SpatialIndexSpec, TableSpec, TableWriter,
     };
     let root = tempfile::tempdir().unwrap();
+    write_dataset_group(root.path());
     let coordinate = |axis: &str| CoordinateColumn {
         axis: axis.into(),
         column: axis.into(),
@@ -478,6 +495,7 @@ fn an_overlay_dataset_keeps_features_apart_from_its_source_image() {
 /// 2 and 3 (t 2); track 9 lives alone at t 0-2. The stage drifts 2 voxels in x per frame.
 pub(super) fn tracking_fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
+    write_dataset_group(root.path());
     let label = root.path().join("labels/cells");
     fs::create_dir_all(label.join("0")).unwrap();
     fs::write(label.join(".zattrs"),r#"{"multiscales":[{"axes":[{"name":"t","type":"time"},{"name":"y"},{"name":"x"}],"datasets":[{"path":"0"}]}]}"#).unwrap();
@@ -1208,7 +1226,19 @@ fn categorical_marker_colours_are_the_label_palette() {
         .overlays()
         .object_markers(root.path(), &[request], [1.0; 3], 100)
         .unwrap();
-    let [r, g, b, _] = hashed_color(9);
+    // Categorical object markers and projected label pixels share one domain-aware palette.
+    let track_domain = manifest.labels[0]
+        .identity_graph
+        .as_ref()
+        .unwrap()
+        .domains
+        .iter()
+        .find_map(|(domain, description)| {
+            (description.role == "track")
+                .then(|| super::label_map_adapter::domain_to_engine(domain))
+        })
+        .unwrap();
+    let [r, g, b, _] = hashed_domain_color(&track_domain, 9);
     assert!(set.points.iter().any(|p| p.rgba == [r, g, b, 255]));
 }
 

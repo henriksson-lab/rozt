@@ -374,6 +374,7 @@ impl ReviewFeatures {
             .unwrap_or(0);
         let domain = metadata
             .pointer("/attributes/domain")
+            .filter(|value| !value.is_null())
             .cloned()
             .map(serde_json::from_value)
             .transpose()

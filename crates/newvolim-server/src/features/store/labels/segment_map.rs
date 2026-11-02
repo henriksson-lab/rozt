@@ -866,6 +866,7 @@ impl SegmentMapFeatures {
 #[cfg(test)]
 pub(crate) fn fixture(with_map: bool) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
     let label = root.path().join("labels/frag");
     std::fs::create_dir_all(label.join("0")).unwrap();
     let mut attributes = serde_json::json!({
@@ -912,6 +913,7 @@ pub(crate) fn fixture(with_map: bool) -> tempfile::TempDir {
 pub(crate) fn split_fixture() -> tempfile::TempDir {
     use blockflow::ops::rag::{rag, RagOptions};
     let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
     let label = root.path().join("labels/frag");
     std::fs::create_dir_all(label.join("0")).unwrap();
     let attributes = serde_json::json!({

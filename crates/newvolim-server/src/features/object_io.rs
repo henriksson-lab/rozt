@@ -675,7 +675,16 @@ fn read_csv_bytes_with_identity(
         .map(str::to_owned);
     let identity_index = identity
         .and_then(|wanted| headers.iter().position(|header| header == wanted))
-        .or_else(|| find(&["label_id", "instance_id", "object_id", "detection_id", "id"]));
+        .or_else(|| {
+            find(&[
+                "label_id",
+                "instance_id",
+                "object_id",
+                "detection_id",
+                "link_id",
+                "id",
+            ])
+        });
     if let (Some(identity), None) = (identity, identity_index) {
         return Err(format!("declared identity column {} is missing", identity));
     }
