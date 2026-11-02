@@ -14,14 +14,17 @@ use newvolim_protocol::{
     ShareCurrentView, U32Keyframe, Vec3Keyframe,
 };
 
-fn dataset_route<R>(origin: &str, dataset: &str) -> Result<crate::api::core::RouteTarget<R>, String>
+fn dataset_route<R>(
+    origin: &str,
+    dataset: &str,
+) -> Result<crate::transport::core::RouteTarget<R>, String>
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_api_contracts::endpoints::DatasetPath,
         Query = newvolim_protocol::NoParameters,
     >,
 {
-    crate::api::core::route_target::<R>(
+    crate::transport::core::route_target::<R>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.to_owned(),
@@ -34,14 +37,14 @@ fn dataset_item_route<R>(
     origin: &str,
     dataset: &str,
     id: &str,
-) -> Result<crate::api::core::RouteTarget<R>, String>
+) -> Result<crate::transport::core::RouteTarget<R>, String>
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_api_contracts::endpoints::DatasetItemPath,
         Query = newvolim_protocol::NoParameters,
     >,
 {
-    crate::api::core::route_target::<R>(
+    crate::transport::core::route_target::<R>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetItemPath {
             dataset: dataset.to_owned(),
@@ -62,10 +65,10 @@ impl Session {
             let dataset_path = newvolim_api_contracts::endpoints::DatasetPath {
                 dataset: identity.route_name.clone(),
             };
-            let bookmarks_target = crate::api::core::route_target::<
+            let bookmarks_target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::BookmarksList,
             >(&identity.origin, &dataset_path, &empty);
-            let shares_target = crate::api::core::route_target::<
+            let shares_target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SharedViewsList,
             >(&identity.origin, &dataset_path, &empty);
             let bookmarks = match bookmarks_target {
@@ -307,7 +310,7 @@ impl Session {
         };
         spawn_local(async move {
             let result = async {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::SharedViewsRevoke,
                 >(
                     &identity.origin,

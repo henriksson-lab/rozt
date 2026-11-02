@@ -6,10 +6,10 @@
 use std::collections::HashSet;
 
 use crate::{
-    api::DatasetListEntry,
     catalog::CatalogDatasetKey,
     ui_capabilities::{capability, job_form_for_definition, JobFormCapability, UiCapability},
 };
+use newvolim_protocol::DatasetListEntry;
 
 /// The Jobs page still has a compact UI key for each form. Keep this translation in one place so
 /// catalog handoff, URL restoration, and the toolbar cannot drift apart.

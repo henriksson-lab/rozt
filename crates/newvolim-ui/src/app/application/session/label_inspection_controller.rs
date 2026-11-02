@@ -58,7 +58,7 @@ impl LabelInspectionController {
             .filter(|layer| layer.visible && label_supports_plane(layer.summary.shape_xyz, plane))
         {
             let name = layer.summary.name;
-            let target = match crate::api::annotations::label_value_target(
+            let target = match crate::transport::annotations::label_value_target(
                 &identity.origin,
                 &identity.route_name,
                 &name,
@@ -116,7 +116,7 @@ impl LabelInspectionController {
                 xyz,
             });
             for name in names {
-                let target = match crate::api::annotations::label_value_target(
+                let target = match crate::transport::annotations::label_value_target(
                     &identity.origin,
                     &identity.route_name,
                     &name,
@@ -197,7 +197,7 @@ impl LabelInspectionController {
                 None => continue,
             };
             let label_name = label.summary.name;
-            let value_target = match crate::api::annotations::label_value_target(
+            let value_target = match crate::transport::annotations::label_value_target(
                 &identity.origin,
                 &identity.route_name,
                 &label_name,
@@ -226,7 +226,7 @@ impl LabelInspectionController {
                     xyz,
                 });
                 let Some(objects) = objects else {
-                    let target = crate::api::core::route_target::<
+                    let target = crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::LabelsReviewItem,
                     >(
                         request_identity.origin.as_str(),
@@ -256,7 +256,7 @@ impl LabelInspectionController {
                     }
                     return;
                 };
-                let target = match crate::api::annotations::object_item_target(
+                let target = match crate::transport::annotations::object_item_target(
                     &request_identity.origin,
                     &request_identity.route_name,
                     &objects,
@@ -308,14 +308,15 @@ impl LabelInspectionController {
             return;
         };
         let features = self.resources.features();
-        let target =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetRegions>(
-                identity.origin.as_str(),
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: identity.route_name.clone(),
-                },
-                &newvolim_api_contracts::endpoints::RegionQuery { label, objects },
-            );
+        let target = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::DatasetRegions,
+        >(
+            identity.origin.as_str(),
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: identity.route_name.clone(),
+            },
+            &newvolim_api_contracts::endpoints::RegionQuery { label, objects },
+        );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => get_route(&target).await,

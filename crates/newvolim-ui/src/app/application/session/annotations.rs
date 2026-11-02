@@ -172,7 +172,7 @@ impl Session {
                 .join(","),
         };
         spawn_local(async move {
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::DatasetPlaneProfile,
             >(context.origin(), &path, &query)
             {
@@ -506,7 +506,7 @@ impl Session {
         annotations.change_landmark_pick_state(true);
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::LandmarksSurfacePick,
             >(
                 &origin,

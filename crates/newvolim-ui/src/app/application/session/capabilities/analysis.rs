@@ -76,7 +76,7 @@ impl SessionCapabilities {
         let origin = self.analysis.origin.get_untracked();
         let connection_generation = self.analysis.requests.connection_generation();
         spawn_local(async move {
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::CollectionsList,
             >(
                 &origin,
@@ -257,7 +257,7 @@ impl SessionCapabilities {
         );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::CollectionsGet,
             >(
                 &origin,
@@ -340,7 +340,7 @@ impl SessionCapabilities {
                             &request,
                         );
                         let embedding_token = self.begin_analysis_request(embedding_key.clone());
-                        let target = crate::api::core::route_target::<
+                        let target = crate::transport::core::route_target::<
                             newvolim_api_contracts::endpoints::CollectionsQueryEmbedding,
                         >(
                             &origin,
@@ -439,7 +439,7 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CollectionsQueryEmbedding,
         >(
             &origin,
@@ -572,7 +572,7 @@ impl SessionCapabilities {
         let id = collection.id.0.clone();
         let request_key =
             AnalysisQueryKey::metadata(self.analysis_connection_authority(), collection.id);
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CollectionsRefreshMetadata,
         >(
             &origin,
@@ -634,7 +634,7 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CollectionsQueryHistogram,
         >(
             &origin,
@@ -732,7 +732,7 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CollectionsQueryHistogram,
         >(
             &origin,
@@ -883,7 +883,7 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CollectionsLookupObjects,
         >(
             &origin,

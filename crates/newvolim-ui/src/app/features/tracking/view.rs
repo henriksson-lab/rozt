@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, HashSet};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::api::tracking::{link_kind_name, track_reason_name};
 #[cfg(feature = "ui-pane-tracking")]
 use crate::app::application::session::tracking_panel_controller::{
     TrackingPanelCommand, TrackingPanelController,
@@ -20,6 +19,7 @@ use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::overlay_colors::hashed_color;
+use crate::transport::tracking::{link_kind_name, track_reason_name};
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use newvolim_protocol::{
     BandBin, DaughterOutcome, DivisionOutcome, GateClause, LineageAnnotationOperation,

@@ -2,8 +2,6 @@
 use super::channel_components::ChannelRow;
 use super::metadata_components::ImageMetadataEditor;
 use super::surface_controls::SurfaceControls;
-use crate::api::annotation_layer_url;
-use crate::api::movie_keyframe_thumbnail_url;
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::image_group::ImageGroupControls;
@@ -21,6 +19,8 @@ use crate::label_presentation::MergePick;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::overlay_colors::{color_hex, parse_color_hex};
 use crate::tracking_state::is_identity_column;
+use crate::transport::annotations::annotation_layer_url;
+use crate::transport::views::movie_keyframe_thumbnail_url;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
 use crate::workspace_route::{show_share_link, WorkspacePage};

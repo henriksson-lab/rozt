@@ -1,20 +1,22 @@
-use super::core::{empty_route_path, encode_path, job_route_path, route_path, websocket_target};
+use crate::transport::core::{
+    empty_route_path, encode_path, job_route_path, route_path, websocket_target,
+};
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::OrthogonalPlane;
 
-pub fn jobs_url(origin: &str) -> String {
+pub(crate) fn jobs_url(origin: &str) -> String {
     empty_route_path::<endpoints::ListJobs>(origin)
 }
 
-pub fn completed_jobs_url(origin: &str) -> String {
+pub(crate) fn completed_jobs_url(origin: &str) -> String {
     format!("{}/completed", jobs_url(origin))
 }
 
-pub fn job_label_preview_url(origin: &str, id: &str) -> String {
+pub(crate) fn job_label_preview_url(origin: &str, id: &str) -> String {
     job_route_path::<endpoints::JobsPreview>(origin, id)
 }
 
-pub fn job_label_preview_tile_url(
+pub(crate) fn job_label_preview_tile_url(
     origin: &str,
     id: &str,
     level: u32,
@@ -37,7 +39,7 @@ pub fn job_label_preview_tile_url(
     )
 }
 
-pub fn job_label_preview_plane_tile_url(
+pub(crate) fn job_label_preview_plane_tile_url(
     origin: &str,
     id: &str,
     plane: OrthogonalPlane,
@@ -63,14 +65,14 @@ pub fn job_label_preview_plane_tile_url(
     )
 }
 
-pub fn jobs_socket_url(origin: &str) -> String {
+pub(crate) fn jobs_socket_url(origin: &str) -> String {
     let empty = newvolim_protocol::NoParameters {};
     websocket_target::<endpoints::JobsProjections>(origin, &empty, &empty)
         .expect("job WebSocket route")
         .to_string()
 }
 
-pub fn job_projection_url(origin: &str) -> String {
+pub(crate) fn job_projection_url(origin: &str) -> String {
     let path = newvolim_api_contracts::render_path::<endpoints::JobProjection>(
         &newvolim_protocol::NoParameters {},
     )
@@ -78,19 +80,19 @@ pub fn job_projection_url(origin: &str) -> String {
     format!("{}{path}", origin.trim_end_matches('/'))
 }
 
-pub fn job_url(origin: &str, id: &str) -> String {
+pub(crate) fn job_url(origin: &str, id: &str) -> String {
     format!("{}/{}", jobs_url(origin), encode_path(id))
 }
 
-pub fn job_action_url(origin: &str, id: &str, action: &str) -> String {
+pub(crate) fn job_action_url(origin: &str, id: &str, action: &str) -> String {
     format!("{}/{action}", job_url(origin, id))
 }
 
-pub fn job_progress_url(origin: &str, id: &str) -> String {
+pub(crate) fn job_progress_url(origin: &str, id: &str) -> String {
     format!("{}/progress", job_url(origin, id))
 }
 
-pub fn job_artifact_url(origin: &str, id: &str, name: &str) -> String {
+pub(crate) fn job_artifact_url(origin: &str, id: &str, name: &str) -> String {
     route_path::<endpoints::JobsArtifact>(
         origin,
         &endpoints::JobArtifactPath {
@@ -100,22 +102,28 @@ pub fn job_artifact_url(origin: &str, id: &str, name: &str) -> String {
     )
 }
 
-pub fn job_events_url(origin: &str, id: &str, since: u64, limit: usize) -> String {
+pub(crate) fn job_events_url(origin: &str, id: &str, since: u64, limit: usize) -> String {
     format!("{}/events?since={since}&limit={limit}", job_url(origin, id))
 }
 
-pub fn job_log_url(origin: &str, id: &str, stream: &str, offset: u64, limit: usize) -> String {
+pub(crate) fn job_log_url(
+    origin: &str,
+    id: &str,
+    stream: &str,
+    offset: u64,
+    limit: usize,
+) -> String {
     format!(
         "{}/{stream}?offset={offset}&limit={limit}",
         job_url(origin, id)
     )
 }
 
-pub fn job_definitions_url(origin: &str) -> String {
+pub(crate) fn job_definitions_url(origin: &str) -> String {
     empty_route_path::<endpoints::JobDefinitions>(origin)
 }
 
-pub fn job_compatibility_url(origin: &str) -> String {
+pub(crate) fn job_compatibility_url(origin: &str) -> String {
     let path = newvolim_api_contracts::render_path::<endpoints::JobsCompatibility>(
         &newvolim_protocol::NoParameters {},
     )
@@ -123,35 +131,35 @@ pub fn job_compatibility_url(origin: &str) -> String {
     format!("{}{path}", origin.trim_end_matches('/'))
 }
 
-pub fn compatible_job_definitions_url(origin: &str) -> String {
+pub(crate) fn compatible_job_definitions_url(origin: &str) -> String {
     empty_route_path::<endpoints::CompatibleJobDefinitionsRoute>(origin)
 }
 
-pub fn job_launch_drafts_url(origin: &str) -> String {
+pub(crate) fn job_launch_drafts_url(origin: &str) -> String {
     empty_route_path::<endpoints::CreateJobLaunchDraft>(origin)
 }
 
-pub fn job_launch_draft_url(origin: &str, id: &str) -> String {
+pub(crate) fn job_launch_draft_url(origin: &str, id: &str) -> String {
     format!("{}/{}", job_launch_drafts_url(origin), encode_path(id))
 }
 
-pub fn job_batches_url(origin: &str) -> String {
+pub(crate) fn job_batches_url(origin: &str) -> String {
     empty_route_path::<endpoints::SubmitJobBatch>(origin)
 }
 
-pub fn job_output_roots_url(origin: &str) -> String {
+pub(crate) fn job_output_roots_url(origin: &str) -> String {
     empty_route_path::<endpoints::JobsOutputRoots>(origin)
 }
 
-pub fn models_url(origin: &str) -> String {
+pub(crate) fn models_url(origin: &str) -> String {
     empty_route_path::<endpoints::ModelsList>(origin)
 }
 
-pub fn model_aliases_url(origin: &str) -> String {
+pub(crate) fn model_aliases_url(origin: &str) -> String {
     empty_route_path::<endpoints::ModelsAliasSet>(origin)
 }
 
-pub fn model_archive_url(origin: &str, model_id: &str, revision_id: &str) -> String {
+pub(crate) fn model_archive_url(origin: &str, model_id: &str, revision_id: &str) -> String {
     route_path::<endpoints::ModelsArchiveSet>(
         origin,
         &endpoints::ModelRevisionPath {

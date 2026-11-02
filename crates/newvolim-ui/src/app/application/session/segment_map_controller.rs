@@ -46,7 +46,7 @@ impl SegmentMapController {
             .map(|layer| layer.summary.name)
             .collect::<Vec<_>>();
         for name in names {
-            let target = match crate::api::annotations::segment_map_target(
+            let target = match crate::transport::annotations::segment_map_target(
                 &identity.origin,
                 &identity.route_name,
                 &name,
@@ -124,7 +124,7 @@ impl SegmentMapController {
             .find(|layer| layer.summary.name == name)
             .and_then(|layer| layer.segment_map.as_ref().map(|map| map.revision))
             .unwrap_or(0);
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentMapMerge,
         >(
             identity.origin.as_str(),
@@ -169,7 +169,7 @@ impl SegmentMapController {
         ) else {
             return;
         };
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentMapUndo,
         >(
             identity.origin.as_str(),

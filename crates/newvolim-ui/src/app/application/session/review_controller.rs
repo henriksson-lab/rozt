@@ -66,7 +66,7 @@ impl ReviewController {
                     .object_content_revision()
                     .get_untracked(),
             };
-            let target = match crate::api::annotations::object_review_target(
+            let target = match crate::transport::annotations::object_review_target(
                 &identity.origin,
                 &identity.route_name,
                 &name,
@@ -144,7 +144,7 @@ impl ReviewController {
                     .get_untracked()
                     .value(),
             };
-            let target = match crate::api::annotations::label_review_target(
+            let target = match crate::transport::annotations::label_review_target(
                 &identity.origin,
                 &identity.route_name,
                 &name,
@@ -247,7 +247,7 @@ impl ReviewController {
                 )
             })
             .unwrap_or_default();
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::LabelsReviewEdit,
         >(
             identity.origin.as_str(),
@@ -329,7 +329,7 @@ impl ReviewController {
         let deleted_id = (operation == ReviewOperation::Delete)
             .then(|| ids.first().copied())
             .flatten();
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::ObjectsReviewEdit,
         >(
             identity.origin.as_str(),
@@ -417,14 +417,14 @@ impl ReviewController {
             objects: name.clone(),
         };
         let empty = newvolim_protocol::NoParameters {};
-        let evaluate_target = match crate::api::core::route_target::<
+        let evaluate_target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::ObjectGateEvaluate,
         >(identity.origin.as_str(), &path, &empty)
         {
             Ok(target) => target,
             Err(error) => return self.shell.fail(error.to_string()),
         };
-        let review_target = match crate::api::core::route_target::<
+        let review_target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::ObjectReviewFromGate,
         >(identity.origin.as_str(), &path, &empty)
         {

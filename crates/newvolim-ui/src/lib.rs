@@ -6,11 +6,11 @@
 //! for volume and orthogonal frames, the channel and layer routes — and can render the volume
 //! itself on WebGPU from the server's scene packet (`scene-webgpu.js`).
 //!
-//! `api` and `cube` are pure and compile natively, so their tests run with the workspace;
+//! `transport` and `cube` are pure and compile natively, so their tests run with the workspace;
 //! everything that touches the DOM is `wasm32`-only.
 
 pub mod annotation_domain;
-pub mod api;
+
 pub mod catalog;
 pub mod catalog_choices;
 pub mod channel_groups;
@@ -55,3 +55,5 @@ pub fn mount() {
     }));
     leptos::mount::mount_to_body(app::App);
 }
+
+pub(crate) mod transport;

@@ -1,7 +1,7 @@
 //! Leptos-free tracking selection, trail, and series state.
 
-use crate::api::tracking::PaneTrails;
 use crate::label_presentation::Label3dMode;
+use crate::transport::tracking::PaneTrails;
 use newvolim_protocol::{BandResponse, ObjectSummary, TrackDetail, TrackSeries, TrackingSummary};
 use std::collections::HashSet;
 

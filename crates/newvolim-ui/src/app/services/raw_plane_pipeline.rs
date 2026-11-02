@@ -1,5 +1,4 @@
 //! Shared raw-plane planning, cache, and transport pipeline.
-use crate::api::render::raw_plane_channel_enabled;
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::services::chunk_transport::CHUNKS_PER_REQUEST;
 use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
@@ -12,6 +11,7 @@ use crate::plane_loading::{
 use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
 use crate::plane_mapping::plane_tile_level;
 use crate::plane_mapping::PlaneLayerMapping;
+use crate::transport::render::raw_plane_channel_enabled;
 use futures::StreamExt;
 use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
 use newvolim_protocol::OrthogonalPlane as Plane;
@@ -325,7 +325,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
             ) as u32
         })
         .collect::<Vec<_>>();
-    let authorities = crate::api::render::layer_source_authorities(&layers, state.timepoint)?;
+    let authorities = crate::transport::render::layer_source_authorities(&layers, state.timepoint)?;
     let plan_key = SourcePlanKey::new(
         &state.origin,
         &dataset,
@@ -343,7 +343,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         }
         if let Some(claim) = state.source_plan_cache.claim(plan_key.clone()) {
             let recipe = TileDisplayRecipe::from_layers(&layers, &state.windows);
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::PortableSourcePlan,
             >(
                 &state.origin,
@@ -686,8 +686,9 @@ async fn build_raw_label_tiles(
         level_shape: [u32; 3],
         tile_u: u32,
         tile_v: u32,
-        target:
-            crate::api::core::RouteTarget<newvolim_api_contracts::endpoints::LabelsRawPlaneTile>,
+        target: crate::transport::core::RouteTarget<
+            newvolim_api_contracts::endpoints::LabelsRawPlaneTile,
+        >,
         key: RawLabelTileKey,
         priority: f64,
     }
@@ -748,7 +749,7 @@ async fn build_raw_label_tiles(
                     content_revision: layer.summary.content_revision.clone(),
                     label_revision: state.label_content_revision,
                 };
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::LabelsRawPlaneTile,
                 >(
                     &state.origin,
@@ -992,14 +993,15 @@ async fn fetch_source_chunk_requests(
             .or_default()
             .push(request.clone());
     }
-    let target =
-        crate::api::core::route_target::<newvolim_api_contracts::endpoints::PortableSourceChunks>(
-            origin,
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: dataset.to_owned(),
-            },
-            &newvolim_protocol::NoParameters {},
-        )?;
+    let target = crate::transport::core::route_target::<
+        newvolim_api_contracts::endpoints::PortableSourceChunks,
+    >(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.to_owned(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )?;
     let fetches = groups.into_iter().map(
         |((layer_id, level, source_index, source, plane, cut), requests)| {
             let target = target.clone();

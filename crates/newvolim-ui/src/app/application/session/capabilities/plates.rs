@@ -21,12 +21,13 @@ impl SessionCapabilities {
         let connection_generation = self.plates.requests.connection_generation();
         let (request_token, request_key) = self.plates.store.request_list(origin.clone());
         spawn_local(async move {
-            let target =
-                crate::api::core::route_target::<newvolim_api_contracts::endpoints::ListPlates>(
-                    &origin,
-                    &newvolim_protocol::NoParameters {},
-                    &newvolim_protocol::NoParameters {},
-                );
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::ListPlates,
+            >(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
@@ -81,12 +82,13 @@ impl SessionCapabilities {
                 .store
                 .request_detail(origin.clone(), id.clone(), None, display);
         spawn_local(async move {
-            let target =
-                crate::api::core::route_target::<newvolim_api_contracts::endpoints::GetPlate>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::PlatePath { id: id.clone() },
-                    &newvolim_protocol::NoParameters {},
-                );
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::GetPlate,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::PlatePath { id: id.clone() },
+                &newvolim_protocol::NoParameters {},
+            );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),

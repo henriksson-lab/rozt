@@ -1,10 +1,10 @@
 //! Plate feature views.
-use crate::api::dataset_thumbnail_url;
 use crate::app::application::session::plate_statistics_controller::{
     PlateStatisticsCommand, PlateStatisticsController,
 };
 use crate::app::application::session::Session;
 use crate::plate_domain::PlateDisplayMode;
+use crate::transport::collections::dataset_thumbnail_url;
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use newvolim_protocol::{GatePlotResponse, PlateDetail, PlateWell};

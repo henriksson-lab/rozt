@@ -100,7 +100,7 @@ impl Session {
         let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let result = async {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::AnnotationSnapshotsList,
                 >(
                     &identity.origin,
@@ -677,7 +677,7 @@ impl Session {
         let presentation = self.resources.presentation();
         spawn_local(async move {
             let result = async {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::MoviesList,
                 >(
                     &identity.origin,
@@ -1124,7 +1124,7 @@ impl Session {
             .status("Validating comparison sources and restoring placement…");
         spawn_local(async move {
             let result = async {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::DisplayComparisonRestore,
                 >(
                     &identity.origin,

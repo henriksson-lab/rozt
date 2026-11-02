@@ -1,13 +1,13 @@
 //! Typed tracking endpoint construction.
 
-use super::core::{route_path, route_target, RouteTarget};
+use crate::transport::core::{route_path, route_target, RouteTarget};
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{
     GateDefinition, TrackingBandQuery, TrackingLineageQuery, TrackingOverviewQuery,
     TrackingSeriesQuery, TrackingTrailsQuery, TrailEvent, TrailSegment,
 };
 
-pub fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
+pub(crate) fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
     let path = route_path::<endpoints::TrackingAnnotations>(
         origin,
         &endpoints::DatasetTrackingPath {
@@ -20,7 +20,7 @@ pub fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
         .to_owned()
 }
 
-pub fn tracking_track_url(origin: &str, dataset: &str, objects: &str, track: u64) -> String {
+pub(crate) fn tracking_track_url(origin: &str, dataset: &str, objects: &str, track: u64) -> String {
     format!(
         "{origin}{}",
         newvolim_api_contracts::render_path::<endpoints::TrackingTrack>(
@@ -51,7 +51,7 @@ pub(crate) fn tracking_track_target(
     )
 }
 
-pub fn tracking_annotations_url(origin: &str, dataset: &str, objects: &str) -> String {
+pub(crate) fn tracking_annotations_url(origin: &str, dataset: &str, objects: &str) -> String {
     format!(
         "{origin}{}",
         newvolim_api_contracts::render_path::<endpoints::TrackingAnnotations>(
@@ -79,7 +79,7 @@ pub(crate) fn tracking_annotations_target(
     )
 }
 
-pub fn tracking_lineage_url(
+pub(crate) fn tracking_lineage_url(
     origin: &str,
     dataset: &str,
     objects: &str,
@@ -119,7 +119,7 @@ pub(crate) fn tracking_lineage_target(
     )
 }
 
-pub fn tracking_overview_url(
+pub(crate) fn tracking_overview_url(
     origin: &str,
     dataset: &str,
     objects: &str,
@@ -144,7 +144,7 @@ pub fn tracking_overview_url(
     format!("{origin}{path}?{query}")
 }
 
-pub fn tracking_resolve_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
+pub(crate) fn tracking_resolve_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
     format!(
         "{origin}{}",
         newvolim_api_contracts::render_path::<endpoints::TrackingResolve>(
@@ -176,7 +176,7 @@ pub(crate) fn tracking_resolve_target(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn tracking_trails_url(
+pub(crate) fn tracking_trails_url(
     origin: &str,
     dataset: &str,
     objects: &str,
@@ -253,7 +253,7 @@ pub(crate) fn tracking_trails_target(
     )
 }
 
-pub fn tracking_series_url(
+pub(crate) fn tracking_series_url(
     origin: &str,
     dataset: &str,
     objects: &str,
@@ -303,7 +303,7 @@ pub(crate) fn tracking_series_target(
     )
 }
 
-pub fn tracking_band_url(
+pub(crate) fn tracking_band_url(
     origin: &str,
     dataset: &str,
     objects: &str,
@@ -366,7 +366,7 @@ pub(crate) fn tracking_band_target(
 }
 
 /// Link kind names, as the tracker encodes them.
-pub fn link_kind_name(kind: u8) -> &'static str {
+pub(crate) fn link_kind_name(kind: u8) -> &'static str {
     match kind {
         0 => "continue",
         1 => "divide",
@@ -377,7 +377,7 @@ pub fn link_kind_name(kind: u8) -> &'static str {
 }
 
 /// Track start/end reason names, as the tracker encodes them.
-pub fn track_reason_name(reason: u8, start: bool) -> &'static str {
+pub(crate) fn track_reason_name(reason: u8, start: bool) -> &'static str {
     match (reason, start) {
         (0, true) => "first frame",
         (0, false) => "last frame",

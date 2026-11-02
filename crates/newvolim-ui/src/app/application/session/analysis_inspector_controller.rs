@@ -202,14 +202,15 @@ impl AnalysisInspectorController {
     }
 
     fn load_features(self, key: AnalysisImageRequestKey) {
-        let target =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
-                &key.origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: key.route_token(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::DatasetFeatures,
+        >(
+            &key.origin,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: key.route_token(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let ticket = match self.feature_request.issue(key.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -245,7 +246,7 @@ impl AnalysisInspectorController {
     }
 
     fn load_descriptor(self, key: AnalysisImageRequestKey) {
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::DatasetImageDescriptor,
         >(
             &key.origin,

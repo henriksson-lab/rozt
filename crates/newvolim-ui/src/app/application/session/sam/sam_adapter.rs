@@ -78,7 +78,7 @@ impl Session {
             let annotations = self.resources.annotations();
             spawn_local(async move {
                 let empty = newvolim_protocol::NoParameters {};
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::SamWorkAreaClear,
                 >(
                     &origin,
@@ -163,7 +163,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            if let Ok(target) = crate::api::core::route_target::<
+            if let Ok(target) = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamMaskSessionDelete,
             >(
                 &origin,
@@ -284,14 +284,15 @@ impl Session {
                 work_area_id,
             };
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                crate::api::core::route_target::<newvolim_api_contracts::endpoints::SamPreview>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &empty,
-                );
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::SamPreview,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
             let preview = match target {
                 Ok(target) => post_route_bytes(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -373,7 +374,7 @@ impl Session {
         self.set_ui_status("Preparing SAM z propagation…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let start_target = crate::api::core::route_target::<
+            let start_target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamPropagationStart,
             >(
                 &identity.origin,
@@ -432,7 +433,7 @@ impl Session {
                         })
                     });
                 if let Some(z) = next_z {
-                    let slice_target = crate::api::core::route_target::<
+                    let slice_target = crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::SamPropagationSlice,
                     >(
                         &identity.origin,
@@ -514,7 +515,7 @@ impl Session {
                     250
                 })
                 .await;
-                let status_target = crate::api::core::route_target::<
+                let status_target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::SamPropagationStatus,
                 >(
                     &identity.origin,
@@ -575,7 +576,7 @@ impl Session {
         );
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamPropagationCorrect,
             >(
                 &identity.origin,
@@ -604,7 +605,7 @@ impl Session {
                         {
                             return;
                         }
-                        let slice_target = crate::api::core::route_target::<
+                        let slice_target = crate::transport::core::route_target::<
                             newvolim_api_contracts::endpoints::SamPropagationSlice,
                         >(
                             &identity.origin,
@@ -680,7 +681,7 @@ impl Session {
         segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::PropagationGenerationAdvanced);
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamPropagationCancel,
             >(
                 &origin,
@@ -738,7 +739,7 @@ impl Session {
         self.set_ui_status("Publishing propagated SAM volume…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamPropagationCommit,
             >(
                 &origin,
@@ -855,14 +856,15 @@ impl Session {
                 label_id,
             };
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                crate::api::core::route_target::<newvolim_api_contracts::endpoints::SamAccept>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &empty,
-                );
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::SamAccept,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -950,7 +952,7 @@ impl Session {
         );
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamWorkAreaList,
             >(
                 &origin,

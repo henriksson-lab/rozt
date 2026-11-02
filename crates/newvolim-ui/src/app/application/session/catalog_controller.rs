@@ -174,7 +174,7 @@ impl CatalogRequestController {
                 return;
             }
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CatalogDirectories,
         >(
             &origin,
@@ -223,7 +223,7 @@ impl CatalogRequestController {
                 return;
             }
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CompatibleJobDefinitionsRoute,
         >(
             &origin,
@@ -279,7 +279,7 @@ impl CatalogRequestController {
                 return;
             }
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CreateJobLaunchDraft,
         >(
             &origin,
@@ -334,7 +334,7 @@ impl CatalogRequestController {
             .dispatch_ui(SessionUiCommand::ErrorChanged(None));
         let origin = self.session.origin.get_untracked();
         let connection = self.session.request_authority().connection_generation();
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CatalogCreateDirectory,
         >(
             &origin,
@@ -409,11 +409,12 @@ impl CatalogRequestController {
             )));
         let origin = self.session.origin.get_untracked();
         let connection = self.session.request_authority().connection_generation();
-        let target = crate::api::core::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(
-            &origin,
-            &newvolim_protocol::NoParameters {},
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            crate::transport::core::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => {
@@ -461,7 +462,7 @@ impl CatalogRequestController {
         source: &str,
         ticket: &crate::app::core::request_authority::RequestTicket<OrganizeKey>,
     ) {
-        let Ok(target) = crate::api::core::route_target::<
+        let Ok(target) = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CatalogDirectories,
         >(
             origin,

@@ -59,7 +59,7 @@ impl SegmentationTrashController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentationsTrash,
         >(
             identity.origin.as_str(),
@@ -100,7 +100,7 @@ impl SegmentationTrashController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentationsTrashList,
         >(
             identity.origin.as_str(),
@@ -131,7 +131,7 @@ impl SegmentationTrashController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentationsRestore,
         >(
             identity.origin.as_str(),

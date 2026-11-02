@@ -19,7 +19,7 @@ impl Session {
         let origin = self.origin.get();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::DatasetImageDescriptor,
             >(
                 &origin,

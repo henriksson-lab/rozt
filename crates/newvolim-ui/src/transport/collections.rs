@@ -1,16 +1,16 @@
-use super::core::{dataset_route_path, empty_route_path, encode_path};
+use crate::transport::core::{dataset_route_path, empty_route_path, encode_path};
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::ObjectRef;
 
-pub fn collections_url(origin: &str) -> String {
+pub(crate) fn collections_url(origin: &str) -> String {
     empty_route_path::<endpoints::CollectionsList>(origin)
 }
 
-pub fn collection_url(origin: &str, id: &str) -> String {
+pub(crate) fn collection_url(origin: &str, id: &str) -> String {
     format!("{}/{}", collections_url(origin), encode_path(id))
 }
 
-pub fn collection_refresh_metadata_url(origin: &str, id: &str) -> String {
+pub(crate) fn collection_refresh_metadata_url(origin: &str, id: &str) -> String {
     format!(
         "{}/{}/refresh-metadata",
         collections_url(origin),
@@ -18,7 +18,12 @@ pub fn collection_refresh_metadata_url(origin: &str, id: &str) -> String {
     )
 }
 
-pub fn collection_embedding_url(origin: &str, id: &str, embedding_id: &str, limit: u32) -> String {
+pub(crate) fn collection_embedding_url(
+    origin: &str,
+    id: &str,
+    embedding_id: &str,
+    limit: u32,
+) -> String {
     format!(
         "{}/{}/embeddings/{}?limit={limit}",
         collections_url(origin),
@@ -27,7 +32,7 @@ pub fn collection_embedding_url(origin: &str, id: &str, embedding_id: &str, limi
     )
 }
 
-pub fn collection_embedding_query_url(origin: &str, id: &str) -> String {
+pub(crate) fn collection_embedding_query_url(origin: &str, id: &str) -> String {
     format!(
         "{}/{}/query/embedding",
         collections_url(origin),
@@ -35,7 +40,7 @@ pub fn collection_embedding_query_url(origin: &str, id: &str) -> String {
     )
 }
 
-pub fn collection_histogram_query_url(origin: &str, id: &str) -> String {
+pub(crate) fn collection_histogram_query_url(origin: &str, id: &str) -> String {
     format!(
         "{}/{}/query/histogram",
         collections_url(origin),
@@ -43,7 +48,7 @@ pub fn collection_histogram_query_url(origin: &str, id: &str) -> String {
     )
 }
 
-pub fn collection_object_lookup_url(origin: &str, id: &str) -> String {
+pub(crate) fn collection_object_lookup_url(origin: &str, id: &str) -> String {
     format!(
         "{}/{}/query/objects",
         collections_url(origin),
@@ -51,7 +56,7 @@ pub fn collection_object_lookup_url(origin: &str, id: &str) -> String {
     )
 }
 
-pub fn collection_object_crop_url(
+pub(crate) fn collection_object_crop_url(
     origin: &str,
     collection_id: &str,
     collection_created_at_ms: u64,
@@ -80,11 +85,11 @@ pub fn collection_object_crop_url(
     url
 }
 
-pub fn plates_url(origin: &str) -> String {
+pub(crate) fn plates_url(origin: &str) -> String {
     empty_route_path::<endpoints::ListPlates>(origin)
 }
 
-pub fn plate_url(origin: &str, id: &str) -> String {
+pub(crate) fn plate_url(origin: &str, id: &str) -> String {
     format!(
         "{origin}{}",
         newvolim_api_contracts::render_path::<endpoints::GetPlate>(&endpoints::PlatePath {
@@ -94,7 +99,7 @@ pub fn plate_url(origin: &str, id: &str) -> String {
     )
 }
 
-pub fn dataset_thumbnail_url(origin: &str, dataset: &str, side: u32) -> String {
+pub(crate) fn dataset_thumbnail_url(origin: &str, dataset: &str, side: u32) -> String {
     format!(
         "{}?side={side}",
         dataset_route_path::<endpoints::DatasetsThumbnail>(origin, dataset)

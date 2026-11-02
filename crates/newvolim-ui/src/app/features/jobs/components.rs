@@ -1,5 +1,4 @@
 //! Background-job views.
-use crate::api::job_artifact_url;
 use crate::app::application::jobs::launch_coordinator::JobLaunchCoordinator;
 use crate::app::application::jobs::registration_coordinator::RegistrationChannelCoordinator;
 use crate::app::application::jobs::upload_coordinator::UploadSubmissionCoordinator;
@@ -9,6 +8,7 @@ use crate::app::core::job_support::{
 };
 use crate::app::features::jobs::form_state::{CollectionSourceDraft, JobFormDraftState};
 use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
+use crate::transport::jobs::job_artifact_url;
 use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{
     capability, compiled_capabilities, job_form_available, job_form_for_key, UiCapability,

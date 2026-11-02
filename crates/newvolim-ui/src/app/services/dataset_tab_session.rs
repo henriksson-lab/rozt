@@ -499,7 +499,7 @@ impl DatasetTabOwner {
         );
         Self {
             id,
-            render_client: StoredValue::new(crate::api::render::render_client()),
+            render_client: StoredValue::new(crate::transport::render::render_client()),
             workspace,
             annotations: AnnotationDomainStore::new(DomainCommandIdentity {
                 workspace: workspace_identity,

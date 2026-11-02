@@ -6,8 +6,6 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use super::Session;
-use crate::api::core::RouteTarget;
-use crate::api::tracking::{self, PaneTrails};
 use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{get_route, patch_route};
 use crate::label_presentation::Label3dMode;
@@ -15,6 +13,8 @@ use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
+use crate::transport::core::RouteTarget;
+use crate::transport::tracking::{self, PaneTrails};
 use newvolim_protocol::{
     BandResponse, DetectionPoint, GateClause, LabelInspection, ObjectColumn, ObjectOverlayRequest,
     OrthogonalPlane as Plane, PerPlane, RangeGate, ReviewOperation, TrackSeries, TrackStat,

@@ -52,7 +52,6 @@ pub(in crate::app) mod tracking_panel_controller;
 #[cfg(feature = "ui-ribbon-vessel")]
 mod vessel_tracing;
 
-use crate::api::render::api_origin;
 use crate::app::core::camera::rotate_xyz;
 use crate::app::core::catalog_persistence::save_open_datasets;
 use crate::app::core::render_policy::{
@@ -87,6 +86,7 @@ use crate::plane_mapping::{drag_orientation, normalized_focus_xyz, roll_orientat
 use crate::scene_requests::SceneMutation;
 use crate::session_shell::SessionShellState;
 use crate::tracking_state::SeriesMode;
+use crate::transport::render::api_origin;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
@@ -297,7 +297,7 @@ impl Session {
         self.shell.status(format!("Connecting to {origin}…"));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let auth_target = crate::api::core::route_target::<
+            let auth_target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AuthSessionRoute,
             >(&origin, &empty, &empty);
             let auth_result = match auth_target {
@@ -313,8 +313,8 @@ impl Session {
                 }
                 Err(_) => return,
             };
-            crate::api::render::install_view_scope(&auth.view_session);
-            crate::api::render::install_render_client(auth.render_client);
+            crate::transport::render::install_view_scope(&auth.view_session);
+            crate::transport::render::install_render_client(auth.render_client);
             self.resources.install_render_client(auth.render_client);
             self.auth_session.set(Some(auth.clone()));
             self.auth_checked.set(true);
@@ -324,7 +324,7 @@ impl Session {
             }
             self.open_jobs_socket();
             let models_result = async {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::ModelsList,
                 >(&origin, &empty, &empty)?;
                 get_route(&target).await
@@ -372,7 +372,7 @@ impl Session {
                 Err(_) => return,
             }
             self.shell.status(format!("Listing datasets at {origin}…"));
-            let datasets = match crate::api::core::route_target::<
+            let datasets = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::ListDatasets,
             >(&origin, &empty, &empty)
             {
@@ -389,7 +389,7 @@ impl Session {
                     self.apply_dataset_list(list);
                     if let Some(token) = wanted_route.shared_view.clone() {
                         self.shell.status("Opening shared view…");
-                        let shared = match crate::api::core::route_target::<
+                        let shared = match crate::transport::core::route_target::<
                             newvolim_api_contracts::endpoints::SharedViewsGet,
                         >(
                             &origin,
@@ -460,7 +460,7 @@ impl Session {
         });
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let rescan = crate::api::core::route_target::<
+            let rescan = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::DatasetsRescan,
             >(
                 &origin,
@@ -481,7 +481,7 @@ impl Session {
                         }
                         self.shell.status(format!("Catalog: {}…", scan.phase));
                         gloo_timers::future::TimeoutFuture::new(250).await;
-                        let status = crate::api::core::route_target::<
+                        let status = crate::transport::core::route_target::<
                             newvolim_api_contracts::endpoints::DatasetsScanStatus,
                         >(&origin, &empty, &empty);
                         match match status {
@@ -509,7 +509,7 @@ impl Session {
                     if let Some(message) = scan.error {
                         return self.fail(message.to_string());
                     }
-                    let datasets = crate::api::core::route_target::<
+                    let datasets = crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::ListDatasets,
                     >(&origin, &empty, &empty);
                     match match datasets {
@@ -1120,7 +1120,7 @@ impl Session {
             scene.camera.focus_xyz = [0.0; 3];
             scene.camera.zoom = 1.0;
         }
-        let sources = crate::api::render::layer_source_authorities(
+        let sources = crate::transport::render::layer_source_authorities(
             &self.resources.workspace().layers.get_untracked(),
             self.resources.workspace().timepoint.get_untracked(),
         )

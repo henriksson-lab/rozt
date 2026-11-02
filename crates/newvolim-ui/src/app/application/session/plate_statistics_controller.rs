@@ -178,7 +178,7 @@ impl PlateStatisticsController {
             let mut common: Option<HashMap<String, [f64; 2]>> = None;
             let mut failures = 0usize;
             for (_, dataset, objects) in &sources {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::DatasetFeatures,
                 >(
                     &origin,
@@ -300,7 +300,7 @@ impl PlateStatisticsController {
                     bins: 48,
                     gate: GateDefinition::default(),
                 };
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::ObjectGatePlot,
                 >(
                     &origin,

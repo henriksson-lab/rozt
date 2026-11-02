@@ -32,7 +32,7 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
         let Some(dataset) = dataset else { return };
         spawn_local(async move {
             let result = async {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::DatasetImageGroup,
                 >(
                     &origin,

@@ -88,14 +88,15 @@ impl InstanceManifestController {
         {
             return;
         }
-        let target =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
-                &key.origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: key.dataset.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::DatasetFeatures,
+        >(
+            &key.origin,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: key.dataset.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let ticket = match self.requests.issue(key.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -210,7 +211,7 @@ impl InstanceOverlayRenderController {
             .resources
             .placement()
             .apply(crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared);
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::DisplayInstanceOverlays,
         >(
             &identity.origin,

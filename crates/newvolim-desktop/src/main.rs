@@ -1057,13 +1057,13 @@ mod tests {
     fn webview_talks_to_the_server_routes_and_invokes_no_desktop_command() {
         let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui");
         let app = std::fs::read_to_string(ui.join("src/app.rs")).unwrap();
-        let api = std::fs::read_to_string(ui.join("src/api.rs")).unwrap();
+        let transport = std::fs::read_to_string(ui.join("src/transport/mod.rs")).unwrap();
         let rendering = std::fs::read_to_string(ui.join("src/app/session_render.rs")).unwrap();
         let shell = std::fs::read_to_string(ui.join("index.html")).unwrap();
         let webgpu = std::fs::read_to_string(ui.join("scene-webgpu.js")).unwrap();
         for (name, source) in [
             ("app.rs", &app),
-            ("api.rs", &api),
+            ("transport/mod.rs", &transport),
             ("index.html", &shell),
             ("scene-webgpu.js", &webgpu),
         ] {
@@ -1072,7 +1072,11 @@ mod tests {
                 "{name} invokes a desktop command"
             );
         }
-        assert!(api.contains("/v1/frames") && api.contains("/channels") && api.contains("/layers"));
+        assert!(
+            transport.contains("/v1/frames")
+                && transport.contains("/channels")
+                && transport.contains("/layers")
+        );
         assert!(
             rendering.contains("PortablePlan") && rendering.contains("post_route(&plan_target"),
             "the page runs client-side residency against the server's routes"

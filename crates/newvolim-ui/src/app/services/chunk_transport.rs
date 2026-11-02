@@ -1,8 +1,8 @@
 //! Shared browser transport for demand-driven volume chunks.
 
-use crate::api::render::chunks_from_le_bytes;
 use crate::app::services::http_client::post_route_bytes;
 use crate::plane_loading::PlaneRetryState;
+use crate::transport::render::chunks_from_le_bytes;
 use futures::StreamExt;
 use newvolim_protocol::SceneChunksRequest;
 use std::collections::HashMap;
@@ -45,13 +45,14 @@ pub(in crate::app) async fn fetch_chunks(
             .or_default()
             .push((request, claim));
     }
-    let target = crate::api::core::route_target::<newvolim_api_contracts::endpoints::PortableChunks>(
-        origin,
-        &newvolim_api_contracts::endpoints::DatasetPath {
-            dataset: dataset.to_owned(),
-        },
-        &newvolim_protocol::NoParameters {},
-    )?;
+    let target =
+        crate::transport::core::route_target::<newvolim_api_contracts::endpoints::PortableChunks>(
+            origin,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: dataset.to_owned(),
+            },
+            &newvolim_protocol::NoParameters {},
+        )?;
     let fetches = groups
         .into_iter()
         .map(|((layer_id, level, source_index, source), requests)| {

@@ -109,7 +109,7 @@ impl MetadataController {
                 return;
             }
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::DatasetMetadataGet,
         >(
             &origin,
@@ -146,7 +146,7 @@ impl MetadataController {
                 return;
             }
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::DatasetMetadataReplace,
         >(
             &origin,
@@ -191,7 +191,7 @@ impl MetadataController {
                 return;
             }
         };
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::DatasetsMetadataPatch,
         >(
             &origin,
@@ -235,13 +235,13 @@ impl MetadataController {
         connection: u64,
         ticket: &crate::app::core::request_authority::RequestTicket<MetadataRequestKey>,
     ) {
-        let Ok(target) =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(
-                origin,
-                &newvolim_protocol::NoParameters {},
-                &newvolim_protocol::NoParameters {},
-            )
-        else {
+        let Ok(target) = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::ListDatasets,
+        >(
+            origin,
+            &newvolim_protocol::NoParameters {},
+            &newvolim_protocol::NoParameters {},
+        ) else {
             return;
         };
         if let Ok(list) = get_route_abortable(&target, ticket.signal()).await {

@@ -1391,11 +1391,11 @@ fn webview_dispatches_the_browser_scene_with_the_documented_bindings() {
     let body = &source[start..];
     let body = &body[..body.find("async function present(").unwrap_or(body.len())];
     // The page fetches a fitted camera plan and chunks, then expands the rays locally.
-    let api = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/api.rs"),
+    let transport = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/transport/mod.rs"),
     )
     .unwrap();
-    assert!(api.contains("/portable/chunks"));
+    assert!(transport.contains("/portable/chunks"));
     let renderer = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/app/session_render.rs"),
     )

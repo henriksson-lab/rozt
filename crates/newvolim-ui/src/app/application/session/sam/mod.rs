@@ -51,7 +51,7 @@ impl Session {
             }
             if let Some(session) = segmentation.mask_session().get_untracked() {
                 let empty = newvolim_protocol::NoParameters {};
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::SamMaskSessionDelete,
                 >(
                     origin,
@@ -96,7 +96,7 @@ impl Session {
         if state.as_ref().is_some_and(|session| session.z != prompts.z) {
             if let Some(old) = state.take() {
                 let empty = newvolim_protocol::NoParameters {};
-                if let Ok(target) = crate::api::core::route_target::<
+                if let Ok(target) = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::SamMaskSessionDelete,
                 >(
                     origin,
@@ -125,7 +125,7 @@ impl Session {
         }
         if state.is_none() {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamMaskSessionCreate,
             >(
                 origin,
@@ -200,7 +200,7 @@ impl Session {
                 planes,
             })?;
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamMaskSessionEdit,
             >(
                 origin,
@@ -215,7 +215,7 @@ impl Session {
                 Ok(_) => return Err("SAM workspace changed while preparing prompts".into()),
                 Err(message) => {
                     if segmentation.work_area().get_untracked().is_none() {
-                        if let Ok(target) = crate::api::core::route_target::<
+                        if let Ok(target) = crate::transport::core::route_target::<
                             newvolim_api_contracts::endpoints::SamMaskSessionDelete,
                         >(
                             origin,

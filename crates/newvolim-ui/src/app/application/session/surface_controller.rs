@@ -117,7 +117,7 @@ impl SurfaceController {
             Ok(ticket) => ticket,
             Err(_) => return,
         };
-        let target = crate::api::core::route_target::<PhysicalObjectsList>(
+        let target = crate::transport::core::route_target::<PhysicalObjectsList>(
             &identity.origin,
             &DatasetPath { dataset },
             &NoParameters {},
@@ -183,7 +183,7 @@ impl SurfaceController {
         spawn_local(async move {
             let result = match mutation {
                 SurfaceMutation::Edit { id, body } => {
-                    match crate::api::core::route_target::<PhysicalObjectsDisplay>(
+                    match crate::transport::core::route_target::<PhysicalObjectsDisplay>(
                         &identity.origin,
                         &DatasetObjectIdPath { dataset, id },
                         &NoParameters {},
@@ -193,7 +193,7 @@ impl SurfaceController {
                     }
                 }
                 SurfaceMutation::Delete { id } => {
-                    match crate::api::core::route_target::<PhysicalObjectsDelete>(
+                    match crate::transport::core::route_target::<PhysicalObjectsDelete>(
                         &identity.origin,
                         &DatasetObjectIdPath { dataset, id },
                         &NoParameters {},

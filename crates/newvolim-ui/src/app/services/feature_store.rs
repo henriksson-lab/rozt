@@ -1,6 +1,5 @@
 //! Dataset-derived feature domain service state.
 
-use crate::api::tracking::PaneTrails;
 use crate::app::features::labels::ui_state::{
     FeatureManifestSnapshot, LabelUiState, LayerPresentation, LayerRuntime,
 };
@@ -10,6 +9,7 @@ use crate::label_presentation::{Label3dMode, MergePick};
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_state::{self, SeriesMode, TrackScope};
 use crate::tracking_state::{SeriesState, TrackSelection, TrailSettings};
+use crate::transport::tracking::PaneTrails;
 use leptos::prelude::*;
 use newvolim_protocol::TraceGraphData;
 use newvolim_protocol::{

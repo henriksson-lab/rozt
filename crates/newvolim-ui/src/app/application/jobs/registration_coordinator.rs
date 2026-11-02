@@ -36,7 +36,7 @@ impl RegistrationChannelCoordinator {
             let mut common: Option<Vec<String>> = None;
             for dataset in datasets {
                 let result = async {
-                    let target = crate::api::core::route_target::<
+                    let target = crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::DisplayChannels,
                     >(
                         &origin,

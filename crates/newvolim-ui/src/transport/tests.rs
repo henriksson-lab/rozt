@@ -1,150 +1,13 @@
-//! Low-frequency HTTP/JSON contracts used by the browser. High-frequency 3D scene, camera and
-//! frame traffic lives in `newvolim-protocol::render_wire`, so native and WASM code cannot drift
-//! through hand-maintained field names or Base64 envelopes. The remaining JSON is camelCase and
-//! its spelling is pinned by native tests.
-
-pub use crate::measurement_gate::default_size_column;
-pub use crate::overlay_colors::{color_hex, hashed_color, parse_color_hex};
-pub use crate::plane_mapping::{
-    adaptive_plane_tile_edge, depth_scale_from_slider, drag_orientation,
-    normalize_profile_channels, normalized_focus_xyz, plane_tile_level, roll_orientation,
-    scale_bar_spec, slider_from_depth_scale, xy_tile_level,
-};
-pub use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
-pub use newvolim_protocol::{
-    decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
-    AnnotationClassSchema, AnnotationDataSplit, AnnotationLayerCreateRequest, AnnotationLayerKind,
-    AnnotationSnapshotCreate, AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession,
-    Axis3, BandBin, BandResponse, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate,
-    BoundsColumnNames, BuildCollectionJobPayload, BulkImageMetadataPatchRequest,
-    BulkImageMetadataPatchResponse, CatalogCreateDirectoryRequest, CatalogDirectoryList,
-    CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus, CatalogSource,
-    CatalogSourceCapabilities, CatalogSourceKind, CellposeJobPayload, ChannelEdit,
-    ChannelStateInput, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
-    CollectionColumnScope, CollectionColumnType, CollectionEmbeddingComputation,
-    CollectionEmbeddingQuery, CollectionHistogram, CollectionHistogramRequest, CollectionId,
-    CollectionJobEmbedding, CollectionJobSource, CollectionManifest, CollectionRangePredicate,
-    CollectionSummary, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest,
-    ConversionCompression, ConversionDownsampling, ConvertOmeZarrJobPayload,
-    CreateJobLaunchDraftRequest, DatasetCatalogMetadata, DatasetId, DatasetImageDescriptor,
-    DatasetImageMetadata, DatasetInputRef, DatasetList, DatasetListEntry, DatasetVersion,
-    DaughterOutcome, DaughterOutcomeSuggestion, DetectionPoint, DivisionAnnotation,
-    DivisionOutcome, EmbeddingId, EmbeddingPoint, EmbeddingSample, ExportPopulation, ExportRequest,
-    FeatureManifest, FeatureSeries, FrameGate, FrameRequest,
-    FrameSocketChannelRequest as ChannelRequest, FrameSocketControlReply as SocketReply,
-    GateClause, GateDefinition, GateEvaluateRequest, GateEvaluateResponse, GatePlotKind,
-    GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation, GroupImage,
-    HistogramBin, ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
-    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceOverlays,
-    ImageInstancePlacementEdit, ImageInstanceTransformEdit, ImageMetadataDocument,
-    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchStatus,
-    ImageMetadataProperty, InputRole, JobBatchSubmission, JobBatchSubmissionResult,
-    JobCompatibilityRequest, JobCompatibilityResult, JobDefinitionContractSummary, JobDefinitionId,
-    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEventPage, JobInputSelection,
-    JobLabelPreviewSummary, JobLaunchDraft, JobLaunchDraftId, JobLaunchSource, JobLifecycleState,
-    JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
-    JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
-    LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
-    LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
-    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
-    LayerChannelSummary, LayerVisibility, LineProfile as LineProfileResponse,
-    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
-    LineageComponent, LineagePropertyTarget, LineagePropertyValue, LineageResponse, LineageTrack,
-    LocatedObject, LocatorCoordinateSpace, LoginRequest, MeasureLabelsJobPayload,
-    ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, MovieCamera, MovieChannelState,
-    MovieEasing, MovieLabelState, MovieLayerKind, MovieLayerState, MovieOutputFormat,
-    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
-    MovieProjection, MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings,
-    MovieSceneKeyframe, MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest,
-    ObjectRef, ObservationLookupRequest, OrthogonalPlane, PerPlane, PersistedUiCapability,
-    PlaneFrame, PlateDetail, PlateField, PlateListEntry, PlateTrackingResult, PlateWell,
-    PolygonGate, ProfileChannel, ProfileSample, QuaternionKeyframe, RangeGate,
-    RegisterMergeJobPayload, RenderView, ReplaceImageMetadataRequest, RequestedJobResources,
-    RequestedOutputPlacement, ResolvedTrackingObject as Resolved, ReviewMutation, ReviewOperation,
-    ReviewSummary, RigidPlacement, SamAcceptMode, SamAcceptRequest, SamAcceptResponse,
-    SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch, SamMaskPatchHeader,
-    SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape, SamMaskStroke,
-    SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
-    SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
-    SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
-    SavedGateDefinition, SavedGatePlot, SavedImageInstance, ScalarKeyframe, ScatterPoint,
-    SceneChunksRequest, SceneSettings, SceneSnapshot, SegmentDetachRequest, SegmentInfo,
-    SegmentMapEditResponse, SegmentMapStatus, SegmentMergeRequest, SegmentSplitRequest,
-    SegmentSplitResponse, SegmentUndoRequest, SegmentationModelRevision,
-    SegmentationPromptCapability, SelectedLabel3dRequest, SelectedLabel3dSelection, SeriesPoint,
-    ShareCurrentView, ShareLink, SharedView, SharedViewSummary, SourceChunkValues,
-    SourcePlaneChunksRequest, StardistJobPayload, StorageBudget, TileChannelRecipe,
-    TileDisplayRecipe, TileLayerRecipe, TimeSelectionPolicy, TrackDetail, TrackEdge, TrackGate,
-    TrackSeries, TrackStat, TrackingBandQuery, TrackingEditRequest, TrackingEditResponse,
-    TrackingLineageQuery, TrackingOverviewQuery, TrackingSeriesBatchRequest, TrackingSeriesQuery,
-    TrackingSummary, TrackingTrailsQuery, TrailEvent, TrailSegment, TrailsResponse,
-    TrainSamDecoderJobPayload, TypedPopulation, U32Keyframe, UploadCreateRequest, UploadFileSpec,
-    UploadSessionSummary, Vec3Keyframe, ViewerSnapshot, WorkspaceView, COLLECTION_MANIFEST_VERSION,
-    MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
-};
-pub use newvolim_protocol::{
-    AnnotationSaveReport, FeatureMetadata, LabelInspection, LabelSummary, MeasurementSummary,
-    ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount, RoiSaveReport,
-    RoiTableSummary, SegmentationSummary, TrashEntry,
-};
-pub(crate) mod annotations;
-mod auth_catalog;
-mod collections;
-pub(crate) mod core;
-mod jobs;
-pub(crate) mod render;
-mod views;
-
-pub use annotations::{
-    annotation_layer_url, annotation_layers_url, annotation_projection_url,
-    annotation_roi_import_url, annotation_roi_tables_url, annotation_snapshots_url, features_url,
-    label_paint_url, label_review_item_url, label_review_url, label_value_url,
-    landmark_surface_pick_url, layer_order_url, layer_placement_url, layer_transform_url,
-    layer_url, layer_visibility_url, object_export_url, object_gate_evaluate_url,
-    object_gate_plot_url, object_item_url, object_markers_url, object_review_from_gate_url,
-    object_review_url, object_row_url, objects_url, physical_objects_url, raw_label_plane_tile_url,
-    regions_url, sam_accept_url, sam_mask_session_url, sam_mask_sessions_url, sam_preview_url,
-    sam_propagation_commit_url, sam_propagation_correct_url, sam_propagation_slice_url,
-    sam_propagation_url, sam_propagations_url, sam_work_area_preview_url,
-    sam_work_area_prompts_url, sam_work_area_url, sam_work_areas_url, segment_map_url,
-    segmentation_restore_url, segmentation_trash_url, segmentation_url, AnnotationLayer,
-};
-pub use auth_catalog::{
-    auth_guest_url, auth_login_url, auth_logout_url, auth_session_url,
-    catalog_create_directory_url, catalog_directories_url, catalog_move_url, channels_url,
-    dataset_image_url, dataset_metadata_url, datasets_metadata_refresh_url, datasets_metadata_url,
-    datasets_rescan_url, datasets_url, image_group_url,
-};
-pub use collections::{
-    collection_embedding_query_url, collection_embedding_url, collection_histogram_query_url,
-    collection_object_crop_url, collection_object_lookup_url, collection_refresh_metadata_url,
-    collection_url, collections_url, dataset_thumbnail_url, plate_url, plates_url,
-};
-pub use jobs::{
-    compatible_job_definitions_url, completed_jobs_url, job_action_url, job_artifact_url,
-    job_batches_url, job_compatibility_url, job_definitions_url, job_events_url,
-    job_label_preview_plane_tile_url, job_label_preview_tile_url, job_label_preview_url,
-    job_launch_draft_url, job_launch_drafts_url, job_log_url, job_output_roots_url,
-    job_progress_url, job_projection_url, job_url, jobs_socket_url, jobs_url, model_aliases_url,
-    model_archive_url, models_url,
-};
-#[cfg(target_arch = "wasm32")]
-pub use render::view_scope;
-pub use render::{
-    api_origin, chunks_from_le_bytes, frames_socket_url, install_render_client, install_view_scope,
-    layer_source_authorities, layers_state_url, layers_url, plane_profile_url,
-    raw_plane_channel_enabled, render_client, retire_source_stream_url, scene_chunks_url,
-    scoped_url, settings_url, source_chunks_url, words_from_le_bytes,
-};
-pub use views::{
-    bookmark_share_url, bookmark_url, bookmarks_url, movie_keyframe_thumbnail_url, movie_url,
-    movies_url, shared_view_url, shared_views_url,
-};
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::transport::{
+        annotations::*, auth_catalog::*, collections::*, core, jobs::*, render::*, views::*,
+    };
+    use crate::{measurement_gate::default_size_column, overlay_colors::*, plane_mapping::*};
+    use newvolim_protocol::{
+        decode_source_chunks_binary as source_chunks_from_le_bytes,
+        FrameSocketChannelRequest as ChannelRequest, FrameSocketControlReply as SocketReply, *,
+    };
 
     #[test]
     fn segment_map_route_uses_the_typed_contract() {
@@ -658,21 +521,11 @@ mod tests {
     }
 }
 
-pub(crate) mod tracking;
-pub use tracking::tracking_annotations_url;
-pub use tracking::tracking_band_url;
-pub use tracking::tracking_base;
-pub use tracking::tracking_lineage_url;
-pub use tracking::tracking_overview_url;
-pub use tracking::tracking_resolve_url;
-pub use tracking::tracking_series_url;
-pub use tracking::tracking_track_url;
-pub use tracking::tracking_trails_url;
-pub use tracking::{link_kind_name, track_reason_name, PaneTrails};
-
 #[cfg(test)]
 mod tracking_tests {
-    use super::*;
+    use crate::overlay_colors::hashed_color;
+    use crate::transport::tracking::{self, *};
+    use newvolim_protocol::*;
 
     #[test]
     fn hashed_colours_match_the_server_label_palette() {
@@ -731,11 +584,14 @@ mod tracking_tests {
 
 #[cfg(test)]
 mod listing_tests {
-    use super::*;
+    use crate::transport::annotations::physical_objects_url;
+    use newvolim_protocol::DatasetListEntry;
 
     #[test]
     fn browser_api_does_not_redeclare_contract_paths() {
-        let source = include_str!("api.rs");
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/transport/mod.rs"))
+                .unwrap();
         assert!(!source.contains(concat!("\"", "/v", "1/")));
         assert!(!source.contains(concat!("\"", "/v", "2/")));
         assert!(!source.contains(concat!("endpoints::", "Legacy")));

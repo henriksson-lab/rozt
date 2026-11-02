@@ -83,7 +83,7 @@ impl Session {
         self.set_ui_status("Creating immutable training set…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationSnapshotsCreate,
             >(
                 &origin,
@@ -195,7 +195,7 @@ impl Session {
                 let id = area.id;
                 spawn_local(async move {
                     let empty = newvolim_protocol::NoParameters {};
-                    let target = crate::api::core::route_target::<
+                    let target = crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::SamWorkAreaPreview,
                     >(
                         &identity.origin,
@@ -327,7 +327,7 @@ impl Session {
         let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamWorkAreaCreate,
             >(
                 &origin,
@@ -417,7 +417,7 @@ impl Session {
         let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamWorkAreaDelete,
             >(
                 &origin,
@@ -693,7 +693,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SamWorkAreaEdit,
             >(
                 &origin,

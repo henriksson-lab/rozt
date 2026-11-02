@@ -10,8 +10,8 @@ use leptos::task::spawn_local;
 use newvolim_protocol::{ExportPopulation, ExportRequest};
 
 enum ObjectLookupTarget {
-    Id(crate::api::core::RouteTarget<newvolim_api_contracts::endpoints::ObjectsItem>),
-    Row(crate::api::core::RouteTarget<newvolim_api_contracts::endpoints::ObjectsRow>),
+    Id(crate::transport::core::RouteTarget<newvolim_api_contracts::endpoints::ObjectsItem>),
+    Row(crate::transport::core::RouteTarget<newvolim_api_contracts::endpoints::ObjectsRow>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,14 +61,14 @@ impl ObjectInteractionController {
             .object_content_revision()
             .get_untracked();
         let target = match request {
-            ObjectLookupRequest::Id(id) => crate::api::annotations::object_item_target(
+            ObjectLookupRequest::Id(id) => crate::transport::annotations::object_item_target(
                 &identity.origin,
                 &identity.route_name,
                 &name,
                 id,
             )
             .map(ObjectLookupTarget::Id),
-            ObjectLookupRequest::Row(row) => crate::api::annotations::object_row_target(
+            ObjectLookupRequest::Row(row) => crate::transport::annotations::object_row_target(
                 &identity.origin,
                 &identity.route_name,
                 &name,
@@ -127,15 +127,16 @@ impl ObjectInteractionController {
                 .fail("Open a gate for this segmentation before exporting gated objects.");
             return;
         }
-        let target =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::ObjectExport>(
-                &identity.origin,
-                &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                    dataset: identity.route_name.clone(),
-                    objects: name.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::ObjectExport,
+        >(
+            &identity.origin,
+            &newvolim_api_contracts::endpoints::DatasetObjectsPath {
+                dataset: identity.route_name.clone(),
+                objects: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => post_route_bytes(&target, &ExportRequest { population, gate }).await,

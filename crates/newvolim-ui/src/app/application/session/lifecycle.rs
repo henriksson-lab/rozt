@@ -402,12 +402,13 @@ impl Session {
         self.shell.status("Signing in…");
         spawn_local(async move {
             let request = LoginRequest { username, password };
-            let target =
-                crate::api::core::route_target::<newvolim_api_contracts::endpoints::AuthLogin>(
-                    &origin,
-                    &newvolim_protocol::NoParameters {},
-                    &newvolim_protocol::NoParameters {},
-                );
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::AuthLogin,
+            >(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
             match match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -432,12 +433,13 @@ impl Session {
         self.shell.clear_error();
         self.shell.status("Signing in as guest…");
         spawn_local(async move {
-            let target =
-                crate::api::core::route_target::<newvolim_api_contracts::endpoints::AuthGuest>(
-                    &origin,
-                    &newvolim_protocol::NoParameters {},
-                    &newvolim_protocol::NoParameters {},
-                );
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::AuthGuest,
+            >(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
             match match target {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
@@ -470,12 +472,13 @@ impl Session {
         }
         let (origin, connection, request_generation) = self.begin_auth_request();
         spawn_local(async move {
-            let target =
-                crate::api::core::route_target::<newvolim_api_contracts::endpoints::AuthLogout>(
-                    &origin,
-                    &newvolim_protocol::NoParameters {},
-                    &newvolim_protocol::NoParameters {},
-                );
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::AuthLogout,
+            >(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
             match match target {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
@@ -649,7 +652,7 @@ impl Session {
         let request_generation = self.begin_catalog_refresh_request();
         self.shell.status("Refreshing image metadata…");
         spawn_local(async move {
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::DatasetsMetadataRefresh,
             >(
                 &origin,
@@ -735,7 +738,7 @@ impl Session {
             if let (Some(session), Some(dataset)) = (mask_session, mask_dataset) {
                 spawn_local(async move {
                     let empty = newvolim_protocol::NoParameters {};
-                    if let Ok(target) = crate::api::core::route_target::<
+                    if let Ok(target) = crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::SamMaskSessionDelete,
                     >(
                         &mask_origin,

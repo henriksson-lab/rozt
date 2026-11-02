@@ -94,7 +94,7 @@ impl Session {
         let Some(context) = self.workspace_requests.context() else {
             return;
         };
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentInfoRoute,
         >(
             context.origin(),
@@ -340,7 +340,7 @@ impl Session {
         let Some(context) = self.workspace_requests.context() else {
             return;
         };
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentMapMerge,
         >(
             context.origin(),
@@ -418,7 +418,7 @@ impl Session {
                 .message("A split needs at least one A seed and one B seed");
             return;
         }
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentMapSplit,
         >(
             context.origin(),
@@ -489,7 +489,7 @@ impl Session {
         let Some(context) = self.workspace_requests.context() else {
             return;
         };
-        let target = match crate::api::core::route_target::<
+        let target = match crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::SegmentMapDetach,
         >(
             context.origin(),
@@ -589,18 +589,19 @@ impl Session {
             conflict_policy: conflict,
         };
         let dataset = context.dataset().to_owned();
-        let target =
-            match crate::api::core::route_target::<newvolim_api_contracts::endpoints::LabelsPaint>(
-                context.origin(),
-                &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                    dataset: dataset.clone(),
-                    label: name.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            ) {
-                Ok(target) => target,
-                Err(message) => return self.proofread.message(message),
-            };
+        let target = match crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::LabelsPaint,
+        >(
+            context.origin(),
+            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                dataset: dataset.clone(),
+                label: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.proofread.message(message),
+        };
         self.resources.measurements().apply(
             crate::app::services::measurement_store::MeasurementCommand::Proofread(
                 crate::app::services::measurement_store::ProofreadTransition::OperationStarted(
@@ -636,7 +637,7 @@ impl Session {
                             format!("ID {}", response.target_id)
                         }
                     ));
-                    let inspect = crate::api::core::route_target::<
+                    let inspect = crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::LabelsValue,
                     >(
                         context.origin(),
@@ -709,7 +710,7 @@ impl Session {
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let response = if redo {
-                match crate::api::core::route_target::<
+                match crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::SegmentMapRedo,
                 >(&origin, &path, &empty)
                 {
@@ -717,7 +718,7 @@ impl Session {
                     Err(error) => Err(error.into()),
                 }
             } else {
-                match crate::api::core::route_target::<
+                match crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::SegmentMapUndo,
                 >(&origin, &path, &empty)
                 {

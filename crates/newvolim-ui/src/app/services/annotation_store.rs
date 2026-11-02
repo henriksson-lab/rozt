@@ -1,9 +1,9 @@
 //! Workspace-scoped annotation domain service.
 
 use crate::annotation_domain::{AnnotationCommand as RevisionCommand, AnnotationSnapshot};
-use crate::api::annotations::AnnotationLayer;
 use crate::app::features::annotations::{editors as annotation_editors, instance_annotations};
 use crate::dataset_workspace::{DomainCommandIdentity, WorkspaceDomain};
+use crate::transport::annotations::AnnotationLayer;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;

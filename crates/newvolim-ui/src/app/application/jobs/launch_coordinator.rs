@@ -35,7 +35,7 @@ impl JobLaunchCoordinator {
         self.error.set(None);
         spawn_local(async move {
             let result = async {
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::JobsDraftsGet,
                 >(
                     &origin,

@@ -3,7 +3,6 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::tracking::PaneTrails;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::features::measurements::object_ui_state::ObjectUiState;
 use crate::app::features::measurements::ui_state::MeasurementUiState;
@@ -12,6 +11,7 @@ use crate::app::services::http_client::get_route;
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::{default_size_column, ObjectDisplayMode};
 use crate::overlay_colors::assign_distinct_colors;
+use crate::transport::tracking::PaneTrails;
 use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked};
 use leptos::task::spawn_local;
 use newvolim_protocol::PerPlane;
@@ -70,7 +70,7 @@ impl FeatureManifestController {
         let Some(resource_token) = self.resources.begin_request("features") else {
             return;
         };
-        let target = match crate::api::annotations::features_target(
+        let target = match crate::transport::annotations::features_target(
             &request_identity.origin,
             &request_identity.route_name,
         ) {

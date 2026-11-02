@@ -5,7 +5,6 @@
 //! events. Optional forms and diagnostics live in `components.rs`; revision ordering belongs to
 //! the native `job_projection` reducer.
 use super::Session;
-use crate::api::jobs_socket_url;
 use crate::app::core::job_support::{
     close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
 };
@@ -13,6 +12,7 @@ use crate::app::services::http_client::{delete_route, download_bytes, get_route,
 use crate::app::services::job_store::{PendingJobSubmission, PyramidJobView};
 use crate::app::services::socket::Socket;
 use crate::catalog_choices::job_kind_for_definition;
+use crate::transport::jobs::jobs_socket_url;
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -39,28 +39,28 @@ impl Session {
         let connection_generation = self.request_authority().connection_generation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let definitions = match crate::api::core::route_target::<
+            let definitions = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobDefinitions,
             >(&origin, &empty, &empty)
             {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            let output_roots = match crate::api::core::route_target::<
+            let output_roots = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobsOutputRoots,
             >(&origin, &empty, &empty)
             {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            let datasets = match crate::api::core::route_target::<
+            let datasets = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::ListDatasets,
             >(&origin, &empty, &empty)
             {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            let models = match crate::api::core::route_target::<
+            let models = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::ModelsList,
             >(&origin, &empty, &empty)
             {
@@ -69,7 +69,7 @@ impl Session {
             };
             // Fetch volatile summaries last. Definitions, the catalog and models can take much
             // longer, and an early job snapshot must not overwrite newer websocket state.
-            let projection = match crate::api::core::route_target::<
+            let projection = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobProjection,
             >(&origin, &empty, &empty)
             {
@@ -131,7 +131,7 @@ impl Session {
                             )
                         ) {
                             if active_preview_state == Some(JobLifecycleState::AwaitingReview) {
-                                let preview = crate::api::core::route_target::<
+                                let preview = crate::transport::core::route_target::<
                                     newvolim_api_contracts::endpoints::JobsPreview,
                                 >(
                                     &origin,
@@ -176,7 +176,7 @@ impl Session {
         let connection_generation = self.request_authority().connection_generation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobProjection,
             >(&origin, &empty, &empty)
             {
@@ -283,7 +283,7 @@ impl Session {
         self.clear_ui_error();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::ModelsAliasSet,
             >(&origin, &empty, &empty);
             match match target {
@@ -310,7 +310,7 @@ impl Session {
         self.clear_ui_error();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::ModelsArchiveSet,
             >(
                 &origin,
@@ -375,7 +375,7 @@ impl Session {
                 return;
             };
             if let Some(projection) = event.data().as_string().and_then(|text| {
-                crate::api::core::decode_websocket_text::<
+                crate::transport::core::decode_websocket_text::<
                     newvolim_api_contracts::endpoints::JobsProjections,
                 >(&text)
                 .ok()
@@ -524,7 +524,7 @@ impl Session {
         let connection_generation = self.request_authority().connection_generation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SubmitJobBatch,
             >(&origin, &empty, &empty)
             {
@@ -711,7 +711,7 @@ impl Session {
         };
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::SubmitJobBatch,
             >(&origin, &empty, &empty)
             {
@@ -744,7 +744,7 @@ impl Session {
         let detail_id = id.clone();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobDetailRoute,
             >(
                 &origin,
@@ -805,7 +805,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let path = newvolim_api_contracts::endpoints::JobPath { id: id.clone() };
-            let events = match crate::api::core::route_target::<
+            let events = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobsEvents,
             >(
                 &origin,
@@ -822,14 +822,14 @@ impl Session {
                 offset: 0,
                 limit: 1024 * 1024,
             };
-            let stdout = match crate::api::core::route_target::<
+            let stdout = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobsStdout,
             >(&origin, &path, &log_query)
             {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            let stderr = match crate::api::core::route_target::<
+            let stderr = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobsStderr,
             >(&origin, &path, &log_query)
             {
@@ -859,16 +859,18 @@ impl Session {
                 limit: 1024 * 1024,
             };
             let result = if stream == "stderr" {
-                match crate::api::core::route_target::<newvolim_api_contracts::endpoints::JobsStderr>(
-                    &origin, &path, &query,
-                ) {
+                match crate::transport::core::route_target::<
+                    newvolim_api_contracts::endpoints::JobsStderr,
+                >(&origin, &path, &query)
+                {
                     Ok(target) => get_route(&target).await,
                     Err(error) => Err(error.into()),
                 }
             } else {
-                match crate::api::core::route_target::<newvolim_api_contracts::endpoints::JobsStdout>(
-                    &origin, &path, &query,
-                ) {
+                match crate::transport::core::route_target::<
+                    newvolim_api_contracts::endpoints::JobsStdout,
+                >(&origin, &path, &query)
+                {
                     Ok(target) => get_route(&target).await,
                     Err(error) => Err(error.into()),
                 }
@@ -892,7 +894,7 @@ impl Session {
         let connection_generation = self.request_authority().connection_generation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobsPreview,
             >(
                 &origin,
@@ -933,7 +935,7 @@ impl Session {
             let empty = newvolim_protocol::NoParameters {};
             let result = match action {
                 "cancel" => {
-                    match crate::api::core::route_target::<
+                    match crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::JobsCancel,
                     >(&origin, &path, &empty)
                     {
@@ -941,7 +943,7 @@ impl Session {
                         Err(error) => Err(error.into()),
                     }
                 }
-                "pause" => match crate::api::core::route_target::<
+                "pause" => match crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::JobsPause,
                 >(&origin, &path, &empty)
                 {
@@ -949,7 +951,7 @@ impl Session {
                     Err(error) => Err(error.into()),
                 },
                 "resume" => {
-                    match crate::api::core::route_target::<
+                    match crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::JobsResume,
                     >(&origin, &path, &empty)
                     {
@@ -958,7 +960,7 @@ impl Session {
                     }
                 }
                 "approve" => {
-                    match crate::api::core::route_target::<
+                    match crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::JobsApprove,
                     >(&origin, &path, &empty)
                     {
@@ -967,7 +969,7 @@ impl Session {
                     }
                 }
                 "reject" => {
-                    match crate::api::core::route_target::<
+                    match crate::transport::core::route_target::<
                         newvolim_api_contracts::endpoints::JobsReject,
                     >(&origin, &path, &empty)
                     {
@@ -975,14 +977,14 @@ impl Session {
                         Err(error) => Err(error.into()),
                     }
                 }
-                "retry" => match crate::api::core::route_target::<
+                "retry" => match crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::JobsRetry,
                 >(&origin, &path, &empty)
                 {
                     Ok(target) => post_route(&target, &()).await,
                     Err(error) => Err(error.into()),
                 },
-                "retry-cleanup" => match crate::api::core::route_target::<
+                "retry-cleanup" => match crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::JobsRetryCleanup,
                 >(&origin, &path, &empty)
                 {
@@ -1022,7 +1024,7 @@ impl Session {
         let connection_generation = self.request_authority().connection_generation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobsClear,
             >(
                 &origin,
@@ -1094,7 +1096,7 @@ impl Session {
             .status(format!("Clearing {} completed jobs…", completed.len()));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match crate::api::core::route_target::<
+            let result = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobsClearCompleted,
             >(&origin, &empty, &empty)
             {

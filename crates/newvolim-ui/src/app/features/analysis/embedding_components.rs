@@ -1,4 +1,3 @@
-use crate::api::collection_object_crop_url;
 use crate::app::application::session::Session;
 use crate::app::core::job_support::format_job_timestamp;
 use crate::app::core::request_authority::RequestAuthority;
@@ -14,6 +13,7 @@ use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
 use crate::app::view::metadata_components::metadata_property_text;
 use crate::app::view::raw_plane_components::RawPlaneSurface;
 use crate::app::view::workspace_components::format_gate_axis_value;
+use crate::transport::collections::collection_object_crop_url;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{

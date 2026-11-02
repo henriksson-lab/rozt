@@ -72,7 +72,7 @@ impl Session {
         self.resources
             .features()
             .dispatch_domain(FeatureDomainCommand::BeginVesselPreview(generation));
-        let target = crate::api::core::route_target::<
+        let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::VesselTracingPreview,
         >(
             &self.origin.get_untracked(),

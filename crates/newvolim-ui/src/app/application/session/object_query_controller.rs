@@ -70,7 +70,7 @@ impl ObjectQueryController {
             .flatten()
             .filter(|editor| editor.object_name == name)
             .map(|editor| editor.gate);
-        let target = match crate::api::annotations::objects_target(
+        let target = match crate::transport::annotations::objects_target(
             &identity.origin,
             &identity.route_name,
             &name,

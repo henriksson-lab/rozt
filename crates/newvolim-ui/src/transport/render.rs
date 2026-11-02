@@ -1,8 +1,8 @@
-use super::core::{dataset_route_path, route_path, websocket_target};
+use crate::transport::core::{dataset_route_path, route_path, websocket_target};
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{LayerChannelSummary, OrthogonalPlane};
 
-pub fn api_origin(
+pub(crate) fn api_origin(
     location_protocol: &str,
     location_origin: &str,
     entered: &str,
@@ -31,7 +31,7 @@ pub fn api_origin(
 }
 
 /// The frame socket for an origin: same host, `ws`/`wss`.
-pub fn frames_socket_url(origin: &str) -> String {
+pub(crate) fn frames_socket_url(origin: &str) -> String {
     let empty = newvolim_protocol::NoParameters {};
     scoped_url(
         websocket_target::<endpoints::FrameSocket>(origin, &empty, &empty)
@@ -44,7 +44,7 @@ pub fn frames_socket_url(origin: &str) -> String {
 /// pyramid scales 512px tiles minimize requests; once level zero is magnified, smaller tiles
 /// prevent one request from reading and encoding a large off-screen area.
 
-pub fn plane_profile_url(
+pub(crate) fn plane_profile_url(
     origin: &str,
     dataset: &str,
     plane: OrthogonalPlane,
@@ -78,15 +78,15 @@ pub fn plane_profile_url(
 /// Choose the coarsest pyramid level that still provides one source pixel per physical screen
 /// pixel. If even level zero is undersampled, keep level zero and let the browser enlarge it.
 
-pub fn layers_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn layers_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::DisplayLayerAdd>(origin, dataset)
 }
 
-pub fn layers_state_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn layers_state_url(origin: &str, dataset: &str) -> String {
     format!("{}/state", layers_url(origin, dataset))
 }
 
-pub fn settings_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn settings_url(origin: &str, dataset: &str) -> String {
     format!(
         "{origin}{}",
         newvolim_api_contracts::render_path::<endpoints::GetSceneSettings>(
@@ -100,11 +100,11 @@ pub fn settings_url(origin: &str, dataset: &str) -> String {
 
 /// The depth slider is logarithmic: position log10(0.05)..2 is scale 0.05..100.
 
-pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn scene_chunks_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::PortableChunks>(origin, dataset)
 }
 
-pub fn layer_source_authorities(
+pub(crate) fn layer_source_authorities(
     layers: &[LayerChannelSummary],
     timepoint: u32,
 ) -> Result<Vec<newvolim_protocol::LayerSourceAuthority>, String> {
@@ -128,11 +128,11 @@ pub fn layer_source_authorities(
         .collect()
 }
 
-pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn source_chunks_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::PortableSourceChunks>(origin, dataset)
 }
 
-pub fn retire_source_stream_url(
+pub(crate) fn retire_source_stream_url(
     origin: &str,
     dataset: &str,
     render_client: newvolim_protocol::RenderClientId,
@@ -152,7 +152,7 @@ pub fn retire_source_stream_url(
 }
 
 /// Little-endian bytes to words; the server's binary routes are whole `u32`s.
-pub fn words_from_le_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
+pub(crate) fn words_from_le_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
     if bytes.len() % 4 != 0 {
         return Err(format!("{} bytes are not whole words", bytes.len()));
     }
@@ -163,7 +163,7 @@ pub fn words_from_le_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
 }
 
 /// The chunk route's reply: per chunk a word count then the words, in request order.
-pub fn chunks_from_le_bytes(bytes: &[u8], expected: usize) -> Result<Vec<Vec<u32>>, String> {
+pub(crate) fn chunks_from_le_bytes(bytes: &[u8], expected: usize) -> Result<Vec<Vec<u32>>, String> {
     let words = words_from_le_bytes(bytes)?;
     let mut chunks = Vec::with_capacity(expected);
     let mut at = 0_usize;
@@ -193,34 +193,34 @@ thread_local! {
 
 /// Server-issued scope unique to this page connection. Source identity is independent of it.
 #[cfg(target_arch = "wasm32")]
-pub fn view_scope() -> String {
+pub(crate) fn view_scope() -> String {
     VIEW_SESSION.with(|token| token.borrow().clone())
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn install_view_scope(scope: &newvolim_protocol::ViewSessionId) {
+pub(crate) fn install_view_scope(scope: &newvolim_protocol::ViewSessionId) {
     VIEW_SESSION.with(|token| *token.borrow_mut() = scope.as_str().to_owned());
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn install_render_client(client: newvolim_protocol::RenderClientId) {
+pub(crate) fn install_render_client(client: newvolim_protocol::RenderClientId) {
     RENDER_CLIENT.with(|slot| slot.set(Some(client)));
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn render_client() -> Option<newvolim_protocol::RenderClientId> {
+pub(crate) fn render_client() -> Option<newvolim_protocol::RenderClientId> {
     RENDER_CLIENT.with(std::cell::Cell::get)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn install_view_scope(_scope: &newvolim_protocol::ViewSessionId) {}
+pub(crate) fn install_view_scope(_scope: &newvolim_protocol::ViewSessionId) {}
 #[cfg(not(target_arch = "wasm32"))]
-pub fn install_render_client(_client: newvolim_protocol::RenderClientId) {}
+pub(crate) fn install_render_client(_client: newvolim_protocol::RenderClientId) {}
 #[cfg(not(target_arch = "wasm32"))]
-pub fn render_client() -> Option<newvolim_protocol::RenderClientId> {
+pub(crate) fn render_client() -> Option<newvolim_protocol::RenderClientId> {
     None
 }
-pub fn scoped_url(url: String) -> String {
+pub(crate) fn scoped_url(url: String) -> String {
     #[cfg(target_arch = "wasm32")]
     {
         let separator = if url.contains('?') { '&' } else { '?' };
@@ -234,7 +234,7 @@ pub fn scoped_url(url: String) -> String {
 
 /// The source manifest lists hidden channels, but pixel I/O admits only channels contributing
 /// to the current frame.
-pub fn raw_plane_channel_enabled(
+pub(crate) fn raw_plane_channel_enabled(
     layers: &[LayerChannelSummary],
     layer_id: u64,
     source_index: u32,

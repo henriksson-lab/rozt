@@ -48,15 +48,16 @@ impl GateController {
             generation,
             abort: Some(controller.clone()),
         }));
-        let target =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::ObjectGatePlot>(
-                &identity.origin,
-                &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                    dataset: identity.route_name.clone(),
-                    objects: editor.object_name.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::ObjectGatePlot,
+        >(
+            &identity.origin,
+            &newvolim_api_contracts::endpoints::DatasetObjectsPath {
+                dataset: identity.route_name.clone(),
+                objects: editor.object_name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let (kind, x, y, color) = match editor.plot {
             GatePlotSpec::Histogram { x } => (GatePlotKind::Histogram, x, None, None),
             GatePlotSpec::Scatter { x, y, color } => (GatePlotKind::Scatter, x, Some(y), color),

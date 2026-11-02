@@ -1,4 +1,4 @@
-use super::core::{
+use crate::transport::core::{
     dataset_label_route_path, dataset_layer_route_path, dataset_objects_route_path,
     dataset_route_path, encode_path, route_path, route_target, RouteTarget,
 };
@@ -8,23 +8,23 @@ use newvolim_protocol::{
 };
 use newvolim_scene::qupath::Annotation;
 
-pub fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
+pub(crate) fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
     dataset_label_route_path::<endpoints::LabelsPaint>(origin, dataset, label)
 }
 
-pub fn annotation_snapshots_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn annotation_snapshots_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::AnnotationSnapshotsList>(origin, dataset)
 }
 
-pub fn sam_preview_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn sam_preview_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::SamPreview>(origin, dataset)
 }
 
-pub fn sam_work_areas_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn sam_work_areas_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::SamWorkAreaList>(origin, dataset)
 }
 
-pub fn sam_work_area_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn sam_work_area_url(origin: &str, dataset: &str, id: &str) -> String {
     format!(
         "{}/{id}",
         sam_work_areas_url(origin, dataset),
@@ -32,23 +32,23 @@ pub fn sam_work_area_url(origin: &str, dataset: &str, id: &str) -> String {
     )
 }
 
-pub fn sam_work_area_preview_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn sam_work_area_preview_url(origin: &str, dataset: &str, id: &str) -> String {
     format!("{}/preview", sam_work_area_url(origin, dataset, id))
 }
 
-pub fn sam_work_area_prompts_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn sam_work_area_prompts_url(origin: &str, dataset: &str, id: &str) -> String {
     format!("{}/prompts", sam_work_area_url(origin, dataset, id))
 }
 
-pub fn sam_accept_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn sam_accept_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::SamAccept>(origin, dataset)
 }
 
-pub fn sam_mask_sessions_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn sam_mask_sessions_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::SamMaskSessionCreate>(origin, dataset)
 }
 
-pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
     format!(
         "{}/{}",
         sam_mask_sessions_url(origin, dataset),
@@ -56,11 +56,11 @@ pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
     )
 }
 
-pub fn sam_propagations_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn sam_propagations_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::SamPropagationStart>(origin, dataset)
 }
 
-pub fn sam_propagation_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn sam_propagation_url(origin: &str, dataset: &str, id: &str) -> String {
     format!(
         "{}/{id}",
         sam_propagations_url(origin, dataset),
@@ -68,37 +68,37 @@ pub fn sam_propagation_url(origin: &str, dataset: &str, id: &str) -> String {
     )
 }
 
-pub fn sam_propagation_slice_url(origin: &str, dataset: &str, id: &str, z: u32) -> String {
+pub(crate) fn sam_propagation_slice_url(origin: &str, dataset: &str, id: &str, z: u32) -> String {
     format!("{}/slices/{z}", sam_propagation_url(origin, dataset, id))
 }
 
-pub fn sam_propagation_correct_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn sam_propagation_correct_url(origin: &str, dataset: &str, id: &str) -> String {
     format!("{}/correct", sam_propagation_url(origin, dataset, id))
 }
 
-pub fn sam_propagation_commit_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn sam_propagation_commit_url(origin: &str, dataset: &str, id: &str) -> String {
     format!("{}/commit", sam_propagation_url(origin, dataset, id))
 }
 
-pub type AnnotationLayer = newvolim_protocol::AnnotationLayerWire<Vec<Annotation>>;
+pub(crate) type AnnotationLayer = newvolim_protocol::AnnotationLayerWire<Vec<Annotation>>;
 
-pub fn physical_objects_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn physical_objects_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::PhysicalObjectsList>(origin, dataset)
 }
 
-pub fn annotation_layers_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn annotation_layers_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::AnnotationsLayers>(origin, dataset)
 }
 
-pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
+pub(crate) fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
     format!("{}/{layer}", annotation_layers_url(origin, dataset))
 }
 
-pub fn landmark_surface_pick_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn landmark_surface_pick_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::LandmarksSurfacePick>(origin, dataset)
 }
 
-pub fn annotation_projection_url(
+pub(crate) fn annotation_projection_url(
     origin: &str,
     dataset: &str,
     width: u32,
@@ -132,7 +132,7 @@ pub fn annotation_projection_url(
 /// `GET /v1/datasets/{d}/objects-3d`: the binary 3D marker set of the given overlays
 /// (`newvolim_residency::points::MarkerSet`), decimated to `budget`. `generation` only busts
 /// the browser cache after review edits.
-pub fn object_markers_url(
+pub(crate) fn object_markers_url(
     origin: &str,
     dataset: &str,
     overlays: &[ObjectOverlayRequest],
@@ -155,31 +155,31 @@ pub fn object_markers_url(
 }
 
 /// `PUT /v1/datasets/{d}/layers/{layer}/visibility` with `{"visible": bool}`.
-pub fn layer_visibility_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+pub(crate) fn layer_visibility_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     dataset_layer_route_path::<endpoints::DisplayLayerVisibility>(origin, dataset, layer_id)
 }
 
-pub fn layer_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+pub(crate) fn layer_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     dataset_layer_route_path::<endpoints::DisplayLayerRemove>(origin, dataset, layer_id)
 }
 
-pub fn layer_order_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+pub(crate) fn layer_order_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     format!("{}/order", layer_url(origin, dataset, layer_id))
 }
 
-pub fn layer_placement_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+pub(crate) fn layer_placement_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     format!("{}/placement", layer_url(origin, dataset, layer_id))
 }
 
-pub fn layer_transform_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+pub(crate) fn layer_transform_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     format!("{}/transform", layer_url(origin, dataset, layer_id))
 }
 
-pub fn annotation_roi_tables_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn annotation_roi_tables_url(origin: &str, dataset: &str) -> String {
     format!("{}/roi-tables", annotation_layers_url(origin, dataset))
 }
 
-pub fn annotation_roi_import_url(origin: &str, dataset: &str, name: &str) -> String {
+pub(crate) fn annotation_roi_import_url(origin: &str, dataset: &str, name: &str) -> String {
     format!(
         "{}/{}",
         annotation_roi_tables_url(origin, dataset),
@@ -191,7 +191,7 @@ pub fn annotation_roi_import_url(origin: &str, dataset: &str, name: &str) -> Str
 /// metadata round trip. Pixel I/O is different: only channels which contribute to this frame may
 /// enter the desired chunk set. Keeping this predicate shared with drawing prevents a hidden
 
-pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
+pub(crate) fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
     format!(
         "{origin}{}",
         newvolim_api_contracts::render_path::<endpoints::SegmentMapStatusRoute>(
@@ -204,7 +204,7 @@ pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
     )
 }
 
-pub fn features_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn features_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::DatasetFeatures>(origin, dataset)
 }
 
@@ -265,7 +265,7 @@ pub(crate) fn label_review_target(
         &newvolim_protocol::NoParameters {},
     )
 }
-pub fn raw_label_plane_tile_url(
+pub(crate) fn raw_label_plane_tile_url(
     origin: &str,
     dataset: &str,
     label: &str,
@@ -300,7 +300,7 @@ pub fn raw_label_plane_tile_url(
         )
     )
 }
-pub fn label_value_url(
+pub(crate) fn label_value_url(
     origin: &str,
     dataset: &str,
     label: &str,
@@ -332,7 +332,7 @@ pub(crate) fn label_value_target(
         &endpoints::LabelValueQuery { x, y, z, t },
     )
 }
-pub fn objects_url(
+pub(crate) fn objects_url(
     origin: &str,
     dataset: &str,
     objects: &str,
@@ -390,7 +390,7 @@ pub(crate) fn objects_target(
         },
     )
 }
-pub fn object_row_url(origin: &str, dataset: &str, objects: &str, row: usize) -> String {
+pub(crate) fn object_row_url(origin: &str, dataset: &str, objects: &str, row: usize) -> String {
     route_path::<endpoints::ObjectsRow>(
         origin,
         &endpoints::DatasetObjectRowPath {
@@ -416,7 +416,7 @@ pub(crate) fn object_row_target(
         &newvolim_protocol::NoParameters {},
     )
 }
-pub fn object_item_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
+pub(crate) fn object_item_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
     route_path::<endpoints::ObjectsItem>(
         origin,
         &endpoints::DatasetObjectItemPath {
@@ -442,25 +442,25 @@ pub(crate) fn object_item_target(
         &newvolim_protocol::NoParameters {},
     )
 }
-pub fn object_review_url(origin: &str, dataset: &str, objects: &str) -> String {
+pub(crate) fn object_review_url(origin: &str, dataset: &str, objects: &str) -> String {
     dataset_objects_route_path::<endpoints::ObjectsReview>(origin, dataset, objects)
 }
-pub fn label_review_url(origin: &str, dataset: &str, label: &str) -> String {
+pub(crate) fn label_review_url(origin: &str, dataset: &str, label: &str) -> String {
     dataset_label_route_path::<endpoints::LabelsReview>(origin, dataset, label)
 }
-pub fn label_review_item_url(origin: &str, dataset: &str, label: &str, id: u64) -> String {
+pub(crate) fn label_review_item_url(origin: &str, dataset: &str, label: &str, id: u64) -> String {
     format!("{}/{id}", label_review_url(origin, dataset, label))
 }
-pub fn object_gate_plot_url(origin: &str, dataset: &str, objects: &str) -> String {
+pub(crate) fn object_gate_plot_url(origin: &str, dataset: &str, objects: &str) -> String {
     object_contract_url::<endpoints::ObjectGatePlot>(origin, dataset, objects)
 }
-pub fn object_gate_evaluate_url(origin: &str, dataset: &str, objects: &str) -> String {
+pub(crate) fn object_gate_evaluate_url(origin: &str, dataset: &str, objects: &str) -> String {
     object_contract_url::<endpoints::ObjectGateEvaluate>(origin, dataset, objects)
 }
-pub fn object_export_url(origin: &str, dataset: &str, objects: &str) -> String {
+pub(crate) fn object_export_url(origin: &str, dataset: &str, objects: &str) -> String {
     object_contract_url::<endpoints::ObjectExport>(origin, dataset, objects)
 }
-pub fn object_review_from_gate_url(origin: &str, dataset: &str, objects: &str) -> String {
+pub(crate) fn object_review_from_gate_url(origin: &str, dataset: &str, objects: &str) -> String {
     object_contract_url::<endpoints::ObjectReviewFromGate>(origin, dataset, objects)
 }
 
@@ -475,7 +475,7 @@ where
     .expect("object route path contract");
     format!("{origin}{path}")
 }
-pub fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
+pub(crate) fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
     route_path::<endpoints::SegmentationsTrash>(
         origin,
         &endpoints::DatasetSegmentationPath {
@@ -484,10 +484,10 @@ pub fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
         },
     )
 }
-pub fn segmentation_trash_url(origin: &str, dataset: &str) -> String {
+pub(crate) fn segmentation_trash_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::SegmentationsTrashList>(origin, dataset)
 }
-pub fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String {
+pub(crate) fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String {
     route_path::<endpoints::SegmentationsRestore>(
         origin,
         &endpoints::DatasetItemPath {
@@ -496,7 +496,7 @@ pub fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String
         },
     )
 }
-pub fn regions_url(origin: &str, dataset: &str, label: &str, objects: &str) -> String {
+pub(crate) fn regions_url(origin: &str, dataset: &str, label: &str, objects: &str) -> String {
     format!(
         "{}?label={}&objects={}",
         dataset_route_path::<endpoints::DatasetRegions>(origin, dataset),

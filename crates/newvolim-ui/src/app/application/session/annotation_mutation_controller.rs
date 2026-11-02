@@ -4,7 +4,6 @@ use super::annotation_controller::AnnotationController;
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::annotations::AnnotationLayer;
 use crate::app::services::annotation_store::{
     AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
 };
@@ -12,6 +11,7 @@ use crate::app::services::http_client::{
     delete_route, get_route, post_route, put_route, put_route_binary,
 };
 use crate::overlay_colors::assign_distinct_colors;
+use crate::transport::annotations::AnnotationLayer;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked, RwSignal};
 use leptos::task::spawn_local;
@@ -142,7 +142,7 @@ impl AnnotationMutationController {
         update_busy.run(());
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsLayers,
             >(
                 identity.origin.as_str(),
@@ -288,7 +288,7 @@ impl AnnotationMutationController {
         if let Some(context) = self.requests.context() {
             spawn_local(async move {
                 let empty = newvolim_protocol::NoParameters {};
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::AnnotationsRoiTables,
                 >(
                     context.origin(),
@@ -320,7 +320,7 @@ impl AnnotationMutationController {
         let shell = self.shell;
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsInstanceSources,
             >(
                 context.origin(),
@@ -396,7 +396,7 @@ impl AnnotationMutationController {
                 coordinate_system,
             };
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsLayerCreate,
             >(
                 identity.origin.as_str(),
@@ -476,7 +476,7 @@ impl AnnotationMutationController {
         let annotations = self.resources.annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsLayerDelete,
             >(
                 identity.origin.as_str(),
@@ -540,7 +540,7 @@ impl AnnotationMutationController {
             annotations.change_creation_state(true);
             spawn_local(async move {
                 let empty = newvolim_protocol::NoParameters {};
-                let target = crate::api::core::route_target::<
+                let target = crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::AnnotationsLayerCreate,
                 >(
                     identity.origin.as_str(),
@@ -607,7 +607,7 @@ impl AnnotationMutationController {
                 annotation.stroke_width = annotations.stroke_width.get_untracked();
             }
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsAdd,
             >(
                 identity.origin.as_str(),
@@ -660,7 +660,7 @@ impl AnnotationMutationController {
                 return;
             }
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsUpdate,
             >(
                 identity.origin.as_str(),
@@ -714,7 +714,7 @@ impl AnnotationMutationController {
                 return;
             }
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsDelete,
             >(
                 identity.origin.as_str(),
@@ -768,7 +768,7 @@ impl AnnotationMutationController {
                 return;
             }
             let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
+            let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsStateReplace,
             >(
                 identity.origin.as_str(),
@@ -815,7 +815,7 @@ impl AnnotationMutationController {
         };
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let route = crate::api::core::route_target::<
+            let route = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsSaveRoi,
             >(
                 identity.origin.as_str(),
@@ -853,7 +853,7 @@ impl AnnotationMutationController {
         let annotations = self.resources.annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let route = crate::api::core::route_target::<
+            let route = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsRoiImport,
             >(
                 identity.origin.as_str(),
@@ -908,7 +908,7 @@ impl AnnotationMutationController {
                 return;
             }
             let empty = newvolim_protocol::NoParameters {};
-            let route = crate::api::core::route_target::<
+            let route = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsGeojsonImport,
             >(
                 identity.origin.as_str(),
@@ -960,7 +960,7 @@ impl AnnotationMutationController {
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let result = if suffix == "renest" {
-                match crate::api::core::route_target::<
+                match crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::AnnotationsRenest,
                 >(
                     identity.origin.as_str(),
@@ -974,7 +974,7 @@ impl AnnotationMutationController {
                 .strip_suffix("/detach")
                 .and_then(|id| id.parse::<u64>().ok())
             {
-                match crate::api::core::route_target::<
+                match crate::transport::core::route_target::<
                     newvolim_api_contracts::endpoints::AnnotationsDetach,
                 >(
                     identity.origin.as_str(),
@@ -1038,7 +1038,7 @@ impl AnnotationMutationController {
             }
             let saved_generation = annotations.layer_edit_generation(layer);
             let empty = newvolim_protocol::NoParameters {};
-            let route = crate::api::core::route_target::<
+            let route = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::AnnotationsSaveTo,
             >(
                 identity.origin.as_str(),

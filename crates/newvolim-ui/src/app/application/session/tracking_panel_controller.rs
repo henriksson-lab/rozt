@@ -1,7 +1,5 @@
 //! Authority-bound controller for the lineage panel's asynchronous projections.
 
-use crate::api::core::route_target;
-use crate::api::tracking;
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
@@ -11,6 +9,8 @@ use crate::app::services::http_client::{
 };
 use crate::tracking_lineage::LineageMutationSnapshot;
 use crate::tracking_state::SeriesState;
+use crate::transport::core::route_target;
+use crate::transport::tracking;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
