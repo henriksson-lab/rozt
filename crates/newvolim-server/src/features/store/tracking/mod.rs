@@ -8,10 +8,11 @@ use std::{
 
 use fs2::FileExt;
 use newvolim_protocol::{
-    DaughterOutcome, DivisionAnnotation, DivisionOutcome, GateDefinition,
+    properties::ports::{PropertySubjectAdapter, PropertySubjectResolver},
+    DaughterOutcome, DivisionAnnotation, DivisionOutcome, GateDefinition, LegacyLineagePropertyKey,
     LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
-    LineagePropertyTarget, ObjectPoint, ObjectQueryResult, RegionCount, TrackingEditRequest,
-    TrackingEditResponse,
+    LineagePropertyValue, ObjectPoint, ObjectQueryResult, PropertyScope, PropertySubject,
+    PropertyValue, RegionCount, TrackingEditRequest, TrackingEditResponse,
 };
 use ngff_label_map::{ScopedId, TrackingIdentityState};
 
@@ -31,6 +32,61 @@ pub(crate) struct TrackingFeatures {
     reviews: ReviewFeatures,
     queries: ObjectQueryStore,
     tracking: TrackingFeatureStore,
+}
+
+/// Tracking's narrow implementation of canonical subject resolution. It deliberately has no
+/// mutation or topology authority; legacy HTTP operations are adapted to canonical subjects and
+/// values before the existing revisioned sidecar is changed.
+struct TrackingPropertySubjects<'a> {
+    tracking: &'a crate::features::tracking::TrackingSet,
+}
+
+impl TrackingPropertySubjects<'_> {
+    fn validate_subject(&self, subject: &PropertySubject) -> Result<(), String> {
+        subject.validate().map_err(str::to_owned)?;
+        match *subject {
+            PropertySubject::Track { track_id } => self
+                .tracking
+                .tracks
+                .contains_key(&track_id)
+                .then_some(())
+                .ok_or_else(|| "unknown track".into()),
+            PropertySubject::Lineage { lineage_id } => self
+                .tracking
+                .lineage_of_track
+                .values()
+                .any(|id| *id == lineage_id)
+                .then_some(())
+                .ok_or_else(|| "unknown lineage".into()),
+            PropertySubject::Division { parent_track_id } => self
+                .tracking
+                .tracks
+                .get(&parent_track_id)
+                .is_some_and(|track| track.children.len() >= 2)
+                .then_some(())
+                .ok_or_else(|| "selected track is not a division event".into()),
+            PropertySubject::TrackingLink { link_id } => self
+                .tracking
+                .link_ids
+                .contains(&link_id)
+                .then_some(())
+                .ok_or_else(|| "unknown or edited tracking link".into()),
+            _ => Err("property subject does not belong to tracking".into()),
+        }
+    }
+}
+
+impl PropertySubjectResolver for TrackingPropertySubjects<'_> {
+    type Error = String;
+
+    fn validate_property_subject(
+        &self,
+        scope: &PropertyScope,
+        subject: &PropertySubject,
+    ) -> Result<(), Self::Error> {
+        scope.validate().map_err(str::to_owned)?;
+        self.validate_subject(subject)
+    }
 }
 
 impl TrackingFeatures {
@@ -166,6 +222,8 @@ impl TrackingFeatures {
             .apply(request.expected_revision, request.operation)
             .map_err(|error| error.to_string())?;
         edit.transaction_id = transaction_id;
+        let mut effective_tracking = set.as_ref().clone();
+        effective_tracking.apply_identity_state(ids, &state)?;
         let temporary = directory.join(".identity-state.tmp");
         fs::write(
             &temporary,
@@ -181,6 +239,7 @@ impl TrackingFeatures {
         serde_json::to_writer(&mut log, &edit).map_err(|error| error.to_string())?;
         log.write_all(b"\n").map_err(|error| error.to_string())?;
         log.sync_all().map_err(|error| error.to_string())?;
+        self.reconcile_lineage_annotation_subjects(root, name, &effective_tracking)?;
         drop(data);
         self.invalidate_dataset(root)?;
         Ok(TrackingEditResponse {
@@ -411,6 +470,76 @@ impl TrackingFeatures {
         fs::rename(&temporary, &path).map_err(|error| error.to_string())
     }
 
+    /// Drop assignments whose stable subject disappeared after a revisioned identity edit.
+    /// Track and lineage IDs survive when still present. Division properties survive only while
+    /// the parent remains a division. Link properties are invalidated because current topology
+    /// edits address endpoint pairs and cannot soundly remap published link-row IDs.
+    fn reconcile_lineage_annotation_subjects(
+        &self,
+        root: &Path,
+        name: &str,
+        tracking: &crate::features::tracking::TrackingSet,
+    ) -> Result<(), String> {
+        let mut next = self.read_lineage_annotations(root, name)?;
+        let original = next.clone();
+        next.tracks
+            .retain(|track_id, _| tracking.tracks.contains_key(track_id));
+        let lineages = tracking
+            .lineage_of_track
+            .values()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        next.lineages
+            .retain(|lineage_id, _| lineages.contains(lineage_id));
+        next.division_properties.retain(|parent_track_id, _| {
+            tracking
+                .tracks
+                .get(parent_track_id)
+                .is_some_and(|track| track.children.len() >= 2)
+        });
+        next.tracking_link_properties
+            .retain(|link_id, _| tracking.link_ids.contains(link_id));
+        next.divisions.retain(|parent_track_id, annotation| {
+            let Some(parent) = tracking.tracks.get(parent_track_id) else {
+                return false;
+            };
+            let daughters = parent
+                .children
+                .iter()
+                .map(|edge| edge.track)
+                .collect::<Vec<_>>();
+            if daughters.len() < 2 {
+                return false;
+            }
+            annotation
+                .daughters
+                .retain(|daughter, _| daughters.contains(daughter));
+            annotation
+                .suggestions
+                .retain(|daughter, _| daughters.contains(daughter));
+            annotation.outcome = Self::division_outcome(&daughters, &annotation.daughters);
+            let suggested_calls = annotation
+                .suggestions
+                .iter()
+                .map(|(daughter, suggestion)| (*daughter, suggestion.outcome))
+                .collect::<BTreeMap<_, _>>();
+            annotation.suggested_outcome = (!suggested_calls.is_empty())
+                .then(|| Self::division_outcome(&daughters, &suggested_calls));
+            !annotation.daughters.is_empty() || !annotation.suggestions.is_empty()
+        });
+        if next == original {
+            return Ok(());
+        }
+        next.revision = next.revision.wrapping_add(1);
+        self.write_lineage_annotations(root, name, &next)?;
+        self.tracking
+            .lineage_annotations
+            .lock()
+            .map_err(|_| "lineage annotation cache lock was poisoned")?
+            .insert((root.to_owned(), name.to_owned()), next);
+        Ok(())
+    }
+
     pub fn lineage_annotations(
         &self,
         root: &Path,
@@ -484,52 +613,71 @@ impl TrackingFeatures {
             ));
         }
         let mut next = current.clone();
-        let validate_key = |key: &str| -> Result<String, String> {
-            let key = key.trim();
-            if key.is_empty() || key.len() > 128 {
-                Err("property key must contain 1–128 bytes".into())
-            } else {
-                Ok(key.to_owned())
-            }
+        let subjects = TrackingPropertySubjects {
+            tracking: &tracking,
         };
+        let legacy_key = |key: String| LegacyLineagePropertyKey::read(key).map_err(str::to_owned);
         match mutation.change {
             LineageAnnotationOperation::SetProperty { target, key, value } => {
-                let key = validate_key(&key)?;
-                match target {
-                    LineagePropertyTarget::Track { track_id } => {
-                        if !tracking.tracks.contains_key(&track_id) {
-                            return Err("unknown track".into());
-                        }
+                let subject = target.property_subject();
+                subjects.validate_subject(&subject)?;
+                let key = legacy_key(key)?.stored().to_owned();
+                // The legacy tagged value remains the stored/wire representation. Round-tripping
+                // through the canonical value rejects non-finite numbers at the domain boundary.
+                let value = PropertyValue::try_from(&value)
+                    .map_err(str::to_owned)
+                    .and_then(|value| {
+                        LineagePropertyValue::try_from(value).map_err(str::to_owned)
+                    })?;
+                match subject {
+                    PropertySubject::Track { track_id } => {
                         next.tracks.entry(track_id).or_default().insert(key, value);
                     }
-                    LineagePropertyTarget::Lineage { lineage_id } => {
-                        if !tracking
-                            .lineage_of_track
-                            .values()
-                            .any(|id| *id == lineage_id)
-                        {
-                            return Err("unknown lineage".into());
-                        }
+                    PropertySubject::Lineage { lineage_id } => {
                         next.lineages
                             .entry(lineage_id)
                             .or_default()
                             .insert(key, value);
                     }
+                    PropertySubject::Division { parent_track_id } => {
+                        next.division_properties
+                            .entry(parent_track_id)
+                            .or_default()
+                            .insert(key, value);
+                    }
+                    PropertySubject::TrackingLink { link_id } => {
+                        next.tracking_link_properties
+                            .entry(link_id)
+                            .or_default()
+                            .insert(key, value);
+                    }
+                    _ => unreachable!("tracking subject validation limits subject kinds"),
                 }
             }
             LineageAnnotationOperation::RemoveProperty { target, key } => {
-                let key = validate_key(&key)?;
-                let properties = match target {
-                    LineagePropertyTarget::Track { track_id } => next.tracks.get_mut(&track_id),
-                    LineagePropertyTarget::Lineage { lineage_id } => {
-                        next.lineages.get_mut(&lineage_id)
+                let subject = target.property_subject();
+                subjects.validate_subject(&subject)?;
+                let key = legacy_key(key)?.stored().to_owned();
+                let properties = match subject {
+                    PropertySubject::Track { track_id } => next.tracks.get_mut(&track_id),
+                    PropertySubject::Lineage { lineage_id } => next.lineages.get_mut(&lineage_id),
+                    PropertySubject::Division { parent_track_id } => {
+                        next.division_properties.get_mut(&parent_track_id)
                     }
+                    PropertySubject::TrackingLink { link_id } => {
+                        next.tracking_link_properties.get_mut(&link_id)
+                    }
+                    _ => unreachable!("tracking subject validation limits subject kinds"),
                 };
                 if let Some(properties) = properties {
                     properties.remove(&key);
                 }
                 next.tracks.retain(|_, properties| !properties.is_empty());
                 next.lineages.retain(|_, properties| !properties.is_empty());
+                next.division_properties
+                    .retain(|_, properties| !properties.is_empty());
+                next.tracking_link_properties
+                    .retain(|_, properties| !properties.is_empty());
             }
             LineageAnnotationOperation::SetDaughterOutcome {
                 parent_track_id,

@@ -207,7 +207,7 @@ pub use tracking::contracts::{
     LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
     LineagePropertyTarget, TrackingEditRequest, TrackingEditResponse,
 };
-pub use tracking::lineage::LineagePropertyValue;
+pub use tracking::lineage::{LegacyLineagePropertyKey, LineagePropertyValue};
 
 #[cfg(test)]
 mod tests;

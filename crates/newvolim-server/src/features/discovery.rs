@@ -497,9 +497,14 @@ fn build_tracking(
         let from = numbers(links_table, "from_id").ok_or("links table has no from_id")?;
         let to = numbers(links_table, "to_id").ok_or("links table has no to_id")?;
         let kind = numbers(links_table, "kind").unwrap_or_else(|| vec![0.0; from.len()]);
-        for ((from, to), kind) in from.into_iter().zip(to).zip(kind) {
+        let link_ids = links_table
+            .ids
+            .clone()
+            .map(|ids| ids.into_iter().map(Some).collect())
+            .unwrap_or_else(|| vec![None; from.len()]);
+        for (((link_id, from), to), kind) in link_ids.into_iter().zip(from).zip(to).zip(kind) {
             if from.is_finite() && to.is_finite() {
-                links.push((from as u64, to as u64, kind as u8));
+                links.push((link_id, from as u64, to as u64, kind as u8));
             }
         }
     }

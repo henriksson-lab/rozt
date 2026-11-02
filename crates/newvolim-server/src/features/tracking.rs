@@ -89,6 +89,9 @@ pub struct TrackingSet {
     pub track_of_row: Vec<u64>,
     /// Stable representative of each connected lineage component (the smallest current track id).
     pub lineage_of_track: BTreeMap<u64, u64>,
+    /// Stable IDs from the published links table. An edited topology clears this set because the
+    /// current tracking edit contract identifies links by endpoints, not by durable row ID.
+    pub link_ids: BTreeSet<u64>,
     /// Timepoint of every detections-table row.
     pub time_of_row: Vec<u32>,
     /// Display names by track id, from the tracks table's `tracking.names`; usually empty.
@@ -111,8 +114,8 @@ pub struct TrackingInput<'a> {
     pub track_ids: &'a [f64],
     /// Timepoint of every row.
     pub times: &'a [u32],
-    /// Links as `(from detection, to detection, kind)`.
-    pub links: Vec<(u64, u64, u8)>,
+    /// Links as `(stable link id when published, from detection, to detection, kind)`.
+    pub links: Vec<(Option<u64>, u64, u64, u8)>,
     /// Per track: `(start_reason, end_reason)`, when a tracks table supplies them.
     pub reasons: HashMap<u64, (u8, u8)>,
 }
@@ -160,13 +163,14 @@ impl TrackingSet {
             mix(track);
             mix(u64::from(time));
         }
-        for &(from, to, kind) in &input.links {
+        for &(_, from, to, kind) in &input.links {
             mix(from);
             mix(to);
             mix(u64::from(kind));
         }
         let mut seen = BTreeSet::new();
-        for (from, to, kind) in input.links {
+        let link_ids = input.links.iter().filter_map(|(id, _, _, _)| *id).collect();
+        for (_, from, to, kind) in input.links {
             let (Some(&a), Some(&b)) = (row_of_id.get(&from), row_of_id.get(&to)) else {
                 continue;
             };
@@ -224,6 +228,7 @@ impl TrackingSet {
             tracks,
             track_of_row,
             lineage_of_track,
+            link_ids,
             time_of_row: input.times.to_vec(),
             names: BTreeMap::new(),
         })
@@ -325,6 +330,9 @@ impl TrackingSet {
         self.track_of_row = track_of_row;
         self.tracks = tracks;
         self.lineage_of_track = state.lineage_of_track.clone();
+        // The persisted editor addresses links by endpoint. There is no sound way to infer which
+        // published link row an edited edge represents, so link property subjects are invalidated.
+        self.link_ids.clear();
         Ok(())
     }
 
@@ -602,12 +610,12 @@ mod tests {
             track_ids: &tracks,
             times: &times,
             links: vec![
-                (10, 11, KIND_CONTINUE),
-                (11, 20, KIND_DIVIDE),
-                (11, 30, KIND_DIVIDE),
-                (21, 40, KIND_MERGE),
-                (31, 40, KIND_MERGE),
-                (50, 51, KIND_CONTINUE),
+                (Some(1), 10, 11, KIND_CONTINUE),
+                (Some(2), 11, 20, KIND_DIVIDE),
+                (Some(3), 11, 30, KIND_DIVIDE),
+                (Some(4), 21, 40, KIND_MERGE),
+                (Some(5), 31, 40, KIND_MERGE),
+                (Some(6), 50, 51, KIND_CONTINUE),
             ],
             reasons: HashMap::from([(1, (0, 3)), (4, (4, 0))]),
         })

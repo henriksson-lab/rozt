@@ -1071,6 +1071,119 @@ fn lineage_classifications_are_validated_revisioned_and_persisted() {
 }
 
 #[test]
+fn lineage_properties_validate_and_persist_division_and_link_subjects() {
+    let root = tracking_fixture();
+    let state = tempfile::tempdir().unwrap();
+    let store = FeatureStore::with_state_root(Some(state.path().to_owned()));
+    let set = |revision, target, key: &str| {
+        store.tracking().mutate_lineage_annotations(
+            root.path(),
+            "cells",
+            LineageAnnotationMutation {
+                expected_revision: revision,
+                change: LineageAnnotationOperation::SetProperty {
+                    target,
+                    key: key.into(),
+                    value: newvolim_protocol::LineagePropertyValue::Category("reviewed".into()),
+                },
+            },
+        )
+    };
+    let division = set(
+        0,
+        LineagePropertyTarget::Division { parent_track_id: 1 },
+        "review-state",
+    )
+    .unwrap();
+    assert_eq!(
+        division.division_properties[&1]["review-state"],
+        newvolim_protocol::LineagePropertyValue::Category("reviewed".into())
+    );
+    let link = set(
+        1,
+        LineagePropertyTarget::TrackingLink { link_id: 2 },
+        "user:quality",
+    )
+    .unwrap();
+    assert_eq!(
+        link.tracking_link_properties[&2]["user:quality"],
+        newvolim_protocol::LineagePropertyValue::Category("reviewed".into())
+    );
+    assert!(set(
+        2,
+        LineagePropertyTarget::Division { parent_track_id: 9 },
+        "user:quality"
+    )
+    .unwrap_err()
+    .contains("not a division"));
+    assert!(set(
+        2,
+        LineagePropertyTarget::TrackingLink { link_id: 99 },
+        "user:quality"
+    )
+    .unwrap_err()
+    .contains("unknown or edited"));
+
+    let reopened = FeatureStore::with_state_root(Some(state.path().to_owned()));
+    assert_eq!(
+        reopened
+            .tracking()
+            .lineage_annotations(root.path(), "cells")
+            .unwrap(),
+        link
+    );
+}
+
+#[test]
+fn topology_edits_invalidate_unmappable_link_and_division_properties() {
+    let root = tracking_fixture();
+    let state = tempfile::tempdir().unwrap();
+    let store = FeatureStore::with_state_root(Some(state.path().to_owned()));
+    for (revision, target) in [
+        (0, LineagePropertyTarget::Division { parent_track_id: 1 }),
+        (1, LineagePropertyTarget::TrackingLink { link_id: 2 }),
+    ] {
+        store
+            .tracking()
+            .mutate_lineage_annotations(
+                root.path(),
+                "cells",
+                LineageAnnotationMutation {
+                    expected_revision: revision,
+                    change: LineageAnnotationOperation::SetProperty {
+                        target,
+                        key: "user:review".into(),
+                        value: newvolim_protocol::LineagePropertyValue::Boolean(true),
+                    },
+                },
+            )
+            .unwrap();
+    }
+    store
+        .tracking()
+        .mutate_identity(
+            root.path(),
+            "cells",
+            TrackingEditRequest {
+                expected_revision: 0,
+                transaction_id: None,
+                operation: ngff_label_map::TrackingEditOperation::Unlink {
+                    from: ScopedId::at_time(1, 2),
+                    to: ScopedId::at_time(2, 3),
+                },
+            },
+        )
+        .unwrap();
+    let reconciled = store
+        .tracking()
+        .lineage_annotations(root.path(), "cells")
+        .unwrap();
+    assert_eq!(reconciled.revision, 3);
+    assert!(reconciled.division_properties.is_empty());
+    assert!(reconciled.tracking_link_properties.is_empty());
+}
+
+#[test]
 fn categorical_marker_colours_are_the_label_palette() {
     // Pinned; `newvolim-ui`'s `hashed_color` asserts the same values.
     assert_eq!(hashed_color(42), [185, 162, 187, 255]);
