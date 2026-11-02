@@ -226,6 +226,7 @@ impl BrowserFrameExecution {
                         lifecycle_token.0,
                         self.render_client,
                         self.render_stream,
+                        &identity.owner_token,
                     )
                     .await?;
                     if !self.workspace_requests.accepts(&identity) {

@@ -16,7 +16,7 @@ pub(in crate::app) fn RawPlaneSurface(
 ) -> impl IntoView {
     let canvas = NodeRef::<leptos::html::Canvas>::new();
     let controller = RawPlaneController::new();
-    let error = controller.error();
+    let status = controller.status();
     on_cleanup(move || controller.dispatch(RawPlaneCommand::Retire));
     Effect::new(move |_| {
         let Some((state, cut)) = source.get() else {
@@ -45,8 +45,11 @@ pub(in crate::app) fn RawPlaneSurface(
     });
     view! {
         <canvas class="raw-plane-canvas" node_ref=canvas></canvas>
-        {move || error.get().map(|message| view! {
-            <div class="pane-empty raw-plane-error">{message}</div>
+        {move || status.get().map(|current| view! {
+            <div
+                class="raw-plane-status"
+                class:raw-plane-error=current.failed()
+            >{current.message().to_owned()}</div>
         })}
     }
 }

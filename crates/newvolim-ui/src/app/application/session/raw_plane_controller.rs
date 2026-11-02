@@ -32,10 +32,45 @@ struct RawPlaneIdentity {
     display_key: PlaneDisplayKey,
 }
 
+impl RawPlaneIdentity {
+    /// Only an identical semantic plane may remain under a progressive redraw. Camera focus and
+    /// zoom are intentionally absent: their existing world-space tiles can be reprojected.
+    fn accepts_fallback(&self, previous: &Self) -> bool {
+        self == previous
+    }
+}
+
 #[derive(Clone)]
 struct PresentedRawPlane {
     identity: RawPlaneIdentity,
     tiles: Vec<RawPlaneTile>,
+}
+
+/// Presentation status is deliberately separate from the framebuffer. Loading and failures are
+/// badges over the last semantically compatible image; they never replace or clear that image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::app) enum RawPlaneLoadStatus {
+    Loading,
+    Updating,
+    LoadingRetrying,
+    UpdatingRetrying,
+    Failed(String),
+}
+
+impl RawPlaneLoadStatus {
+    pub(in crate::app) fn message(&self) -> &str {
+        match self {
+            Self::Loading => "Loading…",
+            Self::Updating => "Updating…",
+            Self::LoadingRetrying => "Loading — retrying…",
+            Self::UpdatingRetrying => "Updating — retrying…",
+            Self::Failed(message) => message,
+        }
+    }
+
+    pub(in crate::app) const fn failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
 }
 
 #[derive(Clone)]
@@ -96,7 +131,7 @@ pub(in crate::app) struct RawPlaneController {
         )>,
         LocalStorage,
     >,
-    error: RwSignal<Option<String>>,
+    status: RwSignal<Option<RawPlaneLoadStatus>>,
 }
 
 impl RawPlaneController {
@@ -106,12 +141,12 @@ impl RawPlaneController {
             pinned: StoredValue::new_local(Vec::new()),
             last_presented: StoredValue::new_local(None),
             active_stream: StoredValue::new_local(None),
-            error: RwSignal::new(None),
+            status: RwSignal::new(None),
         }
     }
 
-    pub(in crate::app) fn error(self) -> ReadSignal<Option<String>> {
-        self.error.read_only()
+    pub(in crate::app) fn status(self) -> ReadSignal<Option<RawPlaneLoadStatus>> {
+        self.status.read_only()
     }
 
     pub(in crate::app) fn dispatch(self, command: RawPlaneCommand) {
@@ -148,22 +183,49 @@ impl RawPlaneController {
             cut,
             display_key: raw_plane_display_key(&state),
         };
+        let previous = self.last_presented.get_value();
         let mut progressive_fallback = None;
-        if let Some(mut fallback) = self
-            .last_presented
-            .get_value()
-            .filter(|presented| presented.identity == identity)
+        if let Some(mut fallback) = previous
+            .clone()
+            .filter(|presented| identity.accepts_fallback(&presented.identity))
         {
             reproject_raw_plane_tiles(&state, plane, cut, pane_size, &mut fallback.tiles);
-            let _ = presentation.present(pane_size[0], pane_size[1], &fallback.tiles, false);
+            if let Err(message) =
+                presentation.present(pane_size[0], pane_size[1], &fallback.tiles, false)
+            {
+                self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
+                return;
+            }
             progressive_fallback = Some(fallback.tiles);
+            self.status.set(Some(RawPlaneLoadStatus::Updating));
+        } else {
+            // A different cut, timepoint, dataset publication, plane or display recipe is not a
+            // legal fallback. Clear it explicitly so a fast annotation overlay cannot appear over
+            // stale pixels while the new semantic plane is loading.
+            if previous.is_some() {
+                if let Err(message) = presentation.present(pane_size[0], pane_size[1], &[], false) {
+                    self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
+                    return;
+                }
+            }
+            self.status.set(Some(RawPlaneLoadStatus::Loading));
         }
+        let has_fallback = progressive_fallback.is_some();
         let token = self.pane_session.request(identity.clone(), "webgl-plane");
         let cancellation = self.pane_session.begin();
         spawn_local(async move {
             let draw_cache = state.cache.clone();
             let resident = |key: &str| presentation.texture_resident(key);
-            if let Ok((width, height, tiles, desired, complete)) = build_raw_plane_tiles(
+            let retrying = || {
+                if self.pane_session.accepts(token, &identity) {
+                    self.status.set(Some(if has_fallback {
+                        RawPlaneLoadStatus::UpdatingRetrying
+                    } else {
+                        RawPlaneLoadStatus::LoadingRetrying
+                    }));
+                }
+            };
+            match build_raw_plane_tiles(
                 state.clone(),
                 plane,
                 cut,
@@ -172,10 +234,13 @@ impl RawPlaneController {
                 false,
                 None,
                 &cancellation,
+                &retrying,
             )
             .await
             {
-                if self.pane_session.accepts(token, &identity) && complete {
+                Ok((width, height, tiles, desired, complete))
+                    if self.pane_session.accepts(token, &identity) && complete =>
+                {
                     match presentation.present(width, height, &tiles, true) {
                         Ok(_) => {
                             self.accept_complete(
@@ -187,6 +252,13 @@ impl RawPlaneController {
                             );
                         }
                         Err(message) => self.fail(token, &identity, message),
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    if self.pane_session.accepts(token, &identity) {
+                        self.fail(token, &identity, message);
                     }
                     return;
                 }
@@ -209,6 +281,7 @@ impl RawPlaneController {
                     true,
                     Some(batch_chunks),
                     &cancellation,
+                    &retrying,
                 )
                 .await;
                 if !self.pane_session.accepts(token, &identity) {
@@ -227,7 +300,9 @@ impl RawPlaneController {
                     self.fail(token, &identity, message);
                     return;
                 }
-                self.error.set(None);
+                if complete || !draw_tiles.is_empty() {
+                    self.status.set(None);
+                }
                 if complete {
                     self.accept_complete(token, identity, tiles, desired, &draw_cache);
                     return;
@@ -253,7 +328,7 @@ impl RawPlaneController {
         }));
         let next_pins = desired.iter().map(|request| cache.pin(request)).collect();
         let _ = self.pinned.try_update_value(|current| *current = next_pins);
-        self.error.set(None);
+        self.status.set(None);
         self.pane_session.presenting(token, &identity);
     }
 
@@ -264,7 +339,7 @@ impl RawPlaneController {
         message: String,
     ) {
         self.pane_session.fail(token, identity, message.clone());
-        self.error.set(Some(message));
+        self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
     }
 
     fn activate_stream(self, state: &RawPlaneState) {
@@ -283,6 +358,7 @@ impl RawPlaneController {
     fn suspend(self) {
         self.retire_active_stream();
         self.pane_session.cancel();
+        self.status.set(None);
     }
 
     fn retire(self) {
@@ -298,5 +374,74 @@ impl RawPlaneController {
                 let _ = retire_source_stream(&origin, &dataset, render_client, stream, None).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset_workspace::DatasetAuthority;
+    use std::num::NonZeroU64;
+
+    fn identity() -> RawPlaneIdentity {
+        let publication = newvolim_protocol::PinnedDatasetVersion::new(
+            NonZeroU64::new(3).expect("nonzero publication"),
+        );
+        RawPlaneIdentity {
+            tab_id: DatasetTabId {
+                authority: DatasetAuthority {
+                    origin: "https://server.test".into(),
+                    source_id: "teresa".into(),
+                    dataset_id: newvolim_protocol::CanonicalDatasetId::new(
+                        "2079_merged_registered".into(),
+                    )
+                    .unwrap(),
+                    publication,
+                    source_revision: "source-r3".into(),
+                },
+                tab_generation: NonZeroU64::new(1).unwrap(),
+            },
+            origin: "https://server.test".into(),
+            dataset: "2079_merged_registered".into(),
+            publication,
+            source_revision: "source-r3".into(),
+            plane: Plane::Xy,
+            timepoint: 0,
+            cut: 12,
+            display_key: PlaneDisplayKey {
+                channels: Vec::new(),
+                labels: Vec::new(),
+                label_content_revision: 4,
+                label_presentation_revision: 5,
+            },
+        }
+    }
+
+    #[test]
+    fn fallback_reprojects_only_the_same_semantic_plane() {
+        let current = identity();
+        // Focus and zoom do not occur in this identity, so camera-only changes retain tiles.
+        assert!(current.accepts_fallback(&current.clone()));
+
+        let mut different = current.clone();
+        different.cut += 1;
+        assert!(!current.accepts_fallback(&different));
+        different = current.clone();
+        different.timepoint += 1;
+        assert!(!current.accepts_fallback(&different));
+        different = current.clone();
+        different.dataset = "other".into();
+        assert!(!current.accepts_fallback(&different));
+        different = current.clone();
+        different.publication = newvolim_protocol::PinnedDatasetVersion::new(
+            NonZeroU64::new(4).expect("nonzero publication"),
+        );
+        assert!(!current.accepts_fallback(&different));
+        different = current.clone();
+        different.plane = Plane::Xz;
+        assert!(!current.accepts_fallback(&different));
+        different = current.clone();
+        different.display_key.label_presentation_revision += 1;
+        assert!(!current.accepts_fallback(&different));
     }
 }

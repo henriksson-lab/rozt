@@ -282,6 +282,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
     fetch_missing: bool,
     fetch_limit: Option<usize>,
     cancellation: &CancellationToken,
+    on_retry: &dyn Fn(),
 ) -> Result<(u32, u32, Vec<RawPlaneTile>, Vec<RawChunkRequest>, bool), String> {
     cancellation.check()?;
     if let Some(owner) = state.owner_token.as_ref() {
@@ -377,6 +378,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     Err(error) => {
                         let failure = error.fetch_failure();
                         if let Some(delay) = retry.retry_delay(failure.kind) {
+                            on_retry();
                             gloo_timers::future::TimeoutFuture::new(delay).await;
                             cancellation.check()?;
                             continue;
@@ -423,6 +425,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                 ) =>
             {
                 cancellation.check()?;
+                on_retry();
             }
             FetchOutcome::Failed(failure) => return Err(failure.message),
         }
@@ -553,6 +556,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
             state.render_client,
             state.render_stream,
             cancellation,
+            on_retry,
         )
         .await?;
     }
@@ -687,6 +691,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         fetch_limit,
         texture_resident,
         cancellation,
+        on_retry,
     )
     .await?;
     output.extend(label_tiles);
@@ -709,6 +714,7 @@ async fn build_raw_label_tiles(
     fetch_limit: Option<usize>,
     texture_resident: &dyn Fn(&str) -> bool,
     cancellation: &CancellationToken,
+    on_retry: &dyn Fn(),
 ) -> Result<(Vec<RawPlaneTile>, bool), String> {
     cancellation.check()?;
     const EDGE: u32 = 512;
@@ -878,6 +884,7 @@ async fn build_raw_label_tiles(
                                 Err(error) => {
                                     let failure = error.fetch_failure();
                                     if let Some(delay) = retry.retry_delay(failure.kind) {
+                                        on_retry();
                                         gloo_timers::future::TimeoutFuture::new(delay).await;
                                         cancellation.check()?;
                                         continue;
@@ -910,9 +917,9 @@ async fn build_raw_label_tiles(
                     }
                     match cache.wait_for_fetch(&tile.key).await {
                         FetchOutcome::Ready if cache.get(&tile.key).is_some() => return Ok(()),
-                        FetchOutcome::Ready => {
-                            return Err("shared label tile reported ready without a value".into());
-                        }
+                        // Completion does not pin the entry. If it was evicted before this waiter
+                        // ran, loop and atomically claim/refetch it.
+                        FetchOutcome::Ready => {}
                         FetchOutcome::Failed(failure)
                             if matches!(
                                 failure.kind,
@@ -920,6 +927,7 @@ async fn build_raw_label_tiles(
                             ) =>
                         {
                             cancellation.check()?;
+                            on_retry();
                         }
                         FetchOutcome::Failed(failure) => return Err(failure.message),
                     }
@@ -1031,6 +1039,7 @@ async fn fetch_source_chunk_requests(
     render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
     cancellation: &CancellationToken,
+    on_retry: &dyn Fn(),
 ) -> Result<(), String> {
     cancellation.check()?;
     let mut owners = Vec::new();
@@ -1107,6 +1116,7 @@ async fn fetch_source_chunk_requests(
                                 let failure = error.fetch_failure();
                                 match retry.retry_delay(failure.kind) {
                                     Some(delay) => {
+                                        on_retry();
                                         gloo_timers::future::TimeoutFuture::new(delay).await;
                                         cancellation.check()?;
                                     }
@@ -1180,15 +1190,16 @@ async fn fetch_source_chunk_requests(
             }
             match cache.wait_for_fetch(&request).await {
                 FetchOutcome::Ready if cache.get(&request).is_some() => break,
-                FetchOutcome::Ready => {
-                    return Err("shared source chunk reported ready without a value".into());
-                }
+                // Completion does not pin the entry. Eviction between notification and this
+                // lookup is a cache miss which follows the ordinary single-flight recovery path.
+                FetchOutcome::Ready => {}
                 FetchOutcome::Failed(failure)
                     if matches!(
                         failure.kind,
                         FetchFailureKind::Retryable | FetchFailureKind::Cancelled
                     ) =>
                 {
+                    on_retry();
                     // The policy claim is atomic.  One active waiter becomes the new owner; all
                     // others subscribe to that owner's exact typed outcome.
                     Box::pin(fetch_source_chunk_requests(
@@ -1200,6 +1211,7 @@ async fn fetch_source_chunk_requests(
                         render_client,
                         render_stream,
                         cancellation,
+                        on_retry,
                     ))
                     .await?;
                 }

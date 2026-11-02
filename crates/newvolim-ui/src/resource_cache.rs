@@ -414,4 +414,59 @@ mod tests {
             assert!(!cache.borrow().is_in_flight(&"a"));
         });
     }
+
+    #[test]
+    fn ready_notification_cannot_be_misread_as_a_false_cache_hit_after_eviction() {
+        futures::executor::block_on(async {
+            let cache = Rc::new(RefCell::new(ResourceCache::new(1, |value: &Vec<u8>| {
+                value.len()
+            })));
+            let owner = ResourceCache::claim_shared(&cache, "2079/source/0").unwrap();
+            // Subscribe synchronously so completion is queued before this simulated browser task
+            // gets another turn.
+            let waiter = cache
+                .borrow_mut()
+                .subscribe_fetch("2079/source/0")
+                .expect("active owner");
+            owner.complete(vec![7]);
+            cache.borrow_mut().preload("other/source/0", vec![9]);
+
+            assert_eq!(waiter.await.unwrap(), FetchOutcome::Ready);
+            assert!(!cache.borrow().contains(&"2079/source/0"));
+            // `Ready` is only a notification. The absent key remains atomically claimable and is
+            // never exposed as a cache hit or a terminal missing-value symptom.
+            let replacement = ResourceCache::claim_shared(&cache, "2079/source/0")
+                .expect("evicted value has one new owner");
+            assert!(ResourceCache::claim_shared(&cache, "2079/source/0").is_none());
+            replacement.complete(vec![8]);
+            assert_eq!(
+                cache.borrow_mut().get_cloned(&"2079/source/0"),
+                Some(vec![8])
+            );
+        });
+    }
+
+    #[test]
+    fn cancelled_claim_cleans_up_and_never_becomes_a_cache_entry() {
+        futures::executor::block_on(async {
+            let cache = Rc::new(RefCell::new(ResourceCache::new(4, |value: &Vec<u8>| {
+                value.len()
+            })));
+            let owner = ResourceCache::claim_shared(&cache, "slice-r1").unwrap();
+            let first = ResourceCache::wait_shared(&cache, "slice-r1");
+            let second = ResourceCache::wait_shared(&cache, "slice-r1");
+            drop(owner);
+            let cancelled =
+                FetchOutcome::Failed(FetchFailure::cancelled("shared fetch owner was cancelled"));
+            assert_eq!(first.await, cancelled);
+            assert_eq!(second.await, cancelled);
+            assert!(!cache.borrow().contains(&"slice-r1"));
+            assert!(!cache.borrow().is_in_flight(&"slice-r1"));
+
+            let replacement = ResourceCache::claim_shared(&cache, "slice-r1").unwrap();
+            assert!(ResourceCache::claim_shared(&cache, "slice-r1").is_none());
+            replacement.complete(vec![1]);
+            assert_eq!(cache.borrow().metrics().in_flight, 0);
+        });
+    }
 }

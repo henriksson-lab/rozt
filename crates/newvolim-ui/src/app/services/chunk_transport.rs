@@ -1,6 +1,7 @@
 //! Shared browser transport for demand-driven volume chunks.
 
 use crate::app::services::http_client::post_route_bytes;
+use crate::lifecycle::CancellationToken;
 use crate::transport::render::chunks_from_le_bytes;
 use crate::transport::retry::TransportRetryState;
 use futures::StreamExt;
@@ -20,7 +21,9 @@ async fn fetch_claimed_chunks(
     batch_generation: u64,
     render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
+    cancellation: &CancellationToken,
 ) -> Result<(), String> {
+    cancellation.check()?;
     let first = claimed
         .first()
         .map(|(request, _)| request)
@@ -44,12 +47,15 @@ async fn fetch_claimed_chunks(
         ^ first.source_index.rotate_left(13);
     let mut retry = TransportRetryState::with_jitter_seed(seed);
     let bytes = loop {
+        cancellation.check()?;
         match post_route_bytes(target, &body).await {
             Ok(bytes) => break bytes,
             Err(error) => {
                 let failure = error.fetch_failure();
                 if let Some(delay) = retry.retry_delay(failure.kind) {
+                    cancellation.check()?;
                     gloo_timers::future::TimeoutFuture::new(delay).await;
+                    cancellation.check()?;
                     continue;
                 }
                 // A retryable transport error becomes terminal only after this owner exhausted its
@@ -97,7 +103,9 @@ pub(in crate::app) async fn fetch_chunks(
     batch_generation: u64,
     render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
+    cancellation: &CancellationToken,
 ) -> Result<(), String> {
+    cancellation.check()?;
     let cache = client.cache();
     let mut owners = Vec::new();
     let mut waiters = Vec::new();
@@ -154,6 +162,7 @@ pub(in crate::app) async fn fetch_chunks(
                         batch_generation,
                         render_client,
                         render_stream,
+                        cancellation,
                     )
                     .await?;
                 }
@@ -169,14 +178,16 @@ pub(in crate::app) async fn fetch_chunks(
     }
     for request in waiters {
         loop {
+            cancellation.check()?;
             if cache.get(&request).is_some() {
                 break;
             }
             match cache.wait_fetch(&request).await {
                 FetchOutcome::Ready if cache.get(&request).is_some() => break,
-                FetchOutcome::Ready => {
-                    return Err("shared chunk reported ready without a resident value".into());
-                }
+                // `Ready` is a completion notification, not a cache pin. Another admitted value
+                // may evict it before this waiter runs; recover through the same atomic claim path
+                // instead of manufacturing a secondary missing-value error.
+                FetchOutcome::Ready => {}
                 FetchOutcome::Failed(failure)
                     if matches!(
                         failure.kind,
@@ -190,6 +201,7 @@ pub(in crate::app) async fn fetch_chunks(
                             batch_generation,
                             render_client,
                             render_stream,
+                            cancellation,
                         )
                         .await?;
                     }
