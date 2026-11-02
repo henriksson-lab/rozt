@@ -103,6 +103,19 @@ impl LocalZarrStore {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    pub(super) fn from_authorized_root(
+        root: std::path::PathBuf,
+        max_asset_bytes: u64,
+    ) -> Result<Self, DatasetReadError> {
+        if max_asset_bytes == 0 {
+            return Err(DatasetReadError::InvalidBound);
+        }
+        Ok(Self {
+            root,
+            max_asset_bytes,
+        })
+    }
 }
 
 impl DatasetReadSource for LocalZarrStore {
@@ -301,7 +314,7 @@ impl DatasetReadSource for DatasetSource {
 
     fn authority(&self) -> String {
         match self {
-            Self::Local(root) => root.display().to_string(),
+            Self::Local(store) => store.authority(),
             Self::Https(store) => store.authority(),
             Self::S3(store) => store.authority(),
         }
@@ -309,12 +322,7 @@ impl DatasetReadSource for DatasetSource {
 
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         match self {
-            Self::Local(root) => fs::metadata(local_path(root, asset)?)
-                .map(|metadata| DatasetAssetStat {
-                    byte_len: metadata.len(),
-                    revision: local_metadata_revision(&metadata),
-                })
-                .map_err(|error| DatasetReadError::Backend(error.to_string())),
+            Self::Local(store) => store.stat(asset),
             Self::Https(store) => store.stat(asset),
             Self::S3(store) => store.stat(asset),
         }
@@ -326,19 +334,10 @@ impl DatasetReadSource for DatasetSource {
         range: Range<u64>,
         max_bytes: u64,
     ) -> Result<Vec<u8>, DatasetReadError> {
-        let len = checked_range(range.clone(), max_bytes)?;
+        checked_range(range.clone(), max_bytes)?;
         validate_asset(asset)?;
         match self {
-            Self::Local(root) => {
-                let mut file = fs::File::open(local_path(root, asset)?)
-                    .map_err(|error| DatasetReadError::Backend(error.to_string()))?;
-                file.seek(SeekFrom::Start(range.start))
-                    .map_err(|error| DatasetReadError::Backend(error.to_string()))?;
-                let mut bytes = vec![0; len];
-                file.read_exact(&mut bytes)
-                    .map_err(|error| DatasetReadError::Backend(error.to_string()))?;
-                Ok(bytes)
-            }
+            Self::Local(store) => store.read_range(asset, range, max_bytes),
             Self::Https(store) => store.read_range(asset, range, max_bytes),
             Self::S3(store) => store.read_range(asset, range, max_bytes),
         }
@@ -353,7 +352,7 @@ impl DatasetReadSource for DatasetSource {
             return Err(DatasetReadError::InvalidBound);
         }
         match self {
-            Self::Local(root) => list_local(root, prefix, max_entries),
+            Self::Local(store) => store.list(prefix, max_entries),
             Self::Https(store) => store.list(prefix, max_entries),
             Self::S3(store) => store.list(prefix, max_entries),
         }

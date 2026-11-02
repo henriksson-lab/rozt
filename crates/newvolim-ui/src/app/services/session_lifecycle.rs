@@ -148,6 +148,17 @@ impl Session {
         if shape[2] != 1 {
             return;
         }
+        // An unavailable persisted pane is an inspectable capability projection, not an
+        // underlying layout to coerce. Replacing the current/default preset here would clear
+        // that opaque envelope and silently turn a saved unavailable pane into XY.
+        if self
+            .presentation_store()
+            .unavailable_pane()
+            .get_untracked()
+            .is_some()
+        {
+            return;
+        }
         let replacement = match self.presentation_store().pane_preset().get_untracked() {
             PanePreset::VolumeReview => Some(PanePreset::TwoDReview),
             PanePreset::VolumeGate => Some(PanePreset::TwoDGate),
@@ -683,7 +694,8 @@ impl Session {
     }
 
     pub(in crate::app) fn show_upload(self) {
-        self.job_store.select_form("convert");
+        self.job_store
+            .select_form(crate::ui_capabilities::JobFormCapability::Convert);
         self.job_store.clear_selection();
         self.route
             .apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));

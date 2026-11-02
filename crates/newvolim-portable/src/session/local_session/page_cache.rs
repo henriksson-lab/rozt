@@ -1,4 +1,7 @@
-use super::{LayerId, LocalSession, PackedPageKey, PortableScalarType, SessionError};
+use super::{
+    CachePublicationProof, LayerId, LocalSession, PackedPageKey, PortableScalarType, SessionError,
+    SessionPageCache,
+};
 
 impl LocalSession {
     fn packed_page_key(
@@ -6,7 +9,7 @@ impl LocalSession {
         layer_id: LayerId,
         level: u32,
         channel: u32,
-    ) -> Result<PackedPageKey, SessionError> {
+    ) -> Result<Option<PackedPageKey>, SessionError> {
         let source = self.layer_sources.get(&layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("image layer {} has no admitted source", layer_id.0))
         })?;
@@ -22,7 +25,10 @@ impl LocalSession {
                 layer_id.0
             )));
         }
-        Ok(PackedPageKey {
+        if dataset.cache_publication != CachePublicationProof::PinnedPublication {
+            return Ok(None);
+        }
+        Ok(Some(PackedPageKey {
             root: dataset.root.clone(),
             layer_id: layer_id.0,
             instance_id: dataset.instance_id.clone(),
@@ -34,7 +40,7 @@ impl LocalSession {
             level,
             timepoint: source.timepoint,
             channel,
-        })
+        }))
     }
 
     /// The chunk cache's `(hits, misses, chunks, words)`.
@@ -55,7 +61,9 @@ impl LocalSession {
         channel: u32,
         plan: &palace_core::gpu::PortableChunkPlan,
     ) -> Result<Option<Vec<palace_core::gpu::PortableTensorPage>>, SessionError> {
-        let key = self.packed_page_key(layer_id, level, channel)?;
+        let Some(key) = self.packed_page_key(layer_id, level, channel)? else {
+            return Ok(None);
+        };
         self.packed_pages
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
@@ -68,7 +76,9 @@ impl LocalSession {
         level: u32,
         channel: u32,
     ) -> Result<Option<palace_core::gpu::PortableChunkPlan>, SessionError> {
-        let key = self.packed_page_key(layer_id, level, channel)?;
+        let Some(key) = self.packed_page_key(layer_id, level, channel)? else {
+            return Ok(None);
+        };
         self.packed_pages
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
@@ -84,7 +94,27 @@ impl LocalSession {
         pages: &[palace_core::gpu::PortableTensorPage],
         scalar_type: PortableScalarType,
     ) -> Result<Vec<Option<[f32; 2]>>, SessionError> {
-        let key = self.packed_page_key(layer_id, level, channel)?;
+        let Some(key) = self.packed_page_key(layer_id, level, channel)? else {
+            let fallback_key = PackedPageKey {
+                root: std::path::PathBuf::new(),
+                layer_id: layer_id.0,
+                instance_id: String::new(),
+                dataset_id: String::new(),
+                publication: 0,
+                source_revision: String::new(),
+                array_path: String::new(),
+                dtype: String::new(),
+                level,
+                timepoint: 0,
+                channel,
+            };
+            return SessionPageCache::default().scalar_ranges_for_plan(
+                &fallback_key,
+                plan,
+                pages,
+                scalar_type,
+            );
+        };
         self.packed_pages
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?
@@ -99,7 +129,9 @@ impl LocalSession {
         plan: &palace_core::gpu::PortableChunkPlan,
         pages: &[palace_core::gpu::PortableTensorPage],
     ) -> Result<(), SessionError> {
-        let key = self.packed_page_key(layer_id, level, channel)?;
+        let Some(key) = self.packed_page_key(layer_id, level, channel)? else {
+            return Ok(());
+        };
         let mut cache = self
             .packed_pages
             .lock()

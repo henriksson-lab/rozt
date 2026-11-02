@@ -451,6 +451,20 @@ fn timepoints_have_distinct_cache_entries_and_missing_windows_use_dtype_range() 
     let mut session = LocalSession::default();
     session.open_local_omezarr(&root).unwrap();
     session.prepare_default_portable_image_layer().unwrap();
+    let limits = LayerRenderLimits::new(4, 4);
+    let unpinned = session
+        .layer_chunk_words_cached(limits, LayerId(0), 0, 0, &[0])
+        .unwrap();
+    assert_eq!(&**unpinned[0], &[1000, 1010, 1020, 1030]);
+    fs::write(root.join("0/0.0.0.0"), bytes([2000, 2010, 2020, 2030])).unwrap();
+    let replaced = session
+        .layer_chunk_words_cached(limits, LayerId(0), 0, 0, &[0])
+        .unwrap();
+    assert_eq!(&**replaced[0], &[2000, 2010, 2020, 2030]);
+    fs::write(root.join("0/0.0.0.0"), bytes([1000, 1010, 1020, 1030])).unwrap();
+    session
+        .bind_image_layer_identity(LayerId(0), "time-series", "published-r1")
+        .unwrap();
     assert_eq!(session.timepoint_count(), 2);
     assert_eq!(session.timepoint(), 0);
     let channel = &session.layer_channels()[0].channels[0];
@@ -463,7 +477,6 @@ fn timepoints_have_distinct_cache_entries_and_missing_windows_use_dtype_range() 
         )
     );
 
-    let limits = LayerRenderLimits::new(4, 4);
     let first = session
         .layer_chunk_words_cached(limits, LayerId(0), 0, 0, &[0])
         .unwrap();

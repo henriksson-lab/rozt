@@ -14,6 +14,7 @@ use crate::app::{
     PlaneViewport, RawPlaneCanvas, SamAreaContextMenu, Session, TrackOverlay,
 };
 use crate::app::{instance_annotations, vessel_tracing};
+use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
 use leptos::prelude::*;
 use newvolim_scene::qupath;
 use wasm_bindgen::prelude::*;
@@ -21,6 +22,15 @@ use wasm_bindgen::prelude::*;
 #[component]
 fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     let session = expect_context::<Session>();
+    let annotations_enabled = compiled(UiCapability::Overlay(OverlayCapability::Annotations));
+    let landmarks_enabled = compiled(UiCapability::Overlay(OverlayCapability::Landmarks));
+    let sam_enabled = compiled(UiCapability::Overlay(OverlayCapability::SamObjects));
+    let labels_enabled = compiled(UiCapability::Overlay(OverlayCapability::Labels));
+    let measurements_enabled = compiled(UiCapability::Overlay(OverlayCapability::Measurements));
+    let tracking_enabled = compiled(UiCapability::Overlay(OverlayCapability::Tracking));
+    let profile_enabled = compiled(UiCapability::Pane(
+        crate::ui_capabilities::PaneCapability::TwoDProfile,
+    ));
     let pane_index = plane.index();
     let node_ref = *session.render_store().ortho_panes().get(plane);
     let object_canvas = NodeRef::<leptos::html::Canvas>::new();
@@ -125,13 +135,16 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             .measurement_store()
             .object_presentation_revision()
             .get();
-        if hidden()
-            || session
-                .measurement_store()
-                .object_layers()
-                .get_untracked()
-                .iter()
-                .all(|v| !v.visible)
+        if (!measurements_enabled && !tracking_enabled)
+            || hidden()
+            || (measurements_enabled
+                && !tracking_enabled
+                && session
+                    .measurement_store()
+                    .object_layers()
+                    .get_untracked()
+                    .iter()
+                    .all(|v| !v.visible))
         {
             return;
         }
@@ -165,12 +178,25 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         let Some(canvas) = object_canvas.get() else {
             return;
         };
-        let gate = session.measurement_store().gate_editor().get();
-        let trails = session
-            .feature_store()
-            .trails()
-            .with(|trails| trails.get(plane).clone());
-        let selection = session.feature_store().selected_track().get();
+        if !measurements_enabled && !tracking_enabled {
+            canvas.set_width(1);
+            canvas.set_height(1);
+            return;
+        }
+        let gate = measurements_enabled
+            .then(|| session.measurement_store().gate_editor().get())
+            .flatten();
+        let trails = if tracking_enabled {
+            session
+                .feature_store()
+                .trails()
+                .with(|trails| trails.get(plane).clone())
+        } else {
+            Default::default()
+        };
+        let selection = tracking_enabled
+            .then(|| session.feature_store().selected_track().get())
+            .flatten();
         let highlight_ids: HashSet<u64> = selection
             .as_ref()
             .and_then(|selection| selection.detail.as_ref())
@@ -186,10 +212,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .as_ref()
                 .map(|selection| (selection.objects.as_str(), &highlight_ids)),
         };
-        let counts = session
-            .measurement_store()
-            .object_layers()
-            .with(|layers| draw_object_overlay(&canvas, layers, viewport, gate.as_ref(), &overlay));
+        let counts = if measurements_enabled {
+            session.measurement_store().object_layers().with(|layers| {
+                draw_object_overlay(&canvas, layers, viewport, gate.as_ref(), &overlay)
+            })
+        } else {
+            draw_object_overlay(&canvas, &[], viewport, None, &overlay)
+        };
         session.measurement_store().apply(
             crate::app::MeasurementCommand::ObjectDrawCountsObserved {
                 plane: pane_index,
@@ -201,6 +230,11 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         let Some(canvas) = sam_preview_canvas.get() else {
             return;
         };
+        if !sam_enabled {
+            canvas.set_width(1);
+            canvas.set_height(1);
+            return;
+        }
         let mask = session
             .segmentation_store()
             .work_area()
@@ -1127,7 +1161,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             ev.client_x() as f64 - rect.left(),
             ev.client_y() as f64 - rect.top(),
         ]);
-        {
+        if sam_enabled {
             let active_area = session.segmentation_store().work_area().get_untracked();
             let active = active_area.as_ref().map(|area| area.id.clone());
             let point_index = active_area
@@ -1206,10 +1240,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             crate::app::SegmentationCommand::AreaContextMenuChanged(None),
         );
         let mut nearest = None::<(f64, ObjectContextMenu)>;
-        for layer in session
-            .measurement_store()
-            .object_layers()
-            .get_untracked()
+        for layer in measurements_enabled
+            .then(|| session.measurement_store().object_layers().get_untracked())
+            .unwrap_or_default()
             .into_iter()
             .filter(|layer| layer.visible)
         {
@@ -1245,7 +1278,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             session
                 .measurement_store()
                 .apply(crate::app::MeasurementCommand::ObjectContextOpened(menu));
-        } else if at[0] >= 0.0 && at[1] >= 0.0 {
+        } else if labels_enabled && at[0] >= 0.0 && at[1] >= 0.0 {
             ev.prevent_default();
             let cut_axis = plane.axes().2;
             let xyz = plane.frame().plane_to_xyz(
@@ -1285,6 +1318,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             <InstanceOverlayPlane plane=plane bounds=Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h]))/>
 
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
+                if !sam_enabled {
+                    return "display:none".to_owned();
+                }
                 let selected = session.segmentation_store().candidate().get();
                 let mask_geometry = session.segmentation_store().work_area().get()
                     .is_some_and(|area| area.plane == plane).then(|| {
@@ -1321,6 +1357,14 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     let active = Some(layer.id) == active_id;
                     let style = if active { current_style.clone() } else { saved_styles.get(&layer.id).cloned().unwrap_or_default() };
                     layer.annotations.into_iter().filter_map(move |item| {
+                        let enabled = if item.semantic.is_some() {
+                            landmarks_enabled
+                        } else {
+                            annotations_enabled
+                        };
+                        if !enabled {
+                            return None;
+                        }
                         let item = session.annotation_display_copy(item)?;
                         if !style.filter.as_ref().is_none_or(|name| &item.label == name) {
                             return None;
@@ -1372,7 +1416,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 };
                 let sam = session.segmentation_store().prompts().get();
                 // Split seeds on this plane's current cut, at voxel centres.
-                let proof_seeds = {
+                let proof_seeds = if labels_enabled {
                     let (h_axis, v_axis, cut_axis) = plane.axes();
                     let shown = session.workspace_store().crosshair.get()[cut_axis];
                     session.measurement_store().proofread().with(|state| {
@@ -1386,11 +1430,18 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .map(|(side, seed)| ([seed[h_axis] as f64 + 0.5, seed[v_axis] as f64 + 0.5], side))
                             .collect::<Vec<_>>()
                     })
+                } else {
+                    Vec::new()
                 };
-                let selected_sam_area = session.segmentation_store().work_area().get();
+                let selected_sam_area = sam_enabled
+                    .then(|| session.segmentation_store().work_area().get())
+                    .flatten();
                 let active_sam_area = selected_sam_area.as_ref().map(|area| area.id.clone());
-                let sam_visible = session.segmentation_store().work_area().get().is_some_and(|area| area.plane == plane);
-                let mut sam_areas = session.segmentation_store().work_areas().get();
+                let sam_visible = sam_enabled
+                    && session.segmentation_store().work_area().get().is_some_and(|area| area.plane == plane);
+                let mut sam_areas = sam_enabled
+                    .then(|| session.segmentation_store().work_areas().get())
+                    .unwrap_or_default();
                 // The selected area is also authoritative local state. Keep drawing it even if a
                 // delayed list response omitted it; generation checks normally reject that
                 // response, and this makes the overlay robust during any future list transition.
@@ -1425,7 +1476,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     let fill = if stroke.shape == SamMaskShape::Polygon { color } else { "none" };
                     (path, width, class, color, fill)
                 }).collect::<Vec<_>>();
-                let proof_paint_active = session.measurement_store().proofread().with(|state| state.tool)
+                let proof_paint_active = labels_enabled
+                    && session.measurement_store().proofread().with(|state| state.tool)
                     == Some(proofread::ProofTool::Paint)
                     && session.annotation_store().tool.get() == AnnotationTool::Select;
                 let proof_paint_width = session.measurement_store().proofread().with(|state| state.paint_diameter) * pixel_radius;
@@ -1434,7 +1486,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 } else {
                     String::new()
                 };
-                let profile_display = session.measurement_store().line_profile().get().filter(|profile| profile.plane == plane).map(|profile| {
+                let profile_display = profile_enabled.then(|| session.measurement_store().line_profile().get())
+                    .flatten().filter(|profile| profile.plane == plane).map(|profile| {
                     let midpoint = [
                         (profile.line[0][0] + profile.line[1][0]) * 0.5,
                         (profile.line[0][1] + profile.line[1][1]) * 0.5 - 8.0 * pixel_radius,
@@ -1459,7 +1512,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     <svg class="annotation-overlay" style:left=format!("{left}px") style:top=format!("{top}px")
                         style:width=format!("{width}px") style:height=format!("{height}px")
                         viewBox=format!("0 0 {} {}", shape[h_axis], shape[plane.axes().1]) preserveAspectRatio="none">
-                        <PeerAnnotations plane=plane scale=scale/>
+                        {annotations_enabled.then(|| view! { <PeerAnnotations plane=plane scale=scale/> })}
                         <vessel_tracing::TracePreview plane=plane scale=scale/>
                         {visible.into_iter().map(|(active, item, style, owning_plane)| {
                             // A typed landmark has one authoritative spatial position and is
@@ -1514,7 +1567,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         {sam_strokes.into_iter().filter(|_| sam_visible).map(|(path,width,class,color,fill)| view! {
                             <path class=format!("sam-mask-stroke {class}") d=path stroke=color stroke-width=width.to_string() fill=fill fill-opacity="0.22" stroke-linecap="round" stroke-linejoin="round"/>
                         }).collect_view()}
-                        {move || sam_brush_cursor.get().map(|point| {
+                        {move || sam_brush_cursor.get().filter(|_| sam_enabled).map(|point| {
                             let color = match session.annotation_store().tool.get() {
                                 AnnotationTool::SamBrushAdd | AnnotationTool::SamCorrectionAdd => "#52e38c",
                                 AnnotationTool::SamBrushSubtract | AnnotationTool::SamCorrectionRemove => "#ff6b78",
@@ -1537,7 +1590,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             stroke-width=proof_paint_width fill="none" stroke-opacity="0.48"
                             stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
                         {move || proof_paint_cursor.get().filter(|_| {
-                            session.annotation_store().tool.get() == AnnotationTool::Select
+                            labels_enabled
+                                && session.annotation_store().tool.get() == AnnotationTool::Select
                                 && session.measurement_store().proofread().with(|state| state.tool)
                                     == Some(proofread::ProofTool::Paint)
                         }).map(|point| {

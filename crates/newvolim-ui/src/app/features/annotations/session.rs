@@ -14,10 +14,23 @@ use leptos::prelude::*;
 
 impl Session {
     pub(in crate::app) fn refresh_annotations(self) {
+        let annotations_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Annotations,
+            ));
+        let landmarks_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Landmarks,
+            ));
+        if !annotations_enabled && !landmarks_enabled {
+            return;
+        }
         let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
-        self.refresh_peer_annotations();
+        if annotations_enabled {
+            self.refresh_peer_annotations();
+        }
         let origin = self.origin.get_untracked();
         let annotation_dataset = dataset.clone();
         let annotations = self.annotation_store();
@@ -53,6 +66,10 @@ impl Session {
                     {
                         return;
                     }
+                    layers.retain(|layer| match layer.kind {
+                        AnnotationLayerKind::Annotation => annotations_enabled,
+                        AnnotationLayerKind::Landmark => landmarks_enabled,
+                    });
                     // A tab switch retains unsaved annotation layers in memory. Fresh server
                     // metadata may update clean layers, but must never replace a dirty local
                     // layer merely because its tab was inactive while this request ran.
@@ -60,7 +77,13 @@ impl Session {
                         .layers
                         .get_untracked()
                         .into_iter()
-                        .filter(|layer| layer.dirty)
+                        .filter(|layer| {
+                            layer.dirty
+                                && match layer.kind {
+                                    AnnotationLayerKind::Annotation => annotations_enabled,
+                                    AnnotationLayerKind::Landmark => landmarks_enabled,
+                                }
+                        })
                         .map(|layer| (layer.id, layer))
                         .collect::<HashMap<_, _>>();
                     for layer in &mut layers {

@@ -1610,14 +1610,22 @@ fn palace_annotated_scene_on_adapter(
     ),
     String,
 > {
+    #[cfg(not(feature = "gpu-runtime"))]
+    {
+        let _ = (session, request, scene, table);
+        return Err("GPU runtime capability is not compiled".into());
+    }
+    #[cfg(feature = "gpu-runtime")]
     let recorder = session
         .portable_recorder()
         .ok_or("scene presentation needs an eligible WGPU adapter")?;
+    #[cfg(feature = "gpu-runtime")]
     let vectors = session
         .portable_world_annotations()
         .filter(|_| session.portable_annotation_fusion_enabled())
         .map(|p| Ok::<_, String>((p, portable_world_camera(session, request)?, table.is_some())))
         .transpose()?;
+    #[cfg(feature = "gpu-runtime")]
     if vectors.is_some() || session.prepared_scene_overlay().is_some() {
         recorder.record_dvr_scene_with_overlays(
             scene,
@@ -1641,10 +1649,18 @@ pub fn palace_demand_scene_on_adapter(
     Vec<u32>,
     Vec<u32>,
 )> {
-    session
-        .portable_recorder()?
-        .record_dvr_scene_frame_with_residency(scene, Some(page_table), 4_096, 16)
-        .ok()
+    #[cfg(feature = "gpu-runtime")]
+    {
+        return session
+            .portable_recorder()?
+            .record_dvr_scene_frame_with_residency(scene, Some(page_table), 4_096, 16)
+            .ok();
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    {
+        let _ = (session, scene, page_table);
+        None
+    }
 }
 
 pub fn palace_demand_scene_feedback_on_adapter(
@@ -1652,10 +1668,18 @@ pub fn palace_demand_scene_feedback_on_adapter(
     scene: &palace_core::gpu::PortableDvrSceneFrameInput,
     page_table: &palace_core::gpu::PortablePageTable,
 ) -> Option<Vec<u32>> {
-    session
-        .portable_recorder()?
-        .record_dvr_scene_feedback_with_residency(scene, Some(page_table), 4_096, 16)
-        .ok()
+    #[cfg(feature = "gpu-runtime")]
+    {
+        return session
+            .portable_recorder()?
+            .record_dvr_scene_feedback_with_residency(scene, Some(page_table), 4_096, 16)
+            .ok();
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    {
+        let _ = (session, scene, page_table);
+        None
+    }
 }
 
 /// Physical world rays for a level-independent layer box, at voxel origin zero.
@@ -1874,10 +1898,18 @@ pub fn palace_portable_scene_camera_draw_on_adapter(
     session: &LocalSession,
     scene: &palace_core::gpu::PortableDvrSceneFrameInput,
 ) -> Option<palace_core::gpu::PortableFrameAttachments> {
-    session
-        .portable_recorder()?
-        .record_dvr_scene_frame(scene)
-        .ok()
+    #[cfg(feature = "gpu-runtime")]
+    {
+        return session
+            .portable_recorder()?
+            .record_dvr_scene_frame(scene)
+            .ok();
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    {
+        let _ = (session, scene);
+        None
+    }
 }
 
 pub fn pick_native_portable_annotation_for_session(

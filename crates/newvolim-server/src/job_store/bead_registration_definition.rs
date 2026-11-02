@@ -7,6 +7,7 @@ use newvolim_protocol::{
 };
 use serde_json::{json, Value};
 
+#[cfg(feature = "job-bead")]
 use crate::job_definition_catalog::BeadLayerDistanceJob;
 
 use super::{
@@ -115,6 +116,7 @@ pub(super) fn registration_launch_validation(id: &str, value: Value) -> Result<V
     serde_json::to_value(payload).map_err(|error| error.to_string())
 }
 
+#[cfg(feature = "job-bead")]
 pub(super) fn bead_definition_environment(
     store: &JobStore,
     _manifest: &JobManifest,
@@ -184,6 +186,7 @@ pub(super) fn registration_contracts(
     )
 }
 
+#[cfg(feature = "job-bead")]
 pub(super) fn bead_contracts(
     d: JobDefinitionDescriptor,
 ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
@@ -211,6 +214,7 @@ pub(super) fn bead_contracts(
     )
 }
 
+#[cfg(feature = "job-bead")]
 pub(super) fn bead_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
     push_owned(
         m,
@@ -237,6 +241,7 @@ pub(super) fn decode_registration(value: Value) -> Result<JobResultDocument, Str
     })
 }
 
+#[cfg(feature = "job-bead")]
 pub(super) fn decode_bead(value: Value) -> Result<JobResultDocument, String> {
     Ok(JobResultDocument::BuiltinCompletion {
         definition_id: BuiltinJobDefinition::BeadLayerDistance.id().to_owned(),
@@ -245,6 +250,7 @@ pub(super) fn decode_bead(value: Value) -> Result<JobResultDocument, String> {
     })
 }
 
+#[cfg(feature = "job-bead")]
 pub(super) fn validate_bead(value: Value) -> Result<Value, String> {
     let value = if value.is_null() { json!({}) } else { value };
     let payload: rozt_bead_job::Payload = serde_json::from_value(value)

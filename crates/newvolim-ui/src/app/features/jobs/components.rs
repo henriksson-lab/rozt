@@ -521,7 +521,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
             }
         });
     }
-    let selected_job_form = move || job_form_for_key(&new_job_kind.get());
+    let selected_job_form = move || new_job_kind.get();
     Effect::new(move |_| {
         if matches!(
             selected_job_form(),
@@ -544,9 +544,13 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                 </div>
                 <span class="spacer"></span>
                 <label class="new-job-picker"><span>"New job"</span>
-                    <select prop:value=move || new_job_kind.get() on:change=move |ev| {
+                    <select prop:value=move || new_job_kind.get().map(JobFormCapability::key).unwrap_or_default() on:change=move |ev| {
                         let kind = event_target_value(&ev);
-                        session.job_store.select_form(kind.clone());
+                        if let Some(form) = job_form_for_key(&kind) {
+                            session.job_store.select_form(form);
+                        } else {
+                            session.job_store.close_form();
+                        }
                         if !kind.is_empty() {
                             session.job_store.clear_selection();
                         }
@@ -601,8 +605,8 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                     </select>
                 </label>
                 <Show when=move || capability(UiCapability::JobForm(JobFormCapability::Models)).compiled()>
-                    <button class="plain-button" on:click=move |_| { session.job_store.select_form(JobFormCapability::Models.key()); session.job_store.clear_selection(); }>{capability(UiCapability::JobForm(JobFormCapability::Models)).label}</button>
-                    <button class="plain-button" on:click=move |_| { session.job_store.select_form(JobFormCapability::Review.key()); session.job_store.clear_selection(); }>{capability(UiCapability::JobForm(JobFormCapability::Review)).label}</button>
+                    <button class="plain-button" on:click=move |_| { session.job_store.select_form(JobFormCapability::Models); session.job_store.clear_selection(); }>{capability(UiCapability::JobForm(JobFormCapability::Models)).label}</button>
+                    <button class="plain-button" on:click=move |_| { session.job_store.select_form(JobFormCapability::Review); session.job_store.clear_selection(); }>{capability(UiCapability::JobForm(JobFormCapability::Review)).label}</button>
                 </Show>
                 <button class="plain-button" on:click=move |_| session.refresh_jobs()>"Refresh"</button>
                 <Show when=move || session.job_store.jobs().get().iter().any(|job| job.capabilities.can_clear)>
@@ -684,7 +688,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             {move || session.error.get().unwrap_or_default()}
                         </div>
                     </Show>
-                    <Show when=move || !new_job_kind.get().is_empty() && job_form_for_key(&new_job_kind.get()).is_some_and(|form| {
+                    <Show when=move || new_job_kind.get().is_some_and(|form| {
                         job_form_available(form, session.job_store.definitions().get().iter().map(|definition| definition.id.as_str()))
                     })>
                         <div class="job-new-detail">
@@ -696,16 +700,16 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <select on:change=move |ev| {
                                     let dataset = event_target_value(&ev);
                                     selected_dataset.set(dataset.clone());
-                                    if matches!(job_form_for_key(&new_job_kind.get_untracked()), Some(JobFormCapability::Beads | JobFormCapability::Measure)) && !dataset.is_empty() {
+                                    if matches!(new_job_kind.get_untracked(), Some(JobFormCapability::Beads | JobFormCapability::Measure)) && !dataset.is_empty() {
                                         selected_inputs.update(|inputs| if !inputs.contains(&dataset) { inputs.push(dataset.clone()); });
                                     }
-                                    if job_form_for_key(&new_job_kind.get_untracked()) == Some(JobFormCapability::Collection) {
+                                    if new_job_kind.get_untracked() == Some(JobFormCapability::Collection) {
                                         collection_sources.update(|sources| {
                                             if let Some(first) = sources.first_mut() { first.dataset = dataset.clone(); }
                                         });
                                     }
                                     if !dataset.is_empty() { session.refresh_annotation_snapshots(dataset.clone()); }
-                                    if job_form_for_key(&new_job_kind.get_untracked()) == Some(JobFormCapability::Register) {
+                                    if new_job_kind.get_untracked() == Some(JobFormCapability::Register) {
                                         let mut datasets = vec![dataset];
                                         datasets.extend(registration_moving.get_untracked());
                                         refresh_registration_channels(session.origin.get_untracked(), datasets,
@@ -1361,16 +1365,16 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                     </Show>
                         </div>
                     </Show>
-                    <Show when=move || !new_job_kind.get().is_empty() && !job_form_for_key(&new_job_kind.get()).is_some_and(|form| {
-                        job_form_available(form, session.job_store.definitions().get().iter().map(|definition| definition.id.as_str()))
-                    })>
-                        <div class="capability-unavailable" data-capability=move || format!("job-form.{}", new_job_kind.get())>
+                    <Show when=move || new_job_kind.get().is_some_and(|form|
+                        !job_form_available(form, session.job_store.definitions().get().iter().map(|definition| definition.id.as_str()))
+                    )>
+                        <div class="capability-unavailable" data-capability=move || new_job_kind.get().map(|form| format!("job-form.{}", form.key())).unwrap_or_default()>
                             <h2>"Unavailable job form"</h2>
                             <p>"This saved form is not included in this browser build or its server job definition is not installed."</p>
-                            <code>{move || format!("job-form.{}", new_job_kind.get())}</code>
+                            <code>{move || new_job_kind.get().map(|form| format!("job-form.{}", form.key())).unwrap_or_default()}</code>
                         </div>
                     </Show>
-                    <Show when=move || new_job_kind.get().is_empty()>
+                    <Show when=move || new_job_kind.get().is_none()>
                     {move || session.job_store.selected().get().map(|detail| {
                         let id_cancel = detail.summary.id.clone();
                         let id_pause = detail.summary.id.clone();

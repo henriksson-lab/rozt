@@ -37,16 +37,24 @@ use newvolim_scene::{
     LayerTransform, Scene,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "gpu-runtime")]
+use std::sync::OnceLock;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex,
 };
 
 mod local_session;
 pub use local_session::LocalSession;
 
+#[cfg(feature = "gpu-runtime")]
 mod renderer_context;
+#[cfg(not(feature = "gpu-runtime"))]
+mod renderer_context_disabled;
+#[cfg(feature = "gpu-runtime")]
 pub use renderer_context::PortableRendererContext;
+#[cfg(not(feature = "gpu-runtime"))]
+pub use renderer_context_disabled::PortableRendererContext;
 
 mod page_cache;
 use page_cache::{PackedPageKey, SessionPageCache};
@@ -245,6 +253,16 @@ fn scene_time_in_layer_units(
     Ok(scene_time * scene / layer)
 }
 
+/// Proof controlling whether decoded values may enter a reusable cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CachePublicationProof {
+    /// Directly opened data has no publication gate. It remains readable, but cache publication
+    /// is bypassed because another process could replace chunk payloads in place.
+    UnpinnedSnapshot,
+    /// The host supplied a version and revision protected by its publication gate.
+    PinnedPublication,
+}
+
 /// One image layer's canonical dataset root and parsed NGFF metadata.
 #[derive(Clone, Debug)]
 struct LayerDataset {
@@ -254,6 +272,7 @@ struct LayerDataset {
     dataset_id: String,
     publication: PinnedDatasetVersion,
     source_revision: String,
+    cache_publication: CachePublicationProof,
     source_transform: LayerTransform,
     /// Unit conversion into the reference scene; original NGFF metadata is untouched.
     scene_unit_scale: [f64; 3],

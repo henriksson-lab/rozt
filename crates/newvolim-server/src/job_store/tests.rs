@@ -734,7 +734,7 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     assert!(store.root.join(job_id).join("publication.json").is_file());
     let publication: DatasetPublication =
         read_json(&store.root.join(job_id).join("publication.json")).unwrap();
-    assert_eq!(publication.phase, DatasetPublicationPhase::Installed);
+    assert_eq!(publication.phase, DatasetPublicationPhase::Ready);
     assert_eq!(store.output_reservations.lock().unwrap().len(), 1);
 
     store.publication_coordinator().acknowledge(job_id).unwrap();

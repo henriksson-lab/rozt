@@ -1686,106 +1686,112 @@ fn render_volume_frame(
             "portable server renderer is not installed in this server build and the native route did not admit the scene"
                 .into(),
         );
-        let chunks_before = session.chunk_cache_stats();
-        let pages_before = session.page_cache_stats();
-        let portable_gpu_before = session.portable_gpu_total_ms();
-        let portable_phases_before = session.portable_host_phase_totals();
-        let portable_started = Instant::now();
-        let portable_result = execute_portable_render_plan(session, request, markers, &render_plan);
-        match portable_result {
-            Ok((plan, executed_frame)) => {
-                if executed_frame.execution.backend != plan.backend {
+        #[cfg(feature = "renderer-portable")]
+        {
+            let chunks_before = session.chunk_cache_stats();
+            let pages_before = session.page_cache_stats();
+            let portable_gpu_before = session.portable_gpu_total_ms();
+            let portable_phases_before = session.portable_host_phase_totals();
+            let portable_started = Instant::now();
+            let portable_result =
+                execute_portable_render_plan(session, request, markers, &render_plan);
+            match portable_result {
+                Ok((plan, executed_frame)) => {
+                    if executed_frame.execution.backend != plan.backend {
+                        return Err(format!(
+                            "renderer receipt backend {} differs from admitted {}",
+                            executed_frame.execution.backend.name(),
+                            plan.backend.name()
+                        ));
+                    }
+                    let route = executed_frame.renderer;
+                    let mut executed_composition = executed_frame.backend_composition;
+                    let composition = plan.composition_for(&executed_composition);
+                    let route_ms = portable_started.elapsed().as_secs_f64() * 1_000.0;
+                    let portable_gpu_ms =
+                        (session.portable_gpu_total_ms() - portable_gpu_before).max(0.0);
+                    let portable_phases_after = session.portable_host_phase_totals();
+                    let portable_phases = PortablePhaseTelemetry {
+                        pack_ms: (portable_phases_after.pack_ms - portable_phases_before.pack_ms)
+                            .max(0.0),
+                        prepare_ms: (portable_phases_after.prepare_ms
+                            - portable_phases_before.prepare_ms)
+                            .max(0.0),
+                        submit_wait_ms: (portable_phases_after.submit_wait_ms
+                            - portable_phases_before.submit_wait_ms)
+                            .max(0.0),
+                        decode_ms: (portable_phases_after.decode_ms
+                            - portable_phases_before.decode_ms)
+                            .max(0.0),
+                        passes: portable_phases_after
+                            .passes
+                            .saturating_sub(portable_phases_before.passes),
+                    };
+                    let chunks_after = session.chunk_cache_stats();
+                    let pages_after = session.page_cache_stats();
+                    let cache = RenderCacheTelemetry {
+                        chunk_hits: chunks_after.0.saturating_sub(chunks_before.0),
+                        chunk_misses: chunks_after.1.saturating_sub(chunks_before.1),
+                        page_hits: pages_after.0.saturating_sub(pages_before.0),
+                        page_misses: pages_after.1.saturating_sub(pages_before.1),
+                    };
+                    let renderer = match route {
+                        RouteRenderer::Demand => "portable-demand",
+                        RouteRenderer::Palace => "portable-palace",
+                        RouteRenderer::Native => "portable-native",
+                    };
+                    let overlay_started = Instant::now();
+                    let composite_annotations = !executed_composition
+                        .is_consumed(CompositionSemantic::ProjectedAnnotations)
+                        || !executed_composition.is_consumed(CompositionSemantic::WorldAnnotations);
+                    let attachments = composite_scene_overlays(
+                        session,
+                        request,
+                        executed_frame.attachments,
+                        markers,
+                        composite_annotations,
+                        executed_frame.physical_surfaces_are_integrated,
+                    )?;
+                    finish_composition(&composition, &mut executed_composition).map_err(
+                        |error| format!("portable composition contract failed: {error:?}"),
+                    )?;
+                    stage.release();
+                    let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
+                    let encode_started = Instant::now();
+                    let (png, pfm) =
+                        encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
+                    let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
+                    return Ok(VolumeRenderFrame {
+                        png,
+                        mime_type: image_codec.mime_type(),
+                        codec: image_codec,
+                        ray_distance_pfm: pfm,
+                        renderer,
+                        native_timings: None,
+                        portable_gpu_ms,
+                        attachment_ms: route_ms,
+                        overlay_ms,
+                        encode_ms,
+                        annotation_projection_ms: 0.0,
+                        cache,
+                        portable_phases,
+                    });
+                }
+                // The store's chunks defeat every route, Vulkan included: report it, do not try.
+                Err(portable_error)
+                    if is_unrenderable(&portable_error)
+                        || newvolim_portable::comparison_slice::needs_common_frame(session) =>
+                {
+                    return Err(portable_error);
+                }
+                Err(portable_error) => {
+                    // A root-only Vulkan retry cannot preserve the selected source channel, LUT,
+                    // transfer function, transforms or overlays. Returning the route failure is
+                    // preferable to a plausible-looking but scientifically different frame.
                     return Err(format!(
-                        "renderer receipt backend {} differs from admitted {}",
-                        executed_frame.execution.backend.name(),
-                        plan.backend.name()
+                        "{portable_error} (no semantics-preserving fallback was admitted)"
                     ));
                 }
-                let route = executed_frame.renderer;
-                let mut executed_composition = executed_frame.backend_composition;
-                let composition = plan.composition_for(&executed_composition);
-                let route_ms = portable_started.elapsed().as_secs_f64() * 1_000.0;
-                let portable_gpu_ms =
-                    (session.portable_gpu_total_ms() - portable_gpu_before).max(0.0);
-                let portable_phases_after = session.portable_host_phase_totals();
-                let portable_phases = PortablePhaseTelemetry {
-                    pack_ms: (portable_phases_after.pack_ms - portable_phases_before.pack_ms)
-                        .max(0.0),
-                    prepare_ms: (portable_phases_after.prepare_ms
-                        - portable_phases_before.prepare_ms)
-                        .max(0.0),
-                    submit_wait_ms: (portable_phases_after.submit_wait_ms
-                        - portable_phases_before.submit_wait_ms)
-                        .max(0.0),
-                    decode_ms: (portable_phases_after.decode_ms - portable_phases_before.decode_ms)
-                        .max(0.0),
-                    passes: portable_phases_after
-                        .passes
-                        .saturating_sub(portable_phases_before.passes),
-                };
-                let chunks_after = session.chunk_cache_stats();
-                let pages_after = session.page_cache_stats();
-                let cache = RenderCacheTelemetry {
-                    chunk_hits: chunks_after.0.saturating_sub(chunks_before.0),
-                    chunk_misses: chunks_after.1.saturating_sub(chunks_before.1),
-                    page_hits: pages_after.0.saturating_sub(pages_before.0),
-                    page_misses: pages_after.1.saturating_sub(pages_before.1),
-                };
-                let renderer = match route {
-                    RouteRenderer::Demand => "portable-demand",
-                    RouteRenderer::Palace => "portable-palace",
-                    RouteRenderer::Native => "portable-native",
-                };
-                let overlay_started = Instant::now();
-                let composite_annotations = !executed_composition
-                    .is_consumed(CompositionSemantic::ProjectedAnnotations)
-                    || !executed_composition.is_consumed(CompositionSemantic::WorldAnnotations);
-                let attachments = composite_scene_overlays(
-                    session,
-                    request,
-                    executed_frame.attachments,
-                    markers,
-                    composite_annotations,
-                    executed_frame.physical_surfaces_are_integrated,
-                )?;
-                finish_composition(&composition, &mut executed_composition)
-                    .map_err(|error| format!("portable composition contract failed: {error:?}"))?;
-                stage.release();
-                let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
-                let encode_started = Instant::now();
-                let (png, pfm) =
-                    encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
-                let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
-                return Ok(VolumeRenderFrame {
-                    png,
-                    mime_type: image_codec.mime_type(),
-                    codec: image_codec,
-                    ray_distance_pfm: pfm,
-                    renderer,
-                    native_timings: None,
-                    portable_gpu_ms,
-                    attachment_ms: route_ms,
-                    overlay_ms,
-                    encode_ms,
-                    annotation_projection_ms: 0.0,
-                    cache,
-                    portable_phases,
-                });
-            }
-            // The store's chunks defeat every route, Vulkan included: report it, do not try.
-            Err(portable_error)
-                if is_unrenderable(&portable_error)
-                    || newvolim_portable::comparison_slice::needs_common_frame(session) =>
-            {
-                return Err(portable_error);
-            }
-            Err(portable_error) => {
-                // A root-only Vulkan retry cannot preserve the selected source channel, LUT,
-                // transfer function, transforms or overlays. Returning the route failure is
-                // preferable to a plausible-looking but scientifically different frame.
-                return Err(format!(
-                    "{portable_error} (no semantics-preserving fallback was admitted)"
-                ));
             }
         }
     }
@@ -2471,9 +2477,6 @@ struct PalaceNativeWorker {
 
 impl Drop for PalaceNativeWorker {
     fn drop(&mut self) {
-        // No service handles remain, so no producer can race this sentinel. Joining keeps the
-        // Vulkan runtime alive until all of its driver-owned state has been destroyed instead of
-        // letting process/test teardown race a detached render thread.
         let _ = self.requests.send(PalaceNativeRequest::Shutdown);
         if let Ok(thread) = self.thread.get_mut() {
             if let Some(thread) = thread.take() {

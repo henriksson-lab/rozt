@@ -1,10 +1,10 @@
 use super::{
     default_publication, image_layer_for_dataset, layer_timeline, local_source_identity,
     portable_axis_aligned_transform, read_array_info, read_dataset_metadata,
-    scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Arc, DatasetMetadata,
-    DepthScale, LayerDataset, LayerId, LocalOmeZarrSource, LocalSession, MetadataError, Mutex,
-    Path, PathBuf, PinnedDatasetVersion, Scene, SessionError, SessionPageCache, SessionSummary,
-    TimeSelectionPolicy,
+    scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Arc,
+    CachePublicationProof, DatasetMetadata, DepthScale, LayerDataset, LayerId, LocalOmeZarrSource,
+    LocalSession, MetadataError, Mutex, Path, PathBuf, PinnedDatasetVersion, Scene, SessionError,
+    SessionPageCache, SessionSummary, TimeSelectionPolicy,
 };
 
 impl LocalSession {
@@ -59,6 +59,7 @@ impl LocalSession {
                 dataset_id,
                 publication: default_publication(),
                 source_revision,
+                cache_publication: CachePublicationProof::UnpinnedSnapshot,
                 source_transform,
                 scene_unit_scale: [1.; 3],
                 timeline,
@@ -115,6 +116,7 @@ impl LocalSession {
         source.dataset_id = dataset_id;
         source.publication = publication;
         source.source_revision = source_revision;
+        source.cache_publication = CachePublicationProof::PinnedPublication;
         page_cache.invalidate_layer(layer_id.0);
         Ok(())
     }
@@ -170,6 +172,12 @@ impl LocalSession {
                 "open a local OME-Zarr dataset before adding a layer".into(),
             ));
         }
+        let cache_publication = if dataset_id.trim().is_empty() || source_revision.trim().is_empty()
+        {
+            CachePublicationProof::UnpinnedSnapshot
+        } else {
+            CachePublicationProof::PinnedPublication
+        };
         let root = root
             .as_ref()
             .canonicalize()
@@ -264,6 +272,7 @@ impl LocalSession {
                 dataset_id,
                 publication,
                 source_revision,
+                cache_publication,
                 source_transform,
                 scene_unit_scale,
                 timeline,

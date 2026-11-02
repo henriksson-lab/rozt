@@ -16,7 +16,41 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// One aggregate browser cache budget shared by every dataset authority. Authority is part of
+/// each key, so sharing storage cannot alias datasets while it prevents twelve open workspaces
+/// from each reserving an independent 512 MiB cache pair.
+#[derive(Clone)]
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct SharedPlaneCaches {
+    raw: Rc<RefCell<ResourceCache<RawChunkKey, Arc<SourceChunkValues>>>>,
+    labels: Rc<RefCell<ResourceCache<RawLabelTileKey, Arc<BinaryLabelTile>>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SharedPlaneCaches {
+    pub(crate) fn new(raw_bytes: usize, label_bytes: usize) -> Self {
+        Self {
+            raw: Rc::new(RefCell::new(ResourceCache::new(raw_bytes, |values| {
+                values.byte_len()
+            }))),
+            labels: Rc::new(RefCell::new(ResourceCache::new(label_bytes, |tile| {
+                tile.ids.len() * 8
+            }))),
+        }
+    }
+
+    pub(crate) fn for_authority(
+        &self,
+        authority: DatasetAuthority,
+    ) -> (RawChunkCache, RawLabelTileCache) {
+        (
+            RawChunkCache(self.raw.clone(), authority),
+            RawLabelTileCache(self.labels.clone()),
+        )
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[cfg(target_arch = "wasm32")]

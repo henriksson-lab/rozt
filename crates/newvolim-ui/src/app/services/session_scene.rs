@@ -942,11 +942,18 @@ impl Session {
                 level,
                 normalize,
             }) => {
-                self.measurement_store()
-                    .apply(crate::app::MeasurementCommand::Profile(
-                        crate::app::ProfileTransition::NormalizeSet(normalize),
-                    ));
-                self.request_line_profile(plane, line, level);
+                if crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Pane(
+                    crate::ui_capabilities::PaneCapability::TwoDProfile,
+                )) {
+                    self.measurement_store()
+                        .apply(crate::app::MeasurementCommand::Profile(
+                            crate::app::ProfileTransition::NormalizeSet(normalize),
+                        ));
+                    self.request_line_profile(plane, line, level);
+                } else {
+                    warnings
+                        .push("saved line-profile adapter is not included in this build".into());
+                }
             }
             Some(AnalysisView::Gate {
                 object_table,
@@ -956,7 +963,11 @@ impl Session {
                 color,
                 gate,
             }) => {
-                if self
+                if !crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Pane(
+                    crate::ui_capabilities::PaneCapability::TwoDGate,
+                )) {
+                    warnings.push("saved gate adapter is not included in this build".into());
+                } else if self
                     .measurement_store()
                     .object_layers()
                     .get_untracked()

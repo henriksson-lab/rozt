@@ -55,7 +55,7 @@ impl JobStore {
                 continue;
             }
             match read_json::<DatasetPublication>(&directory.join("publication.json")) {
-                Ok(publication) if publication.phase == DatasetPublicationPhase::Installed => {
+                Ok(publication) if publication.phase == DatasetPublicationPhase::Ready => {
                     publications.push(publication)
                 }
                 Ok(_) => {}
@@ -87,6 +87,9 @@ impl JobStore {
         let intent: DatasetPublication = read_json(&directory.join("publication.json"))?;
         if intent.publication_id != publication_id || intent.job_id != publication_id {
             return Err("publication acknowledgement identity mismatch".into());
+        }
+        if intent.phase != DatasetPublicationPhase::Ready {
+            return Err("publication is not ready for catalog acknowledgement".into());
         }
         let finalization_path = directory.join("publication-finalization.json");
         if !finalization_path.is_file() {
@@ -217,6 +220,19 @@ impl JobStore {
         mut publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
         publication.phase = DatasetPublicationPhase::Installed;
+        write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
+        Ok(publication)
+    }
+
+    pub(super) fn mark_publication_ready(
+        &self,
+        id: &str,
+        mut publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        if publication.phase != DatasetPublicationPhase::Installed {
+            return Err("only an installed publication can become catalog-ready".into());
+        }
+        publication.phase = DatasetPublicationPhase::Ready;
         write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
         Ok(publication)
     }

@@ -401,9 +401,7 @@ impl Session {
             .find(|definition| definition.id == definition_id)
             .map(|definition| definition.name)
             .unwrap_or_else(|| definition_id.to_owned());
-        let form_kind = job_kind_for_definition(definition_id)
-            .unwrap_or_default()
-            .to_owned();
+        let form_kind = job_kind_for_definition(definition_id);
         self.job_store.begin_submission(PendingJobSubmission {
             display_name,
             message: format!(
@@ -421,8 +419,13 @@ impl Session {
     }
 
     pub(in crate::app) fn job_submission_failed(self, message: String) {
-        if let Some(pending) = self.job_store.pending_submission().get_untracked() {
-            self.job_store.select_form(pending.form_kind);
+        if let Some(form) = self
+            .job_store
+            .pending_submission()
+            .get_untracked()
+            .and_then(|pending| pending.form_kind)
+        {
+            self.job_store.select_form(form);
         }
         self.job_store.clear_submission();
         self.fail(message.to_string());

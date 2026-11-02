@@ -2,14 +2,16 @@
 use crate::api::DatasetImageDescriptor;
 use crate::app::{
     DatasetResource, DatasetResourceKey, HashMap, RawChunkCache, RawLabelTileCache,
-    RawSourcePlanCache, RAW_CHUNK_CACHE_BYTES,
+    RawSourcePlanCache, SharedPlaneCaches, RAW_CHUNK_CACHE_BYTES,
 };
 use crate::dataset_workspace::DatasetAuthority;
+use crate::plane_loading::LABEL_TILE_CACHE_BYTES;
 
 pub(in crate::app) struct DatasetResourcePool {
     pub(in crate::app) resources: HashMap<DatasetResourceKey, DatasetResource>,
     pub(in crate::app) current_by_authority: HashMap<DatasetAuthority, DatasetResourceKey>,
     policy: newvolim_cache::BoundedCachePolicy<DatasetResourceKey>,
+    plane_caches: SharedPlaneCaches,
 }
 
 #[cfg(test)]
@@ -35,6 +37,16 @@ mod tests {
         assert!(Rc::ptr_eq(&first.1 .0, &second.1 .0));
         assert!(Rc::ptr_eq(&first.2 .0, &second.2 .0));
     }
+
+    #[test]
+    fn dataset_resources_share_one_aggregate_pixel_and_label_budget() {
+        let mut pool = DatasetResourcePool::default();
+        let first = pool.caches_or_create(authority("ds_one"));
+        let second = pool.caches_or_create(authority("ds_two"));
+        assert!(Rc::ptr_eq(&first.0 .0, &second.0 .0));
+        assert!(Rc::ptr_eq(&first.1 .0, &second.1 .0));
+        assert!(!Rc::ptr_eq(&first.2 .0, &second.2 .0));
+    }
 }
 
 impl Default for DatasetResourcePool {
@@ -43,6 +55,7 @@ impl Default for DatasetResourcePool {
             resources: HashMap::new(),
             current_by_authority: HashMap::new(),
             policy: newvolim_cache::BoundedCachePolicy::new(12),
+            plane_caches: SharedPlaneCaches::new(RAW_CHUNK_CACHE_BYTES, LABEL_TILE_CACHE_BYTES),
         }
     }
 }
@@ -61,6 +74,7 @@ impl DatasetResourcePool {
         };
         self.current_by_authority
             .insert(authority.clone(), key.clone());
+        let (raw_chunks, label_tiles) = self.plane_caches.for_authority(authority.clone());
         self.resources
             .entry(key.clone())
             .and_modify(|resource| {
@@ -68,8 +82,8 @@ impl DatasetResourcePool {
             })
             .or_insert_with(|| DatasetResource {
                 descriptor: Some(descriptor),
-                raw_chunks: RawChunkCache::new(authority.clone(), RAW_CHUNK_CACHE_BYTES),
-                label_tiles: RawLabelTileCache::default(),
+                raw_chunks,
+                label_tiles,
                 source_plans: RawSourcePlanCache::default(),
             });
         for evict in self.policy.preload(key.clone(), 1) {
@@ -103,13 +117,14 @@ impl DatasetResourcePool {
         };
         self.current_by_authority
             .insert(authority.clone(), key.clone());
+        let (raw_chunks, label_tiles) = self.plane_caches.for_authority(authority.clone());
         let resource = self
             .resources
             .entry(key.clone())
             .or_insert_with(|| DatasetResource {
                 descriptor: None,
-                raw_chunks: RawChunkCache::new(authority.clone(), RAW_CHUNK_CACHE_BYTES),
-                label_tiles: RawLabelTileCache::default(),
+                raw_chunks,
+                label_tiles,
                 source_plans: RawSourcePlanCache::default(),
             });
         let caches = (

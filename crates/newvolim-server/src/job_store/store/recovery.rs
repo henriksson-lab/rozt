@@ -1,16 +1,15 @@
 use super::{
     append_text, canonical_reservation_record, commit_projection_transition,
     create_durable_reservation, fs, lost_summary_from_manifest, mark_summary_lost, now_ms,
-    quarantine_corrupt_record, quarantine_output_reservation, read_backend_handle, read_json,
-    recover_projection_transition, recovery_manifest_from_summary, release_upload_lease,
-    remove_file_durable, sync_directory, validate_store_id, write_json_atomic, Arc, AtomicBool,
-    BackendCancellationIntent, BackendHandle, BackendState, BatchAdmissionState, DatasetChangeHook,
-    DatasetId, DatasetVersionValidator, DurableClearIntent, DurableClearPhase,
-    DurableOutputReservation, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
-    DatasetPublication, DatasetPublicationPhase, JobOutputTarget, JobStateMachine, JobStore,
-    JobSummary, Mutex, PersistedJobBatch, ResolvedJobInput, StoredJob, TerminalProjection, Value,
-    MANIFEST_SCHEMA_VERSION, publish_separate_output,
-    OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    publish_separate_output, quarantine_corrupt_record, quarantine_output_reservation,
+    read_backend_handle, read_json, recover_projection_transition, recovery_manifest_from_summary,
+    release_upload_lease, remove_file_durable, sync_directory, validate_store_id,
+    write_json_atomic, Arc, AtomicBool, BackendCancellationIntent, BackendHandle, BackendState,
+    BatchAdmissionState, DatasetChangeHook, DatasetId, DatasetPublication, DatasetPublicationPhase,
+    DatasetVersionValidator, DurableClearIntent, DurableClearPhase, DurableOutputReservation,
+    HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor, JobOutputTarget,
+    JobStateMachine, JobStore, JobSummary, Mutex, PersistedJobBatch, ResolvedJobInput, StoredJob,
+    TerminalProjection, Value, MANIFEST_SCHEMA_VERSION, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
 use crate::batch_backend::JobExecutionBackend;
 
@@ -145,16 +144,41 @@ impl JobStore {
                 }
             };
             let publication_path = directory.join("publication.json");
+            let mut installed_publication = None;
             if publication_path.is_file() {
-                let publication: DatasetPublication = read_json(&publication_path)?;
+                let mut publication: DatasetPublication = read_json(&publication_path)?;
                 if publication.phase == DatasetPublicationPhase::Prepared {
                     let resolved: ResolvedJobInput =
                         read_json(&directory.join("launch/input.json"))?;
-                    let output = resolved.separate_output.ok_or_else(|| {
+                    let output = resolved.separate_output.as_ref().ok_or_else(|| {
                         "prepared publication has no immutable separate-output plan".to_owned()
                     })?;
-                    publish_separate_output(self.output_root_for(&output)?, &output, &summary.id)?;
-                    self.mark_publication_installed(&summary.id, publication)?;
+                    publish_separate_output(self.output_root_for(output)?, output, &summary.id)?;
+                    publication = self.mark_publication_installed(&summary.id, publication)?;
+                }
+                if publication.phase == DatasetPublicationPhase::Installed {
+                    // A crash may occur after installation but before result augmentation. Repair
+                    // that idempotently before the lifecycle projection and Ready marker.
+                    let resolved: ResolvedJobInput =
+                        read_json(&directory.join("launch/input.json"))?;
+                    let output = resolved.separate_output.as_ref().ok_or_else(|| {
+                        "installed publication has no immutable separate-output plan".to_owned()
+                    })?;
+                    let result_path = directory.join("result.json");
+                    let mut result: Value = read_json(&result_path)?;
+                    let object = result
+                        .as_object_mut()
+                        .ok_or("job result must be a JSON object")?;
+                    object.insert(
+                        "outputDataset".into(),
+                        Value::String(output.dataset_name.clone()),
+                    );
+                    object.insert(
+                        "outputRootId".into(),
+                        Value::String(output.configured_root_id.clone()),
+                    );
+                    write_json_atomic(&result_path, &result)?;
+                    installed_publication = Some(publication);
                 }
             }
             if directory.join("publication-finalization.json").is_file() {
@@ -188,6 +212,9 @@ impl JobStore {
                         Some("Recovered output awaiting catalog publication"),
                         None,
                     )?;
+                    if let Some(publication) = installed_publication.take() {
+                        self.mark_publication_ready(&summary.id, publication)?;
+                    }
                 } else if summary.state == JobLifecycleState::AwaitingReview {
                     if !directory.join("review/artifacts.json").is_file()
                         || !directory.join("result.json").is_file()
@@ -253,49 +280,60 @@ impl JobStore {
                             }
                         };
                         if let Some(backend) = backend {
-                        match backend.reconcile(&handle) {
-                            Ok(BackendState::Running) => {
-                                summary.error = None;
-                                summary.progress.phase = "running".into();
-                                summary.progress.message =
-                                    "Reattached to running backend job".into();
-                                commit_projection_transition(
-                                    &self.root,
-                                    &summary,
-                                    Some("running"),
-                                    Some("Reattached to running backend job"),
-                                    None,
-                                )?;
-                                reconcile.push((summary.id.clone(), handle));
-                            }
-                            Ok(BackendState::Exited)
-                                if summary.state == JobLifecycleState::Cancelling =>
-                            {
-                                if handle.input_root().is_some()
-                                    || directory.join("launch/input.json").is_file()
+                            match backend.reconcile(&handle) {
+                                Ok(BackendState::Running) => {
+                                    summary.error = None;
+                                    summary.progress.phase = "running".into();
+                                    summary.progress.message =
+                                        "Reattached to running backend job".into();
+                                    commit_projection_transition(
+                                        &self.root,
+                                        &summary,
+                                        Some("running"),
+                                        Some("Reattached to running backend job"),
+                                        None,
+                                    )?;
+                                    reconcile.push((summary.id.clone(), handle));
+                                }
+                                Ok(BackendState::Exited)
+                                    if summary.state == JobLifecycleState::Cancelling =>
                                 {
-                                    recover_cancelled.push(summary.id.clone());
-                                } else {
-                                    mark_summary_lost(
+                                    if handle.input_root().is_some()
+                                        || directory.join("launch/input.json").is_file()
+                                    {
+                                        recover_cancelled.push(summary.id.clone());
+                                    } else {
+                                        mark_summary_lost(
                                         &self.root,
                                         &mut summary,
                                         "Cancelled backend ended but its output location is unavailable",
                                     )?;
+                                    }
+                                }
+                                Ok(BackendState::Exited) => {
+                                    mark_summary_lost(
+                                        &self.root,
+                                        &mut summary,
+                                        "Backend job ended without durable terminal evidence",
+                                    )?;
+                                }
+                                Err(error) => {
+                                    let message = format!(
+                                    "Backend status temporarily unavailable; reconciliation will retry: {error}"
+                                );
+                                    summary.progress.phase = "backendUnavailable".into();
+                                    summary.progress.message = message.clone();
+                                    summary.error = Some(message.clone());
+                                    commit_projection_transition(
+                                        &self.root,
+                                        &summary,
+                                        Some("backendUnavailable"),
+                                        Some(&message),
+                                        None,
+                                    )?;
+                                    reconcile.push((summary.id.clone(), handle));
                                 }
                             }
-                            Ok(BackendState::Exited) => {
-                                mark_summary_lost(
-                                    &self.root,
-                                    &mut summary,
-                                    "Backend job ended without durable terminal evidence",
-                                )?;
-                            }
-                            Err(error) => mark_summary_lost(
-                                &self.root,
-                                &mut summary,
-                                &format!("Backend reconciliation failed: {error}"),
-                            )?,
-                        }
                         }
                     } else if matches!(
                         self.backends
@@ -640,7 +678,9 @@ impl JobStore {
         };
         let pending = entries
             .flatten()
-            .filter(|entry| entry.path().extension().and_then(|value| value.to_str()) == Some("json"))
+            .filter(|entry| {
+                entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+            })
             .filter_map(|entry| read_json::<PersistedJobBatch>(&entry.path()).ok())
             .filter_map(|batch| {
                 batch
@@ -679,8 +719,45 @@ impl JobStore {
             self.supervise_cancellation(id, handle).await;
             return;
         }
-        while backend.poll(&handle).ok() == Some(BackendState::Running) {
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        let mut unavailable_attempts = 0_u32;
+        loop {
+            match backend.poll(&handle) {
+                Ok(BackendState::Running) => unavailable_attempts = 0,
+                Ok(BackendState::Exited) => break,
+                Err(error) => {
+                    unavailable_attempts = unavailable_attempts.saturating_add(1);
+                    let message = format!(
+                        "Backend status temporarily unavailable; reconciliation will retry: {error}"
+                    );
+                    let _ = append_text(
+                        &self.root.join(&id).join("stderr.log"),
+                        &format!("{message}\n"),
+                    );
+                    if let Ok(mut jobs) = self.lock() {
+                        if let Some(job) = jobs.get_mut(&id) {
+                            let mut next = job.summary.clone();
+                            next.progress.phase = "backendUnavailable".into();
+                            next.progress.message = message.clone();
+                            next.error = Some(message.clone());
+                            if commit_projection_transition(
+                                &self.root,
+                                &next,
+                                Some("backendUnavailable"),
+                                Some(&message),
+                                None,
+                            )
+                            .is_ok()
+                            {
+                                job.summary = next;
+                            }
+                        }
+                    }
+                }
+            }
+            let delay = 750_u64
+                .saturating_mul(1_u64 << unavailable_attempts.min(5))
+                .min(30_000);
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         let terminal = read_json::<Value>(&self.root.join(&id).join("launch/terminal.json"));
         let cancelling = self

@@ -29,6 +29,7 @@ use blockflow::sam_training::{
     NativeSamEncodedImage, Sam1DecoderTrainingSession, Sam2DecoderLossConfig,
     Sam2DecoderTrainingSession, Sam2TrainingCheckpointMetadata, Sam2TrainingDevice,
 };
+#[cfg(feature = "job-collection")]
 use blockflow_embedding::{DenseFeatures, EmbeddingResult, UmapOptions};
 use newvolim_portable::{
     routes::{portable_xy_crop_rgba, rgba_over_black_rgb},
@@ -246,6 +247,7 @@ pub(crate) fn execute_stardist(
     )
 }
 
+#[cfg(feature = "job-bead")]
 pub(crate) fn execute_bead_layer_distance(
     context: &RunnerContext<'_>,
     payload: rozt_bead_job::Payload,
@@ -330,6 +332,7 @@ pub(crate) fn execute_register_merge(
     )
 }
 
+#[cfg(feature = "job-collection")]
 pub(crate) fn execute_build_collection(
     context: &RunnerContext<'_>,
     payload: BuildCollectionJobPayload,
@@ -343,7 +346,9 @@ pub(crate) fn execute_build_collection(
     )
 }
 
+#[cfg(feature = "job-collection")]
 mod collection;
+#[cfg(feature = "job-collection")]
 use collection::run_build_collection;
 
 fn run_register_merge(

@@ -58,7 +58,7 @@ pub use publication::JobPublicationCoordinator;
 const MANIFEST_SCHEMA_VERSION: u32 = 2;
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
 pub const CONVERT_OMEZARR_DEFINITION: &str = BuiltinJobDefinition::ConvertOmeZarr.id();
-pub const BEAD_LAYER_DEFINITION: &str = rozt_bead_job::DEFINITION_ID;
+pub const BEAD_LAYER_DEFINITION: &str = BuiltinJobDefinition::BeadLayerDistance.id();
 pub const BUILD_COLLECTION_DEFINITION: &str = BuiltinJobDefinition::BuildCollection.id();
 pub const MOVIE_RENDER_DEFINITION: &str = BuiltinJobDefinition::RenderMovie.id();
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
@@ -238,13 +238,28 @@ fn no_payload_bindings(_payload: &Value) -> Result<PayloadBindingHints, String> 
     Ok(PayloadBindingHints::default())
 }
 
+#[cfg(any(
+    feature = "job-measure",
+    feature = "job-sam",
+    feature = "job-cellpose",
+    feature = "job-stardist"
+))]
 mod measurement_definition;
+#[cfg(any(
+    feature = "job-measure",
+    feature = "job-sam",
+    feature = "job-cellpose",
+    feature = "job-stardist"
+))]
 use measurement_definition::decode_labels;
 
+#[cfg(feature = "job-sam")]
 mod sam_training_definition;
 
+#[cfg(any(feature = "job-cellpose", feature = "job-stardist"))]
 mod model_segmentation_definition;
 
+#[cfg(any(feature = "job-bead", feature = "job-registration"))]
 mod bead_registration_definition;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -264,6 +279,11 @@ type EmbeddedExecution =
 #[cfg(feature = "job-inspect")]
 mod inspect_definition;
 
+#[cfg(any(
+    feature = "job-collection",
+    feature = "job-movie",
+    feature = "job-pyramid"
+))]
 mod collection_movie_pyramid_definition;
 
 #[cfg(feature = "job-convert")]
@@ -853,14 +873,15 @@ pub struct DatasetPublication {
     pub phase: DatasetPublicationPhase,
 }
 
-/// Durable publication is deliberately two-phase: recovery must be able to distinguish an
-/// output that still has to be installed in its configured root from one that is safe for the
-/// catalog to advertise.
+/// Publication is a durable three-phase transaction. `Installed` means disk installation has
+/// happened but result/projection commit is still recoverable work; only `Ready` may cross the
+/// catalog boundary.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DatasetPublicationPhase {
     Prepared,
     Installed,
+    Ready,
 }
 
 impl Default for DatasetPublicationPhase {
@@ -881,7 +902,9 @@ struct PublicationFinalization {
     acknowledged_at_ms: u64,
 }
 
+#[cfg(feature = "job-convert")]
 mod conversion_job_progress;
+#[cfg(feature = "job-convert")]
 use conversion_job_progress::ConversionJobProgress;
 
 #[derive(Clone)]

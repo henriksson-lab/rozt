@@ -62,19 +62,23 @@ impl LocalSession {
     /// not normally appear part-way through a session, and retrying per frame would pay the full
     /// acquisition cost on every frame of exactly the host that most needs its CPU fallback to be
     /// cheap.
+    #[cfg(feature = "gpu-runtime")]
     pub fn portable_device(&self) -> Option<&(wgpu::Device, wgpu::Queue)> {
         self.portable_renderer.device()
     }
 
+    #[cfg(feature = "gpu-runtime")]
     pub fn portable_recorder(&self) -> Option<&palace_wgpu::WgpuRuntimeRecorder> {
         self.portable_renderer.recorder()
     }
 
+    #[cfg(feature = "gpu-runtime")]
     pub fn portable_gpu_total_ms(&self) -> f64 {
         self.portable_recorder()
             .map_or(0.0, palace_wgpu::WgpuRuntimeRecorder::scene_gpu_total_ms)
     }
 
+    #[cfg(feature = "gpu-runtime")]
     pub fn portable_host_phase_totals(&self) -> palace_wgpu::SceneHostPhaseSnapshot {
         self.portable_recorder().map_or_else(
             palace_wgpu::SceneHostPhaseSnapshot::default,

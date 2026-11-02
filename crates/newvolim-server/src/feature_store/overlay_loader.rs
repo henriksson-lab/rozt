@@ -71,20 +71,16 @@ pub(super) fn load_marker_payloads(mut source: MarkerSet) -> Result<MarkerSet, S
     // annotations are session-owned and intentionally absent from this narrowed registry, so its
     // descriptors never advertise loader operations this context cannot perform.
     let installed = OverlayRegistry::builtin();
-    let marker_registry = OverlayRegistry::new(
-        installed
-            .descriptors()
-            .iter()
-            .copied()
-            .filter(|descriptor| {
-                matches!(
-                    descriptor.semantic,
-                    CompositionSemantic::MarkerPoints
-                        | CompositionSemantic::MarkerSegments
-                        | CompositionSemantic::MaskVolumes
-                )
-            }),
-    )
+    let marker_registry = OverlayRegistry::new(installed.descriptors().iter().copied().filter(
+        |descriptor| {
+            matches!(
+                descriptor.semantic,
+                CompositionSemantic::MarkerPoints
+                    | CompositionSemantic::MarkerSegments
+                    | CompositionSemantic::MaskVolumes
+            )
+        },
+    ))
     .map_err(|error| error.to_string())?;
     let payloads = marker_registry
         .load_requested(intent, &mut context)

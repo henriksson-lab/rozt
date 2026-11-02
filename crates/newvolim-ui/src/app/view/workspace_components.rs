@@ -224,6 +224,7 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
             <Show when=move || !pane_axis_sliders() || session.workspace_store().timepoint_count.get().gt(&1)>
                 <AxisSliders/>
             </Show>
+            #[cfg(feature = "ui-pane-profile")]
             <Show when=move || session.presentation_store().pane_preset().get() != PanePreset::TwoDProfile>
                 <LineProfilePanel/>
             </Show>

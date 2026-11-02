@@ -205,7 +205,11 @@ impl RetainedDirectory {
     ) -> Result<(), String> {
         use std::io::Write;
         let target = Self::child_name(name)?;
-        let temporary_name = format!(".rozt-write-{}-{}.tmp", std::process::id(), uuid::Uuid::new_v4());
+        let temporary_name = format!(
+            ".rozt-write-{}-{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
         let temporary = Self::child_name(std::ffi::OsStr::new(&temporary_name))?;
         let fd = unsafe {
             libc::openat(
@@ -216,7 +220,10 @@ impl RetainedDirectory {
             )
         };
         if fd < 0 {
-            return Err(format!("create capability temporary file: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "create capability temporary file: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let mut file = unsafe { File::from_raw_fd(fd) };
         let result = file
@@ -235,7 +242,8 @@ impl RetainedDirectory {
                 self.file.as_raw_fd(),
                 target.as_ptr(),
             )
-        } != 0 {
+        } != 0
+        {
             let error = std::io::Error::last_os_error();
             unsafe { libc::unlinkat(self.file.as_raw_fd(), temporary.as_ptr(), 0) };
             return Err(format!("publish capability child: {error}"));
@@ -430,7 +438,9 @@ impl RetainedDirectory {
     pub(crate) fn remove_child_file(&self, name: &std::ffi::OsStr) -> Result<(), String> {
         let name = Self::child_name(name)?;
         if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-            Ok(())
+            self.file
+                .sync_all()
+                .map_err(|error| format!("sync capability directory: {error}"))
         } else {
             Err(format!(
                 "remove capability child file: {}",

@@ -3,11 +3,15 @@
 //! Both the server registry and `rozt-job-runner` expand the same typed list, so neither may
 //! hand-spell definition IDs or maintain a parallel definition dispatch table.
 
-use newvolim_protocol::{BuiltinJobDefinition, JobDefinition};
+use newvolim_protocol::BuiltinJobDefinition;
+#[cfg(feature = "job-bead")]
+use newvolim_protocol::JobDefinition;
 
+#[cfg(feature = "job-bead")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BeadLayerDistanceJob;
 
+#[cfg(feature = "job-bead")]
 impl JobDefinition for BeadLayerDistanceJob {
     type Payload = rozt_bead_job::Payload;
     const KIND: BuiltinJobDefinition = BuiltinJobDefinition::BeadLayerDistance;

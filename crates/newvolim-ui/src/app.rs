@@ -101,7 +101,9 @@ use measurement_store::{
 use newvolim_protocol::LabelPaintConflictPolicy;
 use placement::{effective_placement, PlacementControls};
 use placement_store::{PlacementCommand, PlacementDomainStore};
-use plane_cache::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache, SourcePlanKey};
+use plane_cache::{
+    RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache, SharedPlaneCaches, SourcePlanKey,
+};
 use plane_viewport::PlaneViewport;
 #[cfg(feature = "ui-page-plates")]
 use plate_store::PlateDisplayMode;

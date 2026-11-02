@@ -305,11 +305,14 @@ pub fn render_palace_portable_camera_draw(
     )?;
     // The oracle is the fallback, not a preamble: this path has local-adapter parity, so rendering
     // every frame twice would be pure cost.
-    if let Some((device, queue)) = session.portable_device() {
-        if let Ok(frame) = palace_wgpu::WgpuOperatorRecorder::new(device, queue)
-            .record_dvr_page_frame(&transfer, &page_input, opacity_reference)
-        {
-            return Ok(frame);
+    #[cfg(feature = "gpu-runtime")]
+    {
+        if let Some((device, queue)) = session.portable_device() {
+            if let Ok(frame) = palace_wgpu::WgpuOperatorRecorder::new(device, queue)
+                .record_dvr_page_frame(&transfer, &page_input, opacity_reference)
+            {
+                return Ok(frame);
+            }
         }
     }
     page_input
@@ -425,11 +428,14 @@ pub fn palace_slice_words_from_channel_with_local_wgpu(
 ) -> Result<Vec<u32>, String> {
     let (layout, pages) =
         palace_slice_layout_and_channel_pages(volume, channel_index, axis, index)?;
-    if let Some((device, queue)) = session.portable_device() {
-        if let Ok(words) = palace_wgpu::WgpuOperatorRecorder::new(device, queue)
-            .record_orthogonal_slice_pages(&layout, &pages)
-        {
-            return Ok(words);
+    #[cfg(feature = "gpu-runtime")]
+    {
+        if let Some((device, queue)) = session.portable_device() {
+            if let Ok(words) = palace_wgpu::WgpuOperatorRecorder::new(device, queue)
+                .record_orthogonal_slice_pages(&layout, &pages)
+            {
+                return Ok(words);
+            }
         }
     }
     layout

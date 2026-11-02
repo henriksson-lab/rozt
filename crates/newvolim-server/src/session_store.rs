@@ -137,7 +137,14 @@ impl SessionStore {
     }
 
     pub(super) fn prewarm_portable_renderer(&self) -> bool {
-        self.portable_renderer.prewarm()
+        #[cfg(feature = "renderer-portable")]
+        {
+            self.portable_renderer.prewarm()
+        }
+        #[cfg(not(feature = "renderer-portable"))]
+        {
+            false
+        }
     }
 
     pub(super) fn source_authority(

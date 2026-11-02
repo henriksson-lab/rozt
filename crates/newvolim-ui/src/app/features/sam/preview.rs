@@ -1285,6 +1285,11 @@ impl Session {
     }
 
     pub(in crate::app) fn refresh_sam_work_areas(self) {
+        if !crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+            crate::ui_capabilities::OverlayCapability::SamObjects,
+        )) {
+            return;
+        }
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };

@@ -30,12 +30,13 @@ fn volume_renderer_available() -> bool {
     newvolim_render::RendererRegistry::builtin()
         .descriptors()
         .iter()
-        .any(|descriptor| {
-            descriptor.backend != newvolim_render::planner::RenderBackend::EmptyScene
-        })
+        .any(|descriptor| descriptor.backend != newvolim_render::planner::RenderBackend::EmptyScene)
 }
 
-#[cfg(all(test, not(any(feature = "renderer-native", feature = "renderer-portable"))))]
+#[cfg(all(
+    test,
+    not(any(feature = "renderer-native", feature = "renderer-portable"))
+))]
 #[test]
 fn feature_minimal_server_reports_volume_renderer_unavailable() {
     assert!(!volume_renderer_available());

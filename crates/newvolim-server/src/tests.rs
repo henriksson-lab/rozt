@@ -2212,6 +2212,10 @@ fn failed_catalog_source_is_surfaced_as_a_partial_scan() {
     assert!(datasets.contains_key("fallback"));
     assert_eq!(partial_errors.len(), 1);
     assert!(partial_errors[0].contains("Offline source"));
+    assert!(!catalog_routes::catalog_candidate_is_installable(
+        &partial_errors
+    ));
+    assert!(catalog_routes::catalog_candidate_is_installable(&[]));
 }
 
 #[cfg(unix)]
@@ -2231,6 +2235,25 @@ fn catalog_move_journal_recovers_a_prepared_partial_move() {
     let journal: serde_json::Value =
         serde_json::from_slice(&std::fs::read(journal_path).unwrap()).unwrap();
     assert_eq!(journal["phase"], "DiskCommitted");
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_move_journal_directory_cannot_be_redirected_by_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    symlink(outside.path(), root.path().join(".rozt-catalog-moves")).unwrap();
+    let source = root.path().join("source.ome.zarr");
+    let target = root.path().join("target.ome.zarr");
+    std::fs::create_dir(&source).unwrap();
+    let error = catalog_routes::prepare_catalog_move(root.path(), &[(source, target)])
+        .expect_err("journal capability must reject a symlinked journal directory");
+    assert!(
+        error.contains("symbolic links are forbidden") || error.contains("not a real directory")
+    );
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -2286,10 +2309,8 @@ fn every_backend_exit_path_transfers_terminalization_to_the_live_retry_owner() {
         reconcile[..reconcile.find("async fn supervise_cancellation").unwrap()]
             .contains("retry_terminal_projection(&id, projection).await")
     );
-    assert!(
-        supervise[..supervise.find("fn finish_lost").unwrap()]
-            .contains("retry_terminal_projection(&id, TerminalProjection::Cancelled)")
-    );
+    assert!(supervise[..supervise.find("fn finish_lost").unwrap()]
+        .contains("retry_terminal_projection(&id, TerminalProjection::Cancelled)"));
 }
 
 #[test]

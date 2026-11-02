@@ -100,6 +100,16 @@ fn portable_adapter(
         .ok_or_else(|| format!("{} is not a portable renderer", descriptor.backend.name()))
 }
 
+#[cfg(feature = "gpu-runtime")]
+fn has_portable_recorder(session: &LocalSession) -> bool {
+    session.portable_recorder().is_some()
+}
+
+#[cfg(not(feature = "gpu-runtime"))]
+fn has_portable_recorder(_session: &LocalSession) -> bool {
+    false
+}
+
 /// Build the complete portable fallback order before executing any renderer.  Store-specific
 /// admission can still reject an individual candidate, but an executor cannot silently choose a
 /// different backend.
@@ -223,6 +233,7 @@ pub fn direct_route_frame_with_receipt(
         .join("; "))
 }
 
+#[cfg(feature = "renderer-static")]
 fn execute_palace_direct(
     session: &LocalSession,
     packet: &newvolim_render::NativePortableCameraDrawInput,
@@ -390,7 +401,7 @@ pub fn execute_scene_route_frame_for_display_with_markers(
         session.with_deferred_portable_annotations()
     } else if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
         session.clone()
-    } else if session.portable_recorder().is_some() {
+    } else if has_portable_recorder(session) {
         let controls = overlay_camera_controls(request)
             .map_err(|message| RouteBackendFailure { renderer, message })?;
         let camera = session_marker_camera(session, controls)
@@ -694,6 +705,7 @@ fn execute_scene_route_backend_planned(
     (adapter.scene)(session, request, include_pick_rays, packet.as_ref())
 }
 
+#[cfg(feature = "renderer-demand")]
 fn execute_demand_scene(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -724,6 +736,7 @@ fn execute_demand_scene(
     })
 }
 
+#[cfg(feature = "renderer-static")]
 fn execute_palace_scene(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -976,13 +989,16 @@ fn composite_palace_scene_annotations_inner(
         if frame.annotation_revision == Some(packet.cache_id()) {
             return Ok(frame);
         }
-        if let Some(recorder) = session.portable_recorder() {
-            return recorder.record_world_annotation_composite(
-                &frame,
-                packet,
-                portable_world_camera(session, request)?,
-                physical_surfaces_are_integrated,
-            );
+        #[cfg(feature = "gpu-runtime")]
+        {
+            if let Some(recorder) = session.portable_recorder() {
+                return recorder.record_world_annotation_composite(
+                    &frame,
+                    packet,
+                    portable_world_camera(session, request)?,
+                    physical_surfaces_are_integrated,
+                );
+            }
         }
     }
     let size = desktop_frame_size(request.width, request.height, 1)?;
@@ -1068,6 +1084,7 @@ pub fn composite_scene_overlays(
     }
     let controls = overlay_camera_controls(request)?;
     let camera = session_marker_camera(session, controls)?;
+    #[cfg(feature = "gpu-runtime")]
     if let Some(recorder) = session.portable_recorder() {
         if frame.annotation_revision.is_none() {
             let overlay = newvolim_residency::points::prepare_scene_overlay_fragments(
@@ -1160,8 +1177,16 @@ pub fn palace_annotation_composite_on_adapter(
     session: &LocalSession,
     input: &palace_core::gpu::PortableAnnotationCompositeInput,
 ) -> Option<palace_core::gpu::PortableFrameAttachments> {
-    session
-        .portable_recorder()?
-        .record_annotation_composite(input)
-        .ok()
+    #[cfg(feature = "gpu-runtime")]
+    {
+        return session
+            .portable_recorder()?
+            .record_annotation_composite(input)
+            .ok();
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    {
+        let _ = (session, input);
+        None
+    }
 }

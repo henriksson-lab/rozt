@@ -321,4 +321,67 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn persisted_optional_panes_do_not_trigger_uncompiled_work() {
+        let scene = include_str!("app/services/session_scene.rs");
+        let profile_restore = scene
+            .find("Some(AnalysisView::LineProfile")
+            .expect("line profile snapshot adapter");
+        let profile_request = scene[profile_restore..]
+            .find("self.request_line_profile")
+            .map(|offset| profile_restore + offset)
+            .expect("line profile request");
+        let profile_gate = scene[profile_restore..profile_request]
+            .rfind("PaneCapability::TwoDProfile")
+            .expect("compiled line profile gate");
+        assert!(profile_gate > 0);
+
+        let gate_restore = scene
+            .find("Some(AnalysisView::Gate")
+            .expect("gate snapshot adapter");
+        assert!(scene[gate_restore..].contains("PaneCapability::TwoDGate"));
+
+        let workspace = include_str!("app/view/workspace_components.rs");
+        assert!(workspace.contains("#[cfg(feature = \"ui-pane-profile\")]"));
+        assert!(workspace.contains("<LineProfilePanel/>"));
+    }
+
+    #[test]
+    fn unavailable_pane_projection_survives_two_d_layout_constraining() {
+        let lifecycle = include_str!("app/services/session_lifecycle.rs");
+        let constrain = lifecycle
+            .find("fn constrain_layout_to_shape")
+            .expect("2D layout constraint");
+        let replacement = lifecycle[constrain..]
+            .find("let replacement = match")
+            .expect("2D preset replacement");
+        assert!(lifecycle[constrain..constrain + replacement].contains("unavailable_pane()"));
+    }
+
+    #[test]
+    fn job_form_selection_is_typed_at_rest() {
+        let store = include_str!("app/services/job_store.rs");
+        assert!(store.contains("new_kind: RwSignal<Option<JobFormCapability>>"));
+        assert!(!store.contains("new_kind: RwSignal<String>"));
+        assert!(store.contains("fn select_form(self, kind: JobFormCapability)"));
+    }
+
+    #[test]
+    fn optional_overlay_sessions_apply_compiled_projection_before_loading() {
+        let annotations = include_str!("app/features/annotations/session.rs");
+        assert!(annotations.contains("OverlayCapability::Annotations"));
+        assert!(annotations.contains("OverlayCapability::Landmarks"));
+        assert!(annotations.contains("layers.retain"));
+
+        let measurements = include_str!("app/features/measurements/session.rs");
+        for capability in ["Labels", "Measurements", "Tracking"] {
+            assert!(
+                measurements.contains(&format!("OverlayCapability::{capability}")),
+                "missing compiled projection for {capability}"
+            );
+        }
+        let sam = include_str!("app/features/sam/preview.rs");
+        assert!(sam.contains("OverlayCapability::SamObjects"));
+    }
 }

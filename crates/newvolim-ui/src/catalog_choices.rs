@@ -8,13 +8,13 @@ use std::collections::HashSet;
 use crate::{
     api::DatasetListEntry,
     catalog::CatalogDatasetKey,
-    ui_capabilities::{capability, job_form_for_definition, UiCapability},
+    ui_capabilities::{capability, job_form_for_definition, JobFormCapability, UiCapability},
 };
 
 /// The Jobs page still has a compact UI key for each form. Keep this translation in one place so
 /// catalog handoff, URL restoration, and the toolbar cannot drift apart.
-pub fn job_kind_for_definition(definition_id: &str) -> Option<&'static str> {
-    job_form_for_definition(definition_id).map(|form| form.key())
+pub fn job_kind_for_definition(definition_id: &str) -> Option<JobFormCapability> {
+    job_form_for_definition(definition_id)
 }
 
 /// Definitions which consume catalog datasets and have a Jobs-page form. Upload and no-input
@@ -151,7 +151,7 @@ mod tests {
         assert!(!catalog_job_definition("model.manage"));
         assert_eq!(
             job_kind_for_definition("labels.measure"),
-            cfg!(feature = "ui-job-analysis").then_some("measure")
+            cfg!(feature = "ui-job-analysis").then_some(JobFormCapability::Measure)
         );
     }
 }

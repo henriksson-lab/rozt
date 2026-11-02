@@ -26,6 +26,21 @@ struct ReviewSync {
 
 impl Session {
     pub(in crate::app) fn refresh_features(self) {
+        let labels_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Labels,
+            ));
+        let measurements_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Measurements,
+            ));
+        let tracking_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Tracking,
+            ));
+        if !labels_enabled && !measurements_enabled && !tracking_enabled {
+            return;
+        }
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
@@ -42,7 +57,7 @@ impl Session {
         self.update_busy();
         spawn_local(async move {
             match get_route(&target).await {
-                Ok(manifest) => {
+                Ok(mut manifest) => {
                     if !self.accepts_workspace_metadata(&request_identity)
                         || !self.accepts_workspace_resource(
                             &request_identity,
@@ -51,6 +66,16 @@ impl Session {
                         )
                     {
                         return;
+                    }
+                    if !labels_enabled {
+                        manifest.labels.clear();
+                    }
+                    if !measurements_enabled {
+                        manifest.objects.clear();
+                        manifest.tables.clear();
+                    }
+                    if !tracking_enabled {
+                        manifest.tracking.clear();
                     }
                     self.feature_store().dispatch_domain(
                         FeatureDomainCommand::DiscoverSegmentations(manifest.segmentations.clone()),
@@ -238,10 +263,14 @@ impl Session {
                     );
                     self.measurement_store()
                         .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
-                    self.refresh_object_reviews();
-                    self.refresh_label_reviews();
-                    self.refresh_segment_maps(false);
-                    self.refresh_segmentation_trash();
+                    if measurements_enabled {
+                        self.refresh_object_reviews();
+                    }
+                    if labels_enabled {
+                        self.refresh_label_reviews();
+                        self.refresh_segment_maps(false);
+                        self.refresh_segmentation_trash();
+                    }
                     request_animation_frame(move || {
                         if self.accepts_workspace_metadata(&request_identity)
                             && self.accepts_workspace_resource(
@@ -1430,7 +1459,20 @@ impl Session {
     pub(in crate::app) fn load_plane_objects(self, plane: Plane, bounds: [f64; 6]) {
         self.measurement_store()
             .apply(crate::app::MeasurementCommand::PlaneBoundsObserved { plane, bounds });
-        self.load_trails(plane, bounds);
+        let tracking_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Tracking,
+            ));
+        let measurements_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Measurements,
+            ));
+        if tracking_enabled {
+            self.load_trails(plane, bounds);
+        }
+        if !measurements_enabled {
+            return;
+        }
         for name in self
             .measurement_store()
             .object_layers()

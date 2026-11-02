@@ -1,12 +1,13 @@
 use super::{
     append_text, capability_child_path, clone_dataset_for_output, definition_descriptor, fs, json,
     prepare_bead_overlay, remove_owned_tree, validate_output_paths, verify_attempt_owner,
-    write_json_atomic, Arc, AtomicU64, BackendLaunch, ConversionJobProgress,
-    ConvertOmeZarrJobPayload, InspectDatasetJobPayload, JobEvent, JobExecutionBackend,
-    JobOutputConflictPolicy, JobStore, MovieRenderJobPayload, Ordering, OsString, Path, PathBuf,
-    PinnedDatasetLocator, ResolvedJobInput, SeparateOutputStaging, DEFINITION_REGISTRY,
-    OUTPUT_OWNER_FILE,
+    write_json_atomic, Arc, AtomicU64, BackendLaunch, InspectDatasetJobPayload, JobEvent,
+    JobExecutionBackend, JobOutputConflictPolicy, JobStore, MovieRenderJobPayload, Ordering,
+    OsString, Path, PathBuf, PinnedDatasetLocator, ResolvedJobInput, SeparateOutputStaging,
+    DEFINITION_REGISTRY, OUTPUT_OWNER_FILE,
 };
+#[cfg(feature = "job-convert")]
+use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
 use crate::job_store::{now_ms, ComputeBackendId};
 use newvolim_protocol::{DatasetAccess, PinnedDatasetInput};
 
@@ -350,6 +351,7 @@ impl JobStore {
         self.finish_succeeded_from_result(id)
     }
 
+    #[cfg(feature = "job-convert")]
     pub(in super::super) async fn run_embedded_conversion(
         &self,
         id: &str,

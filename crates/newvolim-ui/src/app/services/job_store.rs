@@ -13,6 +13,7 @@ use newvolim_protocol::{
 };
 
 use crate::app::{PyramidJobView, Socket};
+use crate::ui_capabilities::JobFormCapability;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct PendingJobSubmission {
@@ -22,7 +23,7 @@ pub(in crate::app) struct PendingJobSubmission {
     /// Empty until the server accepts a batch. Once populated, the pending row remains until
     /// every child is present in the normal job list.
     pub(in crate::app) expected_job_ids: Vec<String>,
-    pub(in crate::app) form_kind: String,
+    pub(in crate::app) form_kind: Option<JobFormCapability>,
 }
 
 /// Copyable handle to all mutable job state. This makes ownership visible without forcing DOM
@@ -33,7 +34,7 @@ pub(in crate::app) struct JobStore {
     pending_submission: RwSignal<Option<PendingJobSubmission>>,
     definitions: RwSignal<Vec<JobDefinitionSummary>>,
     output_roots: RwSignal<Vec<JobOutputRootSummary>>,
-    new_kind: RwSignal<String>,
+    new_kind: RwSignal<Option<JobFormCapability>>,
     selected: RwSignal<Option<JobDetail>>,
     selected_generation: StoredValue<u64>,
     selected_target: StoredValue<Option<String>>,
@@ -63,7 +64,7 @@ impl JobStore {
     pub(in crate::app) fn output_roots(self) -> ReadSignal<Vec<JobOutputRootSummary>> {
         self.output_roots.read_only()
     }
-    pub(in crate::app) fn form_kind(self) -> ReadSignal<String> {
+    pub(in crate::app) fn form_kind(self) -> ReadSignal<Option<JobFormCapability>> {
         self.new_kind.read_only()
     }
     pub(in crate::app) fn selected(self) -> ReadSignal<Option<JobDetail>> {
@@ -87,11 +88,11 @@ impl JobStore {
         self.pyramid.read_only()
     }
 
-    pub(in crate::app) fn select_form(self, kind: impl Into<String>) {
-        self.new_kind.set(kind.into());
+    pub(in crate::app) fn select_form(self, kind: JobFormCapability) {
+        self.new_kind.set(Some(kind));
     }
     pub(in crate::app) fn close_form(self) {
-        self.new_kind.set(String::new());
+        self.new_kind.set(None);
     }
     pub(in crate::app) fn clear_selection(self) {
         self.selected.set(None);
@@ -216,7 +217,7 @@ impl JobStore {
             pending_submission: RwSignal::new(None),
             definitions: RwSignal::new(Vec::new()),
             output_roots: RwSignal::new(Vec::new()),
-            new_kind: RwSignal::new(String::new()),
+            new_kind: RwSignal::new(None),
             selected: RwSignal::new(None),
             selected_generation: StoredValue::new(0),
             selected_target: StoredValue::new(None),
@@ -258,7 +259,7 @@ impl JobStore {
         self.jobs.set(Vec::new());
         self.definitions.set(Vec::new());
         self.output_roots.set(Vec::new());
-        self.new_kind.set(String::new());
+        self.new_kind.set(None);
         self.selected.set(None);
         self.selected_events.set(Vec::new());
         self.selected_stdout.set(String::new());

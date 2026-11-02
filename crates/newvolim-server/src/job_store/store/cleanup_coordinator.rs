@@ -229,9 +229,6 @@ impl JobStore {
             }
         }
         let awaiting_publication = resolved.separate_output.is_some();
-        let publication = resolved.separate_output.as_ref().map(|_| {
-            read_json(&self.root.join(id).join("publication.json"))
-        }).transpose()?;
         let mut next = job.summary.clone();
         if awaiting_publication {
             next.state = JobStateMachine::apply(next.state, JobEvent::PublicationStarted)
@@ -276,6 +273,12 @@ impl JobStore {
         job.summary = next.clone();
         let summary = next;
         drop(jobs);
+        let publication = if awaiting_publication {
+            let installed = read_json(&self.root.join(id).join("publication.json"))?;
+            Some(self.mark_publication_ready(id, installed)?)
+        } else {
+            None
+        };
         if let Some(publication) = publication {
             self.notify_publication(publication);
         }

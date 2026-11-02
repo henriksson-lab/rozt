@@ -720,17 +720,39 @@ impl BatchBackend for SlurmBackend {
         Ok(LaunchedJob {
             handle: BackendHandle::Slurm(handle),
             completion: Box::pin(async move {
+                let mut unavailable_attempts = 0_u32;
                 loop {
-                    if let Some(state) = completion_backend.scheduler_state(&completion_handle)? {
-                        let normalized = state.to_ascii_uppercase();
-                        return Ok(BackendExit {
-                            success: normalized == "SUCCEEDED"
-                                || normalized.starts_with("COMPLETED"),
-                            description: state,
-                        });
+                    match completion_backend.scheduler_state(&completion_handle) {
+                        Ok(Some(state)) => {
+                            let normalized = state.to_ascii_uppercase();
+                            return Ok(BackendExit {
+                                success: normalized == "SUCCEEDED"
+                                    || normalized.starts_with("COMPLETED"),
+                                description: state,
+                            });
+                        }
+                        Ok(None) => unavailable_attempts = 0,
+                        Err(error) => {
+                            unavailable_attempts = unavailable_attempts.saturating_add(1);
+                            // Scheduler control-plane availability is not terminal evidence about
+                            // the compute job.  Keep the durable handle and retry; in particular,
+                            // never let a transient `squeue`/`sacct` outage enter output cleanup.
+                            let line = format!(
+                                "SLURM status temporarily unavailable (attempt {unavailable_attempts}): {error}\n"
+                            );
+                            let _ = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(completion_handle.job_dir.join("stderr.log"))
+                                .and_then(|mut file| {
+                                    std::io::Write::write_all(&mut file, line.as_bytes())
+                                });
+                        }
                     }
+                    let base = completion_backend.config.poll_interval_ms.max(250);
+                    let multiplier = 1_u64 << unavailable_attempts.min(5);
                     tokio::time::sleep(std::time::Duration::from_millis(
-                        completion_backend.config.poll_interval_ms.max(250),
+                        base.saturating_mul(multiplier).min(30_000),
                     ))
                     .await;
                 }

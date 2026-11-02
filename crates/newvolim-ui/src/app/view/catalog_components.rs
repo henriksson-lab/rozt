@@ -446,7 +446,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                 match match target { Ok(target) => post_route(&target, &request).await, Err(error) => Err(error.into()) } {
                                     Ok(draft) if session.accepts_connection(connection, &origin) && launch_generation.get_value() == generation => {
                                         if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
-                                            session.job_store.select_form(kind.to_owned());
+                                            session.job_store.select_form(kind);
                                             session.job_store.clear_selection();
                                             open_jobs_launch_url(&draft.id.0);
                                             session.route.apply(crate::app::RouteCommand::PageOpened(WorkspacePage::Jobs));

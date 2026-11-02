@@ -2,10 +2,7 @@ use crate::{
     array::{read_local_asset, LocalAssetError, ZarrV3RawArray},
     ArrayInfo, DatasetMetadata, MetadataError,
 };
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-};
+use std::{fmt, path::Path};
 use url::Url;
 
 /// Largest accepted root metadata document. Metadata is untrusted input when a store is remote;
@@ -52,7 +49,7 @@ pub use s3_disabled::*;
 /// metadata-facing source vocabulary for a local root or an allow-listed HTTPS Zarr root.
 #[derive(Clone, Debug)]
 pub enum DatasetSource {
-    Local(PathBuf),
+    Local(LocalZarrStore),
     Https(RemoteZarrStore),
     S3(S3ZarrStore),
 }
@@ -89,7 +86,7 @@ impl DatasetSource {
     /// not interpret codecs or permit a caller to escape the opened store root.
     pub fn fetch_asset(&self, asset: &str) -> Result<Vec<u8>, DatasetAssetError> {
         match self {
-            Self::Local(root) => read_local_asset(root, asset, MAX_REMOTE_ASSET_BYTES)
+            Self::Local(store) => read_local_asset(store.root(), asset, MAX_REMOTE_ASSET_BYTES)
                 .map_err(DatasetAssetError::Local),
             Self::Https(store) => store.fetch_asset(asset).map_err(DatasetAssetError::Remote),
             Self::S3(store) => store.fetch_asset(asset).map_err(DatasetAssetError::S3),
@@ -443,11 +440,15 @@ impl SourceRegistry {
             .by_kind(request.kind())
             .map_err(SourceRegistryError::Provider)?;
         match (provider.open_adapter, request) {
-            (DatasetSourceOpenAdapter::Local, DatasetSourceOpenRequest::Local(root)) => self
-                .local
-                .authorize(root)
-                .map(DatasetSource::Local)
-                .map_err(SourceRegistryError::Local),
+            (DatasetSourceOpenAdapter::Local, DatasetSourceOpenRequest::Local(root)) => {
+                let root = self
+                    .local
+                    .authorize(root)
+                    .map_err(SourceRegistryError::Local)?;
+                LocalZarrStore::from_authorized_root(root, self.remote_asset_byte_limit)
+                    .map(DatasetSource::Local)
+                    .map_err(SourceRegistryError::LocalStore)
+            }
             (DatasetSourceOpenAdapter::Https, DatasetSourceOpenRequest::Https(root)) => {
                 RemoteZarrStore::new(self.remote.clone(), root, self.remote_asset_byte_limit)
                     .map(DatasetSource::Https)
@@ -513,6 +514,7 @@ pub enum SourceRegistryError {
     InvalidRemoteAssetByteLimit,
     Provider(SourceProviderRegistryError),
     Local(SourcePolicyError),
+    LocalStore(DatasetReadError),
     Remote(RemoteStoreError),
     S3(S3StoreError),
 }
@@ -525,6 +527,9 @@ impl fmt::Display for SourceRegistryError {
             }
             Self::Provider(error) => write!(formatter, "dataset source provider rejected: {error}"),
             Self::Local(error) => write!(formatter, "local dataset source rejected: {error}"),
+            Self::LocalStore(error) => {
+                write!(formatter, "local dataset store rejected: {error}")
+            }
             Self::Remote(error) => write!(formatter, "HTTPS dataset source rejected: {error}"),
             Self::S3(error) => write!(formatter, "S3 dataset source rejected: {error}"),
         }
@@ -535,6 +540,7 @@ impl std::error::Error for SourceRegistryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Local(error) => Some(error),
+            Self::LocalStore(error) => Some(error),
             Self::Remote(error) => Some(error),
             Self::S3(error) => Some(error),
             Self::Provider(error) => Some(error),

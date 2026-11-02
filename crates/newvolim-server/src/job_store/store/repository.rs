@@ -2,14 +2,13 @@ use super::{
     commit_projection_transition, decode_legacy_result, definition_descriptor, fs, now_ms,
     read_json, read_log_slice, remove_file_durable, validate_store_id, viewer_links,
     write_json_atomic, BatchAdmissionState, BatchCancellationIntent, CreateJobLaunchDraftRequest,
-    DatasetId, File, HashMap,
-    HashSet, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
-    JobBatchSummary, JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail,
-    JobEvent, JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState,
-    JobLogSlice, JobPhaseProgress, JobProgress, JobProgressTile, JobRunProgress, JobStateMachine,
-    JobStore, JobSummary, JobTileState, OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path,
-    PathBuf, PersistedJobBatch, PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid,
-    LAUNCH_DRAFT_LIFETIME_MS,
+    DatasetId, File, HashMap, HashSet, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
+    JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityResult, JobDefinitionId,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobId, JobLaunchDraft,
+    JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobPhaseProgress, JobProgress,
+    JobProgressTile, JobRunProgress, JobStateMachine, JobStore, JobSummary, JobTileState,
+    OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path, PathBuf, PersistedJobBatch,
+    PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid, LAUNCH_DRAFT_LIFETIME_MS,
 };
 use fs2::FileExt;
 use std::path::Component;
@@ -315,7 +314,9 @@ impl JobStore {
         let _durable_guard = self.durable_launch_state_lock()?;
         let mut stored = self.read_batch(id)?;
         if let Some(intent) = &mut stored.cancellation {
-            intent.remaining_job_ids.retain(|candidate| candidate != child_id);
+            intent
+                .remaining_job_ids
+                .retain(|candidate| candidate != child_id);
             if intent.remaining_job_ids.is_empty() {
                 stored.cancellation = None;
             }

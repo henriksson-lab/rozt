@@ -1,8 +1,9 @@
 use super::{
     blockflow_dtype, linear_chunk_index, native_chunk_scalar, native_chunk_words,
     portable_dtype_width, portable_native_bytes_xyz, portable_words_xyz, read_array_region, Arc,
-    ArrayPolicy, ChunkTransportBudget, LayerId, LayerRenderLimits, LoadedLocalChunk,
-    LocalArrayFetcher, LocalLayerChunkPlan, LocalSession, NativeChunkScalar, Region, SessionError,
+    ArrayPolicy, CachePublicationProof, ChunkTransportBudget, LayerId, LayerRenderLimits,
+    LoadedLocalChunk, LocalArrayFetcher, LocalLayerChunkPlan, LocalSession, NativeChunkScalar,
+    Region, SessionError,
 };
 
 impl LocalSession {
@@ -59,6 +60,50 @@ impl LocalSession {
             4_096,
         )?;
         let root = self.layer_dataset(layer_id)?.0.to_path_buf();
+        let cache_publication = self
+            .layer_datasets
+            .get(&layer_id)
+            .map(|dataset| dataset.cache_publication)
+            .ok_or_else(|| {
+                SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
+            })?;
+        if cache_publication != CachePublicationProof::PinnedPublication {
+            let chunks = coordinates
+                .iter()
+                .map(|coordinate| {
+                    let address = plan
+                        .chunks
+                        .iter()
+                        .find(|address| {
+                            address.channel == channel && address.spatial_chunk_xyz == *coordinate
+                        })
+                        .ok_or_else(|| {
+                            SessionError::LayerSource(format!(
+                                "chunk {coordinate:?} of channel {channel} was not planned"
+                            ))
+                        })?;
+                    let start = address
+                        .coordinates
+                        .iter()
+                        .zip(&source.chunk_shape)
+                        .map(|(coordinate, chunk)| coordinate.checked_mul(*chunk))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| {
+                            SessionError::LayerSource("chunk origin overflows u64".into())
+                        })?;
+                    let shape = address.logical_extent.clone();
+                    let bytes = read_array_region(&root, &source.array_path, &start, &shape)
+                        .map_err(|error| {
+                            SessionError::LayerSource(format!(
+                                "uncached chunk {}: {error}",
+                                address.asset_path
+                            ))
+                        })?;
+                    portable_native_bytes_xyz(&bytes, address, source, scalar).map(Arc::new)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok((scalar, chunks));
+        }
         // A path is not a content identity. Jobs may atomically replace an array in place while
         // retaining its shape, chunks and dtype; the registry's source revision is the explicit
         // invalidation boundary shared with browser caches. Include it here so neither an opened

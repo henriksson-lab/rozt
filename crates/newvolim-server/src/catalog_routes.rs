@@ -616,24 +616,28 @@ fn sync_catalog_directory(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("sync catalog directory {}: {error}", path.display()))
 }
 
-fn write_catalog_move_journal(path: &Path, journal: &CatalogMoveJournal) -> Result<(), String> {
-    let parent = path.parent().ok_or("catalog move journal has no parent")?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("create catalog move journal directory: {error}"))?;
-    let temporary = parent.join(format!(".{}.tmp", journal.id));
+fn catalog_move_journal_directory(
+    root: &Path,
+    create: bool,
+) -> Result<crate::filesystem_capability::RetainedDirectory, String> {
+    crate::filesystem_capability::RetainedDirectory::open(root)?
+        .descendant(Path::new(".rozt-catalog-moves"), create)
+}
+
+fn catalog_move_journal_name(path: &Path) -> Result<&std::ffi::OsStr, String> {
+    path.file_name()
+        .ok_or_else(|| "catalog move journal has no file name".into())
+}
+
+fn write_catalog_move_journal(
+    root: &Path,
+    path: &Path,
+    journal: &CatalogMoveJournal,
+) -> Result<(), String> {
+    let directory = catalog_move_journal_directory(root, true)?;
     let bytes = serde_json::to_vec(journal)
         .map_err(|error| format!("encode catalog move journal: {error}"))?;
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temporary)
-            .map_err(|error| format!("create catalog move journal: {error}"))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("persist catalog move journal: {error}"))?;
-    }
-    std::fs::rename(&temporary, path)
-        .map_err(|error| format!("commit catalog move journal: {error}"))?;
-    sync_catalog_directory(parent)
+    directory.write_child_atomic(catalog_move_journal_name(path)?, &bytes)
 }
 
 pub(super) fn prepare_catalog_move(
@@ -654,7 +658,7 @@ pub(super) fn prepare_catalog_move(
         phase: CatalogMovePhase::Prepared,
         pairs: encoded,
     };
-    write_catalog_move_journal(&journal_path, &journal)?;
+    write_catalog_move_journal(root, &journal_path, &journal)?;
     Ok((journal_path, journal))
 }
 
@@ -669,11 +673,9 @@ fn commit_catalog_move(
             .iter()
             .all(|(source, target)| source.exists() && !target.exists());
         if rollback_proven {
-            std::fs::remove_file(journal_path)
+            catalog_move_journal_directory(root, false)?
+                .remove_child_file(catalog_move_journal_name(journal_path)?)
                 .map_err(|remove| format!("{error}; remove rolled-back journal: {remove}"))?;
-            if let Some(parent) = journal_path.parent() {
-                sync_catalog_directory(parent)?;
-            }
         }
         return Err(if rollback_proven {
             error
@@ -696,14 +698,15 @@ fn commit_catalog_move(
         sync_catalog_directory(&parent)?;
     }
     journal.phase = CatalogMovePhase::DiskCommitted;
-    write_catalog_move_journal(journal_path, journal)
+    write_catalog_move_journal(root, journal_path, journal)
 }
 
 pub(super) fn recover_catalog_moves(root: &Path) -> Result<(), String> {
-    let directory = root.join(".rozt-catalog-moves");
-    let Ok(entries) = std::fs::read_dir(&directory) else {
+    let Ok(directory) = catalog_move_journal_directory(root, false) else {
         return Ok(());
     };
+    let entries = std::fs::read_dir(directory.anchored_path())
+        .map_err(|error| format!("read catalog move journal directory: {error}"))?;
     for entry in entries {
         let path = entry
             .map_err(|error| format!("read catalog move journal: {error}"))?
@@ -711,8 +714,7 @@ pub(super) fn recover_catalog_moves(root: &Path) -> Result<(), String> {
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("read catalog move journal {}: {error}", path.display()))?;
+        let bytes = directory.read_child(catalog_move_journal_name(&path)?)?;
         let mut journal: CatalogMoveJournal = serde_json::from_slice(&bytes)
             .map_err(|error| format!("decode catalog move journal {}: {error}", path.display()))?;
         if journal.phase != CatalogMovePhase::Prepared {
@@ -761,16 +763,17 @@ pub(super) fn recover_catalog_moves(root: &Path) -> Result<(), String> {
             }
         }
         journal.phase = CatalogMovePhase::DiskCommitted;
-        write_catalog_move_journal(&path, &journal)?;
+        write_catalog_move_journal(root, &path, &journal)?;
     }
     Ok(())
 }
 
 pub(super) fn retire_reconciled_catalog_moves(root: &Path) -> Result<(), String> {
-    let directory = root.join(".rozt-catalog-moves");
-    let Ok(entries) = std::fs::read_dir(&directory) else {
+    let Ok(directory) = catalog_move_journal_directory(root, false) else {
         return Ok(());
     };
+    let entries = std::fs::read_dir(directory.anchored_path())
+        .map_err(|error| format!("read reconciled catalog move journal directory: {error}"))?;
     for entry in entries {
         let path = entry
             .map_err(|error| format!("read reconciled catalog move journal: {error}"))?
@@ -778,36 +781,31 @@ pub(super) fn retire_reconciled_catalog_moves(root: &Path) -> Result<(), String>
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let journal: CatalogMoveJournal = serde_json::from_slice(
-            &std::fs::read(&path).map_err(|error| format!("read catalog move journal: {error}"))?,
-        )
-        .map_err(|error| format!("decode catalog move journal: {error}"))?;
+        let journal: CatalogMoveJournal =
+            serde_json::from_slice(&directory.read_child(catalog_move_journal_name(&path)?)?)
+                .map_err(|error| format!("decode catalog move journal: {error}"))?;
         if matches!(
             journal.phase,
             CatalogMovePhase::DiskCommitted | CatalogMovePhase::Reconciled
         ) {
-            finish_catalog_move_journal(&path)?;
+            finish_catalog_move_journal(root, &path)?;
         }
     }
     Ok(())
 }
 
-fn finish_catalog_move_journal(journal_path: &Path) -> Result<(), String> {
-    let bytes = std::fs::read(journal_path)
-        .map_err(|error| format!("read committed catalog move journal: {error}"))?;
+fn finish_catalog_move_journal(root: &Path, journal_path: &Path) -> Result<(), String> {
+    let directory = catalog_move_journal_directory(root, false)?;
+    let name = catalog_move_journal_name(journal_path)?;
+    let bytes = directory.read_child(name)?;
     let mut journal: CatalogMoveJournal = serde_json::from_slice(&bytes)
         .map_err(|error| format!("decode committed catalog move journal: {error}"))?;
     journal.phase = CatalogMovePhase::Reconciled;
-    write_catalog_move_journal(journal_path, &journal)?;
-    std::fs::remove_file(journal_path)
-        .map_err(|error| format!("remove reconciled catalog move journal: {error}"))?;
-    if let Some(parent) = journal_path.parent() {
-        sync_catalog_directory(parent)?;
-    }
-    Ok(())
+    write_catalog_move_journal(root, journal_path, &journal)?;
+    directory.remove_child_file(name)
 }
 
-fn spawn_catalog_move_reconciliation(state: AppState, journal_path: PathBuf) {
+fn spawn_catalog_move_reconciliation(state: AppState, root: PathBuf, journal_path: PathBuf) {
     tokio::spawn(async move {
         let mut attempts = 0_u32;
         loop {
@@ -817,7 +815,12 @@ fn spawn_catalog_move_reconciliation(state: AppState, journal_path: PathBuf) {
             {
                 Ok(_) => {
                     let path = journal_path.clone();
-                    match scoped_blocking(move || finish_catalog_move_journal(&path)).await {
+                    let retained_root = root.clone();
+                    match scoped_blocking(move || {
+                        finish_catalog_move_journal(&retained_root, &path)
+                    })
+                    .await
+                    {
                         Ok(Ok(())) => return,
                         Ok(Err(error)) => eprintln!(
                             "catalog move reconciled but journal retirement failed: {error}"
@@ -990,7 +993,7 @@ async fn move_catalog_datasets_transaction(
         .rescan_now(true, false, CatalogScanMode::Publication)
         .await
     {
-        spawn_catalog_move_reconciliation(state.clone(), journal_path.clone());
+        spawn_catalog_move_reconciliation(state.clone(), root.clone(), journal_path.clone());
         return Err(CanonicalApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
@@ -999,7 +1002,7 @@ async fn move_catalog_datasets_transaction(
             ),
         ));
     }
-    scoped_blocking(move || finish_catalog_move_journal(&journal_path))
+    scoped_blocking(move || finish_catalog_move_journal(&root, &journal_path))
         .await
         .map_err(|message| {
             CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message.to_string())
@@ -1338,6 +1341,10 @@ pub(super) async fn rescan_datasets(
     Ok((StatusCode::ACCEPTED, Json(state.catalog_scan.status())))
 }
 
+pub(super) fn catalog_candidate_is_installable(partial_errors: &[String]) -> bool {
+    partial_errors.is_empty()
+}
+
 pub(super) async fn rescan_datasets_impl(
     scan_state: AppState,
     invalidate_features: bool,
@@ -1361,6 +1368,35 @@ pub(super) async fn rescan_datasets_impl(
             build_incremental_registry(config, full_audit).map_err(|error| {
                 CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             })?;
+        // A candidate assembled without one of its configured sources is not a catalog
+        // generation.  Installing it would turn a transient mount/network failure into durable
+        // dataset deletion.  Retain the complete live/persisted generation and expose the partial
+        // observation only through scan status; a later successful scan advances atomically.
+        if !catalog_candidate_is_installable(&partial_errors) {
+            let now = unix_now_ms();
+            let retained = scan_state.catalog_snapshot()?;
+            let mut partial = scan_state.catalog_scan.status();
+            partial.running = false;
+            partial.mode = mode;
+            partial.phase = "partial".into();
+            partial.completed_at_ms = Some(now);
+            partial.elapsed_ms = partial
+                .started_at_ms
+                .map(|started| now.saturating_sub(started));
+            partial.datasets = retained.datasets.len();
+            partial.authoritative = false;
+            partial.error = Some(format!(
+                "partial catalog scan retained the previous generation; unavailable sources: {}",
+                partial_errors.join("; ")
+            ));
+            *scan_state.catalog_scan.status.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "catalog scan lock failed".into(),
+                )
+            })? = partial.clone();
+            return Ok(partial);
+        }
         let collections = config
             .collections
             .generation_from_manifests(&manifests)
@@ -1465,12 +1501,7 @@ pub(super) async fn rescan_datasets_impl(
         completed.datasets = dataset_count;
         completed.metadata_reused = metadata_reused;
         completed.metadata_loaded = metadata_loaded;
-        completed.error = (!partial_errors.is_empty()).then(|| {
-            format!(
-                "partial catalog scan; unavailable sources: {}",
-                partial_errors.join("; ")
-            )
-        });
+        completed.error = None;
         match mode {
             CatalogScanMode::FullAudit => {
                 completed.authoritative = true;
