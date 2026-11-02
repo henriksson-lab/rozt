@@ -1,6 +1,6 @@
 use crate::contracts::{PhysicalExtent, RayDistance};
 use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId, PhysicalVec3};
-use std::{fmt, sync::Arc};
+use std::{fmt, ops::Range, sync::Arc};
 
 /// Backend-neutral geometric packet for annotation compositing. Positions remain in physical
 /// `[x, y, z]` coordinates; a Vulkan or wgpu backend is responsible for camera-facing expansion
@@ -41,8 +41,8 @@ pub struct AnnotationOverlay {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnnotationPrimitiveSpan {
     pub annotation_id: AnnotationId,
-    pub start: u32,
-    pub end: u32,
+    pub start: usize,
+    pub end: usize,
     pub opacity: f32,
     pub draw_through_volume: bool,
 }
@@ -67,7 +67,94 @@ impl AnnotationPrimitiveBatch {
     }
 
     pub fn primitives_for(&self, span: AnnotationPrimitiveSpan) -> &[OverlayPrimitive] {
-        &self.primitives[span.start as usize..span.end as usize]
+        &self.primitives[span.start..span.end]
+    }
+}
+
+/// Allocation-owning construction boundary for immutable renderer batches.
+///
+/// Semantic adapters append complete source spans here at revision-binding time. Frame paths only
+/// borrow the finished batch; they never rebuild source objects or allocate per primitive.
+#[derive(Debug, Default)]
+pub struct AnnotationPrimitiveBatchBuilder {
+    primitives: Vec<OverlayPrimitive>,
+    spans: Vec<AnnotationPrimitiveSpan>,
+}
+
+impl AnnotationPrimitiveBatchBuilder {
+    pub fn with_source_capacity(sources: usize) -> Self {
+        Self {
+            primitives: Vec::new(),
+            spans: Vec::with_capacity(sources),
+        }
+    }
+
+    pub fn append_annotation(&mut self, annotation: &Annotation, style: OverlayStyle) {
+        let color = annotation
+            .color_override_srgb
+            .unwrap_or(annotation.color_srgb);
+        self.append_source(
+            annotation.id,
+            std::iter::once(&annotation.geometry),
+            color,
+            annotation.opacity,
+            annotation.label.starts_with("\0rozt-object:"),
+            annotation.visible,
+            style,
+        );
+    }
+
+    /// Append any number of geometries as one source/picking span.
+    ///
+    /// This is the semantic projection sink used by graph annotations: many edges and nodes keep
+    /// one source identity without allocating one scene annotation and one vector per segment.
+    pub fn append_source<'a>(
+        &mut self,
+        annotation_id: AnnotationId,
+        geometries: impl IntoIterator<Item = &'a AnnotationGeometry>,
+        color_srgb: [u8; 3],
+        opacity: f32,
+        draw_through_volume: bool,
+        visible: bool,
+        style: OverlayStyle,
+    ) {
+        if !visible || opacity <= 0.0 {
+            return;
+        }
+        let start = self.primitives.len();
+        for geometry in geometries {
+            append_geometry_primitives(geometry, style, color_srgb, &mut self.primitives);
+        }
+        let end = self.primitives.len();
+        if end != start {
+            self.spans.push(AnnotationPrimitiveSpan {
+                annotation_id,
+                start,
+                end,
+                opacity,
+                draw_through_volume,
+            });
+        }
+    }
+
+    /// Merge a previously cached revision projection. Primitive values are copied only while a
+    /// new revision is bound; the resulting batch remains immutable and shared for every frame.
+    pub fn append_batch(&mut self, batch: &AnnotationPrimitiveBatch) {
+        let offset = self.primitives.len();
+        self.primitives.extend_from_slice(batch.primitives());
+        self.spans
+            .extend(batch.spans().iter().map(|span| AnnotationPrimitiveSpan {
+                start: span.start + offset,
+                end: span.end + offset,
+                ..*span
+            }));
+    }
+
+    pub fn finish(self) -> AnnotationPrimitiveBatch {
+        AnnotationPrimitiveBatch {
+            primitives: self.primitives.into(),
+            spans: self.spans.into(),
+        }
     }
 }
 
@@ -76,32 +163,11 @@ pub fn annotation_primitive_batch(
     annotations: &[Annotation],
     style: OverlayStyle,
 ) -> AnnotationPrimitiveBatch {
-    let mut primitives = Vec::new();
-    let mut spans = Vec::with_capacity(annotations.len());
+    let mut builder = AnnotationPrimitiveBatchBuilder::with_source_capacity(annotations.len());
     for annotation in annotations {
-        let start = primitives.len();
-        append_annotation_primitives(annotation, style, &mut primitives);
-        let end = primitives.len();
-        if end == start {
-            continue;
-        }
-        let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
-            // The renderer protocols use u32 primitive counts. A batch beyond that cannot be
-            // represented by any backend and is therefore rejected as an empty derived batch.
-            return AnnotationPrimitiveBatch::default();
-        };
-        spans.push(AnnotationPrimitiveSpan {
-            annotation_id: annotation.id,
-            start,
-            end,
-            opacity: annotation.opacity,
-            draw_through_volume: annotation.label.starts_with("\0rozt-object:"),
-        });
+        builder.append_annotation(annotation, style);
     }
-    AnnotationPrimitiveBatch {
-        primitives: primitives.into(),
-        spans: spans.into(),
-    }
+    builder.finish()
 }
 
 pub(crate) mod packet;
@@ -142,23 +208,34 @@ pub fn project_annotation_overlays<P: AnnotationProjector>(
     Ok(output)
 }
 
-/// Project one source span from an immutable annotation batch without reconstructing an
-/// `AnnotationOverlay` or allocating a per-source primitive vector.
-pub fn project_annotation_primitive_span<P: AnnotationProjector>(
+/// Project one source span directly into a renderer-owned packet buffer.
+///
+/// This is the frame-path API. It performs no allocation when `output` has sufficient capacity,
+/// returns the exact appended range for source-specific styling, and rolls the append back if
+/// projection fails. Keeping allocation ownership with the renderer lets it retain and reuse one
+/// scratch buffer across frames instead of allocating once per annotation.
+pub fn project_annotation_primitive_span_into<P: AnnotationProjector>(
     batch: &AnnotationPrimitiveBatch,
     span: AnnotationPrimitiveSpan,
     target: PhysicalExtent,
     projector: &P,
-) -> Result<Vec<PortableAnnotationPrimitive>, AnnotationProjectionError> {
-    let mut output = Vec::with_capacity((span.end - span.start) as usize);
-    project_overlay_primitive_slice(
+    output: &mut Vec<PortableAnnotationPrimitive>,
+) -> Result<Range<usize>, AnnotationProjectionError> {
+    let start = output.len();
+    let result = project_overlay_primitive_slice(
         span.annotation_id,
         batch.primitives_for(span),
         target,
         projector,
-        &mut output,
-    )?;
-    Ok(output)
+        output,
+    );
+    match result {
+        Ok(()) => Ok(start..output.len()),
+        Err(error) => {
+            output.truncate(start);
+            Err(error)
+        }
+    }
 }
 
 fn project_overlay_primitive_slice<P: AnnotationProjector>(
@@ -473,58 +550,67 @@ fn append_annotation_primitives(
         .color_override_srgb
         .unwrap_or(annotation.color_srgb);
     if annotation.visible && annotation.opacity > 0.0 {
-        match &annotation.geometry {
-            AnnotationGeometry::Point(center) => primitives.push(OverlayPrimitive::Point {
-                center: *center,
-                radius: style.point_radius,
-                color_srgb: color,
-            }),
-            AnnotationGeometry::Polyline(points) => {
-                append_segments(primitives, points, false, style.line_radius, color)
+        append_geometry_primitives(&annotation.geometry, style, color, primitives);
+    }
+}
+
+fn append_geometry_primitives(
+    geometry: &AnnotationGeometry,
+    style: OverlayStyle,
+    color: [u8; 3],
+    primitives: &mut Vec<OverlayPrimitive>,
+) {
+    match geometry {
+        AnnotationGeometry::Point(center) => primitives.push(OverlayPrimitive::Point {
+            center: *center,
+            radius: style.point_radius,
+            color_srgb: color,
+        }),
+        AnnotationGeometry::Polyline(points) => {
+            append_segments(primitives, points, false, style.line_radius, color)
+        }
+        AnnotationGeometry::Polygon(points) => {
+            append_filled_outline(primitives, points, style.line_radius, color);
+        }
+        AnnotationGeometry::TriangleMesh {
+            vertices,
+            triangles,
+            wireframe,
+        } => {
+            // Public scene values can be constructed directly; malformed geometry must not panic in rendering.
+            if geometry.validate().is_err() {
+                return;
             }
-            AnnotationGeometry::Polygon(points) => {
-                append_filled_outline(primitives, points, style.line_radius, color);
-            }
-            AnnotationGeometry::TriangleMesh {
-                vertices,
-                triangles,
-                wireframe,
-            } => {
-                // Public scene values can be constructed directly; malformed geometry must not panic in rendering.
-                if annotation.geometry.validate().is_err() {
-                    return;
-                }
-                // No triangulation inference: topology is supplied by the mapped section.
-                let mut edges = std::collections::BTreeSet::new();
-                for face in triangles {
-                    if *wireframe {
-                        for [a, b] in [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]] {
-                            edges.insert((a.min(b), a.max(b)));
-                        }
-                    } else {
-                        primitives.push(OverlayPrimitive::Triangle {
-                            vertices: face.map(|i| vertices[i as usize]),
-                            color_srgb: color,
-                        });
+            // No triangulation inference: topology is supplied by the mapped section.
+            let mut edges = std::collections::BTreeSet::new();
+            for face in triangles {
+                if *wireframe {
+                    for [a, b] in [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]] {
+                        edges.insert((a.min(b), a.max(b)));
                     }
-                }
-                for (a, b) in edges {
-                    primitives.push(OverlayPrimitive::Segment {
-                        start: vertices[a as usize],
-                        end: vertices[b as usize],
-                        radius: style.line_radius,
+                } else {
+                    primitives.push(OverlayPrimitive::Triangle {
+                        vertices: face.map(|i| vertices[i as usize]),
                         color_srgb: color,
                     });
                 }
             }
-            AnnotationGeometry::Rectangle { center, half_axes } => {
-                let points = rectangle_points(*center, *half_axes);
-                append_filled_outline(primitives, &points, style.line_radius, color);
+            for (a, b) in edges {
+                primitives.push(OverlayPrimitive::Segment {
+                    start: vertices[a as usize],
+                    end: vertices[b as usize],
+                    radius: style.line_radius,
+                    color_srgb: color,
+                });
             }
-            AnnotationGeometry::Ellipse { center, radii } => {
-                let points = ellipse_points(*center, *radii, 32);
-                append_filled_outline(primitives, &points, style.line_radius, color);
-            }
+        }
+        AnnotationGeometry::Rectangle { center, half_axes } => {
+            let points = rectangle_points(*center, *half_axes);
+            append_filled_outline(primitives, &points, style.line_radius, color);
+        }
+        AnnotationGeometry::Ellipse { center, radii } => {
+            let points = ellipse_points(*center, *radii, 32);
+            append_filled_outline(primitives, &points, style.line_radius, color);
         }
     }
 }
@@ -746,6 +832,26 @@ fn append_segments(
 mod batch_tests {
     use super::*;
 
+    struct TestProjector {
+        reject_positive_x: bool,
+    }
+
+    impl AnnotationProjector for TestProjector {
+        fn project(&self, position: PhysicalVec3) -> Option<ProjectedAnnotationVertex> {
+            if self.reject_positive_x && position[0] > 0.0 {
+                return None;
+            }
+            Some(ProjectedAnnotationVertex {
+                pixel: [position[0] as f32, position[1] as f32],
+                ray_distance: position[2] as f32,
+            })
+        }
+
+        fn project_radius(&self, _position: PhysicalVec3, radius: f32) -> Option<f32> {
+            Some(radius)
+        }
+    }
+
     #[test]
     fn immutable_batch_flattens_sources_and_preserves_source_spans() {
         let annotations = [
@@ -776,6 +882,58 @@ mod batch_tests {
             batch.primitives_for(batch.spans()[0]),
             annotation_overlay(&annotations[0], style).primitives
         );
+    }
+
+    #[test]
+    fn span_projection_appends_transactionally_into_renderer_owned_storage() {
+        let annotation = Annotation::new(
+            AnnotationId(4),
+            "network-a",
+            AnnotationGeometry::Polyline(vec![[0., 0., 1.], [1., 0., 1.], [2., 1., 1.]]),
+            [1, 2, 3],
+        )
+        .unwrap();
+        let batch = annotation_primitive_batch(&[annotation], OverlayStyle::new(1.5, 0.5).unwrap());
+        let extent = PhysicalExtent::new(32, 32).unwrap();
+        let sentinel = PortableAnnotationPrimitive {
+            kind: PortableAnnotationPrimitiveKind::Point,
+            annotation_id: 99,
+            color_srgb: [9, 9, 9],
+            radius: 1.0,
+            vertices: [ProjectedAnnotationVertex {
+                pixel: [0.0, 0.0],
+                ray_distance: 0.0,
+            }; 3],
+        };
+        let mut output = vec![sentinel];
+
+        let failure = project_annotation_primitive_span_into(
+            &batch,
+            batch.spans()[0],
+            extent,
+            &TestProjector {
+                reject_positive_x: true,
+            },
+            &mut output,
+        );
+        assert!(matches!(
+            failure,
+            Err(AnnotationProjectionError::ProjectionUnavailable(_))
+        ));
+        assert_eq!(output, [sentinel]);
+
+        let appended = project_annotation_primitive_span_into(
+            &batch,
+            batch.spans()[0],
+            extent,
+            &TestProjector {
+                reject_positive_x: false,
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(appended, 1..3);
+        assert_eq!(output[0], sentinel);
     }
 }
 

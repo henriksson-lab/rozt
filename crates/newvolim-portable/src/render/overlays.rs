@@ -7,7 +7,8 @@ use super::projector::FittedAnnotationProjector;
 use super::rays::fitted_session_basis;
 use crate::session::LocalSession;
 use newvolim_render::{
-    annotation_overlay, pick_annotation_overlays, project_annotation_primitive_span, PhysicalExtent,
+    annotation_overlay, pick_annotation_overlays, project_annotation_primitive_span_into,
+    PhysicalExtent,
 };
 use newvolim_scene::Annotation;
 use palace_frame::{camera_ray_for_local_zarr, CameraControls, FrameSize};
@@ -249,14 +250,16 @@ fn project_session_annotation_records_impl(
         if !include_graphs && session.graph_volume_mode(span.annotation_id).is_some() {
             continue;
         }
-        match project_annotation_primitive_span(batch, *span, extent, &projector) {
-            Ok(mut projected) => {
+        match project_annotation_primitive_span_into(batch, *span, extent, &projector, &mut records)
+        {
+            Ok(projected_range) => {
+                let projected = &mut records[projected_range.clone()];
                 // Annotation strokes are navigation glyphs. A source calibrated in micrometres
                 // otherwise reduces the default 0.25-world-unit line to a few hundredths of
                 // a pixel, making a continuous graph appear as disconnected raster dots.
                 // This screen-space readability floor does not change source coordinates or
                 // any stored vessel/neuron radius.
-                for primitive in &mut projected {
+                for primitive in projected.iter_mut() {
                     match primitive.kind {
                         newvolim_render::PortableAnnotationPrimitiveKind::Segment => {
                             primitive.radius = primitive.radius.max(1.0)
@@ -268,7 +271,7 @@ fn project_session_annotation_records_impl(
                     }
                 }
                 if session.is_landmark_annotation(span.annotation_id) {
-                    for primitive in &mut projected {
+                    for primitive in projected.iter_mut() {
                         if primitive.kind == newvolim_render::PortableAnnotationPrimitiveKind::Point
                         {
                             primitive.radius = primitive.radius.max(LANDMARK_MIN_SCREEN_RADIUS);
@@ -278,16 +281,14 @@ fn project_session_annotation_records_impl(
                 if session.graph_volume_mode(span.annotation_id) == Some(true)
                     || span.draw_through_volume
                 {
-                    for primitive in &mut projected {
+                    for primitive in projected.iter_mut() {
                         for vertex in &mut primitive.vertices {
                             vertex.ray_distance = 0.0;
                         }
                     }
                 }
                 if graph_ribbons && session.graph_volume_mode(span.annotation_id) == Some(false) {
-                    records.extend(embedded_graph_ribbons(&projected));
-                } else {
-                    records.append(&mut projected);
+                    replace_tail_with_embedded_graph_ribbons(&mut records, projected_range);
                 }
             }
             // When a close camera crosses an annotation plane, a vertex can lie behind the
@@ -302,55 +303,78 @@ fn project_session_annotation_records_impl(
     Ok(records)
 }
 
+/// Replace a just-appended projection range with camera-facing ribbon triangles in the same
+/// renderer-owned buffer. The source range must be the tail, which lets the frame path avoid a
+/// temporary vector per graph annotation.
+fn replace_tail_with_embedded_graph_ribbons(
+    records: &mut Vec<newvolim_render::PortableAnnotationPrimitive>,
+    range: std::ops::Range<usize>,
+) {
+    debug_assert_eq!(range.end, records.len());
+    records.reserve(range.len());
+    for index in range {
+        let [first, second] = embedded_graph_ribbon_pair(records[index]);
+        records[index] = first;
+        records.push(second);
+    }
+}
+
+fn embedded_graph_ribbon_pair(
+    record: newvolim_render::PortableAnnotationPrimitive,
+) -> [newvolim_render::PortableAnnotationPrimitive; 2] {
+    use newvolim_render::{PortableAnnotationPrimitiveKind as Kind, ProjectedAnnotationVertex};
+    let a = record.vertices[0];
+    let b = if record.kind == Kind::Point {
+        a
+    } else {
+        record.vertices[1]
+    };
+    let dx = b.pixel[0] - a.pixel[0];
+    let dy = b.pixel[1] - a.pixel[1];
+    let length = dx.hypot(dy);
+    let radius = record.radius.max(1.0);
+    let offset = if length > 0.0001 {
+        [-dy / length * radius, dx / length * radius]
+    } else {
+        [radius, 0.0]
+    };
+    let shift = |v: ProjectedAnnotationVertex, x: f32, y: f32| ProjectedAnnotationVertex {
+        pixel: [v.pixel[0] + x, v.pixel[1] + y],
+        ray_distance: v.ray_distance,
+    };
+    let corners = if length > 0.0001 {
+        [
+            shift(a, offset[0], offset[1]),
+            shift(a, -offset[0], -offset[1]),
+            shift(b, -offset[0], -offset[1]),
+            shift(b, offset[0], offset[1]),
+        ]
+    } else {
+        [
+            shift(a, -radius, -radius),
+            shift(a, radius, -radius),
+            shift(a, radius, radius),
+            shift(a, -radius, radius),
+        ]
+    };
+    [[0, 1, 2], [0, 2, 3]].map(|indices| {
+        let mut triangle = record;
+        triangle.kind = Kind::Triangle;
+        triangle.annotation_id |= 1_u32 << 31;
+        triangle.vertices = indices.map(|i| corners[i]);
+        triangle
+    })
+}
+
 /// Camera-facing display ribbons at true graph depth, admitted as volume surface events.
 /// Width is a screen-space style, not an estimate of vessel caliber.
+#[cfg(test)]
 pub(crate) fn embedded_graph_ribbons(
     records: &[newvolim_render::PortableAnnotationPrimitive],
 ) -> Vec<newvolim_render::PortableAnnotationPrimitive> {
-    use newvolim_render::{PortableAnnotationPrimitiveKind as Kind, ProjectedAnnotationVertex};
     let mut output = Vec::with_capacity(records.len() * 2);
     for record in records {
-        let a = record.vertices[0];
-        let b = if record.kind == Kind::Point {
-            a
-        } else {
-            record.vertices[1]
-        };
-        let dx = b.pixel[0] - a.pixel[0];
-        let dy = b.pixel[1] - a.pixel[1];
-        let length = dx.hypot(dy);
-        let radius = record.radius.max(1.0);
-        let offset = if length > 0.0001 {
-            [-dy / length * radius, dx / length * radius]
-        } else {
-            [radius, 0.0]
-        };
-        let shift = |v: ProjectedAnnotationVertex, x: f32, y: f32| ProjectedAnnotationVertex {
-            pixel: [v.pixel[0] + x, v.pixel[1] + y],
-            ray_distance: v.ray_distance,
-        };
-        let corners = if length > 0.0001 {
-            [
-                shift(a, offset[0], offset[1]),
-                shift(a, -offset[0], -offset[1]),
-                shift(b, -offset[0], -offset[1]),
-                shift(b, offset[0], offset[1]),
-            ]
-        } else {
-            [
-                shift(a, -radius, -radius),
-                shift(a, radius, -radius),
-                shift(a, radius, radius),
-                shift(a, -radius, radius),
-            ]
-        };
-        for indices in [[0, 1, 2], [0, 2, 3]] {
-            let mut triangle = *record;
-            triangle.kind = Kind::Triangle;
-            triangle.annotation_id |= 1_u32 << 31;
-            triangle.vertices = indices.map(|i| corners[i]);
-            output.push(triangle);
-        }
+        output.extend(embedded_graph_ribbon_pair(*record));
     }
     output
 }
@@ -427,7 +451,6 @@ pub fn annotation_placements(session: &LocalSession) -> Vec<AnnotationPlacement>
 #[cfg(test)]
 mod embedded_graph_tests {
     use super::embedded_graph_ribbons;
-    use super::*;
     use newvolim_render::{
         PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind as Kind,
         ProjectedAnnotationVertex as Vertex,
