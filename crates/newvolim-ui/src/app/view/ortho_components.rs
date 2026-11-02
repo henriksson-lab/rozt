@@ -1,13 +1,11 @@
 //! Orthogonal pane views and input plumbing.
 use crate::api::{
-    plane_tile_level, AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke,
-    SamPointPrompt,
+    AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke, SamPointPrompt,
 };
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::{annotation_geometry, annotation_svg_path};
 use crate::app::features::annotations::instance_annotations;
 use crate::app::features::annotations::instance_annotations::PeerAnnotations;
-use crate::app::features::annotations::instance_overlays::InstanceOverlayPlane;
 #[cfg(feature = "ui-ribbon-vessel")]
 use crate::app::features::annotations::vessel_tracing;
 use crate::app::features::labels::proofread;
@@ -17,13 +15,15 @@ use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::segmentation_store::SamAreaContextMenu;
-use crate::app::view::browser_geometry::physical_size;
+use crate::app::view::ortho_gesture::{ClickPanGesture, OrthoGestureController};
+use crate::app::view::ortho_projection::OrthoPaneProjection;
+use crate::app::view::ortho_tile_surface::OrthoTileSurface;
 use crate::app::view::overlay_components::{
     apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,
 };
 use crate::app::view::raw_plane_components::{
     annotation_z_fade, closest_annotation_edge, implicitly_inspects_lineage,
-    is_rectangle_annotation, move_annotation_drag, selected_handle, RawPlaneCanvas,
+    is_rectangle_annotation, move_annotation_drag, selected_handle,
 };
 use crate::app::view::raw_plane_components::{AnnotationDrag, AnnotationHandle};
 use crate::app::view::workspace_components::profile_length_label;
@@ -39,16 +39,6 @@ use newvolim_scene::qupath;
 use newvolim_scene::qupath::{Annotation, Geometry, Plane as AnnotationPlane};
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
-
-#[derive(Clone, Copy)]
-struct ClickPanGesture {
-    tool: AnnotationTool,
-    at: [f64; 2],
-    client: [i32; 2],
-    additive: bool,
-    annotation: Option<u64>,
-    annotation_layer: Option<u64>,
-}
 
 #[cfg(feature = "ui-ribbon-vessel")]
 fn vessel_trace_preview(plane: Plane, scale: f64) -> AnyView {
@@ -90,13 +80,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     let render_cut_deadline_ms = StoredValue::new(0.0_f64);
     // The pane size and independent pixels-per-voxel scales at zoom 1. Using the NGFF spacing
     // here keeps anisotropic side views physically registered instead of treating Z as square.
-    let viewport = move || -> Option<PlaneViewport> {
+    let projection = move || -> Option<OrthoPaneProjection> {
         let _ = session.layout_tick.get();
         let pane = node_ref.get()?;
         let rect = pane.get_bounding_client_rect();
         let shape = session.resources.workspace().voxel_shape.get()?;
         let spacing = session.resources.workspace().voxel_spacing.get();
-        PlaneViewport::new(
+        let viewport = PlaneViewport::new(
             plane,
             render_cut.get(),
             [rect.width(), rect.height()],
@@ -104,11 +94,16 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             spacing,
             session.resources.workspace().focus.get(),
             *session.resources.workspace().zoom_2d.get().get(plane),
-        )
+        )?;
+        Some(OrthoPaneProjection::new(
+            viewport,
+            [rect.left(), rect.top()],
+        ))
     };
+    let viewport = move || projection().map(|projection| projection.viewport);
     let placement = move || -> Option<(f64, f64, f64, f64)> {
-        viewport()
-            .map(PlaneViewport::content_bounds)
+        projection()
+            .map(|projection| projection.overlay_inputs().content_bounds)
             .map(|v| (v[0], v[1], v[2], v[3]))
     };
     let scale_bar = move || {
@@ -193,11 +188,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         {
             return;
         }
-        let Some(viewport) = viewport() else {
+        let Some(projection) = projection() else {
             return;
         };
-        let (h_axis, v_axis, cut_axis) = plane.axes();
-        let cut = session.resources.workspace().crosshair.get()[cut_axis] as f64;
         let layers = session
             .resources
             .measurements()
@@ -210,16 +203,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             .filter(|v| v.visible && object_supports_cut(v.summary.has_z, plane))
             .map(|v| v.slab)
             .fold(0.0, f64::max);
-        let mut bounds = [0.0; 6];
-        let visible = viewport.visible_bounds();
-        bounds[2 * h_axis] = visible[0];
-        bounds[2 * h_axis + 1] = visible[2];
-        bounds[2 * v_axis] = visible[1];
-        bounds[2 * v_axis + 1] = visible[3];
-        // Positions are voxel indices, as in the XY pane: a zero slab still keeps the slice.
-        bounds[2 * cut_axis] = cut - slab.max(0.5);
-        bounds[2 * cut_axis + 1] = cut + slab.max(0.5);
-        session.load_plane_objects(plane, bounds);
+        session.load_plane_objects(plane, projection.object_query_bounds(slab));
     });
     Effect::new(move |_| {
         let _ = session.layout_tick.get();
@@ -353,32 +337,23 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             canvas.set_height(1);
         }
     });
-    let last = StoredValue::new(None::<(i32, i32)>);
-    // Only a primary-button pointer-down may complete a drawing gesture. In particular, a right
-    // click or a browser-generated pointer-cancel must never finish a stale SAM-area draft.
-    let active_pointer = StoredValue::new(None::<i32>);
-    let pan_drag = StoredValue::new(false);
-    let click_pan = StoredValue::new(None::<ClickPanGesture>);
-    let annotation_drag = StoredValue::new(None::<AnnotationDrag>);
-    let sam_brush_cursor = RwSignal::new(None::<[f64; 2]>);
-    let sam_pick_mode = StoredValue::new(None::<SamMaskMode>);
-    let proof_paint_cursor = RwSignal::new(None::<[f64; 2]>);
+    // One typed transition owner prevents pointer-cancel, pointer-up and click-to-pan state from
+    // diverging. Browser events decide intent; the controller owns gesture lifetime.
+    let gestures = OrthoGestureController::new();
+    let sam_brush_cursor = gestures.sam_brush_cursor;
+    let proof_paint_cursor = gestures.proof_paint_cursor;
     let world_at = move |ev: &web_sys::PointerEvent| -> Option<([f64; 2], PlaneViewport)> {
-        let viewport = viewport()?;
-        let pane = node_ref.get_untracked()?;
-        let rect = pane.get_bounding_client_rect();
-        let local = [
-            ev.client_x() as f64 - rect.left(),
-            ev.client_y() as f64 - rect.top(),
-        ];
-        Some((viewport.screen_to_voxel(local), viewport))
+        let projection = projection()?;
+        Some((
+            projection.client_to_voxel([ev.client_x() as f64, ev.client_y() as f64]),
+            projection.viewport,
+        ))
     };
     let on_down = move |ev: web_sys::PointerEvent| {
         if ev.button() != 0 {
             return;
         }
         ev.prevent_default();
-        active_pointer.set_value(Some(ev.pointer_id()));
         let tool = session.resources.annotations().tool.get_untracked();
         if tool.is_sam() && !session.selected_sam_model_supports(plane) {
             session.fail(format!(
@@ -387,6 +362,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             ));
             return;
         }
+        gestures.begin_pointer(ev.pointer_id());
         if implicitly_inspects_lineage(
             session
                 .resources
@@ -410,16 +386,15 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             {
                 let _ = target.set_pointer_capture(ev.pointer_id());
             }
-            pan_drag.set_value(false);
-            click_pan.set_value(Some(ClickPanGesture {
+            gestures.set_panning(false);
+            gestures.begin_click(ClickPanGesture {
                 tool: AnnotationTool::Select,
                 at,
                 client: [ev.client_x(), ev.client_y()],
                 additive: ev.shift_key(),
                 annotation: None,
                 annotation_layer: None,
-            }));
-            last.set_value(Some((ev.client_x(), ev.client_y())));
+            });
             return;
         }
         let panning = tool == AnnotationTool::Pan
@@ -428,7 +403,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .annotations()
                 .temporary_pan
                 .get_untracked();
-        pan_drag.set_value(panning);
+        gestures.set_panning(panning);
         if !panning {
             session.resources.annotations().select_draft_plane(plane);
             let Some((at, input_viewport)) = world_at(&ev) else {
@@ -527,7 +502,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         .dispatch(AnnotationCommand::ClearDraft);
                     return;
                 };
-                sam_pick_mode.set_value(Some(if inside {
+                gestures.set_sam_pick_mode(Some(if inside {
                     SamMaskMode::Add
                 } else {
                     SamMaskMode::Subtract
@@ -541,15 +516,14 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     | AnnotationTool::LandmarkPlace
                     | AnnotationTool::LandmarkRelocate
             ) {
-                click_pan.set_value(Some(ClickPanGesture {
+                gestures.begin_click(ClickPanGesture {
                     tool,
                     at,
                     client: [ev.client_x(), ev.client_y()],
                     additive: ev.shift_key(),
                     annotation: None,
                     annotation_layer: None,
-                }));
-                last.set_value(Some((ev.client_x(), ev.client_y())));
+                });
                 return;
             }
             match tool {
@@ -600,15 +574,14 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         .min_by(|(_, left), (_, right)| {
                             left.geometry.area().total_cmp(&right.geometry.area())
                         });
-                    click_pan.set_value(Some(ClickPanGesture {
+                    gestures.begin_click(ClickPanGesture {
                         tool,
                         at,
                         client: [ev.client_x(), ev.client_y()],
                         additive: false,
                         annotation: chosen.as_ref().map(|(_, item)| item.id),
                         annotation_layer: chosen.map(|(layer, _)| layer),
-                    }));
-                    last.set_value(Some((ev.client_x(), ev.client_y())));
+                    });
                 }
                 AnnotationTool::Select => {
                     let cut_axis = plane.axes().2;
@@ -642,15 +615,14 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .cloned()
                         });
                     if chosen.as_ref().is_none_or(|item| item.locked) {
-                        click_pan.set_value(Some(ClickPanGesture {
+                        gestures.begin_click(ClickPanGesture {
                             tool,
                             at,
                             client: [ev.client_x(), ev.client_y()],
                             additive: ev.shift_key(),
                             annotation: chosen.as_ref().map(|item| item.id),
                             annotation_layer: None,
-                        }));
-                        last.set_value(Some((ev.client_x(), ev.client_y())));
+                        });
                     }
                     if let Some(item) = chosen.filter(|item| !item.locked) {
                         session
@@ -681,7 +653,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             }
                         } else {
                             session.annotations.remember();
-                            annotation_drag.set_value(Some(AnnotationDrag {
+                            gestures.set_annotation_drag(Some(AnnotationDrag {
                                 original: item,
                                 start: at,
                                 handle,
@@ -757,7 +729,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             }
             return;
         }
-        last.set_value(Some((ev.client_x(), ev.client_y())));
+        gestures.set_last([ev.client_x(), ev.client_y()]);
         if let Some(target) = ev
             .current_target()
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
@@ -813,18 +785,18 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 }
             }
         }
-        if let Some(pending) = click_pan.get_value() {
+        if let Some(pending) = gestures.pending_click() {
             if ev.buttons() & 1 == 0 {
                 return;
             }
             let distance = f64::from(ev.client_x() - pending.client[0])
                 .hypot(f64::from(ev.client_y() - pending.client[1]));
-            if !pan_drag.get_value() && distance < 4.0 {
+            if !gestures.is_panning() && distance < 4.0 {
                 return;
             }
-            pan_drag.set_value(true);
+            gestures.set_panning(true);
         }
-        if !pan_drag.get_value() {
+        if !gestures.is_panning() {
             if ev.buttons() & 1 == 0 {
                 return;
             }
@@ -847,7 +819,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 AnnotationTool::Select => {
                     if proof_paint {
                         session.resources.annotations().sample_draft_point(at);
-                    } else if let Some(drag) = annotation_drag.get_value() {
+                    } else if let Some(drag) = gestures.annotation_drag() {
                         let edited = move_annotation_drag(&drag, at);
                         if let Some(layer) = session.resources.annotations().layer.get_untracked() {
                             session
@@ -879,14 +851,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             }
             return;
         }
-        let Some((lx, ly)) = last.get_value() else {
+        let (x, y) = (ev.client_x(), ev.client_y());
+        let Some([lx, ly]) = gestures.replace_last([x, y]) else {
             return;
         };
         if ev.buttons() & 1 == 0 {
             return;
         }
-        let (x, y) = (ev.client_x(), ev.client_y());
-        last.set_value(Some((x, y)));
         let Some(viewport) = viewport() else {
             return;
         };
@@ -895,17 +866,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     };
     let on_up =
         move |ev: web_sys::PointerEvent| {
-            if active_pointer.get_value() != Some(ev.pointer_id()) {
+            let Some(finished) = gestures.finish(ev.pointer_id()) else {
                 return;
-            }
-            active_pointer.set_value(None);
+            };
             ev.prevent_default();
-            last.set_value(None);
-            let was_panning = pan_drag.get_value();
-            pan_drag.set_value(false);
-            if let Some(pending) = click_pan.get_value() {
-                click_pan.set_value(None);
-                if !was_panning {
+            if let Some(pending) = finished.click {
+                if !finished.was_panning {
                     match pending.tool {
                         AnnotationTool::Point => session.add_annotation(Annotation {
                             geometry: Geometry::Point(pending.at),
@@ -975,7 +941,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 }
                 return;
             }
-            if was_panning {
+            if finished.was_panning {
                 return;
             }
             let tool = session.resources.annotations().tool.get_untracked();
@@ -1015,8 +981,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 return;
             }
             if tool == AnnotationTool::Select {
-                if let Some(drag) = annotation_drag.get_value() {
-                    annotation_drag.set_value(None);
+                if let Some(drag) = gestures.annotation_drag() {
+                    gestures.set_annotation_drag(None);
                     if let Some((at, _)) = world_at(&ev) {
                         if (at[0] - drag.start[0]).hypot(at[1] - drag.start[1]) > 1e-6 {
                             session.update_annotation(move_annotation_drag(&drag, at));
@@ -1028,37 +994,23 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 if points.len() == 2
                     && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
                 {
-                    let level = session
-                        .resources
-                        .workspace()
-                        .voxel_shape
-                        .get_untracked()
-                        .zip(Some(
-                            session
+                    let level = projection()
+                        .filter(|_| {
+                            !session
                                 .resources
                                 .workspace()
                                 .pyramid_shapes_xyz
-                                .get_untracked(),
-                        ))
-                        .filter(|(_, levels)| !levels.is_empty())
-                        .map(|(shape, levels)| {
-                            let pane = node_ref
                                 .get_untracked()
-                                .expect("orthogonal pane is mounted");
-                            let (width, height) = physical_size(&pane);
-                            plane_tile_level(
-                                plane,
-                                shape,
-                                &levels,
-                                [width, height],
-                                *session
+                                .is_empty()
+                        })
+                        .map(|projection| {
+                            projection.pyramid_level(
+                                &session
                                     .resources
                                     .workspace()
-                                    .zoom_2d
-                                    .get_untracked()
-                                    .get(plane),
-                                session.resources.workspace().voxel_spacing.get_untracked(),
-                            ) as u32
+                                    .pyramid_shapes_xyz
+                                    .get_untracked(),
+                            )
                         })
                         .unwrap_or(0);
                     session.request_line_profile(plane, [points[0], points[1]], level);
@@ -1122,7 +1074,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             SamMaskMode::Subtract
                         }
                         AnnotationTool::SamCorrectionPick => {
-                            sam_pick_mode.get_value().unwrap_or(SamMaskMode::Subtract)
+                            gestures.sam_pick_mode().unwrap_or(SamMaskMode::Subtract)
                         }
                         _ => SamMaskMode::Erase,
                     };
@@ -1160,19 +1112,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     .resources
                     .annotations()
                     .dispatch(AnnotationCommand::ClearDraft);
-                sam_pick_mode.set_value(None);
+                gestures.set_sam_pick_mode(None);
             }
         };
     let on_cancel = move |ev: web_sys::PointerEvent| {
-        if active_pointer.get_value() != Some(ev.pointer_id()) {
+        if !gestures.cancel(ev.pointer_id()) {
             return;
         }
-        active_pointer.set_value(None);
-        last.set_value(None);
-        pan_drag.set_value(false);
-        click_pan.set_value(None);
-        annotation_drag.set_value(None);
-        sam_pick_mode.set_value(None);
         if !matches!(
             session.resources.annotations().tool.get_untracked(),
             AnnotationTool::Polygon | AnnotationTool::Polyline | AnnotationTool::SamPolygon
@@ -1236,10 +1182,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .apply(crate::app::SegmentationCommand::BrushDiameterScaled(factor));
             return;
         }
-        let Some(viewport) = viewport() else {
-            return;
-        };
-        let Some(pane) = node_ref.get_untracked() else {
+        let Some(projection) = projection() else {
             return;
         };
         let cursor = if session
@@ -1248,13 +1191,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             .centered_2d_zoom()
             .get_untracked()
         {
-            (0.0, 0.0)
+            [0.0, 0.0]
         } else {
-            let rect = pane.get_bounding_client_rect();
-            (
-                ev.client_x() as f64 - rect.left() - viewport.pane_size[0] * 0.5,
-                ev.client_y() as f64 - rect.top() - viewport.pane_size[1] * 0.5,
-            )
+            projection.offset_from_center([ev.client_x() as f64, ev.client_y() as f64])
         };
         let old_zoom = *session
             .resources
@@ -1270,7 +1209,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         };
         // In linked-plane mode the shared focus stays fixed. Pointer mode instead keeps the
         // voxel under the cursor under the cursor.
-        let focus = viewport.focus_for_zoom_at([cursor.0, cursor.1], new_zoom);
+        let focus = projection.viewport.focus_for_zoom_at(cursor, new_zoom);
         session
             .resources
             .workspace()
@@ -1288,18 +1227,11 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         {}
     };
     let on_context = move |ev: web_sys::MouseEvent| {
-        let Some(viewport) = viewport() else {
+        let Some(projection) = projection() else {
             return;
         };
-        let Some(pane) = node_ref.get_untracked() else {
-            return;
-        };
-        let rect = pane.get_bounding_client_rect();
-        let hit_radius = viewport.isotropic_pixel_radius(1.0);
-        let at = viewport.screen_to_voxel([
-            ev.client_x() as f64 - rect.left(),
-            ev.client_y() as f64 - rect.top(),
-        ]);
+        let hit_radius = projection.viewport.isotropic_pixel_radius(1.0);
+        let at = projection.client_to_voxel([ev.client_x() as f64, ev.client_y() as f64]);
         if sam_enabled {
             let active_area = session.resources.segmentation().work_area().get_untracked();
             let active = active_area.as_ref().map(|area| area.id.clone());
@@ -1451,21 +1383,20 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             on:pointercancel=on_cancel
             on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default()
             on:pointerleave=move |_| {
-                sam_brush_cursor.set(None);
-                proof_paint_cursor.set(None);
+                gestures.clear_cursors();
                 session.clear_hovered_labels();
             }
             on:dblclick=on_double
             on:wheel=on_wheel
             on:contextmenu=on_context
         >
-            <RawPlaneCanvas
+            <OrthoTileSurface
                 plane=plane
                 cut=Signal::derive(move || render_cut.get())
                 pane_id=pane_id
+                content_bounds=Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h]))
             />
             <canvas class="object-overlay" node_ref=object_canvas></canvas>
-            <InstanceOverlayPlane plane=plane bounds=Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h]))/>
 
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
                 if !sam_enabled {
@@ -1481,22 +1412,18 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .map(|mask| (mask.origin_xy, mask.extent_xy))
                     }))
                 }).flatten();
-                let Some(((origin, extent), viewport)) = mask_geometry.zip(viewport())
+                let Some(((origin, extent), projection)) = mask_geometry.zip(projection())
                 else { return "display:none".to_owned(); };
-                let low = viewport.voxel_to_screen(origin);
-                let high = viewport.voxel_to_screen([origin[0] + extent[0], origin[1] + extent[1]]);
-                let x = low[0];
-                let y = low[1];
-                let w = high[0] - low[0];
-                let h = high[1] - low[1];
-                format!("left:{x}px;top:{y}px;width:{w}px;height:{h}px")
+                projection.mask_style(origin, extent)
             }></canvas>
             {move || {
-                let (Some(shape), Some((left, top, width, height)), Some(viewport)) = (session.resources.workspace().voxel_shape.get(), placement(), viewport()) else { return view! { <span></span> }.into_any() };
-                let (h_axis, _, _) = plane.axes();
-                let scale = viewport.scale[0];
-                let pixel_radius = viewport.isotropic_pixel_radius(1.0);
-                let cut = session.resources.workspace().crosshair.get()[plane.axes().2] as i32;
+                let (Some(shape), Some(projection)) = (session.resources.workspace().voxel_shape.get(), projection()) else { return view! { <span></span> }.into_any() };
+                let inputs = projection.overlay_inputs();
+                let [left, top, width, height] = inputs.content_bounds;
+                let (h_axis, _, _) = inputs.axes;
+                let scale = inputs.scale;
+                let pixel_radius = inputs.pixel_radius;
+                let cut = inputs.cut as i32;
                 let timepoint = session.resources.workspace().timepoint.get() as i32;
                 let selected = session.resources.annotations().selected.get();
                 let layers = session.resources.annotations().layers.get();

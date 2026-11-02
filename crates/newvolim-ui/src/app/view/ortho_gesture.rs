@@ -1,0 +1,131 @@
+//! Typed pointer-gesture state for an orthogonal pane.
+
+use super::raw_plane_components::AnnotationDrag;
+use crate::ui_capabilities::ToolCapability as AnnotationTool;
+use leptos::prelude::{GetValue, RwSignal, Set, SetValue, StoredValue};
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct ClickPanGesture {
+    pub(in crate::app) tool: AnnotationTool,
+    pub(in crate::app) at: [f64; 2],
+    pub(in crate::app) client: [i32; 2],
+    pub(in crate::app) additive: bool,
+    pub(in crate::app) annotation: Option<u64>,
+    pub(in crate::app) annotation_layer: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct OrthoGestureController {
+    last_client: StoredValue<Option<[i32; 2]>>,
+    active_pointer: StoredValue<Option<i32>>,
+    panning: StoredValue<bool>,
+    pending_click: StoredValue<Option<ClickPanGesture>>,
+    annotation_drag: StoredValue<Option<AnnotationDrag>>,
+    sam_pick_mode: StoredValue<Option<crate::api::SamMaskMode>>,
+    pub(in crate::app) sam_brush_cursor: RwSignal<Option<[f64; 2]>>,
+    pub(in crate::app) proof_paint_cursor: RwSignal<Option<[f64; 2]>>,
+}
+
+pub(in crate::app) struct FinishedPointerGesture {
+    pub(in crate::app) click: Option<ClickPanGesture>,
+    pub(in crate::app) was_panning: bool,
+}
+
+impl OrthoGestureController {
+    pub(in crate::app) fn new() -> Self {
+        Self {
+            last_client: StoredValue::new(None),
+            active_pointer: StoredValue::new(None),
+            panning: StoredValue::new(false),
+            pending_click: StoredValue::new(None),
+            annotation_drag: StoredValue::new(None),
+            sam_pick_mode: StoredValue::new(None),
+            sam_brush_cursor: RwSignal::new(None),
+            proof_paint_cursor: RwSignal::new(None),
+        }
+    }
+
+    pub(in crate::app) fn begin_pointer(self, pointer: i32) {
+        self.active_pointer.set_value(Some(pointer));
+    }
+
+    pub(in crate::app) fn tracks(self, pointer: i32) -> bool {
+        self.active_pointer.get_value() == Some(pointer)
+    }
+
+    pub(in crate::app) fn set_last(self, client: [i32; 2]) {
+        self.last_client.set_value(Some(client));
+    }
+
+    pub(in crate::app) fn replace_last(self, client: [i32; 2]) -> Option<[i32; 2]> {
+        let previous = self.last_client.get_value();
+        self.last_client.set_value(Some(client));
+        previous
+    }
+
+    pub(in crate::app) fn begin_click(self, click: ClickPanGesture) {
+        self.pending_click.set_value(Some(click));
+        self.set_last(click.client);
+    }
+
+    pub(in crate::app) fn pending_click(self) -> Option<ClickPanGesture> {
+        self.pending_click.get_value()
+    }
+
+    pub(in crate::app) fn set_panning(self, value: bool) {
+        self.panning.set_value(value);
+    }
+
+    pub(in crate::app) fn is_panning(self) -> bool {
+        self.panning.get_value()
+    }
+
+    pub(in crate::app) fn set_annotation_drag(self, drag: Option<AnnotationDrag>) {
+        self.annotation_drag.set_value(drag);
+    }
+
+    pub(in crate::app) fn annotation_drag(self) -> Option<AnnotationDrag> {
+        self.annotation_drag.get_value()
+    }
+
+    pub(in crate::app) fn set_sam_pick_mode(self, mode: Option<crate::api::SamMaskMode>) {
+        self.sam_pick_mode.set_value(mode);
+    }
+
+    pub(in crate::app) fn sam_pick_mode(self) -> Option<crate::api::SamMaskMode> {
+        self.sam_pick_mode.get_value()
+    }
+
+    pub(in crate::app) fn finish(self, pointer: i32) -> Option<FinishedPointerGesture> {
+        if !self.tracks(pointer) {
+            return None;
+        }
+        self.active_pointer.set_value(None);
+        self.last_client.set_value(None);
+        let result = FinishedPointerGesture {
+            click: self.pending_click.get_value(),
+            was_panning: self.panning.get_value(),
+        };
+        self.pending_click.set_value(None);
+        self.panning.set_value(false);
+        Some(result)
+    }
+
+    pub(in crate::app) fn cancel(self, pointer: i32) -> bool {
+        if !self.tracks(pointer) {
+            return false;
+        }
+        self.active_pointer.set_value(None);
+        self.last_client.set_value(None);
+        self.panning.set_value(false);
+        self.pending_click.set_value(None);
+        self.annotation_drag.set_value(None);
+        self.sam_pick_mode.set_value(None);
+        true
+    }
+
+    pub(in crate::app) fn clear_cursors(self) {
+        self.sam_brush_cursor.set(None);
+        self.proof_paint_cursor.set(None);
+    }
+}
