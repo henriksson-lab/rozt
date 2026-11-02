@@ -50,4 +50,8 @@ mod views;
 pub use bootstrap::run;
 
 #[cfg(test)]
+#[path = "../../../test-support/rust_semantic.rs"]
+mod rust_semantic;
+
+#[cfg(test)]
 mod tests;

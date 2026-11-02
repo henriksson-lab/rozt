@@ -78,3 +78,6 @@ web-sys = { version = "0.3", features = [
   "History", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlDocument", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "ImageBitmap", "ImageData", "KeyboardEvent", "Location", "Node",
   "MessageEvent", "MouseEvent", "PointerEvent", "Storage", "Url", "WebSocket", "WheelEvent", "Window",
 ] }
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }

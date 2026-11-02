@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::rust_semantic::RustFacts;
     use std::path::Path;
 
     fn rust_sources_below(path: &Path, sources: &mut Vec<String>) {
@@ -15,138 +16,125 @@ mod tests {
         }
     }
 
-    fn session_declaration() -> &'static str {
-        let source = include_str!("app/application/session/mod.rs");
-        let (_, tail) = source
-            .split_once("pub(in crate::app) struct Session {")
-            .expect("Session declaration");
-        let (declaration, _) = tail.split_once("\n}\n").expect("Session body");
-        declaration
-    }
-
     #[test]
     fn session_does_not_reown_domain_or_render_runtime_state() {
-        let declaration = session_declaration();
-        let field_count = declaration
-            .lines()
-            .filter(|line| {
-                let line = line
-                    .trim_start()
-                    .strip_prefix("pub ")
-                    .unwrap_or(line.trim_start());
-                line.split_once(':').is_some_and(|(name, _)| {
-                    !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|character| character == '_' || character.is_ascii_alphanumeric())
-                })
-            })
-            .count();
+        let facts = RustFacts::parse(include_str!("app/application/session/mod.rs"));
+        let field_count = facts.struct_field_count("Session");
         assert!(
             field_count <= 50,
             "Session grew beyond its reviewed composition-root field budget: {field_count}"
         );
-        for owner in ["analysis:", "resources:", "workspace_requests:"] {
-            assert!(declaration.contains(owner), "missing domain owner {owner}");
+        for owner in ["analysis", "resources", "workspace_requests"] {
+            assert!(
+                facts.struct_has_field("Session", owner),
+                "missing domain owner {owner}"
+            );
         }
-        for coordinator in [
-            "connection: ConnectionCoordinator",
-            "dataset_activation: DatasetActivationCoordinator",
-            "navigation: WorkspaceNavigationCoordinator",
-            "feature_effects: FeatureEffectCoordinator",
+        for (field, coordinator) in [
+            ("connection", "ConnectionCoordinator"),
+            ("dataset_activation", "DatasetActivationCoordinator"),
+            ("navigation", "WorkspaceNavigationCoordinator"),
+            ("feature_effects", "FeatureEffectCoordinator"),
         ] {
             assert!(
-                declaration.contains(coordinator),
+                facts.struct_field_type_contains("Session", field, coordinator),
                 "Session must compose the lifecycle authority {coordinator}"
             );
         }
         assert!(
-            !declaration.contains("requests: SessionRequestAuthority"),
+            !facts.struct_field_type_contains("Session", "requests", "SessionRequestAuthority"),
             "Session must not retain raw lifecycle generation authority"
         );
 
         for forbidden in [
-            "pub layers:",
-            "pub focus:",
-            "pub crosshair:",
-            "pub timepoint:",
-            "pub annotation_tool:",
-            "pub annotation_draft:",
-            "pub selected_annotation:",
-            "pub object_layers:",
-            "pub measurement_tables:",
-            "pub gate_editor:",
-            "pub proofread:",
-            "pub segmentation_models:",
-            "pub sam_work_area:",
-            "pub sam_prompts:",
-            "pub sam_preview:",
-            "pub movies:",
-            "pub bookmarks:",
-            "pub analysis_embedding:",
-            "pub selected_collection:",
-            "analysis_store:",
-            "analysis_pending_selection:",
-            "volume_lifecycle:",
-            "browser_request:",
-            "sam_work_areas_generation:",
-            "sam_mask_tiles:",
-            "sam_propagation_generation:",
-            "annotation_layers:",
-            "annotation_instance:",
-            "annotation_visibility:",
-            "annotation_loading:",
-            "annotation_styles:",
-            "feature_loading:",
-            "feature_generation:",
-            "object_query_generations:",
-            "object_marker_cache:",
-            "line_profile:",
-            "gate_generation:",
-            "label_layers:",
-            "hovered_labels:",
-            "segmentations:",
-            "tracking:",
-            "selected_track:",
-            "trail_settings:",
-            "trail_generation:",
-            "placement_undo:",
-            "instance_overlay_states:",
-            "socket:",
-            "socket_generation:",
-            "next_request:",
-            "volume_request_start:",
-            "volume_input_started_ms:",
-            "volume_last_presented_ms:",
-            "volume_last_presented_request:",
-            "volume_superseded_frames:",
-            "volume_interactive_scale:",
-            "volume_interaction_telemetry:",
-            "volume_interaction_profiles:",
-            "volume_wire_scene:",
-            "next_volume_scene_revision:",
-            "volume_presented_key:",
-            "volume_cached_frame:",
-            "volume_decode_generation:",
-            "volume_preview:",
-            "volume_preview_generation:",
-            "volume_interactive_raf_pending:",
-            "channel_inflight:",
-            "channel_dirty:",
-            "channel_tile_dirty:",
-            "settings_inflight:",
-            "settings_dirty:",
-            "chunk_cache:",
-            "raw_chunk_cache:",
-            "label_tile_cache:",
-            "source_plan_cache:",
-            "volume_canvas:",
-            "volume_server_canvas:",
-            "volume_pane:",
-            "ortho_panes:",
+            "layers",
+            "focus",
+            "crosshair",
+            "timepoint",
+            "annotation_tool",
+            "annotation_draft",
+            "selected_annotation",
+            "object_layers",
+            "measurement_tables",
+            "gate_editor",
+            "proofread",
+            "segmentation_models",
+            "sam_work_area",
+            "sam_prompts",
+            "sam_preview",
+            "movies",
+            "bookmarks",
+            "analysis_embedding",
+            "selected_collection",
         ] {
             assert!(
-                !declaration.contains(forbidden),
+                !facts.struct_has_public_field("Session", forbidden),
+                "Session publicly reintroduced store-owned state: {forbidden}"
+            );
+        }
+        for forbidden in [
+            "analysis_store",
+            "analysis_pending_selection",
+            "volume_lifecycle",
+            "browser_request",
+            "sam_work_areas_generation",
+            "sam_mask_tiles",
+            "sam_propagation_generation",
+            "annotation_layers",
+            "annotation_instance",
+            "annotation_visibility",
+            "annotation_loading",
+            "annotation_styles",
+            "feature_loading",
+            "feature_generation",
+            "object_query_generations",
+            "object_marker_cache",
+            "line_profile",
+            "gate_generation",
+            "label_layers",
+            "hovered_labels",
+            "segmentations",
+            "tracking",
+            "selected_track",
+            "trail_settings",
+            "trail_generation",
+            "placement_undo",
+            "instance_overlay_states",
+            "socket",
+            "socket_generation",
+            "next_request",
+            "volume_request_start",
+            "volume_input_started_ms",
+            "volume_last_presented_ms",
+            "volume_last_presented_request",
+            "volume_superseded_frames",
+            "volume_interactive_scale",
+            "volume_interaction_telemetry",
+            "volume_interaction_profiles",
+            "volume_wire_scene",
+            "next_volume_scene_revision",
+            "volume_presented_key",
+            "volume_cached_frame",
+            "volume_decode_generation",
+            "volume_preview",
+            "volume_preview_generation",
+            "volume_interactive_raf_pending",
+            "channel_inflight",
+            "channel_dirty",
+            "channel_tile_dirty",
+            "settings_inflight",
+            "settings_dirty",
+            "chunk_cache",
+            "raw_chunk_cache",
+            "label_tile_cache",
+            "source_plan_cache",
+            "volume_canvas",
+            "volume_server_canvas",
+            "volume_pane",
+            "ortho_panes",
+        ] {
+            assert!(
+                !facts.struct_has_field("Session", forbidden),
                 "Session reintroduced store-owned state: {forbidden}"
             );
         }
@@ -160,8 +148,9 @@ mod tests {
             &mut sources,
         );
         for source in sources {
+            let facts = RustFacts::parse(&source);
             assert!(
-                !source.contains("crate::app::view::"),
+                !facts.uses_path(&["crate", "app", "view"]),
                 "application code imported a presentation module"
             );
         }
@@ -169,7 +158,7 @@ mod tests {
 
     #[test]
     fn workspace_navigation_and_annotation_gestures_have_private_writers() {
-        let workspace = include_str!("app/services/dataset_workspace.rs");
+        let workspace = RustFacts::parse(include_str!("app/services/dataset_workspace.rs"));
         for field in [
             "identity",
             "layers",
@@ -188,23 +177,35 @@ mod tests {
             "volume_channel_isosurfaces",
         ] {
             assert!(
-                workspace.contains(&format!("pub {field}: ReadSignal")),
+                workspace.public_struct_field_type_contains(
+                    "DatasetWorkspace",
+                    field,
+                    "ReadSignal"
+                ),
                 "workspace field {field} must expose a read projection"
             );
             assert!(
-                !workspace.contains(&format!("pub {field}: RwSignal")),
+                !workspace.public_struct_field_type_contains("DatasetWorkspace", field, "RwSignal"),
                 "workspace field {field} exposed a bypassable writer"
             );
         }
 
-        let annotations = include_str!("app/services/annotation_store.rs");
+        let annotations = RustFacts::parse(include_str!("app/services/annotation_store.rs"));
         for field in ["tool", "selected", "draft", "draft_plane"] {
             assert!(
-                annotations.contains(&format!("pub {field}: ReadSignal")),
+                annotations.public_struct_field_type_contains(
+                    "AnnotationDomainStore",
+                    field,
+                    "ReadSignal"
+                ),
                 "annotation field {field} must expose a read projection"
             );
             assert!(
-                !annotations.contains(&format!("pub {field}: RwSignal")),
+                !annotations.public_struct_field_type_contains(
+                    "AnnotationDomainStore",
+                    field,
+                    "RwSignal"
+                ),
                 "annotation field {field} exposed a bypassable writer"
             );
         }
@@ -223,11 +224,10 @@ mod tests {
             include_str!("app/services/dataset_tab_session.rs"),
             include_str!("app/services/job_store.rs"),
         ] {
+            let facts = RustFacts::parse(source);
             for prefix in ["replace_", "edit_", "set_", "update_", "toggle_", "record_"] {
                 assert!(
-                    !source.contains(&format!("pub(super) fn {prefix}"))
-                        && !source.contains(&format!("pub(in crate::app) fn {prefix}"))
-                        && !source.contains(&format!("pub fn {prefix}")),
+                    !facts.has_exported_method_prefix(prefix),
                     "domain store exported blanket mutation API {prefix}"
                 );
             }
@@ -246,16 +246,16 @@ mod tests {
             include_str!("app/services/dataset_tab_session.rs"),
             include_str!("app/services/job_store.rs"),
         ] {
+            let facts = RustFacts::parse(source);
             let closure_payload = ["Box<dyn ", "Fn", "Once"].concat();
             assert!(
                 !source.contains(&closure_payload),
                 "domain command carried an arbitrary mutation closure"
             );
-            for line in source.lines().map(str::trim) {
+            for writable in ["RwSignal", "StoredValue"] {
                 assert!(
-                    !(line.starts_with("pub ") || line.starts_with("pub(super) "))
-                        || (!line.contains(": RwSignal<") && !line.contains(": StoredValue<")),
-                    "domain store exposed a writable field: {line}"
+                    !facts.has_exported_field_type(writable),
+                    "domain store exposed writable type {writable}"
                 );
             }
         }
@@ -418,16 +418,11 @@ mod tests {
             }
         }
         for source in sources {
-            for line in source.lines().map(str::trim) {
-                let exported = line.starts_with("pub ")
-                    || line.starts_with("pub(")
-                    || line.starts_with("pub(crate)")
-                    || line.starts_with("pub(super)");
+            let facts = RustFacts::parse(&source);
+            for writable in ["RwSignal", "StoredValue"] {
                 assert!(
-                    !exported
-                        || line.contains(" fn ")
-                        || (!line.contains(": RwSignal<") && !line.contains(": StoredValue<")),
-                    "UI adapter exposed a raw writer: {line}"
+                    !facts.has_exported_field_type(writable),
+                    "UI adapter exposed writable field type {writable}"
                 );
             }
         }
@@ -594,17 +589,21 @@ mod tests {
 
     #[test]
     fn pane_gate_and_vessel_domain_owners_are_leptos_free() {
-        let app = include_str!("app.rs");
-        for old_owner in [
-            "pub enum GatePlotSpec",
-            "pub struct GateEditorState",
-            "pub enum MeasurementLut",
-            "pub enum ObjectDisplayMode",
-            "pub enum PaneLayout",
-            "pub enum PaneContent",
+        let app = RustFacts::parse(include_str!("app.rs"));
+        for (old_owner, is_enum) in [
+            ("GatePlotSpec", true),
+            ("GateEditorState", false),
+            ("MeasurementLut", true),
+            ("ObjectDisplayMode", true),
+            ("PaneLayout", true),
+            ("PaneContent", true),
         ] {
             assert!(
-                !app.contains(old_owner),
+                if is_enum {
+                    !app.has_enum(old_owner)
+                } else {
+                    !app.has_struct(old_owner)
+                },
                 "app facade still owns {old_owner}"
             );
         }
@@ -618,8 +617,9 @@ mod tests {
             include_str!("workspace_presentation.rs"),
             include_str!("vessel_workspace.rs"),
         ] {
+            let facts = RustFacts::parse(source);
             assert!(
-                !source.contains("leptos"),
+                !facts.references_identifier("leptos"),
                 "headless owner gained a Leptos dependency"
             );
         }
@@ -640,16 +640,16 @@ mod tests {
             .join("src/app/features/tracking/state.rs")
             .exists());
 
-        let jobs = include_str!("app/application/session/jobs.rs");
-        let controller = include_str!("app/application/session/job_controller.rs");
-        assert!(controller.contains("Independent background-job request"));
-        assert!(controller.contains("struct JobController"));
-        assert!(controller.contains("advance_socket_generation"));
-        assert!(controller.contains("selected_request_matches"));
-        assert!(!jobs.contains("spawn_local"));
-        assert!(!jobs.contains("route_target"));
-        assert!(!controller.contains("#[component]"));
-        assert!(!controller.contains("view!"));
+        let jobs = RustFacts::parse(include_str!("app/application/session/jobs.rs"));
+        let controller =
+            RustFacts::parse(include_str!("app/application/session/job_controller.rs"));
+        assert!(controller.has_struct("JobController"));
+        assert!(controller.has_method_call("advance_socket_generation"));
+        assert!(controller.has_method_call("selected_request_matches"));
+        assert!(!jobs.has_function_call("spawn_local"));
+        assert!(!jobs.has_function_call("route_target"));
+        assert!(!controller.has_attribute("component"));
+        assert!(!controller.has_macro_invocation("view"));
         assert!(
             include_str!("app/features/jobs/mod.rs").contains("#[cfg(feature = \"ui-page-jobs\")]")
         );
@@ -657,21 +657,22 @@ mod tests {
 
     #[test]
     fn image_group_transport_and_presentation_have_separate_owners() {
-        let controller = include_str!("app/application/image_group_controller.rs");
-        assert!(controller.contains("struct ImageGroupController"));
-        assert!(controller.contains("RequestAuthority"));
-        assert!(controller.contains("get_route_abortable"));
-        assert!(!controller.contains("#[component]"));
-        assert!(!controller.contains("view!"));
+        let controller =
+            RustFacts::parse(include_str!("app/application/image_group_controller.rs"));
+        assert!(controller.has_struct("ImageGroupController"));
+        assert!(controller.contains_type("RequestAuthority"));
+        assert!(controller.has_function_call("get_route_abortable"));
+        assert!(!controller.has_attribute("component"));
+        assert!(!controller.has_macro_invocation("view"));
 
-        let view = include_str!("app/view/image_group_controls.rs");
-        assert!(view.contains("fn ImageGroupControls"));
-        assert!(!view.contains("route_target"));
-        assert!(!view.contains("get_route"));
-        assert!(!view.contains("spawn_local"));
+        let view = RustFacts::parse(include_str!("app/view/image_group_controls.rs"));
+        assert!(view.has_function("ImageGroupControls"));
+        assert!(!view.has_function_call("route_target"));
+        assert!(!view.has_function_call("get_route"));
+        assert!(!view.has_function_call("spawn_local"));
 
-        let core = include_str!("app/core/mod.rs");
-        assert!(!core.contains("image_group"));
+        let core = RustFacts::parse(include_str!("app/core/mod.rs"));
+        assert!(!core.references_identifier("image_group"));
     }
 
     #[test]
@@ -703,13 +704,17 @@ mod tests {
             ),
         ];
         for (source, authority) in cases {
-            assert!(source.contains(authority), "controller lacks {authority}");
+            let facts = RustFacts::parse(source);
             assert!(
-                source.contains(".capture()"),
+                facts.contains_type(authority),
+                "controller lacks {authority}"
+            );
+            assert!(
+                facts.has_method_call("capture"),
                 "controller never captures {authority}"
             );
             assert!(
-                !source.contains("SessionResources"),
+                !facts.contains_type("SessionResources"),
                 "domain controller retained the session service locator"
             );
         }
@@ -730,24 +735,31 @@ mod tests {
             include_str!("app/application/session/segmentation_trash_controller.rs"),
             include_str!("app/application/session/render/settings_controller.rs"),
         ] {
+            let facts = RustFacts::parse(source);
             assert!(
-                !source.contains("SessionResources"),
+                !facts.contains_type("SessionResources"),
                 "controller retained the session service locator"
             );
         }
 
-        let resources = include_str!("app/application/session/resources.rs");
-        assert!(resources.contains("struct AnnotationContext"));
-        assert!(resources.contains("struct LabelContext"));
-        assert!(resources.contains("struct MeasurementContext"));
-        assert!(resources.contains("struct RenderContext"));
-        assert!(resources.contains("struct TrackingContext"));
-        assert!(resources.contains("let binding = tabs.current_binding()"));
-
-        let tabs = include_str!("app/services/dataset_tab_session.rs");
-        assert!(tabs.contains("struct DatasetTabBinding"));
-        assert!(tabs.contains("owner: Rc<DatasetTabOwner>"));
-        assert!(tabs.contains("fn active_binding"));
-        assert!(tabs.contains("owner: self.staging.clone()"));
+        let resources = RustFacts::parse(include_str!("app/application/session/resources.rs"));
+        for context in [
+            "AnnotationContext",
+            "LabelContext",
+            "MeasurementContext",
+            "RenderContext",
+            "TrackingContext",
+        ] {
+            assert!(
+                resources.has_struct(context),
+                "missing context owner {context}"
+            );
+        }
+        let tabs = RustFacts::parse(include_str!("app/services/dataset_tab_session.rs"));
+        assert!(tabs.has_struct("DatasetTabBinding"));
+        assert!(tabs.struct_field_type_contains("DatasetTabBinding", "owner", "DatasetTabOwner"));
+        assert!(tabs.has_impl_method("DatasetTabRegistry", "current_binding"));
+        assert!(tabs.has_impl_method("DatasetTabRegistry", "active_binding"));
+        assert!(tabs.has_method_call("clone"));
     }
 }

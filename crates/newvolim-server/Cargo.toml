@@ -130,3 +130,4 @@ ndarray = "0.17"
 pollster = "1"
 wgpu = "30"
 tempfile = "3"
+syn = { version = "2", features = ["full", "visit"] }

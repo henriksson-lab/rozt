@@ -75,6 +75,10 @@ pub mod vessel_workspace;
 pub mod workspace_presentation;
 pub mod workspace_route;
 
+#[cfg(test)]
+#[path = "../../../test-support/rust_semantic.rs"]
+mod rust_semantic;
+
 #[cfg(target_arch = "wasm32")]
 mod app;
 

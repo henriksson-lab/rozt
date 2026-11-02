@@ -7,6 +7,7 @@ use crate::catalog::{
 use crate::http::limits::MAX_ZARR_ASSET_BYTES;
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::frame::service::render_volume_frame;
+use crate::rust_semantic::RustFacts;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{layer::AnnotationLayer, owner::AnnotationStore},
@@ -116,23 +117,23 @@ use tokio::sync::{mpsc, oneshot};
 
 #[test]
 fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
-    let jobs = include_str!("jobs/routes/operations.rs");
+    let jobs = RustFacts::parse(include_str!("jobs/routes/operations.rs"));
     for forbidden in [
-        ".prepare_clear(",
-        ".commit_prepared_clear(",
-        ".abort_prepared_clear(",
-        "spawn_clear_completion(",
+        "prepare_clear",
+        "commit_prepared_clear",
+        "abort_prepared_clear",
+        "spawn_clear_completion",
     ] {
         assert!(
-            !jobs.contains(forbidden),
+            !jobs.has_method_call(forbidden) && !jobs.has_function_call(forbidden),
             "job route adapter regained transaction step {forbidden}"
         );
     }
 
-    let bootstrap = include_str!("bootstrap.rs");
-    for forbidden in ["rescan_datasets_impl(", "publish_catalog_path_transaction("] {
+    let bootstrap = RustFacts::parse(include_str!("bootstrap.rs"));
+    for forbidden in ["rescan_datasets_impl", "publish_catalog_path_transaction"] {
         assert!(
-            !bootstrap.contains(forbidden),
+            !bootstrap.has_method_call(forbidden) && !bootstrap.has_function_call(forbidden),
             "bootstrap regained catalog transaction step {forbidden}"
         );
     }
@@ -140,37 +141,23 @@ fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
 
 #[test]
 fn application_services_do_not_accept_transport_extractors_or_transport_errors() {
-    let jobs = include_str!("jobs/admission/service.rs");
-    let job_service = jobs
-        .split("impl JobAdmissionService")
-        .nth(1)
-        .and_then(|tail| tail.split("async fn resolve_submission").next())
-        .expect("job admission service source");
-    for forbidden in ["Identity", "State<", "Json<", "CanonicalApiError"] {
+    let jobs = RustFacts::parse(include_str!("jobs/admission/service.rs"));
+    for forbidden in ["Identity", "State", "Json", "CanonicalApiError"] {
         assert!(
-            !job_service.contains(forbidden),
+            !jobs.impl_contains_type("JobAdmissionService", forbidden),
             "job admission service regained transport type {forbidden}"
         );
     }
 
-    let catalog = include_str!("catalog/application.rs");
-    let catalog_service = catalog
-        .split("impl CatalogPublisher")
-        .nth(1)
-        .expect("catalog service source");
-    for forbidden in ["State<", "Json<", "CanonicalApiError", "StatusCode"] {
+    let catalog = RustFacts::parse(include_str!("catalog/application.rs"));
+    for forbidden in ["State", "Json", "CanonicalApiError", "StatusCode"] {
         assert!(
-            !catalog_service.contains(forbidden),
+            !catalog.impl_contains_type("CatalogPublisher", forbidden),
             "catalog service regained transport type {forbidden}"
         );
     }
 
-    let catalog_service_fields = catalog
-        .split("pub(crate) struct CatalogPublisher")
-        .nth(1)
-        .and_then(|tail| tail.split('}').next())
-        .expect("catalog service fields");
-    assert!(!catalog_service_fields.contains("AppState"));
+    assert!(!catalog.struct_contains_type("CatalogPublisher", "AppState"));
     for forbidden in [
         "CanonicalApiError",
         "StatusCode",
@@ -180,7 +167,8 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
         "publish_catalog_path_transaction",
     ] {
         assert!(
-            !catalog_service.contains(forbidden),
+            !catalog.impl_contains_type("CatalogPublisher", forbidden)
+                && !catalog.impl_has_call("CatalogPublisher", forbidden),
             "catalog application boundary regained infrastructure dependency {forbidden}"
         );
     }
@@ -188,24 +176,20 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
 
 #[test]
 fn catalog_query_and_publication_authorities_are_separate_by_construction() {
-    let query = include_str!("catalog/service.rs");
-    assert!(query.contains("struct CatalogQuery"));
-    for mutation in ["fn install(", "fn publish(", "fn rescan(", "fn invalidate("] {
+    let query = RustFacts::parse(include_str!("catalog/service.rs"));
+    assert!(query.has_struct("CatalogQuery"));
+    for mutation in ["install", "publish", "rescan", "invalidate"] {
         assert!(
-            !query.contains(mutation),
+            !query.has_impl_method("CatalogQuery", mutation),
             "CatalogQuery regained mutation authority {mutation}"
         );
     }
 
-    let application = include_str!("catalog/application.rs");
-    assert!(application.contains("struct CatalogPublisher"));
-    let query_routes = include_str!("app_state.rs")
-        .split("struct CatalogQueryRouteState")
-        .nth(1)
-        .and_then(|tail| tail.split('}').next())
-        .expect("catalog query route state");
-    assert!(query_routes.contains("CatalogQuery"));
-    assert!(!query_routes.contains("CatalogPublisher"));
+    let application = RustFacts::parse(include_str!("catalog/application.rs"));
+    assert!(application.has_struct("CatalogPublisher"));
+    let query_routes = RustFacts::parse(include_str!("app_state.rs"));
+    assert!(query_routes.struct_contains_type("CatalogQueryRouteState", "CatalogQuery"));
+    assert!(!query_routes.struct_contains_type("CatalogQueryRouteState", "CatalogPublisher"));
 }
 
 #[test]
