@@ -97,7 +97,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       `Reserved`, `Admitted`, `Committed`) with one recovery path per transition.
 - [x] Inject `SourceChunkService` and `BlockingWorkLimiter` as configured process authorities rather
       than hidden `OnceLock` statics.
-- [ ] After semantic boundaries land, split runner definitions, local/Slurm backends, collection
+- [x] After semantic boundaries land, split runner definitions, local/Slurm backends, collection
       discovery/query/decode and server route/runtime concerns into their canonical owners.
 
 ## E. UI authority, capability and reuse cleanup
@@ -135,7 +135,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       boundary.
 - [x] Move overlay models/CPU composition from residency to render; keep Palace packet conversion
       in its adapter and residency focused on request/page/chunk/cache ownership.
-- [ ] Return typed binary render attachments from portable rendering; desktop/socket adapters own
+- [x] Return typed binary render attachments from portable rendering; desktop/socket adapters own
       Base64/data-URL/IPC encoding and extra copies are removed from interactive paths.
 - [ ] Split API endpoint contracts by domain and retire unused compatibility tuple/constants only
       after external-consumer evidence.
