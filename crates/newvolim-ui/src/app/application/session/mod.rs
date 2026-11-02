@@ -16,6 +16,8 @@ mod lifecycle;
 mod measurements;
 pub(in crate::app) mod metadata_controller;
 mod movies;
+#[cfg(feature = "ui-page-plates")]
+pub(in crate::app) mod plate_statistics_controller;
 mod proofread;
 mod proofread_controller;
 pub(in crate::app) mod raw_plane_controller;
@@ -44,8 +46,8 @@ use crate::api::render::api_origin;
 use crate::app::core::camera::rotate_xyz;
 use crate::app::core::catalog_persistence::save_open_datasets;
 use crate::app::core::render_policy::{
-    fit_size_to_aspect, nearest_interaction_scale_bucket, scaled_preview_size,
-    INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+    INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM, fit_size_to_aspect, nearest_interaction_scale_bucket,
+    scaled_preview_size,
 };
 use crate::app::core::route_store::{RouteCommand, RouteStore};
 use crate::app::services::dataset_tab_session;
@@ -78,7 +80,7 @@ use crate::session_shell::SessionShellState;
 use crate::tracking_state::SeriesMode;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
-use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
+use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
 use capabilities::SessionCapabilities;
 use leptos::prelude::*;
 use leptos::task::spawn_local;

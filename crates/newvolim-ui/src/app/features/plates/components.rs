@@ -1,34 +1,13 @@
 //! Plate feature views.
-use crate::api::{
-    dataset_thumbnail_url, GateDefinition, GatePlotKind, GatePlotRequest, GatePlotResponse,
-    PlateDetail, PlateWell,
-};
+use crate::api::{GatePlotResponse, PlateDetail, PlateWell, dataset_thumbnail_url};
 use crate::app::application::session::Session;
-use crate::app::core::request_authority::RequestAuthority;
-use crate::app::services::http_client::{get_route_abortable, post_route_abortable};
-use crate::app::services::plate_store::PlateDisplayMode;
-use crate::workspace_route::{update_workspace_url, WorkspacePage};
-use leptos::prelude::*;
-use leptos::task::spawn_local;
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
+use crate::app::application::session::plate_statistics_controller::{
+    PlateStatisticsCommand, PlateStatisticsController,
 };
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PlateStatisticCatalogKey {
-    origin: String,
-    connection_generation: u64,
-    plate_id: String,
-    sources: Vec<(String, String, String)>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PlateStatisticPlotKey {
-    catalog: PlateStatisticCatalogKey,
-    column: String,
-    x_range: Option<[u64; 2]>,
-}
+use crate::app::services::plate_store::PlateDisplayMode;
+use crate::workspace_route::{WorkspacePage, update_workspace_url};
+use leptos::prelude::*;
+use std::collections::HashMap;
 
 fn plate_well_metric(well: &PlateWell, mode: PlateDisplayMode) -> Option<u64> {
     let values = well
@@ -128,221 +107,22 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
     let session = expect_context::<Session>();
     let plate_for_grid = plate.clone();
     let plate_for_inspector = plate.clone();
-    let statistic_columns = RwSignal::new(Vec::<String>::new());
-    let statistic_column = RwSignal::new(String::new());
-    let statistic_ranges = RwSignal::new(HashMap::<String, [f64; 2]>::new());
-    let statistic_plots = RwSignal::new(HashMap::<String, GatePlotResponse>::new());
+    let statistics = PlateStatisticsController::new(session, &plate);
+    let statistic_columns = statistics.columns();
+    let statistic_column = statistics.column();
+    let statistic_plots = statistics.plots();
     let statistic_selected_wells = RwSignal::new(Vec::<String>::new());
-    let statistic_loading = RwSignal::new(false);
-    let statistic_catalog_loading = RwSignal::new(false);
-    let statistic_error = RwSignal::new(None::<String>);
-    let statistic_plate_id = StoredValue::new(plate.id.clone());
-    let catalog_authority = RequestAuthority::<PlateStatisticCatalogKey>::new();
-    let plot_authority = RequestAuthority::<PlateStatisticPlotKey>::new();
-    on_cleanup(move || {
-        catalog_authority.retire();
-        plot_authority.retire();
-    });
-    let statistic_sources = Rc::new(
-        plate
-            .wells
-            .iter()
-            .flat_map(|well| {
-                well.fields.iter().flat_map(|field| {
-                    field.tracking.iter().map(|tracking| {
-                        (
-                            plate_well_key(&well.row, &well.column),
-                            tracking.dataset.clone(),
-                            tracking.objects.clone(),
-                        )
-                    })
-                })
-            })
-            .collect::<Vec<_>>(),
-    );
-    let statistic_well_count = statistic_sources
-        .iter()
-        .map(|(well, _, _)| well)
-        .collect::<HashSet<_>>()
-        .len();
-    let catalog_sources = Rc::clone(&statistic_sources);
+    let statistic_loading = statistics.loading();
+    let statistic_catalog_loading = statistics.catalog_loading();
+    let statistic_error = statistics.error();
+    let statistic_well_count = statistics.well_count();
+    on_cleanup(move || statistics.dispatch(PlateStatisticsCommand::Retire));
     Effect::new(move |_| {
-        if session.plate.display.get() != PlateDisplayMode::Statistics
-            || !statistic_columns.get().is_empty()
-            || statistic_catalog_loading.get()
-        {
-            return;
+        if session.plate.display.get() == PlateDisplayMode::Statistics {
+            statistics.dispatch(PlateStatisticsCommand::Activate);
+        } else {
+            statistics.dispatch(PlateStatisticsCommand::Suspend);
         }
-        if catalog_sources.is_empty() {
-            statistic_error.set(Some("This plate has no object measurements.".into()));
-            return;
-        }
-        statistic_catalog_loading.set(true);
-        statistic_error.set(None);
-        let origin = session.origin.get_untracked();
-        let sources = Rc::clone(&catalog_sources);
-        let key = PlateStatisticCatalogKey {
-            origin: origin.clone(),
-            connection_generation: session.request_authority().connection_generation(),
-            plate_id: statistic_plate_id.get_value(),
-            sources: sources.as_ref().clone(),
-        };
-        let Ok(ticket) = catalog_authority.issue(key) else {
-            return;
-        };
-        let request_authority = catalog_authority;
-        spawn_local(async move {
-            let mut common: Option<HashMap<String, [f64; 2]>> = None;
-            let mut failures = 0usize;
-            for (_, dataset, objects) in sources.iter() {
-                let target = crate::api::core::route_target::<
-                    newvolim_api_contracts::endpoints::DatasetFeatures,
-                >(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                );
-                let Ok(manifest) = (match target {
-                    Ok(target) => get_route_abortable(&target, ticket.signal()).await,
-                    Err(error) => Err(error.into()),
-                }) else {
-                    failures += 1;
-                    continue;
-                };
-                let current = manifest
-                    .objects
-                    .into_iter()
-                    .find(|summary| summary.name == *objects)
-                    .map(|summary| {
-                        summary
-                            .columns
-                            .into_iter()
-                            .filter_map(|column| {
-                                column.numeric.then_some((column.name, column.range?))
-                            })
-                            .collect::<HashMap<_, _>>()
-                    })
-                    .unwrap_or_default();
-                if let Some(common) = &mut common {
-                    common.retain(|name, range| {
-                        let Some(next) = current.get(name) else {
-                            return false;
-                        };
-                        range[0] = range[0].min(next[0]);
-                        range[1] = range[1].max(next[1]);
-                        true
-                    });
-                } else {
-                    common = Some(current);
-                }
-            }
-            if !request_authority.finish(&ticket) {
-                return;
-            }
-            let ranges = common.unwrap_or_default();
-            let mut columns = ranges.keys().cloned().collect::<Vec<_>>();
-            columns.sort();
-            let preferred = columns
-                .iter()
-                .find(|name| {
-                    let name = name.to_ascii_lowercase();
-                    (name.contains("fluor") || name.contains("intensity") || name.contains("mean"))
-                        && !matches!(name.as_str(), "x" | "y" | "z")
-                })
-                .cloned()
-                .or_else(|| columns.first().cloned());
-            statistic_ranges.set(ranges);
-            statistic_columns.set(columns);
-            if let Some(column) = preferred {
-                statistic_column.set(column);
-            } else {
-                statistic_error.set(Some("The wells have no numeric property in common.".into()));
-            }
-            if failures > 0 {
-                statistic_error.set(Some(format!(
-                    "Could not read measurements from {failures} wells."
-                )));
-            }
-            statistic_catalog_loading.set(false);
-        });
-    });
-    let plot_sources = Rc::clone(&statistic_sources);
-    Effect::new(move |_| {
-        if session.plate.display.get() != PlateDisplayMode::Statistics {
-            return;
-        }
-        let column = statistic_column.get();
-        if column.is_empty() {
-            return;
-        }
-        let x_range = statistic_ranges.get().get(&column).copied();
-        statistic_plots.set(HashMap::new());
-        statistic_loading.set(true);
-        statistic_error.set(None);
-        let origin = session.origin.get_untracked();
-        let sources = Rc::clone(&plot_sources);
-        let catalog = PlateStatisticCatalogKey {
-            origin: origin.clone(),
-            connection_generation: session.request_authority().connection_generation(),
-            plate_id: statistic_plate_id.get_value(),
-            sources: sources.as_ref().clone(),
-        };
-        let key = PlateStatisticPlotKey {
-            catalog,
-            column: column.clone(),
-            x_range: x_range.map(|range| range.map(f64::to_bits)),
-        };
-        let Ok(ticket) = plot_authority.issue(key) else {
-            return;
-        };
-        let request_authority = plot_authority;
-        spawn_local(async move {
-            let mut failures = 0usize;
-            for (well, dataset, objects) in sources.iter() {
-                let request = GatePlotRequest {
-                    kind: GatePlotKind::Histogram,
-                    x: column.clone(),
-                    y: None,
-                    color: None,
-                    x_range,
-                    bins: 48,
-                    gate: GateDefinition::default(),
-                };
-                let target = crate::api::core::route_target::<
-                    newvolim_api_contracts::endpoints::ObjectGatePlot,
-                >(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                        dataset: dataset.clone(),
-                        objects: objects.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                );
-                match match target {
-                    Ok(target) => post_route_abortable(&target, &request, ticket.signal()).await,
-                    Err(error) => Err(error.into()),
-                } {
-                    Ok(plot) if request_authority.accepts(&ticket) => {
-                        statistic_plots.update(|plots| {
-                            plots.insert(well.clone(), plot);
-                        });
-                    }
-                    Ok(_) => return,
-                    Err(_) => failures += 1,
-                }
-            }
-            if request_authority.finish(&ticket) {
-                statistic_loading.set(false);
-                if failures > 0 {
-                    statistic_error.set(Some(format!(
-                        "{failures} well{} did not contain this property.",
-                        if failures == 1 { "" } else { "s" }
-                    )));
-                }
-            }
-        });
     });
     view! {
         <div class="plate-workspace">
@@ -374,7 +154,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                 </label>
                 <Show when=move || session.plate.display.get() == PlateDisplayMode::Statistics>
                     <label>"Property"
-                        <select disabled=move || statistic_columns.get().is_empty() on:change=move |ev| statistic_column.set(event_target_value(&ev))>
+                        <select disabled=move || statistic_columns.get().is_empty() on:change=move |ev| statistics.dispatch(PlateStatisticsCommand::SelectColumn(event_target_value(&ev)))>
                             {move || statistic_columns.get().into_iter().map(|column| {
                                 let selected_column = column.clone();
                                 let label = column.clone();
