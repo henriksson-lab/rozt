@@ -10,7 +10,7 @@ impl FromRef<AppState> for SamContext {
             state.catalog.clone(),
             state.sessions.clone(),
             state.features.clone(),
-            state.auth.clone(),
+            state.auth.audit_events(),
             state.model_catalog.clone(),
             state.sam.clone(),
             state.sam_masks.clone(),

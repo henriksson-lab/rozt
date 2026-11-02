@@ -1,5 +1,5 @@
 //! Shared server service adapters and route registration helpers.
-use crate::auth_store::AuthStore;
+use crate::auth_store::ViewSessionStore;
 use crate::render::context::{current_view_scope, REQUEST_VIEW_SCOPE};
 use axum::{
     body::Body,
@@ -66,7 +66,7 @@ where
 }
 
 pub(super) async fn isolate_view_recipe(
-    State(auth): State<AuthStore>,
+    State(view_sessions): State<ViewSessionStore>,
     request: Request<Body>,
     next: middleware::Next,
 ) -> Response {
@@ -85,7 +85,7 @@ pub(super) async fn isolate_view_recipe(
         .map(str::to_owned)
         .or(query_scope);
     let scope = match scope.filter(|_| !bootstrap_route) {
-        Some(scope) => match auth.validate_view_session(&scope) {
+        Some(scope) => match view_sessions.validate(&scope) {
             Ok(scope) => Some(scope),
             Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
         },

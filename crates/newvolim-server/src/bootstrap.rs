@@ -8,7 +8,7 @@ use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{self, owner::AnnotationStore},
     app_state::{AppState, CatalogRouteState},
-    auth_store::{self, AuthStore},
+    auth_store::AuthStore,
     batch_backend::SlurmBackendConfig,
     catalog::{
         config::{CatalogSourceConfig, RegistryConfig},
@@ -287,7 +287,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             args.secure_cookie,
             args.session_lifetime_hours,
         )?;
-        run_admin_command(&auth, command)?;
+        run_admin_command(&auth.accounts(), command)?;
         return Ok(());
     }
     if args.allow_root.is_empty() {
@@ -299,7 +299,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         args.secure_cookie,
         args.session_lifetime_hours,
     )?;
-    if auth.required() && auth.enabled_user_count()? == 0 {
+    if auth.authentication().required() && auth.accounts().enabled_user_count()? == 0 {
         eprintln!(
             "warning: login is required but {} has no enabled accounts, so nobody can sign in. \
              Add one with `newvolim-server --auth-db {} users add <name>` or offer guest access \
@@ -682,7 +682,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     for (clear_id, job_ids) in clear_coordinator.prepared_clear_intents()? {
         clear_coordinator.reconcile_prepared_clear(
             &clear_id,
-            state.auth.clear_tombstones_match(&clear_id, &job_ids)?,
+            state.auth.job_clears().matches(&clear_id, &job_ids)?,
         )?;
     }
     state.uploads.reconcile_leases(
@@ -837,26 +837,29 @@ fn default_auth_db() -> Option<PathBuf> {
         .map(|root| root.join("rozt/auth.sqlite3"))
 }
 
-fn run_admin_command(auth: &AuthStore, command: Command) -> Result<(), String> {
+fn run_admin_command(
+    accounts: &crate::auth_store::AccountStore,
+    command: Command,
+) -> Result<(), String> {
     match command {
         Command::Users { command } => match command {
             UserCommand::Add {
                 username,
                 password_stdin,
                 readonly,
-            } => auth.add_user(&username, &read_password(password_stdin, true)?, readonly)?,
-            UserCommand::Readonly { username, off } => auth.set_readonly(&username, !off)?,
+            } => accounts.add_user(&username, &read_password(password_stdin, true)?, readonly)?,
+            UserCommand::Readonly { username, off } => accounts.set_readonly(&username, !off)?,
             UserCommand::Guest { command } => match command {
-                GuestCommand::Enable { writable } => auth.set_guest(true, writable)?,
-                GuestCommand::Disable => auth.set_guest(false, false)?,
+                GuestCommand::Enable { writable } => accounts.set_guest(true, writable)?,
+                GuestCommand::Disable => accounts.set_guest(false, false)?,
             },
             UserCommand::SetPassword {
                 username,
                 password_stdin,
-            } => auth.set_password(&username, &read_password(password_stdin, true)?)?,
-            UserCommand::Disable { username } => auth.disable_user(&username)?,
+            } => accounts.set_password(&username, &read_password(password_stdin, true)?)?,
+            UserCommand::Disable { username } => accounts.disable_user(&username)?,
             UserCommand::List => {
-                for user in auth.users()? {
+                for user in accounts.users()? {
                     let mut flags = vec![if user.enabled { "enabled" } else { "disabled" }];
                     if user.readonly {
                         flags.push("readonly");
@@ -896,8 +899,8 @@ pub(super) fn app_router(
     cors_origins: Vec<HeaderValue>,
     page_dir: Option<PathBuf>,
 ) -> Router {
-    let auth = state.auth.clone();
-    let view_sessions = auth.clone();
+    let auth = (state.auth.authentication(), state.auth.audit_events());
+    let view_sessions = state.auth.view_sessions();
     let router = Router::new()
         .bound_json_route::<endpoints::Health, _, _>(health)
         .bound_json_route::<endpoints::VesselTracingPreview, _, _>(vessel_tracing::preview)
@@ -1198,7 +1201,7 @@ pub(super) fn app_router(
                 .allow_headers([
                     header::CONTENT_TYPE,
                     HeaderName::from_static("x-rozt-view"),
-                    HeaderName::from_static(auth_store::CSRF_HEADER_NAME),
+                    HeaderName::from_static(crate::views::auth::CSRF_HEADER_NAME),
                 ])
                 .allow_credentials(true),
         );

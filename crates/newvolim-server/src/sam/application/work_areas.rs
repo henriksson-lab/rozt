@@ -87,8 +87,8 @@ pub(crate) fn delete_work_area(
         .delete_work_area(owner, dataset, id)
         .map_err(SamError::not_found)?;
     context
-        .auth
-        .audit(owner, "sam.work_area_delete", &format!("{dataset}/{id}"))
+        .audit
+        .record(owner, "sam.work_area_delete", &format!("{dataset}/{id}"))
         .map_err(SamError::internal)
 }
 

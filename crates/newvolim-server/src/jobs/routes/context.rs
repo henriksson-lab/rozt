@@ -55,7 +55,11 @@ impl FromRef<AppState> for UploadApplicationContext {
 
 impl FromRef<AppState> for JobControlContext {
     fn from_ref(state: &AppState) -> Self {
-        Self::new(state.jobs.clone(), state.auth.clone())
+        Self::new(
+            state.jobs.clone(),
+            state.auth.audit_events(),
+            state.auth.job_clears(),
+        )
     }
 }
 
@@ -95,7 +99,11 @@ fn resolution(state: &AppState) -> JobResolutionContext {
 
 impl FromRef<AppState> for JobAdmissionContext {
     fn from_ref(state: &AppState) -> Self {
-        JobAdmissionContext::new(resolution(state), state.jobs.clone(), state.auth.clone())
+        JobAdmissionContext::new(
+            resolution(state),
+            state.jobs.clone(),
+            state.auth.audit_events(),
+        )
     }
 }
 
@@ -107,13 +115,21 @@ impl FromRef<AppState> for JobResolutionContext {
 
 impl FromRef<AppState> for JobBatchContext {
     fn from_ref(state: &AppState) -> Self {
-        JobBatchContext::new(resolution(state), state.jobs.clone(), state.auth.clone())
+        JobBatchContext::new(
+            resolution(state),
+            state.jobs.clone(),
+            state.auth.audit_events(),
+        )
     }
 }
 
 impl FromRef<AppState> for JobRetryContext {
     fn from_ref(state: &AppState) -> Self {
-        JobRetryContext::new(resolution(state), state.jobs.clone(), state.auth.clone())
+        JobRetryContext::new(
+            resolution(state),
+            state.jobs.clone(),
+            state.auth.audit_events(),
+        )
     }
 }
 

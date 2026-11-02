@@ -87,8 +87,8 @@ pub(crate) async fn create_annotation_snapshot(
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
-        .auth
-        .audit(
+        .audit
+        .record(
             &identity.0,
             "annotation_snapshot.create",
             &format!("{dataset}/{}", snapshot.snapshot_id),

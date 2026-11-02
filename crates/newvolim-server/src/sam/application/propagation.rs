@@ -261,8 +261,8 @@ pub(crate) async fn commit(
                 .invalidate_discovery()
                 .map_err(|message| SamError::new(SamErrorKind::Internal, message))?;
             context
-                .auth
-                .audit(
+                .audit
+                .record(
                     &owner,
                     "sam.propagation.commit",
                     &format!("{dataset}/{}", published.name),

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::owner::AnnotationStore,
-    auth_store::AuthStore,
+    auth_store::{AuditEventStore, AuthStore, AuthenticationService},
     catalog::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
@@ -113,13 +113,13 @@ impl CatalogRouteState {
 
 #[derive(Clone)]
 pub(super) struct AuthRouteState {
-    pub(super) auth: AuthStore,
+    pub(super) authentication: AuthenticationService,
 }
 
 impl axum::extract::FromRef<AppState> for AuthRouteState {
     fn from_ref(state: &AppState) -> Self {
         Self {
-            auth: state.auth.clone(),
+            authentication: state.auth.authentication(),
         }
     }
 }
@@ -187,7 +187,7 @@ pub(super) struct AnnotationSnapshotRouteState {
     pub(super) sessions: SessionStore,
     pub(super) annotation_snapshots: AnnotationSnapshotStore,
     pub(super) sam_masks: SamMaskStore,
-    pub(super) auth: AuthStore,
+    pub(super) audit: AuditEventStore,
 }
 
 #[derive(Clone)]
@@ -196,7 +196,7 @@ pub(super) struct SavedViewRouteState {
     catalog_scan: CatalogScanCoordinator,
     registry_config: RegistryConfig,
     pub(super) sessions: SessionStore,
-    pub(super) auth: AuthStore,
+    pub(super) audit: AuditEventStore,
     pub(super) annotations: AnnotationStore,
     pub(super) features: FeatureStore,
     pub(super) movies: MovieStore,
@@ -210,7 +210,7 @@ impl axum::extract::FromRef<AppState> for SavedViewRouteState {
             catalog_scan: state.catalog_scan.clone(),
             registry_config: state.registry_config.clone(),
             sessions: state.sessions.clone(),
-            auth: state.auth.clone(),
+            audit: state.auth.audit_events(),
             annotations: state.annotations.clone(),
             features: state.features.clone(),
             movies: state.movies.clone(),
@@ -251,7 +251,7 @@ impl axum::extract::FromRef<AppState> for AnnotationSnapshotRouteState {
             sessions: state.sessions.clone(),
             annotation_snapshots: state.annotation_snapshots.clone(),
             sam_masks: state.sam_masks.clone(),
-            auth: state.auth.clone(),
+            audit: state.auth.audit_events(),
         }
     }
 }

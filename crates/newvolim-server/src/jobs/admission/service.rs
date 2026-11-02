@@ -81,12 +81,12 @@ impl From<CatalogAccessError> for JobAdmissionError {
 #[derive(Clone)]
 struct JobAdmissionService {
     jobs: JobStore,
-    auth: crate::auth_store::AuthStore,
+    audit: crate::auth_store::AuditEventStore,
 }
 
 impl JobAdmissionService {
-    fn new(jobs: JobStore, auth: crate::auth_store::AuthStore) -> Self {
-        Self { jobs, auth }
+    fn new(jobs: JobStore, audit: crate::auth_store::AuditEventStore) -> Self {
+        Self { jobs, audit }
     }
 
     async fn admit(
@@ -127,7 +127,7 @@ impl JobAdmissionService {
             kind: JobAdmissionErrorKind::Invalid,
             message,
         })?;
-        if let Err(message) = self.auth.audit(&actor, "job.submit", &job.id) {
+        if let Err(message) = self.audit.record(&actor, "job.submit", &job.id) {
             eprintln!("job submit audit failed after commit: {message}");
         }
         Ok(job)

@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::owner::AnnotationStore,
-    auth_store::AuthStore,
+    auth_store::{AuditEventStore, JobClearStore},
     catalog::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
@@ -232,23 +232,27 @@ impl JobResolutionContext {
 pub(crate) struct JobAdmissionContext {
     resolution: JobResolutionContext,
     jobs: JobStore,
-    auth: AuthStore,
+    audit: AuditEventStore,
 }
 
 impl JobAdmissionContext {
-    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore, auth: AuthStore) -> Self {
+    pub(crate) fn new(
+        resolution: JobResolutionContext,
+        jobs: JobStore,
+        audit: AuditEventStore,
+    ) -> Self {
         Self {
             resolution,
             jobs,
-            auth,
+            audit,
         }
     }
 
     pub(crate) fn resolution(&self) -> &JobResolutionContext {
         &self.resolution
     }
-    pub(crate) fn into_parts(self) -> (JobResolutionContext, JobStore, AuthStore) {
-        (self.resolution, self.jobs, self.auth)
+    pub(crate) fn into_parts(self) -> (JobResolutionContext, JobStore, AuditEventStore) {
+        (self.resolution, self.jobs, self.audit)
     }
 }
 
@@ -256,15 +260,19 @@ impl JobAdmissionContext {
 pub(crate) struct JobBatchContext {
     resolution: JobResolutionContext,
     jobs: JobStore,
-    auth: AuthStore,
+    audit: AuditEventStore,
 }
 
 impl JobBatchContext {
-    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore, auth: AuthStore) -> Self {
+    pub(crate) fn new(
+        resolution: JobResolutionContext,
+        jobs: JobStore,
+        audit: AuditEventStore,
+    ) -> Self {
         Self {
             resolution,
             jobs,
-            auth,
+            audit,
         }
     }
 
@@ -281,7 +289,7 @@ impl JobBatchContext {
         JobAdmissionContext::new(
             self.resolution.clone(),
             self.jobs.clone(),
-            self.auth.clone(),
+            self.audit.clone(),
         )
     }
 }
@@ -290,15 +298,19 @@ impl JobBatchContext {
 pub(crate) struct JobRetryContext {
     resolution: JobResolutionContext,
     jobs: JobStore,
-    auth: AuthStore,
+    audit: AuditEventStore,
 }
 
 impl JobRetryContext {
-    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore, auth: AuthStore) -> Self {
+    pub(crate) fn new(
+        resolution: JobResolutionContext,
+        jobs: JobStore,
+        audit: AuditEventStore,
+    ) -> Self {
         Self {
             resolution,
             jobs,
-            auth,
+            audit,
         }
     }
 
@@ -308,8 +320,8 @@ impl JobRetryContext {
     pub(crate) fn jobs(&self) -> &JobStore {
         &self.jobs
     }
-    pub(crate) fn auth(&self) -> &AuthStore {
-        &self.auth
+    pub(crate) fn audit(&self) -> &AuditEventStore {
+        &self.audit
     }
 }
 
@@ -351,14 +363,16 @@ impl JobDraftStoreContext {
 #[derive(Clone)]
 pub(crate) struct JobControlContext {
     store: JobApplicationStore,
-    auth: AuthStore,
+    audit: AuditEventStore,
+    clears: JobClearStore,
 }
 
 impl JobControlContext {
-    pub(crate) fn new(jobs: JobStore, auth: AuthStore) -> Self {
+    pub(crate) fn new(jobs: JobStore, audit: AuditEventStore, clears: JobClearStore) -> Self {
         Self {
             store: JobApplicationStore::new(jobs),
-            auth,
+            audit,
+            clears,
         }
     }
 
@@ -366,8 +380,12 @@ impl JobControlContext {
         &self.store
     }
 
-    pub(in crate::jobs::application) fn auth(&self) -> &AuthStore {
-        &self.auth
+    pub(in crate::jobs::application) fn audit(&self) -> &AuditEventStore {
+        &self.audit
+    }
+
+    pub(in crate::jobs::application) fn clears(&self) -> &JobClearStore {
+        &self.clears
     }
 }
 

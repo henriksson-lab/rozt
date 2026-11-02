@@ -59,7 +59,7 @@ pub(crate) async fn mutate_job(
     mutation: JobMutation,
 ) -> Result<JobSummary, OperationsError> {
     let store = state.store().clone();
-    let auth = state.auth().clone();
+    let audit = state.audit().clone();
     let action = mutation.audit_action();
     let subject = id.clone();
     bounded_storage(move || {
@@ -72,7 +72,7 @@ pub(crate) async fn mutate_job(
             JobMutation::RetryCleanup => store.coordinator().retry_cleanup(&id),
         };
         if result.is_ok() {
-            if let Err(message) = auth.audit(&actor, action, &subject) {
+            if let Err(message) = audit.record(&actor, action, &subject) {
                 eprintln!("{action} audit failed after commit: {message}");
             }
         }
@@ -224,7 +224,7 @@ pub(crate) async fn retry_job(
     .await
     .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
     .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    if let Err(message) = state.auth().audit(&job.submitter, "job.retry", &job.id) {
+    if let Err(message) = state.audit().record(&job.submitter, "job.retry", &job.id) {
         eprintln!("job retry audit failed after commit: {message}");
     }
     Ok(job)
@@ -236,13 +236,13 @@ pub(crate) async fn clear_job(
     id: String,
 ) -> Result<(), OperationsError> {
     let coordinator = state.store().coordinator();
-    let auth = state.auth().clone();
+    let clears = state.clears().clone();
     let completion = bounded_storage(move || {
         coordinator.clear_one(&id, |transaction, details| {
             let detail = details
                 .first()
                 .ok_or_else(|| "clear transaction has no job".to_owned())?;
-            auth.record_job_tombstone(transaction, detail, &actor)
+            clears.record(transaction, detail, &actor)
         })
     })
     .await
@@ -260,10 +260,10 @@ pub(crate) async fn clear_completed_jobs(
     actor: String,
 ) -> Result<Vec<String>, OperationsError> {
     let coordinator = state.store().coordinator();
-    let auth = state.auth().clone();
+    let clears = state.clears().clone();
     let completion = bounded_storage(move || {
         coordinator.clear_completed(|transaction, planned| {
-            auth.record_job_tombstones(transaction, planned, &actor)
+            clears.record_many(transaction, planned, &actor)
         })
     })
     .await

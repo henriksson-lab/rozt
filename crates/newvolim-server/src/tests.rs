@@ -11,7 +11,7 @@ use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{layer::AnnotationLayer, owner::AnnotationStore},
     app_state::AppState,
-    auth_store::{self, AuthStore},
+    auth_store::AuthStore,
     bootstrap::app_router,
     catalog::{
         self,
@@ -2665,7 +2665,7 @@ async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
         StatusCode::UNAUTHORIZED
     );
 
-    let viewer = auth_store_test_headers(&auth.login("viewer", "password1").unwrap().1);
+    let viewer = auth_store_test_headers(&auth.login("viewer", "password1").unwrap());
     assert_eq!(
         call("GET", "/v1/datasets", Some(&viewer))
             .await
@@ -2701,7 +2701,7 @@ async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
     );
 
     // A full account passes the gate, and the audited operation is logged before it runs.
-    let editor = auth_store_test_headers(&auth.login("editor", "password2").unwrap().1);
+    let editor = auth_store_test_headers(&auth.login("editor", "password2").unwrap());
     assert_ne!(
         call("POST", "/v1/datasets/rescan", Some(&editor))
             .await
@@ -2729,11 +2729,13 @@ async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
     assert!(!submit.allowed && submit.audited);
 }
 
-fn auth_store_test_headers(cookies: &[String]) -> HeaderMap {
-    let pairs: Vec<&str> = cookies
-        .iter()
-        .map(|cookie| cookie.split(';').next().unwrap())
-        .collect();
+fn auth_store_test_headers(issued: &crate::auth_store::IssuedSession) -> HeaderMap {
+    let credentials = &issued.credentials;
+    let pairs = [
+        format!("rozt_session={}", credentials.session_token),
+        format!("rozt_csrf={}", credentials.csrf_token),
+        format!("rozt_view={}", credentials.view_session.as_str()),
+    ];
     let mut headers = HeaderMap::new();
     headers.insert(
         header::COOKIE,
@@ -2744,7 +2746,7 @@ fn auth_store_test_headers(cookies: &[String]) -> HeaderMap {
         .find_map(|pair| pair.strip_prefix("rozt_csrf="))
         .unwrap();
     headers.insert(
-        auth_store::CSRF_HEADER_NAME,
+        crate::views::auth::CSRF_HEADER_NAME,
         HeaderValue::from_str(csrf).unwrap(),
     );
     headers

@@ -2,9 +2,9 @@
 
 use super::SamError;
 use crate::{
-    auth_store::AuthStore, catalog::service::CatalogSnapshotStore, features::store::FeatureStore,
-    model_catalog::ModelCatalog, sam_mask_store::SamMaskStore, sam_worker::SamWorker,
-    session_store::SessionStore,
+    auth_store::AuditEventStore, catalog::service::CatalogSnapshotStore,
+    features::store::FeatureStore, model_catalog::ModelCatalog, sam_mask_store::SamMaskStore,
+    sam_worker::SamWorker, session_store::SessionStore,
 };
 use std::path::PathBuf;
 
@@ -13,7 +13,7 @@ pub(crate) struct SamContext {
     catalog: CatalogSnapshotStore,
     pub(crate) sessions: SessionStore,
     pub(crate) features: FeatureStore,
-    pub(crate) auth: AuthStore,
+    pub(crate) audit: AuditEventStore,
     pub(crate) model_catalog: ModelCatalog,
     pub(crate) worker: Option<SamWorker>,
     pub(crate) masks: SamMaskStore,
@@ -24,7 +24,7 @@ impl SamContext {
         catalog: CatalogSnapshotStore,
         sessions: SessionStore,
         features: FeatureStore,
-        auth: AuthStore,
+        audit: AuditEventStore,
         model_catalog: ModelCatalog,
         worker: Option<SamWorker>,
         masks: SamMaskStore,
@@ -33,7 +33,7 @@ impl SamContext {
             catalog,
             sessions,
             features,
-            auth,
+            audit,
             model_catalog,
             worker,
             masks,

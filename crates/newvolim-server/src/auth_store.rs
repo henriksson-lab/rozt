@@ -9,29 +9,91 @@ use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use axum::http::HeaderMap;
 use newvolim_protocol::{AuthSession, JobDetail, ViewSessionId};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const COOKIE_NAME: &str = "rozt_session";
-const VIEW_COOKIE_NAME: &str = "rozt_view";
 /// The passwordless guest account. Its stored password hash is empty, which no password
 /// verifies, so the only way in is [`AuthStore::login_guest`] while the account is enabled.
 pub const GUEST_USERNAME: &str = "guest";
-const CSRF_COOKIE_NAME: &str = "rozt_csrf";
-pub const CSRF_HEADER_NAME: &str = "x-rozt-csrf";
 
 #[derive(Clone)]
 pub struct AuthStore {
-    connection: Arc<Mutex<Connection>>,
+    accounts: AccountStore,
+    authentication: AuthenticationService,
+    view_sessions: ViewSessionStore,
+    audit_events: AuditEventStore,
+    job_clears: JobClearStore,
+}
+
+#[derive(Clone)]
+struct AuthDatabase(Arc<Mutex<Connection>>);
+
+/// Administrative account persistence. It cannot authenticate requests or mutate job history.
+#[derive(Clone)]
+pub struct AccountStore {
+    database: AuthDatabase,
+    audit: AuditEventStore,
+}
+
+/// Login, durable browser-session and CSRF authority. Inputs and outputs are transport-neutral;
+/// HTTP cookie parsing and formatting belongs to the route adapter.
+#[derive(Clone)]
+pub struct AuthenticationService {
+    database: AuthDatabase,
+    accounts: AccountStore,
     required: bool,
     secure_cookie: bool,
     session_lifetime_ms: u64,
-    view_sessions: Arc<Mutex<HashMap<String, u64>>>,
-    view_issue_times: Arc<Mutex<BoundedRateRegistry>>,
+    view_sessions: ViewSessionStore,
     login_attempts: Arc<Mutex<BoundedRateRegistry>>,
+}
+
+/// In-memory browser view-scope registry used by render request isolation.
+#[derive(Clone)]
+pub struct ViewSessionStore {
+    sessions: Arc<Mutex<HashMap<String, u64>>>,
+    issue_times: Arc<Mutex<BoundedRateRegistry>>,
+    lifetime_ms: u64,
+}
+
+/// Append-only bounded audit authority.
+#[derive(Clone)]
+pub struct AuditEventStore(AuthDatabase);
+
+/// Durable record of destructive job-clear operations.
+#[derive(Clone)]
+pub struct JobClearStore(AuthDatabase);
+
+/// Opaque browser credentials produced by authentication. HTTP adapters decide how these values
+/// are transported and are the only code that knows cookie names or syntax.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssuedCredentials {
+    pub session_token: String,
+    pub csrf_token: String,
+    pub view_session: ViewSessionId,
+}
+
+#[derive(Clone, Debug)]
+pub struct IssuedSession {
+    pub session: AuthSession,
+    pub credentials: IssuedCredentials,
+}
+
+/// A session bootstrap result. `issued_view_session` is present only when the caller did not
+/// provide a live view scope and therefore needs to persist the new scope in its transport.
+#[derive(Clone, Debug)]
+pub struct SessionSnapshot {
+    pub session: AuthSession,
+    pub issued_view_session: Option<ViewSessionId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BrowserCookiePolicy {
+    pub secure: bool,
+    pub session_max_age_seconds: u64,
+    pub view_max_age_seconds: u64,
 }
 
 #[derive(Debug)]
@@ -166,34 +228,28 @@ pub struct Principal {
     pub readonly: bool,
 }
 
-impl AuthStore {
-    const MAX_VIEW_SESSIONS: usize = 16_384;
-    const MAX_VIEW_ISSUES_PER_MINUTE: usize = 128;
-    const MAX_LOGIN_ATTEMPTS_PER_MINUTE: usize = 8;
-    const MAX_LOGIN_ATTEMPTS_PER_SOURCE_MINUTE: usize = 32;
-    const MAX_RATE_KEYS: usize = 16_384;
-    const MAX_SESSIONS_GLOBAL: u64 = 65_536;
-    const MAX_SESSIONS_PER_USER: u64 = 64;
-    const MAX_AUDIT_EVENTS: u64 = 100_000;
+impl ViewSessionStore {
+    const MAX_SESSIONS: usize = 16_384;
+    const MAX_ISSUES_PER_MINUTE: usize = 128;
 
-    fn issue_view_session(&self, authority: &str) -> Result<ViewSessionId, String> {
+    fn issue(&self, authority: &str) -> Result<ViewSessionId, String> {
         let now = now_ms();
         {
             let mut issued = self
-                .view_issue_times
+                .issue_times
                 .lock()
                 .map_err(|_| "view-session admission lock was poisoned".to_owned())?;
             issued
-                .admit(authority, now, 60_000, Self::MAX_VIEW_ISSUES_PER_MINUTE)
+                .admit(authority, now, 60_000, Self::MAX_ISSUES_PER_MINUTE)
                 .map_err(|_| "view-session issuance is temporarily rate limited".to_owned())?;
         }
-        let expires = now.saturating_add(self.session_lifetime_ms.max(60 * 60 * 1000));
+        let expires = now.saturating_add(self.lifetime_ms.max(60 * 60 * 1000));
         let mut sessions = self
-            .view_sessions
+            .sessions
             .lock()
             .map_err(|_| "view-session registry lock was poisoned".to_owned())?;
         sessions.retain(|_, expiry| *expiry > now);
-        if sessions.len() >= Self::MAX_VIEW_SESSIONS {
+        if sessions.len() >= Self::MAX_SESSIONS {
             return Err("view-session capacity is temporarily exhausted".into());
         }
         let token = Uuid::new_v4().to_string();
@@ -201,27 +257,53 @@ impl AuthStore {
         ViewSessionId::from_server_token(token).map_err(str::to_owned)
     }
 
-    fn issue_render_client() -> newvolim_protocol::RenderClientId {
-        let value = Uuid::new_v4().as_u128();
-        let folded = (value as u64) ^ ((value >> 64) as u64);
-        newvolim_protocol::RenderClientId::new(
-            std::num::NonZeroU64::new(folded).unwrap_or(std::num::NonZeroU64::MIN),
-        )
-    }
-
-    pub fn validate_view_session(&self, id: &str) -> Result<ViewSessionId, String> {
+    pub fn validate(&self, id: &str) -> Result<ViewSessionId, String> {
         let parsed = ViewSessionId::from_server_token(id.to_owned()).map_err(str::to_owned)?;
         let now = now_ms();
         let mut sessions = self
-            .view_sessions
+            .sessions
             .lock()
             .map_err(|_| "view-session registry lock was poisoned".to_owned())?;
         sessions.retain(|_, expiry| *expiry > now);
         let expiry = sessions
             .get_mut(id)
             .ok_or_else(|| "unknown or expired view session".to_owned())?;
-        *expiry = now.saturating_add(self.session_lifetime_ms.max(60 * 60 * 1000));
+        *expiry = now.saturating_add(self.lifetime_ms.max(60 * 60 * 1000));
         Ok(parsed)
+    }
+
+    fn revoke(&self, id: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(id);
+        }
+    }
+}
+
+impl AuthDatabase {
+    fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.0
+            .lock()
+            .map_err(|_| "auth database lock was poisoned".into())
+    }
+}
+
+impl AuthStore {
+    const MAX_RATE_KEYS: usize = 16_384;
+
+    pub fn accounts(&self) -> AccountStore {
+        self.accounts.clone()
+    }
+    pub fn authentication(&self) -> AuthenticationService {
+        self.authentication.clone()
+    }
+    pub fn view_sessions(&self) -> ViewSessionStore {
+        self.view_sessions.clone()
+    }
+    pub fn audit_events(&self) -> AuditEventStore {
+        self.audit_events.clone()
+    }
+    pub fn job_clears(&self) -> JobClearStore {
+        self.job_clears.clone()
     }
 
     pub fn open(
@@ -275,26 +357,45 @@ impl AuthStore {
             )
             .map_err(|error| format!("initialize auth database: {error}"))?;
         migrate_auth_schema(&mut connection)?;
-        let store = Self {
-            connection: Arc::new(Mutex::new(connection)),
+        let database = AuthDatabase(Arc::new(Mutex::new(connection)));
+        let audit_events = AuditEventStore(database.clone());
+        let accounts = AccountStore {
+            database: database.clone(),
+            audit: audit_events.clone(),
+        };
+        let session_lifetime_ms = session_lifetime_hours.saturating_mul(60 * 60 * 1000);
+        let view_sessions = ViewSessionStore {
+            sessions: Default::default(),
+            issue_times: Arc::new(Mutex::new(BoundedRateRegistry::new(Self::MAX_RATE_KEYS))),
+            lifetime_ms: session_lifetime_ms,
+        };
+        let authentication = AuthenticationService {
+            database: database.clone(),
+            accounts: accounts.clone(),
             required,
             secure_cookie,
-            session_lifetime_ms: session_lifetime_hours.saturating_mul(60 * 60 * 1000),
-            view_sessions: Default::default(),
-            view_issue_times: Arc::new(Mutex::new(BoundedRateRegistry::new(Self::MAX_RATE_KEYS))),
+            session_lifetime_ms,
+            view_sessions: view_sessions.clone(),
             login_attempts: Arc::new(Mutex::new(BoundedRateRegistry::new(Self::MAX_RATE_KEYS))),
+        };
+        let store = Self {
+            accounts,
+            authentication,
+            view_sessions,
+            audit_events,
+            job_clears: JobClearStore(database),
         };
         // Accounts come only from the database, created with the `users` commands: an empty
         // database creates none, so nobody can sign in until an administrator adds one.
         Ok(store)
     }
+}
 
-    pub const fn required(&self) -> bool {
-        self.required
-    }
+impl AuditEventStore {
+    const MAX_EVENTS: u64 = 100_000;
 
-    pub fn audit(&self, actor: &str, action: &str, subject: &str) -> Result<(), String> {
-        let mut connection = self.connection()?;
+    pub fn record(&self, actor: &str, action: &str, subject: &str) -> Result<(), String> {
+        let mut connection = self.0.connection()?;
         let transaction = connection
             .transaction()
             .map_err(|error| format!("begin audit transaction: {error}"))?;
@@ -304,35 +405,32 @@ impl AuthStore {
                 params![now_ms(), actor, action, subject],
             )
             .map_err(|error| format!("record audit event: {error}"))?;
-        Self::prune_audit_events(&transaction)?;
+        Self::prune(&transaction)?;
         transaction
             .commit()
             .map_err(|error| format!("commit audit event: {error}"))
     }
 
-    fn prune_audit_events(connection: &Connection) -> Result<(), String> {
+    fn prune(connection: &Connection) -> Result<(), String> {
         connection
             .execute(
                 "DELETE FROM audit_events WHERE rowid IN (
                     SELECT rowid FROM audit_events ORDER BY rowid DESC LIMIT -1 OFFSET ?1
                  )",
-                params![Self::MAX_AUDIT_EVENTS],
+                params![Self::MAX_EVENTS],
             )
             .map_err(|error| format!("prune audit events: {error}"))?;
         Ok(())
     }
+}
 
-    pub fn record_job_tombstone(
-        &self,
-        clear_id: &str,
-        detail: &JobDetail,
-        actor: &str,
-    ) -> Result<(), String> {
-        self.record_job_tombstones(clear_id, std::slice::from_ref(detail), actor)
+impl JobClearStore {
+    pub fn record(&self, clear_id: &str, detail: &JobDetail, actor: &str) -> Result<(), String> {
+        self.record_many(clear_id, std::slice::from_ref(detail), actor)
     }
 
     /// Record a bulk clear with one SQLite commit instead of two commits per job.
-    pub fn record_job_tombstones(
+    pub fn record_many(
         &self,
         clear_id: &str,
         details: &[JobDetail],
@@ -341,7 +439,7 @@ impl AuthStore {
         if details.is_empty() {
             return Ok(());
         }
-        let mut connection = self.connection()?;
+        let mut connection = self.0.connection()?;
         let transaction = connection
             .transaction()
             .map_err(|error| format!("begin job tombstone transaction: {error}"))?;
@@ -388,14 +486,14 @@ impl AuthStore {
                     .map_err(|error| format!("record job clear audit: {error}"))?;
             }
         }
-        Self::prune_audit_events(&transaction)?;
+        AuditEventStore::prune(&transaction)?;
         transaction
             .commit()
             .map_err(|error| format!("commit job tombstones: {error}"))
     }
 
-    pub fn clear_tombstones_match(&self, clear_id: &str, ids: &[String]) -> Result<bool, String> {
-        let connection = self.connection()?;
+    pub fn matches(&self, clear_id: &str, ids: &[String]) -> Result<bool, String> {
+        let connection = self.0.connection()?;
         let mut statement = connection
             .prepare("SELECT job_id FROM job_tombstones WHERE clear_id = ?1 ORDER BY job_id")
             .map_err(|error| format!("prepare clear tombstone lookup: {error}"))?;
@@ -410,13 +508,15 @@ impl AuthStore {
         expected.sort();
         Ok(actual == expected)
     }
+}
 
+impl AccountStore {
     pub fn add_user(&self, username: &str, password: &str, readonly: bool) -> Result<(), String> {
         let username = normalize_username(username)?;
         validate_password(password)?;
         let hash = password_hash(password)?;
         let now = now_ms();
-        self.connection()?
+        self.database.connection()?
             .execute(
                 "INSERT INTO users(username,password_hash,enabled,readonly,created_at_ms,updated_at_ms)
                  VALUES (?1,?2,1,?3,?4,?4)",
@@ -431,6 +531,7 @@ impl AuthStore {
     pub fn set_readonly(&self, username: &str, readonly: bool) -> Result<(), String> {
         let username = normalize_username(username)?;
         let changed = self
+            .database
             .connection()?
             .execute(
                 "UPDATE users SET readonly=?2,updated_at_ms=?3 WHERE username=?1",
@@ -440,7 +541,7 @@ impl AuthStore {
         if changed == 0 {
             return Err("user does not exist".into());
         }
-        self.audit(
+        self.audit.record(
             "admin",
             if readonly {
                 "set_readonly"
@@ -456,7 +557,7 @@ impl AuthStore {
     /// sessions.
     pub fn set_guest(&self, enabled: bool, writable: bool) -> Result<(), String> {
         let now = now_ms();
-        let mut connection = self.connection()?;
+        let mut connection = self.database.connection()?;
         let transaction = connection
             .transaction()
             .map_err(|error| format!("begin guest-account transaction: {error}"))?;
@@ -489,7 +590,7 @@ impl AuthStore {
             .commit()
             .map_err(|error| format!("commit guest account and revocation: {error}"))?;
         drop(connection);
-        self.audit(
+        self.audit.record(
             "admin",
             if enabled {
                 "enable_guest"
@@ -501,11 +602,9 @@ impl AuthStore {
     }
 
     /// Whether the login page may offer passwordless guest access.
-    pub fn guest_available(&self) -> Result<bool, String> {
-        if !self.required {
-            return Ok(false);
-        }
-        self.connection()?
+    fn passwordless_guest_enabled(&self) -> Result<bool, String> {
+        self.database
+            .connection()?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE username=?1 AND enabled=1 AND password_hash='')",
                 params![GUEST_USERNAME],
@@ -519,7 +618,7 @@ impl AuthStore {
         let username = normalize_username(username)?;
         validate_password(password)?;
         let hash = password_hash(password)?;
-        let mut connection = self.connection()?;
+        let mut connection = self.database.connection()?;
         let transaction = connection
             .transaction()
             .map_err(|error| format!("begin password transaction: {error}"))?;
@@ -542,7 +641,7 @@ impl AuthStore {
 
     pub fn disable_user(&self, username: &str) -> Result<(), String> {
         let username = normalize_username(username)?;
-        let mut connection = self.connection()?;
+        let mut connection = self.database.connection()?;
         let transaction = connection
             .transaction()
             .map_err(|error| format!("begin disable-user transaction: {error}"))?;
@@ -564,7 +663,7 @@ impl AuthStore {
     }
 
     pub fn users(&self) -> Result<Vec<UserRecord>, String> {
-        let connection = self.connection()?;
+        let connection = self.database.connection()?;
         let mut statement = connection
             .prepare(
                 "SELECT username,enabled,readonly,password_hash='' FROM users ORDER BY username",
@@ -584,12 +683,126 @@ impl AuthStore {
             .map_err(|error| error.to_string())
     }
 
-    #[cfg(test)]
-    pub fn login(
+    pub fn enabled_user_count(&self) -> Result<u64, String> {
+        self.database
+            .connection()?
+            .query_row("SELECT COUNT(*) FROM users WHERE enabled=1", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
+// Unit tests keep a compact composition-root fixture while production code can receive only the
+// narrow stores above. These forwards are deliberately absent from normal builds.
+#[cfg(test)]
+impl AuthStore {
+    const MAX_VIEW_SESSIONS: usize = ViewSessionStore::MAX_SESSIONS;
+
+    fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.authentication.database.connection()
+    }
+    fn view_registry(&self) -> &Arc<Mutex<HashMap<String, u64>>> {
+        &self.view_sessions.sessions
+    }
+    pub fn add_user(&self, username: &str, password: &str, readonly: bool) -> Result<(), String> {
+        self.accounts.add_user(username, password, readonly)
+    }
+    pub fn set_readonly(&self, username: &str, readonly: bool) -> Result<(), String> {
+        self.accounts.set_readonly(username, readonly)
+    }
+    pub fn set_guest(&self, enabled: bool, writable: bool) -> Result<(), String> {
+        self.accounts.set_guest(enabled, writable)
+    }
+    pub fn set_password(&self, username: &str, password: &str) -> Result<(), String> {
+        self.accounts.set_password(username, password)
+    }
+    pub fn users(&self) -> Result<Vec<UserRecord>, String> {
+        self.accounts.users()
+    }
+    pub fn enabled_user_count(&self) -> Result<u64, String> {
+        self.accounts.enabled_user_count()
+    }
+    pub fn guest_available(&self) -> Result<bool, String> {
+        self.authentication.guest_available()
+    }
+    pub fn login(&self, username: &str, password: &str) -> Result<IssuedSession, String> {
+        self.authentication.login(username, password)
+    }
+    pub fn login_guest(&self) -> Result<IssuedSession, String> {
+        self.authentication.login_guest()
+    }
+    pub fn login_guest_at_source(&self, source: &str) -> Result<IssuedSession, String> {
+        self.authentication.login_guest_at_source(source)
+    }
+    pub fn session(
+        &self,
+        session_token: Option<&str>,
+        view_session: Option<&str>,
+    ) -> Result<AuthSession, String> {
+        self.authentication.session(session_token, view_session)
+    }
+    pub fn session_at_source(
+        &self,
+        session_token: Option<&str>,
+        view_token: Option<&str>,
+        source: &str,
+    ) -> Result<SessionSnapshot, String> {
+        self.authentication
+            .session_at_source(session_token, view_token, source)
+    }
+    pub fn principal(&self, token: Option<&str>) -> Result<Option<Principal>, String> {
+        self.authentication.principal(token)
+    }
+    pub fn logout(
+        &self,
+        session_token: Option<&str>,
+        view_token: Option<&str>,
+    ) -> Result<(), String> {
+        self.authentication.logout(session_token, view_token)
+    }
+    pub fn validate_view_session(&self, id: &str) -> Result<ViewSessionId, String> {
+        self.view_sessions.validate(id)
+    }
+    fn start_session(
         &self,
         username: &str,
-        password: &str,
-    ) -> Result<(AuthSession, Vec<String>), String> {
+        action: &str,
+        view_authority: &str,
+        verified_password_hash: &str,
+    ) -> Result<IssuedSession, String> {
+        self.authentication
+            .start_session(username, action, view_authority, verified_password_hash)
+    }
+}
+
+impl AuthenticationService {
+    const MAX_LOGIN_ATTEMPTS_PER_MINUTE: usize = 8;
+    const MAX_LOGIN_ATTEMPTS_PER_SOURCE_MINUTE: usize = 32;
+    const MAX_SESSIONS_GLOBAL: u64 = 65_536;
+    const MAX_SESSIONS_PER_USER: u64 = 64;
+
+    fn issue_render_client() -> newvolim_protocol::RenderClientId {
+        let value = Uuid::new_v4().as_u128();
+        let folded = (value as u64) ^ ((value >> 64) as u64);
+        newvolim_protocol::RenderClientId::new(
+            std::num::NonZeroU64::new(folded).unwrap_or(std::num::NonZeroU64::MIN),
+        )
+    }
+
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    pub fn guest_available(&self) -> Result<bool, String> {
+        if !self.required {
+            return Ok(false);
+        }
+        self.accounts.passwordless_guest_enabled()
+    }
+
+    #[cfg(test)]
+    pub fn login(&self, username: &str, password: &str) -> Result<IssuedSession, String> {
         self.login_at_source("local", username, password)
     }
 
@@ -599,7 +812,7 @@ impl AuthStore {
         source: &str,
         username: &str,
         password: &str,
-    ) -> Result<(AuthSession, Vec<String>), String> {
+    ) -> Result<IssuedSession, String> {
         let admission = self.admit_login(source, username)?;
         self.login_admitted(admission, password)
     }
@@ -623,12 +836,12 @@ impl AuthStore {
         &self,
         admission: LoginAdmission,
         password: &str,
-    ) -> Result<(AuthSession, Vec<String>), String> {
+    ) -> Result<IssuedSession, String> {
         let LoginAdmission {
             attempt_key,
             username,
         } = admission;
-        let connection = self.connection()?;
+        let connection = self.database.connection()?;
         let stored: Option<(String, bool)> = connection
             .query_row(
                 "SELECT password_hash,enabled FROM users WHERE username=?1",
@@ -653,10 +866,7 @@ impl AuthStore {
     }
 
     /// Sign in as the passwordless guest, when it is enabled.
-    pub fn login_guest_at_source(
-        &self,
-        source: &str,
-    ) -> Result<(AuthSession, Vec<String>), String> {
+    pub fn login_guest_at_source(&self, source: &str) -> Result<IssuedSession, String> {
         if !self.guest_available()? {
             return Err("guest access is not enabled on this server".into());
         }
@@ -665,7 +875,7 @@ impl AuthStore {
     }
 
     #[cfg(test)]
-    pub fn login_guest(&self) -> Result<(AuthSession, Vec<String>), String> {
+    pub fn login_guest(&self) -> Result<IssuedSession, String> {
         self.login_guest_at_source("local")
     }
 
@@ -675,18 +885,16 @@ impl AuthStore {
         action: &str,
         view_authority: &str,
         verified_password_hash: &str,
-    ) -> Result<(AuthSession, Vec<String>), String> {
+    ) -> Result<IssuedSession, String> {
         let guest_available = self.guest_available()?;
         let no_accounts = self.no_accounts()?;
         // Reserve the bounded in-memory half first. Any later persistence error explicitly
         // returns it, so callers never receive a half-created identity.
-        let view_session = self.issue_view_session(view_authority)?;
+        let view_session = self.view_sessions.issue(view_authority)?;
         let rollback_view = || {
-            if let Ok(mut sessions) = self.view_sessions.lock() {
-                sessions.remove(view_session.as_str());
-            }
+            self.view_sessions.revoke(view_session.as_str());
         };
-        let mut connection = match self.connection() {
+        let mut connection = match self.database.connection() {
             Ok(connection) => connection,
             Err(error) => {
                 rollback_view();
@@ -751,7 +959,7 @@ impl AuthStore {
                     params![now, username, action],
                 )
                 .map_err(|error| format!("audit login: {error}"))?;
-            Self::prune_audit_events(&transaction)?;
+            AuditEventStore::prune(&transaction)?;
             transaction
                 .commit()
                 .map_err(|error| format!("commit login: {error}"))?;
@@ -764,75 +972,75 @@ impl AuthStore {
                 return Err(error);
             }
         };
-        let secure = if self.secure_cookie { "; Secure" } else { "" };
-        let max_age = self.session_lifetime_ms / 1000;
-        let session_cookie = format!(
-            "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
-        );
-        let csrf_cookie =
-            format!("{CSRF_COOKIE_NAME}={csrf}; Path=/; SameSite=Lax; Max-Age={max_age}{secure}");
         drop(connection);
-        let view_cookie = self.view_cookie(&view_session);
-        Ok((
-            AuthSession {
+        Ok(IssuedSession {
+            session: AuthSession {
                 required: self.required,
                 authenticated: true,
                 username: Some(username.to_owned()),
                 readonly,
                 guest_available,
                 no_accounts,
-                view_session,
+                view_session: view_session.clone(),
                 render_client: Self::issue_render_client(),
             },
-            vec![session_cookie, csrf_cookie, view_cookie],
-        ))
+            credentials: IssuedCredentials {
+                session_token: token,
+                csrf_token: csrf,
+                view_session,
+            },
+        })
     }
 
-    pub fn logout(&self, headers: &HeaderMap) -> Result<Vec<String>, String> {
-        if let Some(token) = session_cookie(headers) {
-            self.connection()?
+    pub fn logout(
+        &self,
+        session_token: Option<&str>,
+        view_session: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(token) = session_token {
+            self.database
+                .connection()?
                 .execute(
                     "DELETE FROM sessions WHERE token_hash=?1",
                     params![token_hash(token)],
                 )
                 .map_err(|error| format!("revoke session: {error}"))?;
         }
-        if let Some(token) = named_cookie(headers, VIEW_COOKIE_NAME) {
-            if let Ok(mut sessions) = self.view_sessions.lock() {
-                sessions.remove(token);
-            }
+        if let Some(token) = view_session {
+            self.view_sessions.revoke(token);
         }
-        let secure = if self.secure_cookie { "; Secure" } else { "" };
-        Ok(vec![
-            format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"),
-            format!("{CSRF_COOKIE_NAME}=; Path=/; SameSite=Lax; Max-Age=0{secure}"),
-            format!("{VIEW_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"),
-        ])
+        Ok(())
     }
 
     #[cfg(test)]
-    pub fn session(&self, headers: &HeaderMap) -> Result<AuthSession, String> {
-        self.session_with_cookie(headers)
-            .map(|(session, _)| session)
+    pub fn session(
+        &self,
+        session_token: Option<&str>,
+        view_session: Option<&str>,
+    ) -> Result<AuthSession, String> {
+        self.session_at_source(session_token, view_session, "local")
+            .map(|snapshot| snapshot.session)
     }
 
     /// Return one stable browser-bound view scope. A normal browser receives the cookie on its
     /// first bootstrap and all later auth polling renews that exact scope instead of minting an
     /// unbounded stream of tokens.
     #[cfg(test)]
-    pub fn session_with_cookie(
+    pub fn session_snapshot(
         &self,
-        headers: &HeaderMap,
-    ) -> Result<(AuthSession, Vec<String>), String> {
-        self.session_with_cookie_at_source(headers, "local")
+        session_token: Option<&str>,
+        view_session: Option<&str>,
+    ) -> Result<SessionSnapshot, String> {
+        self.session_at_source(session_token, view_session, "local")
     }
 
-    pub fn session_with_cookie_at_source(
+    pub fn session_at_source(
         &self,
-        headers: &HeaderMap,
+        session_token: Option<&str>,
+        view_token: Option<&str>,
         source: &str,
-    ) -> Result<(AuthSession, Vec<String>), String> {
-        let principal = self.principal(headers)?;
+    ) -> Result<SessionSnapshot, String> {
+        let principal = self.principal(session_token)?;
         // Complete every fallible database read before minting a browser capability. Otherwise a
         // transient SQLite failure could return no Set-Cookie while retaining an unreachable view
         // scope in memory until expiry.
@@ -842,23 +1050,21 @@ impl AuthStore {
             .as_ref()
             .map(|principal| format!("user:{}", principal.username))
             .unwrap_or_else(|| format!("source:{source}"));
-        let (view_session, cookies) = match named_cookie(headers, VIEW_COOKIE_NAME) {
-            Some(token) => match self.validate_view_session(token) {
-                Ok(scope) => (scope, Vec::new()),
+        let (view_session, issued_view_session) = match view_token {
+            Some(token) => match self.view_sessions.validate(token) {
+                Ok(scope) => (scope, None),
                 Err(_) => {
-                    let scope = self.issue_view_session(&authority)?;
-                    let cookie = self.view_cookie(&scope);
-                    (scope, vec![cookie])
+                    let scope = self.view_sessions.issue(&authority)?;
+                    (scope.clone(), Some(scope))
                 }
             },
             None => {
-                let scope = self.issue_view_session(&authority)?;
-                let cookie = self.view_cookie(&scope);
-                (scope, vec![cookie])
+                let scope = self.view_sessions.issue(&authority)?;
+                (scope.clone(), Some(scope))
             }
         };
-        Ok((
-            AuthSession {
+        Ok(SessionSnapshot {
+            session: AuthSession {
                 required: self.required,
                 authenticated: principal.is_some(),
                 readonly: principal.as_ref().is_some_and(|p| p.readonly),
@@ -868,17 +1074,16 @@ impl AuthStore {
                 view_session,
                 render_client: Self::issue_render_client(),
             },
-            cookies,
-        ))
+            issued_view_session,
+        })
     }
 
-    fn view_cookie(&self, session: &ViewSessionId) -> String {
-        let secure = if self.secure_cookie { "; Secure" } else { "" };
-        let max_age = self.session_lifetime_ms.max(60 * 60 * 1000) / 1000;
-        format!(
-            "{VIEW_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
-            session.as_str()
-        )
+    pub fn browser_cookie_policy(&self) -> BrowserCookiePolicy {
+        BrowserCookiePolicy {
+            secure: self.secure_cookie,
+            session_max_age_seconds: self.session_lifetime_ms / 1000,
+            view_max_age_seconds: self.session_lifetime_ms.max(60 * 60 * 1000) / 1000,
+        }
     }
 
     fn admit_login_attempt(&self, authority: &str) -> Result<(), String> {
@@ -902,17 +1107,18 @@ impl AuthStore {
 
     /// The session's account, or `None` without a valid session. With authentication off every
     /// request is the full-access `anonymous` principal.
-    pub fn principal(&self, headers: &HeaderMap) -> Result<Option<Principal>, String> {
+    pub fn principal(&self, session_token: Option<&str>) -> Result<Option<Principal>, String> {
         if !self.required {
             return Ok(Some(Principal {
                 username: "anonymous".into(),
                 readonly: false,
             }));
         }
-        let Some(token) = session_cookie(headers) else {
+        let Some(token) = session_token else {
             return Ok(None);
         };
-        self.connection()?
+        self.database
+            .connection()?
             .query_row(
                 "SELECT s.username,u.readonly FROM sessions s JOIN users u ON u.username=s.username
                  WHERE s.token_hash=?1 AND s.expires_at_ms>?2 AND u.enabled=1",
@@ -928,26 +1134,28 @@ impl AuthStore {
             .map_err(|error| format!("read session: {error}"))
     }
 
-    pub fn verify_csrf(&self, headers: &HeaderMap) -> Result<bool, String> {
+    pub fn verify_csrf(
+        &self,
+        session_token: Option<&str>,
+        csrf_cookie: Option<&str>,
+        csrf_header: Option<&str>,
+    ) -> Result<bool, String> {
         if !self.required {
             return Ok(true);
         }
-        let Some(session) = named_cookie(headers, COOKIE_NAME) else {
+        let Some(session) = session_token else {
             return Ok(false);
         };
-        let Some(cookie) = named_cookie(headers, CSRF_COOKIE_NAME) else {
+        let Some(cookie) = csrf_cookie else {
             return Ok(false);
         };
-        let Some(header) = headers
-            .get(CSRF_HEADER_NAME)
-            .and_then(|value| value.to_str().ok())
-        else {
+        let Some(header) = csrf_header else {
             return Ok(false);
         };
         if cookie.as_bytes() != header.as_bytes() {
             return Ok(false);
         }
-        self.connection()?
+        self.database.connection()?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=?1 AND csrf_hash=?2 AND expires_at_ms>?3)",
                 params![token_hash(session), token_hash(cookie), now_ms()],
@@ -959,37 +1167,8 @@ impl AuthStore {
 
     /// Login is required and no account can sign in.
     pub fn no_accounts(&self) -> Result<bool, String> {
-        Ok(self.required && self.enabled_user_count()? == 0)
+        Ok(self.required && self.accounts.enabled_user_count()? == 0)
     }
-
-    /// Accounts that can currently sign in.
-    pub fn enabled_user_count(&self) -> Result<u64, String> {
-        self.connection()?
-            .query_row("SELECT COUNT(*) FROM users WHERE enabled=1", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| error.to_string())
-    }
-
-    fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
-        self.connection
-            .lock()
-            .map_err(|_| "auth database lock was poisoned".into())
-    }
-}
-
-fn session_cookie(headers: &HeaderMap) -> Option<&str> {
-    named_cookie(headers, COOKIE_NAME)
-}
-
-fn named_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(axum::http::header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .map(str::trim)
-        .find_map(|item| item.strip_prefix(&format!("{name}=")))
 }
 
 fn normalize_username(username: &str) -> Result<String, String> {
@@ -1037,7 +1216,6 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
 
     fn store(required: bool) -> (tempfile::TempDir, AuthStore) {
         let root = tempfile::tempdir().unwrap();
@@ -1090,30 +1268,9 @@ mod tests {
             .unwrap()
             .execute("DROP TABLE users", [])
             .unwrap();
-        let before = store.view_sessions.lock().unwrap().len();
-        assert!(store
-            .session_with_cookie_at_source(&HeaderMap::new(), "test-source")
-            .is_err());
-        assert_eq!(store.view_sessions.lock().unwrap().len(), before);
-    }
-
-    /// Request headers carrying a login's cookies, as a browser would send them back.
-    fn cookie_headers(cookies: &[String]) -> HeaderMap {
-        let pairs: Vec<&str> = cookies
-            .iter()
-            .map(|cookie| cookie.split(';').next().unwrap())
-            .collect();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::COOKIE,
-            HeaderValue::from_str(&pairs.join("; ")).unwrap(),
-        );
-        let csrf = pairs
-            .iter()
-            .find_map(|pair| pair.strip_prefix(&format!("{CSRF_COOKIE_NAME}=")))
-            .unwrap();
-        headers.insert(CSRF_HEADER_NAME, HeaderValue::from_str(csrf).unwrap());
-        headers
+        let before = store.view_registry().lock().unwrap().len();
+        assert!(store.session_at_source(None, None, "test-source").is_err());
+        assert_eq!(store.view_registry().lock().unwrap().len(), before);
     }
 
     #[test]
@@ -1121,14 +1278,14 @@ mod tests {
         let (_root, store) = store(true);
         store.add_user("viewer", "password1", true).unwrap();
         store.add_user("editor", "password2", false).unwrap();
-        let (session, cookies) = store.login("viewer", "password1").unwrap();
-        assert!(session.readonly);
-        let headers = cookie_headers(&cookies);
-        assert!(store.principal(&headers).unwrap().unwrap().readonly);
+        let issued = store.login("viewer", "password1").unwrap();
+        assert!(issued.session.readonly);
+        let token = issued.credentials.session_token;
+        assert!(store.principal(Some(&token)).unwrap().unwrap().readonly);
         // Lifting the flag applies to the existing session.
         store.set_readonly("viewer", false).unwrap();
-        assert!(!store.principal(&headers).unwrap().unwrap().readonly);
-        assert!(!store.login("editor", "password2").unwrap().0.readonly);
+        assert!(!store.principal(Some(&token)).unwrap().unwrap().readonly);
+        assert!(!store.login("editor", "password2").unwrap().session.readonly);
         assert!(store.set_readonly("nobody", true).is_err());
         let users = store.users().unwrap();
         assert!(users
@@ -1137,38 +1294,69 @@ mod tests {
     }
 
     #[test]
+    fn issued_credentials_are_transport_neutral_and_csrf_bound_to_the_session() {
+        let (_root, store) = store(true);
+        store.add_user("editor", "password1", false).unwrap();
+        let issued = store.login("editor", "password1").unwrap();
+        let credentials = &issued.credentials;
+        assert!(!credentials.session_token.is_empty());
+        assert!(!credentials.csrf_token.is_empty());
+        assert!(!credentials.session_token.contains('='));
+        assert!(!credentials.csrf_token.contains(';'));
+        assert!(store
+            .authentication()
+            .verify_csrf(
+                Some(&credentials.session_token),
+                Some(&credentials.csrf_token),
+                Some(&credentials.csrf_token),
+            )
+            .unwrap());
+        assert!(!store
+            .authentication()
+            .verify_csrf(
+                Some(&credentials.session_token),
+                Some(&credentials.csrf_token),
+                Some("wrong"),
+            )
+            .unwrap());
+    }
+
+    #[test]
     fn the_passwordless_guest_is_offered_only_while_enabled() {
         let (_root, store) = store(true);
         // An empty database has no accounts at all, guest included, and says so.
         assert_eq!(store.enabled_user_count().unwrap(), 0);
-        assert!(store.session(&HeaderMap::new()).unwrap().no_accounts);
+        assert!(store.session(None, None).unwrap().no_accounts);
         assert!(store.users().unwrap().is_empty());
         assert!(!store.guest_available().unwrap());
         assert!(store.login_guest().is_err());
 
         store.set_guest(true, false).unwrap();
         assert!(store.guest_available().unwrap());
-        assert!(store.session(&HeaderMap::new()).unwrap().guest_available);
-        let (session, cookies) = store.login_guest().unwrap();
-        assert_eq!(session.username.as_deref(), Some(GUEST_USERNAME));
-        assert!(session.readonly, "guest is read-only unless made writable");
-        let headers = cookie_headers(&cookies);
-        assert!(store.principal(&headers).unwrap().is_some());
+        assert!(store.session(None, None).unwrap().guest_available);
+        let issued = store.login_guest().unwrap();
+        assert_eq!(issued.session.username.as_deref(), Some(GUEST_USERNAME));
+        assert!(
+            issued.session.readonly,
+            "guest is read-only unless made writable"
+        );
+        let token = issued.credentials.session_token;
+        assert!(store.principal(Some(&token)).unwrap().is_some());
         // No password opens the guest account, not even an empty one.
         assert!(store.login(GUEST_USERNAME, "guest123").is_err());
         assert!(store.login(GUEST_USERNAME, "").is_err());
         assert_eq!(store.enabled_user_count().unwrap(), 1);
-        assert!(!store.session(&HeaderMap::new()).unwrap().no_accounts);
+        assert!(!store.session(None, None).unwrap().no_accounts);
 
         // Disabling ends guest sessions and withdraws the offer.
         store.set_guest(false, false).unwrap();
-        assert!(store.principal(&headers).unwrap().is_none());
+        assert!(store.principal(Some(&token)).unwrap().is_none());
         assert!(!store.guest_available().unwrap());
         assert!(store.login_guest().is_err());
 
         // A writable guest, and giving the guest a password turns passwordless access off.
         store.set_guest(true, true).unwrap();
-        assert!(!store.login_guest().unwrap().0.readonly);
+        assert!(!store.login_guest().unwrap().session.readonly);
         store
             .set_password(GUEST_USERNAME, "a-real-password")
             .unwrap();
@@ -1183,7 +1371,7 @@ mod tests {
     #[test]
     fn view_sessions_are_server_issued_and_registry_bound() {
         let (_root, store) = store(false);
-        let session = store.session(&HeaderMap::new()).unwrap();
+        let session = store.session(None, None).unwrap();
         assert_eq!(
             store
                 .validate_view_session(session.view_session.as_str())
@@ -1199,23 +1387,16 @@ mod tests {
     #[test]
     fn browser_view_cookie_reuses_scope_and_logout_revokes_it() {
         let (_root, store) = store(false);
-        let (first, cookies) = store
-            .session_with_cookie_at_source(&HeaderMap::new(), "127.0.0.1")
+        let first = store.session_at_source(None, None, "127.0.0.1").unwrap();
+        let view = first.issued_view_session.clone().unwrap();
+        let second = store
+            .session_at_source(None, Some(view.as_str()), "127.0.0.1")
             .unwrap();
-        assert_eq!(cookies.len(), 1);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::COOKIE,
-            HeaderValue::from_str(cookies[0].split(';').next().unwrap()).unwrap(),
-        );
-        let (second, renewed) = store
-            .session_with_cookie_at_source(&headers, "127.0.0.1")
-            .unwrap();
-        assert_eq!(first.view_session, second.view_session);
-        assert!(renewed.is_empty());
-        store.logout(&headers).unwrap();
+        assert_eq!(first.session.view_session, second.session.view_session);
+        assert!(second.issued_view_session.is_none());
+        store.logout(None, Some(view.as_str())).unwrap();
         assert!(store
-            .validate_view_session(first.view_session.as_str())
+            .validate_view_session(first.session.view_session.as_str())
             .is_err());
     }
 
@@ -1224,7 +1405,7 @@ mod tests {
         let (_root, store) = store(true);
         store.set_guest(true, false).unwrap();
         let now = now_ms();
-        let mut views = store.view_sessions.lock().unwrap();
+        let mut views = store.view_registry().lock().unwrap();
         for index in 0..AuthStore::MAX_VIEW_SESSIONS {
             views.insert(format!("reserved-{index}"), now + 60_000);
         }

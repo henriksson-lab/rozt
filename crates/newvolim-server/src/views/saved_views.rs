@@ -215,8 +215,8 @@ pub(crate) async fn create_movie(
         .create(&identity.0, &dataset, dataset_revision, request)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
-        .auth
-        .audit(
+        .audit
+        .record(
             &identity.0,
             "movie.create",
             &format!("{dataset}/{}", movie.id),
@@ -425,8 +425,8 @@ pub(crate) async fn update_movie(
             (status, message)
         })?;
     state
-        .auth
-        .audit(&identity.0, "movie.update", &format!("{dataset}/{id}"))
+        .audit
+        .record(&identity.0, "movie.update", &format!("{dataset}/{id}"))
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(movie))
 }
@@ -521,8 +521,8 @@ pub(crate) async fn delete_movie(
         .delete(&identity.0, &dataset, &id)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     state
-        .auth
-        .audit(&identity.0, "movie.delete", &format!("{dataset}/{id}"))
+        .audit
+        .record(&identity.0, "movie.delete", &format!("{dataset}/{id}"))
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(StatusCode::NO_CONTENT)
 }

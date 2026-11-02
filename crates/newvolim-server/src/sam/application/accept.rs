@@ -307,8 +307,8 @@ pub(crate) async fn accept(
             .map_err(|message| SamError::new(SamErrorKind::Internal, message))?;
     }
     context
-        .auth
-        .audit(
+        .audit
+        .record(
             &owner,
             "sam.accept",
             &format!("{dataset}/{}", published.name),

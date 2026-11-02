@@ -6,6 +6,14 @@ cd "$(dirname "$0")/.."
 status=0
 design_limit="${MODULE_DESIGN_LIMIT:-2500}"
 
+# Wire DTO identity must not depend on Cargo feature unification. The protocol owns these types;
+# label-map implementations may only appear in explicit adapters in implementation crates.
+if rg -n 'ngff[-_]label[-_]map|cfg\([^)]*feature[[:space:]]*=[[:space:]]*"label-map-types"' \
+    crates/newvolim-protocol/src crates/newvolim-protocol/Cargo.toml >/dev/null; then
+    echo 'protocol label DTOs must be implementation- and feature-independent' >&2
+    status=1
+fi
+
 # Crate roots must be ordinary module/composition roots. Hiding the implementation in an
 # `include!` file defeats rust-analyzer ownership, semantic refactoring, and boundary audits.
 while IFS=: read -r source line content; do
@@ -153,6 +161,31 @@ done < <(rg -n '(JobStoreRouteState|store::owner::JobStore|\bJobApplicationStore
 if rg -n 'pub\(crate\)[[:space:]]+(jobs:[[:space:]]*JobStore|features:[[:space:]]*FeatureStore|auth:[[:space:]]*AuthStore)' \
     crates/newvolim-server/src/jobs/application/context.rs >/dev/null; then
     echo 'job control/preview contexts must not expose raw store authority' >&2
+    status=1
+fi
+
+# AuthStore is the authentication composition root, not an injectable service. Production
+# consumers receive only AccountStore, AuthenticationService, ViewSessionStore, AuditEventStore,
+# or JobClearStore, so unrelated authority cannot be recovered from a route/application context.
+while IFS=: read -r source line content; do
+    printf '%s:%s: production consumer receives broad AuthStore authority: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '\bAuthStore\b' crates/newvolim-server/src -g '*.rs' \
+    -g '!auth_store.rs' -g '!app_state.rs' -g '!bootstrap.rs' -g '!tests.rs' || true)
+
+# AppState owns the composition root, but none of the route-state declarations below it may do so.
+if sed -n '/pub(super) struct CatalogRouteState/,$p' crates/newvolim-server/src/app_state.rs \
+    | rg -n '\bAuthStore\b' >/dev/null; then
+    echo 'route state must receive a narrow authentication capability, not AuthStore' >&2
+    status=1
+fi
+
+# HTTP is the sole cookie/header adapter. Keeping transport names and HeaderMap out of the core
+# prevents persistence/authentication changes from silently changing wire behavior.
+if rg -n '(HeaderMap|COOKIE_NAME|CSRF_HEADER_NAME)' \
+    crates/newvolim-server/src/auth_store.rs >/dev/null; then
+    echo 'authentication core must not parse or format HTTP cookies/headers' >&2
     status=1
 fi
 
