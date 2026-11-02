@@ -16,6 +16,7 @@ use crate::{
     },
     features::store::FeatureStore,
     jobs::store::owner::JobStore,
+    render::source_chunks::SourceChunkService,
     session_store::SessionStore,
 };
 
@@ -170,6 +171,7 @@ impl axum::extract::FromRef<AppState> for DatasetProofreadingRouteState {
 pub(crate) struct DatasetSessionRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) jobs: JobStore,
+    pub(super) source_chunks: SourceChunkService,
 }
 
 impl axum::extract::FromRef<AppState> for DatasetSessionRouteState {
@@ -177,6 +179,7 @@ impl axum::extract::FromRef<AppState> for DatasetSessionRouteState {
         Self {
             resolver: DatasetResolver::from_app(state),
             jobs: state.jobs.clone(),
+            source_chunks: state.source_chunks.clone(),
         }
     }
 }

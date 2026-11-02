@@ -12,6 +12,7 @@ use axum::{
     Router,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The only method/path registration primitive. It is intentionally not a `Router` extension:
 /// production call sites can register contracts only through one of the signature-binding
@@ -43,26 +44,40 @@ where
     tokio::task::spawn_blocking(move || REQUEST_VIEW_SCOPE.sync_scope(scope, work))
 }
 
-/// Admit synchronous durability work before it reaches Tokio's blocking pool. `spawn_blocking`
-/// alone has an unbounded queue, so public upload/job requests must use this bounded front door.
-pub(super) async fn bounded_storage<F, R>(work: F) -> Result<R, String>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    static STORAGE_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    let permit = STORAGE_SLOTS
-        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)))
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "storage operation capacity is full; retry shortly".to_owned())?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        work()
-    })
-    .await
-    .map_err(|_| "storage operation worker stopped".to_owned())
+/// Explicit process authority for bounded durability work. Tokio's blocking pool has an unbounded
+/// queue, so job/upload mutation contexts receive this narrow capability from server bootstrap.
+#[derive(Clone)]
+pub(crate) struct BlockingWorkLimiter {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl BlockingWorkLimiter {
+    pub(crate) fn new(capacity: usize) -> Result<Self, String> {
+        if capacity == 0 {
+            return Err("blocking work capacity must be nonzero".into());
+        }
+        Ok(Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
+        })
+    }
+
+    pub(crate) async fn run<F, R>(&self, work: F) -> Result<R, String>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "storage operation capacity is full; retry shortly".to_owned())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| "storage operation worker stopped".to_owned())
+    }
 }
 
 pub(super) async fn isolate_view_recipe(
@@ -92,4 +107,17 @@ pub(super) async fn isolate_view_recipe(
         None => None,
     };
     REQUEST_VIEW_SCOPE.scope(scope, next.run(request)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlockingWorkLimiter;
+
+    #[test]
+    fn blocking_work_capacity_is_explicit_and_nonzero() {
+        assert!(BlockingWorkLimiter::new(0).is_err());
+        let limiter = BlockingWorkLimiter::new(3).unwrap();
+        assert_eq!(limiter.slots.available_permits(), 3);
+        assert_eq!(limiter.clone().slots.available_permits(), 3);
+    }
 }

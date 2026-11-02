@@ -16,6 +16,7 @@ use crate::{
     jobs::store::owner::JobStore,
     model_catalog::ModelCatalog,
     movie_store::MovieStore,
+    server_services::BlockingWorkLimiter,
     session_store::SessionStore,
     upload_store::UploadStore,
 };
@@ -233,6 +234,7 @@ pub(crate) struct JobAdmissionContext {
     resolution: JobResolutionContext,
     jobs: JobStore,
     audit: AuditEventStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobAdmissionContext {
@@ -240,19 +242,28 @@ impl JobAdmissionContext {
         resolution: JobResolutionContext,
         jobs: JobStore,
         audit: AuditEventStore,
+        blocking_work: BlockingWorkLimiter,
     ) -> Self {
         Self {
             resolution,
             jobs,
             audit,
+            blocking_work,
         }
     }
 
     pub(crate) fn resolution(&self) -> &JobResolutionContext {
         &self.resolution
     }
-    pub(crate) fn into_parts(self) -> (JobResolutionContext, JobStore, AuditEventStore) {
-        (self.resolution, self.jobs, self.audit)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        JobResolutionContext,
+        JobStore,
+        AuditEventStore,
+        BlockingWorkLimiter,
+    ) {
+        (self.resolution, self.jobs, self.audit, self.blocking_work)
     }
 }
 
@@ -261,6 +272,7 @@ pub(crate) struct JobBatchContext {
     resolution: JobResolutionContext,
     jobs: JobStore,
     audit: AuditEventStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobBatchContext {
@@ -268,11 +280,13 @@ impl JobBatchContext {
         resolution: JobResolutionContext,
         jobs: JobStore,
         audit: AuditEventStore,
+        blocking_work: BlockingWorkLimiter,
     ) -> Self {
         Self {
             resolution,
             jobs,
             audit,
+            blocking_work,
         }
     }
 
@@ -285,11 +299,15 @@ impl JobBatchContext {
     pub(crate) fn jobs(&self) -> &JobStore {
         &self.jobs
     }
+    pub(crate) fn blocking_work(&self) -> &BlockingWorkLimiter {
+        &self.blocking_work
+    }
     pub(crate) fn admission_context(&self) -> JobAdmissionContext {
         JobAdmissionContext::new(
             self.resolution.clone(),
             self.jobs.clone(),
             self.audit.clone(),
+            self.blocking_work.clone(),
         )
     }
 }
@@ -299,6 +317,7 @@ pub(crate) struct JobRetryContext {
     resolution: JobResolutionContext,
     jobs: JobStore,
     audit: AuditEventStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobRetryContext {
@@ -306,11 +325,13 @@ impl JobRetryContext {
         resolution: JobResolutionContext,
         jobs: JobStore,
         audit: AuditEventStore,
+        blocking_work: BlockingWorkLimiter,
     ) -> Self {
         Self {
             resolution,
             jobs,
             audit,
+            blocking_work,
         }
     }
 
@@ -323,17 +344,29 @@ impl JobRetryContext {
     pub(crate) fn audit(&self) -> &AuditEventStore {
         &self.audit
     }
+    pub(crate) fn blocking_work(&self) -> &BlockingWorkLimiter {
+        &self.blocking_work
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobDraftContext {
     resolution: JobResolutionContext,
     jobs: JobStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobDraftContext {
-    pub(crate) fn new(resolution: JobResolutionContext, jobs: JobStore) -> Self {
-        Self { resolution, jobs }
+    pub(crate) fn new(
+        resolution: JobResolutionContext,
+        jobs: JobStore,
+        blocking_work: BlockingWorkLimiter,
+    ) -> Self {
+        Self {
+            resolution,
+            jobs,
+            blocking_work,
+        }
     }
     pub(crate) fn resolution(&self) -> &JobResolutionContext {
         &self.resolution
@@ -344,19 +377,29 @@ impl JobDraftContext {
     pub(crate) fn jobs(&self) -> &JobStore {
         &self.jobs
     }
+    pub(crate) fn blocking_work(&self) -> &BlockingWorkLimiter {
+        &self.blocking_work
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct JobDraftStoreContext {
     jobs: JobStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobDraftStoreContext {
-    pub(crate) fn new(jobs: JobStore) -> Self {
-        Self { jobs }
+    pub(crate) fn new(jobs: JobStore, blocking_work: BlockingWorkLimiter) -> Self {
+        Self {
+            jobs,
+            blocking_work,
+        }
     }
     pub(crate) fn jobs(&self) -> &JobStore {
         &self.jobs
+    }
+    pub(crate) fn blocking_work(&self) -> &BlockingWorkLimiter {
+        &self.blocking_work
     }
 }
 
@@ -365,14 +408,21 @@ pub(crate) struct JobControlContext {
     store: JobApplicationStore,
     audit: AuditEventStore,
     clears: JobClearStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobControlContext {
-    pub(crate) fn new(jobs: JobStore, audit: AuditEventStore, clears: JobClearStore) -> Self {
+    pub(crate) fn new(
+        jobs: JobStore,
+        audit: AuditEventStore,
+        clears: JobClearStore,
+        blocking_work: BlockingWorkLimiter,
+    ) -> Self {
         Self {
             store: JobApplicationStore::new(jobs),
             audit,
             clears,
+            blocking_work,
         }
     }
 
@@ -386,6 +436,9 @@ impl JobControlContext {
 
     pub(in crate::jobs::application) fn clears(&self) -> &JobClearStore {
         &self.clears
+    }
+    pub(in crate::jobs::application) fn blocking_work(&self) -> &BlockingWorkLimiter {
+        &self.blocking_work
     }
 }
 
@@ -415,14 +468,21 @@ impl JobPreviewContext {
 #[derive(Clone)]
 pub(crate) struct JobBatchControlContext {
     jobs: JobStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobBatchControlContext {
-    pub(crate) fn new(jobs: JobStore) -> Self {
-        Self { jobs }
+    pub(crate) fn new(jobs: JobStore, blocking_work: BlockingWorkLimiter) -> Self {
+        Self {
+            jobs,
+            blocking_work,
+        }
     }
 
     pub(in crate::jobs::application) fn jobs(&self) -> &JobStore {
         &self.jobs
+    }
+    pub(in crate::jobs::application) fn blocking_work(&self) -> &BlockingWorkLimiter {
+        &self.blocking_work
     }
 }

@@ -12,7 +12,7 @@ use newvolim_protocol::{
 };
 
 fn application(state: &DatasetSessionRouteState) -> SceneApplication {
-    SceneApplication::new(state.resolver.sessions())
+    SceneApplication::new(state.resolver.sessions(), state.source_chunks.clone())
 }
 
 fn application_error(error: SceneError) -> CanonicalApiError {

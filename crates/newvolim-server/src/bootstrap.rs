@@ -117,6 +117,7 @@ use crate::{
         dispatcher::service::render_dispatcher,
         native::service::PalaceNativeConfig,
         routes::{frame_socket, render_frame},
+        source_chunks::{SourceChunkService, SourceChunkServiceConfig},
     },
     sam::routes::{
         clear_sam_work_area, create_sam_mask_session, create_sam_work_area,
@@ -127,7 +128,7 @@ use crate::{
     },
     sam_mask_store::SamMaskStore,
     sam_worker::SamWorker,
-    server_services::isolate_view_recipe,
+    server_services::{isolate_view_recipe, BlockingWorkLimiter},
     session_store::SessionStore,
     upload_store::{UploadStore, UPLOAD_CHUNK_SIZE},
     vessel_tracing,
@@ -604,6 +605,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let catalog_identity = CatalogIdentityIndex::build(&datasets, &overlays)?;
     let features =
         FeatureStore::with_state_root_and_sessions(state_root, scientific_sessions.revisions());
+    let source_chunks = SourceChunkService::new(SourceChunkServiceConfig::default())?;
+    let blocking_work = BlockingWorkLimiter::new(8)?;
     let state = AppState {
         catalog: Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
             identity: catalog_identity,
@@ -618,6 +621,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         catalog_scan,
         registry_config,
         render_queue,
+        source_chunks,
+        blocking_work,
         next_session_id: Arc::new(AtomicU64::new(1)),
         annotations: AnnotationStore::with_session_authority(sessions.clone()),
         sessions,

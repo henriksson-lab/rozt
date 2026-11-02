@@ -7,7 +7,7 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -80,14 +80,77 @@ struct ChunkScheduler {
     latest: Mutex<HashMap<BatchKey, LatestBatch>>,
 }
 
-#[derive(Default)]
 struct SourceByteAdmission {
     in_use: Mutex<usize>,
+    maximum: usize,
 }
 
 struct SourceByteLease {
-    admission: &'static SourceByteAdmission,
+    admission: Arc<SourceByteAdmission>,
     charged: usize,
+}
+
+/// Configuration for the process-owned source chunk authority. Keeping these limits beside the
+/// authority makes test and future deployment configuration explicit without constructing pools
+/// or admission state per request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SourceChunkServiceConfig {
+    pub(crate) maximum_concurrent_bytes: usize,
+    pub(crate) decode_threads: usize,
+}
+
+impl Default for SourceChunkServiceConfig {
+    fn default() -> Self {
+        Self {
+            maximum_concurrent_bytes: MAX_CONCURRENT_SOURCE_BYTES,
+            decode_threads: 8,
+        }
+    }
+}
+
+struct SourceChunkServiceState {
+    scheduler: ChunkScheduler,
+    admission: Arc<SourceByteAdmission>,
+    decode_pool: rayon::ThreadPool,
+}
+
+/// The one process authority for source-chunk cancellation, single-flight decoding, byte
+/// admission, and CPU decode capacity. It is built by server bootstrap and injected into the
+/// dataset scene application; no request can silently acquire a different global instance.
+#[derive(Clone)]
+pub(crate) struct SourceChunkService {
+    state: Arc<SourceChunkServiceState>,
+}
+
+impl SourceChunkService {
+    pub(crate) fn new(config: SourceChunkServiceConfig) -> Result<Self, String> {
+        if config.maximum_concurrent_bytes == 0 {
+            return Err("source chunk byte capacity must be nonzero".into());
+        }
+        if config.decode_threads == 0 {
+            return Err("source chunk decode thread count must be nonzero".into());
+        }
+        let decode_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(config.decode_threads)
+            .thread_name(|index| format!("rozt-source-chunk-{index}"))
+            .build()
+            .map_err(|error| format!("could not build source chunk decode pool: {error}"))?;
+        Ok(Self {
+            state: Arc::new(SourceChunkServiceState {
+                scheduler: ChunkScheduler::default(),
+                admission: Arc::new(SourceByteAdmission {
+                    in_use: Mutex::new(0),
+                    maximum: config.maximum_concurrent_bytes,
+                }),
+                decode_pool,
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new(SourceChunkServiceConfig::default()).expect("source chunk test service")
+    }
 }
 
 impl Drop for SourceByteLease {
@@ -104,6 +167,7 @@ pub struct AdmittedSourceBatch<T> {
     _lease: SourceByteLease,
 }
 
+#[derive(Debug)]
 pub enum SourceChunkError {
     Invalid(String),
     Superseded,
@@ -175,12 +239,8 @@ impl AdmittedSourceBytes {
     }
 }
 
-fn byte_admission() -> &'static SourceByteAdmission {
-    static ADMISSION: OnceLock<SourceByteAdmission> = OnceLock::new();
-    ADMISSION.get_or_init(SourceByteAdmission::default)
-}
-
 fn admit_bytes(
+    admission: &Arc<SourceByteAdmission>,
     budget: newvolim_portable::session::ChunkTransportBudget,
 ) -> Result<SourceByteLease, SourceChunkError> {
     if budget.decoded_bytes > MAX_DECODED_BYTES_PER_REQUEST {
@@ -206,22 +266,24 @@ fn admit_bytes(
         .decoded_bytes
         .checked_add(response_peak)
         .ok_or_else(|| SourceChunkError::Invalid("source request byte charge overflow".into()))?;
-    let admission = byte_admission();
     let mut in_use = admission.in_use.lock().map_err(|_| {
         SourceChunkError::Internal("source byte-admission lock was poisoned".into())
     })?;
     let next = in_use.checked_add(charged).ok_or_else(|| {
         SourceChunkError::Internal("concurrent source byte charge overflow".into())
     })?;
-    if next > MAX_CONCURRENT_SOURCE_BYTES {
+    if next > admission.maximum {
         return Err(SourceChunkError::Overloaded(format!(
             "source chunk service is at its {} byte concurrent limit",
-            MAX_CONCURRENT_SOURCE_BYTES
+            admission.maximum
         )));
     }
     *in_use = next;
     drop(in_use);
-    Ok(SourceByteLease { admission, charged })
+    Ok(SourceByteLease {
+        admission: admission.clone(),
+        charged,
+    })
 }
 
 fn transport_budget(
@@ -378,19 +440,6 @@ impl ChunkScheduler {
     }
 }
 
-pub fn retire_stream(
-    render_client: newvolim_protocol::RenderClientId,
-    stream: RenderStreamId,
-    through_generation: Option<u64>,
-) -> Result<(), String> {
-    scheduler().retire(render_client, stream, through_generation)
-}
-
-fn scheduler() -> &'static ChunkScheduler {
-    static SCHEDULER: OnceLock<ChunkScheduler> = OnceLock::new();
-    SCHEDULER.get_or_init(ChunkScheduler::default)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceSelector {
     pub layer_id: u64,
@@ -461,137 +510,153 @@ pub fn prepare(session: &mut LocalSession, selector: &SourceSelector) -> Result<
     Ok(())
 }
 
-pub fn read_words(
-    session: &mut LocalSession,
-    request: &SceneChunksRequest,
-) -> Result<AdmittedSourceBatch<Vec<Vec<u32>>>, SourceChunkError> {
-    validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
-    let selector = SourceSelector::from(request);
-    let batch = scheduler()
-        .begin(
-            &selector,
-            request.render_client,
-            request.render_stream,
-            request.batch_generation,
-        )
-        .map_err(SourceChunkError::scheduler)?;
-    prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
-    let lease = admit_bytes(
-        transport_budget(session, &selector, &request.chunks).map_err(SourceChunkError::Invalid)?,
-    )?;
-    let flights = scheduler()
-        .flights(&selector, &request.chunks)
-        .map_err(SourceChunkError::Internal)?;
-    let _guards = flights
-        .iter()
-        .map(|flight| {
-            flight
-                .lock()
-                .map_err(|_| "source chunk flight lock was poisoned".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(SourceChunkError::Internal)?;
-    batch.current().map_err(SourceChunkError::scheduler)?;
-    let value = layer_chunk_words(
-        session,
-        request.layer_id,
-        request.level,
-        request.source_index,
-        &request.chunks,
-    )
-    .map_err(SourceChunkError::Internal)?;
-    Ok(AdmittedSourceBatch {
-        value,
-        _lease: lease,
-    })
-}
-
-fn decode_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(8)
-            .thread_name(|index| format!("rozt-source-chunk-{index}"))
-            .build()
-            .expect("fixed source chunk pool")
-    })
-}
-
-pub fn read_plane(
-    session: &mut LocalSession,
-    request: &SourcePlaneChunksRequest,
-) -> Result<AdmittedSourceBatch<(NativeChunkScalar, Vec<Vec<u8>>)>, SourceChunkError> {
-    validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
-    let selector = SourceSelector::from(request);
-    let batch = scheduler()
-        .begin(
-            &selector,
-            request.render_client,
-            request.render_stream,
-            request.batch_generation,
-        )
-        .map_err(SourceChunkError::scheduler)?;
-    prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
-    let lease = admit_bytes(
-        transport_budget(session, &selector, &request.chunks).map_err(SourceChunkError::Invalid)?,
-    )?;
-    let flights = scheduler()
-        .flights(&selector, &request.chunks)
-        .map_err(SourceChunkError::Internal)?;
-    let _guards = flights
-        .iter()
-        .map(|flight| {
-            flight
-                .lock()
-                .map_err(|_| "source chunk flight lock was poisoned".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(SourceChunkError::Internal)?;
-    batch.current().map_err(SourceChunkError::scheduler)?;
-    let frame = request.plane.frame();
-    let pool = decode_pool();
-    let group_size = request
-        .chunks
-        .len()
-        .div_ceil(pool.current_num_threads())
-        .max(1);
-    let groups = pool
-        .install(|| {
-            request
-                .chunks
-                .par_chunks(group_size)
-                .map(|group| {
-                    // JSON keeps the established array wire shape. This is the sole conversion into
-                    // the typed XYZ source boundary used below.
-                    layer_chunk_native_plane(
-                        session,
-                        request.layer_id,
-                        request.level,
-                        request.source_index,
-                        group,
-                        frame,
-                        request.cut,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(SourceChunkError::Internal)?;
-    let scalar = groups.first().map(|group| group.0).ok_or_else(|| {
-        SourceChunkError::Internal("native chunk request produced no groups".into())
-    })?;
-    let mut chunks = Vec::with_capacity(request.chunks.len());
-    for (group_scalar, group_chunks) in groups {
-        if group_scalar != scalar {
-            return Err(SourceChunkError::Internal(
-                "native chunk groups disagree on scalar type".into(),
-            ));
-        }
-        chunks.extend(group_chunks);
+impl SourceChunkService {
+    pub(crate) fn retire_stream(
+        &self,
+        render_client: newvolim_protocol::RenderClientId,
+        stream: RenderStreamId,
+        through_generation: Option<u64>,
+    ) -> Result<(), String> {
+        self.state
+            .scheduler
+            .retire(render_client, stream, through_generation)
     }
-    Ok(AdmittedSourceBatch {
-        value: (scalar, chunks),
-        _lease: lease,
-    })
+
+    pub(crate) fn read_words(
+        &self,
+        session: &mut LocalSession,
+        request: &SceneChunksRequest,
+    ) -> Result<AdmittedSourceBatch<Vec<Vec<u32>>>, SourceChunkError> {
+        validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
+        let selector = SourceSelector::from(request);
+        let batch = self
+            .state
+            .scheduler
+            .begin(
+                &selector,
+                request.render_client,
+                request.render_stream,
+                request.batch_generation,
+            )
+            .map_err(SourceChunkError::scheduler)?;
+        prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
+        let lease = admit_bytes(
+            &self.state.admission,
+            transport_budget(session, &selector, &request.chunks)
+                .map_err(SourceChunkError::Invalid)?,
+        )?;
+        let flights = self
+            .state
+            .scheduler
+            .flights(&selector, &request.chunks)
+            .map_err(SourceChunkError::Internal)?;
+        let _guards = flights
+            .iter()
+            .map(|flight| {
+                flight
+                    .lock()
+                    .map_err(|_| "source chunk flight lock was poisoned".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(SourceChunkError::Internal)?;
+        batch.current().map_err(SourceChunkError::scheduler)?;
+        let value = layer_chunk_words(
+            session,
+            request.layer_id,
+            request.level,
+            request.source_index,
+            &request.chunks,
+        )
+        .map_err(SourceChunkError::Internal)?;
+        Ok(AdmittedSourceBatch {
+            value,
+            _lease: lease,
+        })
+    }
+
+    pub(crate) fn read_plane(
+        &self,
+        session: &mut LocalSession,
+        request: &SourcePlaneChunksRequest,
+    ) -> Result<AdmittedSourceBatch<(NativeChunkScalar, Vec<Vec<u8>>)>, SourceChunkError> {
+        validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
+        let selector = SourceSelector::from(request);
+        let batch = self
+            .state
+            .scheduler
+            .begin(
+                &selector,
+                request.render_client,
+                request.render_stream,
+                request.batch_generation,
+            )
+            .map_err(SourceChunkError::scheduler)?;
+        prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
+        let lease = admit_bytes(
+            &self.state.admission,
+            transport_budget(session, &selector, &request.chunks)
+                .map_err(SourceChunkError::Invalid)?,
+        )?;
+        let flights = self
+            .state
+            .scheduler
+            .flights(&selector, &request.chunks)
+            .map_err(SourceChunkError::Internal)?;
+        let _guards = flights
+            .iter()
+            .map(|flight| {
+                flight
+                    .lock()
+                    .map_err(|_| "source chunk flight lock was poisoned".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(SourceChunkError::Internal)?;
+        batch.current().map_err(SourceChunkError::scheduler)?;
+        let frame = request.plane.frame();
+        let pool = &self.state.decode_pool;
+        let group_size = request
+            .chunks
+            .len()
+            .div_ceil(pool.current_num_threads())
+            .max(1);
+        let groups = pool
+            .install(|| {
+                request
+                    .chunks
+                    .par_chunks(group_size)
+                    .map(|group| {
+                        // JSON keeps the established array wire shape. This is the sole conversion into
+                        // the typed XYZ source boundary used below.
+                        layer_chunk_native_plane(
+                            session,
+                            request.layer_id,
+                            request.level,
+                            request.source_index,
+                            group,
+                            frame,
+                            request.cut,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(SourceChunkError::Internal)?;
+        let scalar = groups.first().map(|group| group.0).ok_or_else(|| {
+            SourceChunkError::Internal("native chunk request produced no groups".into())
+        })?;
+        let mut chunks = Vec::with_capacity(request.chunks.len());
+        for (group_scalar, group_chunks) in groups {
+            if group_scalar != scalar {
+                return Err(SourceChunkError::Internal(
+                    "native chunk groups disagree on scalar type".into(),
+                ));
+            }
+            chunks.extend(group_chunks);
+        }
+        Ok(AdmittedSourceBatch {
+            value: (scalar, chunks),
+            _lease: lease,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -599,29 +664,73 @@ mod tests {
     use newvolim_portable::session::ChunkTransportBudget;
     use newvolim_protocol::{Axis3, OrthogonalPlane, RenderStreamId, SourceIdentity, Xyz};
 
-    use crate::render::source_chunks::admit_bytes;
     use crate::render::source_chunks::BatchKey;
     use crate::render::source_chunks::ChunkScheduler;
+    use crate::render::source_chunks::SourceChunkService;
     use crate::render::source_chunks::SourceSelector;
     use crate::render::source_chunks::SUPERSEDED_BATCH;
 
     #[test]
     fn byte_admission_rejects_cost_before_source_io() {
-        let error = admit_bytes(ChunkTransportBudget {
-            decoded_bytes: crate::render::source_chunks::MAX_DECODED_BYTES_PER_REQUEST + 1,
-            response_bytes: 0,
-        })
+        let service = SourceChunkService::for_tests();
+        let error = super::admit_bytes(
+            &service.state.admission,
+            ChunkTransportBudget {
+                decoded_bytes: crate::render::source_chunks::MAX_DECODED_BYTES_PER_REQUEST + 1,
+                response_bytes: 0,
+            },
+        )
         .err()
         .expect("oversized decoded source batch must be rejected");
         assert!(error.message().contains("per-request limit"));
 
-        let error = admit_bytes(ChunkTransportBudget {
-            decoded_bytes: 0,
-            response_bytes: crate::render::source_chunks::MAX_RESPONSE_BYTES_PER_REQUEST + 1,
-        })
+        let error = super::admit_bytes(
+            &service.state.admission,
+            ChunkTransportBudget {
+                decoded_bytes: 0,
+                response_bytes: crate::render::source_chunks::MAX_RESPONSE_BYTES_PER_REQUEST + 1,
+            },
+        )
         .err()
         .expect("oversized encoded source batch must be rejected");
         assert!(error.message().contains("per-request limit"));
+    }
+
+    #[test]
+    fn cloned_services_share_the_configured_byte_authority() {
+        let service = SourceChunkService::new(super::SourceChunkServiceConfig {
+            maximum_concurrent_bytes: 12,
+            decode_threads: 1,
+        })
+        .unwrap();
+        let clone = service.clone();
+        let lease = super::admit_bytes(
+            &service.state.admission,
+            ChunkTransportBudget {
+                decoded_bytes: 4,
+                response_bytes: 4,
+            },
+        )
+        .unwrap();
+        let error = super::admit_bytes(
+            &clone.state.admission,
+            ChunkTransportBudget {
+                decoded_bytes: 1,
+                response_bytes: 1,
+            },
+        )
+        .err()
+        .expect("shared byte authority must reject the second lease");
+        assert!(matches!(error, super::SourceChunkError::Overloaded(_)));
+        drop(lease);
+        super::admit_bytes(
+            &clone.state.admission,
+            ChunkTransportBudget {
+                decoded_bytes: 1,
+                response_bytes: 1,
+            },
+        )
+        .unwrap();
     }
 
     #[test]

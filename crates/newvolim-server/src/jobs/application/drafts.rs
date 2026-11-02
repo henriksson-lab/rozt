@@ -11,7 +11,6 @@ use super::{
     context::{JobDraftContext, JobDraftStoreContext},
     resolution::resolve_compatibility,
 };
-use crate::server_services::bounded_storage;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DraftErrorKind {
@@ -79,12 +78,18 @@ pub(crate) async fn create_draft(
         },
     )
     .await?;
-    bounded_storage(move || {
-        JobBatchStore::from_store(state.jobs()).create_launch_draft(&owner, request, compatibility)
-    })
-    .await
-    .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
-    .map_err(|message| DraftError::new(DraftErrorKind::Invalid, message))
+    let blocking_work = state.blocking_work().clone();
+    blocking_work
+        .run(move || {
+            JobBatchStore::from_store(state.jobs()).create_launch_draft(
+                &owner,
+                request,
+                compatibility,
+            )
+        })
+        .await
+        .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
+        .map_err(|message| DraftError::new(DraftErrorKind::Invalid, message))
 }
 
 pub(crate) fn get_draft(
@@ -104,7 +109,7 @@ pub(crate) async fn patch_draft(
     mut patch: PatchJobLaunchDraftRequest,
 ) -> Result<JobLaunchDraft, DraftError> {
     let current = get_draft(
-        &JobDraftStoreContext::new(state.jobs().clone()),
+        &JobDraftStoreContext::new(state.jobs().clone(), state.blocking_work().clone()),
         &owner,
         &id,
     )?;
@@ -125,17 +130,19 @@ pub(crate) async fn patch_draft(
         },
     )
     .await?;
-    bounded_storage(move || {
-        JobBatchStore::from_store(state.jobs()).patch_launch_draft(
-            &owner,
-            &id,
-            patch,
-            compatibility,
-        )
-    })
-    .await
-    .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
-    .map_err(|message| DraftError::new(DraftErrorKind::Conflict, message))
+    let blocking_work = state.blocking_work().clone();
+    blocking_work
+        .run(move || {
+            JobBatchStore::from_store(state.jobs()).patch_launch_draft(
+                &owner,
+                &id,
+                patch,
+                compatibility,
+            )
+        })
+        .await
+        .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
+        .map_err(|message| DraftError::new(DraftErrorKind::Conflict, message))
 }
 
 #[cfg(test)]
@@ -185,10 +192,10 @@ pub(crate) async fn delete_draft(
     owner: String,
     id: String,
 ) -> Result<(), DraftError> {
-    bounded_storage(move || {
-        JobBatchStore::from_store(state.jobs()).delete_launch_draft(&owner, &id)
-    })
-    .await
-    .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
-    .map_err(|message| DraftError::new(DraftErrorKind::NotFound, message))
+    let blocking_work = state.blocking_work().clone();
+    blocking_work
+        .run(move || JobBatchStore::from_store(state.jobs()).delete_launch_draft(&owner, &id))
+        .await
+        .map_err(|message| DraftError::new(DraftErrorKind::Unavailable, message))?
+        .map_err(|message| DraftError::new(DraftErrorKind::NotFound, message))
 }

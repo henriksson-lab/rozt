@@ -13,7 +13,6 @@ use newvolim_protocol::{
 
 use crate::jobs::application::context::{JobBatchContext, JobBatchControlContext};
 use crate::jobs::store::owner::JobStore;
-use crate::server_services::bounded_storage;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BatchErrorKind {
@@ -275,6 +274,7 @@ pub(crate) async fn submit_job_batch(
     // timing out the HTTP request drops only this JoinHandle; Tokio continues the owned task to a
     // durable commit or rollback boundary.
     let recovery = state.jobs().clone();
+    let recovery_work = state.blocking_work().clone();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     // The supervisor is independently owned too: dropping the HTTP future drops only the result
     // receiver. It still observes coordinator panic and reconciles its durable journal live.
@@ -282,7 +282,7 @@ pub(crate) async fn submit_job_batch(
         let result = match tokio::spawn(coordinate_job_batch(state, actor, submission)).await {
             Ok(result) => result,
             Err(error) => {
-                let recovery_error = bounded_storage(move || {
+                let recovery_error = recovery_work.run(move || {
                     crate::jobs::recovery::service::JobRecovery::recover_incomplete_batch_admissions(
                         &recovery,
                     )
@@ -412,18 +412,20 @@ async fn coordinate_job_batch(
     let admission_definition = submission.definition_id.0.clone();
     let admission_version = submission.definition_version.0;
     let admission_children = planned_children.clone();
-    let admission = match bounded_storage(move || {
-        crate::jobs::application::batch_store::JobBatchStore::from_store(&admission_jobs)
-            .begin_batch_admission(
-                &admission_owner,
-                &admission_definition,
-                admission_version,
-                mode,
-                admission_children,
-            )
-    })
-    .await
-    .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
+    let admission = match state
+        .blocking_work()
+        .run(move || {
+            crate::jobs::application::batch_store::JobBatchStore::from_store(&admission_jobs)
+                .begin_batch_admission(
+                    &admission_owner,
+                    &admission_definition,
+                    admission_version,
+                    mode,
+                    admission_children,
+                )
+        })
+        .await
+        .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
     {
         Ok(admission) => admission,
         Err(message) => {
@@ -435,11 +437,15 @@ async fn coordinate_job_batch(
         }
     };
     let reservation_jobs = state.jobs().clone();
-    let reservation_result = match bounded_storage(move || {
-        crate::jobs::application::store_service::JobApplicationStore::new(reservation_jobs.clone())
+    let reservation_result = match state
+        .blocking_work()
+        .run(move || {
+            crate::jobs::application::store_service::JobApplicationStore::new(
+                reservation_jobs.clone(),
+            )
             .reserve_batch_outputs(&planned_output_reservations)
-    })
-    .await
+        })
+        .await
     {
         Ok(result) => result,
         Err(message) => {
@@ -509,12 +515,14 @@ async fn coordinate_job_batch(
     let commit_jobs = state.jobs().clone();
     let commit_owner = actor.clone();
     let commit_batch = admission.batch_id.0.clone();
-    let result = match bounded_storage(move || {
-        crate::jobs::application::batch_store::JobBatchStore::from_store(&commit_jobs)
-            .commit_batch_admission(&commit_owner, &commit_batch)
-    })
-    .await
-    .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
+    let result = match state
+        .blocking_work()
+        .run(move || {
+            crate::jobs::application::batch_store::JobBatchStore::from_store(&commit_jobs)
+                .commit_batch_admission(&commit_owner, &commit_batch)
+        })
+        .await
+        .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
     {
         Ok(result) => result,
         Err(message) => {
@@ -538,11 +546,13 @@ async fn coordinate_job_batch(
         let draft_owner = actor.clone();
         let draft_id = id.0.clone();
         let draft_batch = result.batch_id.clone();
-        let linked = bounded_storage(move || {
-            crate::jobs::application::batch_store::JobBatchStore::from_store(&draft_jobs)
-                .mark_launch_draft_submitted(&draft_owner, &draft_id, revision, draft_batch)
-        })
-        .await;
+        let linked = state
+            .blocking_work()
+            .run(move || {
+                crate::jobs::application::batch_store::JobBatchStore::from_store(&draft_jobs)
+                    .mark_launch_draft_submitted(&draft_owner, &draft_id, revision, draft_batch)
+            })
+            .await;
         if let Err(message) = linked.and_then(|result| result) {
             // Admission is already durably committed. Never expose a pre-commit error that invites
             // duplicate submission; the batch remains authoritative and recovery will dispatch it.
@@ -580,13 +590,15 @@ pub(crate) async fn cancel_job_batch(
     let owner = owner.to_owned();
     let cancel_owner = owner.clone();
     let batch_id = id.to_owned();
-    bounded_storage(move || -> Result<(), String> {
-        crate::jobs::application::store_service::JobApplicationStore::new(cancel_jobs)
-            .coordinator()
-            .cancel_batch(&cancel_owner, &batch_id)
-    })
-    .await
-    .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
-    .map_err(|message| BatchError::new(BatchErrorKind::Invalid, message))?;
+    state
+        .blocking_work()
+        .run(move || -> Result<(), String> {
+            crate::jobs::application::store_service::JobApplicationStore::new(cancel_jobs)
+                .coordinator()
+                .cancel_batch(&cancel_owner, &batch_id)
+        })
+        .await
+        .map_err(|message| BatchError::new(BatchErrorKind::Unavailable, message))?
+        .map_err(|message| BatchError::new(BatchErrorKind::Invalid, message))?;
     summarize_batch(state, &owner, id)
 }

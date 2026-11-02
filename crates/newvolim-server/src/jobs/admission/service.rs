@@ -14,7 +14,7 @@ use crate::features::table_revision::object_table_revision;
 use crate::jobs::application::compatibility::compatibility_for;
 use crate::jobs::application::context::{JobAdmissionContext, JobResolutionContext};
 use crate::jobs::store::owner::JobStore;
-use crate::server_services::bounded_storage;
+use crate::server_services::BlockingWorkLimiter;
 
 /// The immutable result of definition evaluation.  No scheduler or persistence code is allowed
 /// to rediscover inputs from the JSON payload: it consumes this value verbatim.  Keeping the
@@ -82,11 +82,20 @@ impl From<CatalogAccessError> for JobAdmissionError {
 struct JobAdmissionService {
     jobs: JobStore,
     audit: crate::auth_store::AuditEventStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl JobAdmissionService {
-    fn new(jobs: JobStore, audit: crate::auth_store::AuditEventStore) -> Self {
-        Self { jobs, audit }
+    fn new(
+        jobs: JobStore,
+        audit: crate::auth_store::AuditEventStore,
+        blocking_work: BlockingWorkLimiter,
+    ) -> Self {
+        Self {
+            jobs,
+            audit,
+            blocking_work,
+        }
     }
 
     async fn admit(
@@ -102,31 +111,33 @@ impl JobAdmissionService {
         );
         let jobs = self.jobs.clone();
         let persisted_actor = actor.clone();
-        let job = bounded_storage(move || {
-            crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-                .coordinator()
-                .submit_resolved(
-                    resolved.request,
-                    resolved.input_root,
-                    resolved.feature_root,
-                    resolved.additional_input_roots,
-                    resolved.additional_inputs,
-                    resolved.movie_annotations,
-                    persisted_actor,
-                    None,
-                    deferred,
-                    reserved_job_id,
-                )
-        })
-        .await
-        .map_err(|message| JobAdmissionError {
-            kind: JobAdmissionErrorKind::Unavailable,
-            message,
-        })?
-        .map_err(|message| JobAdmissionError {
-            kind: JobAdmissionErrorKind::Invalid,
-            message,
-        })?;
+        let job = self
+            .blocking_work
+            .run(move || {
+                crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
+                    .coordinator()
+                    .submit_resolved(
+                        resolved.request,
+                        resolved.input_root,
+                        resolved.feature_root,
+                        resolved.additional_input_roots,
+                        resolved.additional_inputs,
+                        resolved.movie_annotations,
+                        persisted_actor,
+                        None,
+                        deferred,
+                        reserved_job_id,
+                    )
+            })
+            .await
+            .map_err(|message| JobAdmissionError {
+                kind: JobAdmissionErrorKind::Unavailable,
+                message,
+            })?
+            .map_err(|message| JobAdmissionError {
+                kind: JobAdmissionErrorKind::Invalid,
+                message,
+            })?;
         if let Err(message) = self.audit.record(&actor, "job.submit", &job.id) {
             eprintln!("job submit audit failed after commit: {message}");
         }
@@ -792,8 +803,8 @@ pub(crate) async fn submit_job_impl(
     reserved_job_id: Option<String>,
 ) -> Result<JobSummary, JobAdmissionError> {
     let resolved = resolve_submission(state.resolution().clone(), &actor, request).await?;
-    let (_, jobs, auth) = state.into_parts();
-    JobAdmissionService::new(jobs, auth)
+    let (_, jobs, auth, blocking_work) = state.into_parts();
+    JobAdmissionService::new(jobs, auth, blocking_work)
         .admit(actor, resolved, deferred, reserved_job_id)
         .await
 }

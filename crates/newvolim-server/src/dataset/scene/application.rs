@@ -1,9 +1,7 @@
 use crate::{
     dataset::imaging::apply_tile_recipe,
     render::{
-        source_chunks::{
-            read_plane, read_words, retire_stream, AdmittedSourceBytes, SourceChunkError,
-        },
+        source_chunks::{AdmittedSourceBytes, SourceChunkError, SourceChunkService},
         validation::validate_render_extent,
     },
     scene_projection::scene_settings,
@@ -94,11 +92,15 @@ pub(crate) struct EncodedSourceChunks {
 #[derive(Clone)]
 pub(crate) struct SceneApplication {
     sessions: SessionStore,
+    source_chunks: SourceChunkService,
 }
 
 impl SceneApplication {
-    pub(crate) fn new(sessions: SessionStore) -> Self {
-        Self { sessions }
+    pub(crate) fn new(sessions: SessionStore, source_chunks: SourceChunkService) -> Self {
+        Self {
+            sessions,
+            source_chunks,
+        }
     }
 
     async fn run<T, F>(&self, task: &'static str, operation: F) -> Result<T, SceneError>
@@ -190,11 +192,14 @@ impl SceneApplication {
         request: SceneChunksRequest,
     ) -> Result<AdmittedSourceBytes, SceneError> {
         let sessions = self.sessions.clone();
+        let source_chunks = self.source_chunks.clone();
         let batch = scoped_blocking(move || {
             let mut session = sessions
                 .session_for(&dataset, &root)
                 .map_err(SceneError::internal)?;
-            read_words(&mut session, &request).map_err(SceneError::source)
+            source_chunks
+                .read_words(&mut session, &request)
+                .map_err(SceneError::source)
         })
         .await
         .map_err(|_| SceneError::task_failed("chunks"))??;
@@ -214,11 +219,14 @@ impl SceneApplication {
     ) -> Result<EncodedSourceChunks, SceneError> {
         let started = Instant::now();
         let sessions = self.sessions.clone();
+        let source_chunks = self.source_chunks.clone();
         let batch = scoped_blocking(move || {
             let mut session = sessions
                 .session_for(&dataset, &root)
                 .map_err(SceneError::internal)?;
-            read_plane(&mut session, &request).map_err(SceneError::source)
+            source_chunks
+                .read_plane(&mut session, &request)
+                .map_err(SceneError::source)
         })
         .await
         .map_err(|_| SceneError::task_failed("source chunks"))??;
@@ -247,15 +255,16 @@ impl SceneApplication {
         &self,
         query: RenderStreamRetireQuery,
     ) -> Result<(), SceneError> {
-        retire_stream(
-            query.render_client,
-            query.render_stream,
-            query.through_generation,
-        )
-        .map_err(|message| SceneError {
-            kind: SceneErrorKind::Internal,
-            message,
-        })
+        self.source_chunks
+            .retire_stream(
+                query.render_client,
+                query.render_stream,
+                query.through_generation,
+            )
+            .map_err(|message| SceneError {
+                kind: SceneErrorKind::Internal,
+                message,
+            })
     }
 
     fn prepare_session(

@@ -43,13 +43,13 @@ impl FromRef<AppState> for JobDiscoveryService {
 
 impl FromRef<AppState> for JobBatchControlContext {
     fn from_ref(state: &AppState) -> Self {
-        Self::new(state.jobs.clone())
+        Self::new(state.jobs.clone(), state.blocking_work.clone())
     }
 }
 
 impl FromRef<AppState> for UploadApplicationContext {
     fn from_ref(state: &AppState) -> Self {
-        Self::new(state.uploads.clone())
+        Self::new(state.uploads.clone(), state.blocking_work.clone())
     }
 }
 
@@ -59,6 +59,7 @@ impl FromRef<AppState> for JobControlContext {
             state.jobs.clone(),
             state.auth.audit_events(),
             state.auth.job_clears(),
+            state.blocking_work.clone(),
         )
     }
 }
@@ -103,6 +104,7 @@ impl FromRef<AppState> for JobAdmissionContext {
             resolution(state),
             state.jobs.clone(),
             state.auth.audit_events(),
+            state.blocking_work.clone(),
         )
     }
 }
@@ -119,6 +121,7 @@ impl FromRef<AppState> for JobBatchContext {
             resolution(state),
             state.jobs.clone(),
             state.auth.audit_events(),
+            state.blocking_work.clone(),
         )
     }
 }
@@ -129,18 +132,23 @@ impl FromRef<AppState> for JobRetryContext {
             resolution(state),
             state.jobs.clone(),
             state.auth.audit_events(),
+            state.blocking_work.clone(),
         )
     }
 }
 
 impl FromRef<AppState> for JobDraftContext {
     fn from_ref(state: &AppState) -> Self {
-        JobDraftContext::new(resolution(state), state.jobs.clone())
+        JobDraftContext::new(
+            resolution(state),
+            state.jobs.clone(),
+            state.blocking_work.clone(),
+        )
     }
 }
 
 impl FromRef<AppState> for JobDraftStoreContext {
     fn from_ref(state: &AppState) -> Self {
-        JobDraftStoreContext::new(state.jobs.clone())
+        JobDraftStoreContext::new(state.jobs.clone(), state.blocking_work.clone())
     }
 }

@@ -5,7 +5,7 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 use crate::dataset::imaging::XY_TILE_EDGE;
 use crate::jobs::admission::service::resolve_submission;
 use crate::jobs::application::context::{JobControlContext, JobPreviewContext, JobRetryContext};
-use crate::server_services::{bounded_storage, scoped_blocking};
+use crate::server_services::scoped_blocking;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OperationsErrorKind {
@@ -62,25 +62,27 @@ pub(crate) async fn mutate_job(
     let audit = state.audit().clone();
     let action = mutation.audit_action();
     let subject = id.clone();
-    bounded_storage(move || {
-        let result = match mutation {
-            JobMutation::Cancel => store.coordinator().cancel(&id),
-            JobMutation::Pause => store.coordinator().pause(&id),
-            JobMutation::Resume => store.coordinator().resume(&id),
-            JobMutation::ApproveReview => store.coordinator().approve_review(&id),
-            JobMutation::RejectReview => store.coordinator().reject_review(&id),
-            JobMutation::RetryCleanup => store.coordinator().retry_cleanup(&id),
-        };
-        if result.is_ok() {
-            if let Err(message) = audit.record(&actor, action, &subject) {
-                eprintln!("{action} audit failed after commit: {message}");
+    state
+        .blocking_work()
+        .run(move || {
+            let result = match mutation {
+                JobMutation::Cancel => store.coordinator().cancel(&id),
+                JobMutation::Pause => store.coordinator().pause(&id),
+                JobMutation::Resume => store.coordinator().resume(&id),
+                JobMutation::ApproveReview => store.coordinator().approve_review(&id),
+                JobMutation::RejectReview => store.coordinator().reject_review(&id),
+                JobMutation::RetryCleanup => store.coordinator().retry_cleanup(&id),
+            };
+            if result.is_ok() {
+                if let Err(message) = audit.record(&actor, action, &subject) {
+                    eprintln!("{action} audit failed after commit: {message}");
+                }
             }
-        }
-        result
-    })
-    .await
-    .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
-    .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))
+            result
+        })
+        .await
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))
 }
 
 pub(crate) async fn label_preview_summary(
@@ -207,23 +209,25 @@ pub(crate) async fn retry_job(
     let jobs = state.jobs().clone();
     let submitter = actor;
     let retry_id = id;
-    let job = bounded_storage(move || {
-        crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-            .coordinator()
-            .submit(
-                resolved.request,
-                resolved.input_root,
-                resolved.feature_root,
-                resolved.additional_input_roots,
-                resolved.additional_inputs,
-                resolved.movie_annotations,
-                submitter,
-                Some(retry_id),
-            )
-    })
-    .await
-    .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
-    .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
+    let job = state
+        .blocking_work()
+        .run(move || {
+            crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
+                .coordinator()
+                .submit(
+                    resolved.request,
+                    resolved.input_root,
+                    resolved.feature_root,
+                    resolved.additional_input_roots,
+                    resolved.additional_inputs,
+                    resolved.movie_annotations,
+                    submitter,
+                    Some(retry_id),
+                )
+        })
+        .await
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     if let Err(message) = state.audit().record(&job.submitter, "job.retry", &job.id) {
         eprintln!("job retry audit failed after commit: {message}");
     }
@@ -237,17 +241,19 @@ pub(crate) async fn clear_job(
 ) -> Result<(), OperationsError> {
     let coordinator = state.store().coordinator();
     let clears = state.clears().clone();
-    let completion = bounded_storage(move || {
-        coordinator.clear_one(&id, |transaction, details| {
-            let detail = details
-                .first()
-                .ok_or_else(|| "clear transaction has no job".to_owned())?;
-            clears.record(transaction, detail, &actor)
+    let completion = state
+        .blocking_work()
+        .run(move || {
+            coordinator.clear_one(&id, |transaction, details| {
+                let detail = details
+                    .first()
+                    .ok_or_else(|| "clear transaction has no job".to_owned())?;
+                clears.record(transaction, detail, &actor)
+            })
         })
-    })
-    .await
-    .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
-    .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
+        .await
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     state
         .store()
         .coordinator()
@@ -261,14 +267,16 @@ pub(crate) async fn clear_completed_jobs(
 ) -> Result<Vec<String>, OperationsError> {
     let coordinator = state.store().coordinator();
     let clears = state.clears().clone();
-    let completion = bounded_storage(move || {
-        coordinator.clear_completed(|transaction, planned| {
-            clears.record_many(transaction, planned, &actor)
+    let completion = state
+        .blocking_work()
+        .run(move || {
+            coordinator.clear_completed(|transaction, planned| {
+                clears.record_many(transaction, planned, &actor)
+            })
         })
-    })
-    .await
-    .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
-    .map_err(|message: String| OperationsError::new(OperationsErrorKind::Internal, message))?;
+        .await
+        .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
+        .map_err(|message: String| OperationsError::new(OperationsErrorKind::Internal, message))?;
     let cleared = completion
         .cleared
         .iter()

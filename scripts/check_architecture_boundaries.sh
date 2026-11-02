@@ -1463,4 +1463,17 @@ if rg -n '^use[[:space:]]+crate::(Annotation|AnnotationGeometry|AnnotationId|Cha
     status=1
 fi
 
+# Chunk decode scheduling/memory and durability blocking capacity are server-instance authorities.
+# Hidden OnceLock instances make tests and multiple in-process servers share unconfigured state.
+if rg -n 'static[[:space:]]+[A-Z0-9_]+.*OnceLock|OnceLock<.*(ChunkScheduler|SourceByteAdmission|ThreadPool|Semaphore)' \
+    crates/newvolim-server/src/render/source_chunks.rs \
+    crates/newvolim-server/src/server_services.rs >/dev/null; then
+    echo 'source chunk and blocking-work authorities must be bootstrap-owned and injected' >&2
+    status=1
+fi
+if rg -n '\bbounded_storage\b' crates/newvolim-server/src --glob '*.rs' >/dev/null; then
+    echo 'durability work must use an injected BlockingWorkLimiter capability' >&2
+    status=1
+fi
+
 exit "$status"

@@ -22,9 +22,10 @@ use crate::{
     jobs::store::owner::JobStore,
     model_catalog::ModelCatalog,
     movie_store::MovieStore,
-    render::dispatcher::model::RenderDispatchCommand,
+    render::{dispatcher::model::RenderDispatchCommand, source_chunks::SourceChunkService},
     sam_mask_store::SamMaskStore,
     sam_worker::SamWorker,
+    server_services::BlockingWorkLimiter,
     session_store::SessionStore,
     upload_store::UploadStore,
     views::store::ViewStore,
@@ -49,6 +50,8 @@ pub(super) struct AppState {
     pub(super) movies: MovieStore,
     pub(super) views: ViewStore,
     pub(super) render_queue: mpsc::Sender<RenderDispatchCommand>,
+    pub(super) source_chunks: SourceChunkService,
+    pub(super) blocking_work: BlockingWorkLimiter,
     pub(super) next_session_id: Arc<AtomicU64>,
 }
 

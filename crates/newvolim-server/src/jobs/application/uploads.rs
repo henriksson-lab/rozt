@@ -3,16 +3,20 @@
 use bytes::Bytes;
 use newvolim_protocol::{UploadCreateRequest, UploadSessionSummary};
 
-use crate::{server_services::bounded_storage, upload_store::UploadStore};
+use crate::{server_services::BlockingWorkLimiter, upload_store::UploadStore};
 
 #[derive(Clone)]
 pub(crate) struct UploadApplicationContext {
     uploads: UploadStore,
+    blocking_work: BlockingWorkLimiter,
 }
 
 impl UploadApplicationContext {
-    pub(crate) fn new(uploads: UploadStore) -> Self {
-        Self { uploads }
+    pub(crate) fn new(uploads: UploadStore, blocking_work: BlockingWorkLimiter) -> Self {
+        Self {
+            uploads,
+            blocking_work,
+        }
     }
 }
 
@@ -40,10 +44,12 @@ impl UploadError {
 }
 
 async fn durable<T: Send + 'static>(
+    blocking_work: BlockingWorkLimiter,
     operation: impl FnOnce() -> Result<T, String> + Send + 'static,
     store_error: UploadErrorKind,
 ) -> Result<T, UploadError> {
-    bounded_storage(operation)
+    blocking_work
+        .run(operation)
         .await
         .map_err(|message| UploadError::new(UploadErrorKind::Unavailable, message))?
         .map_err(|message| UploadError::new(store_error, message))
@@ -54,7 +60,9 @@ pub(crate) async fn create(
     owner: String,
     request: UploadCreateRequest,
 ) -> Result<UploadSessionSummary, UploadError> {
+    let blocking_work = state.blocking_work.clone();
     durable(
+        blocking_work,
         move || state.uploads.create(&owner, request),
         UploadErrorKind::Invalid,
     )
@@ -66,7 +74,9 @@ pub(crate) async fn status(
     owner: String,
     id: String,
 ) -> Result<UploadSessionSummary, UploadError> {
+    let blocking_work = state.blocking_work.clone();
     durable(
+        blocking_work,
         move || state.uploads.status(&id, &owner),
         UploadErrorKind::NotFound,
     )
@@ -81,7 +91,9 @@ pub(crate) async fn append(
     offset: u64,
     bytes: Bytes,
 ) -> Result<UploadSessionSummary, UploadError> {
+    let blocking_work = state.blocking_work.clone();
     durable(
+        blocking_work,
         move || state.uploads.append(&id, &owner, index, offset, &bytes),
         UploadErrorKind::Conflict,
     )
@@ -93,7 +105,9 @@ pub(crate) async fn complete(
     owner: String,
     id: String,
 ) -> Result<UploadSessionSummary, UploadError> {
+    let blocking_work = state.blocking_work.clone();
     durable(
+        blocking_work,
         move || state.uploads.complete(&id, &owner),
         UploadErrorKind::Conflict,
     )
@@ -105,7 +119,9 @@ pub(crate) async fn remove(
     owner: String,
     id: String,
 ) -> Result<(), UploadError> {
+    let blocking_work = state.blocking_work.clone();
     durable(
+        blocking_work,
         move || state.uploads.remove(&id, &owner),
         UploadErrorKind::Invalid,
     )
