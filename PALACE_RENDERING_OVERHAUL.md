@@ -468,6 +468,99 @@ before and after a camera change, and reuses the same immutable packet identity.
 regression separately pins shared prepared geometry and metadata across frame clones; protocol
 tests pin all 24 timing floats and reject old wire versions.
 
+## Open post-refactor performance regression and API review
+
+The 3D renderer may have become slower after the physical/ownership refactor. Treat that as a
+measured regression until disproved: architectural cleanliness is not allowed to add repeated
+scene construction, cloning, allocation, synchronization or translation to the per-camera hot
+path. Restoring and then improving interactive speed is part of this plan, and renderer APIs may
+be redesigned when their ownership shape prevents a zero-copy persistent path.
+
+### Establish the regression, not an anecdote
+
+- [ ] Run the same release binaries, server configuration, viewport sizes and camera traces on a
+      pre-refactor checkpoint and current `main`. Record cold open, first useful preview, warm
+      repeated camera, camera burst, settled final and tab-away/tab-back separately.
+- [ ] Cover representative scene classes: one scalar volume, multi-channel/multi-image volume,
+      isosurface, categorical labels as volume/surface, graph annotations, object points and a
+      combined scene. Include datasets that previously established the published Palace numbers.
+- [ ] Record end-to-end pointer-to-presentation plus admission, queue, dataset/session lookup,
+      plan, scene preparation, source/residency, GPU dispatch, resolve/readback, overlay, encode,
+      packaging, wire, browser decode and presentation. Report p50/p95/max and frames actually
+      presented, not only renderer medians.
+- [ ] Add allocation/copy counters for prepared-scene cloning, annotation/label packets, camera
+      requests, RGBA/depth buffers and socket packaging. Count cache/graph lookup hits and GPU
+      uploads by semantic revision.
+- [ ] Use profiling/flamegraphs on the confirmed slow cases. Do not attribute the regression to an
+      abstraction or GPU stage without phase evidence.
+
+### Hot-path ownership/API target
+
+If measurement shows that the refactored API repeats work, replace it with an explicit persistent
+renderer contract:
+
+- `PreparedSceneHandle` is immutable, revisioned and installed once into the thread-affine Palace
+  service. It owns or shares source graphs, volume/label resources, transforms, transfer state and
+  immutable overlay packets.
+- `SceneUpdate` changes only revisioned resources that actually changed. Camera motion never
+  rebuilds a `PreparedScientificScene`, reruns backend capability planning, hashes metadata or
+  clones large maps/vectors.
+- `CameraFrameRequest` contains only scene handle, camera, viewport, intent/deadline, request and
+  stream generations, and requested attachments.
+- `FrameResult` returns typed pooled binary attachments and phase telemetry. Route/socket adapters
+  encode the envelope without another full-frame copy or converting through a portable/Tauri
+  representation.
+- Planning and backend selection occur when a scene revision is installed, not for each camera.
+  Per-frame validation checks only handle/generation/deadline invariants.
+- Palace thread affinity, latest-camera admission and GPU-only hidden refinement remain owned by
+  one service. New traits may define cold/control-plane capabilities, but the frame loop must use a
+  concrete or monomorphized call path without dynamic dispatch per ray, voxel, primitive or pixel.
+- Readback, encoder and wire buffers come from bounded reusable pools whose lease lifetime is
+  explicit. Pool waits are timed and cannot silently serialize unrelated sessions.
+- Browser and server renderers may implement the same semantic scene/camera contract while owning
+  different prepared handles; they need not share an inefficient lowest-common-denominator object.
+
+This API redesign is conditional on evidence, but compatibility wrappers must not remain on the
+interactive path merely to preserve an internal pre-refactor call signature.
+
+### Optimization work after ownership is correct
+
+- [ ] Eliminate every camera-invariant allocation, hash, metadata parse, graph expansion, page
+      packing and pipeline lookup from warm camera frames.
+- [ ] Verify that annotations, labels, objects and volume sources are uploaded once per content
+      revision and that selection/style-only changes update compact state rather than full geometry.
+- [ ] Overlap safe CPU preparation/encoding with GPU execution and use asynchronous readback rings;
+      never add an implicit device-wide wait to simplify ownership.
+- [ ] Reuse encoded/output allocations and write Palace readback directly into the encoder input
+      layout where supported.
+- [ ] Bound refinement by useful progress and current interaction intent. Superseded work may warm
+      residency but must not consume visible encode/readback work or starve the newest camera.
+- [ ] Audit tab suspension/resume so persistent prepared scenes and GPU resources are retained under
+      the configured budget and restored by exact revision rather than rebuilt unnecessarily.
+- [ ] Optimize multi-source and overlay composition on the GPU without hiding, sampling or dropping
+      content. Any adaptive preview changes resolution/deadline only under the existing explicit
+      quality contract and always converges to the same settled pixels.
+
+### Performance and correctness gates
+
+- [ ] Restore at least the published known-good simple-volume warm-interaction range (normally
+      11–17 ms end to end, with the existing representative 500x350 gate no worse than its 21.8 ms
+      historical median) before accepting new architectural overhead.
+- [ ] Define per-scene p50/p95 budgets from the pre-refactor comparison and make the hardware Vulkan
+      benchmark fail on a statistically meaningful regression; retain phase values in artifacts.
+- [ ] Require byte-identical settled output and equivalent depth/picking for every optimization.
+      Interactive preview may differ only through already-declared resolution/deadline policy.
+- [ ] A camera-only request performs zero source metadata reads, zero scene-plan reconstruction,
+      zero immutable overlay expansion and zero volume/label content upload on a warm revision.
+- [ ] A sixty-camera burst presents useful monotonic frames at the adaptive target rate, then one
+      full-quality newest-camera final; it does not render/encode every intermediate camera or
+      discard every completed active frame.
+- [ ] Telemetry must distinguish renderer cost from queue, transfer, browser decode and
+      presentation so a protocol improvement cannot be misreported as a GPU improvement.
+
+Completion requires both a faster measured interaction path and an API in which the persistent
+scene/camera split makes accidental per-frame reconstruction difficult to express.
+
 ## Implementation stages
 
 - [x] Persistent Palace frame API and cached source graphs.

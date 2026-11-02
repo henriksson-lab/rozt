@@ -26,6 +26,11 @@ Open reliability follow-up (reported 2026-11-02): initial loading can briefly re
 for `2079_merged_registered`, and multiple datasets can report `shared source chunk fetch ended
 without inserting chunk …`. The startup/single-flight correction below remains open.
 
+Open 3D performance follow-up: interactive server rendering may have regressed during the module
+and ownership refactor. `PALACE_RENDERING_OVERHAUL.md` now owns the cross-check against pre-refactor
+release builds, full phase/allocation telemetry, optimization work and a possible persistent-scene
+API redesign. This client plan retains the end-to-end transport/presentation portion of that gate.
+
 ## Objective
 
 ROZT must have one explicit, bounded, revision-aware client data/cache model and renderer-owned
