@@ -1,5 +1,7 @@
 //! Render request and presentation orchestration for the active session.
 mod binary_admission;
+mod binary_presentation;
+mod browser_execution;
 mod clipboard_controller;
 mod frame_socket_controller;
 mod interaction_policy;
@@ -8,42 +10,36 @@ mod scene_request;
 mod settings_controller;
 
 use binary_admission::BinaryFrameAdmission;
+use binary_presentation::{
+    server_frame_status, BinaryFramePresenter, BinaryPresentationPort, BinaryPresentationRequest,
+};
+use browser_execution::BrowserFrameExecution;
 use clipboard_controller::{ClipboardWrite, ViewClipboardController};
 use frame_socket_controller::{FrameSocketController, FrameSocketPresentationPort};
 use interaction_policy::VolumeInteractionPolicy;
 use scene_mutation_transport::SceneMutationTransport;
-use scene_request::SceneRequestBuilder;
 use settings_controller::{SceneSettingsController, SceneSettingsPresentationPort};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::Session;
-use crate::app::core::browser_error::js_error;
 use crate::app::core::camera::Camera;
 use crate::app::core::render_identity::{
     VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
     VolumeRenderingMode,
 };
 use crate::app::core::render_policy::{
-    interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+    interaction_settle_delay_ms, scaled_preview_size, MIN_VOLUME_ZOOM,
 };
-use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
 use crate::app::services::browser_clipboard::ClipboardViewPosition;
 use crate::app::services::browser_geometry::physical_size;
-use crate::app::services::browser_gpu::{
-    dispatch_on_gpu, install_shader, projected_annotations_from_words, scene_webgpu_present,
-};
-use crate::app::services::chunk_transport::fetch_chunks;
-use crate::app::services::http_client::{get_route, get_route_bytes, post_route};
-use crate::app::services::measurement_store::ObjectMarkerCacheKey;
 use crate::app::services::render_store::{
-    should_present_server_volume_frame, unrenderable_text, CachedVolumeFrame,
-    VolumeFramePresentation, VolumeRequestStart, CHUNK_CACHE_WORDS,
+    should_present_server_volume_frame, unrenderable_text, VolumeRequestStart,
 };
 use crate::dataset_workspace::DatasetCommand;
-use crate::lifecycle::{is_unrenderable_message, RequestToken};
+use crate::lifecycle::is_unrenderable_message;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::plane_mapping::normalized_focus_xyz;
 use crate::scene_requests::{SceneMutation, SceneMutationTicket};
@@ -55,7 +51,7 @@ use newvolim_protocol::{BinaryVolumeFrame, OrthogonalPlane as Plane};
 use newvolim_protocol::{
     FrameSocketControlReply as SocketReply, GateClause, GateDefinition, ImageChannelDisplayState,
     ImageInstanceDisplayState, ImageInstanceDisplayStateRequest, ObjectOverlayRequest, RangeGate,
-    SamMaskCandidate, SamPreviewResponse, SelectedLabel3dRequest, TileDisplayRecipe,
+    SamMaskCandidate, SamPreviewResponse, SelectedLabel3dRequest,
 };
 use wasm_bindgen::prelude::*;
 
@@ -391,23 +387,83 @@ impl Session {
             ),
         );
         self.update_busy();
+        let execution = (|| {
+            let workspace = self.resources.workspace();
+            let workspace_identity = workspace
+                .identity
+                .get_untracked()
+                .ok_or("browser volume has no active workspace identity")?;
+            let tab = self.resources.current_tab();
+            let render_client = tab
+                .render_client
+                .ok_or("dataset tab has no render client identity")?;
+            let layers = workspace.layers.get_untracked();
+            let scene_layers = self.current_scientific_scene().layers;
+            let instance_key = self.instance_overlay_key();
+            let instance_markers = self
+                .resources
+                .placement()
+                .display_markers()
+                .get_untracked()
+                .filter(|(key, _)| *key == instance_key)
+                .map(|(_, markers)| markers);
+            let measurements = self.resources.measurements();
+            Ok::<_, String>(BrowserFrameExecution {
+                workspace_requests: self.workspace_requests,
+                render,
+                measurements,
+                shell: self.shell,
+                render_stream: newvolim_protocol::RenderStreamId::workspace_volume(
+                    workspace_identity.token,
+                ),
+                render_client,
+                tab: tab.id,
+                layers,
+                timepoint: workspace.timepoint.get_untracked(),
+                excluded_channels: workspace
+                    .volume_channel_exclusions
+                    .get_untracked()
+                    .into_iter()
+                    .collect(),
+                isosurfaces: workspace
+                    .volume_channel_isosurfaces
+                    .get_untracked()
+                    .into_iter()
+                    .map(|((layer, channel), value)| (layer, channel, value))
+                    .collect(),
+                scene_layers,
+                object_overlays: self.object_overlay_requests(),
+                selected_labels: self.selected_label_overlay_requests(),
+                instance_markers,
+                presentation_revision: measurements.object_presentation_revision().get_untracked(),
+                current_key: std::rc::Rc::new(move || {
+                    self.render_lifecycle
+                        .presentation_key(self.current_scientific_scene())
+                }),
+            })
+        })();
         spawn_local(async move {
             let canvas: web_sys::HtmlCanvasElement = canvas.clone();
-            let outcome = self
-                .browser_frame(
-                    &origin,
-                    &dataset,
-                    &canvas,
-                    width,
-                    height,
-                    camera,
-                    focus_xyz,
-                    image_volume_visible,
-                    lifecycle_token,
-                    presentation_key.clone(),
-                    identity.clone(),
-                )
-                .await;
+            let outcome = match execution {
+                Ok(execution) => {
+                    execution
+                        .execute(
+                            &origin,
+                            &dataset,
+                            &canvas,
+                            width,
+                            height,
+                            camera,
+                            focus_xyz,
+                            image_volume_visible,
+                            lifecycle_token,
+                            presentation_key.clone(),
+                            identity.clone(),
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
             let owned = render
                 .transport()
                 .lifecycle()
@@ -474,466 +530,6 @@ impl Session {
         });
     }
 
-    /// One frame by client-side residency: the plan and its locally expanded rays, then dispatch,
-    /// read the misses, fetch only those chunks, and dispatch again until nothing is missed;
-    /// a level whose working set exceeds the pages is replaced by a coarser one. The chunk
-    /// cache survives into the next frame.
-    pub(in crate::app) async fn browser_frame(
-        self,
-        origin: &str,
-        dataset: &str,
-        canvas: &web_sys::HtmlCanvasElement,
-        width: u32,
-        height: u32,
-        camera: Camera,
-        focus_xyz: Option<[f32; 3]>,
-        image_volume_visible: bool,
-        lifecycle_token: RequestToken,
-        expected_key: VolumePresentationKey,
-        identity: WorkspaceRequestIdentity,
-    ) -> Result<String, String> {
-        use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
-        let render_stream = newvolim_protocol::RenderStreamId::workspace_volume(
-            self.resources
-                .workspace()
-                .identity
-                .get_untracked()
-                .ok_or("browser volume has no active workspace identity")?
-                .token,
-        );
-        let layers = self.resources.workspace().layers.get_untracked();
-        let timepoint = self.resources.workspace().timepoint.get_untracked();
-        let render_client = self
-            .resources
-            .current_tab()
-            .render_client
-            .ok_or("dataset tab has no render client identity")?;
-        let authorities = crate::transport::render::layer_source_authorities(&layers, timepoint)?;
-        let image_recipe = TileDisplayRecipe::from_layers(&layers, &HashMap::new());
-        install_shader()?;
-        let excluded_channels = self
-            .resources
-            .workspace()
-            .volume_channel_exclusions
-            .get_untracked()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let isosurfaces = self
-            .resources
-            .workspace()
-            .volume_channel_isosurfaces
-            .get_untracked()
-            .into_iter()
-            .map(|((layer, channel), value)| (layer, channel, value))
-            .collect::<Vec<_>>();
-        let (plan_target, plan_body) = SceneRequestBuilder::plan(
-            origin,
-            dataset,
-            width,
-            height,
-            camera.zoom,
-            camera.orientation,
-            focus_xyz,
-            &excluded_channels,
-            &isosurfaces,
-            None,
-            &image_recipe,
-            &authorities,
-            timepoint,
-        )?;
-        let plan: ScenePlan = post_route(&plan_target, &plan_body)
-            .await
-            .map_err(|error| error.to_string())?;
-        if !self.workspace_requests.accepts(&identity) {
-            return Err("browser volume owner was superseded".into());
-        }
-        // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
-        // empty frame of the same geometry.
-        if !image_volume_visible || plan.layers.is_empty() {
-            let (rgba, depths) = newvolim_residency::points::empty_frame(width, height);
-            let drawn = self
-                .composite_browser_overlays(
-                    origin,
-                    dataset,
-                    canvas,
-                    width,
-                    height,
-                    camera,
-                    focus_xyz,
-                    &plan,
-                    rgba,
-                    depths,
-                    None,
-                    lifecycle_token,
-                    expected_key.clone(),
-                    &identity,
-                )
-                .await?;
-            if !self.workspace_requests.accepts(&identity) {
-                return Err("browser volume owner was superseded".into());
-            }
-            return Ok(format!("Image volume hidden · overlays only{drawn}"));
-        }
-        let mut ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
-        let cache = self
-            .resources
-            .render()
-            .chunk_cache()
-            .unwrap_or_else(|| ChunkCache::new(CHUNK_CACHE_WORDS));
-        let mut client = ClientResidency::new(plan, &ray_words, cache)?;
-        // Filled imported surfaces belong in the ray march: volume in front attenuates them and
-        // they attenuate volume behind. Other primitives remain screen overlays.
-        let projection_target = SceneRequestBuilder::annotation_projection(
-            origin,
-            dataset,
-            width,
-            height,
-            camera.zoom,
-            camera.orientation,
-            focus_xyz,
-            &image_recipe,
-            &self.current_scientific_scene().layers,
-        )?;
-        let projection_words: Vec<u32> = get_route(&projection_target)
-            .await
-            .map_err(|error| error.to_string())?;
-        if !self.workspace_requests.accepts(&identity) {
-            return Err("browser volume owner was superseded".into());
-        }
-        let projected_primitives = projected_annotations_from_words(&projection_words)?;
-        let (surface_primitives, overlay_primitives): (Vec<_>, Vec<_>) =
-            projected_primitives.into_iter().partition(|primitive| {
-                primitive.kind() == palace_core::gpu::ProjectedPrimitiveKind::Triangle
-                    && primitive.annotation_id() > (1_u32 << 31)
-            });
-        let surface_events =
-            palace_core::gpu::projected_triangle_surface_events(width, height, &surface_primitives)
-                .ok_or("physical surfaces cannot be projected into this frame")?;
-        client.set_surface_events(surface_events.clone())?;
-        let (mut passes, mut fetched, mut coarsened) = (0_usize, 0_usize, 0_usize);
-        let summary = loop {
-            if passes > newvolim_residency::MAX_ITERATIONS + 8 {
-                return Err("the residency loop did not converge".into());
-            }
-            let dispatch = client.dispatch()?;
-            let (output, requests) = dispatch_on_gpu(&dispatch).await?;
-            if !self.workspace_requests.accepts(&identity) {
-                return Err("browser volume owner was superseded".into());
-            }
-            passes += 1;
-            match client.absorb_requests(&requests)? {
-                StepOutcome::Complete => {
-                    let pixels = width as usize * height as usize;
-                    let rgba: Vec<u8> = output
-                        .iter()
-                        .take(pixels)
-                        .flat_map(|word| word.to_le_bytes())
-                        .collect();
-                    let depths: Vec<f32> = output
-                        .get(pixels..pixels * 2)
-                        .ok_or("scene output has no paired depth")?
-                        .iter()
-                        .map(|bits| f32::from_bits(*bits))
-                        .collect();
-                    let hits = depths.iter().filter(|depth| depth.is_finite()).count();
-                    let plan = client.plan().clone();
-                    let drawn = self
-                        .composite_browser_overlays(
-                            origin,
-                            dataset,
-                            canvas,
-                            width,
-                            height,
-                            camera,
-                            focus_xyz,
-                            &plan,
-                            rgba,
-                            depths,
-                            Some(overlay_primitives),
-                            lifecycle_token,
-                            expected_key.clone(),
-                            &identity,
-                        )
-                        .await?;
-                    if !self.workspace_requests.accepts(&identity) {
-                        return Err("browser volume owner was superseded".into());
-                    }
-                    let cache = client.cache();
-                    break format!(
-                        "Browser residency: levels {:?}, {passes} passes, {fetched} chunks fetched{}, {hits} of {pixels} pixels hit; cache {} chunks, {} MiB{drawn}",
-                        client.plan().levels,
-                        if coarsened > 0 {
-                            format!(", coarsened {coarsened}×")
-                        } else {
-                            String::new()
-                        },
-                        cache.len(),
-                        cache.total_words() * 4 / (1024 * 1024)
-                    );
-                }
-                StepOutcome::Planned => {
-                    let missing = client.missing_chunks();
-                    fetched += missing.len();
-                    self.shell.status(format!(
-                        "Browser residency: pass {passes}, fetching {} chunks…",
-                        missing.len()
-                    ));
-                    fetch_chunks(
-                        origin,
-                        dataset,
-                        &mut client,
-                        &missing,
-                        lifecycle_token.0,
-                        render_client,
-                        render_stream,
-                    )
-                    .await?;
-                    if !self.workspace_requests.accepts(&identity) {
-                        return Err("browser volume owner was superseded".into());
-                    }
-                }
-                StepOutcome::ExceedsPortableBound { required_pages } => {
-                    let plan = client.plan();
-                    let coarser =
-                        newvolim_residency::coarser_levels(&plan.levels, &plan.level_counts)
-                            .ok_or_else(|| {
-                                format!(
-                                    "the coarsest levels {:?} still need {required_pages} pages",
-                                    plan.levels
-                                )
-                            })?;
-                    let (target, body) = SceneRequestBuilder::plan(
-                        origin,
-                        dataset,
-                        width,
-                        height,
-                        camera.zoom,
-                        camera.orientation,
-                        focus_xyz,
-                        &excluded_channels,
-                        &isosurfaces,
-                        Some(&coarser),
-                        &image_recipe,
-                        &authorities,
-                        timepoint,
-                    )?;
-                    let plan: ScenePlan = post_route(&target, &body)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if !self.workspace_requests.accepts(&identity) {
-                        return Err("browser volume owner was superseded".into());
-                    }
-                    ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
-                    client = ClientResidency::new(plan, &ray_words, client.into_cache())?;
-                    client.set_surface_events(surface_events.clone())?;
-                    coarsened += 1;
-                }
-            }
-        };
-        Ok(summary)
-    }
-
-    /// Finish a browser frame: draw 3D detection markers over the intensity result, ordered
-    /// against each other in their own depth buffer, then composite vector annotations and
-    /// present. Returns a status suffix naming the marker counts.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::app) async fn composite_browser_overlays(
-        self,
-        origin: &str,
-        dataset: &str,
-        canvas: &web_sys::HtmlCanvasElement,
-        width: u32,
-        height: u32,
-        camera: Camera,
-        focus_xyz: Option<[f32; 3]>,
-        plan: &newvolim_residency::ScenePlan,
-        mut rgba: Vec<u8>,
-        depths: Vec<f32>,
-        annotation_primitives: Option<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>>,
-        lifecycle_token: RequestToken,
-        expected_key: VolumePresentationKey,
-        identity: &WorkspaceRequestIdentity,
-    ) -> Result<String, String> {
-        let image_recipe = TileDisplayRecipe::from_layers(
-            &self.resources.workspace().layers.get_untracked(),
-            &HashMap::new(),
-        );
-        if let Some((key, markers)) = self.resources.placement().display_markers().get_untracked() {
-            if key == self.instance_overlay_key() {
-                let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
-                newvolim_residency::points::overlay_marker_set_with_volume_depth(
-                    &mut rgba,
-                    &depths,
-                    width,
-                    height,
-                    &projection,
-                    &markers,
-                )?;
-            }
-        }
-        let overlays = self.object_overlay_requests();
-        let selected_labels = self.selected_label_overlay_requests();
-        let mut status = String::new();
-        if overlays.is_empty() && selected_labels.is_empty() {
-            self.resources.measurements().apply(
-                crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerStatsUpdated(None),
-            );
-        } else {
-            let presentation_revision = self
-                .resources
-                .measurements()
-                .object_presentation_revision()
-                .get_untracked();
-            let marker_key = ObjectMarkerCacheKey {
-                tab: self.resources.current_tab().id,
-                overlays: overlays.clone(),
-                selected_labels: selected_labels.clone(),
-                budget: newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
-                presentation_revision,
-            };
-            let marker_target = crate::transport::core::route_target::<
-                newvolim_api_contracts::endpoints::ObjectsMarkers3d,
-            >(
-                origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset.to_owned(),
-                },
-                &newvolim_protocol::ObjectMarkersQuery {
-                    render: Some("markers-v6".into()),
-                    overlays: newvolim_protocol::QueryValueV1(overlays.clone()),
-                    labels: (!selected_labels.is_empty())
-                        .then(|| newvolim_protocol::QueryValueV1(selected_labels.clone())),
-                    budget: Some(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET),
-                    v: Some(presentation_revision),
-                },
-            )?;
-            let cached = self
-                .resources
-                .measurements()
-                .object_marker_cache()
-                .filter(|(key, _)| *key == marker_key)
-                .map(|(_, set)| set);
-            let markers = match cached {
-                Some(markers) => markers,
-                None => {
-                    let bytes = get_route_bytes(&marker_target)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if !self.workspace_requests.accepts(identity) {
-                        return Err("browser overlay owner was superseded".into());
-                    }
-                    let markers =
-                        std::sync::Arc::new(newvolim_residency::points::MarkerSet::decode(&bytes)?);
-                    self.resources.measurements().apply(
-                        crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerCacheUpdated(Some((
-                            marker_key,
-                            markers.clone(),
-                        ))),
-                    );
-                    markers
-                }
-            };
-            let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
-            let started = js_sys::Date::now();
-            newvolim_residency::points::overlay_marker_set_with_volume_depth(
-                &mut rgba,
-                &depths,
-                width,
-                height,
-                &projection,
-                &markers,
-            )?;
-            let (shown, total) = (markers.shown(), markers.total());
-            self.resources.measurements().apply(
-                crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerStatsUpdated(Some((shown, total))),
-            );
-            let masks = markers.masks.len();
-            let contents = match (masks, total) {
-                (0, _) => format!(
-                    "{shown} markers{}",
-                    if shown < total {
-                        format!(" of {total} (sampled)")
-                    } else {
-                        String::new()
-                    }
-                ),
-                (_, 0) => format!("{masks} label volume{}", if masks == 1 { "" } else { "s" }),
-                _ => format!(
-                    "{masks} label volume{} · {shown} markers{}",
-                    if masks == 1 { "" } else { "s" },
-                    if shown < total {
-                        format!(" of {total} (sampled)")
-                    } else {
-                        String::new()
-                    }
-                ),
-            };
-            status = format!("; {contents} in {:.0} ms", js_sys::Date::now() - started);
-        }
-        // Physical imported surfaces are independent of QuPath layers, so request their
-        // shared projection even when the browser has no editable ROI annotations.
-        {
-            let primitives = match annotation_primitives {
-                Some(primitives) => primitives,
-                None => {
-                    let target = SceneRequestBuilder::annotation_projection(
-                        origin,
-                        dataset,
-                        width,
-                        height,
-                        camera.zoom,
-                        camera.orientation,
-                        focus_xyz,
-                        &image_recipe,
-                        &self.current_scientific_scene().layers,
-                    )?;
-                    let words: Vec<u32> = get_route(&target)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if !self.workspace_requests.accepts(identity) {
-                        return Err("browser overlay owner was superseded".into());
-                    }
-                    projected_annotations_from_words(&words)?
-                }
-            };
-            if !primitives.is_empty() {
-                let frame =
-                    palace_core::gpu::PortableFrameAttachments::new(width, height, rgba, depths)
-                        .ok_or("scene colour and depth cannot form annotation attachments")?;
-                rgba = palace_core::gpu::PortableAnnotationCompositeInput::new(frame, primitives)
-                    .ok_or("annotation projection exceeds compositor capacity")?
-                    .composite_cpu()
-                    .ok_or("annotation compositor rejected the frame")?
-                    .rgba;
-            }
-        }
-        if self
-            .render_lifecycle
-            .presentation_key(self.current_scientific_scene())
-            != expected_key
-            || !self
-                .resources
-                .render()
-                .transport()
-                .lifecycle()
-                .accepts(lifecycle_token, &expected_key)
-        {
-            return Ok("Discarded a superseded image/camera recipe".into());
-        }
-        if !self.workspace_requests.accepts(identity) {
-            return Err("browser overlay owner was superseded".into());
-        }
-        scene_webgpu_present(
-            canvas,
-            js_sys::Uint8ClampedArray::from(&rgba[..]),
-            width,
-            height,
-        )
-        .await
-        .map_err(js_error)?;
-        Ok(status)
-    }
-
     /// Repaint the last valid compressed server frame after a viewer canvas is remounted. A fresh
     /// request is still sent by the caller; decode generations ensure that whichever completes
     /// last cannot overwrite a newer accepted reply.
@@ -971,165 +567,27 @@ impl Session {
         received_ms: f64,
         server_ms: f64,
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        // Bitmap decode crosses a browser await. Retain the originating owner stores so a tab
-        // switch cannot redirect terminal bookkeeping into the newly active dataset.
-        let render = self.resources.render();
-        let measurements = self.resources.measurements();
-        let generation = render.presentation().begin_decode();
-        let frame = CachedVolumeFrame {
-            color,
-            codec,
-            width,
-            height,
-            presentation_key,
-            markers,
-        };
-        spawn_local(async move {
-            let encoded = js_sys::Uint8Array::from(frame.color.as_ref());
-            let parts = js_sys::Array::new();
-            parts.push(&encoded.buffer());
-            let options = web_sys::BlobPropertyBag::new();
-            options.set_type(frame.codec.mime_type());
-            let decode_started_ms = js_sys::Date::now();
-            let result = async {
-                let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
-                    .map_err(js_error)?;
-                let bitmap = wasm_bindgen_futures::JsFuture::from(
-                    window()
-                        .create_image_bitmap_with_blob(&blob)
-                        .map_err(js_error)?,
-                )
-                .await
-                .map_err(js_error)?
-                .dyn_into::<web_sys::ImageBitmap>()
-                .map_err(js_error)?;
-                if bitmap.width() != width || bitmap.height() != height {
-                    let actual = (bitmap.width(), bitmap.height());
-                    bitmap.close();
-                    return Err(format!(
-                        "decoded volume frame is {}×{} but its envelope declares {width}×{height}",
-                        actual.0, actual.1
-                    ));
-                }
-                let decoded_ms = js_sys::Date::now();
-                if !self.workspace_requests.accepts(&identity)
-                    || render.presentation().decode_generation() != generation
-                    || self
-                        .render_lifecycle
-                        .presentation_key(self.current_scientific_scene())
-                        != frame.presentation_key
-                    || request_start.as_ref().is_some_and(|start| {
-                        start.owner_token.cancelled()
-                            || !render
-                                .transport()
-                                .lifecycle()
-                                .accepts(start.lifecycle_token, &start.presentation_key)
-                    })
-                {
-                    bitmap.close();
-                    return Ok::<VolumeFramePresentation, String>(
-                        VolumeFramePresentation::Superseded,
-                    );
-                }
-                let Some(canvas) = render.nodes().volume_server_canvas().get_untracked() else {
-                    // A fast first frame can beat the reactive pane mount (or arrive while a
-                    // layout change remounts it). Keep the valid frame; VolumePane observes its
-                    // own canvas mount and repaints it. Treating this as an error used to leave
-                    // the pane blank until camera input happened to issue another request.
-                    bitmap.close();
-                    return Ok(VolumeFramePresentation::CanvasPending);
-                };
-                let context = canvas
-                    .get_context("2d")
-                    .map_err(js_error)?
-                    .ok_or("server volume canvas has no 2D context")?
-                    .dyn_into::<web_sys::CanvasRenderingContext2d>()
-                    .map_err(|error| js_error(error.into()))?;
-                // Resizing and drawing happen in one browser task after decode, so the previous
-                // correct canvas remains visible throughout network transfer and image decode.
-                canvas.set_width(width);
-                canvas.set_height(height);
-                let draw_started_ms = js_sys::Date::now();
-                context
-                    .draw_image_with_image_bitmap(&bitmap, 0.0, 0.0)
-                    .map_err(js_error)?;
-                bitmap.close();
-                Ok(VolumeFramePresentation::Drawn {
-                    decode_ms: (decoded_ms - decode_started_ms).max(0.0),
-                    draw_ms: (js_sys::Date::now() - draw_started_ms).max(0.0),
-                })
-            }
-            .await;
-            match result {
-                Ok(VolumeFramePresentation::Drawn { decode_ms, draw_ms }) => {
-                    render.apply(
-                        crate::app::services::render_store::RenderCommand::PresentedKeyChanged(
-                            Some(frame.presentation_key.clone()),
-                        ),
-                    );
-                    measurements.apply(crate::app::services::measurement_store::MeasurementCommand::ObjectMarkerStatsUpdated(
-                        frame.markers,
-                    ));
-                    render.apply(
-                        crate::app::services::render_store::RenderCommand::CachedFrameChanged(
-                            Some(frame.clone()),
-                        ),
-                    );
-                    if !self.workspace_requests.accepts(&identity) {
-                        return;
-                    }
-                    self.shell.clear_error();
-                    let presented_ms = js_sys::Date::now();
-                    let present_fps = render
-                        .interaction()
-                        .last_presented_ms()
-                        .map(|previous| 1_000.0 / (presented_ms - previous).max(1.0));
-                    render.apply(
-                        crate::app::services::render_store::RenderCommand::FramePresentedAt(
-                            presented_ms,
-                        ),
-                    );
-                    let (visible_ms, delivery_ms) = request_start
-                        .as_ref()
-                        .map(|start| {
-                            (
-                                (presented_ms - start.input_started_ms).max(0.0),
-                                (received_ms - start.started_ms - server_ms).max(0.0),
-                            )
-                        })
-                        .unwrap_or((decode_ms + draw_ms, 0.0));
-                    let fps = present_fps
-                        .map(|fps| format!("; presented {fps:.0} fps"))
-                        .unwrap_or_default();
-                    let dropped = render.interaction().superseded_frames();
-                    let dropped = (dropped > 0)
-                        .then(|| format!("; {dropped} superseded"))
-                        .unwrap_or_default();
-                    self.shell.update_status(|status| {
-                        *status = format!(
-                            "{status}; visible {visible_ms:.0} ms (delivery {delivery_ms:.0}, decode {decode_ms:.1}, draw {draw_ms:.1}){fps}{dropped}"
-                        );
-                    });
-                }
-                Ok(VolumeFramePresentation::Superseded) => render.apply(
-                    crate::app::services::render_store::RenderCommand::SupersededFrameObserved,
-                ),
-                Ok(VolumeFramePresentation::CanvasPending) => {
-                    render.apply(
-                        crate::app::services::render_store::RenderCommand::CachedFrameChanged(
-                            Some(frame),
-                        ),
-                    );
-                }
-                Err(error) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("server frame presentation failed: {error}"))
-                }
-                Err(_) => {}
-            }
-        });
+        BinaryFramePresenter::present(
+            BinaryPresentationRequest {
+                color,
+                codec,
+                width,
+                height,
+                presentation_key,
+                markers,
+                request_start,
+                received_ms,
+                server_ms,
+            },
+            self.workspace_requests,
+            self.resources.render(),
+            self.resources.measurements(),
+            self.shell,
+            BinaryPresentationPort::new(move || {
+                self.render_lifecycle
+                    .presentation_key(self.current_scientific_scene())
+            }),
+        );
     }
 
     pub(in crate::app) fn handle_binary_volume_frame(self, frame: BinaryVolumeFrame) {
@@ -1139,7 +597,6 @@ impl Session {
         };
         let request_start = admission.request_start;
         let latest_request = admission.latest_request;
-        let timings = frame.timings;
         let preview_profile = (frame.progress == newvolim_protocol::FrameProgress::Preview)
             .then(|| self.volume_interaction_profile_key());
         let sample = VolumeInteractionPolicy::observe(
@@ -1209,15 +666,7 @@ impl Session {
             .get_untracked()
             .as_ref()
             != Some(&presentation_key);
-        let transport_bytes = frame.color.len()
-            + frame.depth.as_ref().map_or(0, Vec::len)
-            + newvolim_protocol::VOLUME_HEADER_BYTES;
         let server_total_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
-        let codec_label = match frame.codec {
-            newvolim_protocol::FrameCodec::Png => "PNG",
-            newvolim_protocol::FrameCodec::LosslessWebp => "lossless WebP",
-            newvolim_protocol::FrameCodec::LossyWebp => "lossy WebP",
-        };
         // An interactive frame which was already on the GPU can arrive after a newer camera was
         // submitted. The server deliberately publishes that completed frame to keep continuous
         // motion alive, and the request-id guard above guarantees it cannot move backwards. Do
@@ -1236,89 +685,11 @@ impl Session {
                 received_ms,
                 server_total_ms,
             );
-            let interaction = self.resources.render()
-                .interaction().telemetry()
-                .map(|value| {
-                    format!(
-                        "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
-                        value.wall_ms,
-                        1_000.0 / value.wall_ms.max(1.0),
-                        value.scale * 100.0,
-                        value.server_ms,
-                        value.delivery_ms,
-                    )
-                })
-                .unwrap_or_default();
-            let cache = frame.cache;
-            self.shell.status(format!(
-                "Server volume {} via {} ({}) in {:.0} ms{}{}{}{}{}{}{}",
-                match frame.progress {
-                    newvolim_protocol::FrameProgress::Preview => "preview",
-                    newvolim_protocol::FrameProgress::Refining => "preview; refining",
-                    newvolim_protocol::FrameProgress::Final => "final",
-                },
-                frame.renderer.as_str(),
-                codec_label,
-                render_ms + refinement_ms,
-                markers
-                    .map(|(shown, total)| if shown < total {
-                        format!("; {shown} of {total} detections (sampled)")
-                    } else {
-                        format!("; {shown} detections")
-                    })
-                    .unwrap_or_default(),
-                (frame.portable_passes > 0)
-                    .then(|| format!(
-                        "; portable {} pass{}: pack {:.0} ms, prepare {:.0} ms, submit/wait {:.0} ms, decode {:.0} ms",
-                        frame.portable_passes,
-                        if frame.portable_passes == 1 { "" } else { "es" },
-                        timings.portable_pack_ms,
-                        timings.portable_prepare_ms,
-                        timings.portable_submit_wait_ms,
-                        timings.portable_decode_ms,
-                    ))
-                    .unwrap_or_default(),
-                (queue_ms >= 1.0)
-                    .then(|| format!("; queued {queue_ms:.0} ms"))
-                    .unwrap_or_default(),
-                (timings.gpu_ms
-                    + timings.resolve_ms
-                    + timings.source_ms
-                    + timings.frame_graph_ms
-                    + timings.annotation_projection_ms
-                    + timings.route_ms
-                    + timings.overlay_ms
-                    + timings.encode_ms
-                    >= 1.0)
-                    .then(|| format!(
-                        "; prepare {:.0} ms, annotation projection {:.0} ms, GPU {:.0} ms, source {:.0} ms, graph {:.0} ms, route {:.0} ms, resolve/readback {:.0} ms, overlays {:.0} ms, encode {:.0} ms",
-                        timings.scene_prepare_ms,
-                        timings.annotation_projection_ms,
-                        timings.gpu_ms,
-                        timings.source_ms,
-                        timings.frame_graph_ms,
-                        timings.route_ms,
-                        timings.resolve_ms,
-                        timings.overlay_ms,
-                        timings.encode_ms,
-                    ))
-                    .unwrap_or_default(),
-                (cache.chunk_hits + cache.chunk_misses + cache.page_hits + cache.page_misses > 0)
-                    .then(|| format!(
-                        "; cache chunks {} hit/{} miss, pages {} hit/{} miss",
-                        cache.chunk_hits, cache.chunk_misses, cache.page_hits, cache.page_misses,
-                    ))
-                    .unwrap_or_default(),
-                (frame.refinement_passes > 0)
-                    .then(|| format!(
-                        "; {} hidden GPU refinement pass{} in {:.0} ms + {render_ms:.0} ms presentation; {:.1} MB wire",
-                        frame.refinement_passes,
-                        if frame.refinement_passes == 1 { "" } else { "es" },
-                        refinement_ms,
-                        transport_bytes as f64 / 1_000_000.0,
-                    ))
-                    .unwrap_or_default(),
-                interaction,
+            self.shell.status(server_frame_status(
+                &frame,
+                &sample,
+                markers,
+                self.resources.render().interaction().telemetry(),
             ));
         }
         self.update_busy();

@@ -1,0 +1,289 @@
+use super::{
+    super::{requests::WorkspaceRequestController, shell_controller::SessionShellController},
+    interaction_policy::FrameTimingSample,
+};
+use crate::app::core::{browser_error::js_error, render_identity::VolumePresentationKey};
+use crate::app::services::{
+    measurement_store::{MeasurementCommand, MeasurementDomainStore},
+    render_store::{
+        CachedVolumeFrame, RenderCommand, RenderStore, VolumeFramePresentation,
+        VolumeInteractionTelemetry, VolumeRequestStart,
+    },
+};
+use leptos::{prelude::*, task::spawn_local};
+use std::{rc::Rc, sync::Arc};
+use wasm_bindgen::prelude::*;
+
+#[derive(Clone)]
+pub(super) struct BinaryPresentationPort {
+    current_key: Rc<dyn Fn() -> VolumePresentationKey>,
+}
+
+impl BinaryPresentationPort {
+    pub(super) fn new(current_key: impl Fn() -> VolumePresentationKey + 'static) -> Self {
+        Self {
+            current_key: Rc::new(current_key),
+        }
+    }
+}
+
+pub(super) struct BinaryPresentationRequest {
+    pub(super) color: Arc<[u8]>,
+    pub(super) codec: newvolim_protocol::FrameCodec,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) presentation_key: VolumePresentationKey,
+    pub(super) markers: Option<(u64, u64)>,
+    pub(super) request_start: Option<VolumeRequestStart>,
+    pub(super) received_ms: f64,
+    pub(super) server_ms: f64,
+}
+
+/// Owns encoded-frame decode, monotonic canvas presentation, cache installation and presentation
+/// telemetry. The renderer store remains the generation authority; this owner never holds Session.
+pub(super) struct BinaryFramePresenter;
+
+impl BinaryFramePresenter {
+    pub(super) fn present(
+        request: BinaryPresentationRequest,
+        requests: WorkspaceRequestController,
+        render: RenderStore,
+        measurements: MeasurementDomainStore,
+        shell: SessionShellController,
+        port: BinaryPresentationPort,
+    ) {
+        let Some(identity) = requests.identity() else {
+            return;
+        };
+        let generation = render.presentation().begin_decode();
+        let frame = CachedVolumeFrame {
+            color: request.color,
+            codec: request.codec,
+            width: request.width,
+            height: request.height,
+            presentation_key: request.presentation_key,
+            markers: request.markers,
+        };
+        spawn_local(async move {
+            let encoded = js_sys::Uint8Array::from(frame.color.as_ref());
+            let parts = js_sys::Array::new();
+            parts.push(&encoded.buffer());
+            let options = web_sys::BlobPropertyBag::new();
+            options.set_type(frame.codec.mime_type());
+            let decode_started_ms = js_sys::Date::now();
+            let result = async {
+                let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+                    .map_err(js_error)?;
+                let bitmap = wasm_bindgen_futures::JsFuture::from(
+                    window()
+                        .create_image_bitmap_with_blob(&blob)
+                        .map_err(js_error)?,
+                )
+                .await
+                .map_err(js_error)?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .map_err(js_error)?;
+                if bitmap.width() != frame.width || bitmap.height() != frame.height {
+                    let actual = (bitmap.width(), bitmap.height());
+                    bitmap.close();
+                    return Err(format!(
+                        "decoded volume frame is {}×{} but its envelope declares {}×{}",
+                        actual.0, actual.1, frame.width, frame.height
+                    ));
+                }
+                let decoded_ms = js_sys::Date::now();
+                if !requests.accepts(&identity)
+                    || render.presentation().decode_generation() != generation
+                    || (port.current_key)() != frame.presentation_key
+                    || request.request_start.as_ref().is_some_and(|start| {
+                        start.owner_token.cancelled()
+                            || !render
+                                .transport()
+                                .lifecycle()
+                                .accepts(start.lifecycle_token, &start.presentation_key)
+                    })
+                {
+                    bitmap.close();
+                    return Ok::<VolumeFramePresentation, String>(
+                        VolumeFramePresentation::Superseded,
+                    );
+                }
+                let Some(canvas) = render.nodes().volume_server_canvas().get_untracked() else {
+                    bitmap.close();
+                    return Ok(VolumeFramePresentation::CanvasPending);
+                };
+                let context = canvas
+                    .get_context("2d")
+                    .map_err(js_error)?
+                    .ok_or("server volume canvas has no 2D context")?
+                    .dyn_into::<web_sys::CanvasRenderingContext2d>()
+                    .map_err(|error| js_error(error.into()))?;
+                canvas.set_width(frame.width);
+                canvas.set_height(frame.height);
+                let draw_started_ms = js_sys::Date::now();
+                context
+                    .draw_image_with_image_bitmap(&bitmap, 0.0, 0.0)
+                    .map_err(js_error)?;
+                bitmap.close();
+                Ok(VolumeFramePresentation::Drawn {
+                    decode_ms: (decoded_ms - decode_started_ms).max(0.0),
+                    draw_ms: (js_sys::Date::now() - draw_started_ms).max(0.0),
+                })
+            }
+            .await;
+            match result {
+                Ok(VolumeFramePresentation::Drawn { decode_ms, draw_ms }) => {
+                    render.apply(RenderCommand::PresentedKeyChanged(Some(
+                        frame.presentation_key.clone(),
+                    )));
+                    measurements.apply(MeasurementCommand::ObjectMarkerStatsUpdated(frame.markers));
+                    render.apply(RenderCommand::CachedFrameChanged(Some(frame.clone())));
+                    if !requests.accepts(&identity) {
+                        return;
+                    }
+                    shell.clear_error();
+                    let presented_ms = js_sys::Date::now();
+                    let present_fps = render
+                        .interaction()
+                        .last_presented_ms()
+                        .map(|previous| 1_000.0 / (presented_ms - previous).max(1.0));
+                    render.apply(RenderCommand::FramePresentedAt(presented_ms));
+                    let (visible_ms, delivery_ms) = request
+                        .request_start
+                        .as_ref()
+                        .map(|start| {
+                            (
+                                (presented_ms - start.input_started_ms).max(0.0),
+                                (request.received_ms - start.started_ms - request.server_ms)
+                                    .max(0.0),
+                            )
+                        })
+                        .unwrap_or((decode_ms + draw_ms, 0.0));
+                    let fps = present_fps
+                        .map(|fps| format!("; presented {fps:.0} fps"))
+                        .unwrap_or_default();
+                    let superseded = render.interaction().superseded_frames();
+                    let superseded = (superseded > 0)
+                        .then(|| format!("; {superseded} superseded"))
+                        .unwrap_or_default();
+                    shell.update_status(|status| {
+                        *status = format!(
+                            "{status}; visible {visible_ms:.0} ms (delivery {delivery_ms:.0}, decode {decode_ms:.1}, draw {draw_ms:.1}){fps}{superseded}"
+                        );
+                    });
+                }
+                Ok(VolumeFramePresentation::Superseded) => {
+                    render.apply(RenderCommand::SupersededFrameObserved)
+                }
+                Ok(VolumeFramePresentation::CanvasPending) => {
+                    render.apply(RenderCommand::CachedFrameChanged(Some(frame)))
+                }
+                Err(error) if requests.accepts(&identity) => {
+                    shell.fail(format!("server frame presentation failed: {error}"))
+                }
+                Err(_) => {}
+            }
+        });
+    }
+}
+
+pub(super) fn server_frame_status(
+    frame: &newvolim_protocol::BinaryVolumeFrame,
+    timing: &FrameTimingSample,
+    markers: Option<(u64, u64)>,
+    interaction: Option<VolumeInteractionTelemetry>,
+) -> String {
+    let timings = frame.timings;
+    let transport_bytes = frame.color.len()
+        + frame.depth.as_ref().map_or(0, Vec::len)
+        + newvolim_protocol::VOLUME_HEADER_BYTES;
+    let codec = match frame.codec {
+        newvolim_protocol::FrameCodec::Png => "PNG",
+        newvolim_protocol::FrameCodec::LosslessWebp => "lossless WebP",
+        newvolim_protocol::FrameCodec::LossyWebp => "lossy WebP",
+    };
+    let interaction = interaction
+        .map(|value| {
+            format!(
+                "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
+                value.wall_ms,
+                1_000.0 / value.wall_ms.max(1.0),
+                value.scale * 100.0,
+                value.server_ms,
+                value.delivery_ms,
+            )
+        })
+        .unwrap_or_default();
+    let cache = frame.cache;
+    format!(
+        "Server volume {} via {} ({}) in {:.0} ms{}{}{}{}{}{}{}",
+        match frame.progress {
+            newvolim_protocol::FrameProgress::Preview => "preview",
+            newvolim_protocol::FrameProgress::Refining => "preview; refining",
+            newvolim_protocol::FrameProgress::Final => "final",
+        },
+        frame.renderer.as_str(),
+        codec,
+        timing.render_ms + timing.refinement_ms,
+        markers
+            .map(|(shown, total)| if shown < total {
+                format!("; {shown} of {total} detections (sampled)")
+            } else {
+                format!("; {shown} detections")
+            })
+            .unwrap_or_default(),
+        (frame.portable_passes > 0)
+            .then(|| format!(
+                "; portable {} pass{}: pack {:.0} ms, prepare {:.0} ms, submit/wait {:.0} ms, decode {:.0} ms",
+                frame.portable_passes,
+                if frame.portable_passes == 1 { "" } else { "es" },
+                timings.portable_pack_ms,
+                timings.portable_prepare_ms,
+                timings.portable_submit_wait_ms,
+                timings.portable_decode_ms,
+            ))
+            .unwrap_or_default(),
+        (timing.queue_ms >= 1.0)
+            .then(|| format!("; queued {:.0} ms", timing.queue_ms))
+            .unwrap_or_default(),
+        (timings.gpu_ms
+            + timings.resolve_ms
+            + timings.source_ms
+            + timings.frame_graph_ms
+            + timings.annotation_projection_ms
+            + timings.route_ms
+            + timings.overlay_ms
+            + timings.encode_ms
+            >= 1.0)
+            .then(|| format!(
+                "; prepare {:.0} ms, annotation projection {:.0} ms, GPU {:.0} ms, source {:.0} ms, graph {:.0} ms, route {:.0} ms, resolve/readback {:.0} ms, overlays {:.0} ms, encode {:.0} ms",
+                timings.scene_prepare_ms,
+                timings.annotation_projection_ms,
+                timings.gpu_ms,
+                timings.source_ms,
+                timings.frame_graph_ms,
+                timings.route_ms,
+                timings.resolve_ms,
+                timings.overlay_ms,
+                timings.encode_ms,
+            ))
+            .unwrap_or_default(),
+        (cache.chunk_hits + cache.chunk_misses + cache.page_hits + cache.page_misses > 0)
+            .then(|| format!(
+                "; cache chunks {} hit/{} miss, pages {} hit/{} miss",
+                cache.chunk_hits, cache.chunk_misses, cache.page_hits, cache.page_misses,
+            ))
+            .unwrap_or_default(),
+        (frame.refinement_passes > 0)
+            .then(|| format!(
+                "; {} hidden GPU refinement pass{} in {:.0} ms + {:.0} ms presentation; {:.1} MB wire",
+                frame.refinement_passes,
+                if frame.refinement_passes == 1 { "" } else { "es" },
+                timing.refinement_ms,
+                timing.render_ms,
+                transport_bytes as f64 / 1_000_000.0,
+            ))
+            .unwrap_or_default(),
+        interaction,
+    )
+}
