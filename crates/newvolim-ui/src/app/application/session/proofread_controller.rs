@@ -266,4 +266,62 @@ impl ProofreadController {
             );
         }
     }
+
+    /// Paint a label stroke and resolve the authoritative value at its sampling point under one
+    /// workspace admission.  Keeping both requests here prevents a view/session method from
+    /// owning an ad-hoc transport lifecycle.
+    pub(in crate::app) fn paint(
+        self,
+        label: String,
+        request: newvolim_protocol::LabelPaintRequest,
+        done: leptos::prelude::UnsyncCallback<
+            Result<
+                (
+                    newvolim_protocol::LabelPaintResponse,
+                    Option<newvolim_protocol::LabelInspection>,
+                ),
+                String,
+            >,
+        >,
+    ) {
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let path = newvolim_api_contracts::endpoints::DatasetLabelPath {
+            dataset: context.dataset().to_owned(),
+            label,
+        };
+        let paint = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::LabelsPaint,
+        >(context.origin(), &path, &newvolim_protocol::NoParameters {});
+        spawn_local(async move {
+            let result = async {
+                let paint = paint?;
+                let response = post_route(&paint, &request)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !context.accepts() {
+                    return Err("workspace changed before paint completed".into());
+                }
+                let inspect = crate::transport::core::route_target::<
+                    newvolim_api_contracts::endpoints::LabelsValue,
+                >(
+                    context.origin(),
+                    &path,
+                    &newvolim_api_contracts::endpoints::LabelValueQuery {
+                        x: request.sample_xyz[0],
+                        y: request.sample_xyz[1],
+                        z: request.sample_xyz[2],
+                        t: request.timepoint,
+                    },
+                )?;
+                let value = get_route(&inspect).await.ok();
+                Ok((response, value))
+            }
+            .await;
+            if context.accepts() {
+                done.run(result);
+            }
+        });
+    }
 }

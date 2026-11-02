@@ -20,6 +20,7 @@ mod label_inspection_controller;
 mod labels;
 mod layer_loader;
 mod lifecycle;
+mod measurement_request_controller;
 mod measurements;
 pub(in crate::app) mod metadata_controller;
 mod movie_playback_controller;
@@ -106,9 +107,8 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
     BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene, BuildPyramidJob,
-    ChannelEdit, ChannelStateInput, FrameSocketBinaryCommand,
-    ImageInstanceAddRequest, ImageInstanceOrderEdit, JobLifecycleState, JobOutputTarget,
-    TimeSelectionPolicy, VolumeScene,
+    ChannelEdit, ChannelStateInput, FrameSocketBinaryCommand, ImageInstanceAddRequest,
+    ImageInstanceOrderEdit, JobLifecycleState, JobOutputTarget, TimeSelectionPolicy, VolumeScene,
 };
 use requests::{SessionRequestAuthority, WorkspaceRequestController};
 use resources::SessionResources;
@@ -160,6 +160,7 @@ pub(in crate::app) struct Session {
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
     movie_playback: movie_playback_controller::MoviePlaybackController,
     movie_requests: movie_request_controller::MovieRequestController,
+    measurement_requests: measurement_request_controller::MeasurementRequestController,
     #[cfg(any(
         feature = "ui-ribbon-tracking",
         feature = "ui-pane-gating",

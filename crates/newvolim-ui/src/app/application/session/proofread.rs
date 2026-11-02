@@ -3,10 +3,8 @@ use crate::app::features::labels::proofread::{
     conflict_message, typed_display_entity, ProofContext, ProofTool, ProofreadState, SeedSide,
 };
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
-use crate::app::services::http_client::{get_route, post_route};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::{
     LabelInspection, LabelPaintRequest, LabelPaintTarget, OrthogonalPlane as Plane,
     SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
@@ -451,9 +449,6 @@ impl Session {
         diameter_level_zero: f64,
         sample_xyz: [u32; 3],
     ) {
-        let Some(context) = self.workspace_requests.context() else {
-            return;
-        };
         let Some(layer) = self.proofread.layer() else {
             self.proofread.message("Choose a label layer first");
             return;
@@ -495,20 +490,6 @@ impl Session {
             points,
             conflict_policy: conflict,
         };
-        let dataset = context.dataset().to_owned();
-        let target = match crate::transport::core::route_target::<
-            newvolim_api_contracts::endpoints::LabelsPaint,
-        >(
-            context.origin(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: dataset.clone(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.proofread.message(message),
-        };
         self.resources.measurements().apply(
             crate::app::services::measurement_store::MeasurementCommand::Proofread(
                 crate::app::services::measurement_store::ProofreadTransition::OperationStarted(
@@ -516,9 +497,11 @@ impl Session {
                 ),
             ),
         );
-        spawn_local(async move {
-            match post_route(&target, &request).await {
-                Ok(response) if context.accepts() => {
+        self.proofread.paint(
+            name.clone(),
+            request,
+            UnsyncCallback::new(move |result| match result {
+                Ok((response, inspected)) => {
                     let accepted_revision = self
                         .resources
                         .features()
@@ -544,49 +527,24 @@ impl Session {
                             format!("ID {}", response.target_id)
                         }
                     ));
-                    let inspect = crate::transport::core::route_target::<
-                        newvolim_api_contracts::endpoints::LabelsValue,
-                    >(
-                        context.origin(),
-                        &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                            dataset: dataset.clone(),
-                            label: name.clone(),
-                        },
-                        &newvolim_api_contracts::endpoints::LabelValueQuery {
-                            x: request.sample_xyz[0],
-                            y: request.sample_xyz[1],
-                            z: request.sample_xyz[2],
-                            t: request.timepoint,
-                        },
-                    );
-                    if let Ok(value) = match inspect {
-                        Ok(target) => get_route(&target).await,
-                        Err(error) => Err(error.into()),
-                    } {
-                        if context.accepts() {
-                            self.select_proof_segment(name.clone(), value.id);
-                            self.dispatch_feature(FeatureCommand::SelectLabel {
-                                layer: LayerId::new(name.clone()),
-                                value,
-                                additive: false,
-                            });
-                        }
-                    }
-                    if !context.accepts() {
-                        return;
+                    if let Some(value) = inspected {
+                        self.select_proof_segment(name.clone(), value.id);
+                        self.dispatch_feature(FeatureCommand::SelectLabel {
+                            layer: LayerId::new(name.clone()),
+                            value,
+                            additive: false,
+                        });
                     }
                     self.refresh_segment_maps(false);
                     self.dispatch_feature(FeatureCommand::LabelContentChanged {
                         layer: LayerId::new(name.clone()),
                     });
                 }
-                Ok(_) => {}
-                Err(message) if context.accepts() => {
-                    self.proof_failed(&name, "Paint", message.to_string());
+                Err(message) => {
+                    self.proof_failed(&name, "Paint", message);
                 }
-                Err(_) => {}
-            }
-        });
+            }),
+        );
     }
 
     /// Undo (`redo == false`) or redo the proofread layer's latest map edit.

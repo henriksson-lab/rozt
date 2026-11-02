@@ -254,6 +254,11 @@ impl Session {
             workspace_requests,
             shell,
         );
+        let measurement_requests =
+            super::measurement_request_controller::MeasurementRequestController::new(
+                resources,
+                workspace_requests,
+            );
         #[cfg(any(
             feature = "ui-ribbon-tracking",
             feature = "ui-pane-gating",
@@ -353,6 +358,7 @@ impl Session {
             proofread,
             movie_playback,
             movie_requests,
+            measurement_requests,
             #[cfg(any(
                 feature = "ui-ribbon-tracking",
                 feature = "ui-pane-gating",

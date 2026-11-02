@@ -13,7 +13,9 @@ use crate::app::services::http_client::{
 use crate::overlay_colors::assign_distinct_colors;
 use crate::transport::annotations::AnnotationLayer;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
-use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked, ReadSignal};
+use leptos::prelude::{
+    request_animation_frame, Callable, Callback, GetUntracked, ReadSignal, UnsyncCallback,
+};
 use leptos::task::spawn_local;
 use newvolim_protocol::{
     AnnotationLayerCreateRequest, AnnotationLayerKind, Axis3, LandmarkCoordinateSpace,
@@ -110,6 +112,67 @@ impl AnnotationMutationController {
                 .map(|style| style.class_color),
         );
         colors
+    }
+
+    pub(in crate::app) fn pick_landmark_surface(
+        self,
+        request: newvolim_protocol::LandmarkSurfacePickRequest,
+        done: UnsyncCallback<Result<newvolim_protocol::LandmarkSurfacePickResponse, String>>,
+    ) {
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let target = crate::transport::core::route_target::<
+            newvolim_api_contracts::endpoints::LandmarksSurfacePick,
+        >(
+            context.origin(),
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: context.dataset().to_owned(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
+        spawn_local(async move {
+            let result = match target {
+                Ok(target) => post_route(&target, &request)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
+            if context.accepts() {
+                done.run(result);
+            }
+        });
+    }
+
+    pub(in crate::app) fn refresh_snapshots(self, dataset: String) {
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let segmentation = self.resources.segmentation();
+        spawn_local(async move {
+            let result = async {
+                let target = crate::transport::core::route_target::<
+                    newvolim_api_contracts::endpoints::AnnotationSnapshotsList,
+                >(
+                    context.origin(),
+                    &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                get_route(&target).await.map_err(|error| error.to_string())
+            }
+            .await;
+            if !context.accepts() {
+                return;
+            }
+            match result {
+                Ok(snapshots) => segmentation.apply(
+                    crate::app::services::segmentation_store::SegmentationCommand::SnapshotsLoaded(
+                        snapshots,
+                    ),
+                ),
+                Err(message) => self.shell.fail(message),
+            }
+        });
     }
 
     pub(in crate::app) fn refresh(self, render: Callback<()>, update_busy: Callback<()>) {

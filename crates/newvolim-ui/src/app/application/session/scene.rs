@@ -3,7 +3,6 @@ use super::Session;
 use crate::app::core::{camera::Camera, workspace_request::WorkspaceRequestIdentity};
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::feature_store::FeatureCommand;
-use crate::app::services::http_client::{get_route, post_route};
 use crate::app::services::measurement_store::{decode_gate, encode_gate};
 use crate::app::services::placement_store::SourceOverlaySelection;
 use crate::app::services::presentation_store::{encode_pane_preset, PresentationCommand};
@@ -13,7 +12,6 @@ use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode
 use crate::ui_capabilities::{project_persisted, CapabilityProjection, UiCapability};
 use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::{
     AnalysisView, GateClause, LabelInspection, MovieCamera, MovieChannelState, MovieLabelState,
     MovieLayerKind, MovieLayerState, MovieOverlayState, MovieProjection, MovieSelectedLabel3dMode,
@@ -94,35 +92,7 @@ impl Session {
         }
     }
     pub(in crate::app) fn refresh_annotation_snapshots(self, dataset: String) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let segmentation = self.resources.segmentation();
-        spawn_local(async move {
-            let result = async {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::AnnotationSnapshotsList,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath { dataset },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                get_route(&target).await
-            }
-            .await;
-            match result {
-                Ok(snapshots) if self.workspace_requests.accepts(&identity) => segmentation.apply(
-                    crate::app::services::segmentation_store::SegmentationCommand::SnapshotsLoaded(
-                        snapshots,
-                    ),
-                ),
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.annotation_mutations.refresh_snapshots(dataset);
     }
 
     pub(in crate::app) fn current_scientific_scene(self) -> SceneSnapshot {
@@ -1082,37 +1052,20 @@ impl Session {
     /// same public layer endpoints as direct UI actions, keeping one mutation path and ensuring
     /// the server renderer and every 2D tile route see the same ordered scene.
     pub(in crate::app) fn reconcile_viewer_snapshot_images(self, snapshot: ViewerSnapshot) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
         let commands = self.resources.workspace().commands();
         self.shell
             .status("Validating comparison sources and restoring placement…");
-        spawn_local(async move {
-            let result = async {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::DisplayComparisonRestore,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: identity.route_name.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                post_route(&target, &snapshot).await
-            }
-            .await;
-            match result {
-                Ok(layers) if self.workspace_requests.accepts(&identity) => {
+        self.movie_requests.restore_comparison(
+            snapshot.clone(),
+            UnsyncCallback::new(move |result| match result {
+                Ok(layers) => {
                     commands.dispatch(DatasetCommand::ImageLayersLoaded(layers));
                     self.refresh_peer_annotations();
                     self.apply_viewer_snapshot(snapshot);
                 }
-                Ok(_) => {}
-                Err(e) if self.workspace_requests.accepts(&identity) => self.fail(e.to_string()),
-                Err(_) => {}
-            }
-        });
+                Err(e) => self.fail(e),
+            }),
+        );
     }
 
     pub(in crate::app) fn try_apply_pending_shared_view(self) {

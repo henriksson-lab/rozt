@@ -1,0 +1,111 @@
+//! Measurement request lifecycles admitted against the active workspace.
+
+use super::requests::WorkspaceRequestController;
+use super::resources::SessionResources;
+use crate::app::features::measurements::line_profile::LineProfileView;
+use crate::app::services::http_client::get_route;
+use leptos::prelude::Callable;
+use leptos::task::spawn_local;
+use newvolim_protocol::OrthogonalPlane as Plane;
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct MeasurementRequestController {
+    resources: SessionResources,
+    requests: WorkspaceRequestController,
+}
+
+impl MeasurementRequestController {
+    pub(in crate::app) fn new(
+        resources: SessionResources,
+        requests: WorkspaceRequestController,
+    ) -> Self {
+        Self {
+            resources,
+            requests,
+        }
+    }
+
+    pub(in crate::app) fn line_profile(
+        self,
+        plane: Plane,
+        line: [[f64; 2]; 2],
+        level: u32,
+        cut: f64,
+        channels: Vec<usize>,
+    ) {
+        let measurements = self.resources.measurements();
+        if channels.is_empty() {
+            measurements.apply(
+                crate::app::services::measurement_store::MeasurementCommand::Profile(
+                    crate::app::services::measurement_store::ProfileTransition::Open(
+                        LineProfileView {
+                            plane,
+                            line,
+                            level,
+                            response: None,
+                            loading: false,
+                            error: Some("No enabled image channels to sample".into()),
+                        },
+                    ),
+                ),
+            );
+            return;
+        }
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let generation = measurements.profile_generation().wrapping_add(1);
+        measurements.apply(
+            crate::app::services::measurement_store::MeasurementCommand::Profile(
+                crate::app::services::measurement_store::ProfileTransition::RequestStarted {
+                    generation,
+                    view: LineProfileView {
+                        plane,
+                        line,
+                        level,
+                        response: None,
+                        loading: true,
+                        error: None,
+                    },
+                },
+            ),
+        );
+        let path = newvolim_api_contracts::endpoints::DatasetPlanePath {
+            dataset: context.dataset().to_owned(),
+            plane: plane.route_token().into(),
+        };
+        let query = newvolim_api_contracts::endpoints::PlaneProfileQuery {
+            level,
+            u0: line[0][0],
+            v0: line[0][1],
+            u1: line[1][0],
+            v1: line[1][1],
+            cut,
+            channels: channels
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        };
+        spawn_local(async move {
+            let result = match crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::DatasetPlaneProfile,
+            >(context.origin(), &path, &query)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            if !context.accepts() || measurements.profile_generation() != generation {
+                return;
+            }
+            measurements.apply(
+                crate::app::services::measurement_store::MeasurementCommand::Profile(
+                    crate::app::services::measurement_store::ProfileTransition::RequestFinished {
+                        generation,
+                        result: result.map_err(|message| message.to_string()),
+                    },
+                ),
+            );
+        });
+    }
+}

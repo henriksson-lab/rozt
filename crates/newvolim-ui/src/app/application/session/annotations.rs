@@ -3,12 +3,10 @@ use super::Session;
 use crate::app::core::annotation_geometry::annotation_geometry;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::annotation_store::AnnotationCommand;
-use crate::app::services::http_client::{get_route, post_route};
 use crate::app::services::measurement_store::LineProfileView;
 use crate::plane_mapping::normalized_focus_xyz;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{
     AnnotationLayerKind, LandmarkData, LandmarkPosition, LandmarkSurfacePickRequest,
@@ -85,9 +83,6 @@ impl Session {
         line: [[f64; 2]; 2],
         level: u32,
     ) {
-        let Some(context) = self.workspace_requests.context() else {
-            return;
-        };
         let Some(layer) = self
             .resources
             .workspace()
@@ -120,77 +115,13 @@ impl Session {
             .filter(|channel| channel.enabled)
             .map(|channel| channel.source_index)
             .collect::<Vec<_>>();
-        if channels.is_empty() {
-            self.resources.measurements().apply(
-                crate::app::services::measurement_store::MeasurementCommand::Profile(
-                    crate::app::services::measurement_store::ProfileTransition::Open(
-                        LineProfileView {
-                            plane,
-                            line,
-                            level,
-                            response: None,
-                            loading: false,
-                            error: Some("No enabled image channels to sample".into()),
-                        },
-                    ),
-                ),
-            );
-            return;
-        }
-        let measurements = self.resources.measurements();
-        let generation = measurements.profile_generation().wrapping_add(1);
-        measurements.apply(
-            crate::app::services::measurement_store::MeasurementCommand::Profile(
-                crate::app::services::measurement_store::ProfileTransition::RequestStarted {
-                    generation,
-                    view: LineProfileView {
-                        plane,
-                        line,
-                        level,
-                        response: None,
-                        loading: true,
-                        error: None,
-                    },
-                },
-            ),
-        );
-        let path = newvolim_api_contracts::endpoints::DatasetPlanePath {
-            dataset: context.dataset().to_owned(),
-            plane: plane.route_token().into(),
-        };
-        let query = newvolim_api_contracts::endpoints::PlaneProfileQuery {
+        self.measurement_requests.line_profile(
+            plane,
+            line,
             level,
-            u0: line[0][0],
-            v0: line[0][1],
-            u1: line[1][0],
-            v1: line[1][1],
-            cut: self.resources.workspace().focus.get_untracked()[plane.axes().2],
-            channels: channels
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        };
-        spawn_local(async move {
-            let result = match crate::transport::core::route_target::<
-                newvolim_api_contracts::endpoints::DatasetPlaneProfile,
-            >(context.origin(), &path, &query)
-            {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            };
-            if !context.accepts() || measurements.profile_generation() != generation {
-                return;
-            }
-            measurements.apply(
-                crate::app::services::measurement_store::MeasurementCommand::Profile(
-                    crate::app::services::measurement_store::ProfileTransition::RequestFinished {
-                        generation,
-                        result: result.map_err(|message| message.to_string()),
-                    },
-                ),
-            );
-        });
+            self.resources.workspace().focus.get_untracked()[plane.axes().2],
+            channels,
+        );
     }
 
     pub(in crate::app) fn close_line_profile(self) {
@@ -498,61 +429,49 @@ impl Session {
             )),
             targets,
         };
-        let origin = self.identity.origin().get_untracked();
         let Some(request_identity) = self.workspace_requests.identity() else {
             return;
         };
         let annotations = self.resources.annotations();
         annotations.change_landmark_pick_state(true);
-        spawn_local(async move {
-            let empty = newvolim_protocol::NoParameters {};
-            let target = crate::transport::core::route_target::<
-                newvolim_api_contracts::endpoints::LandmarksSurfacePick,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset.clone(),
-                },
-                &empty,
-            );
-            let result = match target {
-                Ok(target) => post_route(&target, &request).await,
-                Err(error) => Err(error.into()),
-            };
-            if !self.workspace_requests.accepts(&request_identity)
-                || annotations.landmark_pick_generation() != generation
-            {
-                return;
-            }
-            annotations.change_landmark_pick_state(false);
-            if annotations.instance.get_untracked() != owner_instance
-                || self.identity.dataset().get_untracked().as_ref() != Some(&dataset)
-                || self
-                    .render_lifecycle
-                    .presentation_key(self.current_scientific_scene())
-                    != pose_key
-            {
-                return;
-            }
-            match result {
-                Ok(hit) if hit.request_id == request_id => {
-                    if relocate {
-                        self.relocate_selected_landmark_xyz(hit.voxel_xyz);
-                    } else {
-                        self.add_landmark_xyz(hit.voxel_xyz);
-                    }
-                    annotations.dispatch(AnnotationCommand::SelectTool(
-                        AnnotationTool::LandmarkSelect,
-                    ));
-                    self.set_ui_status(format!(
-                        "Landmark placed at x {:.2}, y {:.2}, z {:.2}",
-                        hit.voxel_xyz[0], hit.voxel_xyz[1], hit.voxel_xyz[2]
-                    ));
+        self.annotation_mutations.pick_landmark_surface(
+            request,
+            UnsyncCallback::new(move |result| {
+                if !self.workspace_requests.accepts(&request_identity)
+                    || annotations.landmark_pick_generation() != generation
+                {
+                    return;
                 }
-                Ok(_) => self.fail("Ignored a landmark pick reply for another request"),
-                Err(message) => self.fail(format!("Landmark surface pick: {message}")),
-            }
-        });
+                annotations.change_landmark_pick_state(false);
+                if annotations.instance.get_untracked() != owner_instance
+                    || self.identity.dataset().get_untracked().as_ref() != Some(&dataset)
+                    || self
+                        .render_lifecycle
+                        .presentation_key(self.current_scientific_scene())
+                        != pose_key
+                {
+                    return;
+                }
+                match result {
+                    Ok(hit) if hit.request_id == request_id => {
+                        if relocate {
+                            self.relocate_selected_landmark_xyz(hit.voxel_xyz);
+                        } else {
+                            self.add_landmark_xyz(hit.voxel_xyz);
+                        }
+                        annotations.dispatch(AnnotationCommand::SelectTool(
+                            AnnotationTool::LandmarkSelect,
+                        ));
+                        self.set_ui_status(format!(
+                            "Landmark placed at x {:.2}, y {:.2}, z {:.2}",
+                            hit.voxel_xyz[0], hit.voxel_xyz[1], hit.voxel_xyz[2]
+                        ));
+                    }
+                    Ok(_) => self.fail("Ignored a landmark pick reply for another request"),
+                    Err(message) => self.fail(format!("Landmark surface pick: {message}")),
+                }
+            }),
+        );
     }
 
     pub(in crate::app) fn remove_annotation_layer(self) {

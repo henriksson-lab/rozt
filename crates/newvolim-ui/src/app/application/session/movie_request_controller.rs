@@ -542,3 +542,29 @@ impl MovieRequestController {
         });
     }
 }
+pub(in crate::app) fn restore_comparison(
+    self,
+    snapshot: ViewerSnapshot,
+    done: leptos::prelude::UnsyncCallback<
+        Result<Vec<newvolim_protocol::LayerChannelSummary>, String>,
+    >,
+) {
+    let Some(context) = self.requests.context() else {
+        return;
+    };
+    let target = dataset_route::<newvolim_api_contracts::endpoints::DisplayComparisonRestore>(
+        context.origin(),
+        context.dataset(),
+    );
+    spawn_local(async move {
+        let result = match target {
+            Ok(target) => post_route(&target, &snapshot)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
+        if context.accepts() {
+            done.run(result);
+        }
+    });
+}
