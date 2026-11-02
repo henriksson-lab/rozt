@@ -5,7 +5,7 @@ use super::resources::TrackingContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
-use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::TrackingCommand;
 use crate::app::services::feature_store::FeatureDomainStore;
 use crate::app::services::http_client::{get_route, get_route_abortable};
 use crate::measurement_gate::ObjectDisplayMode;
@@ -131,7 +131,7 @@ impl TrackingRequestController {
         self,
         objects: String,
         track: u64,
-        commit: Callback<FeatureDomainCommand>,
+        commit: Callback<TrackingCommand>,
     ) {
         let Some(context) = self.requests.context() else {
             return;
@@ -160,7 +160,7 @@ impl TrackingRequestController {
         spawn_local(async move {
             match get_route(&detail).await {
                 Ok(detail) if context.accepts() => {
-                    commit.run(FeatureDomainCommand::TrackDetailLoaded {
+                    commit.run(TrackingCommand::DetailLoaded {
                         track_id: track,
                         detail,
                     })
@@ -180,7 +180,7 @@ impl TrackingRequestController {
                             selection.track_id == track && selection.objects == objects
                         })
                 {
-                    commit.run(FeatureDomainCommand::TrackLineageLoaded(lineage));
+                    commit.run(TrackingCommand::LineageLoaded(lineage));
                 }
             }
         });
@@ -280,7 +280,7 @@ impl TrackingRequestController {
         let settings = features.trail_settings().get_untracked();
         let generation = features.trail_generation().get(plane).wrapping_add(1);
         let sets = features.tracking().get_untracked();
-        features.dispatch_domain(FeatureDomainCommand::BeginTrailPlane {
+        features.dispatch_tracking(&TrackingCommand::BeginTrailPlane {
             plane,
             generation,
             clear: !settings.enabled || sets.is_empty(),
@@ -338,7 +338,7 @@ impl TrackingRequestController {
                 }
             }
             if context.accepts() && *features.trail_generation().get(plane) == generation {
-                features.dispatch_domain(FeatureDomainCommand::LoadTrailPlane {
+                features.dispatch_tracking(&TrackingCommand::LoadTrailPlane {
                     plane,
                     generation,
                     trails,
@@ -399,7 +399,7 @@ impl TrackingRequestController {
                         .unwrap_or_default()
                 };
                 if tracks.is_empty() {
-                    features.dispatch_domain(FeatureDomainCommand::SeriesCleared);
+                    features.dispatch_tracking(&TrackingCommand::SeriesCleared);
                     return;
                 }
                 match tracking::tracking_series_target(
@@ -447,7 +447,7 @@ impl TrackingRequestController {
                 }
             }
         };
-        features.dispatch_domain(FeatureDomainCommand::BeginSeries {
+        features.dispatch_tracking(&TrackingCommand::BeginSeries {
             mode: state.mode,
             column,
         });
@@ -462,7 +462,7 @@ impl TrackingRequestController {
                     .map(|lines: Vec<TrackSeries>| (lines, None)),
             };
             if context.accepts() {
-                features.dispatch_domain(FeatureDomainCommand::CompleteSeries {
+                features.dispatch_tracking(&TrackingCommand::CompleteSeries {
                     mode,
                     result: result.map_err(|error| error.to_string()),
                 });

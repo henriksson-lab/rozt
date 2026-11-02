@@ -1,5 +1,5 @@
 use super::Session;
-use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::feature_store::ObjectCommand;
 use crate::app::services::http_client::get_route;
 use crate::dataset_workspace::DatasetCommand;
 use crate::overlay_colors::assign_distinct_colors;
@@ -148,7 +148,7 @@ impl Session {
                         .object_layers()
                         .get_untracked()
                     {
-                        self.dispatch_feature(FeatureCommand::SetObjectColor {
+                        self.dispatch_object(ObjectCommand::SetColor {
                             layer: object.id().clone(),
                             value: object_colors[&object.summary.name],
                         });

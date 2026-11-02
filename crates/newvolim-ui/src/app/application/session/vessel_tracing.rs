@@ -1,7 +1,7 @@
 use super::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::features::annotations::instance_annotations;
-use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::VesselCommand;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
@@ -12,7 +12,7 @@ impl Session {
     pub(in crate::app) fn trace_invalidate(self) {
         self.resources
             .features()
-            .dispatch_domain(FeatureDomainCommand::InvalidateVessel);
+            .dispatch_vessel(&VesselCommand::Invalidate);
     }
 
     pub(in crate::app) fn trace_crosshair(self) -> [f64; 3] {
@@ -35,7 +35,7 @@ impl Session {
         {
             self.resources
                 .features()
-                .dispatch_domain(FeatureDomainCommand::BindVesselWorkspace(TraceWorkspace {
+                .dispatch_vessel(&VesselCommand::BindWorkspace(TraceWorkspace {
                     dataset: image.dataset_id,
                     revision: image.source_revision,
                     instance,
@@ -69,7 +69,7 @@ impl Session {
         let generation = state.generation + 1;
         self.resources
             .features()
-            .dispatch_domain(FeatureDomainCommand::BeginVesselPreview(generation));
+            .dispatch_vessel(&VesselCommand::BeginPreview(generation));
         let existing = state
             .edit
             .as_ref()
@@ -183,7 +183,7 @@ impl Session {
         }
         self.resources
             .features()
-            .dispatch_domain(FeatureDomainCommand::ClearVesselPreview);
+            .dispatch_vessel(&VesselCommand::ClearPreview);
     }
     pub(in crate::app) fn trace_load_edge(self, edge_id: String) {
         if !self.trace_bind() {
@@ -227,7 +227,7 @@ impl Session {
         if edge_id.is_empty() {
             self.resources
                 .features()
-                .dispatch_domain(FeatureDomainCommand::LoadVesselEdit {
+                .dispatch_vessel(&VesselCommand::LoadEdit {
                     sources: Vec::new(),
                     targets: Vec::new(),
                     edit: (
@@ -261,7 +261,7 @@ impl Session {
         };
         self.resources
             .features()
-            .dispatch_domain(FeatureDomainCommand::LoadVesselEdit {
+            .dispatch_vessel(&VesselCommand::LoadEdit {
                 sources: vec![a],
                 targets: vec![vec![b]],
                 edit: (

@@ -4,7 +4,7 @@ use super::requests::WorkspaceRequestController;
 use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
-use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::TrackingCommand;
 use crate::app::services::feature_store::FeatureDomainStore;
 use crate::app::services::http_client::{
     download_bytes, get_route, get_route_abortable, patch_route, post_route,
@@ -228,7 +228,7 @@ impl TrackingPanelController {
     fn clear_overview(self) {
         self.overview_request.retire();
         self.features
-            .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
+            .dispatch_tracking(&TrackingCommand::LoadLineageOverview(Vec::new()));
         self.overview_loading.set(false);
         self.overview_error.set(None);
     }
@@ -411,7 +411,7 @@ impl TrackingPanelController {
 
     fn load_overview(self, dataset: String, objects: String, query: TrackingOverviewQuery) {
         self.features
-            .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
+            .dispatch_tracking(&TrackingCommand::LoadLineageOverview(Vec::new()));
         self.overview_error.set(None);
         self.overview_loading.set(true);
         let Some(identity) = self.workspace_requests.identity() else {
@@ -451,7 +451,7 @@ impl TrackingPanelController {
             match result {
                 Ok(list) => {
                     self.features
-                        .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(list));
+                        .dispatch_tracking(&TrackingCommand::LoadLineageOverview(list));
                 }
                 Err(error) => self.overview_error.set(Some(error.to_string())),
             }

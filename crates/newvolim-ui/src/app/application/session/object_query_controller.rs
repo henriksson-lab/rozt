@@ -3,7 +3,7 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::MeasurementContextAuthority;
 use super::shell_controller::SessionShellController;
-use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::feature_store::{FeatureCommand, LayerId, ObjectCommand};
 use crate::app::services::http_client::get_route;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::measurement_gate::ObjectDisplayMode;
@@ -116,14 +116,14 @@ impl ObjectQueryController {
                     if features.trail_settings().get_untracked().selected_only {
                         result.total = u64::try_from(result.points.len()).unwrap_or(u64::MAX);
                     }
-                    dispatch.run(FeatureCommand::SetObjectPlaneData {
+                    dispatch.run(FeatureCommand::Object(ObjectCommand::SetPlaneData {
                         layer: LayerId::new(name),
                         plane,
                         points: result.points,
                         total: usize::try_from(result.total).unwrap_or(usize::MAX),
                         too_dense: result.too_dense,
                         decimated: result.decimated,
-                    });
+                    }));
                 }
                 Ok(_) => {}
                 Err(error) if current() => self.shell.fail(format!("objects {name}: {error}")),

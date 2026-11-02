@@ -10,7 +10,7 @@ use crate::app::core::sam_mask_raster::sam_prompts_can_preview;
 #[cfg(feature = "ui-ribbon-vessel")]
 use crate::app::features::annotations::vessel_tracing::VesselTraceTab;
 use crate::app::services::annotation_store::AnnotationCommand;
-use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::feature_store::LabelCommand;
 use crate::app::services::feature_store::LayerId;
 use crate::app::tool_icon::annotation_tool_icon;
 use crate::tracking_state::TrackScope;
@@ -202,7 +202,7 @@ pub fn Ribbon() -> impl IntoView {
                             session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
                                 crate::app::services::measurement_store::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
                             ));
-                            session.dispatch_feature(FeatureCommand::SetVisible {
+                            session.dispatch_label(LabelCommand::SetVisible {
                                 layer: LayerId::new(name), value: true,
                             });
                         }

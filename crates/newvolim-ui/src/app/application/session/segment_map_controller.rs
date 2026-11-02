@@ -4,7 +4,7 @@ use super::requests::WorkspaceRequestController;
 use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
-use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::feature_store::{FeatureCommand, LayerId, ProofreadCommand};
 use crate::app::services::http_client::{get_route, post_route};
 use leptos::prelude::{Callable, Callback};
 use leptos::task::spawn_local;
@@ -100,10 +100,10 @@ impl SegmentMapController {
         if current.as_ref() == Some(&status) {
             return true;
         }
-        dispatch.run(FeatureCommand::SetSegmentMap {
+        dispatch.run(FeatureCommand::Proofread(ProofreadCommand::SetSegmentMap {
             layer: LayerId::new(name),
             value: Some(status),
-        });
+        }));
         true
     }
 

@@ -6,7 +6,7 @@ use super::shell_controller::SessionShellController;
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::features::labels::proofread::ProofContext;
 use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
-use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::LabelCommand;
 use crate::app::services::http_client::get_route;
 use crate::app::services::measurement_store::MeasurementCommand;
 use leptos::prelude::{Callable, Callback, GetUntracked};
@@ -47,7 +47,7 @@ impl LabelInspectionController {
         if !additive {
             context_stores
                 .features()
-                .dispatch_domain(FeatureDomainCommand::ClearAllLabelSelections);
+                .dispatch_label(&LabelCommand::ClearAllSelections);
         }
         let [x, y, z] = xyz;
         for layer in context_stores
@@ -104,14 +104,14 @@ impl LabelInspectionController {
             .map(|layer| layer.summary.name)
             .collect::<Vec<_>>();
         let generation = features.label_hover_generation().wrapping_add(1);
-        features.dispatch_domain(FeatureDomainCommand::BeginLabelHover { generation });
+        features.dispatch_label(&LabelCommand::BeginHover { generation });
         spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(60).await;
             if !self.requests.accepts(&identity) || features.label_hover_generation() != generation
             {
                 return;
             }
-            features.dispatch_domain(FeatureDomainCommand::SetLabelHoverPosition {
+            features.dispatch_label(&LabelCommand::SetHoverPosition {
                 generation,
                 plane,
                 xyz,
@@ -139,7 +139,7 @@ impl LabelInspectionController {
                             && features.label_hover_generation() == generation
                         {
                             features
-                                .dispatch_domain(FeatureDomainCommand::RemoveHoveredLabel(name));
+                                .dispatch_label(&LabelCommand::RemoveHovered(name));
                         }
                         return;
                     };
@@ -149,9 +149,9 @@ impl LabelInspectionController {
                         return;
                     }
                     if value.id == 0 {
-                        features.dispatch_domain(FeatureDomainCommand::RemoveHoveredLabel(name));
+                        features.dispatch_label(&LabelCommand::RemoveHovered(name));
                     } else {
-                        features.dispatch_domain(FeatureDomainCommand::PutHoveredLabel {
+                        features.dispatch_label(&LabelCommand::PutHovered {
                             layer: name,
                             value,
                         });
@@ -165,7 +165,7 @@ impl LabelInspectionController {
         self.contexts
             .capture()
             .features()
-            .dispatch_domain(FeatureDomainCommand::ClearLabelHover);
+            .dispatch_label(&LabelCommand::ClearHover);
     }
 
     pub(in crate::app) fn open_context(
@@ -327,7 +327,7 @@ impl LabelInspectionController {
             };
             match result {
                 Ok(rows) if self.requests.accepts(&identity) => {
-                    features.dispatch_domain(FeatureDomainCommand::LoadRegionCounts(rows));
+                    features.dispatch_label(&LabelCommand::LoadRegionCounts(rows));
                 }
                 Ok(_) => {}
                 Err(error) if self.requests.accepts(&identity) => {

@@ -5,7 +5,7 @@ use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
-use crate::app::services::feature_store::{FeatureDomainCommand, FeatureDomainStore};
+use crate::app::services::feature_store::{FeatureDomainStore, VesselCommand};
 use crate::app::services::http_client::post_route_abortable;
 use leptos::prelude::GetUntracked;
 use leptos::task::spawn_local;
@@ -91,7 +91,7 @@ impl VesselTracingController {
             match response {
                 Ok(graph) => {
                     self.features
-                        .dispatch_domain(FeatureDomainCommand::CompleteVesselPreview {
+                        .dispatch_vessel(&VesselCommand::CompletePreview {
                             generation: key.generation,
                             preview: Some(graph),
                         });
@@ -100,7 +100,7 @@ impl VesselTracingController {
                 }
                 Err(error) => {
                     self.features
-                        .dispatch_domain(FeatureDomainCommand::CompleteVesselPreview {
+                        .dispatch_vessel(&VesselCommand::CompletePreview {
                             generation: key.generation,
                             preview: None,
                         });

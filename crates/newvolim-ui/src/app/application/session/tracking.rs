@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use leptos::prelude::*;
 
 use super::Session;
-use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
+use crate::app::services::feature_store::{
+    LabelCommand, ObjectCommand, ProofreadCommand, TrackingCommand,
+};
 use crate::label_presentation::Label3dMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
@@ -79,7 +81,7 @@ impl Session {
             .unwrap_or_default();
         self.resources
             .features()
-            .dispatch_domain(FeatureDomainCommand::TrackSelectionChosen(TrackSelection {
+            .dispatch_tracking(&TrackingCommand::SelectionChosen(TrackSelection {
                 objects: objects.clone(),
                 track_id: track,
                 detail: None,
@@ -110,11 +112,11 @@ impl Session {
             .into_iter()
             .filter(|l| names.contains(&l.summary.name))
         {
-            self.dispatch_feature(FeatureCommand::ClearLabelSelection {
+            self.dispatch_proofread(ProofreadCommand::ClearSelection {
                 layer: layer.id().clone(),
             });
         }
-        self.commit_tracking_transition(FeatureDomainCommand::TrackSelectionCleared);
+        self.commit_tracking_transition(TrackingCommand::SelectionCleared);
     }
 
     /// Make the selected track's detection at this timepoint the selected id of its label layer,
@@ -149,7 +151,7 @@ impl Session {
                 continue;
             };
             // The raw XY tile IDs and selected IDs must use the same domain.
-            self.dispatch_feature(FeatureCommand::SetColorDomain {
+            self.dispatch_label(LabelCommand::SetColorDomain {
                 layer: layer.id().clone(),
                 value: Some(domain.clone()),
             });
@@ -176,11 +178,11 @@ impl Session {
                     related_entities: Default::default(),
                 })
                 .collect();
-            self.dispatch_feature(FeatureCommand::ClearLabelSelection {
+            self.dispatch_proofread(ProofreadCommand::ClearSelection {
                 layer: layer.id().clone(),
             });
             for inspection in inspections {
-                self.dispatch_feature(FeatureCommand::SelectLabel {
+                self.dispatch_proofread(ProofreadCommand::Select {
                     layer: layer.id().clone(),
                     value: inspection,
                     additive: true,
@@ -340,7 +342,7 @@ impl Session {
         {
             self.resources
                 .features()
-                .dispatch_domain(FeatureDomainCommand::TrailsLoaded(PerPlane::from_fn(
+                .dispatch_tracking(&TrackingCommand::TrailsLoaded(PerPlane::from_fn(
                     |_| PaneTrails::default(),
                 )));
         }
@@ -478,9 +480,8 @@ impl Session {
 }
 
 impl Session {
-    fn commit_tracking_transition(self, command: FeatureDomainCommand) {
-        let effects = self.resources.features().dispatch_domain(command);
-        self.execute_feature_effects(effects);
+    fn commit_tracking_transition(self, command: TrackingCommand) {
+        self.dispatch_tracking(command);
     }
 
     pub(in crate::app) fn select_lineage(self, objects: String, root: u64) {
@@ -489,25 +490,25 @@ impl Session {
     }
 
     pub(in crate::app) fn set_tracking_scope(self, scope: TrackScope) {
-        self.commit_tracking_transition(FeatureDomainCommand::TrackScopeChanged(scope));
+        self.commit_tracking_transition(TrackingCommand::ScopeChanged(scope));
     }
 
     pub(in crate::app) fn change_series_mode(self, mode: SeriesMode) {
-        self.commit_tracking_transition(FeatureDomainCommand::SeriesModeChanged(mode));
+        self.commit_tracking_transition(TrackingCommand::SeriesModeChanged(mode));
     }
 
     pub(in crate::app) fn change_series_column(self, column: String) {
-        self.commit_tracking_transition(FeatureDomainCommand::SeriesColumnChanged(column));
+        self.commit_tracking_transition(TrackingCommand::SeriesColumnChanged(column));
     }
 
     pub(in crate::app) fn set_tracking_drift_compensation(self, enabled: bool) {
-        self.commit_tracking_transition(FeatureDomainCommand::TrailDriftCompensationChanged(
+        self.commit_tracking_transition(TrackingCommand::TrailDriftCompensationChanged(
             enabled,
         ));
     }
 
     pub(in crate::app) fn set_tracking_paths(self, enabled: bool) {
-        self.commit_tracking_transition(FeatureDomainCommand::TrailPathsVisibilityChanged(enabled));
+        self.commit_tracking_transition(TrackingCommand::TrailPathsVisibilityChanged(enabled));
     }
 
     pub(in crate::app) fn reveal_tracking_objects(self) {
@@ -527,7 +528,7 @@ impl Session {
             .into_iter()
             .filter(|layer| names.contains(&layer.summary.name))
         {
-            self.dispatch_feature(FeatureCommand::SetObjectVisible {
+            self.dispatch_object(ObjectCommand::SetVisible {
                 layer: layer.id().clone(),
                 value: true,
             });
@@ -542,7 +543,7 @@ impl Session {
                 .selected_track()
                 .get_untracked()
                 .is_some();
-        self.commit_tracking_transition(FeatureDomainCommand::TrailIsolationChanged(enabled));
+        self.commit_tracking_transition(TrackingCommand::TrailIsolationChanged(enabled));
     }
 
     pub(in crate::app) fn sync_tracking_isolation(self) {
@@ -568,7 +569,7 @@ impl Session {
                         value.isolate = isolate;
                         value.all_3d = all;
                         value.selected_3d = selected;
-                        self.dispatch_feature(FeatureCommand::LabelPresentationChanged {
+                        self.dispatch_label(LabelCommand::PresentationChanged {
                             layer: layer.id().clone(),
                             value,
                         });
@@ -576,7 +577,7 @@ impl Session {
                 }
                 self.resources
                     .features()
-                    .dispatch_domain(FeatureDomainCommand::TrackingLabelStylesChanged(None));
+                    .dispatch_tracking(&TrackingCommand::LabelStylesChanged(None));
             }
             return;
         }
@@ -610,8 +611,8 @@ impl Session {
                     )
                 })
                 .collect();
-            self.resources.features().dispatch_domain(
-                FeatureDomainCommand::TrackingLabelStylesChanged(Some(saved)),
+            self.resources.features().dispatch_tracking(
+                &TrackingCommand::LabelStylesChanged(Some(saved)),
             );
         }
         for l in self
@@ -631,7 +632,7 @@ impl Session {
             } else {
                 value.selected_3d = Label3dMode::Hidden;
             }
-            self.dispatch_feature(FeatureCommand::LabelPresentationChanged {
+            self.dispatch_label(LabelCommand::PresentationChanged {
                 layer: l.id().clone(),
                 value,
             });

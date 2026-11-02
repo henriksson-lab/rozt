@@ -6,7 +6,7 @@ use super::shell_controller::SessionShellController;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::features::measurements::object_ui_state::ObjectUiState;
 use crate::app::features::measurements::ui_state::MeasurementUiState;
-use crate::app::services::feature_store::{FeatureDomainCommand, LayerId};
+use crate::app::services::feature_store::{LabelCommand, LayerId, TrackingCommand};
 use crate::app::services::http_client::get_route;
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::{default_size_column, ObjectDisplayMode};
@@ -104,23 +104,23 @@ impl FeatureManifestController {
                     if !tracking_enabled {
                         manifest.tracking.clear();
                     }
-                    context.features().dispatch_domain(
-                        FeatureDomainCommand::DiscoverSegmentations(manifest.segmentations.clone()),
+                    context.features().dispatch_label(
+                        &LabelCommand::DiscoverSegmentations(manifest.segmentations.clone()),
                     );
                     let tracking = manifest.tracking.clone();
                     effects.run(FeatureManifestEffect::ResetTrackingIsolation);
                     context
                         .features()
-                        .dispatch_domain(FeatureDomainCommand::DiscoverTracking(tracking.clone()));
+                        .dispatch_tracking(&TrackingCommand::Discover(tracking.clone()));
                     context
                         .features()
-                        .dispatch_domain(FeatureDomainCommand::TrackingStateReset);
+                        .dispatch_tracking(&TrackingCommand::StateReset);
                     context
                         .features()
-                        .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
+                        .dispatch_tracking(&TrackingCommand::LoadLineageOverview(Vec::new()));
                     context
                         .features()
-                        .dispatch_domain(FeatureDomainCommand::TrailsLoaded(PerPlane::from_fn(
+                        .dispatch_tracking(&TrackingCommand::TrailsLoaded(PerPlane::from_fn(
                             |_| PaneTrails::default(),
                         )));
 
@@ -139,7 +139,7 @@ impl FeatureManifestController {
                         });
                     context
                         .features()
-                        .dispatch_domain(FeatureDomainCommand::ReconcileLabels(
+                        .dispatch_label(&LabelCommand::Reconcile(
                             manifest
                                 .labels
                                 .into_iter()
@@ -176,7 +176,7 @@ impl FeatureManifestController {
                     if labels_changed {
                         context
                             .features()
-                            .dispatch_domain(FeatureDomainCommand::LabelPixelsChanged);
+                            .dispatch_label(&LabelCommand::PixelsChanged);
                     }
 
                     let object_colors = assign_distinct_colors(

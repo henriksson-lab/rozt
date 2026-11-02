@@ -3,7 +3,7 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
-use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::LabelCommand;
 use crate::app::services::http_client::{delete_route, get_route, post_route};
 use leptos::prelude::{Callable, Callback, GetUntracked};
 use leptos::task::spawn_local;
@@ -122,7 +122,7 @@ impl SegmentationTrashController {
             }
             match result {
                 Ok(entries) => {
-                    features.dispatch_domain(FeatureDomainCommand::LoadSegmentationTrash(entries));
+                    features.dispatch_label(&LabelCommand::LoadSegmentationTrash(entries));
                 }
                 Err(error) => self.shell.fail(format!("segmentation trash: {error}")),
             }

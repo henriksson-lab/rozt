@@ -5,7 +5,9 @@ use crate::app::features::measurements::object_ui_state::{
     ObjectContextMenu, ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime, ObjectUiState,
 };
 use crate::app::features::measurements::ui_state::MeasurementUiState;
-use crate::app::services::feature_store::{FeatureCommand, FeatureEffects, LayerId};
+use crate::app::services::feature_store::{
+    FeatureEffects, LayerId, MeasurementPresentationCommand, ObjectCommand,
+};
 use crate::dataset_workspace::DatasetTabId;
 use crate::measurement_gate::{accepts_completion, apply_gate_command, GateCommand};
 use crate::measurement_gate::{GateEditorState, GatePlotSpec, MeasurementLut};
@@ -948,11 +950,13 @@ impl MeasurementDomainStore {
         self.effects.take()
     }
 
-    /// Reduce every object presentation command against the keyed presentation authority. The
-    /// returned effect set is the sole contract with rendering and persistence.
-    pub fn dispatch(self, command: &FeatureCommand) -> FeatureEffects {
+    pub fn dispatch_measurement(
+        self,
+        command: &MeasurementPresentationCommand,
+    ) -> FeatureEffects {
+        use MeasurementPresentationCommand::*;
         match command {
-            FeatureCommand::ToggleMeasurementExpanded { table } => {
+            ToggleExpanded { table } => {
                 self.tables.measurement_tables.update(|tables| {
                     if let Some(value) =
                         tables.iter_mut().find(|value| value.summary.name == *table)
@@ -960,15 +964,15 @@ impl MeasurementDomainStore {
                         value.expanded = !value.expanded;
                     }
                 });
-                return FeatureEffects::default();
+                FeatureEffects::default()
             }
-            FeatureCommand::DeleteMeasurementTable { table } => {
+            Delete { table } => {
                 self.tables
                     .measurement_tables
                     .update(|tables| tables.retain(|value| value.summary.name != *table));
-                return FeatureEffects::BOTH;
+                FeatureEffects::BOTH
             }
-            FeatureCommand::SetMeasurementColorBy { table, value } => {
+            SetColorBy { table, value } => {
                 self.tables.measurement_tables.update(|tables| {
                     if let Some(target) = tables
                         .iter_mut()
@@ -979,9 +983,9 @@ impl MeasurementDomainStore {
                             value.and_then(|index| target.summary.columns.get(index)?.range);
                     }
                 });
-                return FeatureEffects::PLANE;
+                FeatureEffects::PLANE
             }
-            FeatureCommand::SetMeasurementFilter { table, value } => {
+            SetFilter { table, value } => {
                 self.tables.measurement_tables.update(|tables| {
                     if let Some(target) = tables
                         .iter_mut()
@@ -990,41 +994,40 @@ impl MeasurementDomainStore {
                         target.filter = Some(*value);
                     }
                 });
-                return FeatureEffects::PLANE;
+                FeatureEffects::PLANE
             }
-            _ => {}
         }
+    }
+
+    /// Reduce object commands against the keyed object authority. An object command cannot
+    /// mutate label, tracking, vessel, or measurement-table state by construction.
+    pub fn dispatch_object(self, command: &ObjectCommand) -> FeatureEffects {
+        use ObjectCommand::*;
         let (layer, effects) = match command {
-            FeatureCommand::ToggleObjectExpanded { layer } => (layer, FeatureEffects::default()),
-            FeatureCommand::SetObjectVisible { layer, .. } => (layer, FeatureEffects::BOTH),
-            FeatureCommand::SetObjectColor { layer, .. }
-            | FeatureCommand::SetObjectDisplayMode { layer, .. }
-            | FeatureCommand::SetObjectSlab { layer, .. }
-            | FeatureCommand::SetObjectColorBy { layer, .. }
-            | FeatureCommand::SetObjectFilter { layer, .. } => (layer, FeatureEffects::PLANE),
-            FeatureCommand::SetObjectOpacity { layer, .. } => (layer, FeatureEffects::VOLUME),
-            FeatureCommand::SetObjectSize { layer, .. }
-            | FeatureCommand::SetObjectIsolateSelected3d { layer, .. }
-            | FeatureCommand::SetObjectCategorical { layer, .. }
-            | FeatureCommand::SetObjectSizeBy { layer, .. } => (layer, FeatureEffects::BOTH),
-            FeatureCommand::SetObjectPlaneData { layer, .. } => (layer, FeatureEffects::default()),
-            FeatureCommand::SetObjectSelection { layer, .. } => (layer, FeatureEffects::BOTH),
-            FeatureCommand::SetObjectReview { layer, .. } => (layer, FeatureEffects::BOTH),
-            FeatureCommand::ObjectPresentationChanged { layer, .. } => {
-                (layer, FeatureEffects::BOTH)
-            }
-            _ => return FeatureEffects::default(),
+            ToggleExpanded { layer } => (layer, FeatureEffects::default()),
+            SetVisible { layer, .. } => (layer, FeatureEffects::BOTH),
+            SetColor { layer, .. }
+            | SetDisplayMode { layer, .. }
+            | SetSlab { layer, .. }
+            | SetColorBy { layer, .. }
+            | SetFilter { layer, .. } => (layer, FeatureEffects::PLANE),
+            SetOpacity { layer, .. } => (layer, FeatureEffects::VOLUME),
+            SetSize { layer, .. }
+            | SetIsolateSelected3d { layer, .. }
+            | SetCategorical { layer, .. }
+            | SetSizeBy { layer, .. } => (layer, FeatureEffects::BOTH),
+            SetPlaneData { layer, .. } => (layer, FeatureEffects::default()),
+            SetSelection { layer, .. } | SetReview { layer, .. } => (layer, FeatureEffects::BOTH),
+            PresentationChanged { layer, .. } => (layer, FeatureEffects::BOTH),
         };
         if matches!(
             command,
-            FeatureCommand::SetObjectPlaneData { .. }
-                | FeatureCommand::SetObjectSelection { .. }
-                | FeatureCommand::SetObjectReview { .. }
+            SetPlaneData { .. } | SetSelection { .. } | SetReview { .. }
         ) {
             self.tables
                 .object_layers
                 .update_runtime(layer, |_manifest, target| match command {
-                    FeatureCommand::SetObjectPlaneData {
+                    SetPlaneData {
                         plane,
                         points,
                         total,
@@ -1037,13 +1040,13 @@ impl MeasurementDomainStore {
                         *target.plane_too_dense.get_mut(*plane) = *too_dense;
                         *target.plane_decimated.get_mut(*plane) = *decimated;
                     }
-                    FeatureCommand::SetObjectSelection { value, .. } => {
+                    SetSelection { value, .. } => {
                         target.selected = value.clone()
                     }
-                    FeatureCommand::SetObjectReview { value, .. } => target.review = value.clone(),
+                    SetReview { value, .. } => target.review = value.clone(),
                     _ => unreachable!(),
                 });
-        } else if let FeatureCommand::SetObjectIsolateSelected3d { value, .. } = command {
+        } else if let SetIsolateSelected3d { value, .. } = command {
             self.tables
                 .object_layers
                 .update_all_presentations(|id, target| {
@@ -1053,43 +1056,43 @@ impl MeasurementDomainStore {
             self.tables
                 .object_layers
                 .update_presentation(layer, |target| match command {
-                    FeatureCommand::ToggleObjectExpanded { .. } => {
+                    ToggleExpanded { .. } => {
                         target.expanded = !target.expanded
                     }
-                    FeatureCommand::SetObjectVisible { value, .. } => {
+                    SetVisible { value, .. } => {
                         target.visible = *value;
                     }
-                    FeatureCommand::SetObjectColor { value, .. } => target.color = *value,
-                    FeatureCommand::SetObjectSize { value, .. } => target.size = *value,
-                    FeatureCommand::SetObjectOpacity { value, .. } => target.opacity = *value,
-                    FeatureCommand::SetObjectDisplayMode { value, .. } => {
+                    SetColor { value, .. } => target.color = *value,
+                    SetSize { value, .. } => target.size = *value,
+                    SetOpacity { value, .. } => target.opacity = *value,
+                    SetDisplayMode { value, .. } => {
                         target.display_mode = *value
                     }
-                    FeatureCommand::SetObjectSlab { value, .. } => target.slab = *value,
-                    FeatureCommand::SetObjectCategorical { value, .. } => {
+                    SetSlab { value, .. } => target.slab = *value,
+                    SetCategorical { value, .. } => {
                         target.categorical = *value
                     }
-                    FeatureCommand::SetObjectColorBy {
+                    SetColorBy {
                         value, categorical, ..
                     } => {
                         target.color_by = *value;
                         target.categorical = *categorical;
                     }
-                    FeatureCommand::SetObjectSizeBy { value, .. } => target.size_by = *value,
-                    FeatureCommand::SetObjectFilter { column, value, .. } => {
+                    SetSizeBy { value, .. } => target.size_by = *value,
+                    SetFilter { column, value, .. } => {
                         if let Some(filter) = target.filters.get_mut(*column) {
                             *filter = Some(*value);
                         }
                     }
-                    FeatureCommand::ObjectPresentationChanged { value, .. } => {
+                    PresentationChanged { value, .. } => {
                         *target = value.clone()
                     }
-                    FeatureCommand::SetObjectIsolateSelected3d { .. } => unreachable!(),
-                    _ => unreachable!("label command was filtered before object reduction"),
+                    SetIsolateSelected3d { .. } => unreachable!(),
+                    SetPlaneData { .. } | SetSelection { .. } | SetReview { .. } => unreachable!(),
                 });
             if matches!(
                 command,
-                FeatureCommand::SetObjectVisible { value: false, .. }
+                SetVisible { value: false, .. }
             ) {
                 self.tables
                     .object_layers
@@ -1103,11 +1106,11 @@ impl MeasurementDomainStore {
         }
         if matches!(
             command,
-            FeatureCommand::ToggleObjectExpanded { .. } | FeatureCommand::SetObjectPlaneData { .. }
+            ToggleExpanded { .. } | SetPlaneData { .. }
         ) {
             effects
         } else {
-            effects.object()
+            effects.object_presentation()
         }
     }
 }

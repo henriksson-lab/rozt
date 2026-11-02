@@ -84,7 +84,11 @@ use crate::app::services::{
     annotation_store::AnnotationDomainStore,
     catalog_view_store::CatalogViewStore,
     dataset_workspace::{DatasetWorkspace, VolumeChannelMode},
-    feature_store::{FeatureCommand, FeatureDomainCommand, FeatureDomainStore, FeatureEffects},
+    feature_store::{
+        FeatureCommand, FeatureDomainStore, FeatureEffects, LabelCommand,
+        MeasurementPresentationCommand, ObjectCommand, ProofreadCommand, TrackingCommand,
+        VesselCommand,
+    },
     job_store::PyramidJobView,
     measurement_store::{MeasurementCommand, MeasurementDomainStore},
     placement_store::PlacementDomainStore,
@@ -827,11 +831,20 @@ impl Session {
             return;
         };
         let measurement = self.resources.measurements();
-        let effects = self
-            .resources
-            .features()
-            .dispatch(&command)
-            .merge(measurement.dispatch(&command));
+        // This is deliberately the only cross-domain orchestration point. Individual reducers
+        // cannot see, much less mutate, unrelated feature state.
+        let effects = match &command {
+            FeatureCommand::Label(command) => self.resources.features().dispatch_label(command),
+            FeatureCommand::Proofread(command) => {
+                self.resources.features().dispatch_proofread(command)
+            }
+            FeatureCommand::Object(command) => measurement.dispatch_object(command),
+            FeatureCommand::Measurement(command) => measurement.dispatch_measurement(command),
+            FeatureCommand::Tracking(command) => {
+                self.resources.features().dispatch_tracking(command)
+            }
+            FeatureCommand::Vessel(command) => self.resources.features().dispatch_vessel(command),
+        };
         if !measurement.enqueue_effects(effects) {
             return;
         }
@@ -847,53 +860,77 @@ impl Session {
         });
     }
 
+    pub(in crate::app) fn dispatch_label(self, command: LabelCommand) {
+        self.dispatch_feature(FeatureCommand::Label(command));
+    }
+
+    pub(in crate::app) fn dispatch_proofread(self, command: ProofreadCommand) {
+        self.dispatch_feature(FeatureCommand::Proofread(command));
+    }
+
+    pub(in crate::app) fn dispatch_object(self, command: ObjectCommand) {
+        self.dispatch_feature(FeatureCommand::Object(command));
+    }
+
+    pub(in crate::app) fn dispatch_measurement(self, command: MeasurementPresentationCommand) {
+        self.dispatch_feature(FeatureCommand::Measurement(command));
+    }
+
+    pub(in crate::app) fn dispatch_tracking(self, command: TrackingCommand) {
+        self.dispatch_feature(FeatureCommand::Tracking(command));
+    }
+
+    pub(in crate::app) fn dispatch_vessel(self, command: VesselCommand) {
+        self.dispatch_feature(FeatureCommand::Vessel(command));
+    }
+
     fn execute_feature_effects(self, effects: FeatureEffects) {
-        if effects.label_presentation {
+        if effects.label.presentation {
             self.resources
                 .features()
-                .dispatch_domain(FeatureDomainCommand::LabelPresentationChanged);
+                .dispatch_label(&LabelCommand::PresentationRevisionChanged);
         }
-        if effects.object_presentation {
+        if effects.object.presentation {
             self.resources
                 .measurements()
                 .apply(MeasurementCommand::ObjectPresentationChanged);
         }
-        if effects.content_invalidation {
+        if effects.label.content {
             self.resources
                 .features()
-                .dispatch_domain(FeatureDomainCommand::LabelPixelsChanged);
+                .dispatch_label(&LabelCommand::PixelsChanged);
         }
-        if effects.plane_redraw {
+        if effects.render.plane {
             self.resources
                 .measurements()
                 .apply(MeasurementCommand::FeatureGenerationChanged);
         }
-        if effects.marker_refresh {
+        if effects.render.markers {
             self.resources
                 .measurements()
                 .apply(MeasurementCommand::ObjectMarkerCacheUpdated(None));
         }
-        if effects.tracking_objects_reveal {
+        if effects.tracking.objects_reveal {
             self.tracking_actions().reveal_tracking_objects();
         }
-        if effects.tracking_isolation_sync {
+        if effects.tracking.isolation_sync {
             self.tracking_actions().sync_tracking_isolation();
         }
-        if effects.tracking_highlight {
+        if effects.tracking.highlight {
             self.tracking_actions().highlight_track_label();
         }
-        if effects.trail_reload {
+        if effects.tracking.trails {
             self.tracking_actions().reload_trails();
         }
-        if effects.series_reload {
+        if effects.tracking.series {
             self.tracking_actions().load_series();
         }
-        if effects.lineage_series_reload
+        if effects.tracking.lineage_series
             && self.resources.features().series().get_untracked().mode == SeriesMode::Lineage
         {
             self.tracking_actions().load_series();
         }
-        if effects.volume_rebuild {
+        if effects.render.volume {
             self.request_volume();
         }
         if effects.persistence {

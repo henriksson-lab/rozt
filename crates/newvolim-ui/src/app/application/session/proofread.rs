@@ -2,7 +2,7 @@ use super::Session;
 use crate::app::features::labels::proofread::{
     conflict_message, typed_display_entity, ProofContext, ProofTool, ProofreadState, SeedSide,
 };
-use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::feature_store::{LabelCommand, LayerId, ProofreadCommand};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use newvolim_protocol::{
@@ -41,7 +41,7 @@ impl Session {
             ),
         );
         if id == 0 {
-            self.dispatch_feature(FeatureCommand::ClearLabelSelection {
+            self.dispatch_proofread(ProofreadCommand::ClearSelection {
                 layer: LayerId::new(name.clone()),
             });
         } else if let Some(layer) = self
@@ -57,7 +57,7 @@ impl Session {
                 .as_ref()
                 .is_none_or(|selected| selected.id != id)
             {
-                self.dispatch_feature(FeatureCommand::SelectLabel {
+                self.dispatch_proofread(ProofreadCommand::Select {
                     layer: layer.id().clone(),
                     additive: false,
                     value: LabelInspection {
@@ -136,7 +136,7 @@ impl Session {
     /// Show only segment `id` of label `name`.
     pub(in crate::app) fn isolate_proof_segment(self, name: String, id: u64) {
         self.select_proof_segment(name.clone(), id);
-        self.dispatch_feature(FeatureCommand::SetIsolate {
+        self.dispatch_label(LabelCommand::SetIsolate {
             layer: LayerId::new(name),
             value: true,
         });
@@ -521,7 +521,7 @@ impl Session {
                         if !accepted_revision {
                             return;
                         }
-                        self.dispatch_feature(FeatureCommand::SetSegmentMapRevision {
+                        self.dispatch_proofread(ProofreadCommand::SetSegmentMapRevision {
                             layer: LayerId::new(name.clone()),
                             revision: response.revision,
                         });
@@ -536,14 +536,14 @@ impl Session {
                         ));
                         if let Some(value) = inspected {
                             self.select_proof_segment(name.clone(), value.id);
-                            self.dispatch_feature(FeatureCommand::SelectLabel {
+                            self.dispatch_proofread(ProofreadCommand::Select {
                                 layer: LayerId::new(name.clone()),
                                 value,
                                 additive: false,
                             });
                         }
                         self.refresh_segment_maps(false);
-                        self.dispatch_feature(FeatureCommand::LabelContentChanged {
+                        self.dispatch_proofread(ProofreadCommand::ContentChanged {
                             layer: LayerId::new(name.clone()),
                         });
                     }
@@ -702,7 +702,7 @@ impl Session {
                     .into_iter()
                     .find(|layer| layer.summary.name == name)
                     .is_some_and(|layer| !layer.show_fragments);
-                self.dispatch_feature(FeatureCommand::SetShowFragments {
+                self.dispatch_label(LabelCommand::SetShowFragments {
                     layer: LayerId::new(name),
                     value,
                 });

@@ -5,7 +5,7 @@ use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::features::measurements::gating_state::gateable_columns;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
 use crate::app::features::measurements::object_ui_state::typed_object_record;
-use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::feature_store::{LayerId, ObjectCommand, ProofreadCommand};
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
 use crate::ui_capabilities::PaneCapability as PanePreset;
@@ -282,7 +282,7 @@ impl Session {
             .into_iter()
             .filter(|layer| layer.display_mode == ObjectDisplayMode::Gated)
         {
-            self.dispatch_feature(FeatureCommand::SetObjectDisplayMode {
+            self.dispatch_object(ObjectCommand::SetDisplayMode {
                 layer: layer.id().clone(),
                 value: ObjectDisplayMode::All,
             });
@@ -383,13 +383,13 @@ impl Session {
             .map(|layer| layer.id().clone())
             .collect::<Vec<_>>();
         for layer in object_ids {
-            self.dispatch_feature(FeatureCommand::SetObjectSelection {
+            self.dispatch_object(ObjectCommand::SetSelection {
                 value: (layer.as_str() == name).then(|| record.clone()),
                 layer,
             });
         }
         if !isolate {
-            self.dispatch_feature(FeatureCommand::SetObjectIsolateSelected3d {
+            self.dispatch_object(ObjectCommand::SetIsolateSelected3d {
                 layer: LayerId::new(name),
                 value: false,
             });
@@ -604,13 +604,13 @@ impl Session {
                     Some(MergePick::Second(first)) if first != value.id => None,
                     other => other,
                 };
-                self.dispatch_feature(FeatureCommand::SetMergePick {
+                self.dispatch_proofread(ProofreadCommand::SetMergePick {
                     layer: layer.id().clone(),
                     value: next,
                 });
             }
         }
-        self.dispatch_feature(FeatureCommand::SelectLabel {
+        self.dispatch_proofread(ProofreadCommand::Select {
             layer: LayerId::new(name.clone()),
             value,
             additive,

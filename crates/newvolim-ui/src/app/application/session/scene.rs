@@ -2,7 +2,7 @@
 use super::Session;
 use crate::app::core::{camera::Camera, workspace_request::WorkspaceRequestIdentity};
 use crate::app::features::annotations::placement::effective_placement;
-use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::feature_store::{LabelCommand, ObjectCommand, ProofreadCommand};
 use crate::app::services::measurement_store::{decode_gate, encode_gate};
 use crate::app::services::placement_store::SourceOverlaySelection;
 use crate::app::services::presentation_store::{encode_pane_preset, PresentationCommand};
@@ -477,7 +477,7 @@ impl Session {
                     })
                     .collect::<Vec<_>>();
                 let selected_primary = selected.pop();
-                self.dispatch_feature(FeatureCommand::LabelSelectionChanged {
+                self.dispatch_proofread(ProofreadCommand::SelectionChanged {
                     layer: layer.id().clone(),
                     selected: selected_primary,
                     additional: selected,
@@ -488,7 +488,7 @@ impl Session {
                     label_mode_from_movie(style.all_3d_mode).with_shading(style.shade_all_3d);
                 presentation.selected_3d_color = style.selected_3d_color;
             }
-            self.dispatch_feature(FeatureCommand::LabelPresentationChanged {
+            self.dispatch_label(LabelCommand::PresentationChanged {
                 layer: layer.id().clone(),
                 value: presentation,
             });
@@ -543,7 +543,7 @@ impl Session {
                     }
                 }
             }
-            self.dispatch_feature(FeatureCommand::ObjectPresentationChanged {
+            self.dispatch_object(ObjectCommand::PresentationChanged {
                 layer: layer.id().clone(),
                 value: presentation,
             });

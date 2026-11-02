@@ -2,7 +2,7 @@
 use super::instance_annotations;
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
-use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::VesselCommand;
 use crate::app::view::ribbon::RibbonGroup;
 use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
@@ -55,10 +55,10 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
           <button class="tool-button" title="Create an ordinary graph annotation layer" disabled=move||s.readonly() on:click=move |_|s.create_annotation_layer(format!("vessel_tracing_{}",js_sys::Date::now() as u64))>"New…"</button>
         </RibbonGroup>
         <RibbonGroup label="Endpoints">
-          <button class="tool-button" title="Capture the crosshair as a source endpoint. Repeated captures add source alternatives." on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselSource(s.trace_crosshair()));}}>"Source"</button>
-          <button class="tool-button" title="Capture the crosshair as a target. Additional targets request branches; alternatives are under Show parameters." on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselTarget(s.trace_crosshair()));}}>"Target"</button>
-          <button class="tool-button" title="Require a branch to pass through the crosshair; the solver chooses which branch. Up to four points." on:click=move |_|{if s.trace_bind(){let p=s.trace_crosshair();if s.resources.features().vessel_trace().get_untracked().required.len()>=4{s.fail("At most four Through points per preview");return;}s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselRequired(p));}}>"Through"</button>
-          <button class="tool-button" title="Clear captured endpoints and preview" on:click=move |_| { s.resources.features().dispatch_domain(FeatureDomainCommand::ClearVessel); }>"Clear"</button>
+          <button class="tool-button" title="Capture the crosshair as a source endpoint. Repeated captures add source alternatives." on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_vessel(&VesselCommand::AddSource(s.trace_crosshair()));}}>"Source"</button>
+          <button class="tool-button" title="Capture the crosshair as a target. Additional targets request branches; alternatives are under Show parameters." on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_vessel(&VesselCommand::AddTarget(s.trace_crosshair()));}}>"Target"</button>
+          <button class="tool-button" title="Require a branch to pass through the crosshair; the solver chooses which branch. Up to four points." on:click=move |_|{if s.trace_bind(){let p=s.trace_crosshair();if s.resources.features().vessel_trace().get_untracked().required.len()>=4{s.fail("At most four Through points per preview");return;}s.resources.features().dispatch_vessel(&VesselCommand::AddRequired(p));}}>"Through"</button>
+          <button class="tool-button" title="Clear captured endpoints and preview" on:click=move |_| { s.resources.features().dispatch_vessel(&VesselCommand::Clear); }>"Clear"</button>
         </RibbonGroup>
         <RibbonGroup label="Trace">
           <button class="tool-button" title="Run the image-guided trace and show an unapplied preview" disabled=move||s.resources.features().vessel_trace().get().busy on:click=move |_|s.trace_run(margin.get(),threshold.get(),dark.get(),low.get(),high.get(),channel.get(),floor.get(),wall.get(),wall_search.get(),tolerance.get(),branch_search.get())>"Preview"</button>
@@ -87,8 +87,8 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
           <label class="ribbon-number" title="Allowed distance from each Through point, in minimum-pitch voxels; zero requires the exact coordinate">"Tolerance"<input type="number" min="0" max="32" step="0.25" prop:value=move||tolerance.get().to_string() on:input=move|e|{if let Ok(v)=event_target_value(&e).parse(){tolerance.set(v);s.trace_invalidate();}}/></label>
           <label class="ribbon-number" title="Existing branches within this physical radius of a Through point are candidates, in minimum-pitch voxels">"Branch search"<input type="number" min="0" max="128" prop:value=move||branch_search.get().to_string() on:input=move|e|{if let Ok(v)=event_target_value(&e).parse(){branch_search.set(v);s.trace_invalidate();}}/></label>
           <details class="vessel-trace-endpoint-details"><summary>"Endpoint details"</summary>
-            <button class="tool-button" title="Capture another possible endpoint in the last target group" on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselTargetAlternative(s.trace_crosshair()));}}>"Add target alternative"</button>
-            <button class="tool-button" title="Remove the last required point without changing endpoints or graph selection" disabled=move||s.resources.features().vessel_trace().get().required.is_empty() on:click=move |_| { s.resources.features().dispatch_domain(FeatureDomainCommand::UndoVesselRequired); }>"Undo Through"</button>
+            <button class="tool-button" title="Capture another possible endpoint in the last target group" on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_vessel(&VesselCommand::AddTargetAlternative(s.trace_crosshair()));}}>"Add target alternative"</button>
+            <button class="tool-button" title="Remove the last required point without changing endpoints or graph selection" disabled=move||s.resources.features().vessel_trace().get().required.is_empty() on:click=move |_| { s.resources.features().dispatch_vessel(&VesselCommand::UndoRequired); }>"Undo Through"</button>
             <pre>{move||{let v=s.resources.features().vessel_trace().get();format!("Sources {:?}\nTargets {:?}\nThrough {:?}",v.sources,v.targets,v.required)}}</pre>
           </details>
         </div>

@@ -7,7 +7,7 @@
 use crate::app::application::session::Session;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::services::annotation_store::AnnotationCommand;
-use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::feature_store::LabelCommand;
 use crate::app::services::feature_store::LayerId;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
@@ -222,7 +222,7 @@ pub fn ProofreadTab() -> impl IntoView {
                     session.resources.measurements().apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
                         crate::app::services::measurement_store::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
                     ));
-                    session.dispatch_feature(FeatureCommand::SetVisible { layer: LayerId::new(name), value: true });
+                    session.dispatch_label(LabelCommand::SetVisible { layer: LayerId::new(name), value: true });
                 }>
                     {move || {
                         let selected = current().map(|layer| layer.summary.name);

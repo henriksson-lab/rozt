@@ -13,7 +13,7 @@ use wasm_bindgen::JsCast;
 #[cfg(feature = "ui-pane-tracking")]
 use crate::app::application::session::tracking_panel_controller::TrackingPanelCommand;
 use crate::app::application::session::Session;
-use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::feature_store::{LayerId, ObjectCommand};
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::overlay_colors::hashed_color;
@@ -69,7 +69,7 @@ pub fn TrackingControls() -> impl IntoView {
                         </div>
                         <div class="card-content">
                             <label><input type="checkbox" prop:checked=visible on:change=move |ev| {
-                                session.dispatch_feature(FeatureCommand::SetObjectVisible {
+                                session.dispatch_object(ObjectCommand::SetVisible {
                                     layer: LayerId::new(toggle_name.clone()),
                                     value: event_target_checked(&ev),
                                 });

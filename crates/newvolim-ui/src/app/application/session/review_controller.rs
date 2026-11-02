@@ -4,7 +4,9 @@ use super::gating::GateController;
 use super::requests::WorkspaceRequestController;
 use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
-use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::feature_store::{
+    FeatureCommand, LayerId, ObjectCommand, ProofreadCommand,
+};
 use crate::app::services::http_client::{get_route, patch_route, post_route};
 use crate::app::services::measurement_store::MeasurementCommand;
 use leptos::prelude::{window, Callable, Callback, GetUntracked};
@@ -104,10 +106,10 @@ impl ReviewController {
                                     .is_none_or(|old| old.revision < review.revision)
                             });
                         if changed {
-                            dispatch.run(FeatureCommand::SetObjectReview {
+                            dispatch.run(FeatureCommand::Object(ObjectCommand::SetReview {
                                 layer: LayerId::new(name.clone()),
                                 value: Some(review),
-                            });
+                            }));
                             reload.run(name);
                         }
                     }
@@ -182,10 +184,10 @@ impl ReviewController {
                                     .is_none_or(|old| old.revision < review.revision)
                             });
                         if changed {
-                            dispatch.run(FeatureCommand::SetLabelReview {
+                            dispatch.run(FeatureCommand::Proofread(ProofreadCommand::SetReview {
                                 layer: LayerId::new(name),
                                 value: Some(review),
-                            });
+                            }));
                         }
                     }
                     Ok(_) => {}
@@ -273,10 +275,10 @@ impl ReviewController {
             .await
             {
                 Ok(updated) if self.requests.accepts(&identity) => {
-                    dispatch.run(FeatureCommand::SetLabelReview {
+                    dispatch.run(FeatureCommand::Proofread(ProofreadCommand::SetReview {
                         layer: LayerId::new(name),
                         value: Some(updated),
-                    });
+                    }));
                 }
                 Ok(_) => {}
                 Err(error) if self.requests.accepts(&identity) => {
@@ -355,14 +357,14 @@ impl ReviewController {
             .await
             {
                 Ok(updated) if self.requests.accepts(&identity) => {
-                    dispatch.run(FeatureCommand::SetObjectReview {
+                    dispatch.run(FeatureCommand::Object(ObjectCommand::SetReview {
                         layer: LayerId::new(name.clone()),
                         value: Some(updated),
-                    });
-                    dispatch.run(FeatureCommand::SetObjectSelection {
+                    }));
+                    dispatch.run(FeatureCommand::Object(ObjectCommand::SetSelection {
                         layer: LayerId::new(name.clone()),
                         value: None,
-                    });
+                    }));
                     reload.run(name.clone());
                     if let Some(object_id) = deleted_id {
                         stores
@@ -476,10 +478,10 @@ impl ReviewController {
             .await
             {
                 Ok(updated) if self.requests.accepts(&identity) => {
-                    dispatch.run(FeatureCommand::SetObjectReview {
+                    dispatch.run(FeatureCommand::Object(ObjectCommand::SetReview {
                         layer: LayerId::new(name.clone()),
                         value: Some(updated),
-                    });
+                    }));
                     reload.run(name);
                     self.gates.request_plot();
                 }
