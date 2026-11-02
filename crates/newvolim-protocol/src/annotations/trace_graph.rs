@@ -1,7 +1,8 @@
 //! Topology-preserving graph annotations shared by vessel, neuron, and other network tools.
 //! Positions are source level-zero XYZ voxel centres; radii have a separately named unit.
 use super::landmarks::{LandmarkCoordinateSpace, LandmarkCoordinateSystem};
-use crate::{coordinates::axis::Axis3, properties::PropertyBag};
+use crate::coordinates::axis::Axis3;
+use crate::properties::PropertyBag;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

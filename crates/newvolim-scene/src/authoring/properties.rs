@@ -1,7 +1,7 @@
 //! Canonical property projection for authored annotations.
 //!
 //! Geometry and scientific semantics remain fields on [`Annotation`]. This adapter exposes the
-//! two legacy QuPath scalar maps and the native typed bag through one property vocabulary without
+//! two legacy scalar maps and the native typed bag through one property vocabulary without
 //! rewriting persisted legacy keys.
 
 use std::collections::BTreeMap;

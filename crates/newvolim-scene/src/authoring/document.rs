@@ -94,13 +94,13 @@ pub struct Annotation {
     pub measurements: BTreeMap<String, f64>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
-    /// Native typed properties. Legacy QuPath measurements and metadata remain in their exact
+    /// Native typed properties. Legacy interchange measurements and metadata remain in their exact
     /// maps above; this bag is reserved for new typed writes which cannot be represented there
     /// without losing value kind or provenance.
     #[serde(default, skip_serializing_if = "PropertyBag::is_empty")]
     pub properties: PropertyBag,
     /// Namespaced interchange payload which ROZT does not interpret. Importers place their
-    /// lossless foreign members below a format key (currently `qupath`) so native property and
+    /// lossless foreign members below a format-specific key so native property and
     /// geometry code never mistakes foreign operational data for editable assertions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub foreign: BTreeMap<String, serde_json::Value>,

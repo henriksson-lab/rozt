@@ -517,24 +517,37 @@ if rg -n '^impl JobStore' crates/newvolim-server/src/jobs/publication/embedded.r
     status=1
 fi
 
-# Point rasterizers depend on explicit sibling owners. `points/mod.rs` is only the stable public
+# Overlay rasterizers depend on explicit sibling owners. `overlay/mod.rs` is only the stable public
 # export surface; importing values back through it recreates the former camera/raster SCC.
 while IFS=: read -r source line content; do
-    printf '%s:%s: point child imports through the parent facade: %s\n' \
+    printf '%s:%s: overlay child imports through the parent facade: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n 'use super::\{|use super::(MAX_MARKER_RADIUS_PIXELS|MIN_MARKER_RADIUS_PIXELS|MarkerPoint|MarkerSegment|MarkerSet|MaskVolume|ProjectionCamera|splat_markers|splat_segments|raycast_masks|overlay_marker_set)' \
-    crates/newvolim-residency/src/points -g '*.rs' -g '!mod.rs' || true)
+    crates/newvolim-render/src/overlay -g '*.rs' -g '!mod.rs' || true)
 
 while IFS=: read -r source line content; do
-    printf '%s:%s: point raster algorithm must be declared by its canonical owner: %s\n' \
+    printf '%s:%s: overlay raster algorithm must be declared by its canonical owner: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^(pub )?fn (dot|normalize|camera_ray|mask_normal|mask_shade|mask_ray_hit|mask_screen_bounds|raycast_masks_with_volume_depth|raycast_masks|splat_markers|splat_segments|overlay_marker_set|prepare_scene_overlay_fragments|overlay_marker_set_with_volume_depth)\b' \
-    crates/newvolim-residency/src/points/mod.rs || true)
+    crates/newvolim-render/src/overlay/mod.rs || true)
 
-if rg -n 'use super::camera' crates/newvolim-residency/src/points/math.rs >/dev/null; then
-    echo 'point shared math must not depend on the camera owner' >&2
+if rg -n 'use super::camera' crates/newvolim-render/src/overlay/math.rs >/dev/null; then
+    echo 'overlay shared math must not depend on the camera owner' >&2
+    status=1
+fi
+
+# Residency retains one temporary external compatibility export, never a second implementation.
+if [ -e crates/newvolim-residency/src/points/mod.rs ] ||
+    ! rg -n '^pub use newvolim_render::overlay::\*;' \
+        crates/newvolim-residency/src/points.rs >/dev/null; then
+    echo 'residency points compatibility must be one explicit render-overlay re-export' >&2
+    status=1
+fi
+if rg -n '^(pub )?(struct|enum|fn) (MarkerPoint|MarkerSegment|MarkerSet|MaskVolume|ProjectionCamera|splat_markers|splat_segments|raycast_masks|overlay_marker_set)\b' \
+    crates/newvolim-residency/src/points.rs >/dev/null; then
+    echo 'residency must not regain render-owned overlay declarations' >&2
     status=1
 fi
 
