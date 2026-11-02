@@ -9,7 +9,7 @@ use palace_frame::{CameraControls, FrameSize};
 
 use crate::render::encoding::RenderedFrame;
 use crate::{
-    annotation_store::AnnotationStore, features::store::FeatureStore, session_store::SessionStore,
+    annotation_store::owner::AnnotationStore, features::store::FeatureStore, session_store::SessionStore,
 };
 
 pub(crate) struct FrameSceneAuthority {

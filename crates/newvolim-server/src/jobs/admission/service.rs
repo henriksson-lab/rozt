@@ -8,7 +8,7 @@ use newvolim_protocol::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::annotation_store::AnnotationLayer;
+use crate::annotation_store::layer::AnnotationLayer;
 use crate::app_state::AppState;
 use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
 use crate::http::error::CanonicalApiError;

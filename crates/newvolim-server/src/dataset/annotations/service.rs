@@ -5,7 +5,7 @@ use super::{
     error::AnnotationError,
 };
 use crate::{
-    annotation_store::AnnotationStore, dataset::imaging::apply_tile_recipe,
+    annotation_store::owner::AnnotationStore, dataset::imaging::apply_tile_recipe,
     render::validation::validate_render_extent, session_store::SessionStore,
 };
 use newvolim_portable::{

@@ -1,4 +1,4 @@
-use crate::{annotation_store::AnnotationStore, session_store::SessionStore};
+use crate::{annotation_store::owner::AnnotationStore, session_store::SessionStore};
 use newvolim_portable::session::LocalSession;
 use std::{
     collections::{HashMap, HashSet},

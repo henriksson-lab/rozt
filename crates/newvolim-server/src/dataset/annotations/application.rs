@@ -4,7 +4,7 @@ use super::{
 };
 use crate::annotation_store::interchange::qupath_geojson;
 use crate::{
-    annotation_store::AnnotationStore, dataset::imaging::apply_tile_recipe,
+    annotation_store::owner::AnnotationStore, dataset::imaging::apply_tile_recipe,
     server_services::scoped_blocking, session_store::SessionStore,
 };
 use newvolim_api_contracts::endpoints::{
@@ -101,7 +101,7 @@ impl AnnotationApplication {
             .map(|layers| {
                 layers
                     .iter()
-                    .map(crate::annotation_store::AnnotationLayer::wire)
+                    .map(crate::annotation_store::layer::AnnotationLayer::wire)
                     .collect()
             })
             .map_err(AnnotationError::bad_request)
@@ -372,7 +372,7 @@ impl AnnotationApplication {
                     source_revision: image.source_revision.clone(),
                     layers: layers
                         .iter()
-                        .map(crate::annotation_store::AnnotationLayer::wire)
+                        .map(crate::annotation_store::layer::AnnotationLayer::wire)
                         .collect(),
                 });
             }

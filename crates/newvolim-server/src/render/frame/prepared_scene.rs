@@ -9,7 +9,7 @@ use newvolim_protocol::{ObjectOverlayRequest, SelectedLabel3dRequest};
 use newvolim_residency::points::MarkerSet;
 
 use crate::{
-    annotation_store::AnnotationStore,
+    annotation_store::owner::AnnotationStore,
     dataset::{
         annotations::binding::bind_instance_annotations,
         image_group::overlays::placed_instance_overlays,

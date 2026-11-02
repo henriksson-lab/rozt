@@ -71,7 +71,7 @@ pub(crate) struct ResolvedJobInput {
     #[serde(default)]
     pub(crate) additional_input_roots: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
+    pub(crate) movie_annotations: Option<Vec<crate::annotation_store::layer::AnnotationLayer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) separate_output: Option<ResolvedSeparateOutput>,
 }

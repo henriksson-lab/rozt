@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::annotation_store::AnnotationStore;
+use crate::annotation_store::owner::AnnotationStore;
 use crate::app_state::AppState;
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
 use crate::catalog::coordinator::CatalogScanCoordinator;

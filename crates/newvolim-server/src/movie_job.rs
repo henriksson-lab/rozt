@@ -35,7 +35,7 @@ pub struct MovieJobContext<'a> {
     pub input_root: &'a Path,
     pub feature_root: &'a Path,
     pub additional_input_roots: &'a [PathBuf],
-    pub annotations: &'a [crate::annotation_store::AnnotationLayer],
+    pub annotations: &'a [crate::annotation_store::layer::AnnotationLayer],
     pub cancel: Arc<AtomicBool>,
     pub progress: &'a dyn Fn(&str, u64, u64, &str) -> Result<(), String>,
 }
@@ -362,7 +362,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
 fn prepare_frozen_scientific_scene(
     mut session: LocalSession,
     scene: &newvolim_protocol::SceneSnapshot,
-    annotations: &[crate::annotation_store::AnnotationLayer],
+    annotations: &[crate::annotation_store::layer::AnnotationLayer],
     features: &FeatureStore,
     feature_root: &Path,
 ) -> Result<PreparedScientificScene, String> {
@@ -907,7 +907,7 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(crate) fn annotation_revision(
-    layers: &[crate::annotation_store::AnnotationLayer],
+    layers: &[crate::annotation_store::layer::AnnotationLayer],
 ) -> Result<String, String> {
     let mut layers = layers.to_vec();
     layers.sort_by_key(|layer| layer.id);

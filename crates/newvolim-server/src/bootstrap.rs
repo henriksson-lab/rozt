@@ -7,7 +7,7 @@ use crate::http::contract::ContractRouterExt;
 use crate::scientific_session_registry;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
-    annotation_store::{self, AnnotationStore},
+    annotation_store::{self, owner::AnnotationStore},
     app_state::AppState,
     auth_store::{self, AuthStore},
     batch_backend::SlurmBackendConfig,

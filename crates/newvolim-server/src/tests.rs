@@ -9,7 +9,7 @@ use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::frame::service::render_volume_frame;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
-    annotation_store::{AnnotationLayer, AnnotationStore},
+    annotation_store::{layer::AnnotationLayer, owner::AnnotationStore},
     app_state::AppState,
     auth_store::{self, AuthStore},
     bootstrap::app_router,

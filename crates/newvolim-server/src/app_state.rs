@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
-    annotation_store::AnnotationStore,
+    annotation_store::owner::AnnotationStore,
     auth_store::AuthStore,
     catalog::{
         config::RegistryConfig,
