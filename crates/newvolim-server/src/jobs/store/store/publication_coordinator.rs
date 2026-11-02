@@ -1,6 +1,6 @@
 use super::{
     HashSet, JobEvent, JobOutputConflictPolicy, JobOutputTarget, JobProgress, JobStateMachine,
-    JobStore, JobSubmission, Ordering, Path, PathBuf, Value, cleanup_separate_output,
+    JobSubmission, Ordering, Path, PathBuf, Value, cleanup_separate_output,
     commit_projection_transition, fs, publish_separate_output, stable_output_dataset_name,
     validate_output_paths,
 };
@@ -16,27 +16,37 @@ use crate::jobs::store::output_reservation::{
     durable_reservation_path, quarantine_output_reservation,
 };
 use crate::jobs::store::persistence::{now_ms, read_json, remove_file_durable, write_json_atomic};
-use newvolim_protocol::JobLifecycleState;
-use std::ops::Deref;
+use newvolim_protocol::{JobLifecycleState, JobManifest, JobSummary};
+use std::collections::HashMap;
 use std::path::Component;
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
-pub(super) struct JobOutputPublication<'a>(&'a JobStore);
+use crate::jobs::store::publication::{JobPublication, PublicationPort};
 
-impl<'a> JobOutputPublication<'a> {
-    pub(super) fn new(store: &'a JobStore) -> Self {
+pub(super) trait OutputPublicationPort:
+    PublicationPort + Clone + Send + Sync + 'static
+{
+    fn configured_output_root(&self, id: &str) -> Option<&JobOutputRoot>;
+    fn output_reservations(&self) -> Arc<Mutex<HashMap<PathBuf, String>>>;
+    fn output_reservation_root(&self) -> &Path;
+    fn active_job_ids(&self) -> Result<HashSet<String>, String>;
+    fn notify_dataset_changed(&self, manifest: &JobManifest, root: &Path) -> Result<(), String>;
+    fn with_publication_job<R>(
+        &self,
+        id: &str,
+        action: impl FnOnce(&JobManifest, &AtomicBool, &mut JobSummary) -> Result<R, String>,
+    ) -> Result<R, String>;
+}
+
+pub(super) struct JobOutputPublication<'a, P>(&'a P);
+
+impl<'a, P> JobOutputPublication<'a, P> {
+    pub(super) fn new(store: &'a P) -> Self {
         Self(store)
     }
 }
 
-impl Deref for JobOutputPublication<'_> {
-    type Target = JobStore;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
-impl<'a> JobOutputPublication<'a> {
+impl<'a, P: OutputPublicationPort> JobOutputPublication<'a, P> {
     pub(in super::super) fn resolve_separate_output(
         &self,
         descriptor: JobDefinitionDescriptor,
@@ -55,9 +65,12 @@ impl<'a> JobOutputPublication<'a> {
         if !descriptor.allows_separate_output {
             return Err("dataset inspection does not publish a dataset output".into());
         }
-        let configured_root = self.output_roots.get(configured_root_id).ok_or_else(|| {
-            format!("job output root {configured_root_id:?} is not configured on this server")
-        })?;
+        let configured_root = self
+            .0
+            .configured_output_root(configured_root_id)
+            .ok_or_else(|| {
+                format!("job output root {configured_root_id:?} is not configured on this server")
+            })?;
         let relative = Path::new(relative_name);
         if relative_name.is_empty()
             || relative.is_absolute()
@@ -138,8 +151,8 @@ impl<'a> JobOutputPublication<'a> {
         let mut already_reserved = false;
         let mut reservation_file = None;
         if let Some(path) = &path {
-            let mut reservations = self
-                .output_reservations
+            let output_reservations = self.0.output_reservations();
+            let mut reservations = output_reservations
                 .lock()
                 .map_err(|_| "output reservation lock was poisoned".to_owned())?;
             if let Some(owner) = reservations.get(path) {
@@ -152,14 +165,14 @@ impl<'a> JobOutputPublication<'a> {
                 already_reserved = true;
             } else {
                 let (file, existing) =
-                    create_durable_reservation(&self.output_reservation_root, path, job_id)?;
+                    create_durable_reservation(self.0.output_reservation_root(), path, job_id)?;
                 reservation_file = Some(file);
                 already_reserved = existing;
                 reservations.insert(path.clone(), job_id.to_owned());
             }
         }
         Ok(OutputReservationGuard {
-            reservations: self.output_reservations.clone(),
+            reservations: self.0.output_reservations(),
             path,
             reservation_file,
             job_id: job_id.to_owned(),
@@ -186,8 +199,8 @@ impl<'a> JobOutputPublication<'a> {
         if planned.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err("two batch children resolve to the same output destination".into());
         }
-        let mut reservations = self
-            .output_reservations
+        let output_reservations = self.0.output_reservations();
+        let mut reservations = output_reservations
             .lock()
             .map_err(|_| "output reservation lock was poisoned".to_owned())?;
         for (path, _) in &planned {
@@ -200,7 +213,7 @@ impl<'a> JobOutputPublication<'a> {
         }
         let mut created_files = Vec::new();
         for (path, job_id) in &planned {
-            match create_durable_reservation(&self.output_reservation_root, path, job_id) {
+            match create_durable_reservation(self.0.output_reservation_root(), path, job_id) {
                 Ok((file, false)) => created_files.push(file),
                 Ok((_, true)) => {}
                 Err(message) => {
@@ -228,8 +241,8 @@ impl<'a> JobOutputPublication<'a> {
         &self,
         matches: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
-        let mut reservations = self
-            .output_reservations
+        let output_reservations = self.0.output_reservations();
+        let mut reservations = output_reservations
             .lock()
             .map_err(|_| "output reservation lock was poisoned".to_owned())?;
         let mut released = reservations
@@ -239,7 +252,7 @@ impl<'a> JobOutputPublication<'a> {
             .collect::<Vec<_>>();
         // Recovery can run before the in-memory reservation index is reconstructed. Treat the
         // durable records as authoritative and fold matching owners into the same release.
-        if let Ok(entries) = fs::read_dir(self.output_reservation_root.as_ref()) {
+        if let Ok(entries) = fs::read_dir(self.0.output_reservation_root()) {
             for entry in entries
                 .flatten()
                 .filter(|entry| canonical_reservation_record(&entry.path()))
@@ -252,7 +265,7 @@ impl<'a> JobOutputPublication<'a> {
             }
         }
         for destination in &released {
-            let durable = durable_reservation_path(&self.output_reservation_root, destination);
+            let durable = durable_reservation_path(self.0.output_reservation_root(), destination);
             match remove_file_durable(&durable) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -274,13 +287,8 @@ impl<'a> JobOutputPublication<'a> {
     /// has elapsed. Corrupt records are quarantined visibly instead of being treated as live or
     /// silently ignored. This operation is idempotent and safe to run periodically.
     pub fn reap_stale_output_reservations(&self) -> Result<usize, String> {
-        let active_ids = self
-            .lock()?
-            .iter()
-            .filter(|(_, job)| !job.summary.state.terminal())
-            .map(|(id, _)| id.clone())
-            .collect::<HashSet<_>>();
-        let entries = fs::read_dir(self.output_reservation_root.as_ref())
+        let active_ids = self.0.active_job_ids()?;
+        let entries = fs::read_dir(self.0.output_reservation_root())
             .map_err(|error| format!("read output reservations: {error}"))?;
         let mut removed = 0;
         for entry in entries {
@@ -299,7 +307,7 @@ impl<'a> JobOutputPublication<'a> {
             let reservation = match read_json::<DurableOutputReservation>(&path) {
                 Ok(reservation) => reservation,
                 Err(error) => {
-                    quarantine_output_reservation(&self.output_reservation_root, &path)?;
+                    quarantine_output_reservation(self.0.output_reservation_root(), &path)?;
                     eprintln!(
                         "quarantined corrupt output reservation {}: {error}",
                         path.display()
@@ -315,7 +323,7 @@ impl<'a> JobOutputPublication<'a> {
             }
             remove_file_durable(&path)
                 .map_err(|error| format!("remove stale output reservation: {error}"))?;
-            if let Ok(mut in_memory) = self.output_reservations.lock() {
+            if let Ok(mut in_memory) = self.0.output_reservations().lock() {
                 if in_memory.get(&reservation.destination) == Some(&reservation.job_id) {
                     in_memory.remove(&reservation.destination);
                 }
@@ -335,7 +343,9 @@ impl<'a> JobOutputPublication<'a> {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if let Err(error) = store.reap_stale_output_reservations() {
+                if let Err(error) =
+                    JobOutputPublication::new(&store).reap_stale_output_reservations()
+                {
                     eprintln!("output reservation maintenance failed: {error}");
                 }
             }
@@ -347,8 +357,7 @@ impl<'a> JobOutputPublication<'a> {
         output: &ResolvedSeparateOutput,
     ) -> Result<&'a JobOutputRoot, String> {
         self.0
-            .output_roots
-            .get(&output.configured_root_id)
+            .configured_output_root(&output.configured_root_id)
             .ok_or_else(|| {
                 format!(
                     "separate output root {:?} is no longer configured",
@@ -358,10 +367,10 @@ impl<'a> JobOutputPublication<'a> {
     }
 
     pub(in super::super) fn finish_succeeded_from_result(&self, id: &str) -> Result<(), String> {
-        let result_path = self.root().join(id).join("result.json");
+        let result_path = self.0.root().join(id).join("result.json");
         let mut result: Value = read_json(&result_path)?;
         let resolved: ResolvedJobInput =
-            read_json(&self.root().join(id).join("launch/input.json"))?;
+            read_json(&self.0.root().join(id).join("launch/input.json"))?;
         let message = match (result.get("files"), result.get("bytes")) {
             (Some(files), Some(bytes)) => format!("{files} files, {bytes} bytes"),
             _ => match result.get("addedLevels").and_then(Value::as_array) {
@@ -378,144 +387,132 @@ impl<'a> JobOutputPublication<'a> {
             },
         };
         let changed_in_place = resolved.separate_output.is_none()
-            && self.lock()?.get(id).is_some_and(|job| {
-                DEFINITION_REGISTRY
-                    .persisted_descriptor(
-                        &job.manifest.definition_id,
-                        job.manifest.definition_version,
-                    )
-                    .is_ok_and(|definition| definition.mutates_input(&job.manifest.output))
-            });
+            && self.0.with_publication_job(id, |manifest, _, _| {
+                Ok(DEFINITION_REGISTRY
+                    .persisted_descriptor(&manifest.definition_id, manifest.definition_version)
+                    .is_ok_and(|definition| definition.mutates_input(&manifest.output)))
+            })?;
         let review_required = result
             .get("reviewRequired")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if changed_in_place && !review_required {
             // Evict cached sessions before anyone can observe the success and reload.
-            let dataset = self
-                .lock()?
-                .get(id)
-                .map(|job| job.manifest.input_dataset.clone())
-                .ok_or("job disappeared before dataset publication")?;
-            let hooks = self.dataset_change_hooks.get().cloned().unwrap_or_default();
-            for hook in hooks {
-                hook(&dataset, &resolved.input_root)?;
-            }
-        }
-        let mut jobs = self.lock()?;
-        let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        if job.cancel.load(Ordering::Acquire)
-            || matches!(
-                job.summary.state,
-                JobLifecycleState::Cancelling
-                    | JobLifecycleState::Cleaning
-                    | JobLifecycleState::CleanupFailed
-            )
-        {
-            return Err("cancelled".into());
+            self.0.with_publication_job(id, |manifest, _, _| {
+                self.0
+                    .notify_dataset_changed(manifest, &resolved.input_root)
+            })?;
         }
         if review_required {
-            let mut next = job.summary.clone();
-            next.state =
-                JobStateMachine::apply(next.state, JobEvent::ReviewReady).map_err(str::to_owned)?;
-            next.finished_at_ms = None;
-            next.progress = JobProgress {
-                phase: "review".into(),
-                completed: 1,
-                total: 1,
-                message: "Result is ready for review before publication".into(),
-            };
-            commit_projection_transition(
-                &self.root(),
-                &next,
-                Some("review"),
-                Some("Result is ready for review before publication"),
-                None,
-            )?;
-            job.summary = next;
-            drop(jobs);
-            self.notify();
+            self.0.with_publication_job(id, |_, cancel, summary| {
+                ensure_publishable(cancel, summary)?;
+                let mut next = summary.clone();
+                next.state = JobStateMachine::apply(next.state, JobEvent::ReviewReady)
+                    .map_err(str::to_owned)?;
+                next.finished_at_ms = None;
+                next.progress = JobProgress {
+                    phase: "review".into(),
+                    completed: 1,
+                    total: 1,
+                    message: "Result is ready for review before publication".into(),
+                };
+                commit_projection_transition(
+                    self.0.root(),
+                    &next,
+                    Some("review"),
+                    Some("Result is ready for review before publication"),
+                    None,
+                )?;
+                *summary = next;
+                Ok(())
+            })?;
+            self.0.notify();
             return Ok(());
         }
-        if let Some(output) = &resolved.separate_output {
-            let prepared = self.persist_publication_intent(id, output)?;
-            publish_separate_output(self.output_root_for(output)?, output, id)?;
-            self.mark_publication_installed(id, prepared)?;
-            let object = result
-                .as_object_mut()
-                .ok_or("job result must be a JSON object")?;
-            object.insert(
-                "outputDataset".into(),
-                Value::String(output.dataset_name.clone()),
-            );
-            object.insert(
-                "outputRootId".into(),
-                Value::String(output.configured_root_id.clone()),
-            );
-            if let Err(error) = write_json_atomic(&result_path, &result) {
-                self.rollback_installed_publication(id, output)?;
-                return Err(error);
-            }
-        }
         let awaiting_publication = resolved.separate_output.is_some();
-        let mut next = job.summary.clone();
-        if awaiting_publication {
-            next.state = JobStateMachine::apply(next.state, JobEvent::PublicationStarted)
-                .map_err(str::to_owned)?;
-        } else {
-            next.state =
-                JobStateMachine::apply(next.state, JobEvent::Succeeded).map_err(str::to_owned)?;
-        }
-        next.finished_at_ms = (!awaiting_publication).then(now_ms);
-        next.progress = JobProgress {
-            phase: if awaiting_publication {
+        self.0.with_publication_job(id, |_, cancel, summary| {
+            ensure_publishable(cancel, summary)?;
+            if let Some(output) = &resolved.separate_output {
+                let prepared = JobPublication::persist_publication_intent(self.0, id, output)?;
+                publish_separate_output(self.output_root_for(output)?, output, id)?;
+                JobPublication::mark_publication_installed(self.0, id, prepared)?;
+                let object = result
+                    .as_object_mut()
+                    .ok_or("job result must be a JSON object")?;
+                object.insert(
+                    "outputDataset".into(),
+                    Value::String(output.dataset_name.clone()),
+                );
+                object.insert(
+                    "outputRootId".into(),
+                    Value::String(output.configured_root_id.clone()),
+                );
+                if let Err(error) = write_json_atomic(&result_path, &result) {
+                    self.rollback_installed_publication(id, output)?;
+                    return Err(error);
+                }
+            }
+            let mut next = summary.clone();
+            if awaiting_publication {
+                next.state = JobStateMachine::apply(next.state, JobEvent::PublicationStarted)
+                    .map_err(str::to_owned)?;
+            } else {
+                next.state = JobStateMachine::apply(next.state, JobEvent::Succeeded)
+                    .map_err(str::to_owned)?;
+            }
+            next.finished_at_ms = (!awaiting_publication).then(now_ms);
+            next.progress = JobProgress {
+                phase: if awaiting_publication {
+                    "publishing"
+                } else {
+                    "complete"
+                }
+                .into(),
+                completed: if awaiting_publication { 0 } else { 1 },
+                total: 1,
+                message: if awaiting_publication {
+                    "Output is ready; publishing it to the dataset catalog".into()
+                } else {
+                    message.clone()
+                },
+            };
+            let phase = if awaiting_publication {
                 "publishing"
             } else {
                 "complete"
-            }
-            .into(),
-            completed: if awaiting_publication { 0 } else { 1 },
-            total: 1,
-            message: if awaiting_publication {
-                "Output is ready; publishing it to the dataset catalog".into()
+            };
+            let transition_message = if awaiting_publication {
+                "Output is ready; publishing it to the dataset catalog"
             } else {
-                message.clone()
-            },
-        };
-        let phase = if awaiting_publication {
-            "publishing"
-        } else {
-            "complete"
-        };
-        let transition_message = if awaiting_publication {
-            "Output is ready; publishing it to the dataset catalog"
-        } else {
-            &message
-        };
-        if let Err(error) = commit_projection_transition(
-            &self.root(),
-            &next,
-            Some(phase),
-            Some(transition_message),
-            None,
-        ) {
-            if let Some(output) = &resolved.separate_output {
-                self.rollback_installed_publication(id, output)?;
+                &message
+            };
+            if let Err(error) = commit_projection_transition(
+                self.0.root(),
+                &next,
+                Some(phase),
+                Some(transition_message),
+                None,
+            ) {
+                if let Some(output) = &resolved.separate_output {
+                    self.rollback_installed_publication(id, output)?;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        job.summary = next;
-        drop(jobs);
+            *summary = next;
+            Ok(())
+        })?;
         let publication = if awaiting_publication {
-            let installed = read_json(&self.root().join(id).join("publication.json"))?;
-            Some(self.mark_publication_ready(id, installed)?)
+            let installed = read_json(&self.0.root().join(id).join("publication.json"))?;
+            Some(JobPublication::mark_publication_ready(
+                self.0, id, installed,
+            )?)
         } else {
             None
         };
         if let Some(publication) = publication {
-            self.notify_publication(publication);
+            JobPublication::notify_publication(self.0, publication);
         }
-        self.notify();
+        self.0.notify();
         Ok(())
     }
 
@@ -528,7 +525,7 @@ impl<'a> JobOutputPublication<'a> {
         id: &str,
         output: &ResolvedSeparateOutput,
     ) -> Result<(), String> {
-        let intent = self.root().join(id).join("publication.json");
+        let intent = self.0.root().join(id).join("publication.json");
         let publication: DatasetPublication = read_json(&intent)?;
         if publication.phase != DatasetPublicationPhase::Installed {
             return Err("only an installed publication can be rolled back".into());
@@ -538,6 +535,21 @@ impl<'a> JobOutputPublication<'a> {
             remove_file_durable(&intent)
                 .map_err(|error| format!("retire rolled-back publication intent: {error}"))?;
         }
+        Ok(())
+    }
+}
+
+fn ensure_publishable(cancel: &AtomicBool, summary: &JobSummary) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire)
+        || matches!(
+            summary.state,
+            JobLifecycleState::Cancelling
+                | JobLifecycleState::Cleaning
+                | JobLifecycleState::CleanupFailed
+        )
+    {
+        Err("cancelled".into())
+    } else {
         Ok(())
     }
 }

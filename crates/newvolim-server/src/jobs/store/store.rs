@@ -93,7 +93,7 @@ use recovery_port::RecoveryPort;
 
 mod publication_coordinator;
 use super::publication::{JobPublication, PublicationPort};
-use publication_coordinator::JobOutputPublication;
+use publication_coordinator::{JobOutputPublication, OutputPublicationPort};
 
 mod execution;
 use execution::JobExecution;
@@ -170,6 +170,51 @@ impl PublicationPort for JobStore {
 
     fn publication_sender(&self) -> &broadcast::Sender<DatasetPublication> {
         &self.publications
+    }
+}
+
+impl OutputPublicationPort for JobStore {
+    fn configured_output_root(&self, id: &str) -> Option<&JobOutputRoot> {
+        self.output_roots.get(id)
+    }
+
+    fn output_reservations(&self) -> Arc<Mutex<HashMap<PathBuf, String>>> {
+        self.output_reservations.clone()
+    }
+
+    fn output_reservation_root(&self) -> &Path {
+        self.output_reservation_root.as_ref()
+    }
+
+    fn active_job_ids(&self) -> Result<HashSet<String>, String> {
+        Ok(self
+            .repository
+            .lock()?
+            .iter()
+            .filter(|(_, job)| !job.summary.state.terminal())
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    fn notify_dataset_changed(&self, manifest: &JobManifest, root: &Path) -> Result<(), String> {
+        for hook in self.dataset_change_hooks.get().cloned().unwrap_or_default() {
+            hook(&manifest.input_dataset, root)?;
+        }
+        Ok(())
+    }
+
+    fn with_publication_job<R>(
+        &self,
+        id: &str,
+        action: impl FnOnce(
+            &JobManifest,
+            &std::sync::atomic::AtomicBool,
+            &mut JobSummary,
+        ) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut jobs = self.repository.lock()?;
+        let job = jobs.get_mut(id).ok_or("job disappeared")?;
+        action(&job.manifest, &job.cancel, &mut job.summary)
     }
 }
 
@@ -1486,6 +1531,7 @@ impl JobStore {
         JobPublication::acknowledge_publication(self, id)
     }
 
+    #[cfg(test)]
     pub(super) fn persist_publication_intent(
         &self,
         id: &str,
@@ -1494,6 +1540,7 @@ impl JobStore {
         JobPublication::persist_publication_intent(self, id, output)
     }
 
+    #[cfg(test)]
     pub(super) fn mark_publication_installed(
         &self,
         id: &str,
@@ -1502,6 +1549,7 @@ impl JobStore {
         JobPublication::mark_publication_installed(self, id, publication)
     }
 
+    #[cfg(test)]
     pub(super) fn mark_publication_ready(
         &self,
         id: &str,
@@ -1510,6 +1558,7 @@ impl JobStore {
         JobPublication::mark_publication_ready(self, id, publication)
     }
 
+    #[cfg(test)]
     pub(super) fn notify_publication(&self, publication: DatasetPublication) {
         JobPublication::notify_publication(self, publication)
     }
@@ -1551,6 +1600,7 @@ impl JobStore {
         JobOutputPublication::new(self).release_output_reservation(id)
     }
 
+    #[cfg(test)]
     pub fn reap_stale_output_reservations(&self) -> Result<usize, String> {
         JobOutputPublication::new(self).reap_stale_output_reservations()
     }

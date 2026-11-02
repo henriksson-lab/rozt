@@ -840,4 +840,12 @@ if rg -n '\bJobStore\b|impl[[:space:]]+Deref|use[[:space:]].*store::store::JobSt
     status=1
 fi
 
+# Output installation and reservation maintenance use their explicit capability port. A concrete
+# JobStore wrapper here recreates the largest remaining jobs-store mutual dependency.
+if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
+    crates/newvolim-server/src/jobs/store/store/publication_coordinator.rs >/dev/null; then
+    echo 'output publication coordinator must depend on OutputPublicationPort' >&2
+    status=1
+fi
+
 exit "$status"
