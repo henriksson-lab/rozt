@@ -1,6 +1,6 @@
 use crate::RayCamera;
 
-use super::dot;
+use super::math::{dot, normalize};
 
 /// One projected marker centre.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,4 +71,22 @@ impl ProjectionCamera {
     pub fn pixels_per_unit(&self, forward_distance: f32, height: u32) -> f32 {
         0.5 * height as f32 / (forward_distance * self.focal_scale)
     }
+}
+
+pub(super) fn camera_ray(
+    camera: &ProjectionCamera,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> [f32; 3] {
+    let horizontal = (2.0 * (x as f32 + 0.5) / width as f32) - 1.0;
+    let vertical = 1.0 - (2.0 * (y as f32 + 0.5) / height as f32);
+    let aspect = width as f32 / height as f32;
+    normalize(std::array::from_fn(|axis| {
+        camera.forward[axis]
+            + camera.right[axis] * horizontal * aspect * camera.focal_scale
+            + camera.up[axis] * vertical * camera.focal_scale
+    }))
+    .unwrap_or(camera.forward)
 }

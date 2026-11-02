@@ -1,4 +1,5 @@
-use super::{mask::occupied_bounds, MarkerLayerStats, MarkerPoint, MarkerSegment, MaskVolume};
+use super::marker_model::{MarkerLayerStats, MarkerPoint, MarkerSegment};
+use super::mask_model::{occupied_bounds, MaskVolume};
 
 /// Version 1 has no segment count and no segments; it is still decoded.
 pub(super) const MARKER_MAGIC_V1: &[u8; 8] = b"RZMARK01";
