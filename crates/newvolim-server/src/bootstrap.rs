@@ -69,7 +69,7 @@ use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::scan::mark_catalog_scan_failed;
 use crate::clock::unix_now_ms;
 use crate::http::contract::ContractRouterExt;
-use crate::render::context::SCIENTIFIC_SESSION_STORE;
+use crate::scientific_session_registry;
 use axum::middleware;
 use clap::Parser;
 use newvolim_protocol::{
@@ -488,9 +488,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .map(|root| root.join("physical-objects")),
         );
-    SCIENTIFIC_SESSION_STORE
-        .set(sessions.clone())
-        .map_err(|_| "scientific session store was initialized twice")?;
+    scientific_session_registry::install(sessions.clone())?;
     if !sessions.prewarm_portable_renderer() {
         eprintln!("portable WGPU renderer unavailable; CPU fallback remains enabled");
     }

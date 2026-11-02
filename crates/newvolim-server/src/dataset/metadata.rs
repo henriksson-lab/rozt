@@ -3,16 +3,12 @@ use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
 use crate::{
     endpoints, portable_pyramid_shapes_xyz, scoped_blocking, AppState, AxumPath, BTreeMap,
     BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, CanonicalApiError,
-    DatasetCatalogMetadata, DatasetImageDescriptor, DatasetListEntry, HashSet,
-    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchResult,
-    ImageMetadataPatchStatus, Json, LayerChannelSummary, Mutex, Ordering, Path, PathBuf, State,
-    StatusCode,
+    DatasetCatalogMetadata, DatasetImageDescriptor, HashSet, ImageMetadataPatchOperation,
+    ImageMetadataPatchResult, ImageMetadataPatchStatus, Json, LayerChannelSummary, Mutex, Ordering,
+    Path, PathBuf, State, StatusCode,
 };
 
-use super::metadata_values::{
-    blockflow_metadata_document, metadata_property_kind, metadata_property_value,
-    protocol_metadata_property,
-};
+use super::metadata_values::{blockflow_metadata_document, protocol_metadata_property};
 
 /// Every image layer's channels of a dataset's portable session, as the desktop's
 /// `layer_channels` command reports them.
@@ -224,40 +220,6 @@ fn refresh_catalog_entry(
     metadata: DatasetCatalogMetadata,
 ) -> Result<u64, CanonicalApiError> {
     commit_catalog_metadata_updates(state, [(dataset.to_owned(), metadata)])
-}
-
-pub(crate) fn metadata_key_summaries(entries: &[DatasetListEntry]) -> Vec<ImageMetadataKeySummary> {
-    let mut summaries = BTreeMap::<String, (String, usize, HashSet<String>, bool)>::new();
-    for metadata in entries.iter().filter_map(|entry| entry.metadata.as_ref()) {
-        for (key, property) in &metadata.properties {
-            let kind = metadata_property_kind(property).to_owned();
-            let value = metadata_property_value(property);
-            let summary = summaries
-                .entry(key.clone())
-                .or_insert_with(|| (kind.clone(), 0, HashSet::new(), false));
-            summary.1 += 1;
-            summary.3 |= summary.0 != kind;
-            if summary.2.len() < 128 {
-                summary.2.insert(value);
-            }
-        }
-    }
-    summaries
-        .into_iter()
-        .map(
-            |(key, (property_type, present, values, inconsistent_type))| {
-                let mut values = values.into_iter().collect::<Vec<_>>();
-                values.sort();
-                ImageMetadataKeySummary {
-                    key,
-                    property_type,
-                    present,
-                    values,
-                    inconsistent_type,
-                }
-            },
-        )
-        .collect()
 }
 
 pub(crate) async fn dataset_image_metadata(

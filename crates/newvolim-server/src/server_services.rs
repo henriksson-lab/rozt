@@ -2,9 +2,10 @@
 use super::{
     annotation_store, dataset_identity, delete, get, movie_job, patch, post, put, AuthStore, Body,
     FeatureStore, Handler, HashMap, LocalSession, Path, PreparedScientificScene, Request, Response,
-    Router, SessionStore, State, StatusCode,
+    Router, State, StatusCode,
 };
-use crate::render::context::{REQUEST_VIEW_SCOPE, SCIENTIFIC_SESSION_STORE};
+use crate::render::context::{current_view_scope, REQUEST_VIEW_SCOPE};
+use crate::scientific_session_registry;
 use axum::{middleware, response::IntoResponse};
 
 /// The only method/path registration primitive. It is intentionally not a `Router` extension:
@@ -28,30 +29,22 @@ where
     router.route(R::PATH, method)
 }
 
-pub(super) fn current_view_scope() -> Option<newvolim_protocol::ViewSessionId> {
-    REQUEST_VIEW_SCOPE.try_with(Clone::clone).ok().flatten()
-}
-
 pub(super) fn published_scientific_session(
     dataset: &str,
     root: &Path,
 ) -> Result<LocalSession, String> {
-    SCIENTIFIC_SESSION_STORE
-        .get_or_init(SessionStore::default)
-        .session_for(dataset, root)
+    scientific_session_registry::get_or_default().session_for(dataset, root)
 }
 
 pub(crate) fn published_scientific_revision(dataset: &str, root: &Path) -> Result<String, String> {
-    SCIENTIFIC_SESSION_STORE
-        .get_or_init(SessionStore::default)
-        .revision_for(dataset, root)
+    scientific_session_registry::get_or_default().revision_for(dataset, root)
 }
 
 pub(crate) fn published_scientific_source_identity(
     dataset: &str,
     root: &Path,
 ) -> Result<(String, newvolim_protocol::PinnedDatasetVersion, String), String> {
-    let store = SCIENTIFIC_SESSION_STORE.get_or_init(SessionStore::default);
+    let store = scientific_session_registry::get_or_default();
     let stable = dataset_identity::stable_dataset_id(root)?;
     let (publication, revision) = store.source_authority(dataset, root)?;
     Ok((stable.as_str().to_owned(), publication, revision))

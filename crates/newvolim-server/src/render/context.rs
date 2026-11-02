@@ -5,11 +5,12 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use crate::session_store::SessionStore;
-
 pub(crate) static MOVIE_THUMBNAIL_RENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-pub(crate) static SCIENTIFIC_SESSION_STORE: OnceLock<SessionStore> = OnceLock::new();
 
 tokio::task_local! {
     pub(crate) static REQUEST_VIEW_SCOPE: Option<newvolim_protocol::ViewSessionId>;
+}
+
+pub(crate) fn current_view_scope() -> Option<newvolim_protocol::ViewSessionId> {
+    REQUEST_VIEW_SCOPE.try_with(Clone::clone).ok().flatten()
 }

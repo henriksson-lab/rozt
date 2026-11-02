@@ -1,10 +1,11 @@
 use super::{
-    current_view_scope, dataset_identity, physical_object_store, scene_settings,
-    validated_image_placement, zarr_metadata_revision, Arc, ChannelStateInput,
-    ChannelStateInputExt, DatasetPixels, DatasetVersion, DatasetVersionStore, HashMap,
-    ImageInstanceDisplayStateRequest, LayerChannelSummary, LocalSession, Mutex, Path, PathBuf,
-    PortableRendererContext, SceneSettings, VecDeque,
+    dataset_identity, physical_object_store, scene_settings, validated_image_placement,
+    zarr_metadata_revision, Arc, ChannelStateInput, ChannelStateInputExt, DatasetPixels,
+    DatasetVersion, DatasetVersionStore, HashMap, ImageInstanceDisplayStateRequest,
+    LayerChannelSummary, LocalSession, Mutex, Path, PathBuf, PortableRendererContext,
+    SceneSettings, VecDeque,
 };
+use crate::render::context::current_view_scope;
 
 /// Portable-renderer sessions keyed by configured dataset name.
 pub(super) struct SessionStore {

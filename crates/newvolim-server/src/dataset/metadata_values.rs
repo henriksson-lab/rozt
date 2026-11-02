@@ -69,31 +69,6 @@ pub(crate) fn blockflow_metadata_document(
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn metadata_property_kind(
-    property: &newvolim_protocol::ImageMetadataProperty,
-) -> &'static str {
-    use newvolim_protocol::ImageMetadataProperty::*;
-    match property {
-        Categorical { .. } => "categorical",
-        String { .. } => "string",
-        Boolean { .. } => "boolean",
-        Integer { .. } => "integer",
-        Float { .. } => "float",
-    }
-}
-
-pub(crate) fn metadata_property_value(
-    property: &newvolim_protocol::ImageMetadataProperty,
-) -> String {
-    use newvolim_protocol::ImageMetadataProperty::*;
-    match property {
-        Categorical { value, .. } | String { value, .. } => value.clone(),
-        Boolean { value, .. } => value.to_string(),
-        Integer { value, .. } => value.to_string(),
-        Float { value, .. } => value.to_string(),
-    }
-}
-
 pub(crate) fn physical_length_scale(unit: &str) -> Option<f64> {
     match unit.trim().to_ascii_lowercase().as_str() {
         "meter" | "metre" | "m" => Some(1.),

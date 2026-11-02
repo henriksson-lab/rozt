@@ -35,6 +35,7 @@ mod physical_object_store;
 mod pyramid_job;
 mod sam_mask_store;
 mod sam_worker;
+mod scientific_session_registry;
 
 mod tracking;
 mod upload_store;
@@ -72,8 +73,8 @@ use axum::{
 };
 
 mod server_services;
+use render::context::current_view_scope;
 use server_services::bounded_storage;
-use server_services::current_view_scope;
 use server_services::isolate_view_recipe;
 pub(crate) use server_services::prepare_frozen_scientific_scene;
 pub(crate) use server_services::published_scientific_revision;
@@ -115,9 +116,9 @@ use newvolim_protocol::{
     FrameProgress, FrameRenderer, FrameRequest, FrameSocketControlReply,
     FrameSocketRequest as SocketRequest, FrameTimings, ImageInstanceAddRequest,
     ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceTransformEdit,
-    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchResult,
-    ImageMetadataPatchStatus, LabelTileQuery, LayerVisibility, LoginRequest, ModelAliasRequest,
-    ModelArchiveRequest, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
+    ImageMetadataPatchOperation, ImageMetadataPatchResult, ImageMetadataPatchStatus,
+    LabelTileQuery, LayerVisibility, LoginRequest, ModelAliasRequest, ModelArchiveRequest,
+    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
     ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane, PlateDetail,
     PlateListEntry, RenderView, SamAcceptMode, SamAcceptRequest, SamAcceptResponse,
     SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape,
@@ -211,9 +212,8 @@ use dataset::image_group::{
     set_dataset_layer_visibility, validated_image_placement,
 };
 use dataset::metadata::{
-    dataset_channels, dataset_image_descriptor, dataset_image_metadata, metadata_key_summaries,
-    patch_dataset_metadata, protocol_metadata_document, replace_dataset_image_metadata,
-    resolved_image_group,
+    dataset_channels, dataset_image_descriptor, dataset_image_metadata, patch_dataset_metadata,
+    protocol_metadata_document, replace_dataset_image_metadata, resolved_image_group,
 };
 #[cfg(test)]
 use dataset::scene::parse_focus_query;
