@@ -21,6 +21,7 @@ mod layer_loader;
 mod lifecycle;
 mod measurements;
 pub(in crate::app) mod metadata_controller;
+mod movie_playback_controller;
 mod movies;
 mod object_interaction_controller;
 mod object_query_controller;
@@ -50,6 +51,13 @@ pub(in crate::app) mod surface_controller;
 mod tracking;
 #[cfg(feature = "ui-pane-tracking")]
 pub(in crate::app) mod tracking_panel_controller;
+#[cfg(any(
+    feature = "ui-ribbon-tracking",
+    feature = "ui-pane-gating",
+    feature = "ui-pane-tracking",
+    feature = "ui-overlay-tracking"
+))]
+mod tracking_request_controller;
 #[cfg(feature = "ui-ribbon-vessel")]
 mod vessel_tracing;
 
@@ -147,6 +155,14 @@ pub(in crate::app) struct Session {
     segment_maps: segment_map_controller::SegmentMapController,
     instance_overlay_render: instance_overlays::InstanceOverlayRenderController,
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
+    movie_playback: movie_playback_controller::MoviePlaybackController,
+    #[cfg(any(
+        feature = "ui-ribbon-tracking",
+        feature = "ui-pane-gating",
+        feature = "ui-pane-tracking",
+        feature = "ui-overlay-tracking"
+    ))]
+    tracking_requests: tracking_request_controller::TrackingRequestController,
     pub(in crate::app) shell: shell_controller::SessionShellController,
     pub(in crate::app) job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image

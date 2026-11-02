@@ -986,53 +986,12 @@ impl Session {
     }
 
     pub(in crate::app) fn preview_movie(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let presentation = self.resources.presentation();
-        let Some(project) = self.resources.presentation().movie().get_untracked() else {
-            return;
-        };
-        let generation = presentation.preview_generation().wrapping_add(1);
-        presentation.apply(
-            crate::app::services::presentation_store::PresentationCommand::PreviewInvalidated,
-        );
-        presentation.apply(
-            crate::app::services::presentation_store::PresentationCommand::MoviePlaybackChanged(
-                true,
-            ),
-        );
-        let start = js_sys::Date::now();
-        spawn_local(async move {
-            loop {
-                if presentation.preview_generation() != generation
-                    || !self.workspace_requests.accepts(&identity)
-                {
-                    break;
-                }
-                let seconds = (js_sys::Date::now() - start) / 1000.0;
-                if seconds >= project.duration_seconds {
-                    self.seek_movie(project.duration_seconds);
-                    break;
-                }
-                self.seek_movie(seconds);
-                gloo_timers::future::TimeoutFuture::new(33).await;
-            }
-            if presentation.preview_generation() == generation {
-                presentation.apply(crate::app::services::presentation_store::PresentationCommand::MoviePlaybackChanged(false));
-            }
-        });
+        self.movie_playback
+            .preview(Callback::new(move |seconds| self.seek_movie(seconds)));
     }
 
     pub(in crate::app) fn stop_movie_preview(self) {
-        self.resources.presentation().apply(
-            crate::app::services::presentation_store::PresentationCommand::PreviewInvalidated,
-        );
-        self.resources.presentation().apply(
-            crate::app::services::presentation_store::PresentationCommand::MoviePlaybackChanged(
-                false,
-            ),
-        );
+        self.movie_playback.stop();
     }
 
     pub(in crate::app) fn delete_movie(self, id: String) {

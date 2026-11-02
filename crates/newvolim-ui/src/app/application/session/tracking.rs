@@ -9,16 +9,14 @@ use super::Session;
 use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{get_route, patch_route};
 use crate::label_presentation::Label3dMode;
-use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
-use crate::transport::core::RouteTarget;
 use crate::transport::tracking::{self, PaneTrails};
 use newvolim_protocol::{
-    BandResponse, DetectionPoint, GateClause, LabelInspection, ObjectColumn, ObjectOverlayRequest,
-    OrthogonalPlane as Plane, PerPlane, RangeGate, ReviewOperation, TrackSeries, TrackStat,
-    TrackingSummary, TrailOverlay,
+    DetectionPoint, GateClause, LabelInspection, ObjectColumn, ObjectOverlayRequest,
+    OrthogonalPlane as Plane, PerPlane, RangeGate, ReviewOperation, TrackStat, TrackingSummary,
+    TrailOverlay,
 };
 
 use crate::tracking_state::{
@@ -508,212 +506,12 @@ impl Session {
     /// Trails of every tracking result for `plane`'s viewport `bounds` (XYZ voxel
     /// ranges, the cut axis a slab around the slice) at the current timepoint.
     pub(in crate::app) fn load_trails(self, plane: Plane, bounds: [f64; 6]) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let features = self.resources.features();
-        let settings = features.trail_settings().get_untracked();
-        let generation = features.trail_generation().get(plane).wrapping_add(1);
-        let sets = features.tracking().get_untracked();
-        features.dispatch_domain(FeatureDomainCommand::BeginTrailPlane {
-            plane,
-            generation,
-            clear: !settings.enabled || sets.is_empty(),
-        });
-        if !settings.enabled || sets.is_empty() {
-            return;
-        }
-        let origin = identity.origin.clone();
-        let dataset = identity.route_name.clone();
-        let t = self.resources.workspace().timepoint.get_untracked();
-        let selection = self.resources.features().selected_track().get_untracked();
-        let only = settings.selected_only.then(|| self.scoped_tracks());
-        let targets = sets
-            .iter()
-            .filter(|set| {
-                only.is_none()
-                    || selection
-                        .as_ref()
-                        .is_some_and(|s| s.objects == set.detections)
-            })
-            .map(|set| {
-                let (back, forward) = settings.window();
-                tracking::tracking_trails_target(
-                    &origin,
-                    &dataset,
-                    &set.detections,
-                    t,
-                    back,
-                    forward,
-                    bounds,
-                    settings.drift && set.has_drift,
-                    only.as_deref(),
-                    settings.any_time(),
-                    settings.max_tracks(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let targets = match targets {
-            Ok(targets) => targets,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            let mut trails = PaneTrails::default();
-            for target in targets {
-                match get_route(&target).await {
-                    Ok(response) => {
-                        trails.segments.extend(response.segments);
-                        trails.events.extend(response.events);
-                    }
-                    Err(message) => {
-                        self.fail(format!("trails: {message}"));
-                        return;
-                    }
-                }
-            }
-            if self.workspace_requests.accepts(&identity)
-                && *features.trail_generation().get(plane) == generation
-            {
-                features.dispatch_domain(FeatureDomainCommand::LoadTrailPlane {
-                    plane,
-                    generation,
-                    trails,
-                });
-            }
-        });
+        self.tracking_requests.load_trails(plane, bounds);
     }
 
     /// The time series the panel shows, for its mode and column.
     pub(in crate::app) fn load_series(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let features = self.resources.features();
-        let state = features.series().get_untracked();
-        let dataset = identity.route_name.clone();
-        let origin = identity.origin.clone();
-        let objects = self
-            .resources
-            .features()
-            .selected_track()
-            .get_untracked()
-            .map(|s| s.objects)
-            .or_else(|| {
-                self.resources
-                    .features()
-                    .tracking()
-                    .get_untracked()
-                    .first()
-                    .map(|set| set.detections.clone())
-            });
-        let Some(objects) = objects else {
-            return;
-        };
-        let Some(column) = state
-            .column
-            .clone()
-            .or_else(|| default_series_column(self, &objects))
-        else {
-            return;
-        };
-        enum SeriesRequest {
-            Tracks(RouteTarget<newvolim_api_contracts::endpoints::TrackingSeries>),
-            Band(RouteTarget<newvolim_api_contracts::endpoints::TrackingBand>),
-        }
-        let request = match state.mode {
-            SeriesMode::Track | SeriesMode::Lineage => {
-                let tracks = if state.mode == SeriesMode::Track {
-                    self.resources
-                        .features()
-                        .selected_track()
-                        .get_untracked()
-                        .map(|s| vec![s.track_id])
-                        .unwrap_or_default()
-                } else {
-                    let previous = self.resources.features().selected_track().get_untracked();
-                    let tracks = self
-                        .resources
-                        .features()
-                        .track_lineage()
-                        .get_untracked()
-                        .filter(|l| previous.as_ref().is_some_and(|s| s.track_id == l.root))
-                        .map(|l| l.tracks.iter().map(|t| t.track_id).collect())
-                        .unwrap_or_default();
-                    tracks
-                };
-                if tracks.is_empty() {
-                    self.resources
-                        .features()
-                        .dispatch_domain(FeatureDomainCommand::SeriesCleared);
-                    return;
-                }
-                match tracking::tracking_series_target(
-                    &origin, &dataset, &objects, &tracks, &column,
-                ) {
-                    Ok(target) => SeriesRequest::Tracks(target),
-                    Err(message) => return self.fail(message.to_string()),
-                }
-            }
-            SeriesMode::Population => {
-                let Some(bounds) = *self
-                    .resources
-                    .measurements()
-                    .last_plane_object_bounds()
-                    .get(Plane::Xy)
-                else {
-                    return;
-                };
-                let gate = self
-                    .resources
-                    .measurements()
-                    .object_layers()
-                    .get_untracked()
-                    .into_iter()
-                    .find(|layer| {
-                        layer.summary.name == objects
-                            && layer.display_mode == ObjectDisplayMode::Gated
-                    })
-                    .and(self.resources.measurements().gate_editor().get_untracked())
-                    .filter(|editor| editor.object_name == objects)
-                    .map(|editor| editor.gate);
-                match tracking::tracking_band_target(
-                    &origin,
-                    &dataset,
-                    &objects,
-                    &column,
-                    self.resources.workspace().timepoint.get_untracked(),
-                    bounds,
-                    gate.as_ref(),
-                ) {
-                    Ok(target) => SeriesRequest::Band(target),
-                    Err(message) => return self.fail(message.to_string()),
-                }
-            }
-        };
-        self.resources
-            .features()
-            .dispatch_domain(FeatureDomainCommand::BeginSeries {
-                mode: state.mode,
-                column: column.clone(),
-            });
-        let mode = state.mode;
-        spawn_local(async move {
-            let result = match request {
-                SeriesRequest::Band(target) => get_route(&target)
-                    .await
-                    .map(|band: BandResponse| (band.lines.clone(), Some(band))),
-                SeriesRequest::Tracks(target) => get_route(&target)
-                    .await
-                    .map(|lines: Vec<TrackSeries>| (lines, None)),
-            };
-            if !self.workspace_requests.accepts(&identity) {
-                return;
-            }
-            features.dispatch_domain(FeatureDomainCommand::CompleteSeries {
-                mode,
-                result: result.map_err(|message| message.to_string()),
-            });
-        });
+        self.tracking_requests.load_series();
     }
 
     /// Include or exclude every detection of the track the detection `id` belongs to.
@@ -801,32 +599,6 @@ impl Session {
         );
         self.gates.request_plot();
     }
-}
-
-fn default_series_column(session: Session, objects: &str) -> Option<String> {
-    let layer = session
-        .resources
-        .measurements()
-        .object_layers()
-        .get_untracked()
-        .into_iter()
-        .find(|layer| layer.summary.name == objects)?;
-    let numeric: Vec<String> = layer
-        .summary
-        .columns
-        .iter()
-        .filter(|c| c.numeric)
-        .map(|c| c.name.clone())
-        .collect();
-    ["measure_mean", "mean", "intensity_mean"]
-        .iter()
-        .find(|wanted| numeric.iter().any(|c| c == *wanted))
-        .map(|c| (*c).to_owned())
-        .or_else(|| {
-            numeric
-                .into_iter()
-                .find(|c| !c.ends_with("_id") && c != "t_index")
-        })
 }
 
 impl Session {

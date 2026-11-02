@@ -239,9 +239,28 @@ impl Session {
         let annotations = super::annotation_controller::AnnotationController::new(resources);
         let instance_overlay_render =
             super::instance_overlays::InstanceOverlayRenderController::new();
-        let proofread = super::proofread_controller::ProofreadController::new(resources);
-        let plate = PlateDomainStore::new();
         let shell = super::shell_controller::SessionShellController::new();
+        let proofread = super::proofread_controller::ProofreadController::new(
+            resources,
+            workspace_requests,
+            shell,
+        );
+        let movie_playback = super::movie_playback_controller::MoviePlaybackController::new(
+            resources,
+            workspace_requests,
+        );
+        #[cfg(any(
+            feature = "ui-ribbon-tracking",
+            feature = "ui-pane-gating",
+            feature = "ui-pane-tracking",
+            feature = "ui-overlay-tracking"
+        ))]
+        let tracking_requests = super::tracking_request_controller::TrackingRequestController::new(
+            resources,
+            workspace_requests,
+            shell,
+        );
+        let plate = PlateDomainStore::new();
         let feature_manifest = super::feature_manifest_controller::FeatureManifestController::new(
             resources,
             workspace_requests,
@@ -327,6 +346,14 @@ impl Session {
             segment_maps,
             instance_overlay_render,
             proofread,
+            movie_playback,
+            #[cfg(any(
+                feature = "ui-ribbon-tracking",
+                feature = "ui-pane-gating",
+                feature = "ui-pane-tracking",
+                feature = "ui-overlay-tracking"
+            ))]
+            tracking_requests,
             shell,
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),

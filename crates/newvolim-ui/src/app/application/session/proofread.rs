@@ -91,23 +91,6 @@ impl Session {
         if !has_map {
             return;
         }
-        let Some(context) = self.workspace_requests.context() else {
-            return;
-        };
-        let target = match crate::transport::core::route_target::<
-            newvolim_api_contracts::endpoints::SegmentInfoRoute,
-        >(
-            context.origin(),
-            &newvolim_api_contracts::endpoints::DatasetLabelSegmentPath {
-                dataset: context.dataset().to_owned(),
-                label: name.clone(),
-                segment: id,
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.proofread.message(message),
-        };
         let Some(layer_id) = self
             .resources
             .features()
@@ -119,46 +102,7 @@ impl Session {
         else {
             return;
         };
-        let content_revision = self
-            .resources
-            .features()
-            .label_content_revision()
-            .get_untracked();
-        spawn_local(async move {
-            match get_route(&target).await {
-                Ok(info)
-                    if context.accepts()
-                        && self
-                            .resources
-                            .features()
-                            .label_content_revision()
-                            .get_untracked()
-                            == content_revision
-                        && self
-                            .resources
-                            .features()
-                            .label_layers()
-                            .get_untracked()
-                            .iter()
-                            .any(|layer| layer.id() == &layer_id) =>
-                {
-                    self.resources
-                        .measurements()
-                        .apply(crate::app::services::measurement_store::MeasurementCommand::Proofread(
-                            crate::app::services::measurement_store::ProofreadTransition::FragmentCountResolved {
-                                layer: layer_id,
-                                id: info.segment,
-                                count: info.fragment_count,
-                            },
-                        ))
-                }
-                Ok(_) => {}
-                Err(message) if context.accepts() => self
-                    .proofread
-                    .message(format!("Fragment count unavailable: {message}")),
-                Err(_) => {}
-            }
-        });
+        self.proofread.resolve_fragment_count(layer_id, id);
     }
 
     /// Reflect the latest member of a multi-selection in the Mask ribbon without replacing the
