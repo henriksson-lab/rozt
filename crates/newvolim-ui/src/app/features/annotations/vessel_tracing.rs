@@ -29,11 +29,11 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
     let parameters = RwSignal::new(false);
     let editing = RwSignal::new(false);
     Effect::new(move |_| {
-        let _ = s.annotation_store().instance.get();
-        let _ = s.workspace_store().layers.get();
-        let v = s.feature_store().vessel_trace().get_untracked();
+        let _ = s.resources.annotations().instance.get();
+        let _ = s.resources.workspace().layers.get();
+        let v = s.resources.features().vessel_trace().get_untracked();
         if !v.dataset.is_empty()
-            && (s.annotation_store().instance.get_untracked() != v.instance
+            && (s.resources.annotations().instance.get_untracked() != v.instance
                 || s.annotation_image()
                     .is_none_or(|i| i.dataset_id != v.dataset || i.source_revision != v.revision))
         {
@@ -45,27 +45,27 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
         <crate::app::ribbon::RibbonGroup label="Source">
           <select aria-label="Tracing source image" title="Image used for endpoint capture and tracing"
             on:change=move|e|{if s.activate_annotation_editor(false){s.switch_annotation_image(event_target_value(&e));}}>
-            {move||s.workspace_store().layers.get().into_iter().map(|l|{let id=l.instance_id.clone();view!{<option value=l.instance_id prop:selected=move||s.editor_target(false).instance==id>{l.dataset_id}</option>}}).collect_view()}
+            {move||s.resources.workspace().layers.get().into_iter().map(|l|{let id=l.instance_id.clone();view!{<option value=l.instance_id prop:selected=move||s.editor_target(false).instance==id>{l.dataset_id}</option>}}).collect_view()}
           </select>
         </crate::app::ribbon::RibbonGroup>
         <crate::app::ribbon::RibbonGroup label="Layer">
           <select aria-label="Tracing annotation layer" title="Ordinary annotation layer receiving the applied graph" on:change=move|e|s.select_annotation_layer(event_target_value(&e).parse::<u64>().ok())>
             <option value="">"Select layer…"</option>
-            {move||s.annotation_store().layers.get().into_iter().filter(|l|l.kind==AnnotationLayerKind::Annotation).map(|l|{let id=l.id;view!{<option value=id.to_string() prop:selected=move||s.annotation_store().layer.get()==Some(id)>{l.name}</option>}}).collect_view()}
+            {move||s.resources.annotations().layers.get().into_iter().filter(|l|l.kind==AnnotationLayerKind::Annotation).map(|l|{let id=l.id;view!{<option value=id.to_string() prop:selected=move||s.resources.annotations().layer.get()==Some(id)>{l.name}</option>}}).collect_view()}
           </select>
           <button class="tool-button" title="Create an ordinary graph annotation layer" disabled=move||s.readonly() on:click=move |_|s.create_annotation_layer(format!("vessel_tracing_{}",js_sys::Date::now() as u64))>"New…"</button>
         </crate::app::ribbon::RibbonGroup>
         <crate::app::ribbon::RibbonGroup label="Endpoints">
-          <button class="tool-button" title="Capture the crosshair as a source endpoint. Repeated captures add source alternatives." on:click=move |_|{if s.trace_bind(){s.feature_store().dispatch_domain(FeatureDomainCommand::AddVesselSource(s.trace_crosshair()));}}>"Source"</button>
-          <button class="tool-button" title="Capture the crosshair as a target. Additional targets request branches; alternatives are under Show parameters." on:click=move |_|{if s.trace_bind(){s.feature_store().dispatch_domain(FeatureDomainCommand::AddVesselTarget(s.trace_crosshair()));}}>"Target"</button>
-          <button class="tool-button" title="Require a branch to pass through the crosshair; the solver chooses which branch. Up to four points." on:click=move |_|{if s.trace_bind(){let p=s.trace_crosshair();if s.feature_store().vessel_trace().get_untracked().required.len()>=4{s.fail("At most four Through points per preview");return;}s.feature_store().dispatch_domain(FeatureDomainCommand::AddVesselRequired(p));}}>"Through"</button>
-          <button class="tool-button" title="Clear captured endpoints and preview" on:click=move |_| { s.feature_store().dispatch_domain(FeatureDomainCommand::ClearVessel); }>"Clear"</button>
+          <button class="tool-button" title="Capture the crosshair as a source endpoint. Repeated captures add source alternatives." on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselSource(s.trace_crosshair()));}}>"Source"</button>
+          <button class="tool-button" title="Capture the crosshair as a target. Additional targets request branches; alternatives are under Show parameters." on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselTarget(s.trace_crosshair()));}}>"Target"</button>
+          <button class="tool-button" title="Require a branch to pass through the crosshair; the solver chooses which branch. Up to four points." on:click=move |_|{if s.trace_bind(){let p=s.trace_crosshair();if s.resources.features().vessel_trace().get_untracked().required.len()>=4{s.fail("At most four Through points per preview");return;}s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselRequired(p));}}>"Through"</button>
+          <button class="tool-button" title="Clear captured endpoints and preview" on:click=move |_| { s.resources.features().dispatch_domain(FeatureDomainCommand::ClearVessel); }>"Clear"</button>
         </crate::app::ribbon::RibbonGroup>
         <crate::app::ribbon::RibbonGroup label="Trace">
-          <button class="tool-button" title="Run the image-guided trace and show an unapplied preview" disabled=move||s.feature_store().vessel_trace().get().busy on:click=move |_|s.trace_run(margin.get(),threshold.get(),dark.get(),low.get(),high.get(),channel.get(),floor.get(),wall.get(),wall_search.get(),tolerance.get(),branch_search.get())>"Preview"</button>
-          <button class="tool-button" title="Add the preview as a new graph annotation; existing graph edges are preserved" disabled=move||s.feature_store().vessel_trace().get().preview.is_none()||s.feature_store().vessel_trace().get().edit.as_ref().is_some_and(|e|e.2.is_empty())||s.readonly() on:click=move |_|s.trace_apply(false)>"Apply new"</button>
+          <button class="tool-button" title="Run the image-guided trace and show an unapplied preview" disabled=move||s.resources.features().vessel_trace().get().busy on:click=move |_|s.trace_run(margin.get(),threshold.get(),dark.get(),low.get(),high.get(),channel.get(),floor.get(),wall.get(),wall_search.get(),tolerance.get(),branch_search.get())>"Preview"</button>
+          <button class="tool-button" title="Add the preview as a new graph annotation; existing graph edges are preserved" disabled=move||s.resources.features().vessel_trace().get().preview.is_none()||s.resources.features().vessel_trace().get().edit.as_ref().is_some_and(|e|e.2.is_empty())||s.readonly() on:click=move |_|s.trace_apply(false)>"Apply new"</button>
           <span class="ribbon-note vessel-trace-status" role="status" title="Endpoint groups contain alternatives; one reachable endpoint is chosen from each target group. Endpoints and radii remain anatomically unverified.">
-            {move||{let v=s.feature_store().vessel_trace().get();if v.busy{"Tracing…".into()}else if v.preview.is_some(){"Preview ready".into()}else if v.edit.as_ref().is_some_and(|e|e.2.is_empty()){format!("Graph · {} through",v.required.len())}else{format!("{} source · {} target · {} through",v.sources.len(),v.targets.len(),v.required.len())}}}
+            {move||{let v=s.resources.features().vessel_trace().get();if v.busy{"Tracing…".into()}else if v.preview.is_some(){"Preview ready".into()}else if v.edit.as_ref().is_some_and(|e|e.2.is_empty()){format!("Graph · {} through",v.required.len())}else{format!("{} source · {} target · {} through",v.sources.len(),v.targets.len(),v.required.len())}}}
           </span>
         </crate::app::ribbon::RibbonGroup>
         <crate::app::ribbon::RibbonGroup label="Options">
@@ -88,18 +88,18 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
           <label class="ribbon-number" title="Allowed distance from each Through point, in minimum-pitch voxels; zero requires the exact coordinate">"Tolerance"<input type="number" min="0" max="32" step="0.25" prop:value=move||tolerance.get().to_string() on:input=move|e|{if let Ok(v)=event_target_value(&e).parse(){tolerance.set(v);s.trace_invalidate();}}/></label>
           <label class="ribbon-number" title="Existing branches within this physical radius of a Through point are candidates, in minimum-pitch voxels">"Branch search"<input type="number" min="0" max="128" prop:value=move||branch_search.get().to_string() on:input=move|e|{if let Ok(v)=event_target_value(&e).parse(){branch_search.set(v);s.trace_invalidate();}}/></label>
           <details class="vessel-trace-endpoint-details"><summary>"Endpoint details"</summary>
-            <button class="tool-button" title="Capture another possible endpoint in the last target group" on:click=move |_|{if s.trace_bind(){s.feature_store().dispatch_domain(FeatureDomainCommand::AddVesselTargetAlternative(s.trace_crosshair()));}}>"Add target alternative"</button>
-            <button class="tool-button" title="Remove the last required point without changing endpoints or graph selection" disabled=move||s.feature_store().vessel_trace().get().required.is_empty() on:click=move |_| { s.feature_store().dispatch_domain(FeatureDomainCommand::UndoVesselRequired); }>"Undo Through"</button>
-            <pre>{move||{let v=s.feature_store().vessel_trace().get();format!("Sources {:?}\nTargets {:?}\nThrough {:?}",v.sources,v.targets,v.required)}}</pre>
+            <button class="tool-button" title="Capture another possible endpoint in the last target group" on:click=move |_|{if s.trace_bind(){s.resources.features().dispatch_domain(FeatureDomainCommand::AddVesselTargetAlternative(s.trace_crosshair()));}}>"Add target alternative"</button>
+            <button class="tool-button" title="Remove the last required point without changing endpoints or graph selection" disabled=move||s.resources.features().vessel_trace().get().required.is_empty() on:click=move |_| { s.resources.features().dispatch_domain(FeatureDomainCommand::UndoVesselRequired); }>"Undo Through"</button>
+            <pre>{move||{let v=s.resources.features().vessel_trace().get();format!("Sources {:?}\nTargets {:?}\nThrough {:?}",v.sources,v.targets,v.required)}}</pre>
           </details>
         </div>
       </Show>
       <Show when=move||editing.get()>
         <div class="vessel-trace-panel vessel-trace-editing">
           <button class="tool-button" title="Refit the selected graph through captured points; automatically choose branches and preserve all endpoints and junctions" on:click=move |_|s.trace_load_edge(String::new())>"Use graph"</button>
-          <label class="ribbon-number">"Selected edge"<select aria-label="Selected graph edge" on:change=move|e|edge.set(event_target_value(&e))><option value="">"Choose edge…"</option>{move||s.annotation_store().layers.get().into_iter().find(|l|Some(l.id)==s.annotation_store().layer.get()).and_then(|l|l.annotations.into_iter().find(|a|Some(a.id)==s.annotation_store().selected.get())).and_then(|a|match a.semantic{Some(AnnotationSemantic::Graph(g))=>Some(g.edges),_=>None}).unwrap_or_default().into_iter().map(|e|{let id=e.id.clone();view!{<option value=e.id prop:selected=move||edge.get()==id>{format!("{} → {}",e.source,e.target)}</option>}}).collect_view()}</select></label>
+          <label class="ribbon-number">"Selected edge"<select aria-label="Selected graph edge" on:change=move|e|edge.set(event_target_value(&e))><option value="">"Choose edge…"</option>{move||s.resources.annotations().layers.get().into_iter().find(|l|Some(l.id)==s.resources.annotations().layer.get()).and_then(|l|l.annotations.into_iter().find(|a|Some(a.id)==s.resources.annotations().selected.get())).and_then(|a|match a.semantic{Some(AnnotationSemantic::Graph(g))=>Some(g.edges),_=>None}).unwrap_or_default().into_iter().map(|e|{let id=e.id.clone();view!{<option value=e.id prop:selected=move||edge.get()==id>{format!("{} → {}",e.source,e.target)}</option>}}).collect_view()}</select></label>
           <button class="tool-button" title="Use the selected edge's exact shared endpoints for a new preview" on:click=move |_|s.trace_load_edge(edge.get())>"Load endpoints"</button>
-          <button class="tool-button" title="Replace only this edge with the preview; preserve all other edges" disabled=move||{let v=s.feature_store().vessel_trace().get();v.preview.is_none()||v.edit.is_none()||s.readonly()} on:click=move |_|s.trace_apply(true)>{move||if s.feature_store().vessel_trace().get().edit.as_ref().is_some_and(|e|e.2.is_empty()){"Apply refit"}else{"Replace edge"}}</button>
+          <button class="tool-button" title="Replace only this edge with the preview; preserve all other edges" disabled=move||{let v=s.resources.features().vessel_trace().get();v.preview.is_none()||v.edit.is_none()||s.readonly()} on:click=move |_|s.trace_apply(true)>{move||if s.resources.features().vessel_trace().get().edit.as_ref().is_some_and(|e|e.2.is_empty()){"Apply refit"}else{"Replace edge"}}</button>
         </div>
       </Show>
     </div>}
@@ -108,7 +108,7 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
 pub(in crate::app) fn TracePreview(plane: Plane, scale: f64) -> impl IntoView {
     let s = expect_context::<Session>();
     move || {
-        let v = s.feature_store().vessel_trace().get();
+        let v = s.resources.features().vessel_trace().get();
         if s.annotation_dataset_id().as_deref() != Some(&v.dataset) {
             return view! {<g/>}.into_any();
         }
@@ -122,9 +122,9 @@ pub(in crate::app) fn TracePreview(plane: Plane, scale: f64) -> impl IntoView {
                     instance_annotations::landmark_plane_geometry(
                         &item,
                         plane,
-                        s.workspace_store().crosshair.get()[plane.axes().2] as f64,
-                        s.workspace_store().timepoint.get() as i32,
-                        s.annotation_store().slab.get().max(0.5),
+                        s.resources.workspace().crosshair.get()[plane.axes().2] as f64,
+                        s.resources.workspace().timepoint.get() as i32,
+                        s.resources.annotations().slab.get().max(0.5),
                     )
                 })
                 .map(|g| annotation_svg_path(&g, 4. / scale))

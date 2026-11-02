@@ -13,11 +13,11 @@ use wasm_bindgen::JsCast;
 
 use crate::api::OrthogonalPlane as Plane;
 use crate::api::{self, *};
+use crate::app::application::session::Session;
 use crate::app::services::feature_store::{
     FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId,
 };
 use crate::app::services::http_client::{download_bytes, get_route, patch_route, post_route};
-use crate::app::application::session::Session;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
@@ -51,12 +51,12 @@ fn color_css(id: u64) -> String {
 pub fn TrackingControls() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
-        <Show when=move || !session.feature_store().tracking().get().is_empty()>
+        <Show when=move || !session.resources.features().tracking().get().is_empty()>
             <div class="layer-block"><h3>"Tracking"</h3>
-            {move || session.feature_store().tracking().get().into_iter().map(|set| {
+            {move || session.resources.features().tracking().get().into_iter().map(|set| {
                 let detections = set.detections.clone();
                 let show_name = detections.clone();
-                let visible = move || session.measurement_store().object_layers().get().iter().any(|l| l.summary.name == show_name && l.visible);
+                let visible = move || session.resources.measurements().object_layers().get().iter().any(|l| l.summary.name == show_name && l.visible);
                 let toggle_name = detections.clone();
                 view! {
                     <div class="feature-card">
@@ -79,10 +79,10 @@ pub fn TrackingControls() -> impl IntoView {
             <div class="hint">"Trails (2D and 3D), track stepping and the lineage and time-series panels are in the ribbon's Tracking tab."</div>
             <div class="feature-card">
                 <div class="card-header"><span class="card-title">"Selected track"</span>
-                    <Show when=move || session.feature_store().selected_track().get().is_some()><button class="plain-button" title="Clear selection" on:click=move |_| session.clear_track()>"×"</button></Show>
+                    <Show when=move || session.resources.features().selected_track().get().is_some()><button class="plain-button" title="Clear selection" on:click=move |_| session.clear_track()>"×"</button></Show>
                 </div>
                 <div class="card-content">
-                    {move || match session.feature_store().selected_track().get() {
+                    {move || match session.resources.features().selected_track().get() {
                         None => view! { <div class="hint">"Click a detection or a label to select its track. [ and ] step through its frames; { and } go to its parent and child."</div> }.into_any(),
                         Some(selection) => {
                             let objects = selection.objects.clone();
@@ -96,8 +96,8 @@ pub fn TrackingControls() -> impl IntoView {
                                 d.start_reason.map(|r| track_reason_name(r, true)).unwrap_or("?"),
                                 d.end_reason.map(|r| track_reason_name(r, false)).unwrap_or("?")));
                             let here = move || {
-                                let t = session.workspace_store().timepoint.get();
-                                session.feature_store().selected_track().get().and_then(|s| s.detail).map(|d| if d.detections.iter().any(|p| p.t == t) { format!("present at frame {t}") } else { format!("not present at frame {t}") }).unwrap_or_default()
+                                let t = session.resources.workspace().timepoint.get();
+                                session.resources.features().selected_track().get().and_then(|s| s.detail).map(|d| if d.detections.iter().any(|p| p.t == t) { format!("present at frame {t}") } else { format!("not present at frame {t}") }).unwrap_or_default()
                             };
                             let parents = detail.as_ref().map(|d| d.parents.clone()).unwrap_or_default();
                             let children = detail.as_ref().map(|d| d.children.clone()).unwrap_or_default();
@@ -296,13 +296,15 @@ pub fn LineagePanel() -> impl IntoView {
     let source = Memo::new(move |_| {
         session.dataset.get().zip(
             session
-                .feature_store()
+                .resources
+                .features()
                 .selected_track()
                 .get()
                 .map(|s| s.objects)
                 .or_else(|| {
                     session
-                        .feature_store()
+                        .resources
+                        .features()
                         .tracking()
                         .get()
                         .first()
@@ -312,9 +314,10 @@ pub fn LineagePanel() -> impl IntoView {
     });
     let feature_columns = Memo::new(move |_| {
         let objects = source.get().map(|(_, objects)| objects);
-        let tracking = session.feature_store().tracking().get();
+        let tracking = session.resources.features().tracking().get();
         session
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get()
             .into_iter()
@@ -424,7 +427,7 @@ pub fn LineagePanel() -> impl IntoView {
     });
     Effect::new(move |_| {
         let source = source.get();
-        let lineage = session.feature_store().track_lineage().get();
+        let lineage = session.resources.features().track_lineage().get();
         let columns = chosen_features.get();
         let origin = session.origin.get();
         let request = feature_generation
@@ -493,7 +496,8 @@ pub fn LineagePanel() -> impl IntoView {
             .wrapping_add(1);
         let generation = generation.clone();
         session
-            .feature_store()
+            .resources
+            .features()
             .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
         error.set(None);
         let Some((dataset, objects)) = source else {
@@ -528,7 +532,8 @@ pub fn LineagePanel() -> impl IntoView {
             match result {
                 Ok(list) => {
                     session
-                        .feature_store()
+                        .resources
+                        .features()
                         .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(list));
                 }
                 Err(message) => error.set(Some(message.to_string())),
@@ -592,12 +597,12 @@ pub fn LineagePanel() -> impl IntoView {
                     })).collect_view()
                 }}</div>
             </div>
-            <div class="lineage-body" class:has-selection=move || session.feature_store().selected_track().get().is_some()>
+            <div class="lineage-body" class:has-selection=move || session.resources.features().selected_track().get().is_some()>
                 <div class="lineage-overview">
                     <div class="lineage-list-status" role="status" aria-live="polite">{move || {
                         if loading.get() { "Loading lineages…".to_owned() }
                         else if let Some(message) = error.get() { format!("Could not load lineages: {message}") }
-                        else { let n=session.feature_store().lineage_overview().get().len();
+                        else { let n=session.resources.features().lineage_overview().get().len();
                             if n==0 { "No lineages match these filters.".to_owned() }
                             else if n==2000 { "Showing the first 2,000 matching lineages".to_owned() }
                             else { format!("{n} lineages · select a row to view its tree") }
@@ -610,7 +615,7 @@ pub fn LineagePanel() -> impl IntoView {
                                 let objects = source.get().map(|(_,objects)| objects).unwrap_or_default();
                                 let filter=annotation_filter.get();
                                 let search=annotation_search.get().to_ascii_lowercase();
-                                session.feature_store().lineage_overview().get().into_iter().filter(|component| {
+                                session.resources.features().lineage_overview().get().into_iter().filter(|component| {
                                     let classification=match filter.as_str() {
                                         "annotated"=>component.annotated_divisions>0,
                                         "one"=>component.one>0,
@@ -627,7 +632,7 @@ pub fn LineagePanel() -> impl IntoView {
                                     let click_objects=objects.clone();
                                     let key_objects=objects.clone();
                                     view! {
-                                        <tr tabindex="0" class:selected=move || session.feature_store().track_lineage().get().is_some_and(|l|l.tracks.iter().any(|t|t.track_id==root))
+                                        <tr tabindex="0" class:selected=move || session.resources.features().track_lineage().get().is_some_and(|l|l.tracks.iter().any(|t|t.track_id==root))
                                             title="Select the whole lineage"
                                             on:click=move |_| session.select_lineage(click_objects.clone(),root)
                                             on:keydown=move |ev: web_sys::KeyboardEvent| {if ev.key()=="Enter" || ev.key()==" " {ev.prevent_default();session.select_lineage(key_objects.clone(),root);}}>
@@ -642,11 +647,11 @@ pub fn LineagePanel() -> impl IntoView {
                     </div>
                 </div>
                 {move || {
-                    let Some(lineage) = session.feature_store().track_lineage().get() else {
+                    let Some(lineage) = session.resources.features().track_lineage().get() else {
                         return view! { <div class="hint">"Select a lineage row or click a cell to view its tree."</div> }.into_any();
                     };
-                    let selected = session.feature_store().selected_track().get().map(|s| s.track_id);
-                    let objects = session.feature_store().selected_track().get().map(|s| s.objects).unwrap_or_default();
+                    let selected = session.resources.features().selected_track().get().map(|s| s.track_id);
+                    let objects = session.resources.features().selected_track().get().map(|s| s.objects).unwrap_or_default();
                     let rows = lineage_rows(&lineage);
                     let t0 = rows.iter().map(|t| t.t_start).min().unwrap_or(0);
                     let t1 = rows.iter().map(|t| t.t_end).max().unwrap_or(0).max(t0);
@@ -746,7 +751,7 @@ pub fn LineagePanel() -> impl IntoView {
                             </g>
                         }
                     }).collect_view();
-                    let now = move || x(f64::from(session.workspace_store().timepoint.get()) + 0.5);
+                    let now = move || x(f64::from(session.resources.workspace().timepoint.get()) + 0.5);
                     view! {
                         <div class="lineage-detail"><div class="lineage-detail-title">{format!("Selected lineage · {} tracks",rows.len())}</div><div class="lineage-tree">
                             {lineage.truncated.then(|| view! { <div class="hint">"Large lineage: showing the first 2,000 tracks."</div> })}
@@ -767,7 +772,7 @@ pub fn LineagePanel() -> impl IntoView {
                             }}</div>
                             {move || annotation_error.get().map(|message|view!{<div class="error">{message}</div>})}
                             {move || {
-                                let Some(track_id)=session.feature_store().selected_track().get().map(|selection|selection.track_id) else {
+                                let Some(track_id)=session.resources.features().selected_track().get().map(|selection|selection.track_id) else {
                                     return view!{<div class="hint">"Select a branch to classify it or its division event."</div>}.into_any();
                                 };
                                 let Some(track)=rows.iter().find(|track|track.track_id==track_id).cloned() else {
@@ -852,20 +857,23 @@ pub fn TimeSeriesPanel() -> impl IntoView {
     let session = expect_context::<Session>();
     let columns = move || {
         let objects = session
-            .feature_store()
+            .resources
+            .features()
             .selected_track()
             .get()
             .map(|s| s.objects)
             .or_else(|| {
                 session
-                    .feature_store()
+                    .resources
+                    .features()
                     .tracking()
                     .get()
                     .first()
                     .map(|s| s.detections.clone())
             });
         session
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get()
             .into_iter()
@@ -880,7 +888,7 @@ pub fn TimeSeriesPanel() -> impl IntoView {
             .unwrap_or_default()
     };
     let export = move |_| {
-        let series = session.feature_store().series().get_untracked();
+        let series = session.resources.features().series().get_untracked();
         let mut csv = String::from("track_id,t,elapsed_seconds,value\n");
         for line in &series.lines {
             for p in &line.points {
@@ -912,19 +920,19 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                            let mode = match event_target_value(&ev).as_str() { "lineage" => SeriesMode::Lineage, "population" => SeriesMode::Population, _ => SeriesMode::Track };
                            session.change_series_mode(mode);
                        }>
-                           <option value="track" prop:selected=move || session.feature_store().series().get().mode == SeriesMode::Track>"selected track"</option>
-                           <option value="lineage" prop:selected=move || session.feature_store().series().get().mode == SeriesMode::Lineage>"selected lineage"</option>
-                           <option value="population" prop:selected=move || session.feature_store().series().get().mode == SeriesMode::Population>"tracks in view (gate if shown)"</option>
+                           <option value="track" prop:selected=move || session.resources.features().series().get().mode == SeriesMode::Track>"selected track"</option>
+                           <option value="lineage" prop:selected=move || session.resources.features().series().get().mode == SeriesMode::Lineage>"selected lineage"</option>
+                           <option value="population" prop:selected=move || session.resources.features().series().get().mode == SeriesMode::Population>"tracks in view (gate if shown)"</option>
                        </select></label>
                        <label class="compact-control">"Column"<select on:change=move |ev| session.change_series_column(event_target_value(&ev))>
-                           {move || { let current = session.feature_store().series().get().column; columns().into_iter().map(|c| { let label=c.feature.as_ref().map(|f|f.label.clone()).unwrap_or_else(||c.name.clone()); view! { <option value=c.name.clone() prop:selected=current.as_ref() == Some(&c.name)>{label}</option> } }).collect_view() }}
+                           {move || { let current = session.resources.features().series().get().column; columns().into_iter().map(|c| { let label=c.feature.as_ref().map(|f|f.label.clone()).unwrap_or_else(||c.name.clone()); view! { <option value=c.name.clone() prop:selected=current.as_ref() == Some(&c.name)>{label}</option> } }).collect_view() }}
                        </select></label>
                        <button class="plain-button" on:click=move |_| session.load_series()>"Refresh"</button>
                        <button class="plain-button" on:click=export>"Export CSV"</button>
                    </div>
                </header>
                {move || {
-                   let state = session.feature_store().series().get();
+                   let state = session.resources.features().series().get();
                    if let Some(error) = state.error.clone() {
                        return view! { <div class="error">{error}</div> }.into_any();
                    }
@@ -948,8 +956,8 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                    let (y0, y1) = if y1 > y0 { (y0, y1) } else { (y0 - 1.0, y0 + 1.0) };
                    let px = move |v: f64| 50.0 + (v - x0) / (x1 - x0) * 540.0;
                    let py = move |v: f64| 270.0 - (v - y0) / (y1 - y0) * 250.0;
-                   let selected = session.feature_store().selected_track().get();
-                   let objects = selected.as_ref().map(|s| s.objects.clone()).or_else(|| session.feature_store().tracking().get().first().map(|s| s.detections.clone())).unwrap_or_default();
+                   let selected = session.resources.features().selected_track().get();
+                   let objects = selected.as_ref().map(|s| s.objects.clone()).or_else(|| session.resources.features().tracking().get().first().map(|s| s.detections.clone())).unwrap_or_default();
                    let thin = state.mode == SeriesMode::Population;
                    let band = state.band.as_ref().map(|band| {
                        let bins: Vec<(f64, &BandBin)> = band.bins.iter().filter_map(|b| band_time(b.t).map(|x| (x, b))).collect();
@@ -981,7 +989,7 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                        view! { {paths}{dots} }
                    }).collect_view();
                    let now = {
-                       let t = session.workspace_store().timepoint.get();
+                       let t = session.resources.workspace().timepoint.get();
                        let at = state.lines.iter().flat_map(|l| &l.points).find(|p| p.t == t).map(time_of).unwrap_or(f64::from(t));
                        px(at)
                    };
@@ -1016,7 +1024,8 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
         let name = object_name.clone();
         move || {
             session
-                .measurement_store()
+                .resources
+                .measurements()
                 .object_layers()
                 .get()
                 .iter()
@@ -1027,7 +1036,8 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
         let name = object_name.clone();
         move || {
             session
-                .feature_store()
+                .resources
+                .features()
                 .tracking()
                 .get()
                 .iter()
@@ -1036,7 +1046,8 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
     };
     let frame_scoped = move || {
         session
-            .measurement_store()
+            .resources
+            .measurements()
             .gate_editor()
             .get()
             .is_some_and(|e| {
@@ -1050,7 +1061,8 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
         let name = object_name.clone();
         move || {
             session
-                .measurement_store()
+                .resources
+                .measurements()
                 .object_layers()
                 .get()
                 .into_iter()

@@ -112,8 +112,8 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let commands = self.workspace_store().commands();
-        let runtime = self.dataset_runtime();
+        let commands = self.resources.workspace().commands();
+        let runtime = self.resources.runtime();
         spawn_local(async move {
             let result = async {
                 let target =
@@ -155,7 +155,8 @@ impl Session {
     /// YZ panes, and the 3D markers.
     pub(in crate::app) fn reload_timed_objects(self) {
         let timed = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -165,7 +166,12 @@ impl Session {
         if timed.is_empty() {
             return;
         }
-        for (plane, bounds) in self.measurement_store().last_plane_object_bounds().iter() {
+        for (plane, bounds) in self
+            .resources
+            .measurements()
+            .last_plane_object_bounds()
+            .iter()
+        {
             if let Some(bounds) = *bounds {
                 for name in &timed {
                     self.load_object_layer(name.clone(), bounds, 0, plane);
@@ -176,11 +182,12 @@ impl Session {
 
     pub(in crate::app) fn current_settings(self) -> SceneSettings {
         SceneSettings {
-            depth_scale: self.dataset_runtime().depth_scale().get_untracked(),
-            timepoint: self.workspace_store().timepoint.get_untracked(),
-            timepoint_count: self.workspace_store().timepoint_count.get_untracked(),
+            depth_scale: self.resources.runtime().depth_scale().get_untracked(),
+            timepoint: self.resources.workspace().timepoint.get_untracked(),
+            timepoint_count: self.resources.workspace().timepoint_count.get_untracked(),
             time_selection_policy: self
-                .dataset_runtime()
+                .resources
+                .runtime()
                 .time_selection_policy()
                 .get_untracked(),
         }
@@ -188,7 +195,7 @@ impl Session {
 
     pub(in crate::app) fn queue_settings(self) {
         let settings = self.current_settings();
-        let render = self.render_store();
+        let render = self.resources.render();
         if render.settings_inflight() {
             render.apply(crate::app::RenderCommand::SettingsQueued(settings));
             return;
@@ -200,9 +207,9 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let workspace = self.workspace_store();
-        let runtime = self.dataset_runtime();
-        let render = self.render_store();
+        let workspace = self.resources.workspace();
+        let runtime = self.resources.runtime();
+        let render = self.resources.render();
         self.post_settings_for_owner(identity, workspace, runtime, render, wanted);
     }
 
@@ -275,7 +282,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let render = self.render_store();
+        let render = self.resources.render();
         let generation = render.begin_socket_session();
         // The server's immutable scene map belongs to one WebSocket connection. Never carry the
         // client's "installed" memo across a replacement socket, even when the dataset and scene
@@ -402,7 +409,7 @@ impl Session {
         let bytes = api::encode_websocket_binary::<newvolim_api_contracts::endpoints::FrameSocket>(
             &message,
         )?;
-        let Some(socket) = self.render_store().socket() else {
+        let Some(socket) = self.resources.render().socket() else {
             return Ok(());
         };
         let mut inner = socket.borrow_mut();
@@ -417,17 +424,17 @@ impl Session {
     }
 
     pub(in crate::app) fn next_request_id(self) -> u64 {
-        self.render_store().allocate_request_id()
+        self.resources.render().allocate_request_id()
     }
 
     /// The volume frame for the current camera: from the server over the socket, or rendered
     /// here from the server's scene packet.
     pub(in crate::app) fn frame_presentation_key(self) -> VolumePresentationKey {
         let scene = self.current_scientific_scene();
-        let identity = self.workspace_store().identity.get_untracked();
+        let identity = self.resources.workspace().identity.get_untracked();
         VolumePresentationKey {
             dataset: self.dataset.get_untracked(),
-            source_revision: self.workspace_store().source_revision.get_untracked(),
+            source_revision: self.resources.workspace().source_revision.get_untracked(),
             workspace_token: identity.as_ref().map_or(0, |identity| identity.token),
             orientation: scene.camera.orientation.map(f32::to_bits),
             focus: scene.camera.focus_xyz.map(f64::to_bits),
@@ -438,24 +445,32 @@ impl Session {
             },
             timepoint: scene.timepoint,
             depth_scale: scene.depth_scale.to_bits(),
-            tile_revision: self.dataset_runtime().tile_generation().get_untracked(),
+            tile_revision: self.resources.runtime().tile_generation().get_untracked(),
             label_content_revision: self
-                .feature_store()
+                .resources
+                .features()
                 .label_content_revision()
                 .get_untracked(),
             label_presentation_revision: self
-                .feature_store()
+                .resources
+                .features()
                 .label_presentation_revision()
                 .get_untracked(),
             object_presentation_revision: self
-                .measurement_store()
+                .resources
+                .measurements()
                 .object_presentation_revision()
                 .get_untracked(),
             image_volume_visible: self
-                .presentation_store()
+                .resources
+                .presentation()
                 .image_volume_visible()
                 .get_untracked(),
-            instance_overlay_revision: self.placement_store().overlay_revision().get_untracked(),
+            instance_overlay_revision: self
+                .resources
+                .placement()
+                .overlay_revision()
+                .get_untracked(),
         }
     }
 
@@ -480,13 +495,15 @@ impl Session {
             .collect::<Vec<_>>();
         VolumeProfileKey {
             dataset: self.dataset.get_untracked(),
-            browser: self.presentation_store().renderer().get_untracked() == Renderer::Browser,
+            browser: self.resources.presentation().renderer().get_untracked() == Renderer::Browser,
             image_volume_visible: self
-                .presentation_store()
+                .resources
+                .presentation()
                 .image_volume_visible()
                 .get_untracked(),
             depth_scale: self
-                .dataset_runtime()
+                .resources
+                .runtime()
                 .depth_scale()
                 .get_untracked()
                 .to_bits(),
@@ -501,7 +518,8 @@ impl Session {
     /// server decimates above the marker budget), with the layer's colour, size and filters.
     pub(in crate::app) fn object_overlay_requests(self) -> Vec<ObjectOverlayRequest> {
         let shape = self
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get_untracked()
             .unwrap_or([1; 3]);
@@ -516,8 +534,12 @@ impl Session {
             shape[2] as f64 + 1.0,
         ];
         let pixel_ratio = window().device_pixel_ratio().max(0.5) as f32;
-        let editor = self.measurement_store().gate_editor().get_untracked();
-        let layers = self.measurement_store().object_layers().get_untracked();
+        let editor = self.resources.measurements().gate_editor().get_untracked();
+        let layers = self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked();
         let isolated = layers.iter().find_map(|layer| {
             (layer.visible && layer.isolate_selected_3d)
                 .then(|| selected_object_id(layer).map(|id| (layer.summary.name.clone(), id)))
@@ -562,7 +584,7 @@ impl Session {
                     t: layer
                         .summary
                         .timepoints
-                        .map(|_| self.workspace_store().timepoint.get_untracked()),
+                        .map(|_| self.resources.workspace().timepoint.get_untracked()),
                     name: layer.summary.name.clone(),
                     color: layer.color,
                     opacity: layer.opacity.clamp(0.0, 1.0) as f32,
@@ -598,7 +620,7 @@ impl Session {
 
     pub(in crate::app) fn selected_label_overlay_requests(self) -> Vec<SelectedLabel3dRequest> {
         let mut requests = Vec::new();
-        for layer in self.feature_store().label_layers().get_untracked() {
+        for layer in self.resources.features().label_layers().get_untracked() {
             if layer.selected_3d.visible() {
                 let selections = layer
                     .selections()
@@ -620,7 +642,7 @@ impl Session {
                         opacity: 220.0 / 255.0,
                         surface_only: layer.selected_3d.surface_only(),
                         exclude_volume_boundary: layer.selected_3d.excludes_boundary(),
-                        t: self.workspace_store().timepoint.get_untracked(),
+                        t: self.resources.workspace().timepoint.get_untracked(),
                         segment_map_revision: layer
                             .segment_map
                             .as_ref()
@@ -640,7 +662,7 @@ impl Session {
                     opacity: layer.opacity as f32,
                     surface_only: layer.all_3d.surface_only(),
                     exclude_volume_boundary: layer.all_3d.excludes_boundary(),
-                    t: self.workspace_store().timepoint.get_untracked(),
+                    t: self.resources.workspace().timepoint.get_untracked(),
                     segment_map_revision: layer.segment_map.as_ref().map(|status| status.revision),
                 });
             }
@@ -652,39 +674,49 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let render = self.render_store();
+        let render = self.resources.render();
         if self
-            .render_store()
+            .resources
+            .render()
             .browser_request()
-            .is_some_and(|(token, key)| self.render_store().volume_lifecycle().accepts(token, &key))
+            .is_some_and(|(token, key)| {
+                self.resources
+                    .render()
+                    .volume_lifecycle()
+                    .accepts(token, &key)
+            })
         {
-            self.render_store()
+            self.resources
+                .render()
                 .apply(crate::app::RenderCommand::BrowserInvalidated);
             return;
         }
-        let Some(canvas) = self.render_store().volume_canvas().get_untracked() else {
+        let Some(canvas) = self.resources.render().volume_canvas().get_untracked() else {
             return;
         };
         let (width, height) = self
-            .render_store()
+            .resources
+            .render()
             .volume_pane()
             .get_untracked()
             .map(|pane| {
                 let size = physical_size(&pane);
-                if self.render_store().volume_preview() {
-                    scaled_preview_size(size, self.render_store().volume_interactive_scale())
+                if self.resources.render().volume_preview() {
+                    scaled_preview_size(size, self.resources.render().volume_interactive_scale())
                 } else {
                     size
                 }
             })
             .unwrap_or((256, 256));
-        let camera = self.presentation_store().camera().get_untracked();
+        let camera = self.resources.presentation().camera().get_untracked();
         let image_volume_visible = self
-            .presentation_store()
+            .resources
+            .presentation()
             .image_volume_visible()
             .get_untracked();
         let focus_xyz = self
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get_untracked()
             .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
@@ -744,14 +776,15 @@ impl Session {
                     ));
                     self.update_busy();
                     // The server's frames would fail the same way: show why, do not fall back.
-                    self.dataset_runtime().apply(
+                    self.resources.runtime().apply(
                         crate::app::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
                             unrenderable_text(&message),
                         )),
                     );
                 }
                 Err(message) => {
-                    self.render_store()
+                    self.resources
+                        .render()
                         .apply(crate::app::RenderCommand::LifecycleFailed(
                             lifecycle_token,
                             presentation_key.clone(),
@@ -764,7 +797,7 @@ impl Session {
                     self.notice.set(Some(format!(
                         "WebGPU render failed: {message}. Showing server frames."
                     )));
-                    self.presentation_store().apply(
+                    self.resources.presentation().apply(
                         crate::app::PresentationCommand::RendererSelected(Renderer::Server),
                     );
                     self.request_volume();
@@ -793,29 +826,32 @@ impl Session {
     ) -> Result<String, String> {
         use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
         let render_stream = newvolim_protocol::RenderStreamId::workspace_volume(
-            self.workspace_store()
+            self.resources
+                .workspace()
                 .identity
                 .get_untracked()
                 .ok_or("browser volume has no active workspace identity")?
                 .token,
         );
-        let layers = self.workspace_store().layers.get_untracked();
-        let timepoint = self.workspace_store().timepoint.get_untracked();
+        let layers = self.resources.workspace().layers.get_untracked();
+        let timepoint = self.resources.workspace().timepoint.get_untracked();
         let render_client = self
-            .resource_owners()
+            .resources
             .with_tabs(|owners| owners.current().render_client())
             .ok_or("dataset tab has no render client identity")?;
         let authorities = api::layer_source_authorities(&layers, timepoint)?;
         let image_recipe = TileDisplayRecipe::from_layers(&layers, &HashMap::new());
         install_shader()?;
         let excluded_channels = self
-            .workspace_store()
+            .resources
+            .workspace()
             .volume_channel_exclusions
             .get_untracked()
             .into_iter()
             .collect::<Vec<_>>();
         let isosurfaces = self
-            .workspace_store()
+            .resources
+            .workspace()
             .volume_channel_isosurfaces
             .get_untracked()
             .into_iter()
@@ -871,7 +907,8 @@ impl Session {
         }
         let mut ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
         let cache = self
-            .render_store()
+            .resources
+            .render()
             .chunk_cache()
             .unwrap_or_else(|| ChunkCache::new(CHUNK_CACHE_WORDS));
         let mut client = ClientResidency::new(plan, &ray_words, cache)?;
@@ -1049,10 +1086,10 @@ impl Session {
         identity: &WorkspaceRequestIdentity,
     ) -> Result<String, String> {
         let image_recipe = TileDisplayRecipe::from_layers(
-            &self.workspace_store().layers.get_untracked(),
+            &self.resources.workspace().layers.get_untracked(),
             &HashMap::new(),
         );
-        if let Some((key, markers)) = self.placement_store().display_markers().get_untracked() {
+        if let Some((key, markers)) = self.resources.placement().display_markers().get_untracked() {
             if key == self.instance_overlay_key() {
                 let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
                 newvolim_residency::points::overlay_marker_set_with_volume_depth(
@@ -1069,17 +1106,18 @@ impl Session {
         let selected_labels = self.selected_label_overlay_requests();
         let mut status = String::new();
         if overlays.is_empty() && selected_labels.is_empty() {
-            self.measurement_store().apply(
+            self.resources.measurements().apply(
                 crate::app::MeasurementCommand::ObjectMarkerStatsUpdated(None),
             );
         } else {
             let presentation_revision = self
-                .measurement_store()
+                .resources
+                .measurements()
                 .object_presentation_revision()
                 .get_untracked();
             let marker_key = ObjectMarkerCacheKey {
                 tab: self
-                    .resource_owners()
+                    .resources
                     .with_tabs(|owners| owners.current().id.clone()),
                 overlays: overlays.clone(),
                 selected_labels: selected_labels.clone(),
@@ -1102,7 +1140,8 @@ impl Session {
                     },
                 )?;
             let cached = self
-                .measurement_store()
+                .resources
+                .measurements()
                 .object_marker_cache()
                 .filter(|(key, _)| *key == marker_key)
                 .map(|(_, set)| set);
@@ -1117,7 +1156,7 @@ impl Session {
                     }
                     let markers =
                         std::sync::Arc::new(newvolim_residency::points::MarkerSet::decode(&bytes)?);
-                    self.measurement_store().apply(
+                    self.resources.measurements().apply(
                         crate::app::MeasurementCommand::ObjectMarkerCacheUpdated(Some((
                             marker_key,
                             markers.clone(),
@@ -1137,7 +1176,7 @@ impl Session {
                 &markers,
             )?;
             let (shown, total) = (markers.shown(), markers.total());
-            self.measurement_store().apply(
+            self.resources.measurements().apply(
                 crate::app::MeasurementCommand::ObjectMarkerStatsUpdated(Some((shown, total))),
             );
             let masks = markers.masks.len();
@@ -1202,7 +1241,8 @@ impl Session {
         }
         if self.frame_presentation_key() != expected_key
             || !self
-                .render_store()
+                .resources
+                .render()
                 .volume_lifecycle()
                 .accepts(lifecycle_token, &expected_key)
         {
@@ -1228,10 +1268,10 @@ impl Session {
     pub(in crate::app) fn repaint_cached_volume_frame(self) {
         // Browser rendering owns a different canvas and redraw lifecycle. A server frame may
         // remain cached after changing renderer, but must never be painted over that canvas.
-        if self.presentation_store().renderer().get_untracked() != Renderer::Server {
+        if self.resources.presentation().renderer().get_untracked() != Renderer::Server {
             return;
         }
-        let Some(frame) = self.render_store().volume_cached_frame() else {
+        let Some(frame) = self.resources.render().volume_cached_frame() else {
             return;
         };
         self.present_binary_volume_frame(
@@ -1264,8 +1304,8 @@ impl Session {
         };
         // Bitmap decode crosses a browser await. Retain the originating owner stores so a tab
         // switch cannot redirect terminal bookkeeping into the newly active dataset.
-        let render = self.render_store();
-        let measurements = self.measurement_store();
+        let render = self.resources.render();
+        let measurements = self.resources.measurements();
         let generation = render.begin_frame_decode();
         let frame = CachedVolumeFrame {
             color,
@@ -1407,29 +1447,34 @@ impl Session {
         let received_ms = js_sys::Date::now();
         let request_id = frame.request_id;
         let expected_scene = self
-            .render_store()
+            .resources
+            .render()
             .volume_wire_scene()
             .map(|(revision, _)| revision);
         let request_start = self
-            .render_store()
+            .resources
+            .render()
             .volume_request_start()
             .filter(|start| start.request_id == request_id);
         let latest_request = request_start.as_ref().is_some_and(|start| {
             !start.owner_token.cancelled()
                 && self
-                    .render_store()
+                    .resources
+                    .render()
                     .volume_lifecycle()
                     .accepts(start.lifecycle_token, &start.presentation_key)
         });
         if frame.view_generation != request_id
             || expected_scene != Some(frame.scene_revision)
-            || request_id <= self.render_store().volume_last_presented_request()
+            || request_id <= self.resources.render().volume_last_presented_request()
         {
-            self.render_store()
+            self.resources
+                .render()
                 .apply(crate::app::RenderCommand::SupersededFrameObserved);
             return;
         }
-        self.render_store()
+        self.resources
+            .render()
             .apply(crate::app::RenderCommand::PresentedRequestAdvanced(
                 request_id,
             ));
@@ -1459,7 +1504,8 @@ impl Session {
                 (frame.progress == newvolim_protocol::FrameProgress::Preview).then(|| {
                     let profile_key = self.volume_interaction_profile_key();
                     let scale = self
-                        .render_store()
+                        .resources
+                        .render()
                         .volume_interaction_profiles()
                         .get(&profile_key)
                         .map_or(INTERACTION_SCALE_RANGE.0, |profile| profile.scale);
@@ -1468,7 +1514,8 @@ impl Session {
             });
         if let Some((profile_key, sample_scale, wall_ms, delivery_ms)) = interaction_sample {
             let old_profile = self
-                .render_store()
+                .resources
+                .render()
                 .volume_interaction_profiles()
                 .get(&profile_key)
                 .copied();
@@ -1487,7 +1534,8 @@ impl Session {
                 delivery_ms,
                 scale: sample_scale,
             };
-            self.render_store()
+            self.resources
+                .render()
                 .apply(crate::app::RenderCommand::InteractionProfileSampled {
                     key: profile_key,
                     profile: VolumeInteractionProfile {
@@ -1504,7 +1552,8 @@ impl Session {
         if frame.progress == newvolim_protocol::FrameProgress::Final {
             if let Some(start) = request_start.as_ref().filter(|start| !start.interactive) {
                 let wall_ms = (received_ms - start.started_ms).max(server_ms).max(0.1);
-                self.render_store()
+                self.resources
+                    .render()
                     .apply(crate::app::RenderCommand::SettledProfileSampled {
                         key: start.profile_key.clone(),
                         wall_ms,
@@ -1524,10 +1573,11 @@ impl Session {
                         start.presentation_key.clone(),
                     )
                 };
-                self.render_store().apply(transition);
+                self.resources.render().apply(transition);
             }
             if !server_refining {
-                self.render_store()
+                self.resources
+                    .render()
                     .apply(crate::app::RenderCommand::RequestTrackingFinished);
             }
         }
@@ -1542,7 +1592,8 @@ impl Session {
         }
         let markers = frame.objects_shown.zip(frame.objects_total);
         let first_frame_for_key = self
-            .render_store()
+            .resources
+            .render()
             .volume_presented_key()
             .get_untracked()
             .as_ref()
@@ -1574,7 +1625,7 @@ impl Session {
                 received_ms,
                 server_total_ms,
             );
-            let interaction = self.render_store()
+            let interaction = self.resources.render()
                 .volume_interaction_telemetry()
                 .map(|value| {
                     format!(
@@ -1660,7 +1711,7 @@ impl Session {
             ));
         }
         self.update_busy();
-        if latest_request && self.render_store().volume_dirty() {
+        if latest_request && self.resources.render().volume_dirty() {
             self.request_volume();
         }
     }
@@ -1668,7 +1719,7 @@ impl Session {
     pub(in crate::app) fn handle_reply(self, reply: SocketReply) {
         match reply {
             SocketReply::Channels { layers, .. } => {
-                self.workspace_store().image_layers_loaded(layers)
+                self.resources.workspace().image_layers_loaded(layers)
             }
             SocketReply::Error {
                 request_id,
@@ -1677,29 +1728,36 @@ impl Session {
                 code,
             } => {
                 if code.as_deref() == Some("superseded") {
-                    self.render_store()
+                    self.resources
+                        .render()
                         .apply(crate::app::RenderCommand::SupersededFrameObserved);
                     return;
                 }
-                let start = self.render_store().volume_request_start().filter(|start| {
-                    request_id == Some(start.request_id)
-                        && self.active_volume_request_id() == Some(start.request_id)
-                });
+                let start = self
+                    .resources
+                    .render()
+                    .volume_request_start()
+                    .filter(|start| {
+                        request_id == Some(start.request_id)
+                            && self.active_volume_request_id() == Some(start.request_id)
+                    });
                 let volume = start.is_some();
                 if volume {
                     let start = start.as_ref().expect("volume request was matched");
-                    self.render_store()
+                    self.resources
+                        .render()
                         .apply(crate::app::RenderCommand::LifecycleFailed(
                             start.lifecycle_token,
                             start.presentation_key.clone(),
                             message.clone(),
                         ));
-                    self.render_store()
+                    self.resources
+                        .render()
                         .apply(crate::app::RenderCommand::RequestTrackingFinished);
                 }
                 self.update_busy();
                 if code.as_deref() == Some("unrenderable") && volume {
-                    self.dataset_runtime().apply(
+                    self.resources.runtime().apply(
                         crate::app::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
                             message.clone(),
                         )),
@@ -1713,11 +1771,12 @@ impl Session {
     }
 
     pub(in crate::app) fn show_cached_sam_propagation_slice(self, z: u32) {
-        let Some(status) = self.segmentation_store().propagation().get_untracked() else {
+        let Some(status) = self.resources.segmentation().propagation().get_untracked() else {
             return;
         };
         let Some((_, _, mask)) = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .propagation_masks()
             .get_untracked()
             .into_iter()
@@ -1725,11 +1784,16 @@ impl Session {
         else {
             return;
         };
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::PreviewChanged(Some(
                 SamPreviewResponse {
                     prompt_revision: status.prompt_revision,
-                    image_recipe_revision: self.dataset_runtime().tile_generation().get_untracked(),
+                    image_recipe_revision: self
+                        .resources
+                        .runtime()
+                        .tile_generation()
+                        .get_untracked(),
                     candidates: vec![SamMaskCandidate {
                         candidate: 0,
                         score: 1.0,
@@ -1740,22 +1804,24 @@ impl Session {
                     predictor: "blockflow-sam2.1-video".into(),
                 },
             )));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::CandidateSelected(0));
-        self.segmentation_store().apply(
+        self.resources.segmentation().apply(
             crate::app::SegmentationCommand::PropagationPreviewSelected(Some(z)),
         );
     }
 
     pub(in crate::app) fn effective_volume_focus(self) -> [f64; 3] {
         if self
-            .presentation_store()
+            .resources
+            .presentation()
             .volume_center_locked()
             .get_untracked()
         {
-            self.workspace_store().focus.get_untracked()
+            self.resources.workspace().focus.get_untracked()
         } else {
-            self.presentation_store().volume_focus().get_untracked()
+            self.resources.presentation().volume_focus().get_untracked()
         }
     }
 
@@ -1766,18 +1832,23 @@ impl Session {
         let position = if let Some(plane) = plane {
             ClipboardViewPosition::TwoD {
                 plane,
-                focus: self.workspace_store().focus.get_untracked(),
-                zoom: *self.workspace_store().zoom_2d.get_untracked().get(plane),
-                timepoint: self.workspace_store().timepoint.get_untracked(),
+                focus: self.resources.workspace().focus.get_untracked(),
+                zoom: *self
+                    .resources
+                    .workspace()
+                    .zoom_2d
+                    .get_untracked()
+                    .get(plane),
+                timepoint: self.resources.workspace().timepoint.get_untracked(),
             }
         } else {
-            let camera = self.presentation_store().camera().get_untracked();
+            let camera = self.resources.presentation().camera().get_untracked();
             ClipboardViewPosition::ThreeD {
                 focus: self.effective_volume_focus(),
                 zoom: camera.zoom,
                 orientation: camera.orientation,
                 roll_degrees: camera.roll_degrees,
-                timepoint: self.workspace_store().timepoint.get_untracked(),
+                timepoint: self.resources.workspace().timepoint.get_untracked(),
             }
         };
         let Ok(text) = serde_json::to_string(&position) else {
@@ -1819,8 +1890,8 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let workspace = self.workspace_store();
-        let presentation = self.presentation_store();
+        let workspace = self.resources.workspace();
+        let presentation = self.resources.presentation();
         spawn_local(async move {
             let Some(text) = (match read_view_position_text().await {
                 Ok(text) => text,
@@ -1923,7 +1994,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let render = self.render_store();
+        let render = self.resources.render();
         let generation = render.begin_interactive_preview(js_sys::Date::now());
         // Do not serialize camera updates behind replies. Over a remote connection that inserted
         // one complete network round trip between every frame even though the renderer itself can
@@ -1941,7 +2012,8 @@ impl Session {
         }
         let profile_key = self.volume_interaction_profile_key();
         let settle_ms = self
-            .render_store()
+            .resources
+            .render()
             .volume_interaction_profiles()
             .get(&profile_key)
             .and_then(|profile| profile.settled_ms);
@@ -1965,7 +2037,7 @@ impl Session {
     }
 
     pub(in crate::app) fn pane_layout(self) -> PaneLayout {
-        let preset = self.presentation_store().pane_preset().get();
+        let preset = self.resources.presentation().pane_preset().get();
         if matches!(
             preset,
             PanePreset::TwoDGate
@@ -1974,14 +2046,14 @@ impl Session {
                 | PanePreset::TwoDSeries
                 | PanePreset::VolumeMovie
                 | PanePreset::TwoDMovie
-        ) || self.presentation_store().view_mode().get() == ViewMode::Grid
+        ) || self.resources.presentation().view_mode().get() == ViewMode::Grid
         {
             return preset.layout(
-                self.presentation_store().analysis_split_ratio().get(),
-                self.presentation_store().grid_split_ratio().get(),
+                self.resources.presentation().analysis_split_ratio().get(),
+                self.resources.presentation().grid_split_ratio().get(),
             );
         }
-        let content = match self.presentation_store().view_mode().get() {
+        let content = match self.resources.presentation().view_mode().get() {
             ViewMode::Grid => unreachable!(),
             ViewMode::Xy => PaneContent::Slice(Plane::Xy),
             ViewMode::Xz => PaneContent::Slice(Plane::Xz),
@@ -1995,17 +2067,19 @@ impl Session {
     }
 
     pub(in crate::app) fn set_pane_preset(self, preset: PanePreset) {
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::PaneLayoutSelected(preset));
         match preset {
-            PanePreset::VolumeReview | PanePreset::VolumeGate => {
-                self.presentation_store()
-                    .apply(crate::app::PresentationCommand::ViewSelected(
-                        ViewMode::Grid,
-                    ))
-            }
+            PanePreset::VolumeReview | PanePreset::VolumeGate => self
+                .resources
+                .presentation()
+                .apply(crate::app::PresentationCommand::ViewSelected(
+                    ViewMode::Grid,
+                )),
             PanePreset::VolumeMovie => {
-                self.presentation_store()
+                self.resources
+                    .presentation()
                     .apply(crate::app::PresentationCommand::ViewSelected(
                         ViewMode::Volume,
                     ))
@@ -2015,17 +2089,19 @@ impl Session {
             | PanePreset::TwoDProfile
             | PanePreset::TwoDLineage
             | PanePreset::TwoDSeries => self
-                .presentation_store()
+                .resources
+                .presentation()
                 .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy)),
             PanePreset::TwoDMovie => self
-                .presentation_store()
+                .resources
+                .presentation()
                 .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy)),
         }
         self.relayout();
     }
 
     pub(in crate::app) fn queue_scene_mutation(self, mutation: SceneMutation) {
-        let Some(ticket) = self.render_store().enqueue_scene_mutation(mutation) else {
+        let Some(ticket) = self.resources.render().enqueue_scene_mutation(mutation) else {
             self.update_busy();
             return;
         };
@@ -2036,10 +2112,10 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let render = self.render_store();
-        let workspace = self.workspace_store();
-        let runtime = self.dataset_runtime();
-        let placement = self.placement_store();
+        let render = self.resources.render();
+        let workspace = self.resources.workspace();
+        let runtime = self.resources.runtime();
+        let placement = self.resources.placement();
         self.execute_scene_mutation_for_owner(
             identity, render, workspace, runtime, placement, ticket,
         );
@@ -2273,7 +2349,8 @@ impl Session {
     pub(in crate::app) fn sync_image_display_state(self) {
         let request = ImageInstanceDisplayStateRequest {
             instances: self
-                .workspace_store()
+                .resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .into_iter()

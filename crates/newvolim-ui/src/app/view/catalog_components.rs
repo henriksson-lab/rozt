@@ -32,12 +32,18 @@ pub(in crate::app) fn dataset_refused(session: Session) -> bool {
         .error
         .get()
         .is_some_and(|error| is_unrenderable_message(&error))
-        || session.workspace_store().layers.get().iter().any(|layer| {
-            layer
-                .storage
-                .as_ref()
-                .is_some_and(|storage| storage.two_d_error.is_some())
-        })
+        || session
+            .resources
+            .workspace()
+            .layers
+            .get()
+            .iter()
+            .any(|layer| {
+                layer
+                    .storage
+                    .as_ref()
+                    .is_some_and(|storage| storage.two_d_error.is_some())
+            })
 }
 
 pub(in crate::app) fn auth_blocked(session: Session) -> bool {

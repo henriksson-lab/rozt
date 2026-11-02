@@ -513,17 +513,16 @@ pub(in crate::app) fn RawPlaneCanvas(
         // This is the semantic render input. Presentation/fetch lifecycle is owned by the shared
         // RawPlaneSurface used by both the main and analysis viewers.
         let dataset = session.dataset.get()?;
-        let shape_xyz = session.workspace_store().voxel_shape.get()?;
-        let current_label_layers = session.feature_store().label_layers().get();
-        let current_hovered_labels = session.feature_store().hovered_labels().get();
+        let shape_xyz = session.resources.workspace().voxel_shape.get()?;
+        let current_label_layers = session.resources.features().label_layers().get();
+        let current_hovered_labels = session.resources.features().hovered_labels().get();
         let _ = session.layout_tick.get();
-        let batch_generation = session.dataset_runtime().tile_generation().get();
-        let workspace_identity = session.workspace_store().identity.get()?;
-        let owner = session
-            .resource_owners()
-            .with_tabs(|owners| owners.current());
-        let (cache, label_cache, source_plan_cache) =
-            session.dataset_caches_or_create(owner.id.authority.clone());
+        let batch_generation = session.resources.runtime().tile_generation().get();
+        let workspace_identity = session.resources.workspace().identity.get()?;
+        let owner = session.resources.with_tabs(|owners| owners.current());
+        let (cache, label_cache, source_plan_cache) = session
+            .resources
+            .dataset_caches_or_create(owner.id.authority.clone());
         let render_stream =
             newvolim_protocol::RenderStreamId::workspace_pane(workspace_identity.token, pane_id.0);
         Some((
@@ -533,30 +532,32 @@ pub(in crate::app) fn RawPlaneCanvas(
                 dataset,
                 canonical_dataset_id: owner.id.authority.dataset_id.clone(),
                 publication: workspace_identity.publication,
-                source_revision: session.workspace_store().source_revision.get(),
+                source_revision: session.resources.workspace().source_revision.get(),
                 render_client: owner.render_client()?,
                 label_content_revision: session
-                    .feature_store()
+                    .resources
+                    .features()
                     .label_content_revision()
                     .get()
                     .value(),
                 label_presentation_revision: session
-                    .feature_store()
+                    .resources
+                    .features()
                     .label_presentation_revision()
                     .get()
                     .0,
                 shape_xyz,
-                pyramid_shapes_xyz: session.workspace_store().pyramid_shapes_xyz.get(),
-                spacing_xyz: session.workspace_store().voxel_spacing.get(),
-                layers: session.workspace_store().layers.get(),
-                windows: session.workspace_store().slice_windows.get(),
-                focus: session.workspace_store().focus.get(),
-                zoom: *session.workspace_store().zoom_2d.get().get(plane),
-                timepoint: session.workspace_store().timepoint.get(),
+                pyramid_shapes_xyz: session.resources.workspace().pyramid_shapes_xyz.get(),
+                spacing_xyz: session.resources.workspace().voxel_spacing.get(),
+                layers: session.resources.workspace().layers.get(),
+                windows: session.resources.workspace().slice_windows.get(),
+                focus: session.resources.workspace().focus.get(),
+                zoom: *session.resources.workspace().zoom_2d.get().get(plane),
+                timepoint: session.resources.workspace().timepoint.get(),
                 batch_generation,
                 render_stream,
                 owner_token: session
-                    .resource_owners()
+                    .resources
                     .with_tabs(|owners| owners.active().map(|owner| owner.request_token())),
                 cache,
                 labels: current_label_layers

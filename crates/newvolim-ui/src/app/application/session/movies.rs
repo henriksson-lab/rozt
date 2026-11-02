@@ -57,7 +57,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let dataset_path = newvolim_api_contracts::endpoints::DatasetPath {
@@ -108,7 +108,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         let request = BookmarkCreate {
             name,
             snapshot: self.current_viewer_snapshot(),
@@ -143,7 +143,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         spawn_local(async move {
             let result =
                 async {
@@ -172,14 +172,15 @@ impl Session {
     pub(in crate::app) fn update_bookmark_from_current(self, id: String) {
         let (Some(identity), Some(current)) = (
             self.workspace_request_identity(),
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .active_bookmark()
                 .get_untracked()
                 .filter(|v| v.id == id),
         ) else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         let request = BookmarkUpdate {
             expected_revision: current.revision,
             name: current.name,
@@ -214,7 +215,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         spawn_local(async move {
             let result = async {
                 let target = dataset_item_route::<
@@ -333,9 +334,10 @@ impl Session {
     }
 
     pub(in crate::app) fn create_movie(self, name: String) {
-        if self.workspace_store().layers.get_untracked().len() > 1
+        if self.resources.workspace().layers.get_untracked().len() > 1
             || self
-                .workspace_store()
+                .resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .iter()
@@ -350,7 +352,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         let request = MovieProjectCreate {
             name,
             duration_seconds: 4.0,
@@ -390,7 +392,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         spawn_local(async move {
             let result = async {
                 let target = dataset_item_route::<newvolim_api_contracts::endpoints::MoviesGet>(
@@ -424,7 +426,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         let id = project.id.clone();
         let request = MovieProjectUpdate {
             expected_revision: project.revision,
@@ -458,9 +460,10 @@ impl Session {
     }
 
     pub(in crate::app) fn add_movie_keyframe(self) {
-        if self.workspace_store().layers.get_untracked().len() > 1
+        if self.resources.workspace().layers.get_untracked().len() > 1
             || self
-                .workspace_store()
+                .resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .iter()
@@ -472,7 +475,7 @@ impl Session {
             return;
         }
 
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let overlays = project
@@ -502,7 +505,7 @@ impl Session {
     }
 
     pub(in crate::app) fn apply_movie_template(self, template: &str) {
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let base = self.current_scientific_scene();
@@ -546,7 +549,8 @@ impl Session {
             "time" => {
                 let mut end = base.clone();
                 end.timepoint = self
-                    .workspace_store()
+                    .resources
+                    .workspace()
                     .timepoint_count
                     .get_untracked()
                     .saturating_sub(1);
@@ -558,7 +562,8 @@ impl Session {
                 start.slices_xyz[2] = 0.0;
                 start.camera.focus_xyz[2] = 0.0;
                 end.slices_xyz[2] = self
-                    .workspace_store()
+                    .resources
+                    .workspace()
                     .voxel_shape
                     .get_untracked()
                     .map_or(0.0, |shape| f64::from(shape[2].saturating_sub(1)));
@@ -572,7 +577,8 @@ impl Session {
                 start.slices_xyz[axis] = 0.0;
                 start.camera.focus_xyz[axis] = 0.0;
                 end.slices_xyz[axis] = self
-                    .workspace_store()
+                    .resources
+                    .workspace()
                     .voxel_shape
                     .get_untracked()
                     .map_or(0.0, |shape| f64::from(shape[axis].saturating_sub(1)));
@@ -614,7 +620,7 @@ impl Session {
         fps: u32,
         format: MovieOutputFormat,
     ) {
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         project.default_render.width = width.clamp(16, 8192);
@@ -630,7 +636,7 @@ impl Session {
         timestamp: bool,
         title: Option<String>,
     ) {
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let title = title.and_then(|value| {
@@ -650,7 +656,7 @@ impl Session {
     }
 
     pub(in crate::app) fn add_movie_property_track(self, kind: &str) {
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let (Some(first), Some(last)) = (
@@ -744,7 +750,7 @@ impl Session {
     }
 
     pub(in crate::app) fn remove_movie_track(self, index: usize) {
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         if index < project.tracks.len() {
@@ -754,7 +760,7 @@ impl Session {
     }
 
     pub(in crate::app) fn render_movie(self) {
-        let Some(project) = self.presentation_store().movie().get_untracked() else {
+        let Some(project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let extension = match project.default_render.format {
@@ -800,9 +806,10 @@ impl Session {
     }
 
     pub(in crate::app) fn replace_movie_keyframe(self, id: String) {
-        if self.workspace_store().layers.get_untracked().len() > 1
+        if self.resources.workspace().layers.get_untracked().len() > 1
             || self
-                .workspace_store()
+                .resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .iter()
@@ -814,7 +821,7 @@ impl Session {
             return;
         }
 
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let overlays = project
@@ -835,7 +842,7 @@ impl Session {
     }
 
     pub(in crate::app) fn duplicate_movie_keyframe(self, id: String) {
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let Some(index) = project
@@ -866,7 +873,7 @@ impl Session {
         if dragged_id == target_id {
             return;
         }
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let Some(from) = project
@@ -909,7 +916,7 @@ impl Session {
             self.fail("transition duration must be zero or greater");
             return;
         }
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let Some(index) = project
@@ -940,7 +947,7 @@ impl Session {
     }
 
     pub(in crate::app) fn delete_movie_keyframe(self, id: String) {
-        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
+        let Some(mut project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         if project.scene_keyframes.len() <= 1 {
@@ -952,11 +959,12 @@ impl Session {
     }
 
     pub(in crate::app) fn seek_movie(self, seconds: f64) {
-        let Some(project) = self.presentation_store().movie().get_untracked() else {
+        let Some(project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let seconds = seconds.clamp(0.0, project.duration_seconds);
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::MovieTimeChanged(seconds));
         match project.evaluate(seconds) {
             Ok(scene) => self.apply_movie_scene(scene),
@@ -968,8 +976,8 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
-        let Some(project) = self.presentation_store().movie().get_untracked() else {
+        let presentation = self.resources.presentation();
+        let Some(project) = self.resources.presentation().movie().get_untracked() else {
             return;
         };
         let generation = presentation.preview_generation().wrapping_add(1);
@@ -998,9 +1006,11 @@ impl Session {
     }
 
     pub(in crate::app) fn stop_movie_preview(self) {
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::PreviewInvalidated);
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::MoviePlaybackChanged(false));
     }
 
@@ -1008,7 +1018,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         spawn_local(async move {
             let result =
                 async {

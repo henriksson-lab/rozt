@@ -21,7 +21,7 @@ pub(in crate::app) fn AnnotationSourceControl(landmarks: bool) -> impl IntoView 
     view! {
         <label>{if landmarks {"Landmark source image"} else {"Annotation source image"}}
             <select aria-label=if landmarks {"Landmark source image"} else {"Annotation source image"} on:change=move |e| { if session.activate_annotation_editor(landmarks) { session.switch_annotation_image(event_target_value(&e)); } }>
-                {move || session.workspace_store().layers.get().into_iter().map(|l| {
+                {move || session.resources.workspace().layers.get().into_iter().map(|l| {
                     let id = l.instance_id.clone();
                     view! { <option value=l.instance_id prop:selected=move || session.editor_target(landmarks).instance == id>{l.dataset_id}</option> }
                 }).collect_view()}
@@ -34,12 +34,12 @@ pub(in crate::app) fn AnnotationSourceControl(landmarks: bool) -> impl IntoView 
 pub(in crate::app) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
     let session = expect_context::<Session>();
     move || {
-        let _ = session.annotation_store().visibility.get();
-        let active = session.annotation_store().instance.get();
-        let images = session.workspace_store().layers.get();
-        let sources = session.annotation_store().peers.get();
-        let cut = session.workspace_store().crosshair.get()[plane.axes().2] as f64;
-        let time = session.workspace_store().timepoint.get() as i32;
+        let _ = session.resources.annotations().visibility.get();
+        let active = session.resources.annotations().instance.get();
+        let images = session.resources.workspace().layers.get();
+        let sources = session.resources.annotations().peers.get();
+        let cut = session.resources.workspace().crosshair.get()[plane.axes().2] as f64;
+        let time = session.resources.workspace().timepoint.get() as i32;
         let mut points = Vec::new();
         for image in images
             .iter()
@@ -76,7 +76,7 @@ pub(in crate::app) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView
                         plane,
                         cut,
                         time,
-                        session.annotation_store().slab.get().max(0.5),
+                        session.resources.annotations().slab.get().max(0.5),
                     ) else {
                         continue;
                     };
@@ -104,8 +104,8 @@ pub(in crate::app) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView
                     e.stop_propagation();
                     if session.activate_annotation_editor(!is_graph) && session.switch_annotation_image(instance.clone()) {
                         session.select_annotation_layer(Some(layer));
-                        session.annotation_store().dispatch(AnnotationCommand::SelectObject(Some(id)));
-                        session.annotation_store().dispatch(AnnotationCommand::SelectTool(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect }));
+                        session.resources.annotations().dispatch(AnnotationCommand::SelectObject(Some(id)));
+                        session.resources.annotations().dispatch(AnnotationCommand::SelectTool(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect }));
                     }
                 }/></g>
         }).collect_view()

@@ -12,8 +12,9 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 impl Session {
     pub(in crate::app) fn instance_overlay_requests(self) -> Vec<ImageInstanceOverlays> {
-        let states = self.placement_store().overlay_states().get_untracked();
-        self.workspace_store()
+        let states = self.resources.placement().overlay_states().get_untracked();
+        self.resources
+            .workspace()
             .layers
             .get_untracked()
             .into_iter()
@@ -49,7 +50,7 @@ impl Session {
                             opacity: s.opacity,
                             surface_only: false,
                             exclude_volume_boundary: false,
-                            t: self.workspace_store().timepoint.get_untracked(),
+                            t: self.resources.workspace().timepoint.get_untracked(),
                             segment_map_revision: None,
                         })
                         .collect(),
@@ -75,7 +76,7 @@ impl Session {
                             color_range: None,
                             size_by: None,
                             radius_pixels: Some(4.),
-                            t: Some(self.workspace_store().timepoint.get_untracked()),
+                            t: Some(self.resources.workspace().timepoint.get_untracked()),
                             categorical: false,
                             trails: None,
                         })
@@ -93,20 +94,23 @@ impl Session {
         };
         let requests = self.instance_overlay_requests();
         if requests.is_empty() {
-            self.placement_store()
+            self.resources
+                .placement()
                 .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
             return;
         }
         let key = InstanceOverlayKey(requests.clone());
         if self
-            .placement_store()
+            .resources
+            .placement()
             .display_markers()
             .get_untracked()
             .is_some_and(|(held, _)| held == key)
         {
             return;
         }
-        self.placement_store()
+        self.resources
+            .placement()
             .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
         let target =
             crate::api::route_target::<newvolim_api_contracts::endpoints::DisplayInstanceOverlays>(
@@ -127,7 +131,7 @@ impl Session {
             }
             match result {
                 Ok(markers) => {
-                    self.placement_store().apply(
+                    self.resources.placement().apply(
                         crate::app::PlacementCommand::DisplayMarkersLoaded {
                             key,
                             markers: Arc::new(markers),
@@ -147,7 +151,8 @@ impl Session {
         enabled: bool,
     ) {
         let mut state = self
-            .placement_store()
+            .resources
+            .placement()
             .overlay_states()
             .get_untracked()
             .get(instance)
@@ -162,12 +167,14 @@ impl Session {
         if enabled {
             list.push(name);
         }
-        self.placement_store()
+        self.resources
+            .placement()
             .apply(crate::app::PlacementCommand::OverlaySelectionChanged {
                 source: instance.to_owned(),
                 selection: Some(state),
             });
-        self.placement_store()
+        self.resources
+            .placement()
             .apply(crate::app::PlacementCommand::OverlayRevisionAdvanced);
         self.request_volume();
     }

@@ -23,7 +23,8 @@ impl Session {
             return;
         }
         let Some(layer) = self
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get_untracked()
             .into_iter()
@@ -40,7 +41,7 @@ impl Session {
         let edit = ImageInstancePlacementEdit {
             placement: pose,
             source_revision: layer.source_revision.clone(),
-            physical_unit: self.workspace_store().spatial_units.get_untracked()[0]
+            physical_unit: self.resources.workspace().spatial_units.get_untracked()[0]
                 .clone()
                 .unwrap_or_default(),
         };
@@ -54,7 +55,7 @@ impl Session {
     pub(in crate::app) fn import_placement(self, layer_id: u64, text: &str) -> Result<(), String> {
         let candidate: Candidate =
             serde_json::from_str(text).map_err(|e| format!("Candidate: {e}"))?;
-        let layers = self.workspace_store().layers.get_untracked();
+        let layers = self.resources.workspace().layers.get_untracked();
         let moving = layers
             .iter()
             .find(|l| l.layer_id == layer_id)
@@ -71,7 +72,7 @@ impl Session {
         {
             return Err("Candidate sources/revisions do not match these images".into());
         }
-        let unit = self.workspace_store().spatial_units.get_untracked()[0]
+        let unit = self.resources.workspace().spatial_units.get_untracked()[0]
             .clone()
             .unwrap_or_default();
         if candidate.physical_unit != unit {

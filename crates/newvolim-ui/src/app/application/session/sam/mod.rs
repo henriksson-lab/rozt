@@ -76,7 +76,8 @@ impl Session {
         }
 
         let shape = self
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get_untracked()
             .ok_or("image dimensions are unavailable for the SAM mask")?;

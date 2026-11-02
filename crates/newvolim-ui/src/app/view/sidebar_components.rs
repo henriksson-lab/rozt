@@ -8,6 +8,7 @@ use crate::api::{
     AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
     MovieOutputFormat, MovieTrack, ReviewOperation,
 };
+use crate::app::application::session::Session;
 use crate::app::core::image_group::ImageGroupControls;
 use crate::app::core::job_support::{job_state_name, BUILD_PYRAMID_DEFINITION};
 use crate::app::features::annotations::instance_annotations::AnnotationSourceControl;
@@ -21,7 +22,6 @@ use crate::app::services::feature_store::{
     label3d_mode_control, FeatureCommand, Label3dMode, LayerId,
 };
 use crate::app::services::http_client::js_error;
-use crate::app::application::session::Session;
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_state::is_identity_column;
@@ -50,7 +50,7 @@ pub(in crate::app) fn Sidebar() -> impl IntoView {
         <aside class="control-panel" class:hidden=move || !session.panel_open.get()>
             <div class="layer-block layer-block-first">
                 <h3>"Layers"</h3>
-                <Show when=move || session.workspace_store().layers.get().is_empty()>
+                <Show when=move || session.resources.workspace().layers.get().is_empty()>
                     <div class="hint">"No image layers yet."</div>
                 </Show>
                 <ImageGroupControls/>
@@ -98,23 +98,23 @@ fn BookmarkControls() -> impl IntoView {
                 }>"Save"</button>
             </div>
             <Show when=move||expanded.get()>
-                <Show when=move||!session.presentation_store().bookmarks().get().is_empty() fallback=||view!{<div class="hint">"No saved views."</div>}>
+                <Show when=move||!session.resources.presentation().bookmarks().get().is_empty() fallback=||view!{<div class="hint">"No saved views."</div>}>
                     <div class="movie-list">
-                        {move||session.presentation_store().bookmarks().get().into_iter().map(|bookmark|{
+                        {move||session.resources.presentation().bookmarks().get().into_iter().map(|bookmark|{
                             let open_id=bookmark.id.clone(); let update_enabled_id=bookmark.id.clone(); let update_id=bookmark.id.clone(); let share_id=bookmark.id.clone(); let delete_id=bookmark.id.clone(); let selected_id=bookmark.id.clone();
-                            view!{<div class="movie-list-row" class:selected=move||session.presentation_store().active_bookmark().get().is_some_and(|v|v.id==selected_id)>
+                            view!{<div class="movie-list-row" class:selected=move||session.resources.presentation().active_bookmark().get().is_some_and(|v|v.id==selected_id)>
                                 <button class="plain-button movie-open" on:click=move |_|session.open_bookmark(open_id.clone())><span>{bookmark.name}</span></button>
-                                <button class="icon-button" title="Replace with current view" disabled=move||!session.presentation_store().active_bookmark().get().is_some_and(|v|v.id==update_enabled_id) on:click=move |_|session.update_bookmark_from_current(update_id.clone())>"↻"</button>
+                                <button class="icon-button" title="Replace with current view" disabled=move||!session.resources.presentation().active_bookmark().get().is_some_and(|v|v.id==update_enabled_id) on:click=move |_|session.update_bookmark_from_current(update_id.clone())>"↻"</button>
                                 <button class="icon-button" title="Create shared link" on:click=move |_|session.share_bookmark(share_id.clone())>"↗"</button>
                                 <button class="icon-button" title="Delete bookmark" on:click=move |_|if window().confirm_with_message("Delete this bookmark?").unwrap_or(false){session.delete_bookmark(delete_id.clone())}>"×"</button>
                             </div>}
                         }).collect_view()}
                     </div>
                 </Show>
-                <Show when=move||!session.presentation_store().shared_views().get().is_empty()>
+                <Show when=move||!session.resources.presentation().shared_views().get().is_empty()>
                     <div class="hint">"Shared links"</div>
-                    <div class="movie-list">{move||session.presentation_store().shared_views().get().into_iter().map(|share|{
-                        let show_token=share.token.clone(); let revoke_token=share.token.clone(); let label=share.source_bookmark_id.as_deref().and_then(|id|session.presentation_store().bookmarks().get_untracked().into_iter().find(|bookmark|bookmark.id==id).map(|bookmark|bookmark.name)).unwrap_or_else(||"Current view".into());
+                    <div class="movie-list">{move||session.resources.presentation().shared_views().get().into_iter().map(|share|{
+                        let show_token=share.token.clone(); let revoke_token=share.token.clone(); let label=share.source_bookmark_id.as_deref().and_then(|id|session.resources.presentation().bookmarks().get_untracked().into_iter().find(|bookmark|bookmark.id==id).map(|bookmark|bookmark.name)).unwrap_or_else(||"Current view".into());
                         view!{<div class="movie-list-row">
                             <button class="plain-button movie-open" title="Show link" on:click=move |_|show_share_link(&format!("/?sharedView={show_token}"))><span>{label}</span><small>{share.token.chars().take(12).collect::<String>()}</small></button>
                             <button class="icon-button" title="Revoke shared link" on:click=move |_|if window().confirm_with_message("Revoke this shared link?").unwrap_or(false){session.revoke_shared_view(revoke_token.clone())}>"×"</button>
@@ -147,10 +147,10 @@ fn MovieControls(#[prop(optional)] initially_expanded: bool) -> impl IntoView {
                 }>"New"</button>
             </div>
             <Show when=move||expanded.get()>
-                <Show when=move||!session.presentation_store().movies().get().is_empty() fallback=||view!{<div class="hint">"No saved movies."</div>}>
+                <Show when=move||!session.resources.presentation().movies().get().is_empty() fallback=||view!{<div class="hint">"No saved movies."</div>}>
                     <div class="movie-list">
-                        {move||session.presentation_store().movies().get().into_iter().map(|movie|{let id=movie.id.clone();let delete_id=movie.id.clone();let selected_id=movie.id.clone();view!{
-                            <div class="movie-list-row" class:selected=move||session.presentation_store().movie().get().is_some_and(|active|active.id==selected_id)>
+                        {move||session.resources.presentation().movies().get().into_iter().map(|movie|{let id=movie.id.clone();let delete_id=movie.id.clone();let selected_id=movie.id.clone();view!{
+                            <div class="movie-list-row" class:selected=move||session.resources.presentation().movie().get().is_some_and(|active|active.id==selected_id)>
                                 <button class="plain-button movie-open" on:click=move |_|session.open_movie(id.clone())>
                                     <span>{movie.name}</span><small>{format!("{} keyframes · {:.1}s",movie.keyframe_count,movie.duration_seconds)}</small>
                                 </button>
@@ -161,7 +161,7 @@ fn MovieControls(#[prop(optional)] initially_expanded: bool) -> impl IntoView {
                         }}).collect_view()}
                     </div>
                 </Show>
-                {move||session.presentation_store().movie().get().map(|project|{
+                {move||session.resources.presentation().movie().get().map(|project|{
                     let duration=project.duration_seconds;
                     let movie_id=project.id.clone();
                     let movie_revision=project.revision;
@@ -172,7 +172,7 @@ fn MovieControls(#[prop(optional)] initially_expanded: bool) -> impl IntoView {
                         <div class="movie-editor">
                             <div class="row movie-actions">
                                 <button class="accent-button" on:click=move |_|session.add_movie_keyframe()>"Add keyframe"</button>
-                                <button class="plain-button" on:click=move |_|if session.presentation_store().movie_playing().get_untracked(){session.stop_movie_preview()}else{session.preview_movie()}>{move||if session.presentation_store().movie_playing().get(){"Stop"}else{"Preview"}}</button>
+                                <button class="plain-button" on:click=move |_|if session.resources.presentation().movie_playing().get_untracked(){session.stop_movie_preview()}else{session.preview_movie()}>{move||if session.resources.presentation().movie_playing().get(){"Stop"}else{"Preview"}}</button>
                             </div>
                             <div class="row movie-template">
                                 <select aria-label="Movie template" on:change=move|ev|template.set(event_target_value(&ev))>
@@ -189,9 +189,9 @@ fn MovieControls(#[prop(optional)] initially_expanded: bool) -> impl IntoView {
                                 <button class="plain-button" on:click=move |_|session.apply_movie_template(&template.get_untracked())>"Apply template"</button>
                             </div>
                             <input class="movie-scrubber" aria-label="Movie time" type="range" min="0" max=duration.to_string() step="0.01"
-                                prop:value=move||session.presentation_store().movie_time().get().to_string()
+                                prop:value=move||session.resources.presentation().movie_time().get().to_string()
                                 on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.stop_movie_preview();session.seek_movie(value)}/>
-                            <div class="movie-time">{move||format!("{:.2} / {:.2} s",session.presentation_store().movie_time().get(),duration)}</div>
+                            <div class="movie-time">{move||format!("{:.2} / {:.2} s",session.resources.presentation().movie_time().get(),duration)}</div>
                             <div class="movie-storyboard">
                                 {project.scene_keyframes.iter().cloned().enumerate().map(|(index,keyframe)|{
                                     let seek=keyframe.at_seconds;
@@ -259,23 +259,23 @@ fn MovieControls(#[prop(optional)] initially_expanded: bool) -> impl IntoView {
                             </details>
                             <div class="movie-overlay-settings">
                                 <label><input type="checkbox" prop:checked=overlays.scale_bar on:change=move|event|{
-                                    if let Some(movie)=session.presentation_store().movie().get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(event_target_checked(&event),current.timestamp,current.title)}
+                                    if let Some(movie)=session.resources.presentation().movie().get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(event_target_checked(&event),current.timestamp,current.title)}
                                 }/>" Scale bar"</label>
                                 <label><input type="checkbox" prop:checked=overlays.timestamp on:change=move|event|{
-                                    if let Some(movie)=session.presentation_store().movie().get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(current.scale_bar,event_target_checked(&event),current.title)}
+                                    if let Some(movie)=session.resources.presentation().movie().get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(current.scale_bar,event_target_checked(&event),current.title)}
                                 }/>" Time"</label>
                                 <label class="movie-title">"Title"<input type="text" placeholder="none" prop:value=overlays.title.unwrap_or_default() on:change=move|event|{
-                                    if let Some(movie)=session.presentation_store().movie().get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(current.scale_bar,current.timestamp,Some(event_target_value(&event)))}
+                                    if let Some(movie)=session.resources.presentation().movie().get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(current.scale_bar,current.timestamp,Some(event_target_value(&event)))}
                                 }/></label>
                             </div>
                             <div class="movie-export-settings">
                                 <label>"Width" <input type="number" min="16" max="8192" prop:value=project.default_render.width.to_string()
-                                    on:change=move|ev|if let Ok(width)=event_target_value(&ev).parse(){if let Some(movie)=session.presentation_store().movie().get_untracked(){session.update_movie_render_settings(width,movie.default_render.height,movie.default_render.frames_per_second,movie.default_render.format)}}/></label>
+                                    on:change=move|ev|if let Ok(width)=event_target_value(&ev).parse(){if let Some(movie)=session.resources.presentation().movie().get_untracked(){session.update_movie_render_settings(width,movie.default_render.height,movie.default_render.frames_per_second,movie.default_render.format)}}/></label>
                                 <label>"Height" <input type="number" min="16" max="8192" prop:value=project.default_render.height.to_string()
-                                    on:change=move|ev|if let Ok(height)=event_target_value(&ev).parse(){if let Some(movie)=session.presentation_store().movie().get_untracked(){session.update_movie_render_settings(movie.default_render.width,height,movie.default_render.frames_per_second,movie.default_render.format)}}/></label>
+                                    on:change=move|ev|if let Ok(height)=event_target_value(&ev).parse(){if let Some(movie)=session.resources.presentation().movie().get_untracked(){session.update_movie_render_settings(movie.default_render.width,height,movie.default_render.frames_per_second,movie.default_render.format)}}/></label>
                                 <label>"FPS" <input type="number" min="1" max="240" prop:value=project.default_render.frames_per_second.to_string()
-                                    on:change=move|ev|if let Ok(fps)=event_target_value(&ev).parse(){if let Some(movie)=session.presentation_store().movie().get_untracked(){session.update_movie_render_settings(movie.default_render.width,movie.default_render.height,fps,movie.default_render.format)}}/></label>
-                                <label>"Format" <select on:change=move|ev|{let format=match event_target_value(&ev).as_str(){"webm"=>MovieOutputFormat::WebmVp9,"frames"=>MovieOutputFormat::PngSequence,_=>MovieOutputFormat::Mp4H264};if let Some(movie)=session.presentation_store().movie().get_untracked(){session.update_movie_render_settings(movie.default_render.width,movie.default_render.height,movie.default_render.frames_per_second,format)}}>
+                                    on:change=move|ev|if let Ok(fps)=event_target_value(&ev).parse(){if let Some(movie)=session.resources.presentation().movie().get_untracked(){session.update_movie_render_settings(movie.default_render.width,movie.default_render.height,fps,movie.default_render.format)}}/></label>
+                                <label>"Format" <select on:change=move|ev|{let format=match event_target_value(&ev).as_str(){"webm"=>MovieOutputFormat::WebmVp9,"frames"=>MovieOutputFormat::PngSequence,_=>MovieOutputFormat::Mp4H264};if let Some(movie)=session.resources.presentation().movie().get_untracked(){session.update_movie_render_settings(movie.default_render.width,movie.default_render.height,movie.default_render.frames_per_second,format)}}>
                                     <option value="mp4" prop:selected=project.default_render.format==MovieOutputFormat::Mp4H264>"MP4 / H.264"</option>
                                     <option value="webm" prop:selected=project.default_render.format==MovieOutputFormat::WebmVp9>"WebM / VP9"</option>
                                     <option value="frames" prop:selected=project.default_render.format==MovieOutputFormat::PngSequence>"PNG sequence"</option>
@@ -453,38 +453,38 @@ fn SamObjectControls() -> impl IntoView {
             <div class="sam-object-settings">
                 <label class="compact-control">"Model"
                     <select aria-label="Segmentation model" title="Immutable model revision used for preview and acceptance"
-                        disabled=move || session.segmentation_store().models().get().is_empty()
+                        disabled=move || session.resources.segmentation().models().get().is_empty()
                         on:change=move |ev| {
                             let revision = event_target_value(&ev);
-                            session.segmentation_store().apply(crate::app::SegmentationCommand::ModelSelected((!revision.is_empty()).then_some(revision)));
-                            session.segmentation_store().apply(crate::app::SegmentationCommand::PreviewChanged(None));
-                            session.segmentation_store().apply(crate::app::SegmentationCommand::CorrectionsLoaded(Vec::new()));
-                            session.segmentation_store().apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
+                            session.resources.segmentation().apply(crate::app::SegmentationCommand::ModelSelected((!revision.is_empty()).then_some(revision)));
+                            session.resources.segmentation().apply(crate::app::SegmentationCommand::PreviewChanged(None));
+                            session.resources.segmentation().apply(crate::app::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+                            session.resources.segmentation().apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
                             session.queue_sam_work_area_save();
                             session.dispatch_ui(crate::app::SessionUiCommand::StatusChanged("Segmentation model changed; run Preview again".into()));
                         }>
-                        <Show when=move || !session.segmentation_store().models().get().is_empty()
+                        <Show when=move || !session.resources.segmentation().models().get().is_empty()
                             fallback=|| view! { <option value="">"Development predictor"</option> }>
-                            {move || session.segmentation_store().models().get().into_iter().filter(|model| !model.archived).map(|model| {
+                            {move || session.resources.segmentation().models().get().into_iter().filter(|model| !model.archived).map(|model| {
                                 let revision = model.revision_id.clone();
                                 let selected_revision = revision.clone();
                                 let label = if model.deployment_aliases.is_empty() { model.display_name } else {
                                     format!("{} ({})", model.display_name, model.deployment_aliases.join(", "))
                                 };
-                                view! { <option value=revision prop:selected=move || session.segmentation_store().model_revision_id().get().as_deref() == Some(selected_revision.as_str())>{label}</option> }
+                                view! { <option value=revision prop:selected=move || session.resources.segmentation().model_revision_id().get().as_deref() == Some(selected_revision.as_str())>{label}</option> }
                             }).collect_view()}
                         </Show>
                     </select>
                 </label>
                 <div class="sam-type-list" aria-label="SAM annotation types">
                     <span class="sam-list-label">"Types"</span>
-                    {move || session.segmentation_store().label_schema().get().classes.into_iter()
+                    {move || session.resources.segmentation().label_schema().get().classes.into_iter()
                         .filter(|class| !class.disabled)
                         .map(|class| {
                             let class_id = class.class_id;
                             let color = class.color_rgba;
                             view! {
-                                <button class="sam-type-row" class:active=move || session.segmentation_store().active_class_id().get() == class_id
+                                <button class="sam-type-row" class:active=move || session.resources.segmentation().active_class_id().get() == class_id
                                     title="Select this annotation type"
                                     on:click=move |_| session.set_sam_annotation_type(class_id)>
                                     <span class="sam-type-color" style:background-color=format!("rgba({},{},{},{})", color[0], color[1], color[2], f64::from(color[3])/255.0)></span>
@@ -497,27 +497,27 @@ fn SamObjectControls() -> impl IntoView {
                     <button class="plain-button" on:click=move |_| session.new_sam_annotation_type()>"New type…"</button>
                     <button class="plain-button" on:click=move |_| session.rename_sam_annotation_type()>"Rename…"</button>
                     <button class="plain-button"
-                        disabled=move || !session.segmentation_store().work_areas().get().iter().any(|area| !area.published_results.is_empty())
+                        disabled=move || !session.resources.segmentation().work_areas().get().iter().any(|area| !area.published_results.is_empty())
                         title="Copy the saved labels, prompts, image settings, and type names into an immutable training set"
                         on:click=move |_| session.create_sam_training_snapshot()>"Create training set…"</button>
                 </div>
             </div>
-            <Show when=move || !session.segmentation_store().work_areas().get().is_empty()
+            <Show when=move || !session.resources.segmentation().work_areas().get().is_empty()
                 fallback=|| view! { <div class="hint">"No work areas."</div> }>
-                <For each=move || session.segmentation_store().work_areas().get() key=|area|area.id.clone() children=move|area| {
+                <For each=move || session.resources.segmentation().work_areas().get() key=|area|area.id.clone() children=move|area| {
                     let id = area.id.clone();
                     let disclosure_id = id.clone();
                     let select_id = id.clone();
                     let delete_id = id.clone();
-                    let active = session.segmentation_store().work_area().get().as_ref().is_some_and(|selected| selected.id == id);
+                    let active = session.resources.segmentation().work_area().get().as_ref().is_some_and(|selected| selected.id == id);
                     let result_count = area.published_results.len();
-                    let expanded = Signal::derive(move || session.presentation_store().sam_card_expanded().get().get(&id).copied().unwrap_or(false));
+                    let expanded = Signal::derive(move || session.resources.presentation().sam_card_expanded().get().get(&id).copied().unwrap_or(false));
                     view! {
                         <LayerCardShell class="sam-object-card" expanded=expanded
                             disclosure_label="Show or hide SAM objects"
                             on_toggle=Callback::new(move |_| {
-                                let next = !session.presentation_store().sam_card_expanded().get_untracked().get(&disclosure_id).copied().unwrap_or(false);
-                                session.presentation_store().apply(crate::app::PresentationCommand::SamCardDisclosure { id: disclosure_id.clone(), expanded: next });
+                                let next = !session.resources.presentation().sam_card_expanded().get_untracked().get(&disclosure_id).copied().unwrap_or(false);
+                                session.resources.presentation().apply(crate::app::PresentationCommand::SamCardDisclosure { id: disclosure_id.clone(), expanded: next });
                             })
                             header=Box::new(move || view! {
                                 <button class="card-title sam-area-title" class:active=active
@@ -581,19 +581,19 @@ fn label_color_domains(
 fn FeatureControls() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
-        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Labels)) && !session.feature_store().label_layers().get().is_empty()>
-            <div class="layer-block"><h3>"Labels" <Show when=move||session.feature_store().label_layers().get().iter().any(|label|label.selections().next().is_some())><button class="plain-button compact-button" title="Clear every label selection" on:click=move|_|session.clear_label_selection()>"Unselect"</button></Show></h3>
-            <For each=move||session.feature_store().label_layers().get() key=|label|label.id().clone() children=move|label|{let name=label.summary.name.clone();let expand_name=name.clone();let expanded_id=LayerId::new(name.clone());let expanded=Signal::derive(move||session.feature_store().label_layers().get().iter().find(|candidate|candidate.id()==&expanded_id).is_some_and(|candidate|candidate.expanded));let title_name=name.clone();let label_visible=label.visible;let edit_name=name.clone();let opacity_name=name.clone();let color_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let fragment_name=name.clone();let isolate_name=name.clone();let all_shape_name=name.clone();let all_shade_name=name.clone();let selected_color_mode_name=name.clone();let selected_color_name=name.clone();let shade_name=name.clone();let shape_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;let selection_count=label.selections().count();let timepoints=label.summary.timepoints;let has_color_table=label.summary.has_color_table;let color_domains=label_color_domains(label.summary.identity_graph.as_ref());view!{
+        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Labels)) && !session.resources.features().label_layers().get().is_empty()>
+            <div class="layer-block"><h3>"Labels" <Show when=move||session.resources.features().label_layers().get().iter().any(|label|label.selections().next().is_some())><button class="plain-button compact-button" title="Clear every label selection" on:click=move|_|session.clear_label_selection()>"Unselect"</button></Show></h3>
+            <For each=move||session.resources.features().label_layers().get() key=|label|label.id().clone() children=move|label|{let name=label.summary.name.clone();let expand_name=name.clone();let expanded_id=LayerId::new(name.clone());let expanded=Signal::derive(move||session.resources.features().label_layers().get().iter().find(|candidate|candidate.id()==&expanded_id).is_some_and(|candidate|candidate.expanded));let title_name=name.clone();let label_visible=label.visible;let edit_name=name.clone();let opacity_name=name.clone();let color_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let fragment_name=name.clone();let isolate_name=name.clone();let all_shape_name=name.clone();let all_shade_name=name.clone();let selected_color_mode_name=name.clone();let selected_color_name=name.clone();let shade_name=name.clone();let shape_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;let selection_count=label.selections().count();let timepoints=label.summary.timepoints;let has_color_table=label.summary.has_color_table;let color_domains=label_color_domains(label.summary.identity_graph.as_ref());view!{
                 <LayerCardShell expanded=expanded disclosure_label="Show or hide label settings"
                     on_toggle=Callback::new(move|_|session.dispatch_feature(FeatureCommand::ToggleExpanded{layer:LayerId::new(expand_name.clone())}))
                     header=Box::new(move||view!{
                         <label class="card-title" title=title_name.clone()><input type="checkbox" prop:checked=label_visible on:change=move|ev|session.dispatch_feature(FeatureCommand::SetVisible{layer:LayerId::new(edit_name.clone()),value:event_target_checked(&ev)})/>{title_name.clone()}</label>
-                        {(timepoints>1).then(||{let count=timepoints;view!{<span class="layer-meta">{move||format!("frame {} of {count}",session.workspace_store().timepoint.get().min(count-1)+1)}</span>}})}
+                        {(timepoints>1).then(||{let count=timepoints;view!{<span class="layer-meta">{move||format!("frame {} of {count}",session.resources.workspace().timepoint.get().min(count-1)+1)}</span>}})}
                         {(selection_count>0).then(||view!{<span class="layer-meta">{format!("{selection_count} selected")}</span>})}
                         <LabelCardMenu name=delete_name has_color_table=has_color_table/>
                     }.into_any())>
                         <label class="compact-control">"Opacity" <input type="range" min="0" max="1" step="0.05" prop:value=label.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.dispatch_feature(FeatureCommand::SetOpacity{layer:LayerId::new(opacity_name.clone()),value})}/></label>
-                        {(!color_domains.is_empty()).then(||view!{<label class="compact-control">"Color by "<select disabled=move||session.feature_store().trail_settings().get().selected_only title="Track colours are kept while isolating the selected track or lineage" on:change=move|ev|{let value=event_target_value(&ev);let target=if value.is_empty(){None}else{ngff_label_map::DomainId::new(value).ok()};session.dispatch_feature(FeatureCommand::SetColorDomain{layer:LayerId::new(color_name.clone()),value:target});}><option value="" prop:selected=label.color_domain.is_none()>"Object ID"</option>{color_domains.into_iter().map(|(domain,role)|{let value=domain.as_str().to_owned();let selected=label.color_domain.as_ref()==Some(&domain);let title=match role.as_str(){"track"=>"Track ID","lineage"=>"Lineage","class"=>"Class",_=>role.as_str()}.to_owned();view!{<option value=value prop:selected=selected>{title}</option>}}).collect_view()}</select></label>})}
+                        {(!color_domains.is_empty()).then(||view!{<label class="compact-control">"Color by "<select disabled=move||session.resources.features().trail_settings().get().selected_only title="Track colours are kept while isolating the selected track or lineage" on:change=move|ev|{let value=event_target_value(&ev);let target=if value.is_empty(){None}else{ngff_label_map::DomainId::new(value).ok()};session.dispatch_feature(FeatureCommand::SetColorDomain{layer:LayerId::new(color_name.clone()),value:target});}><option value="" prop:selected=label.color_domain.is_none()>"Object ID"</option>{color_domains.into_iter().map(|(domain,role)|{let value=domain.as_str().to_owned();let selected=label.color_domain.as_ref()==Some(&domain);let title=match role.as_str(){"track"=>"Track ID","lineage"=>"Lineage","class"=>"Class",_=>role.as_str()}.to_owned();view!{<option value=value prop:selected=selected>{title}</option>}}).collect_view()}</select></label>})}
                         <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|session.dispatch_feature(FeatureCommand::SetOutline{layer:LayerId::new(outline_name.clone()),value:event_target_checked(&ev)})/>" Outlines"</label><label title="Highlight only the boundary of the label under the mouse"><input type="checkbox" prop:checked=label.hover_outline on:change=move|ev|session.dispatch_feature(FeatureCommand::SetHoverOutline{layer:LayerId::new(hover_outline_name.clone()),value:event_target_checked(&ev)})/>" Hovered border"</label></div>
                         <div class="row label-visualization-controls">
                             <label title="Tint individual source fragments and show seams inside mapped objects"><input type="checkbox" disabled=!can_edit_map prop:checked=label.show_fragments on:change=move|ev|session.dispatch_feature(FeatureCommand::SetShowFragments{layer:LayerId::new(fragment_name.clone()),value:event_target_checked(&ev)})/>" Fragment structure"</label>
@@ -619,9 +619,9 @@ fn FeatureControls() -> impl IntoView {
                 </LayerCardShell>
             }}/></div>
         </Show>
-        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Measurements)) && !session.measurement_store().measurement_tables().get().is_empty()>
+        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Measurements)) && !session.resources.measurements().measurement_tables().get().is_empty()>
             <div class="layer-block"><h3>"Measurement tables"</h3>
-            <For each=move||session.measurement_store().measurement_tables().get() key=|table|table.summary.name.clone() children=move|table|{let name=table.summary.name.clone();let expand_name=name.clone();let color_name=name.clone();let delete_name=name.clone();view!{
+            <For each=move||session.resources.measurements().measurement_tables().get() key=|table|table.summary.name.clone() children=move|table|{let name=table.summary.name.clone();let expand_name=name.clone();let color_name=name.clone();let delete_name=name.clone();view!{
                 <div class="feature-card"><div class="card-header">
                     <button class="card-disclosure" aria-label="Show or hide measurement settings" aria-expanded=table.expanded.to_string() on:click=move|_|session.dispatch_feature(FeatureCommand::ToggleMeasurementExpanded{table:expand_name.clone()})>{if table.expanded{"▼"}else{"▶"}}</button>
                     <span class="card-title">{name.clone()}</span><span class="layer-meta">{format!("{} rows{}",table.summary.count,table.summary.region.as_ref().map(|v|format!(" · {v}")).unwrap_or_default())}</span>
@@ -634,9 +634,9 @@ fn FeatureControls() -> impl IntoView {
                 </div>
             }}/></div>
         </Show>
-        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Measurements)) && !session.measurement_store().object_layers().get().is_empty()>
+        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Measurements)) && !session.resources.measurements().object_layers().get().is_empty()>
             <div class="layer-block"><h3>"Objects & measurements"</h3>
-            <For each=move||session.measurement_store().object_layers().get() key=|layer|layer.id().clone() children=move|layer|{let name=layer.summary.name.clone();let count_plane=session.presentation_store().view_mode().get().single_plane().unwrap_or(Plane::Xy);let drawn=session.measurement_store().object_drawn_counts().get()[count_plane.index()].get(&name).copied().unwrap_or(0);let table_status=match layer.summary.timepoints{Some(count)=>format!("{} rows · t {}/{}",layer.summary.count,session.workspace_store().timepoint.get()+1,count),None=>format!("{} rows",layer.summary.count)};let view_status=if *layer.plane_too_dense.get(count_plane){format!("{} detections in view · zoom in to show them (limit 100,000)",layer.plane_totals.get(count_plane))}else if layer.visible&&*layer.plane_decimated.get(count_plane){format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.plane_points.get(count_plane).len(),layer.plane_totals.get(count_plane))}else if layer.visible&&drawn!=layer.plane_points.get(count_plane).len(){format!("{drawn} drawn · {} loaded",layer.plane_points.get(count_plane).len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()};let gated_count=session.measurement_store().gate_editor().get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let expand_name=name.clone();let expanded_id=LayerId::new(name.clone());let expanded=Signal::derive(move||session.measurement_store().object_layers().get().iter().find(|candidate|candidate.id()==&expanded_id).is_some_and(|candidate|candidate.expanded));let header_name=name.clone();let menu_name=name.clone();let object_visible=layer.visible;let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let size_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let restore_name=name.clone();let undo_name=name.clone();let isolate_3d_name=name.clone();let selected_id=selected_object_id(&layer);let tracking=session.feature_store().tracking().get();view!{
+            <For each=move||session.resources.measurements().object_layers().get() key=|layer|layer.id().clone() children=move|layer|{let name=layer.summary.name.clone();let count_plane=session.resources.presentation().view_mode().get().single_plane().unwrap_or(Plane::Xy);let drawn=session.resources.measurements().object_drawn_counts().get()[count_plane.index()].get(&name).copied().unwrap_or(0);let table_status=match layer.summary.timepoints{Some(count)=>format!("{} rows · t {}/{}",layer.summary.count,session.resources.workspace().timepoint.get()+1,count),None=>format!("{} rows",layer.summary.count)};let view_status=if *layer.plane_too_dense.get(count_plane){format!("{} detections in view · zoom in to show them (limit 100,000)",layer.plane_totals.get(count_plane))}else if layer.visible&&*layer.plane_decimated.get(count_plane){format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.plane_points.get(count_plane).len(),layer.plane_totals.get(count_plane))}else if layer.visible&&drawn!=layer.plane_points.get(count_plane).len(){format!("{drawn} drawn · {} loaded",layer.plane_points.get(count_plane).len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()};let gated_count=session.resources.measurements().gate_editor().get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let expand_name=name.clone();let expanded_id=LayerId::new(name.clone());let expanded=Signal::derive(move||session.resources.measurements().object_layers().get().iter().find(|candidate|candidate.id()==&expanded_id).is_some_and(|candidate|candidate.expanded));let header_name=name.clone();let menu_name=name.clone();let object_visible=layer.visible;let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let size_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let restore_name=name.clone();let undo_name=name.clone();let isolate_3d_name=name.clone();let selected_id=selected_object_id(&layer);let tracking=session.resources.features().tracking().get();view!{
                 <LayerCardShell expanded=expanded disclosure_label="Show or hide object settings"
                     on_toggle=Callback::new(move|_|session.dispatch_feature(FeatureCommand::ToggleObjectExpanded{layer:LayerId::new(expand_name.clone())}))
                     header=Box::new(move||view!{
@@ -647,14 +647,14 @@ fn FeatureControls() -> impl IntoView {
                     <div class="row"><label>"Color "<input type="color" prop:value=color_hex(layer.color) on:input=move|ev|if let Some(value)=parse_color_hex(&event_target_value(&ev)){session.dispatch_feature(FeatureCommand::SetObjectColor{layer:LayerId::new(color_name.clone()),value})}/></label></div>
                     <label class="compact-control">"Size"<input type="range" min="2" max="40" step="1" prop:value=layer.size.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.dispatch_feature(FeatureCommand::SetObjectSize{layer:LayerId::new(size_name.clone()),value})}/></label>
                     <label class="compact-control">"Opacity"<input type="range" min="0" max="1" step="0.05" prop:value=layer.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.dispatch_feature(FeatureCommand::SetObjectOpacity{layer:LayerId::new(opacity_name.clone()),value})}/></label>
-                    <label class="compact-control">"Show"<select on:change=move|ev|{let value=match event_target_value(&ev).as_str(){"toggled"=>ObjectDisplayMode::Toggled,"gated"=>ObjectDisplayMode::Gated,_=>ObjectDisplayMode::All};session.dispatch_feature(FeatureCommand::SetObjectDisplayMode{layer:LayerId::new(mode_name.clone()),value})}><option value="all" prop:selected=layer.display_mode==ObjectDisplayMode::All>"all"</option><option value="toggled" prop:selected=layer.display_mode==ObjectDisplayMode::Toggled>"toggled"</option><option value="gated" disabled=move||session.measurement_store().gate_editor().get().as_ref().is_none_or(|editor|editor.object_name!=gate_mode_name||editor.gate.all.is_empty()) prop:selected=layer.display_mode==ObjectDisplayMode::Gated>"gated"</option></select></label>
+                    <label class="compact-control">"Show"<select on:change=move|ev|{let value=match event_target_value(&ev).as_str(){"toggled"=>ObjectDisplayMode::Toggled,"gated"=>ObjectDisplayMode::Gated,_=>ObjectDisplayMode::All};session.dispatch_feature(FeatureCommand::SetObjectDisplayMode{layer:LayerId::new(mode_name.clone()),value})}><option value="all" prop:selected=layer.display_mode==ObjectDisplayMode::All>"all"</option><option value="toggled" prop:selected=layer.display_mode==ObjectDisplayMode::Toggled>"toggled"</option><option value="gated" disabled=move||session.resources.measurements().gate_editor().get().as_ref().is_none_or(|editor|editor.object_name!=gate_mode_name||editor.gate.all.is_empty()) prop:selected=layer.display_mode==ObjectDisplayMode::Gated>"gated"</option></select></label>
                     <label title="Render only the selected object from this table in the 3D view"><input type="checkbox" disabled=selected_id.is_none() prop:checked=layer.isolate_selected_3d on:change=move|ev|session.dispatch_feature(FeatureCommand::SetObjectIsolateSelected3d{layer:LayerId::new(isolate_3d_name.clone()),value:event_target_checked(&ev)})/><span>" Only selected in 3D"</span></label>
                     {layer.review.as_ref().map(|review|view!{<div class="feature-inspection">{format!("{} total · {} toggled{} · {} deleted",review.total,review.toggled,gated_count.map(|count|format!(" · {count} gated")).unwrap_or_default(),review.deleted)}</div>})}
                     {layer.review.as_ref().filter(|review|review.can_undo).map(|_|view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(undo_name.clone(),Vec::new(),ReviewOperation::Undo)>"Undo gate application"</button>})}
                     {layer.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<details><summary>{format!("Recently deleted ({})",review.recently_deleted.len())}</summary><div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div></details>})}
                     {layer.summary.has_z.then(||view!{<label class="compact-control">"Z slab"<input type="range" min="0" max="64" step="1" prop:value=layer.slab.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.dispatch_feature(FeatureCommand::SetObjectSlab{layer:LayerId::new(slab_name.clone()),value})}/></label>})}
                     {let categorical_name=name.clone();view!{<label title="Colour each value of the column by its own hashed colour (as label ids are) instead of on a ramp"><input type="checkbox" prop:checked=layer.categorical on:change=move|ev|session.dispatch_feature(FeatureCommand::SetObjectCategorical{layer:LayerId::new(categorical_name.clone()),value:event_target_checked(&ev)})/>" Categorical colours"</label>}}
-                    <label class="compact-control">"Color by"<select on:change=move|ev|{let value:Option<usize>=event_target_value(&ev).parse().ok();let current=session.measurement_store().object_layers().get_untracked().into_iter().find(|v|v.id().as_str()==color_by_name);if let Some(current)=current{let tracked=session.feature_store().tracking().get_untracked();let categorical=value.and_then(|i|current.summary.columns.get(i)).is_some_and(|column|is_identity_column(&column.name,&current.summary,&tracked));session.dispatch_feature(FeatureCommand::SetObjectColorBy{layer:LayerId::new(color_by_name.clone()),value,categorical})}}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
+                    <label class="compact-control">"Color by"<select on:change=move|ev|{let value:Option<usize>=event_target_value(&ev).parse().ok();let current=session.resources.measurements().object_layers().get_untracked().into_iter().find(|v|v.id().as_str()==color_by_name);if let Some(current)=current{let tracked=session.resources.features().tracking().get_untracked();let categorical=value.and_then(|i|current.summary.columns.get(i)).is_some_and(|column|is_identity_column(&column.name,&current.summary,&tracked));session.dispatch_feature(FeatureCommand::SetObjectColorBy{layer:LayerId::new(color_by_name.clone()),value,categorical})}}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
                     <label class="compact-control" title="3D marker size: a numeric voxel-count column draws each object as a sphere of that volume">"3D size by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.dispatch_feature(FeatureCommand::SetObjectSizeBy{layer:LayerId::new(size_by_name.clone()),value})}><option value="">"fixed (Size)"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.size_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
                     <details class="object-filter-menu"><summary>"Measurement filters"</summary><div>
                     {layer.summary.columns.iter().enumerate()
@@ -684,14 +684,14 @@ fn FeatureControls() -> impl IntoView {
                     {layer.selected.clone().map(|selected|view!{<ObjectInspectionTable value=selected.values/>})}
                 </LayerCardShell>
             }}/>
-            {move||session.measurement_store().object_marker_stats().get().filter(|_|session.measurement_store().object_layers().get().iter().any(|v|v.visible)).map(|(shown,total)|view!{<div class="feature-inspection" title="Above the 3D budget a deterministic hash of each object ID selects an unbiased sample">{if shown<total{format!("3D: showing {shown} of {total} detections (sampled)")}else{format!("3D: showing all {total} detections")}}</div>})}
-            <Show when=move||!session.feature_store().label_layers().get().is_empty()><button class="plain-button" on:click=move|_|{let labels=session.feature_store().label_layers().get_untracked();let objects=session.measurement_store().object_layers().get_untracked();if let(Some(label),Some(object))=(labels.first(),objects.first()){session.count_regions(label.summary.name.clone(),object.summary.name.clone())}}>"Count objects by atlas region"</button></Show>
-            <Show when=move||!session.feature_store().region_counts().get().is_empty()><div class="region-counts">{move||session.feature_store().region_counts().get().into_iter().take(100).map(|row|view!{<div><span>{row.acronym.or(row.name).unwrap_or_else(||format!("ID {}",row.id))}</span><strong>{row.count}</strong></div>}).collect_view()}</div></Show>
+            {move||session.resources.measurements().object_marker_stats().get().filter(|_|session.resources.measurements().object_layers().get().iter().any(|v|v.visible)).map(|(shown,total)|view!{<div class="feature-inspection" title="Above the 3D budget a deterministic hash of each object ID selects an unbiased sample">{if shown<total{format!("3D: showing {shown} of {total} detections (sampled)")}else{format!("3D: showing all {total} detections")}}</div>})}
+            <Show when=move||!session.resources.features().label_layers().get().is_empty()><button class="plain-button" on:click=move|_|{let labels=session.resources.features().label_layers().get_untracked();let objects=session.resources.measurements().object_layers().get_untracked();if let(Some(label),Some(object))=(labels.first(),objects.first()){session.count_regions(label.summary.name.clone(),object.summary.name.clone())}}>"Count objects by atlas region"</button></Show>
+            <Show when=move||!session.resources.features().region_counts().get().is_empty()><div class="region-counts">{move||session.resources.features().region_counts().get().into_iter().take(100).map(|row|view!{<div><span>{row.acronym.or(row.name).unwrap_or_else(||format!("ID {}",row.id))}</span><strong>{row.count}</strong></div>}).collect_view()}</div></Show>
             </div>
         </Show>
-        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Labels)) && !session.feature_store().segmentation_trash().get().is_empty()>
+        <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Labels)) && !session.resources.features().segmentation_trash().get().is_empty()>
             <div class="layer-block"><details><summary>"Segmentation trash"</summary>
-                {move||session.feature_store().segmentation_trash().get().into_iter().map(|entry|{let id=entry.id.clone();view!{<div class="row trash-entry"><span>{format!("{}{}{}",entry.name,if entry.labels{" · labels"}else{""},if entry.objects{" · objects"}else{""})}</span><button class="plain-button" on:click=move|_|session.restore_segmentation(id.clone())>"Restore"</button></div>}}).collect_view()}
+                {move||session.resources.features().segmentation_trash().get().into_iter().map(|entry|{let id=entry.id.clone();view!{<div class="row trash-entry"><span>{format!("{}{}{}",entry.name,if entry.labels{" · labels"}else{""},if entry.objects{" · objects"}else{""})}</span><button class="plain-button" on:click=move|_|session.restore_segmentation(id.clone())>"Restore"</button></div>}}).collect_view()}
             </details></div>
         </Show>
     }
@@ -743,7 +743,7 @@ fn LandmarkControls() -> impl IntoView {
             <div class="row">
                 <select aria-label="Active landmark layer" on:change=move |ev| {
                     session.select_annotation_layer(event_target_value(&ev).parse().ok());
-                    session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect));
+                    session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect));
                 }>
                     <option value="">"Select landmark layer…"</option>
                     {move || session.editor_layers(true).into_iter()
@@ -760,8 +760,8 @@ fn LandmarkControls() -> impl IntoView {
                         prop:value=move || active().map(|layer| layer.save_target).unwrap_or_default()
                         on:input=move |ev| {
                             let target = event_target_value(&ev);
-                            if let Some(layer) = session.annotation_store().layer.get_untracked() {
-                                session.annotation_store().change_layer_save_target(layer, target);
+                            if let Some(layer) = session.resources.annotations().layer.get_untracked() {
+                                session.resources.annotations().change_layer_save_target(layer, target);
                             }
                         }/>
                     <button class="plain-button" on:click=move |_| session.save_annotations()>"Save"</button>
@@ -787,8 +787,8 @@ fn LandmarkControls() -> impl IntoView {
                             class:active=move || session.editor_target(true).selected == Some(id)
                             title=format!("{} {}", landmark.landmark_id, kind)
                             on:click=move |_| {
-                                session.annotation_store().dispatch(AnnotationCommand::SelectObject(Some(id)));
-                                session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect));
+                                session.resources.annotations().dispatch(AnnotationCommand::SelectObject(Some(id)));
+                                session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect));
                             }>{if kind.is_empty() { label } else { format!("{label} · {kind}") }}</button> })
                     }).collect_view()).unwrap_or_default()}
                 </div>
@@ -818,8 +818,8 @@ fn LandmarkControls() -> impl IntoView {
                             _ => None,
                         }).unwrap_or_default()}</div>
                         <div class="row">
-                            <button class="plain-button" on:click=move |_| session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkRelocate))>"Relocate"</button>
-                            <button class="plain-button" on:click=move |_| if let Some(id) = session.annotation_store().selected.get_untracked() { session.delete_annotation(id); }>"Delete"</button>
+                            <button class="plain-button" on:click=move |_| session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkRelocate))>"Relocate"</button>
+                            <button class="plain-button" on:click=move |_| if let Some(id) = session.resources.annotations().selected.get_untracked() { session.delete_annotation(id); }>"Delete"</button>
                         </div>
                     </div>
                 </Show>
@@ -854,8 +854,8 @@ fn AnnotationControls() -> impl IntoView {
         <div class="card-header section-card-header">
             <button class="card-disclosure" aria-label="Show or hide annotation settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|value| *value = !*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
             <h3>"Annotations"</h3>
-            <Show when=move||session.annotation_store().loading.get()>
-                <span class="layer-meta busy">{move||session.annotation_store().loading_count.get().map(|count|format!("drawing {count}…")).unwrap_or_else(||"loading…".into())}</span>
+            <Show when=move||session.resources.annotations().loading.get()>
+                <span class="layer-meta busy">{move||session.resources.annotations().loading_count.get().map(|count|format!("drawing {count}…")).unwrap_or_else(||"loading…".into())}</span>
             </Show>
             <button class="plain-button compact-button" on:click=move |_| {
                 if let Ok(Some(name)) = window().prompt_with_message_and_default("Name for the new annotation layer", "manual") {
@@ -869,11 +869,11 @@ fn AnnotationControls() -> impl IntoView {
         </div>
         <Show when=move||expanded.get()>
         <AnnotationSourceControl landmarks=false/>
-        <Show when=move || !session.annotation_store().roi_tables.get().is_empty()>
+        <Show when=move || !session.resources.annotations().roi_tables.get().is_empty()>
             <div class="row">
                 <select aria-label="Stored ROI table" on:change=move |ev| roi_choice.set(event_target_value(&ev))>
                     <option value="">"ROI table…"</option>
-                    {move || session.annotation_store().roi_tables.get().into_iter().map(|table| view! {
+                    {move || session.resources.annotations().roi_tables.get().into_iter().map(|table| view! {
                         <option value=table.name.clone() disabled=!table.supported>{format!("{} ({})", table.name, table.backend)}</option>
                     }).collect_view()}
                 </select>
@@ -897,8 +897,8 @@ fn AnnotationControls() -> impl IntoView {
                     prop:value=move || active().map(|layer| layer.save_target).unwrap_or_default()
                     on:input=move |ev| {
                         let target = event_target_value(&ev);
-                        if let Some(layer) = session.annotation_store().layer.get_untracked() {
-                            session.annotation_store().change_layer_save_target(layer, target);
+                        if let Some(layer) = session.resources.annotations().layer.get_untracked() {
+                            session.resources.annotations().change_layer_save_target(layer, target);
                         }
                     } />
                 <button class="plain-button" on:click=move |_| session.save_annotations()>"Save"</button>
@@ -908,43 +908,43 @@ fn AnnotationControls() -> impl IntoView {
             <div class="hint">{move || active().map(|layer| format!("{} shapes{}", layer.annotations.len(), if layer.dirty { " • unsaved" } else { "" })).unwrap_or_default()}</div>
             <div class="row">
                 <label>"Class" <input type="text" aria-label="Class for new annotations" prop:value=move || session.editor_style(false).class
-                    on:input=move |ev| session.annotation_store().select_class(event_target_value(&ev)) /></label>
+                    on:input=move |ev| session.resources.annotations().select_class(event_target_value(&ev)) /></label>
             </div>
             <div class="row">
-                <label>"Type" <select aria-label="Object type for new annotations" on:change=move |ev| session.annotation_store().select_object_type(ObjectType::parse(&event_target_value(&ev)))>
+                <label>"Type" <select aria-label="Object type for new annotations" on:change=move |ev| session.resources.annotations().select_object_type(ObjectType::parse(&event_target_value(&ev)))>
                     <option value="annotation">"annotation"</option><option value="detection">"detection"</option>
                     <option value="cell">"cell"</option><option value="tile">"tile"</option><option value="tmaCore">"TMA core"</option>
                 </select></label>
                 <label><input type="checkbox" prop:checked=move || session.editor_style(false).filled
-                    on:change=move |ev| session.annotation_store().change_fill(event_target_checked(&ev)) />" Fill"</label>
+                    on:change=move |ev| session.resources.annotations().change_fill(event_target_checked(&ev)) />" Fill"</label>
                 <label><input type="checkbox" prop:checked=move || session.editor_style(false).color_by_class
-                    on:change=move |ev| session.annotation_store().change_color_by_class(event_target_checked(&ev)) />" Color by class"</label>
+                    on:change=move |ev| session.resources.annotations().change_color_by_class(event_target_checked(&ev)) />" Color by class"</label>
             </div>
             <div class="row">
                 <label>"Opacity" <input type="number" min="0" max="1" step="0.05" aria-label="Annotation opacity"
                     prop:value=move || session.editor_style(false).opacity.to_string()
-                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.annotation_store().change_opacity(value.clamp(0.0, 1.0)); } } /></label>
+                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.resources.annotations().change_opacity(value.clamp(0.0, 1.0)); } } /></label>
                 <label>"Point size" <input type="number" min="2" max="40" step="1" aria-label="Annotation point size"
                     prop:value=move || session.editor_style(false).point_size.to_string()
-                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.annotation_store().change_point_size(value.clamp(2.0, 40.0)); } } /></label>
+                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.resources.annotations().change_point_size(value.clamp(2.0, 40.0)); } } /></label>
                 <label>"Z slab" <input type="number" min="0" max="64" step="1" aria-label="Annotation Z slab"
                     prop:value=move || session.editor_style(false).slab.to_string()
-                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.annotation_store().change_slab(value.clamp(0.0, 64.0)); } } /></label>
+                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.resources.annotations().change_slab(value.clamp(0.0, 64.0)); } } /></label>
             </div>
             <div class="row">
                 <label>"Layer color" <input type="color" aria-label="Annotation layer color" prop:value=move || color_hex(session.editor_style(false).class_color)
-                    on:input=move |ev| if let Some(color) = parse_color_hex(&event_target_value(&ev)) { session.annotation_store().change_class_color(color); } /></label>
+                    on:input=move |ev| if let Some(color) = parse_color_hex(&event_target_value(&ev)) { session.resources.annotations().change_class_color(color); } /></label>
                 <label><input type="checkbox" prop:checked=move || session.editor_style(false).dense_region
-                    on:change=move |ev| session.annotation_store().change_dense_region(event_target_checked(&ev)) />" Dense region"</label>
+                    on:change=move |ev| session.resources.annotations().change_dense_region(event_target_checked(&ev)) />" Dense region"</label>
             </div>
             <div class="row">
                 <label>"Line width" <input type="number" min="0" step="0.5" aria-label="Width for new lines"
                     placeholder="geometric" prop:value=move || session.editor_style(false).stroke_width.map(|value| value.to_string()).unwrap_or_default()
-                    on:change=move |ev| session.annotation_store().change_stroke_width(event_target_value(&ev).parse::<f64>().ok().filter(|value| *value > 0.0)) /></label>
+                    on:change=move |ev| session.resources.annotations().change_stroke_width(event_target_value(&ev).parse::<f64>().ok().filter(|value| *value > 0.0)) /></label>
             </div>
             <div class="row">
                 <label><input type="checkbox" prop:checked=move || session.editor_style(false).world_radius
-                    on:change=move |ev| session.annotation_store().change_world_radius_mode(event_target_checked(&ev)) />" World radius"</label>
+                    on:change=move |ev| session.resources.annotations().change_world_radius_mode(event_target_checked(&ev)) />" World radius"</label>
                 <input type="number" min="0.1" step="1" aria-label="Point radius in world pixels" disabled=move || !session.editor_style(false).world_radius
                     prop:value=move || {
                         let class = session.editor_style(false).class;
@@ -952,15 +952,15 @@ fn AnnotationControls() -> impl IntoView {
                     }
                     on:change=move |ev| { if let Ok(radius) = event_target_value(&ev).parse::<f64>() {
                         let radius = radius.clamp(0.1, 10000.0);
-                        let class = session.annotation_store().class.get_untracked();
-                        if class.is_empty() { session.annotation_store().change_radius(radius); }
-                        else { session.annotation_store().change_class_radius(class, radius); }
+                        let class = session.resources.annotations().class.get_untracked();
+                        if class.is_empty() { session.resources.annotations().change_radius(radius); }
+                        else { session.resources.annotations().change_class_radius(class, radius); }
                     } } />
             </div>
             <div class="row">
                 <label>"Show class" <select aria-label="Filter annotation class" on:change=move |ev| {
                     let value = event_target_value(&ev);
-                    session.annotation_store().change_filter((value != "__all__").then_some(value));
+                    session.resources.annotations().change_filter((value != "__all__").then_some(value));
                 }>
                     <option value="__all__">"all"</option>
                     {move || {
@@ -982,7 +982,7 @@ fn AnnotationControls() -> impl IntoView {
                         if item.dense_region { " ▨ dense" } else { "" }, if item.locked { " 🔒" } else { "" });
                     view! { <button class="annotation-row" class:active=move || session.editor_target(false).selected == Some(id)
                         style:padding-left=format!("{}px", 8 + depth * 12)
-                        on:click=move |_| { session.annotation_store().dispatch(AnnotationCommand::SelectObject(Some(id))); session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select)); }>{label}</button> }
+                        on:click=move |_| { session.resources.annotations().dispatch(AnnotationCommand::SelectObject(Some(id))); session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select)); }>{label}</button> }
                 }).collect_view()).unwrap_or_default()}
             </div>
             <Show when=move || selected().is_some()>
@@ -1031,8 +1031,8 @@ fn AnnotationControls() -> impl IntoView {
                     <label><input type="checkbox" disabled=move || selected().is_some_and(|item| item.semantic.is_some()) prop:checked=move || selected().is_some_and(|item| item.dense_region)
                         on:change=move |ev| { let dense = event_target_checked(&ev); session.edit_selected_annotation(|item| item.dense_region = dense); } />" Dense region"</label>
                     <div class="row">
-                        <button class="plain-button" on:click=move |_| if let Some(id) = session.annotation_store().selected.get_untracked() { session.annotation_action(format!("{id}/detach")); }>"Detach"</button>
-                        <button class="plain-button" on:click=move |_| if let Some(id) = session.annotation_store().selected.get_untracked() { session.delete_annotation(id); }>"Delete"</button>
+                        <button class="plain-button" on:click=move |_| if let Some(id) = session.resources.annotations().selected.get_untracked() { session.annotation_action(format!("{id}/detach")); }>"Detach"</button>
+                        <button class="plain-button" on:click=move |_| if let Some(id) = session.resources.annotations().selected.get_untracked() { session.delete_annotation(id); }>"Delete"</button>
                     </div>
                 </div>
             </Show>
@@ -1091,7 +1091,7 @@ pub(in crate::app) fn BuildPyramidAction(dataset: String) -> impl IntoView {
             {move || {
                 let target = dataset.get_value();
                 let job = session.job_store.pyramid().get().filter(|job| job.dataset == target);
-                let has_levels = session.workspace_store().layers
+                let has_levels = session.resources.workspace().layers
                     .get()
                     .first()
                     .and_then(|layer| layer.storage.clone())
@@ -1171,7 +1171,8 @@ pub(in crate::app) fn LayerCard(
     // the visible image sources open normally.
     let expanded = move || {
         session
-            .presentation_store()
+            .resources
+            .presentation()
             .layer_card_expanded()
             .get()
             .get(&layer_id)
@@ -1185,7 +1186,7 @@ pub(in crate::app) fn LayerCard(
             <div class="card-header">
                 <button class="card-disclosure" aria-label="Show or hide image layer settings"
                     aria-expanded=move || expanded().to_string()
-                    on:click=move |_| { let next=!expanded(); session.presentation_store().apply(crate::app::PresentationCommand::LayerCardDisclosure { id: layer_id, expanded: next }); }>
+                    on:click=move |_| { let next=!expanded(); session.resources.presentation().apply(crate::app::PresentationCommand::LayerCardDisclosure { id: layer_id, expanded: next }); }>
                     {move || if expanded() { "▼" } else { "▶" }}
                 </button>
                 <label class="card-title" title=format!("{}\n{}\n{}", display_name, source_path, source_revision)>

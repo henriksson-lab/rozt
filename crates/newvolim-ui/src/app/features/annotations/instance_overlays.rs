@@ -51,7 +51,8 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
             return;
         }
         let Some(source) = session
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get()
             .into_iter()
@@ -106,7 +107,7 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
             let mut rows=Vec::new(); for l in m.labels {rows.push((l.name,true));} for o in m.objects {rows.push((o.name,false));}
             if rows.is_empty() {return view!{<div class="hint">"No source labels or objects found."</div>}.into_any();}
             rows.into_iter().map(|(name,label)| {let check=name.clone();let edit=name.clone();view!{
-                <label><input type="checkbox" prop:checked=move || session.placement_store().overlay_states().get().get(&instance_id.get_value()).is_some_and(|s|(if label {&s.labels} else {&s.objects}).contains(&check))
+                <label><input type="checkbox" prop:checked=move || session.resources.placement().overlay_states().get().get(&instance_id.get_value()).is_some_and(|s|(if label {&s.labels} else {&s.objects}).contains(&check))
                     on:change=move |e|session.set_instance_overlay(&instance_id.get_value(),edit.clone(),label,event_target_checked(&e))/>{format!("{}: {}",if label {"Labels"} else {"Objects"},name)}</label>
             }}).collect_view().into_any()
         })}
@@ -156,10 +157,10 @@ pub(in crate::app) fn InstanceOverlayPlane(
     let session = expect_context::<Session>();
     let canvas = NodeRef::<leptos::html::Canvas>::new();
     Effect::new(move |_| {
-        let markers = session.placement_store().display_markers().get();
-        let layers = session.workspace_store().layers.get();
-        let cut = session.workspace_store().crosshair.get()[plane.axes().2] as f64;
-        let shape = session.workspace_store().voxel_shape.get();
+        let markers = session.resources.placement().display_markers().get();
+        let layers = session.resources.workspace().layers.get();
+        let cut = session.resources.workspace().crosshair.get()[plane.axes().2] as f64;
+        let shape = session.resources.workspace().voxel_shape.get();
         let Some(canvas) = canvas.get() else {
             return;
         };
@@ -218,7 +219,7 @@ pub(in crate::app) fn InstanceOverlayPlane(
             ];
             let voxel =
                 std::array::from_fn::<_, 3, _>(|d| xyz[d] / reference.source_transform.scale[d]);
-            if (voxel[c] - cut).abs() > session.annotation_store().slab.get().max(0.5) {
+            if (voxel[c] - cut).abs() > session.resources.annotations().slab.get().max(0.5) {
                 continue;
             }
             let u = ((voxel[h] + 0.5 - extent[0]) * factor) as i32;
@@ -250,8 +251,8 @@ pub(in crate::app) fn InstanceOverlayPlane(
             }
         }
     });
-    view! { <canvas class="object-overlay" node_ref=canvas style=move || bounds.get().zip(session.workspace_store().voxel_shape.get()).map(|([l,t,w,h],shape)| {
-        let (u,v,_)=plane.axes();let e=overlay_extent(&session.workspace_store().layers.get(),shape,plane);
+    view! { <canvas class="object-overlay" node_ref=canvas style=move || bounds.get().zip(session.resources.workspace().voxel_shape.get()).map(|([l,t,w,h],shape)| {
+        let (u,v,_)=plane.axes();let e=overlay_extent(&session.resources.workspace().layers.get(),shape,plane);
         let sx=w/shape[u].max(1) as f64;let sy=h/shape[v].max(1) as f64;
         format!("left:{}px;top:{}px;width:{}px;height:{}px;pointer-events:none",l+e[0]*sx,t+e[1]*sy,e[2]*sx,e[3]*sy)
     }).unwrap_or_else(||"display:none".into())></canvas> }

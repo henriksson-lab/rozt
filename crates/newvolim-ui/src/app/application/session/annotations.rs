@@ -41,11 +41,11 @@ impl Session {
         }
         let origin = self.origin.get_untracked();
         let annotation_dataset = dataset.clone();
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let Some(resource_token) = self.begin_workspace_resource("annotations") else {
+        let Some(resource_token) = self.resources.begin_request("annotations") else {
             return;
         };
         annotations.change_loading_state(true);
@@ -159,7 +159,8 @@ impl Session {
                     annotations.change_loading_progress(Some(annotation_count));
                     if has_annotations
                         && self
-                            .workspace_store()
+                            .resources
+                            .workspace()
                             .voxel_shape
                             .get_untracked()
                             .is_some_and(|shape| shape[2] > 1)
@@ -198,7 +199,7 @@ impl Session {
             }
         });
         let origin = self.origin.get_untracked();
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         let request_identity = self.workspace_request_identity();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -249,7 +250,8 @@ impl Session {
     /// allocated around these rather than starting from a fixed yellow or cyan.
     pub(in crate::app) fn reserved_overlay_colors(self) -> Vec<[u8; 3]> {
         let mut colors = self
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get_untracked()
             .into_iter()
@@ -257,14 +259,16 @@ impl Session {
             .map(|channel| channel.color_srgb)
             .collect::<Vec<_>>();
         colors.extend(
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .object_layers()
                 .get_untracked()
                 .into_iter()
                 .map(|layer| layer.color),
         );
         colors.extend(
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .styles()
                 .values()
                 .map(|style| style.class_color),
@@ -273,8 +277,9 @@ impl Session {
     }
 
     pub(in crate::app) fn active_annotations(self) -> Vec<Annotation> {
-        let id = self.annotation_store().layer.get_untracked();
-        self.annotation_store()
+        let id = self.resources.annotations().layer.get_untracked();
+        self.resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
@@ -284,7 +289,7 @@ impl Session {
     }
 
     pub(in crate::app) fn current_annotation_style(self) -> AnnotationViewStyle {
-        self.current_annotation_style_for(self.annotation_store())
+        self.current_annotation_style_for(self.resources.annotations())
     }
 
     fn current_annotation_style_for(
@@ -310,7 +315,7 @@ impl Session {
     }
 
     pub(in crate::app) fn select_annotation_layer(self, next: Option<u64>) {
-        self.select_annotation_layer_store(self.annotation_store(), next);
+        self.select_annotation_layer_store(self.resources.annotations(), next);
     }
 
     fn select_annotation_layer_store(self, annotations: AnnotationDomainStore, next: Option<u64>) {
@@ -344,7 +349,7 @@ impl Session {
     }
 
     pub(in crate::app) fn edit_selected_annotation(self, edit: impl FnOnce(&mut Annotation)) {
-        let Some(id) = self.annotation_store().selected.get_untracked() else {
+        let Some(id) = self.resources.annotations().selected.get_untracked() else {
             return;
         };
         let Some(mut annotation) = self
@@ -360,15 +365,15 @@ impl Session {
     }
 
     pub(in crate::app) fn remember_annotations(self) {
-        let Some(layer) = self.annotation_store().layer.get_untracked() else {
+        let Some(layer) = self.resources.annotations().layer.get_untracked() else {
             return;
         };
         let rows = self.active_annotations();
-        self.annotation_store().remember_undo(layer, rows);
+        self.resources.annotations().remember_undo(layer, rows);
     }
 
     pub(in crate::app) fn undo_annotations(self) {
-        let Some((layer, rows)) = self.annotation_store().undo().last().cloned() else {
+        let Some((layer, rows)) = self.resources.annotations().undo().last().cloned() else {
             return;
         };
         let Some(dataset) = self.annotation_dataset_id() else {
@@ -378,7 +383,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target =
@@ -419,26 +424,28 @@ impl Session {
             .annotation_image()
             .is_some_and(|i| i.layer_id != 0 || !effective_placement(&i).is_identity())
         {
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .dispatch(AnnotationCommand::ClearDraft);
             self.fail("Use source-owned 3D landmarks to annotate a placed image; planar ROI drawing needs its native view");
             return;
         }
-        let points = self.annotation_store().draft.get_untracked();
-        self.annotation_store()
+        let points = self.resources.annotations().draft.get_untracked();
+        self.resources
+            .annotations()
             .dispatch(AnnotationCommand::ClearDraft);
-        let tool = self.annotation_store().tool.get_untracked();
+        let tool = self.resources.annotations().tool.get_untracked();
         let Some((geometry, is_ellipse)) = annotation_geometry(tool, &points) else {
             return;
         };
-        let plane = self.annotation_store().draft_plane.get_untracked();
-        let cut = self.workspace_store().crosshair.get_untracked()[plane.axes().2] as i32;
+        let plane = self.resources.annotations().draft_plane.get_untracked();
+        let cut = self.resources.workspace().crosshair.get_untracked()[plane.axes().2] as i32;
         self.add_annotation(Annotation {
             geometry,
             is_ellipse,
             plane: AnnotationPlane::at(
                 cut,
-                self.workspace_store().timepoint.get_untracked() as i32,
+                self.resources.workspace().timepoint.get_untracked() as i32,
             ),
             orthogonal_plane: plane,
             ..Annotation::default()
@@ -453,7 +460,8 @@ impl Session {
     ) {
         let (Some(dataset), Some(layer)) = (
             self.dataset.get_untracked(),
-            self.workspace_store()
+            self.resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .into_iter()
@@ -462,15 +470,17 @@ impl Session {
             return;
         };
         if self
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get_untracked()
             .is_some_and(|shape| shape[2] == 1)
-            && self.presentation_store().pane_preset().get_untracked() != PanePreset::TwoDProfile
+            && self.resources.presentation().pane_preset().get_untracked()
+                != PanePreset::TwoDProfile
         {
-            self.presentation_store().apply(
+            self.resources.presentation().apply(
                 crate::app::PresentationCommand::PreviousPaneRemembered(Some(
-                    self.presentation_store().pane_preset().get_untracked(),
+                    self.resources.presentation().pane_preset().get_untracked(),
                 )),
             );
             self.set_pane_preset(PanePreset::TwoDProfile);
@@ -482,7 +492,8 @@ impl Session {
             .map(|channel| channel.source_index)
             .collect::<Vec<_>>();
         if channels.is_empty() {
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .apply(crate::app::MeasurementCommand::Profile(
                     crate::app::ProfileTransition::Open(LineProfileView {
                         plane,
@@ -496,10 +507,12 @@ impl Session {
             return;
         }
         let generation = self
-            .measurement_store()
+            .resources
+            .measurements()
             .profile_generation()
             .wrapping_add(1);
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Profile(
                 crate::app::ProfileTransition::RequestStarted {
                     generation,
@@ -524,7 +537,7 @@ impl Session {
             v0: line[0][1],
             u1: line[1][0],
             v1: line[1][1],
-            cut: self.workspace_store().focus.get_untracked()[plane.axes().2],
+            cut: self.resources.workspace().focus.get_untracked()[plane.axes().2],
             channels: channels
                 .iter()
                 .map(usize::to_string)
@@ -539,10 +552,11 @@ impl Session {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            if self.measurement_store().profile_generation() != generation {
+            if self.resources.measurements().profile_generation() != generation {
                 return;
             }
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .apply(crate::app::MeasurementCommand::Profile(
                     crate::app::ProfileTransition::RequestFinished {
                         generation,
@@ -553,26 +567,29 @@ impl Session {
     }
 
     pub(in crate::app) fn close_line_profile(self) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Profile(
                 crate::app::ProfileTransition::Close,
             ));
-        self.annotation_store()
+        self.resources
+            .annotations()
             .dispatch(AnnotationCommand::ClearDraft);
-        if self.presentation_store().pane_preset().get_untracked() == PanePreset::TwoDProfile {
+        if self.resources.presentation().pane_preset().get_untracked() == PanePreset::TwoDProfile {
             self.set_pane_preset(
-                self.presentation_store()
+                self.resources
+                    .presentation()
                     .previous_preset()
                     .unwrap_or(PanePreset::TwoDReview),
             );
-            self.presentation_store().apply(
+            self.resources.presentation().apply(
                 crate::app::PresentationCommand::PreviousPaneRemembered(None),
             );
         }
     }
 
     pub(in crate::app) fn refresh_line_profile(self) {
-        if let Some(profile) = self.measurement_store().line_profile().get_untracked() {
+        if let Some(profile) = self.resources.measurements().line_profile().get_untracked() {
             self.request_line_profile(profile.plane, profile.line, profile.level);
         }
     }
@@ -585,7 +602,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         spawn_local(async move {
             let body = AnnotationLayerCreateRequest {
                 name,
@@ -639,7 +656,8 @@ impl Session {
             return;
         };
         let dimensions = if self
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get_untracked()
             .is_some_and(|shape| shape[2] > 1)
@@ -671,7 +689,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         spawn_local(async move {
             let body = AnnotationLayerCreateRequest {
                 name,
@@ -726,11 +744,12 @@ impl Session {
 
     pub(in crate::app) fn add_landmark(self, plane: Plane, at: [f64; 2]) {
         let Some(layer) = self
-            .annotation_store()
+            .resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
-            .find(|layer| Some(layer.id) == self.annotation_store().layer.get_untracked())
+            .find(|layer| Some(layer.id) == self.resources.annotations().layer.get_untracked())
             .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
         else {
             self.fail("Select or create a landmark layer first");
@@ -740,7 +759,7 @@ impl Session {
             self.fail("The selected landmark layer has no coordinate-system metadata");
             return;
         };
-        let cut = self.workspace_store().crosshair.get_untracked()[plane.axes().2] as f64;
+        let cut = self.resources.workspace().crosshair.get_untracked()[plane.axes().2] as f64;
         let native_xyz = self.annotation_pointer_xyz(plane, at);
         let position = if coordinate_system.axes.len() == 2 {
             LandmarkPosition::D2 {
@@ -752,13 +771,15 @@ impl Session {
             }
         };
         let name = self
-            .annotation_store()
+            .resources
+            .annotations()
             .landmark_next_name
             .get_untracked()
             .trim()
             .to_owned();
         let landmark_type = self
-            .annotation_store()
+            .resources
+            .annotations()
             .landmark_type
             .get_untracked()
             .trim()
@@ -767,7 +788,7 @@ impl Session {
             geometry: Geometry::Point(at),
             plane: AnnotationPlane::at(
                 cut.round() as i32,
-                self.workspace_store().timepoint.get_untracked() as i32,
+                self.resources.workspace().timepoint.get_untracked() as i32,
             ),
             orthogonal_plane: plane,
             name: (!name.is_empty()).then_some(name),
@@ -792,7 +813,7 @@ impl Session {
         let is_2d = self
             .active_annotations()
             .into_iter()
-            .find(|a| Some(a.id) == self.annotation_store().selected.get_untracked())
+            .find(|a| Some(a.id) == self.resources.annotations().selected.get_untracked())
             .is_some_and(|a| {
                 matches!(
                     a.semantic,
@@ -822,11 +843,12 @@ impl Session {
 
     pub(in crate::app) fn add_landmark_xyz(self, voxel_xyz: [f64; 3]) {
         let Some(layer) = self
-            .annotation_store()
+            .resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
-            .find(|layer| Some(layer.id) == self.annotation_store().layer.get_untracked())
+            .find(|layer| Some(layer.id) == self.resources.annotations().layer.get_untracked())
             .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
         else {
             self.fail("Select or create a landmark layer first");
@@ -841,13 +863,15 @@ impl Session {
             return;
         }
         let name = self
-            .annotation_store()
+            .resources
+            .annotations()
             .landmark_next_name
             .get_untracked()
             .trim()
             .to_owned();
         let landmark_type = self
-            .annotation_store()
+            .resources
+            .annotations()
             .landmark_type
             .get_untracked()
             .trim()
@@ -856,7 +880,7 @@ impl Session {
             geometry: Geometry::Point([voxel_xyz[0], voxel_xyz[1]]),
             plane: AnnotationPlane::at(
                 voxel_xyz[2].round().max(0.0) as i32,
-                self.workspace_store().timepoint.get_untracked() as i32,
+                self.resources.workspace().timepoint.get_untracked() as i32,
             ),
             orthogonal_plane: Plane::Xy,
             name: (!name.is_empty()).then_some(name),
@@ -898,17 +922,18 @@ impl Session {
     }
 
     pub(in crate::app) fn request_landmark_surface_pick(self, pixel: [u32; 2], extent: [u32; 2]) {
-        let owner_instance = self.annotation_store().instance.get_untracked();
+        let owner_instance = self.resources.annotations().instance.get_untracked();
         let pose_key = self.frame_presentation_key();
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
         let Some(landmark_layer) = self
-            .annotation_store()
+            .resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
-            .find(|layer| Some(layer.id) == self.annotation_store().layer.get_untracked())
+            .find(|layer| Some(layer.id) == self.resources.annotations().layer.get_untracked())
             .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
         else {
             self.fail("Select or create a landmark layer first");
@@ -923,10 +948,11 @@ impl Session {
             return;
         }
         let isosurfaces = self
-            .workspace_store()
+            .resources
+            .workspace()
             .volume_channel_isosurfaces
             .get_untracked();
-        let layers = self.workspace_store().layers.get_untracked();
+        let layers = self.resources.workspace().layers.get_untracked();
         let owner_id = self.annotation_image().map(|l| l.layer_id);
         let targets = isosurfaces
             .into_iter()
@@ -954,25 +980,26 @@ impl Session {
             );
             return;
         }
-        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
+        let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() else {
             self.fail("The volume geometry is not loaded yet");
             return;
         };
-        let generation = self.annotation_store().bump_landmark_pick_generation();
+        let generation = self.resources.annotations().bump_landmark_pick_generation();
         let request_id = format!("landmark-pick-{generation}");
         let relocate =
-            self.annotation_store().tool.get_untracked() == AnnotationTool::LandmarkRelocate;
+            self.resources.annotations().tool.get_untracked() == AnnotationTool::LandmarkRelocate;
         let request = LandmarkSurfacePickRequest {
             request_id: request_id.clone(),
             width: extent[0],
             height: extent[1],
             pixel,
             orientation: self
-                .presentation_store()
+                .resources
+                .presentation()
                 .camera()
                 .get_untracked()
                 .orientation,
-            zoom: self.presentation_store().camera().get_untracked().zoom,
+            zoom: self.resources.presentation().camera().get_untracked().zoom,
             focus_xyz: Some(normalized_focus_xyz(self.effective_volume_focus(), shape)),
             targets,
         };
@@ -980,7 +1007,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         annotations.change_landmark_pick_state(true);
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -1031,12 +1058,13 @@ impl Session {
     pub(in crate::app) fn remove_annotation_layer(self) {
         let (Some(dataset), Some(id)) = (
             self.annotation_dataset_id(),
-            self.annotation_store().layer.get_untracked(),
+            self.resources.annotations().layer.get_untracked(),
         ) else {
             return;
         };
         let layer = self
-            .annotation_store()
+            .resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
@@ -1054,7 +1082,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target =
@@ -1108,16 +1136,16 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let Some(layer_id) = self.annotation_store().layer.get_untracked() else {
-            self.annotation_store().queue_annotation(annotation);
-            if self.annotation_store().create_inflight() {
+        let Some(layer_id) = self.resources.annotations().layer.get_untracked() else {
+            self.resources.annotations().queue_annotation(annotation);
+            if self.resources.annotations().create_inflight() {
                 return;
             }
-            self.annotation_store().change_creation_state(true);
+            self.resources.annotations().change_creation_state(true);
             spawn_local(async move {
                 let name = format!("manual_{}", js_sys::Date::now() as u64);
                 let empty = newvolim_protocol::NoParameters {};
@@ -1163,7 +1191,7 @@ impl Session {
             return;
         };
         self.remember_annotations();
-        let Some(write_lock) = self.annotation_write_lock(layer_id) else {
+        let Some(write_lock) = self.resources.annotation_write_lock(layer_id) else {
             return;
         };
         spawn_local(async move {
@@ -1221,7 +1249,7 @@ impl Session {
     pub(in crate::app) fn update_annotation(self, annotation: Annotation) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotation_store().layer.get_untracked(),
+            self.resources.annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -1229,8 +1257,8 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
-        let Some(write_lock) = self.annotation_write_lock(layer) else {
+        let annotations = self.resources.annotations();
+        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {
@@ -1269,7 +1297,7 @@ impl Session {
     pub(in crate::app) fn delete_annotation(self, id: u64) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotation_store().layer.get_untracked(),
+            self.resources.annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -1278,8 +1306,8 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
-        let Some(write_lock) = self.annotation_write_lock(layer) else {
+        let annotations = self.resources.annotations();
+        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {
@@ -1319,12 +1347,13 @@ impl Session {
     pub(in crate::app) fn save_annotations(self) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotation_store().layer.get_untracked(),
+            self.resources.annotations().layer.get_untracked(),
         ) else {
             return;
         };
         let Some(target) = self
-            .annotation_store()
+            .resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
@@ -1337,8 +1366,8 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
-        let Some(write_lock) = self.annotation_write_lock(layer) else {
+        let annotations = self.resources.annotations();
+        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {
@@ -1390,17 +1419,19 @@ impl Session {
     }
 
     pub(in crate::app) fn set_annotation_visibility(self, visible: bool) {
-        let Some(layer) = self.annotation_store().layer.get_untracked() else {
+        let Some(layer) = self.resources.annotations().layer.get_untracked() else {
             return;
         };
         let key = format!(
             "annotation:{}:{}",
-            self.annotation_store().instance.get_untracked(),
+            self.resources.annotations().instance.get_untracked(),
             layer
         );
-        self.annotation_store()
+        self.resources
+            .annotations()
             .change_visibility_entry(key, visible);
-        self.annotation_store()
+        self.resources
+            .annotations()
             .change_layer_visibility(layer, visible);
         self.request_volume();
     }
@@ -1408,7 +1439,7 @@ impl Session {
     pub(in crate::app) fn save_annotation_roi(self) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotation_store().layer.get_untracked(),
+            self.resources.annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -1457,7 +1488,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let route = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsRoiImport>(
@@ -1494,7 +1525,7 @@ impl Session {
     pub(in crate::app) fn import_annotations(self, text: String) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotation_store().layer.get_untracked(),
+            self.resources.annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -1503,7 +1534,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let route =
@@ -1540,7 +1571,7 @@ impl Session {
     pub(in crate::app) fn annotation_action(self, suffix: String) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotation_store().layer.get_untracked(),
+            self.resources.annotations().layer.get_untracked(),
         ) else {
             return;
         };

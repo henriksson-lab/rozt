@@ -108,7 +108,8 @@ impl Session {
                     self.track_pyramid_job(&jobs);
                     self.refresh_completed_in_place_job_outputs(&jobs);
                     self.job_store.catalog_loaded(definitions, output_roots);
-                    self.segmentation_store()
+                    self.resources
+                        .segmentation()
                         .apply(crate::app::SegmentationCommand::ModelsLoaded(models));
                     self.apply_dataset_list(datasets);
                     if let Some(id) = active_preview {
@@ -140,7 +141,8 @@ impl Session {
                                     }
                                 }
                             }
-                            self.dataset_runtime()
+                            self.resources
+                                .runtime()
                                 .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                         } else {
                             self.job_store.clear_label_preview();
@@ -184,7 +186,7 @@ impl Session {
 
     pub(in crate::app) fn apply_job_projection(self, event: JobProjectionEvent) {
         let dataset_changes = event.dataset_changes.clone();
-        if let Some(identity) = self.workspace_store().identity.get_untracked() {
+        if let Some(identity) = self.resources.workspace().identity.get_untracked() {
             let mut object_reviews = false;
             let mut label_reviews = false;
             let mut segment_maps = false;
@@ -279,7 +281,8 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(models) => self
-                    .segmentation_store()
+                    .resources
+                    .segmentation()
                     .apply(crate::app::SegmentationCommand::ModelsLoaded(models)),
                 Err(message) => self.fail(message.to_string()),
             }
@@ -309,7 +312,8 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(models) => self
-                    .segmentation_store()
+                    .resources
+                    .segmentation()
                     .apply(crate::app::SegmentationCommand::ModelsLoaded(models)),
                 Err(message) => self.fail(message.to_string()),
             }
@@ -869,7 +873,8 @@ impl Session {
                         * preview.shape_xyz[1].div_ceil(512) as u64;
                     self.open(preview.input_dataset.0.clone());
                     self.job_store.label_preview_opened(preview);
-                    self.dataset_runtime()
+                    self.resources
+                        .runtime()
                         .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                     self.set_ui_status(if level_zero_tiles > 64 {
                         "SAM preview opened; zoom in to load completed regions (at most 64 live tiles at once)"
@@ -955,7 +960,8 @@ impl Session {
                         .is_some_and(|preview| preview.job_id == id)
                     {
                         self.job_store.clear_label_preview();
-                        self.dataset_runtime()
+                        self.resources
+                            .runtime()
                             .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
                     }
                     self.job_store.clear_selection();
@@ -1029,7 +1035,8 @@ impl Session {
             .is_some_and(|preview| completed.contains(&preview.job_id));
         if preview_was_cleared {
             self.job_store.clear_label_preview();
-            self.dataset_runtime()
+            self.resources
+                .runtime()
                 .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
         }
         self.clear_ui_error();

@@ -12,29 +12,31 @@ use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
 use newvolim_scene::qupath::Annotation;
 impl Session {
     pub(in crate::app) fn trace_invalidate(self) {
-        self.feature_store()
+        self.resources
+            .features()
             .dispatch_domain(FeatureDomainCommand::InvalidateVessel);
     }
 
     pub(in crate::app) fn trace_crosshair(self) -> [f64; 3] {
-        let p = self.workspace_store().crosshair.get_untracked();
+        let p = self.resources.workspace().crosshair.get_untracked();
         self.annotation_pointer_xyz(Plane::Xy, [p[0] as f64 + 0.5, p[1] as f64 + 0.5])
     }
     pub(in crate::app) fn trace_bind(self) -> bool {
-        if self.workspace_store().timepoint_count.get_untracked() > 1 {
+        if self.resources.workspace().timepoint_count.get_untracked() > 1 {
             self.fail("Vessel tracing currently supports static single-timepoint sources only");
             return false;
         }
         let Some(image) = self.annotation_image() else {
             return false;
         };
-        let instance = self.annotation_store().instance.get_untracked();
-        let old = self.feature_store().vessel_trace().get_untracked();
+        let instance = self.resources.annotations().instance.get_untracked();
+        let old = self.resources.features().vessel_trace().get_untracked();
         if old.dataset != image.dataset_id
             || old.revision != image.source_revision
             || old.instance != instance
         {
-            self.feature_store()
+            self.resources
+                .features()
                 .dispatch_domain(FeatureDomainCommand::BindVesselWorkspace(TraceWorkspace {
                     dataset: image.dataset_id,
                     revision: image.source_revision,
@@ -62,12 +64,13 @@ impl Session {
         if !self.trace_bind() {
             return;
         }
-        let state = self.feature_store().vessel_trace().get_untracked();
+        let state = self.resources.features().vessel_trace().get_untracked();
         if state.busy {
             return;
         }
         let generation = state.generation + 1;
-        self.feature_store()
+        self.resources
+            .features()
             .dispatch_domain(FeatureDomainCommand::BeginVesselPreview(generation));
         let target =
             crate::api::route_target::<newvolim_api_contracts::endpoints::VesselTracingPreview>(
@@ -92,7 +95,7 @@ impl Session {
             target_groups: state.targets.clone(),
             margin_voxels: [margin, margin, margin],
             channel,
-            timepoint: self.workspace_store().timepoint.get_untracked(),
+            timepoint: self.resources.workspace().timepoint.get_untracked(),
             dark_lumen: dark,
             allowed_intensity_floor: floor,
             require_wall_support: wall,
@@ -105,7 +108,7 @@ impl Session {
                 Ok(target) => post_route(&target, &body).await,
                 Err(error) => Err(error.into()),
             };
-            let current = self.feature_store().vessel_trace().get_untracked();
+            let current = self.resources.features().vessel_trace().get_untracked();
             if current.generation != generation
                 || current.dataset != state.dataset
                 || current.revision != state.revision
@@ -114,7 +117,7 @@ impl Session {
             }
             match response {
                 Ok(graph) => {
-                    self.feature_store().dispatch_domain(
+                    self.resources.features().dispatch_domain(
                         FeatureDomainCommand::CompleteVesselPreview {
                             generation,
                             preview: Some(graph),
@@ -125,7 +128,7 @@ impl Session {
                     );
                 }
                 Err(e) => {
-                    self.feature_store().dispatch_domain(
+                    self.resources.features().dispatch_domain(
                         FeatureDomainCommand::CompleteVesselPreview {
                             generation,
                             preview: None,
@@ -137,11 +140,11 @@ impl Session {
         });
     }
     pub(in crate::app) fn trace_apply(self, replace: bool) {
-        let state = self.feature_store().vessel_trace().get_untracked();
+        let state = self.resources.features().vessel_trace().get_untracked();
         let Some(preview) = state.preview.clone() else {
             return;
         };
-        if self.annotation_store().instance.get_untracked() != state.instance
+        if self.resources.annotations().instance.get_untracked() != state.instance
             || self.annotation_dataset_id().as_deref() != Some(&state.dataset)
             || self
                 .annotation_image()
@@ -151,12 +154,13 @@ impl Session {
             return;
         }
         let Some(layer) = self
-            .annotation_store()
+            .resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
             .find(|l| {
-                Some(l.id) == self.annotation_store().layer.get_untracked()
+                Some(l.id) == self.resources.annotations().layer.get_untracked()
                     && l.kind == AnnotationLayerKind::Annotation
             })
         else {
@@ -168,7 +172,7 @@ impl Session {
                 return;
             };
             if layer.id != original_layer
-                || self.annotation_store().selected.get_untracked() != Some(id)
+                || self.resources.annotations().selected.get_untracked() != Some(id)
             {
                 self.fail("Selected graph/layer changed; reload edge endpoints");
                 return;
@@ -220,7 +224,8 @@ impl Session {
             };
             self.add_annotation(item);
         }
-        self.feature_store()
+        self.resources
+            .features()
             .dispatch_domain(FeatureDomainCommand::ClearVesselPreview);
     }
     pub(in crate::app) fn trace_load_edge(self, edge_id: String) {
@@ -228,14 +233,15 @@ impl Session {
             return;
         }
         let Some(item) = self
-            .annotation_store()
+            .resources
+            .annotations()
             .layers
             .get_untracked()
             .into_iter()
-            .find(|l| Some(l.id) == self.annotation_store().layer.get_untracked())
+            .find(|l| Some(l.id) == self.resources.annotations().layer.get_untracked())
             .and_then(|l| {
                 l.annotations.into_iter().find(|a| {
-                    Some(a.id) == self.annotation_store().selected.get_untracked() && !a.locked
+                    Some(a.id) == self.resources.annotations().selected.get_untracked() && !a.locked
                 })
             })
         else {
@@ -246,7 +252,7 @@ impl Session {
             self.fail("Selected annotation is not a graph");
             return;
         };
-        let state = self.feature_store().vessel_trace().get_untracked();
+        let state = self.resources.features().vessel_trace().get_untracked();
         if g.coordinate_system.dataset_id != state.dataset
             || g.coordinate_system.source_revision != state.revision
             || g.coordinate_system.space
@@ -262,12 +268,13 @@ impl Session {
             return;
         }
         if edge_id.is_empty() {
-            self.feature_store()
+            self.resources
+                .features()
                 .dispatch_domain(FeatureDomainCommand::LoadVesselEdit {
                     sources: Vec::new(),
                     targets: Vec::new(),
                     edit: (
-                        self.annotation_store().layer.get_untracked().unwrap(),
+                        self.resources.annotations().layer.get_untracked().unwrap(),
                         item.id,
                         String::new(),
                         g,
@@ -295,12 +302,13 @@ impl Session {
         else {
             return;
         };
-        self.feature_store()
+        self.resources
+            .features()
             .dispatch_domain(FeatureDomainCommand::LoadVesselEdit {
                 sources: vec![a],
                 targets: vec![vec![b]],
                 edit: (
-                    self.annotation_store().layer.get_untracked().unwrap(),
+                    self.resources.annotations().layer.get_untracked().unwrap(),
                     item.id,
                     edge_id,
                     g,

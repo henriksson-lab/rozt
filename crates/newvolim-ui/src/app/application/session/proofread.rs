@@ -20,11 +20,12 @@ impl Session {
     /// The label layer the Proofread tab acts on.
     pub(in crate::app) fn proof_layer(self) -> Option<LabelUiState> {
         let wanted = self
-            .measurement_store()
+            .resources
+            .measurements()
             .proofread()
             .with_untracked(|state| state.target_layer.clone());
         Self::pick_proof_layer(
-            &self.feature_store().label_layers().get_untracked(),
+            &self.resources.features().label_layers().get_untracked(),
             wanted.as_ref().map(LayerId::as_str),
         )
     }
@@ -42,12 +43,15 @@ impl Session {
 
     pub(in crate::app) fn set_proof_tool(self, tool: Option<ProofTool>) {
         if tool.is_some() {
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select));
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .dispatch(AnnotationCommand::ClearDraft);
         }
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::ToolSelected(tool),
             ));
@@ -55,7 +59,8 @@ impl Session {
 
     fn proof_message(self, message: impl Into<String>) {
         let message = message.into();
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::MessageFinished(message),
             ));
@@ -70,7 +75,8 @@ impl Session {
     }
 
     fn proof_revision(self, name: &str) -> u64 {
-        self.feature_store()
+        self.resources
+            .features()
             .label_layers()
             .get_untracked()
             .iter()
@@ -82,7 +88,8 @@ impl Session {
     /// Select mask `id`; mapped layers also fetch the segment's fragment count.
     pub(in crate::app) fn select_proof_segment(self, name: String, id: u64) {
         let has_map = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .iter()
@@ -91,7 +98,8 @@ impl Session {
                     && (layer.summary.has_segment_map
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::TargetSelected {
                     layer: LayerId::new(name.clone()),
@@ -104,7 +112,8 @@ impl Session {
                 layer: LayerId::new(name.clone()),
             });
         } else if let Some(layer) = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -128,7 +137,7 @@ impl Session {
                         display_entity: typed_display_entity(
                             &layer.summary,
                             id,
-                            self.workspace_store().timepoint.get_untracked(),
+                            self.resources.workspace().timepoint.get_untracked(),
                         ),
                         related_entities: Default::default(),
                     },
@@ -163,7 +172,8 @@ impl Session {
             return;
         };
         let Some(layer_id) = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -173,7 +183,8 @@ impl Session {
             return;
         };
         let content_revision = self
-            .feature_store()
+            .resources
+            .features()
             .label_content_revision()
             .get_untracked();
         spawn_local(async move {
@@ -181,18 +192,21 @@ impl Session {
                 Ok(info)
                     if self.accepts_workspace_request(&identity)
                         && self
-                            .feature_store()
+                            .resources
+                            .features()
                             .label_content_revision()
                             .get_untracked()
                             == content_revision
                         && self
-                            .feature_store()
+                            .resources
+                            .features()
                             .label_layers()
                             .get_untracked()
                             .iter()
                             .any(|layer| layer.id() == &layer_id) =>
                 {
-                    self.measurement_store()
+                    self.resources
+                        .measurements()
                         .apply(crate::app::MeasurementCommand::Proofread(
                             crate::app::ProofreadTransition::FragmentCountResolved {
                                 layer: layer_id,
@@ -214,7 +228,8 @@ impl Session {
     /// retained label selection set.
     pub(in crate::app) fn sync_proof_selection_target(self, name: &str, id: Option<u64>) {
         let has_map = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .iter()
@@ -223,7 +238,8 @@ impl Session {
                     && (layer.summary.has_segment_map
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::TargetSelected {
                     layer: LayerId::new(name),
@@ -257,13 +273,14 @@ impl Session {
         additive: bool,
     ) -> bool {
         let Some(tool) = self
-            .measurement_store()
+            .resources
+            .measurements()
             .proofread()
             .with_untracked(|state| state.tool)
         else {
             return false;
         };
-        if self.annotation_store().tool.get_untracked() != AnnotationTool::Select
+        if self.resources.annotations().tool.get_untracked() != AnnotationTool::Select
             || self
                 .proof_layer()
                 .is_none_or(|layer| layer.summary.name != name)
@@ -283,22 +300,25 @@ impl Session {
                     return true;
                 }
                 match self
-                    .measurement_store()
+                    .resources
+                    .measurements()
                     .proofread()
                     .with_untracked(|state| state.merge_first)
                 {
                     None => {
-                        self.measurement_store()
-                            .apply(crate::app::MeasurementCommand::Proofread(
+                        self.resources.measurements().apply(
+                            crate::app::MeasurementCommand::Proofread(
                                 crate::app::ProofreadTransition::MergeSourceSelected(id),
-                            ));
+                            ),
+                        );
                         self.select_proof_segment(name.to_owned(), id);
                     }
                     Some(first) if first != id => {
-                        self.measurement_store()
-                            .apply(crate::app::MeasurementCommand::Proofread(
+                        self.resources.measurements().apply(
+                            crate::app::MeasurementCommand::Proofread(
                                 crate::app::ProofreadTransition::MergeSourceCleared,
-                            ));
+                            ),
+                        );
                         self.proof_merge(name.to_owned(), first, id);
                     }
                     Some(_) => {}
@@ -321,7 +341,8 @@ impl Session {
             return;
         }
         let segment = self
-            .measurement_store()
+            .resources
+            .measurements()
             .proofread()
             .with_untracked(|state| state.split_segment);
         if segment.is_some_and(|segment| segment != id) {
@@ -332,7 +353,8 @@ impl Session {
             return;
         }
         let first = segment.is_none();
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::SplitSeedAdded {
                     segment: id,
@@ -347,14 +369,16 @@ impl Session {
 
     /// Start split mode with the point `xyz` of segment `id` as the first A seed.
     pub(in crate::app) fn start_split_at(self, name: String, id: u64, xyz: [u32; 3]) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::LayerSelected {
                     layer: LayerId::new(name.clone()),
                 },
             ));
         self.set_proof_tool(Some(ProofTool::Split));
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::SplitReset { message: None },
             ));
@@ -362,7 +386,8 @@ impl Session {
     }
 
     pub(in crate::app) fn cancel_split(self) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::SplitReset {
                     message: Some("Cancelled".into()),
@@ -390,7 +415,8 @@ impl Session {
             a,
             b,
         };
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::OperationStarted(None),
             ));
@@ -431,7 +457,8 @@ impl Session {
         };
         let name = layer.summary.name.clone();
         let (segment, seeds_a, seeds_b) =
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .proofread()
                 .with_untracked(|state| {
                     (
@@ -466,9 +493,10 @@ impl Session {
             segment,
             seeds_a: zyx(seeds_a),
             seeds_b: zyx(seeds_b),
-            t: self.workspace_store().timepoint.get_untracked(),
+            t: self.resources.workspace().timepoint.get_untracked(),
         };
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::OperationStarted(Some("Splitting…".into())),
             ));
@@ -478,7 +506,8 @@ impl Session {
                     if !self.commit_segment_map_status(&identity, &name, response.status.clone()) {
                         return;
                     }
-                    self.measurement_store()
+                    self.resources
+                        .measurements()
                         .apply(crate::app::MeasurementCommand::Proofread(
                             crate::app::ProofreadTransition::SplitReset { message: None },
                         ));
@@ -520,9 +549,10 @@ impl Session {
             expected_revision: self.proof_revision(&name),
             fragment: None,
             point: Some([z, y, x]),
-            t: self.workspace_store().timepoint.get_untracked(),
+            t: self.resources.workspace().timepoint.get_untracked(),
         };
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::OperationStarted(None),
             ));
@@ -563,7 +593,8 @@ impl Session {
         };
         let name = layer.summary.name.clone();
         let (locked, conflict) = self
-            .measurement_store()
+            .resources
+            .measurements()
             .proofread()
             .with_untracked(|state| (state.paint_lock_target, state.paint_conflict));
         let selected = self.proof_selected_id();
@@ -575,7 +606,7 @@ impl Session {
             let Some(entity) = typed_display_entity(
                 &layer.summary,
                 id,
-                self.workspace_store().timepoint.get_untracked(),
+                self.resources.workspace().timepoint.get_untracked(),
             ) else {
                 self.proof_message("This layer has no typed display identity to lock");
                 return;
@@ -587,8 +618,8 @@ impl Session {
         let request = LabelPaintRequest {
             expected_revision: self.proof_revision(&name),
             plane,
-            cut: self.workspace_store().crosshair.get_untracked()[plane.axes().2],
-            timepoint: self.workspace_store().timepoint.get_untracked(),
+            cut: self.resources.workspace().crosshair.get_untracked()[plane.axes().2],
+            timepoint: self.resources.workspace().timepoint.get_untracked(),
             sample_xyz,
             target,
             diameter_level_zero,
@@ -607,7 +638,8 @@ impl Session {
             Ok(target) => target,
             Err(message) => return self.proof_message(message),
         };
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::OperationStarted(Some("Painting label…".into())),
             ));
@@ -615,7 +647,8 @@ impl Session {
             match post_route(&target, &request).await {
                 Ok(response) if self.accepts_workspace_request(&identity) => {
                     let accepted_revision = self
-                        .feature_store()
+                        .resources
+                        .features()
                         .label_layers()
                         .get_untracked()
                         .iter()
@@ -694,7 +727,8 @@ impl Session {
             expected_revision: self.proof_revision(&name),
         };
         let action = if redo { "Redo" } else { "Undo" };
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::OperationStarted(None),
             ));
@@ -747,7 +781,8 @@ impl Session {
             return false;
         }
         let tool = self
-            .measurement_store()
+            .resources
+            .measurements()
             .proofread()
             .with_untracked(|state| state.tool);
         let key = ev.key();
@@ -773,26 +808,29 @@ impl Session {
                     return true;
                 }
                 "Escape" => {
-                    let pending = self
-                        .measurement_store()
-                        .proofread()
-                        .with_untracked(|state| {
-                            !state.seeds_a.is_empty() || !state.seeds_b.is_empty()
-                        });
+                    let pending =
+                        self.resources
+                            .measurements()
+                            .proofread()
+                            .with_untracked(|state| {
+                                !state.seeds_a.is_empty() || !state.seeds_b.is_empty()
+                            });
                     if pending {
                         self.cancel_split();
                         return true;
                     }
                 }
                 "a" | "A" => {
-                    self.measurement_store()
+                    self.resources
+                        .measurements()
                         .apply(crate::app::MeasurementCommand::Proofread(
                             crate::app::ProofreadTransition::SideSelected(SeedSide::A),
                         ));
                     return true;
                 }
                 "b" | "B" => {
-                    self.measurement_store()
+                    self.resources
+                        .measurements()
                         .apply(crate::app::MeasurementCommand::Proofread(
                             crate::app::ProofreadTransition::SideSelected(SeedSide::B),
                         ));
@@ -803,7 +841,8 @@ impl Session {
         }
         if key == "Escape" && tool == Some(ProofTool::Merge) {
             if self
-                .measurement_store()
+                .resources
+                .measurements()
                 .proofread()
                 .with_untracked(|state| state.merge_first.is_some())
             {
@@ -830,7 +869,8 @@ impl Session {
         if key.eq_ignore_ascii_case("f") {
             if let Some(name) = self.proof_layer().map(|layer| layer.summary.name) {
                 let value = self
-                    .feature_store()
+                    .resources
+                    .features()
                     .label_layers()
                     .get_untracked()
                     .into_iter()

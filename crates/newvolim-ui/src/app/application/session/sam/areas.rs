@@ -21,9 +21,9 @@ impl Session {
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
-        let schema = self.segmentation_store().label_schema().get_untracked();
+        let schema = self.resources.segmentation().label_schema().get_untracked();
         let mut latest = HashMap::new();
-        for area in self.segmentation_store().work_areas().get_untracked() {
+        for area in self.resources.segmentation().work_areas().get_untracked() {
             for result in area.published_results {
                 if result.label_schema_revision_id.as_deref() == Some(schema.revision_id.as_str())
                     && result.annotation_class.is_some()
@@ -116,68 +116,79 @@ impl Session {
 
     pub(in crate::app) fn select_sam_work_area(self, id: Option<String>) {
         let selected = id.and_then(|id| {
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .work_areas()
                 .get_untracked()
                 .into_iter()
                 .find(|area| area.id == id)
         });
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::WorkAreaActivated(
                 selected.clone(),
             ));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::PreviewChanged(None));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::CorrectionsLoaded(
                 Vec::new(),
             ));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(
                 Vec::new(),
             ));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::PromptHistoryCleared);
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::MaskTilesLoaded(
                 HashMap::new(),
             ));
         if let Some(area) = selected {
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::ModelSelected(
                     area.model_revision_id.clone(),
                 ));
             if let (Some(schema), Some(class_id)) =
                 (area.label_schema.clone(), area.active_class_id)
             {
-                self.segmentation_store()
+                self.resources
+                    .segmentation()
                     .apply(crate::app::SegmentationCommand::LabelSchemaChanged(schema));
-                self.segmentation_store().apply(
+                self.resources.segmentation().apply(
                     crate::app::SegmentationCommand::ActiveClassChanged(class_id),
                 );
             }
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::PromptsRestored(
                     area.prompts.clone(),
                 ));
-            self.segmentation_store()
-                .apply(crate::app::SegmentationCommand::MaskSessionChanged(Some(
-                    area.mask.clone(),
-                )));
-            self.workspace_store()
+            self.resources.segmentation().apply(
+                crate::app::SegmentationCommand::MaskSessionChanged(Some(area.mask.clone())),
+            );
+            self.resources
+                .workspace()
                 .commands()
                 .dispatch(DatasetCommand::TimepointSelected(area.timepoint));
-            let mut focus = self.workspace_store().focus.get_untracked();
+            let mut focus = self.resources.workspace().focus.get_untracked();
             focus[area.plane.axes().2] = f64::from(area.z);
             self.set_focus(focus);
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamPositive));
             self.set_ui_status(format!("SAM work area: {}", area.name));
             if area.preview.is_some() {
                 let Some(identity) = self.workspace_request_identity() else {
                     return;
                 };
-                let segmentation = self.segmentation_store();
+                let segmentation = self.resources.segmentation();
                 let id = area.id;
                 spawn_local(async move {
                     let empty = newvolim_protocol::NoParameters {};
@@ -216,13 +227,15 @@ impl Session {
                 });
             }
         } else {
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::PromptsRestored(
                     SamPromptSet {
                         revision: 0,
-                        z: self.workspace_store().crosshair.get_untracked()[2],
+                        z: self.resources.workspace().crosshair.get_untracked()[2],
                         points: Vec::new(),
                         boxes: Vec::new(),
                         mask_strokes: Vec::new(),
@@ -235,7 +248,7 @@ impl Session {
     pub(in crate::app) fn create_sam_work_area(self, plane: Plane, points: [[f64; 2]; 2]) {
         let (Some(dataset), Some(shape)) = (
             self.dataset.get_untracked(),
-            self.workspace_store().voxel_shape.get_untracked(),
+            self.resources.workspace().voxel_shape.get_untracked(),
         ) else {
             return;
         };
@@ -257,7 +270,12 @@ impl Session {
         }
         let suggested = format!(
             "Area {}",
-            self.segmentation_store().work_areas().get_untracked().len() + 1
+            self.resources
+                .segmentation()
+                .work_areas()
+                .get_untracked()
+                .len()
+                + 1
         );
         let name = window()
             .prompt_with_message_and_default("Name this SAM work area", &suggested)
@@ -266,33 +284,41 @@ impl Session {
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty());
         let Some(name) = name else {
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .dispatch(AnnotationCommand::ClearDraft);
             return;
         };
         let request = SamWorkAreaCreate {
             name,
-            timepoint: self.workspace_store().timepoint.get_untracked(),
+            timepoint: self.resources.workspace().timepoint.get_untracked(),
             plane,
-            z: self.workspace_store().crosshair.get_untracked()[cut_axis],
+            z: self.resources.workspace().crosshair.get_untracked()[cut_axis],
             bounds,
             image_recipe: self.sam_image_recipe(),
             model_revision_id: self
-                .segmentation_store()
+                .resources
+                .segmentation()
                 .model_revision_id()
                 .get_untracked(),
-            label_schema: Some(self.segmentation_store().label_schema().get_untracked()),
-            active_class_id: Some(self.segmentation_store().active_class_id().get_untracked()),
+            label_schema: Some(self.resources.segmentation().label_schema().get_untracked()),
+            active_class_id: Some(
+                self.resources
+                    .segmentation()
+                    .active_class_id()
+                    .get_untracked(),
+            ),
         };
         let origin = self.origin.get_untracked();
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::InferenceChanged(true));
         self.set_ui_status("Creating SAM work area…");
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let annotations = self.annotation_store();
-        let segmentation = self.segmentation_store();
+        let annotations = self.resources.annotations();
+        let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaCreate>(
@@ -333,7 +359,8 @@ impl Session {
     pub(in crate::app) fn delete_sam_work_area_by_id(self, id: String) {
         let (Some(dataset), Some(area)) = (
             self.dataset.get_untracked(),
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .work_areas()
                 .get_untracked()
                 .into_iter()
@@ -354,28 +381,32 @@ impl Session {
         // have many tile requests ahead of this mutation, and leaving the area clickable makes a
         // successful first click look ignored and invites duplicate DELETE requests.
         let deleted_active = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .work_area()
             .get_untracked()
             .is_some_and(|selected| selected.id == area.id);
-        let previous_tool = self.annotation_store().tool.get_untracked();
-        self.segmentation_store()
+        let previous_tool = self.resources.annotations().tool.get_untracked();
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::WorkAreaRemoved(
                 area.id.clone(),
             ));
         if deleted_active {
             self.select_sam_work_area(None);
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamArea));
         }
         self.status
             .set(format!("Deleting SAM work area ‘{}’…", area.name));
         let origin = self.origin.get_untracked();
         let request_identity = self.workspace_request_identity();
-        let annotations = self.annotation_store();
-        let segmentation = self.segmentation_store();
+        let annotations = self.resources.annotations();
+        let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaDelete>(
@@ -419,7 +450,8 @@ impl Session {
                     ));
                     if deleted_active
                         && self
-                            .segmentation_store()
+                            .resources
+                            .segmentation()
                             .work_area()
                             .get_untracked()
                             .is_none()
@@ -435,17 +467,20 @@ impl Session {
 
     pub(in crate::app) fn queue_sam_work_area_save(self) {
         if self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .work_area()
             .get_untracked()
             .is_none()
         {
             return;
         }
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::AreaSaveDirtyChanged(true));
         if self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .area_save_inflight()
             .get_untracked()
         {
@@ -456,27 +491,26 @@ impl Session {
 
     pub(in crate::app) fn set_sam_annotation_type(self, class_id: u32) {
         if self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .label_schema()
             .get_untracked()
             .classes
             .iter()
             .any(|class| class.class_id == class_id && !class.disabled)
         {
-            self.segmentation_store()
-                .apply(crate::app::SegmentationCommand::ActiveClassChanged(
-                    class_id,
-                ));
-            self.segmentation_store()
+            self.resources.segmentation().apply(
+                crate::app::SegmentationCommand::ActiveClassChanged(class_id),
+            );
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::PreviewChanged(None));
-            self.segmentation_store()
-                .apply(crate::app::SegmentationCommand::CorrectionsLoaded(
-                    Vec::new(),
-                ));
-            self.segmentation_store()
-                .apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(
-                    Vec::new(),
-                ));
+            self.resources.segmentation().apply(
+                crate::app::SegmentationCommand::CorrectionsLoaded(Vec::new()),
+            );
+            self.resources.segmentation().apply(
+                crate::app::SegmentationCommand::CorrectionRedoLoaded(Vec::new()),
+            );
             self.queue_sam_work_area_save();
         }
     }
@@ -491,7 +525,7 @@ impl Session {
         else {
             return;
         };
-        let mut schema = self.segmentation_store().label_schema().get_untracked();
+        let mut schema = self.resources.segmentation().label_schema().get_untracked();
         if schema
             .classes
             .iter()
@@ -526,19 +560,24 @@ impl Session {
             disabled: false,
         });
         schema.revision_id = format!("user-{}", js_sys::Date::now() as u64);
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::LabelSchemaChanged(schema));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::ActiveClassChanged(
                 class_id,
             ));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::PreviewChanged(None));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::CorrectionsLoaded(
                 Vec::new(),
             ));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::CorrectionRedoLoaded(
                 Vec::new(),
             ));
@@ -548,9 +587,14 @@ impl Session {
     }
 
     pub(in crate::app) fn rename_sam_annotation_type(self) {
-        let class_id = self.segmentation_store().active_class_id().get_untracked();
+        let class_id = self
+            .resources
+            .segmentation()
+            .active_class_id()
+            .get_untracked();
         let current = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .label_schema()
             .get_untracked()
             .classes
@@ -567,7 +611,7 @@ impl Session {
         else {
             return;
         };
-        let mut schema = self.segmentation_store().label_schema().get_untracked();
+        let mut schema = self.resources.segmentation().label_schema().get_untracked();
         if schema
             .classes
             .iter()
@@ -584,7 +628,8 @@ impl Session {
         {
             class.name = name.clone();
             schema.revision_id = format!("user-{}", js_sys::Date::now() as u64);
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::LabelSchemaChanged(schema));
             self.queue_sam_work_area_save();
             self.status
@@ -596,7 +641,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(area)) = (
             self.dataset.get_untracked(),
             segmentation.work_area().get_untracked(),

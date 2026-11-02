@@ -15,23 +15,24 @@ impl Session {
     }
     pub(in crate::app) fn editor_target(self, landmarks: bool) -> EditorTarget {
         let index = Self::editor_index(landmarks);
-        if self.annotation_store().editor_active.get() == index {
+        if self.resources.annotations().editor_active.get() == index {
             EditorTarget {
-                instance: self.annotation_store().instance.get(),
-                layer: self.annotation_store().layer.get(),
-                selected: self.annotation_store().selected.get(),
+                instance: self.resources.annotations().instance.get(),
+                layer: self.resources.annotations().layer.get(),
+                selected: self.resources.annotations().selected.get(),
             }
         } else {
-            self.annotation_store().editor_targets.get()[index].clone()
+            self.resources.annotations().editor_targets.get()[index].clone()
         }
     }
     pub(in crate::app) fn editor_layers(self, landmarks: bool) -> Vec<AnnotationLayer> {
-        if self.annotation_store().editor_active.get() == Self::editor_index(landmarks) {
-            return self.annotation_store().layers.get();
+        if self.resources.annotations().editor_active.get() == Self::editor_index(landmarks) {
+            return self.resources.annotations().layers.get();
         }
         let target = self.editor_target(landmarks);
         let Some(image) = self
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get()
             .into_iter()
@@ -39,7 +40,8 @@ impl Session {
         else {
             return Vec::new();
         };
-        self.annotation_store()
+        self.resources
+            .annotations()
             .peers
             .get()
             .into_iter()
@@ -51,13 +53,13 @@ impl Session {
     }
     pub(in crate::app) fn editor_style(self, landmarks: bool) -> AnnotationViewStyle {
         let index = Self::editor_index(landmarks);
-        if self.annotation_store().editor_active.get() == index {
+        if self.resources.annotations().editor_active.get() == index {
             self.current_annotation_style()
         } else {
             self.editor_target(landmarks)
                 .layer
                 .and_then(|id| {
-                    self.annotation_store().editor_memories()[index]
+                    self.resources.annotations().editor_memories()[index]
                         .styles
                         .get(&id)
                         .cloned()
@@ -66,24 +68,26 @@ impl Session {
         }
     }
     fn remember_annotation_editor(self) {
-        let index = self.annotation_store().editor_active.get_untracked();
+        let index = self.resources.annotations().editor_active.get_untracked();
         let target = EditorTarget {
-            instance: self.annotation_store().instance.get_untracked(),
-            layer: self.annotation_store().layer.get_untracked(),
-            selected: self.annotation_store().selected.get_untracked(),
+            instance: self.resources.annotations().instance.get_untracked(),
+            layer: self.resources.annotations().layer.get_untracked(),
+            selected: self.resources.annotations().selected.get_untracked(),
         };
-        let mut styles = self.annotation_store().styles();
+        let mut styles = self.resources.annotations().styles();
         if let Some(id) = target.layer {
             styles.insert(id, self.current_annotation_style());
         }
-        self.annotation_store().change_editor_memory(
+        self.resources.annotations().change_editor_memory(
             index,
             EditorMemory {
                 styles,
-                undo: self.annotation_store().undo(),
+                undo: self.resources.annotations().undo(),
             },
         );
-        self.annotation_store().change_editor_target(index, target);
+        self.resources
+            .annotations()
+            .change_editor_target(index, target);
     }
     /// Native rows (including dirty drafts) live in the shared source cache. They are not
     /// copied into another image or saved merely because a different panel receives focus.
@@ -91,8 +95,8 @@ impl Session {
         let Some(image) = self.annotation_image() else {
             return;
         };
-        let layers = self.annotation_store().layers.get_untracked();
-        self.annotation_store().upsert_peer_source(
+        let layers = self.resources.annotations().layers.get_untracked();
+        self.resources.annotations().upsert_peer_source(
             crate::app::features::annotations::instance_annotations::AnnotationDatasetSource {
                 dataset_id: image.dataset_id,
                 source_revision: image.source_revision,
@@ -102,36 +106,40 @@ impl Session {
     }
     pub(in crate::app) fn activate_annotation_editor(self, landmarks: bool) -> bool {
         let next = Self::editor_index(landmarks);
-        if self.annotation_store().editor_active.get_untracked() == next {
+        if self.resources.annotations().editor_active.get_untracked() == next {
             return true;
         }
-        if self.annotation_store().create_inflight() {
+        if self.resources.annotations().create_inflight() {
             return false;
         }
         self.remember_annotation_editor();
-        let target = self.annotation_store().editor_targets.get_untracked()[next].clone();
-        let memory = self.annotation_store().editor_memories()[next].clone();
-        self.annotation_store().select_editor(next);
+        let target = self.resources.annotations().editor_targets.get_untracked()[next].clone();
+        let memory = self.resources.annotations().editor_memories()[next].clone();
+        self.resources.annotations().select_editor(next);
         if !self.switch_annotation_image(target.instance) {
-            self.annotation_store().select_editor(1 - next);
+            self.resources.annotations().select_editor(1 - next);
             return false;
         }
-        self.annotation_store().restore_styles(memory.styles);
-        self.annotation_store().restore_undo_history(memory.undo);
+        self.resources.annotations().restore_styles(memory.styles);
+        self.resources
+            .annotations()
+            .restore_undo_history(memory.undo);
         let kind = if landmarks {
             AnnotationLayerKind::Landmark
         } else {
             AnnotationLayerKind::Annotation
         };
-        let layers = self.annotation_store().layers.get_untracked();
+        let layers = self.resources.annotations().layers.get_untracked();
         let layer = target
             .layer
             .filter(|id| layers.iter().any(|l| l.id == *id && l.kind == kind))
             .or_else(|| layers.iter().find(|l| l.kind == kind).map(|l| l.id));
         self.select_annotation_layer(layer);
-        self.annotation_store()
+        self.resources
+            .annotations()
             .dispatch(AnnotationCommand::SelectObject(target.selected));
-        self.annotation_store()
+        self.resources
+            .annotations()
             .dispatch(AnnotationCommand::SelectTool(if landmarks {
                 AnnotationTool::LandmarkSelect
             } else {

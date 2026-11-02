@@ -78,7 +78,7 @@ pub struct Session {
     pub(in crate::app) open_datasets: RwSignal<Vec<crate::catalog::CatalogDatasetKey>>,
     /// Live per-tab owners. The legacy snapshot store remains only while domain call sites are
     /// migrated; new request scopes are always attached to these owners.
-    resources: SessionResources,
+    pub(in crate::app) resources: SessionResources,
     pub(in crate::app) route: RouteStore,
     pub(in crate::app) auth_session: RwSignal<Option<AuthSession>>,
     pub(in crate::app) auth_checked: RwSignal<bool>,
@@ -136,9 +136,6 @@ impl Session {
         self.requests
     }
 
-    pub(in crate::app) fn resource_owners(self) -> SessionResources {
-        self.resources
-    }
     pub(in crate::app) fn dispatch_ui(self, command: SessionUiCommand) {
         let before = SessionShellState {
             panel_open: self.panel_open.get_untracked(),
@@ -185,58 +182,13 @@ impl Session {
     pub(in crate::app) fn mark_layout_changed(self) {
         self.dispatch_ui(SessionUiCommand::LayoutChanged);
     }
-    pub(in crate::app) fn annotation_store(self) -> AnnotationDomainStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().annotations)
-    }
-
-    pub(in crate::app) fn workspace_store(self) -> DatasetWorkspace {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().workspace)
-    }
-
-    pub(in crate::app) fn segmentation_store(self) -> SegmentationDomainStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().segmentation)
-    }
-
-    pub(in crate::app) fn measurement_store(self) -> MeasurementDomainStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().measurements)
-    }
-
-    pub(in crate::app) fn feature_store(self) -> FeatureDomainStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().features)
-    }
-
-    pub(in crate::app) fn placement_store(self) -> PlacementDomainStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().placement)
-    }
-
-    pub(in crate::app) fn presentation_store(self) -> PresentationDomainStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().presentation)
-    }
-
-    pub(in crate::app) fn render_store(self) -> RenderStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().render)
-    }
-
-    pub(in crate::app) fn dataset_runtime(self) -> dataset_tab_session::DatasetRuntimeStore {
-        self.resource_owners()
-            .with_tabs(|owners| owners.current().runtime)
-    }
-
     pub(in crate::app) fn accepts_connection(self, generation: u64, origin: &str) -> bool {
         self.requests.accepts_connection(generation) && self.origin.get_untracked() == origin
     }
 
     pub(in crate::app) fn confirm_discard_all_dirty(self, message: &str) -> bool {
         !self
-            .resource_owners()
+            .resources
             .with_tabs(|owners| owners.any_dirty_annotations())
             || window().confirm_with_message(message).unwrap_or(false)
     }
@@ -259,14 +211,16 @@ impl Session {
                 return;
             }
             self.close_inner(true);
-            self.resource_owners().update_tabs(|owners| owners.clear());
+            self.resources.update_tabs(|owners| owners.clear());
             self.pending_image_view.set_value(None);
             self.open_datasets.set(Vec::new());
-            self.render_store().reset_authority();
+            self.resources.render().reset_authority();
             self.auth_session.set(None);
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(SegmentationCommand::ModelsLoaded(Vec::new()));
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(SegmentationCommand::ModelSelected(None));
         }
         self.job_store.reset_authority(authority_changed);
@@ -274,7 +228,7 @@ impl Session {
         // A reconnect is a new authority epoch even when its URL is unchanged.  Retire the old
         // render client and revoke every dataset request before installing credentials for the
         // replacement connection.
-        self.resource_owners()
+        self.resources
             .with_tabs(|owners| owners.rotate_connection_epoch());
         self.analysis.retire_requests();
         self.origin.set(origin.clone());
@@ -301,7 +255,7 @@ impl Session {
             };
             api::install_view_scope(&auth.view_session);
             api::install_render_client(auth.render_client);
-            self.resource_owners()
+            self.resources
                 .with_tabs(|owners| owners.install_render_client(auth.render_client));
             self.auth_session.set(Some(auth.clone()));
             self.auth_checked.set(true);
@@ -320,7 +274,8 @@ impl Session {
             match models_result {
                 Ok(models) if self.accepts_connection(connection_generation, &origin) => {
                     let selected = self
-                        .segmentation_store()
+                        .resources
+                        .segmentation()
                         .model_revision_id()
                         .get_untracked();
                     if !selected
@@ -336,17 +291,21 @@ impl Session {
                             .find(|model| model.model_id == "sam2.1-hiera-tiny")
                             .or_else(|| models.first())
                             .map(|model| model.revision_id.clone());
-                        self.segmentation_store()
+                        self.resources
+                            .segmentation()
                             .apply(SegmentationCommand::ModelSelected(default));
                     }
-                    self.segmentation_store()
+                    self.resources
+                        .segmentation()
                         .apply(SegmentationCommand::ModelsLoaded(models));
                 }
                 Ok(_) => return,
                 Err(message) if self.accepts_connection(connection_generation, &origin) => {
-                    self.segmentation_store()
+                    self.resources
+                        .segmentation()
                         .apply(SegmentationCommand::ModelsLoaded(Vec::new()));
-                    self.segmentation_store()
+                    self.resources
+                        .segmentation()
                         .apply(SegmentationCommand::ModelSelected(None));
                     self.fail(message.to_string());
                     return;
@@ -390,7 +349,8 @@ impl Session {
                                     catalog.key_for_route(&shared.dataset_id)
                                 });
                                 if let Some(dataset_key) = dataset_key {
-                                    self.presentation_store()
+                                    self.resources
+                                        .presentation()
                                         .apply(PresentationCommand::SharedViewStaged(Some(shared)));
                                     self.open(dataset_key.route_token());
                                 } else {
@@ -548,7 +508,8 @@ impl Session {
             if remount {
                 // `<Show>` replaces the complete viewer subtree on workspace-page changes. Its
                 // new canvas has no pixels even though semantic presentation state survived.
-                self.render_store()
+                self.resources
+                    .render()
                     .apply(RenderCommand::PresentedKeyChanged(None));
                 request_animation_frame(move || {
                     self.repaint_cached_volume_frame();
@@ -577,7 +538,12 @@ impl Session {
         }
         self.dataset.set(Some(route_name.clone()));
         self.dataset_key.set(Some(dataset_key));
-        let had_cached = self.workspace_store().voxel_shape.get_untracked().is_some();
+        let had_cached = self
+            .resources
+            .workspace()
+            .voxel_shape
+            .get_untracked()
+            .is_some();
         update_workspace_url(WorkspacePage::Dataset, Some(&route_token), None);
         self.bootstrap_active_dataset(route_name, had_cached);
     }
@@ -594,7 +560,7 @@ impl Session {
             dataset_id: authority.dataset_id.clone(),
         };
         let existing = self
-            .resource_owners()
+            .resources
             .with_tabs(|owners| owners.owner_for_catalog(&authority.origin, &key));
         if existing.as_ref().is_some_and(|owner| {
             owner.id.authority != authority && owner.has_dirty_annotations()
@@ -629,7 +595,7 @@ impl Session {
             render.apply(RenderCommand::SocketDetached);
             render.apply(RenderCommand::SocketSceneCleared);
         }
-        self.resource_owners().update_tabs(|owners| {
+        self.resources.update_tabs(|owners| {
             owners.activate_authority(authority);
         });
         true
@@ -641,22 +607,32 @@ impl Session {
         // The first orthogonal response decides whether this dataset has a volume. Starting from
         // Grid makes a later 3D dataset predictable without speculatively rendering one now.
         if !had_cached {
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .apply(PresentationCommand::ViewSelected(ViewMode::Grid));
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .apply(PresentationCommand::PaneLayoutSelected(
                     PanePreset::VolumeReview,
                 ));
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .apply(PresentationCommand::PreviousPaneRemembered(None));
         }
         self.error.set(None);
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(None));
         self.status.set(format!("Opening {route_name}…"));
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::DefaultViewPending(
-                !had_cached && self.presentation_store().pending_shared_view().is_none(),
+                !had_cached
+                    && self
+                        .resources
+                        .presentation()
+                        .pending_shared_view()
+                        .is_none(),
             ));
         self.refresh_layers();
         self.refresh_movies();
@@ -694,7 +670,7 @@ impl Session {
         }
         if !active {
             let origin = self.origin.get_untracked();
-            let dirty = self.resource_owners().with_tabs(|owners| {
+            let dirty = self.resources.with_tabs(|owners| {
                 owners
                     .owner_for_catalog(&origin, &key)
                     .is_some_and(|owner| owner.has_dirty_annotations())
@@ -706,7 +682,7 @@ impl Session {
             {
                 return;
             }
-            self.resource_owners()
+            self.resources
                 .update_tabs(|owners| owners.close_catalog(&origin, &key));
         }
         self.open_datasets
@@ -758,25 +734,29 @@ impl Session {
 
     /// The see-through depth: shown at once, sent latest-only, then the volume follows.
     pub fn set_depth_scale(self, scale: f32) {
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(DatasetRuntimeCommand::DepthScaleChanged(scale));
         self.queue_settings();
     }
 
     pub fn set_timepoint(self, timepoint: u32) {
         let timepoint = timepoint.min(
-            self.workspace_store()
+            self.resources
+                .workspace()
                 .timepoint_count
                 .get_untracked()
                 .saturating_sub(1),
         );
-        if timepoint == self.workspace_store().timepoint.get_untracked() {
+        if timepoint == self.resources.workspace().timepoint.get_untracked() {
             return;
         }
-        self.workspace_store()
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::TimepointSelected(timepoint));
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(DatasetRuntimeCommand::TilesInvalidated);
         // Decoded chunks are immutable and keyed by source revision + timepoint. Retaining them
         // is safe and makes returning to a timepoint or another tab immediate.
@@ -789,13 +769,15 @@ impl Session {
     pub fn set_time_selection_policy(self, policy: TimeSelectionPolicy) {
         if policy
             == self
-                .dataset_runtime()
+                .resources
+                .runtime()
                 .time_selection_policy()
                 .get_untracked()
         {
             return;
         }
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(DatasetRuntimeCommand::TimeSelectionPolicyChanged(policy));
         self.queue_settings();
     }
@@ -806,9 +788,10 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let measurement = self.measurement_store();
+        let measurement = self.resources.measurements();
         let effects = self
-            .feature_store()
+            .resources
+            .features()
             .dispatch(&command)
             .merge(measurement.dispatch(&command));
         if !measurement.enqueue_effects(effects) {
@@ -828,23 +811,28 @@ impl Session {
 
     pub(in crate::app) fn execute_feature_effects(self, effects: FeatureEffects) {
         if effects.label_presentation {
-            self.feature_store()
+            self.resources
+                .features()
                 .dispatch_domain(FeatureDomainCommand::LabelPresentationChanged);
         }
         if effects.object_presentation {
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .apply(MeasurementCommand::ObjectPresentationChanged);
         }
         if effects.content_invalidation {
-            self.feature_store()
+            self.resources
+                .features()
                 .dispatch_domain(FeatureDomainCommand::LabelPixelsChanged);
         }
         if effects.plane_redraw {
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .apply(MeasurementCommand::FeatureGenerationChanged);
         }
         if effects.marker_refresh {
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .apply(MeasurementCommand::ObjectMarkerCacheUpdated(None));
         }
         if effects.tracking_objects_reveal {
@@ -863,7 +851,7 @@ impl Session {
             self.load_series();
         }
         if effects.lineage_series_reload
-            && self.feature_store().series().get_untracked().mode == SeriesMode::Lineage
+            && self.resources.features().series().get_untracked().mode == SeriesMode::Lineage
         {
             self.load_series();
         }
@@ -878,7 +866,7 @@ impl Session {
     }
 
     pub fn request_volume(self) {
-        if !self.resource_owners().with_tabs(|owners| {
+        if !self.resources.with_tabs(|owners| {
             owners
                 .active()
                 .is_some_and(|owner| owner.authority_current())
@@ -889,7 +877,8 @@ impl Session {
             return;
         };
         if !self
-            .presentation_store()
+            .resources
+            .presentation()
             .view_mode()
             .get_untracked()
             .shows_volume()
@@ -899,11 +888,13 @@ impl Session {
         // The server's storage assessment already says no route can draw this; trying the
         // browser, then each server route, only takes minutes to fail.
         let unrenderable = self
-            .presentation_store()
+            .resources
+            .presentation()
             .image_volume_visible()
             .get_untracked()
             .then(|| {
-                self.workspace_store()
+                self.resources
+                    .workspace()
                     .layers
                     .get_untracked()
                     .iter()
@@ -911,8 +902,15 @@ impl Session {
                     .find_map(|layer| layer.storage.as_ref()?.three_d_error.clone())
             })
             .flatten();
-        if self.dataset_runtime().volume_unrenderable().get_untracked() != unrenderable {
-            self.dataset_runtime()
+        if self
+            .resources
+            .runtime()
+            .volume_unrenderable()
+            .get_untracked()
+            != unrenderable
+        {
+            self.resources
+                .runtime()
                 .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(
                     unrenderable.clone(),
                 ));
@@ -920,12 +918,13 @@ impl Session {
         if unrenderable.is_some() {
             return;
         }
-        if self.presentation_store().renderer().get_untracked() == Renderer::Browser {
+        if self.resources.presentation().renderer().get_untracked() == Renderer::Browser {
             return self.render_in_browser(dataset);
         }
-        let interactive = self.render_store().volume_preview();
+        let interactive = self.resources.render().volume_preview();
         let in_flight_interactive = self
-            .render_store()
+            .resources
+            .render()
             .volume_request_start()
             .filter(|request| self.active_volume_request_id() == Some(request.request_id))
             .is_some_and(|request| request.interactive);
@@ -934,12 +933,15 @@ impl Session {
             && !interactive
             && !in_flight_interactive
         {
-            self.render_store().apply(RenderCommand::VolumeInvalidated);
+            self.resources
+                .render()
+                .apply(RenderCommand::VolumeInvalidated);
             return;
         }
         let profile_key = self.volume_interaction_profile_key();
         let profile = self
-            .render_store()
+            .resources
+            .render()
             .volume_interaction_profiles()
             .get(&profile_key)
             .copied()
@@ -953,13 +955,15 @@ impl Session {
         } else {
             1.0
         };
-        self.render_store()
+        self.resources
+            .render()
             .apply(RenderCommand::InteractionProfileSelected {
                 scale: interactive_scale,
                 telemetry: profile.telemetry,
             });
         let (width, height) = self
-            .render_store()
+            .resources
+            .render()
             .volume_pane()
             .get_untracked()
             .map(|pane| {
@@ -967,21 +971,22 @@ impl Session {
                 // device-pixel oversampling. On a 2× display the old policy rendered, encoded,
                 // transferred and decoded four times as many pixels. Browser WebGPU still needs
                 // the physical backing-store extent.
-                let size = match self.presentation_store().renderer().get_untracked() {
+                let size = match self.resources.presentation().renderer().get_untracked() {
                     Renderer::Server => css_display_size(&pane),
                     Renderer::Browser => physical_size(&pane),
                 };
-                let size =
-                    self.presentation_store()
-                        .movie()
-                        .get_untracked()
-                        .map_or(size, |movie| {
-                            fit_size_to_aspect(
-                                size,
-                                movie.default_render.width,
-                                movie.default_render.height,
-                            )
-                        });
+                let size = self
+                    .resources
+                    .presentation()
+                    .movie()
+                    .get_untracked()
+                    .map_or(size, |movie| {
+                        fit_size_to_aspect(
+                            size,
+                            movie.default_render.width,
+                            movie.default_render.height,
+                        )
+                    });
                 if interactive {
                     scaled_preview_size(size, interactive_scale)
                 } else {
@@ -989,37 +994,43 @@ impl Session {
                 }
             })
             .unwrap_or((256, 256));
-        let camera = self.presentation_store().camera().get_untracked();
+        let camera = self.resources.presentation().camera().get_untracked();
         let focus_xyz = self
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get_untracked()
             .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
         let request_id = self.next_request_id();
         let presentation_key = self.frame_presentation_key();
         let preview_already_presented = self
-            .render_store()
+            .resources
+            .render()
             .volume_presented_key()
             .get_untracked()
             .as_ref()
             == Some(&presentation_key);
         let started_ms = js_sys::Date::now();
         let input_started_ms = self
-            .render_store()
+            .resources
+            .render()
             .volume_input_started_ms()
             .unwrap_or(started_ms);
         if !interactive {
-            self.render_store()
+            self.resources
+                .render()
                 .apply(RenderCommand::SettledInputStarted);
         }
         let lifecycle_token = self
-            .render_store()
+            .resources
+            .render()
             .request_volume(presentation_key.clone(), "server");
         let owner_token = self
-            .resource_owners()
+            .resources
             .with_tabs(|owners| owners.active().map(|owner| owner.request_token()))
             .expect("volume requests require an active dataset tab");
-        self.render_store()
+        self.resources
+            .render()
             .apply(RenderCommand::RequestTrackingStarted(VolumeRequestStart {
                 request_id,
                 lifecycle_token,
@@ -1031,7 +1042,8 @@ impl Session {
                 scale: if interactive { interactive_scale } else { 1.0 },
                 profile_key,
             }));
-        self.render_store()
+        self.resources
+            .render()
             .apply(RenderCommand::VolumeSchedulingStarted);
         self.update_busy();
         let mut movie_scene = self.frame_volume_scene();
@@ -1043,8 +1055,8 @@ impl Session {
             scene.camera.zoom = 1.0;
         }
         let sources = api::layer_source_authorities(
-            &self.workspace_store().layers.get_untracked(),
-            self.workspace_store().timepoint.get_untracked(),
+            &self.resources.workspace().layers.get_untracked(),
+            self.resources.workspace().timepoint.get_untracked(),
         )
         .unwrap_or_default();
         let scene = VolumeScene {
@@ -1055,11 +1067,11 @@ impl Session {
             instance_overlays: self.instance_overlay_requests(),
             movie_scene,
         };
-        let installed_scene = self.render_store().volume_wire_scene();
+        let installed_scene = self.resources.render().volume_wire_scene();
         let scene_revision = match installed_scene.clone() {
             Some((revision, installed)) if installed == scene => revision,
             _ => {
-                let revision = self.render_store().allocate_scene_revision();
+                let revision = self.resources.render().allocate_scene_revision();
                 let message = BinarySetVolumeScene {
                     scene_revision: revision,
                     scene: scene.clone(),
@@ -1067,12 +1079,15 @@ impl Session {
                 match self.socket_send_binary(FrameSocketBinaryCommand::SetVolumeScene(message)) {
                     Ok(()) => {}
                     Err(error) => {
-                        self.render_store().apply(RenderCommand::LifecycleFailed(
-                            lifecycle_token,
-                            presentation_key.clone(),
-                            error.clone(),
-                        ));
-                        self.render_store()
+                        self.resources
+                            .render()
+                            .apply(RenderCommand::LifecycleFailed(
+                                lifecycle_token,
+                                presentation_key.clone(),
+                                error.clone(),
+                            ));
+                        self.resources
+                            .render()
                             .apply(RenderCommand::RequestTrackingFinished);
                         self.update_busy();
                         return self.fail(error.to_string());
@@ -1085,7 +1100,8 @@ impl Session {
                         },
                     ));
                 }
-                self.render_store()
+                self.resources
+                    .render()
                     .apply(RenderCommand::SocketSceneInstalled(revision, scene));
                 revision
             }
@@ -1110,19 +1126,23 @@ impl Session {
             depth: false,
             lossy_interactive: interactive
                 && self
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .lossy_interactive_volume()
                     .get_untracked(),
         };
         match self.socket_send_binary(FrameSocketBinaryCommand::RenderVolume(request)) {
             Ok(()) => {}
             Err(error) => {
-                self.render_store().apply(RenderCommand::LifecycleFailed(
-                    lifecycle_token,
-                    presentation_key.clone(),
-                    error.clone(),
-                ));
-                self.render_store()
+                self.resources
+                    .render()
+                    .apply(RenderCommand::LifecycleFailed(
+                        lifecycle_token,
+                        presentation_key.clone(),
+                        error.clone(),
+                    ));
+                self.resources
+                    .render()
                     .apply(RenderCommand::RequestTrackingFinished);
                 self.update_busy();
                 self.fail(error.to_string());
@@ -1133,18 +1153,20 @@ impl Session {
     /// Move the crosshair to a voxel (from the sliders or the orientation box): the focus goes
     /// to that voxel's centre.
     pub fn move_crosshair(self, next: [u32; 3]) {
-        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
+        let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() else {
             return;
         };
         let clamped = VoxelIndex::clamped(next, shape);
         let next_focus = clamped.center().into_array();
         let clamped = clamped.into_array();
-        let moved = self.workspace_store().focus.get_untracked() != next_focus;
-        self.workspace_store()
+        let moved = self.resources.workspace().focus.get_untracked() != next_focus;
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::FocusMoved(next_focus));
-        if clamped != self.workspace_store().crosshair.get_untracked() {
-            self.workspace_store()
+        if clamped != self.resources.workspace().crosshair.get_untracked() {
+            self.resources
+                .workspace()
                 .commands()
                 .dispatch(DatasetCommand::CrosshairMoved(clamped));
             self.show_cached_sam_propagation_slice(clamped[2]);
@@ -1152,7 +1174,8 @@ impl Session {
         }
         if moved
             && self
-                .presentation_store()
+                .resources
+                .presentation()
                 .view_mode()
                 .get_untracked()
                 .shows_volume()
@@ -1164,18 +1187,20 @@ impl Session {
     /// Move the focus continuously (a pan): the crosshair follows as its floor, and the slices
     /// are re-cut only when that integer changes.
     pub fn set_focus(self, next: [f64; 3]) {
-        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
+        let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() else {
             return;
         };
         let clamped = VoxelFocus::clamped(next, shape);
         let crosshair = clamped.containing_voxel(shape).into_array();
         let clamped = clamped.into_array();
-        let moved = self.workspace_store().focus.get_untracked() != clamped;
-        self.workspace_store()
+        let moved = self.resources.workspace().focus.get_untracked() != clamped;
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::FocusMoved(clamped));
-        if crosshair != self.workspace_store().crosshair.get_untracked() {
-            self.workspace_store()
+        if crosshair != self.resources.workspace().crosshair.get_untracked() {
+            self.resources
+                .workspace()
                 .commands()
                 .dispatch(DatasetCommand::CrosshairMoved(crosshair));
             self.show_cached_sam_propagation_slice(crosshair[2]);
@@ -1183,7 +1208,8 @@ impl Session {
         }
         if moved
             && self
-                .presentation_store()
+                .resources
+                .presentation()
                 .view_mode()
                 .get_untracked()
                 .shows_volume()
@@ -1195,7 +1221,8 @@ impl Session {
     pub fn set_volume_center_locked(self, locked: bool) {
         if locked
             == self
-                .presentation_store()
+                .resources
+                .presentation()
                 .volume_center_locked()
                 .get_untracked()
         {
@@ -1203,11 +1230,13 @@ impl Session {
         }
         // Seed the independent target from the point that is currently on screen. Re-enabling
         // the lock deliberately snaps the volume back to the linked slice crosshair.
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::VolumeFocusChanged(
                 self.effective_volume_focus(),
             ));
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::VolumeCenterLockChanged(locked));
         self.request_interactive_volume();
     }
@@ -1219,20 +1248,21 @@ impl Session {
         if dx == 0 && dy == 0 {
             return;
         }
-        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
+        let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() else {
             return;
         };
         let (width, height) = self
-            .render_store()
+            .resources
+            .render()
             .volume_pane()
             .get_untracked()
             .map(|pane| physical_size(&pane))
             .unwrap_or((256, 256));
         let short_side = width.min(height).max(1) as f64;
-        let camera = self.presentation_store().camera().get_untracked();
+        let camera = self.resources.presentation().camera().get_untracked();
         let right = rotate_xyz(camera.orientation, [1.0, 0.0, 0.0]);
         let up = rotate_xyz(camera.orientation, [0.0, 1.0, 0.0]);
-        let spacing = self.workspace_store().voxel_spacing.get_untracked();
+        let spacing = self.resources.workspace().voxel_spacing.get_untracked();
         let physical_extent: [f64; 3] =
             std::array::from_fn(|axis| f64::from(shape[axis].max(1)) * spacing[axis].max(1e-12));
         let longest_extent = physical_extent.iter().copied().fold(0.0_f64, f64::max);
@@ -1251,9 +1281,11 @@ impl Session {
         if next == current {
             return;
         }
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::VolumeFocusChanged(next));
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::VolumeCenterLockChanged(false));
         self.request_interactive_volume();
     }
@@ -1262,9 +1294,10 @@ impl Session {
         if dx == 0 && dy == 0 {
             return;
         }
-        let mut camera = self.presentation_store().camera().get_untracked();
+        let mut camera = self.resources.presentation().camera().get_untracked();
         camera.orientation = drag_orientation(camera.orientation, dx, dy);
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::CameraChanged(camera));
         self.request_interactive_volume();
     }
@@ -1274,27 +1307,30 @@ impl Session {
             return;
         }
         let degrees = degrees.clamp(-180.0, 180.0);
-        let mut camera = self.presentation_store().camera().get_untracked();
+        let mut camera = self.resources.presentation().camera().get_untracked();
         let delta = (degrees - camera.roll_degrees).to_radians();
         camera.orientation = roll_orientation(camera.orientation, delta);
         camera.roll_degrees = degrees;
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::CameraChanged(camera));
         self.request_interactive_volume();
     }
 
     pub fn zoom_by(self, factor: f32) {
-        let mut camera = self.presentation_store().camera().get_untracked();
+        let mut camera = self.resources.presentation().camera().get_untracked();
         camera.zoom = (camera.zoom * factor).max(MIN_VOLUME_ZOOM);
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::CameraChanged(camera));
         self.request_interactive_volume();
     }
 
     pub fn set_renderer(self, renderer: Renderer) {
         self.notice.set(None);
-        if self.presentation_store().renderer().get_untracked() != renderer {
-            self.presentation_store()
+        if self.resources.presentation().renderer().get_untracked() != renderer {
+            self.resources
+                .presentation()
                 .apply(PresentationCommand::RendererSelected(renderer));
             self.request_volume();
         }
@@ -1302,28 +1338,34 @@ impl Session {
 
     pub fn set_view_mode(self, mode: ViewMode) {
         self.notice.set(None);
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(PresentationCommand::ViewSelected(mode));
         if self
-            .measurement_store()
+            .resources
+            .measurements()
             .gate_editor()
             .get_untracked()
             .is_none()
-            && self.presentation_store().pane_preset().get_untracked() != PanePreset::TwoDProfile
+            && self.resources.presentation().pane_preset().get_untracked()
+                != PanePreset::TwoDProfile
         {
             if matches!(mode, ViewMode::Grid | ViewMode::Volume) {
-                self.presentation_store()
+                self.resources
+                    .presentation()
                     .apply(PresentationCommand::PaneLayoutSelected(
                         PanePreset::VolumeReview,
                     ));
             } else if mode == ViewMode::Xy
                 && self
-                    .workspace_store()
+                    .resources
+                    .workspace()
                     .voxel_shape
                     .get_untracked()
                     .is_some_and(|shape| shape[2] == 1)
             {
-                self.presentation_store()
+                self.resources
+                    .presentation()
                     .apply(PresentationCommand::PaneLayoutSelected(
                         PanePreset::TwoDReview,
                     ));
@@ -1340,10 +1382,12 @@ impl Session {
     /// One channel edit: shown at once, sent latest-only, then both frames follow.
     pub fn set_channel(self, layer_id: u64, channel: usize, state: ChannelStateInput) {
         if self
-            .workspace_store()
+            .resources
+            .workspace()
             .channel_changed(layer_id, channel, state.clone())
         {
-            self.render_store()
+            self.resources
+                .render()
                 .apply(RenderCommand::ChannelTilesInvalidated);
         }
         let edit = ChannelEdit {
@@ -1357,9 +1401,11 @@ impl Session {
     /// Show or hide one image layer. With every image layer hidden, 3D shows the detection
     /// markers and annotations on an empty frame and 2D shows overlays on the background.
     pub fn set_layer_visible(self, layer_id: u64, visible: bool) {
-        self.workspace_store()
+        self.resources
+            .workspace()
             .layer_visibility_changed(layer_id, visible);
-        self.render_store()
+        self.resources
+            .render()
             .apply(RenderCommand::ChannelTilesInvalidated);
         self.queue_scene_mutation(SceneMutation::Visibility {
             layer: layer_id,
@@ -1371,14 +1417,16 @@ impl Session {
         if !window.iter().all(|value| value.is_finite()) || window[0] >= window[1] {
             return;
         }
-        self.workspace_store()
+        self.resources
+            .workspace()
             .slice_window_changed((layer_id, channel), window);
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(DatasetRuntimeCommand::TilesInvalidated);
         self.queue_sam_work_area_save();
         // The same transfer function drives slices and volumes. Persist it through the normal
         // channel edit path so the server renderer and browser scene planner see the same LUT.
-        let state = self.workspace_store().layers.with_untracked(|layers| {
+        let state = self.resources.workspace().layers.with_untracked(|layers| {
             layers
                 .iter()
                 .find(|layer| layer.layer_id == layer_id)
@@ -1406,7 +1454,7 @@ impl Session {
         mode: VolumeChannelMode,
         default_isovalue: f32,
     ) {
-        self.workspace_store().volume_channel_mode_changed(
+        self.resources.workspace().volume_channel_mode_changed(
             (layer_id, channel),
             mode,
             default_isovalue,
@@ -1416,7 +1464,8 @@ impl Session {
 
     pub fn set_volume_channel_isovalue(self, layer_id: u64, channel: usize, value: f32) {
         if value.is_finite() {
-            self.workspace_store()
+            self.resources
+                .workspace()
                 .volume_isosurface_changed((layer_id, channel), value);
             self.request_volume();
         }
@@ -1426,7 +1475,7 @@ impl Session {
         let instance_id = format!(
             "image-{:.0}-{}",
             js_sys::Date::now(),
-            self.workspace_store().layers.get_untracked().len()
+            self.resources.workspace().layers.get_untracked().len()
         );
         self.status.set(format!("Adding layer {layer_dataset}…"));
         self.queue_scene_mutation(SceneMutation::Add(ImageInstanceAddRequest {

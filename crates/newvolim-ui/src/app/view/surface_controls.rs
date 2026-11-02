@@ -1,9 +1,9 @@
 //! Physical mapped surface controls view.
 use crate::api;
 use crate::api::{color_hex, parse_color_hex};
+use crate::app::application::session::Session;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::http_client::{delete_route, get_route, patch_route};
-use crate::app::application::session::Session;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_scene::{Annotation, AnnotationGeometry};

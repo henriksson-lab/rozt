@@ -1,7 +1,7 @@
 //! Channel controls view.
 use crate::api::{color_hex, parse_color_hex, ChannelStateInput, ChannelSummary};
-use crate::app::services::dataset_workspace::VolumeChannelMode;
 use crate::app::application::session::Session;
+use crate::app::services::dataset_workspace::VolumeChannelMode;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 
@@ -272,7 +272,8 @@ pub(in crate::app) fn ChannelRow(layer_id: u64, channel: ChannelSummary) -> impl
     let state = RwSignal::new(channel.to_input());
     let slice_window = RwSignal::new(
         session
-            .workspace_store()
+            .resources
+            .workspace()
             .slice_windows
             .get_untracked()
             .get(&(layer_id, index))
@@ -324,14 +325,14 @@ pub(in crate::app) fn ChannelRow(layer_id: u64, channel: ChannelSummary) -> impl
                             }
                         }
                     />
-                    <Show when=move || session.workspace_store().voxel_shape.get().is_some_and(|shape| shape[2] > 1)>
+                    <Show when=move || session.resources.workspace().voxel_shape.get().is_some_and(|shape| shape[2] > 1)>
                         <label class="channel-volume-toggle" title="Choose how this channel is rendered in 3D">
                             <span>"3D"</span>
                             <select
                                 prop:value=move || {
-                                    if session.workspace_store().volume_channel_exclusions.get().contains(&(layer_id, index)) {
+                                    if session.resources.workspace().volume_channel_exclusions.get().contains(&(layer_id, index)) {
                                         "hidden"
-                                    } else if session.workspace_store().volume_channel_isosurfaces.get().contains_key(&(layer_id, index)) {
+                                    } else if session.resources.workspace().volume_channel_isosurfaces.get().contains_key(&(layer_id, index)) {
                                         "isosurface"
                                     } else {
                                         "volume"
@@ -360,12 +361,12 @@ pub(in crate::app) fn ChannelRow(layer_id: u64, channel: ChannelSummary) -> impl
                         </label>
                     </Show>
                 </div>
-                <Show when=move || session.workspace_store().volume_channel_isosurfaces.get().contains_key(&(layer_id, index))>
+                <Show when=move || session.resources.workspace().volume_channel_isosurfaces.get().contains_key(&(layer_id, index))>
                     <div class="slider-row channel-isovalue-row">
                         <span>"Isovalue"</span>
                         <input type="range" min="0" max=bound.to_string()
                             step=(bound / 1024.0).max(0.001).to_string()
-                            prop:value=move || session.workspace_store().volume_channel_isosurfaces.get()
+                            prop:value=move || session.resources.workspace().volume_channel_isosurfaces.get()
                                 .get(&(layer_id, index)).copied().unwrap_or(0.0).to_string()
                             on:input=move |ev| {
                                 if let Ok(value) = event_target_value(&ev).parse::<f32>() {

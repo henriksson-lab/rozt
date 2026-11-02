@@ -61,8 +61,8 @@ use crate::resource_cache::PinGuard;
 pub use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use crate::workspace_route::{WorkspacePage, WorkspaceRoute};
 
-mod core;
 mod application;
+mod core;
 mod features;
 mod services;
 mod view;
@@ -370,10 +370,10 @@ struct DatasetResource {
     source_plans: RawSourcePlanCache,
 }
 
+use application::session;
 use core::render_identity;
 use dataset_resource_pool::DatasetResourcePool;
 use render_identity::*;
-use application::session;
 use services::{dataset_resource_pool, dataset_tab_session};
 
 /// UI name retained while the implementation migrates to the shared protocol vocabulary.
@@ -668,7 +668,8 @@ fn apply_saved_pane(session: Session, saved: PersistedUiCapability) {
             };
             session.set_pane_preset(pane);
             session
-                .presentation_store()
+                .resources
+                .presentation()
                 .apply(PresentationCommand::RestoredPaneSelected(saved.clone()));
             let mode = saved
                 .settings
@@ -682,13 +683,12 @@ fn apply_saved_pane(session: Session, saved: PersistedUiCapability) {
                 _ => {}
             }
         }
-        CapabilityProjection::Unavailable { persisted, .. } => {
-            session
-                .presentation_store()
-                .apply(PresentationCommand::UnavailablePaneSelected(Some(
-                    persisted,
-                )))
-        }
+        CapabilityProjection::Unavailable { persisted, .. } => session
+            .resources
+            .presentation()
+            .apply(PresentationCommand::UnavailablePaneSelected(Some(
+                persisted,
+            ))),
     }
 }
 

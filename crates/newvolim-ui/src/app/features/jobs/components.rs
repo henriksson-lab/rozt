@@ -10,11 +10,11 @@ use crate::api::{
     StardistJobPayload, TrainSamDecoderJobPayload, UploadCreateRequest, UploadFileSpec,
     UploadSessionSummary,
 };
+use crate::app::application::session::Session;
 use crate::app::core::job_support::{
     dataset_ids_from_inputs, format_job_timestamp, job_state_name,
 };
 use crate::app::services::http_client::{get_route, js_error, post_route, put_route_binary};
-use crate::app::application::session::Session;
 use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
 use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{
@@ -1028,7 +1028,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <select on:change=move |ev| deployment_revision.set(event_target_value(&ev))>
                                     <option value="">"Select model revision"</option>
                                     <For each=move || {
-                                        session.segmentation_store().models().get().into_iter()
+                                        session.resources.segmentation().models().get().into_iter()
                                             .filter(|model| !model.archived)
                                             .collect::<Vec<_>>()
                                     }
@@ -1042,7 +1042,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 on:click=move |_| session.set_model_alias(deployment_alias.get_untracked(), deployment_revision.get_untracked())>"Set alias"</button>
                         </div>
                         <div class="model-revision-list">
-                            <For each=move || session.segmentation_store().models().get() key=|model| model.revision_id.clone() children=move |model| {
+                            <For each=move || session.resources.segmentation().models().get() key=|model| model.revision_id.clone() children=move |model| {
                                 let model_id = model.model_id.clone();
                                 let revision_id = model.revision_id.clone();
                                 let archived = model.archived;
@@ -1165,7 +1165,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                         >
                             <div class="active-learning-list">
                                 <For
-                                    each=move || active_learning_items(session.segmentation_store().work_areas().get())
+                                    each=move || active_learning_items(session.resources.segmentation().work_areas().get())
                                     key=|item| format!("{}:{}", item.area_id, item.reason)
                                     children=move |item| {
                                         let area_id = item.area_id.clone();
@@ -1177,7 +1177,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                     <div class="hint">{item.reason}</div>
                                                 </div>
                                                 <button class="plain-button" on:click=move |_| {
-                                                    let view = session.segmentation_store().work_areas().get_untracked().iter()
+                                                    let view = session.resources.segmentation().work_areas().get_untracked().iter()
                                                         .find(|area| area.id == area_id)
                                                         .map(|area| match area.plane { OrthogonalPlane::Xy => ViewMode::Xy, OrthogonalPlane::Xz => ViewMode::Xz, OrthogonalPlane::Yz => ViewMode::Yz })
                                                         .unwrap_or(ViewMode::Xy);
@@ -1192,7 +1192,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         }
                                     }
                                 />
-                                <Show when=move || active_learning_items(session.segmentation_store().work_areas().get()).is_empty()>
+                                <Show when=move || active_learning_items(session.resources.segmentation().work_areas().get()).is_empty()>
                                     <div class="hint">"No saved SAM proposals or accepted labels are available to rank yet."</div>
                                 </Show>
                             </div>
@@ -1205,7 +1205,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <label>"Snapshot"
                                     <select on:change=move |ev| training_snapshot.set(event_target_value(&ev))>
                                         <option value="">"Select immutable snapshot"</option>
-                                        <For each=move || session.segmentation_store().snapshots().get() key=|snapshot| snapshot.snapshot_id.clone() children=move |snapshot| {
+                                        <For each=move || session.resources.segmentation().snapshots().get() key=|snapshot| snapshot.snapshot_id.clone() children=move |snapshot| {
                                             let id = snapshot.snapshot_id.clone();
                                             view! { <option value=id>{format!("{} · {} objects · {}", snapshot.name, snapshot.sample_count, snapshot.annotation_type_names.join(", "))}</option> }
                                         }/>
@@ -1215,7 +1215,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                     <select on:change=move |ev| training_parent.set(event_target_value(&ev))>
                                         <option value="">"Select model revision"</option>
                                         <For each=move || {
-                                            session.segmentation_store().models().get().into_iter()
+                                            session.resources.segmentation().models().get().into_iter()
                                                 .filter(|model| model.training_scopes.contains(&ModelTrainingScope::MaskDecoder))
                                                 .collect::<Vec<_>>()
                                         }
@@ -1269,7 +1269,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             <p class="job-form-intro">"Segment a channel across a Z range with overlapping windows. Review keeps the result private until it is accepted."</p>
                             <div class="job-submit-grid">
                                 <h3 class="job-grid-heading">"Image and result"</h3>
-                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.segmentation_store().result_name().get() on:input=move |ev| session.segmentation_store().apply(crate::app::SegmentationCommand::ResultNamed(event_target_value(&ev)))/></label>
+                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.resources.segmentation().result_name().get() on:input=move |ev| session.resources.segmentation().apply(crate::app::SegmentationCommand::ResultNamed(event_target_value(&ev)))/></label>
                                 <label>"Channel"<input type="number" min="0" prop:value=move || sam_channel.get().to_string() on:change=move |ev| set_u32_signal(sam_channel, &ev)/></label>
                                 <label>"Time"<input type="number" min="0" prop:value=move || sam_timepoint.get().to_string() on:change=move |ev| set_u32_signal(sam_timepoint, &ev)/></label>
                                 <h3 class="job-grid-heading">"Sampling"</h3>
@@ -1284,7 +1284,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <label><input type="checkbox" prop:checked=move || sam_review_before_publish.get()
                                     on:change=move |ev| sam_review_before_publish.set(event_target_checked(&ev))/>" Review before publishing"</label>
                             </div>
-                            <button class="accent-button" disabled=move || session.readonly() || session.dataset_locators.get().is_empty() || session.segmentation_store().result_name().get().trim().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.dataset_locators.get().is_empty() || session.resources.segmentation().result_name().get().trim().is_empty()
                                 || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                                 on:click=move |_| {
                                     let dataset = match selected_dataset.get_untracked() {
@@ -1292,7 +1292,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         _ => session.dataset_locators.get_untracked().into_iter().next().unwrap_or_default(),
                                     };
                                     if !dataset.is_empty() { session.whole_image_sam_job(dataset, SamWholeImageJobPayload {
-                                        result_name: session.segmentation_store().result_name().get_untracked(), channel: sam_channel.get_untracked(),
+                                        result_name: session.resources.segmentation().result_name().get_untracked(), channel: sam_channel.get_untracked(),
                                         timepoint: sam_timepoint.get_untracked(), points_per_side: sam_points.get_untracked(),
                                         points_per_batch: sam_batch.get_untracked(), window_size: sam_window.get_untracked(),
                                         overlap: sam_overlap.get_untracked(), minimum_area: sam_minimum_area.get_untracked(),

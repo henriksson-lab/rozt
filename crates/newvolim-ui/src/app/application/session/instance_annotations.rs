@@ -16,7 +16,8 @@ impl Session {
         layer: u64,
         default: bool,
     ) -> bool {
-        self.annotation_store()
+        self.resources
+            .annotations()
             .visibility
             .get_untracked()
             .get(&format!("annotation:{instance}:{layer}"))
@@ -24,8 +25,9 @@ impl Session {
             .unwrap_or(default)
     }
     pub(in crate::app) fn annotation_image(self) -> Option<LayerChannelSummary> {
-        let instance = self.annotation_store().instance.get_untracked();
-        self.workspace_store()
+        let instance = self.resources.annotations().instance.get_untracked();
+        self.resources
+            .workspace()
             .layers
             .get_untracked()
             .into_iter()
@@ -44,10 +46,10 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let Some(resource_token) = self.begin_workspace_resource("peer-annotations") else {
+        let Some(resource_token) = self.resources.begin_request("peer-annotations") else {
             return;
         };
-        let annotations = self.annotation_store();
+        let annotations = self.resources.annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target =
@@ -84,12 +86,12 @@ impl Session {
         });
     }
     pub(in crate::app) fn annotation_pointer_xyz(self, plane: Plane, uv: [f64; 2]) -> [f64; 3] {
-        let cut = self.workspace_store().crosshair.get_untracked()[plane.axes().2] as f64;
+        let cut = self.resources.workspace().crosshair.get_untracked()[plane.axes().2] as f64;
         let mut reference_xyz = plane.frame().plane_to_xyz(uv, cut);
         let (h, v, _) = plane.axes();
         reference_xyz[h] -= 0.5;
         reference_xyz[v] -= 0.5;
-        let layers = self.workspace_store().layers.get_untracked();
+        let layers = self.resources.workspace().layers.get_untracked();
         let Some(reference) = layers.iter().find(|l| l.layer_id == 0) else {
             return reference_xyz;
         };
@@ -108,7 +110,8 @@ impl Session {
             return None;
         }
         let reference = self
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get_untracked()
             .into_iter()
@@ -151,22 +154,28 @@ impl Session {
         self.display_copy_for(item, &self.annotation_image()?)
     }
     pub(in crate::app) fn switch_annotation_image(self, instance: String) -> bool {
-        if self.annotation_store().create_inflight() {
+        if self.resources.annotations().create_inflight() {
             self.fail("Wait for the annotation layer to finish loading before switching source");
             return false;
         }
-        self.annotation_store().bump_landmark_pick_generation();
-        self.annotation_store().change_landmark_pick_state(false);
+        self.resources.annotations().bump_landmark_pick_generation();
+        self.resources
+            .annotations()
+            .change_landmark_pick_state(false);
         self.preserve_annotation_source();
-        self.annotation_store().select_instance(instance.clone());
+        self.resources
+            .annotations()
+            .select_instance(instance.clone());
         let native = self
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get_untracked()
             .into_iter()
             .find(|l| l.instance_id == instance)
             .and_then(|image| {
-                self.annotation_store()
+                self.resources
+                    .annotations()
                     .peers
                     .get_untracked()
                     .into_iter()
@@ -174,7 +183,7 @@ impl Session {
             })
             .map(|source| source.layers)
             .unwrap_or_default();
-        self.annotation_store().load_layers(
+        self.resources.annotations().load_layers(
             native
                 .into_iter()
                 .map(|mut l| {
@@ -183,10 +192,13 @@ impl Session {
                 })
                 .collect(),
         );
-        self.annotation_store().restore_styles(HashMap::new());
-        self.annotation_store().restore_undo_history(Vec::new());
-        self.annotation_store().select_layer(None);
-        self.annotation_store()
+        self.resources.annotations().restore_styles(HashMap::new());
+        self.resources
+            .annotations()
+            .restore_undo_history(Vec::new());
+        self.resources.annotations().select_layer(None);
+        self.resources
+            .annotations()
             .dispatch(AnnotationCommand::SelectObject(None));
         self.refresh_annotations();
         true

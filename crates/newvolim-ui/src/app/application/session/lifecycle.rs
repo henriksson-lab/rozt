@@ -26,12 +26,12 @@ impl Session {
         descriptor: DatasetImageDescriptor,
     ) -> Option<DatasetResourceKey> {
         let authority = self
-            .resource_owners()
+            .resources
             .with_tabs(|owners| owners.current().id.authority.clone());
         if !authority.matches_descriptor(&descriptor) {
             return None;
         }
-        self.resource_owners()
+        self.resources
             .try_update_datasets(|pool| pool.bind(authority, descriptor))
             .flatten()
     }
@@ -51,7 +51,7 @@ impl Session {
         let dataset = view.dataset.route_token();
         self.pending_image_view.set_value(Some(view.clone()));
         self.open(dataset);
-        let activated = self.resource_owners().with_tabs(|owners| {
+        let activated = self.resources.with_tabs(|owners| {
             owners
                 .active()
                 .is_some_and(|owner| owner.id.authority == view.authority)
@@ -60,7 +60,13 @@ impl Session {
             self.pending_image_view.set_value(None);
             return;
         }
-        if self.workspace_store().voxel_shape.get_untracked().is_some() {
+        if self
+            .resources
+            .workspace()
+            .voxel_shape
+            .get_untracked()
+            .is_some()
+        {
             self.apply_pending_image_view();
         }
     }
@@ -72,7 +78,7 @@ impl Session {
         if self.dataset_key.get_untracked().as_ref() != Some(&view.dataset) {
             return;
         }
-        if !self.resource_owners().with_tabs(|owners| {
+        if !self.resources.with_tabs(|owners| {
             owners
                 .active()
                 .is_some_and(|owner| owner.id.authority == view.authority)
@@ -83,31 +89,39 @@ impl Session {
         self.pending_image_view.set_value(None);
         let mut focus = view.focus;
         focus[2] = f64::from(view.cut) + 0.5;
-        if let Some(shape) = self.workspace_store().voxel_shape.get_untracked() {
+        if let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() {
             let focus = VoxelFocus::clamped(focus, shape);
-            self.workspace_store()
+            self.resources
+                .workspace()
                 .commands()
                 .dispatch(DatasetCommand::FocusMoved(focus.into_array()));
-            self.workspace_store()
+            self.resources
+                .workspace()
                 .commands()
                 .dispatch(DatasetCommand::CrosshairMoved(
                     focus.containing_voxel(shape).into_array(),
                 ));
         }
-        self.workspace_store()
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::PlaneZoomChanged {
                 plane: Plane::Xy,
                 zoom: view.zoom,
             });
-        self.workspace_store()
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::TimepointSelected(view.timepoint));
-        self.workspace_store().image_layers_loaded(view.layers);
-        self.workspace_store().slice_windows_restored(view.windows);
-        self.dataset_runtime()
+        self.resources.workspace().image_layers_loaded(view.layers);
+        self.resources
+            .workspace()
+            .slice_windows_restored(view.windows);
+        self.resources
+            .runtime()
             .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
     }
 
@@ -122,8 +136,9 @@ impl Session {
             | AnnotationTool::SamBrushErase => SegmentationPromptCapability::DenseMask,
             _ => return true,
         };
-        let selected = self.segmentation_store().model_revision_id().get();
-        self.segmentation_store()
+        let selected = self.resources.segmentation().model_revision_id().get();
+        self.resources
+            .segmentation()
             .models()
             .get()
             .into_iter()
@@ -133,9 +148,14 @@ impl Session {
     }
 
     pub(in crate::app) fn uses_plane_tile_cache(self) -> bool {
-        self.workspace_store().voxel_shape.get_untracked().is_some()
+        self.resources
+            .workspace()
+            .voxel_shape
+            .get_untracked()
+            .is_some()
             && !self
-                .workspace_store()
+                .resources
+                .workspace()
                 .pyramid_shapes_xyz
                 .get_untracked()
                 .is_empty()
@@ -152,38 +172,43 @@ impl Session {
         // underlying layout to coerce. Replacing the current/default preset here would clear
         // that opaque envelope and silently turn a saved unavailable pane into XY.
         if self
-            .presentation_store()
+            .resources
+            .presentation()
             .unavailable_pane()
             .get_untracked()
             .is_some()
         {
             return;
         }
-        let replacement = match self.presentation_store().pane_preset().get_untracked() {
+        let replacement = match self.resources.presentation().pane_preset().get_untracked() {
             PanePreset::VolumeReview => Some(PanePreset::TwoDReview),
             PanePreset::VolumeGate => Some(PanePreset::TwoDGate),
             PanePreset::VolumeMovie => Some(PanePreset::TwoDMovie),
             _ => None,
         };
         if let Some(preset) = replacement {
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .apply(crate::app::PresentationCommand::PaneLayoutSelected(preset));
         }
         if matches!(
-            self.presentation_store().view_mode().get_untracked(),
+            self.resources.presentation().view_mode().get_untracked(),
             ViewMode::Grid | ViewMode::Xz | ViewMode::Yz | ViewMode::Volume
         ) {
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy));
         }
     }
 
     pub(in crate::app) fn selected_sam_model_supports(self, plane: Plane) -> bool {
         let selected = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .model_revision_id()
             .get_untracked();
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .models()
             .get_untracked()
             .into_iter()
@@ -241,23 +266,24 @@ impl Session {
 
     pub(in crate::app) fn volume_lifecycle_pending(self) -> bool {
         matches!(
-            self.render_store().volume_lifecycle().phase(),
+            self.resources.render().volume_lifecycle().phase(),
             ResourcePhase::Requested { .. } | ResourcePhase::Refining { .. }
         )
     }
 
     pub(in crate::app) fn volume_lifecycle_refining(self) -> bool {
         matches!(
-            self.render_store().volume_lifecycle().phase(),
+            self.resources.render().volume_lifecycle().phase(),
             ResourcePhase::Refining { .. }
         )
     }
 
     pub(in crate::app) fn active_volume_request_id(self) -> Option<u64> {
-        let start = self.render_store().volume_request_start()?;
+        let start = self.resources.render().volume_request_start()?;
         (!start.owner_token.cancelled()
             && self
-                .render_store()
+                .resources
+                .render()
                 .volume_lifecycle()
                 .accepts(start.lifecycle_token, &start.presentation_key))
         .then_some(start.request_id)
@@ -265,10 +291,14 @@ impl Session {
 
     pub(in crate::app) fn update_busy(self) {
         let busy = self.volume_lifecycle_pending()
-            || self.render_store().scene_mutation_busy()
-            || self.render_store().settings_inflight()
-            || self.annotation_store().loading.get_untracked()
-            || self.measurement_store().feature_loading().get_untracked();
+            || self.resources.render().scene_mutation_busy()
+            || self.resources.render().settings_inflight()
+            || self.resources.annotations().loading.get_untracked()
+            || self
+                .resources
+                .measurements()
+                .feature_loading()
+                .get_untracked();
         self.busy.set(busy);
     }
 
@@ -365,7 +395,7 @@ impl Session {
             } {
                 Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
                     self.close_inner(true);
-                    self.resource_owners().update_tabs(|owners| owners.clear());
+                    self.resources.update_tabs(|owners| owners.clear());
                     self.open_datasets.set(Vec::new());
                     save_open_datasets(&[]);
                     self.auth_session.set(Some(auth));
@@ -410,7 +440,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         let active_catalog_key = self.dataset_key.get_untracked();
         let owners = self
-            .resource_owners()
+            .resources
             .with_tabs(|owners| owners.catalog_owners(&origin));
         let mut retain_unavailable = HashSet::new();
         let mut active_recovered = false;
@@ -425,7 +455,7 @@ impl Session {
                 .filter(|authority| owner.id.authority == **authority)
             {
                 let mut recovered = false;
-                self.resource_owners().update_tabs(|owners| {
+                self.resources.update_tabs(|owners| {
                     recovered = owners.recover_exact_authority(authority);
                 });
                 active_recovered |= recovered && active_catalog_key.as_ref() == Some(&key);
@@ -449,7 +479,7 @@ impl Session {
             {
                 retain_unavailable.insert(key);
             } else {
-                self.resource_owners()
+                self.resources
                     .update_tabs(|owners| owners.close_catalog(&origin, &key));
             }
         }
@@ -474,7 +504,7 @@ impl Session {
                 self.dataset.set(Some(route_name));
             }
             let current_owner = self
-                .resource_owners()
+                .resources
                 .with_tabs(|owners| owners.owner_for_catalog(&origin, &active_key));
             if let Some(authority) = replacement.as_ref().and_then(|record| {
                 let authority = DatasetAuthority::from_record(origin.clone(), record);
@@ -559,13 +589,15 @@ impl Session {
 
     pub(in crate::app) fn close_inner(self, preserve_tab: bool) -> bool {
         let closing_tab = self
-            .workspace_store()
+            .resources
+            .workspace()
             .identity
             .get_untracked()
             .map(|identity| identity.tab_key());
         if !preserve_tab
             && self
-                .annotation_store()
+                .resources
+                .annotations()
                 .layers
                 .get_untracked()
                 .iter()
@@ -578,14 +610,16 @@ impl Session {
         }
         // Stop the active owner's transport before switching the registry to the staging owner.
         // Its decoded caches and presentation signals remain owned by the inactive tab.
-        let closing_render = self.render_store();
-        self.presentation_store()
+        let closing_render = self.resources.render();
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::DefaultViewPending(false));
-        let mask_session = self.segmentation_store().mask_session().get_untracked();
+        let mask_session = self.resources.segmentation().mask_session().get_untracked();
         let mask_dataset = self.dataset.get_untracked();
         let mask_origin = self.origin.get_untracked();
         let delete_mask_session = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .work_area()
             .get_untracked()
             .is_none();
@@ -596,11 +630,9 @@ impl Session {
         closing_render.apply(crate::app::RenderCommand::SocketDetached);
         closing_render.apply(crate::app::RenderCommand::SocketSceneCleared);
         if preserve_tab {
-            self.resource_owners()
-                .update_tabs(|owners| owners.deactivate());
+            self.resources.update_tabs(|owners| owners.deactivate());
         } else if let Some(key) = closing_tab.as_ref() {
-            self.resource_owners()
-                .update_tabs(|owners| owners.close(key));
+            self.resources.update_tabs(|owners| owners.close(key));
         }
         if delete_mask_session {
             if let (Some(session), Some(dataset)) = (mask_session, mask_dataset) {
@@ -624,11 +656,13 @@ impl Session {
         self.dataset.set(None);
         self.dataset_key.set(None);
         self.job_store.clear_label_preview();
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(crate::app::DatasetRuntimeCommand::LayoutReadinessChanged(
                 false,
             ));
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(crate::app::DatasetRuntimeCommand::NavigationSeedCleared);
         self.update_busy();
         true

@@ -4,6 +4,7 @@ use super::ortho_components::OrthoPaneLeaf;
 use crate::api::{
     color_hex, normalize_profile_channels, LineProfileResponse, ProfileSample, ReviewOperation,
 };
+use crate::app::application::session::Session;
 #[cfg(feature = "ui-pane-gating")]
 use crate::app::features::measurements::gating_view::GatePanel;
 use crate::app::features::measurements::gating_view::{AxisSliders, VolumePane, YAxisSlider};
@@ -15,7 +16,6 @@ use crate::app::services::measurement_store::{
 };
 use crate::app::services::presentation_store::PresentationCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
-use crate::app::application::session::Session;
 #[cfg(feature = "ui-pane-movies")]
 use crate::app::view::sidebar_components::MoviePane;
 use crate::app::view::Ribbon;
@@ -72,26 +72,31 @@ fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
         .clamp(0.2, 0.8);
         match id {
             PaneSplitId::Analysis => session
-                .presentation_store()
+                .resources
+                .presentation()
                 .apply(PresentationCommand::AnalysisSplitResized(ratio)),
             PaneSplitId::GridX => {
                 let mut ratios = session
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .grid_split_ratio()
                     .get_untracked();
                 ratios[0] = ratio;
                 session
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .apply(PresentationCommand::GridSplitResized(ratios));
             }
             PaneSplitId::GridY => {
                 let mut ratios = session
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .grid_split_ratio()
                     .get_untracked();
                 ratios[1] = ratio;
                 session
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .apply(PresentationCommand::GridSplitResized(ratios));
             }
         }
@@ -105,7 +110,8 @@ fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
                 let _ = storage.set_item(
                     "rozt.analysisSplitRatio",
                     &session
-                        .presentation_store()
+                        .resources
+                        .presentation()
                         .analysis_split_ratio()
                         .get_untracked()
                         .to_string(),
@@ -113,7 +119,8 @@ fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
             }
             PaneSplitId::GridX | PaneSplitId::GridY => {
                 let ratios = session
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .grid_split_ratio()
                     .get_untracked();
                 let _ = storage.set_item("rozt.gridSplitX", &ratios[0].to_string());
@@ -198,13 +205,14 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
     let session = expect_context::<Session>();
     let is_2d = move || {
         session
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get()
             .is_some_and(|shape| shape[2] == 1)
     };
     let pane_axis_sliders =
-        move || session.presentation_store().pane_preset().get() == PanePreset::VolumeReview;
+        move || session.resources.presentation().pane_preset().get() == PanePreset::VolumeReview;
     view! {
         <div class="viewer-shell">
             <Ribbon/>
@@ -213,7 +221,7 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                     class="viewer-area"
                 >
                     <div class="pane-layout">{move||{
-                        if let Some(saved) = session.presentation_store().unavailable_pane().get() {
+                        if let Some(saved) = session.resources.presentation().unavailable_pane().get() {
                             let reason = match crate::ui_capabilities::project_persisted(saved.clone()) {
                                 crate::ui_capabilities::CapabilityProjection::Unavailable { reason, .. } => format!("{reason:?}"),
                                 crate::ui_capabilities::CapabilityProjection::Available(_) => "adapter unavailable".into(),
@@ -230,44 +238,44 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                     <YAxisSlider/>
                 </Show>
             </div>
-            <Show when=move || !pane_axis_sliders() || session.workspace_store().timepoint_count.get().gt(&1)>
+            <Show when=move || !pane_axis_sliders() || session.resources.workspace().timepoint_count.get().gt(&1)>
                 <AxisSliders/>
             </Show>
             #[cfg(feature = "ui-pane-profile")]
-            <Show when=move || session.presentation_store().pane_preset().get() != PanePreset::TwoDProfile>
+            <Show when=move || session.resources.presentation().pane_preset().get() != PanePreset::TwoDProfile>
                 <LineProfilePanel/>
             </Show>
-            <Show when=move||session.measurement_store().review_undo_toast().get().is_some()>
-                {move||session.measurement_store().review_undo_toast().get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.measurement_store().apply(MeasurementCommand::ReviewUndoDismissed)>"×"</button></div>}})}
+            <Show when=move||session.resources.measurements().review_undo_toast().get().is_some()>
+                {move||session.resources.measurements().review_undo_toast().get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.resources.measurements().apply(MeasurementCommand::ReviewUndoDismissed)>"×"</button></div>}})}
             </Show>
             <div class="status-bar">
                 <span class:busy=move || session.busy.get()>{move || if session.busy.get() { "●" } else { "○" }}</span>
                 <span>{move || session.status.get()}</span>
-                <Show when=move || session.measurement_store().feature_loading().get()>
+                <Show when=move || session.resources.measurements().feature_loading().get()>
                     <span class="readout busy">"Loading labels and detections…"</span>
                 </Show>
-                <Show when=move || session.annotation_store().loading.get()>
-                    <span class="readout busy">{move || session.annotation_store().loading_count.get().map(|count| format!("Drawing {count} annotations…")).unwrap_or_else(|| "Loading annotations…".into())}</span>
+                <Show when=move || session.resources.annotations().loading.get()>
+                    <span class="readout busy">{move || session.resources.annotations().loading_count.get().map(|count| format!("Drawing {count} annotations…")).unwrap_or_else(|| "Loading annotations…".into())}</span>
                 </Show>
                 <span class="readout">{move || {
-                    let c = session.workspace_store().crosshair.get();
-                    match session.workspace_store().voxel_shape.get() {
+                    let c = session.resources.workspace().crosshair.get();
+                    match session.resources.workspace().voxel_shape.get() {
                         Some(s) => format!("crosshair {} {} {} of {}×{}×{}", c[0], c[1], c[2], s[0], s[1], s[2]),
                         None => String::new(),
                     }
                 }}</span>
-                <Show when=move || !session.feature_store().hovered_labels().get().is_empty()>
+                <Show when=move || !session.resources.features().hovered_labels().get().is_empty()>
                     <span class="readout">{move || {
-                        let position = session.feature_store().hovered_label_position().get().map(|(plane, xyz)| {
+                        let position = session.resources.features().hovered_label_position().get().map(|(plane, xyz)| {
                             format!("{} ({}, {}, {}) · ", plane.label(), xyz[0], xyz[1], xyz[2])
                         }).unwrap_or_default();
-                        format!("{position}{}", session.feature_store().hovered_labels().get().into_iter().map(|(layer, value)| {
+                        format!("{position}{}", session.resources.features().hovered_labels().get().into_iter().map(|(layer, value)| {
                         let region = value.acronym.or(value.name).map(|name| format!(" {name}")).unwrap_or_default();
                         format!("{layer}{region} · ID {}", value.id)
                     }).collect::<Vec<_>>().join(" | "))}}</span>
                 </Show>
                 <Show when=move || !is_2d()>
-                    <span class="readout">{move || format!("3D zoom {:.2}", session.presentation_store().camera().get().zoom)}</span>
+                    <span class="readout">{move || format!("3D zoom {:.2}", session.resources.presentation().camera().get().zoom)}</span>
                 </Show>
                 <Show when=move || session.notice.get().is_some()>
                     <span class="error">{move || session.notice.get().unwrap_or_default()}</span>
@@ -299,7 +307,11 @@ fn AnalysisDivider() -> impl IntoView {
             return;
         };
         let rect = parent.get_bounding_client_rect();
-        let ratio = if session.presentation_store().pane_preset().get_untracked()
+        let ratio = if session
+            .resources
+            .presentation()
+            .pane_preset()
+            .get_untracked()
             == PanePreset::TwoDProfile
         {
             (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0)
@@ -307,18 +319,19 @@ fn AnalysisDivider() -> impl IntoView {
             (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0)
         };
         session
-            .presentation_store()
+            .resources
+            .presentation()
             .apply(PresentationCommand::AnalysisSplitResized(
                 ratio.clamp(0.2, 0.8),
             ));
     };
     view! {
         <div class="analysis-divider"
-            class:horizontal=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDProfile
-            style=move||format!("--divider-position:{}%",session.presentation_store().analysis_split_ratio().get()*100.0)
+            class:horizontal=move||session.resources.presentation().pane_preset().get()==PanePreset::TwoDProfile
+            style=move||format!("--divider-position:{}%",session.resources.presentation().analysis_split_ratio().get()*100.0)
             on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) { let _ = target.set_pointer_capture(ev.pointer_id()); } }
             on:pointermove=move |ev| update(&ev)
-            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let _ = storage.set_item("rozt.analysisSplitRatio", &session.presentation_store().analysis_split_ratio().get_untracked().to_string()); } session.relayout(); }
+            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let _ = storage.set_item("rozt.analysisSplitRatio", &session.resources.presentation().analysis_split_ratio().get_untracked().to_string()); } session.relayout(); }
             on:pointercancel=move |_| dragging.set_value(false)></div>
     }
 }
@@ -326,35 +339,35 @@ fn AnalysisDivider() -> impl IntoView {
 #[component]
 fn ObjectContextMenuView() -> impl IntoView {
     let session = expect_context::<Session>();
-    view! { <Show when=move||session.measurement_store().object_context_menu().get().is_some()>
-        {move||session.measurement_store().object_context_menu().get().map(|menu|{let toggle_name=menu.object_name.clone();let inspect_name=menu.object_name.clone();let delete_name=menu.object_name.clone();let centroid=menu.centroid;let toggle_label=menu.label_only;let delete_label=menu.label_only;view!{
-            <div class="object-context-menu" style:left=format!("{}px",menu.client[0]) style:top=format!("{}px",menu.client[1]) on:pointerleave=move|_|session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)>
+    view! { <Show when=move||session.resources.measurements().object_context_menu().get().is_some()>
+        {move||session.resources.measurements().object_context_menu().get().map(|menu|{let toggle_name=menu.object_name.clone();let inspect_name=menu.object_name.clone();let delete_name=menu.object_name.clone();let centroid=menu.centroid;let toggle_label=menu.label_only;let delete_label=menu.label_only;view!{
+            <div class="object-context-menu" style:left=format!("{}px",menu.client[0]) style:top=format!("{}px",menu.client[1]) on:pointerleave=move|_|session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)>
                 <div class="context-title">{format!("{} · ID {}",menu.object_name,menu.id)}</div>
-                <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
-                <button on:click=move|_|{session.centre_object(centroid);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Centre in views"</button>
-                <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Inspect measurements"</button>
-                {(!menu.label_only&&session.feature_store().tracking().get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
-                    <button on:click=move|_|{session.select_track_by_detection(select_name.clone(),menu.id);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Select track"</button>
-                    <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Include whole track"</button>
-                    <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Exclude whole track"</button>
+                <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
+                <button on:click=move|_|{session.centre_object(centroid);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Centre in views"</button>
+                <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Inspect measurements"</button>
+                {(!menu.label_only&&session.resources.features().tracking().get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
+                    <button on:click=move|_|{session.select_track_by_detection(select_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Select track"</button>
+                    <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Include whole track"</button>
+                    <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Exclude whole track"</button>
                 }})}
                 {menu.proof.clone().map(|proof|{
                     let selected=session.proof_selected_id();
                     let readonly=session.readonly();
-                    let can_split=session.feature_store().label_layers().get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
+                    let can_split=session.resources.features().label_layers().get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
                     let (p1,p2,p3,p4,p5)=(proof.clone(),proof.clone(),proof.clone(),proof.clone(),proof.clone());
                     view!{
                     <div class="context-title">{format!("Edit label · segment {}",proof.segment)}</div>
-                    <button on:click=move|_|{session.measurement_store().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: LayerId::new(p1.layer.clone()) }));session.select_proof_segment(p1.layer.clone(),p1.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Select segment"</button>
-                    <button on:click=move|_|{session.measurement_store().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: LayerId::new(p2.layer.clone()) }));session.isolate_proof_segment(p2.layer.clone(),p2.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Isolate segment"</button>
+                    <button on:click=move|_|{session.resources.measurements().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: LayerId::new(p1.layer.clone()) }));session.select_proof_segment(p1.layer.clone(),p1.segment);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Select segment"</button>
+                    <button on:click=move|_|{session.resources.measurements().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: LayerId::new(p2.layer.clone()) }));session.isolate_proof_segment(p2.layer.clone(),p2.segment);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Isolate segment"</button>
                     <button disabled=readonly||selected.is_none_or(|s|s==proof.segment) title=selected.map_or("Select a segment first".to_owned(),|s|format!("Merge segment {} into selected segment {s}",proof.segment))
-                        on:click=move|_|{session.merge_with_selected(p3.layer.clone(),p3.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Merge with selected segment"</button>
+                        on:click=move|_|{session.merge_with_selected(p3.layer.clone(),p3.segment);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Merge with selected segment"</button>
                     <button disabled=readonly||!can_split title="Start splitting this segment with this point as a part A seed"
-                        on:click=move|_|{session.start_split_at(p4.layer.clone(),p4.segment,p4.xyz);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Split segment here…"</button>
+                        on:click=move|_|{session.start_split_at(p4.layer.clone(),p4.segment,p4.xyz);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Split segment here…"</button>
                     <button disabled=readonly title="Move the fragment under the pointer into a new segment"
-                        on:click=move|_|{session.proof_detach(p5.layer.clone(),p5.xyz);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Detach this fragment"</button>
+                        on:click=move|_|{session.proof_detach(p5.layer.clone(),p5.xyz);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Detach this fragment"</button>
                 }})}
-                <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Delete object"</button>
+                <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Delete object"</button>
             </div>
         }})}
     </Show> }
@@ -363,34 +376,34 @@ fn ObjectContextMenuView() -> impl IntoView {
 #[component]
 fn SamAreaContextMenuView() -> impl IntoView {
     let session = expect_context::<Session>();
-    view! { <Show when=move || session.segmentation_store().area_context_menu().get().is_some()>
-        {move || session.segmentation_store().area_context_menu().get().map(|menu| {
+    view! { <Show when=move || session.resources.segmentation().area_context_menu().get().is_some()>
+        {move || session.resources.segmentation().area_context_menu().get().map(|menu| {
             let activate_id = menu.id.clone();
             let delete_id = menu.id.clone();
             let point_index = menu.point_index;
             let active = session
-                .segmentation_store().work_area()
+                .resources.segmentation().work_area()
                 .get_untracked()
                 .is_some_and(|area| area.id == menu.id);
             view! {
                 <div class="object-context-menu" style:left=format!("{}px", menu.client[0])
                     style:top=format!("{}px", menu.client[1])
-                    on:pointerleave=move |_| session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None))>
+                    on:pointerleave=move |_| session.resources.segmentation().apply(SegmentationCommand::AreaContextMenuChanged(None))>
                     <div class="context-title">{format!("SAM area · {}", menu.name)}</div>
                     <Show when=move || point_index.is_some()>
                         <button class="danger" on:click=move |_| {
                             if let Some(index) = point_index {
                                 session.delete_sam_point(index);
                             }
-                            session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
+                            session.resources.segmentation().apply(SegmentationCommand::AreaContextMenuChanged(None));
                         }>"Delete point"</button>
                     </Show>
                     <button disabled=active on:click=move |_| {
                         session.select_sam_work_area(Some(activate_id.clone()));
-                        session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
+                        session.resources.segmentation().apply(SegmentationCommand::AreaContextMenuChanged(None));
                     }>{if active { "Active work area" } else { "Make active" }}</button>
                     <button class="danger" on:click=move |_| {
-                        session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
+                        session.resources.segmentation().apply(SegmentationCommand::AreaContextMenuChanged(None));
                         session.delete_sam_work_area_by_id(delete_id.clone());
                     }>"Delete area"</button>
                 </div>
@@ -522,12 +535,12 @@ pub(in crate::app) fn profile_length_label(response: &LineProfileResponse) -> St
 fn LineProfilePanel() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
-        <Show when=move || session.measurement_store().line_profile().get().is_some()>
+        <Show when=move || session.resources.measurements().line_profile().get().is_some()>
             {move || {
-                let Some(profile) = session.measurement_store().line_profile().get() else {
+                let Some(profile) = session.resources.measurements().line_profile().get() else {
                     return view! { <span></span> }.into_any();
                 };
-                let channel_views = session.workspace_store().layers.get().first().map(|layer| layer.channels.clone())
+                let channel_views = session.resources.workspace().layers.get().first().map(|layer| layer.channels.clone())
                     .unwrap_or_default();
                 let legend = channel_views.iter().filter(|channel| channel.enabled).map(|channel| {
                     let color = color_hex(channel.color_srgb);
@@ -545,7 +558,7 @@ fn LineProfilePanel() -> impl IntoView {
                 } else if let Some(error) = profile.error {
                     view! { <div class="profile-error">{error}</div> }.into_any()
                 } else if let Some(mut response) = profile.response {
-                    let normalized = session.measurement_store().profile_normalize().get();
+                    let normalized = session.resources.measurements().profile_normalize().get();
                     if normalized {
                         normalize_profile_channels(&mut response.channels);
                     }
@@ -604,10 +617,10 @@ fn LineProfilePanel() -> impl IntoView {
                                 <div class="profile-channels">{legend}</div>
                             </div>
                             <div class="profile-actions">
-                                <button class="profile-normalize" class:active=move || session.measurement_store().profile_normalize().get()
-                                    aria-pressed=move || session.measurement_store().profile_normalize().get().to_string()
+                                <button class="profile-normalize" class:active=move || session.resources.measurements().profile_normalize().get()
+                                    aria-pressed=move || session.resources.measurements().profile_normalize().get().to_string()
                                     title="Scale each channel by its own largest profile intensity"
-                                    on:click=move |_| session.measurement_store().apply(MeasurementCommand::Profile(ProfileTransition::NormalizeToggled))>
+                                    on:click=move |_| session.resources.measurements().apply(MeasurementCommand::Profile(ProfileTransition::NormalizeToggled))>
                                     "Normalize"
                                 </button>
                                 <button class="profile-close" title="Close profile" on:click=move |_| session.close_line_profile()>"×"</button>

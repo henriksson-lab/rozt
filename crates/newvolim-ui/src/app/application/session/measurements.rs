@@ -57,7 +57,7 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let Some(resource_token) = self.begin_workspace_resource("features") else {
+        let Some(resource_token) = self.resources.begin_request("features") else {
             return;
         };
         let target =
@@ -65,7 +65,8 @@ impl Session {
                 Ok(target) => target,
                 Err(message) => return self.fail(message.to_string()),
             };
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::FeatureLoadStarted);
         self.update_busy();
         spawn_local(async move {
@@ -90,18 +91,22 @@ impl Session {
                     if !tracking_enabled {
                         manifest.tracking.clear();
                     }
-                    self.feature_store().dispatch_domain(
+                    self.resources.features().dispatch_domain(
                         FeatureDomainCommand::DiscoverSegmentations(manifest.segmentations.clone()),
                     );
                     let tracking = manifest.tracking.clone();
                     self.set_tracking_isolation(false);
-                    self.feature_store()
+                    self.resources
+                        .features()
                         .dispatch_domain(FeatureDomainCommand::DiscoverTracking(tracking.clone()));
-                    self.feature_store()
+                    self.resources
+                        .features()
                         .dispatch_domain(FeatureDomainCommand::TrackingStateReset);
-                    self.feature_store()
+                    self.resources
+                        .features()
                         .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
-                    self.feature_store()
+                    self.resources
+                        .features()
                         .dispatch_domain(FeatureDomainCommand::TrailsLoaded(PerPlane::from_fn(
                             |_| PaneTrails::default(),
                         )));
@@ -110,7 +115,8 @@ impl Session {
                     // replacing the vector used to erase visibility, selection and 3D highlight
                     // a few seconds after the user changed them.
                     let mut previous = self
-                        .feature_store()
+                        .resources
+                        .features()
                         .label_layers()
                         .get_untracked()
                         .into_iter()
@@ -122,8 +128,8 @@ impl Session {
                                 .get(&summary.name)
                                 .is_none_or(|layer| layer.summary != *summary)
                         });
-                    self.feature_store()
-                        .dispatch_domain(FeatureDomainCommand::ReconcileLabels(
+                    self.resources.features().dispatch_domain(
+                        FeatureDomainCommand::ReconcileLabels(
                             manifest
                                 .labels
                                 .into_iter()
@@ -158,14 +164,17 @@ impl Session {
                                     }
                                 })
                                 .collect(),
-                        ));
+                        ),
+                    );
                     if labels_changed {
-                        self.feature_store()
+                        self.resources
+                            .features()
                             .dispatch_domain(FeatureDomainCommand::LabelPixelsChanged);
                     }
                     let object_colors = assign_distinct_colors(
                         manifest.objects.iter().map(|summary| summary.name.as_str()),
-                        self.workspace_store()
+                        self.resources
+                            .workspace()
                             .layers
                             .get_untracked()
                             .into_iter()
@@ -173,7 +182,8 @@ impl Session {
                             .map(|channel| channel.color_srgb),
                     );
                     let mut previous_objects = self
-                        .measurement_store()
+                        .resources
+                        .measurements()
                         .object_layers()
                         .get_untracked()
                         .into_iter()
@@ -244,7 +254,8 @@ impl Session {
                         })
                         .collect();
                     let mut previous_tables = self
-                        .measurement_store()
+                        .resources
+                        .measurements()
                         .measurement_tables()
                         .get_untracked()
                         .into_iter()
@@ -267,14 +278,15 @@ impl Session {
                             }
                         })
                         .collect();
-                    self.measurement_store().apply(
+                    self.resources.measurements().apply(
                         crate::app::MeasurementCommand::ObjectsDiscovered {
                             layers: object_layers,
                             tables: measurement_tables,
                             changed: objects_changed,
                         },
                     );
-                    self.measurement_store()
+                    self.resources
+                        .measurements()
                         .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
                     if measurements_enabled {
                         self.refresh_object_reviews();
@@ -292,7 +304,8 @@ impl Session {
                                 resource_token,
                             )
                         {
-                            self.measurement_store()
+                            self.resources
+                                .measurements()
                                 .apply(crate::app::MeasurementCommand::FeatureLoadFinished);
                             self.update_busy();
                             self.try_apply_pending_shared_view();
@@ -307,7 +320,8 @@ impl Session {
                             resource_token,
                         )
                     {
-                        self.measurement_store()
+                        self.resources
+                            .measurements()
                             .apply(crate::app::MeasurementCommand::FeatureLoadFinished);
                         self.update_busy();
                         self.fail(format!("feature layers: {message}"));
@@ -324,7 +338,8 @@ impl Session {
         let dataset = identity.route_name.clone();
         let origin = identity.origin.clone();
         for name in self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -333,7 +348,8 @@ impl Session {
             let sync = ReviewSync {
                 layer: LayerId::new(name.clone()),
                 content_revision: self
-                    .measurement_store()
+                    .resources
+                    .measurements()
                     .object_content_revision()
                     .get_untracked(),
             };
@@ -349,12 +365,14 @@ impl Session {
                 match get_route(&target).await {
                     Ok(review) if self.accepts_workspace_request(&identity) => {
                         if self
-                            .measurement_store()
+                            .resources
+                            .measurements()
                             .object_content_revision()
                             .get_untracked()
                             != sync.content_revision
                             || !self
-                                .measurement_store()
+                                .resources
+                                .measurements()
                                 .object_layers()
                                 .get_untracked()
                                 .iter()
@@ -363,7 +381,8 @@ impl Session {
                             return;
                         }
                         let changed = self
-                            .measurement_store()
+                            .resources
+                            .measurements()
                             .object_layers()
                             .get_untracked()
                             .iter()
@@ -400,7 +419,8 @@ impl Session {
         let dataset = identity.route_name.clone();
         let origin = identity.origin.clone();
         let labels = self
-            .feature_store()
+            .resources
+            .features()
             .segmentations()
             .get_untracked()
             .into_iter()
@@ -411,7 +431,8 @@ impl Session {
             let sync = ReviewSync {
                 layer: LayerId::new(name.clone()),
                 content_revision: self
-                    .feature_store()
+                    .resources
+                    .features()
                     .label_content_revision()
                     .get_untracked()
                     .value(),
@@ -430,13 +451,15 @@ impl Session {
                         return;
                     }
                     if self
-                        .feature_store()
+                        .resources
+                        .features()
                         .label_content_revision()
                         .get_untracked()
                         .value()
                         != sync.content_revision
                         || !self
-                            .feature_store()
+                            .resources
+                            .features()
                             .label_layers()
                             .get_untracked()
                             .iter()
@@ -445,7 +468,8 @@ impl Session {
                         return;
                     }
                     let changed = self
-                        .feature_store()
+                        .resources
+                        .features()
                         .label_layers()
                         .get_untracked()
                         .iter()
@@ -478,7 +502,8 @@ impl Session {
         let dataset = identity.route_name.clone();
         let origin = identity.origin.clone();
         let names = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -518,7 +543,8 @@ impl Session {
             return false;
         }
         let Some(current) = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .iter()
@@ -575,7 +601,8 @@ impl Session {
         };
         let dataset = identity.route_name.clone();
         let expected_revision = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .iter()
@@ -616,7 +643,8 @@ impl Session {
     pub(in crate::app) fn undo_segment_map(self, name: String) {
         let (Some(identity), Some(expected_revision)) = (
             self.workspace_request_identity(),
-            self.feature_store()
+            self.resources
+                .features()
                 .label_layers()
                 .get_untracked()
                 .iter()
@@ -662,7 +690,8 @@ impl Session {
         };
         let dataset = identity.route_name.clone();
         let Some(layer) = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -673,7 +702,7 @@ impl Session {
         let Some(review) = layer.review.clone() else {
             return;
         };
-        let timepoint = self.workspace_store().timepoint.get_untracked();
+        let timepoint = self.resources.workspace().timepoint.get_untracked();
         let entities = layer
             .summary
             .identity_graph
@@ -749,7 +778,8 @@ impl Session {
         };
         let dataset = identity.route_name.clone();
         let Some(layer) = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -811,14 +841,15 @@ impl Session {
                     });
                     self.reload_object_layer(name.clone());
                     if let Some(id) = deleted_id {
-                        self.measurement_store().apply(
+                        self.resources.measurements().apply(
                             crate::app::MeasurementCommand::ReviewUndoOffered {
                                 layer: name.clone(),
                                 object_id: id,
                             },
                         );
                     } else if operation == ReviewOperation::Restore {
-                        self.measurement_store()
+                        self.resources
+                            .measurements()
                             .apply(crate::app::MeasurementCommand::ReviewUndoDismissed);
                     }
                 }
@@ -835,7 +866,8 @@ impl Session {
 
     pub(in crate::app) fn trash_segmentation(self, name: String) {
         let segmentation = self
-            .feature_store()
+            .resources
+            .features()
             .segmentations()
             .get_untracked()
             .into_iter()
@@ -864,7 +896,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let store = self.measurement_store();
+        let store = self.resources.measurements();
         let empty = newvolim_protocol::NoParameters {};
         let target = api::route_target::<newvolim_api_contracts::endpoints::SegmentationsTrash>(
             &identity.origin,
@@ -903,7 +935,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let features = self.feature_store();
+        let features = self.resources.features();
         let target =
             match api::route_target::<newvolim_api_contracts::endpoints::SegmentationsTrashList>(
                 &identity.origin,
@@ -962,7 +994,8 @@ impl Session {
 
     pub(in crate::app) fn open_gate_editor(self, name: String) {
         let Some(layer) = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -970,14 +1003,19 @@ impl Session {
         else {
             return;
         };
-        let numeric = gateable_columns(&layer, &self.feature_store().tracking().get_untracked());
+        let numeric = gateable_columns(
+            &layer,
+            &self.resources.features().tracking().get_untracked(),
+        );
         let Some(x) = numeric.first().cloned() else {
             self.fail("gating requires a numeric column");
             return;
         };
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::GateDraftCleared);
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::Open(GateEditorState {
                     object_name: name,
@@ -989,31 +1027,34 @@ impl Session {
                     error: None,
                 }),
             ));
-        let current_preset = self.presentation_store().pane_preset().get_untracked();
+        let current_preset = self.resources.presentation().pane_preset().get_untracked();
         if !matches!(
             current_preset,
             PanePreset::VolumeGate | PanePreset::TwoDGate
         ) {
-            self.presentation_store().apply(
+            self.resources.presentation().apply(
                 crate::app::PresentationCommand::PreviousPaneRemembered(Some(current_preset)),
             );
             if self
-                .workspace_store()
+                .resources
+                .workspace()
                 .voxel_shape
                 .get_untracked()
                 .is_some_and(|shape| shape[2] > 1)
             {
-                self.presentation_store()
+                self.resources
+                    .presentation()
                     .apply(crate::app::PresentationCommand::ViewSelected(
                         ViewMode::Grid,
                     ));
-                self.presentation_store().apply(
+                self.resources.presentation().apply(
                     crate::app::PresentationCommand::PaneLayoutSelected(PanePreset::VolumeGate),
                 );
             } else {
-                self.presentation_store()
+                self.resources
+                    .presentation()
                     .apply(crate::app::PresentationCommand::ViewSelected(ViewMode::Xy));
-                self.presentation_store().apply(
+                self.resources.presentation().apply(
                     crate::app::PresentationCommand::PaneLayoutSelected(PanePreset::TwoDGate),
                 );
             }
@@ -1023,12 +1064,14 @@ impl Session {
     }
 
     pub(in crate::app) fn close_gate_editor(self) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::Close,
             ));
         for layer in self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -1040,7 +1083,8 @@ impl Session {
             });
         }
         let fallback = if self
-            .workspace_store()
+            .resources
+            .workspace()
             .voxel_shape
             .get_untracked()
             .is_some_and(|shape| shape[2] > 1)
@@ -1050,18 +1094,18 @@ impl Session {
             PanePreset::TwoDReview
         };
         self.set_pane_preset(
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .previous_preset()
                 .unwrap_or(fallback),
         );
-        self.presentation_store()
-            .apply(crate::app::PresentationCommand::PreviousPaneRemembered(
-                None,
-            ));
+        self.resources.presentation().apply(
+            crate::app::PresentationCommand::PreviousPaneRemembered(None),
+        );
     }
 
     pub(in crate::app) fn request_gate_plot(self) {
-        let store = self.measurement_store();
+        let store = self.resources.measurements();
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
@@ -1127,7 +1171,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let store = self.measurement_store();
+        let store = self.resources.measurements();
         let generation = store.gate_generation().wrapping_add(1);
         store.apply(crate::app::MeasurementCommand::Gate(
             crate::app::GateTransition::RequestScheduled(generation),
@@ -1143,13 +1187,14 @@ impl Session {
     pub(in crate::app) fn apply_gate_to_review(self, operation: GateReviewOperation) {
         let (Some(identity), Some(editor)) = (
             self.workspace_request_identity(),
-            self.measurement_store().gate_editor().get_untracked(),
+            self.resources.measurements().gate_editor().get_untracked(),
         ) else {
             return;
         };
         let dataset = identity.route_name.clone();
         let Some(review) = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .iter()
@@ -1247,7 +1292,7 @@ impl Session {
             return;
         };
         let gate = (matches!(population, ExportPopulation::Gated))
-            .then(|| self.measurement_store().gate_editor().get_untracked())
+            .then(|| self.resources.measurements().gate_editor().get_untracked())
             .flatten()
             .filter(|editor| editor.object_name == name)
             .map(|editor| editor.gate);
@@ -1285,7 +1330,8 @@ impl Session {
     }
 
     pub(in crate::app) fn set_gate_kind(self, kind: GatePlotKind) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::KindSelected(kind),
             ));
@@ -1293,7 +1339,8 @@ impl Session {
     }
 
     pub(in crate::app) fn set_gate_axis(self, axis: usize, column: String) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::AxisSelected { axis, column },
             ));
@@ -1301,7 +1348,8 @@ impl Session {
     }
 
     pub(in crate::app) fn set_gate_color(self, column: String) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::ColorSelected((!column.is_empty()).then_some(column)),
             ));
@@ -1309,14 +1357,16 @@ impl Session {
     }
 
     pub(in crate::app) fn set_gate_lut(self, lut: MeasurementLut) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::LutSelected(lut),
             ));
     }
 
     pub(in crate::app) fn set_range_gate(self, endpoint: usize, value: f64, additive: bool) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::RangeSet {
                     endpoint,
@@ -1328,7 +1378,8 @@ impl Session {
     }
 
     pub(in crate::app) fn set_polygon_gate(self, vertices: Vec<[f64; 2]>, additive: bool) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::PolygonSet { vertices, additive },
             ));
@@ -1336,7 +1387,8 @@ impl Session {
     }
 
     pub(in crate::app) fn remove_gate_clause(self, index: usize) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Gate(
                 crate::app::GateTransition::ClauseRemoved(index),
             ));
@@ -1346,7 +1398,8 @@ impl Session {
     pub(in crate::app) fn centre_object(self, centroid: [f64; 3]) {
         self.set_focus(centroid);
         if self.uses_plane_tile_cache() {
-            self.dataset_runtime()
+            self.resources
+                .runtime()
                 .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
         }
     }
@@ -1367,7 +1420,8 @@ impl Session {
         };
         let layer_id = LayerId::new(name.clone());
         let content_revision = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_content_revision()
             .get_untracked();
         let target =
@@ -1380,12 +1434,14 @@ impl Session {
                 Ok(item)
                     if self.accepts_workspace_request(&identity)
                         && self
-                            .measurement_store()
+                            .resources
+                            .measurements()
                             .object_content_revision()
                             .get_untracked()
                             == content_revision
                         && self
-                            .measurement_store()
+                            .resources
+                            .measurements()
                             .object_layers()
                             .get_untracked()
                             .iter()
@@ -1406,7 +1462,8 @@ impl Session {
     /// and, when requested, the isolated 3D overlay from the same typed identity.
     pub(in crate::app) fn store_selected_object(self, name: &str, item: serde_json::Value) {
         let Some((isolate, record)) = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .iter()
@@ -1422,7 +1479,8 @@ impl Session {
             return;
         };
         let object_ids = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -1441,7 +1499,8 @@ impl Session {
             });
         }
         if let Some(id) = self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .iter()
@@ -1453,7 +1512,8 @@ impl Session {
             // Their declared identity contract means selecting either representation selects the
             // same biological object; keep the mask editor and 3D mask highlight in sync.
             if let Some(label) = self
-                .feature_store()
+                .resources
+                .features()
                 .segmentations()
                 .get_untracked()
                 .into_iter()
@@ -1466,7 +1526,8 @@ impl Session {
     }
 
     pub(in crate::app) fn load_plane_objects(self, plane: Plane, bounds: [f64; 6]) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::PlaneBoundsObserved { plane, bounds });
         let tracking_enabled =
             crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
@@ -1483,7 +1544,8 @@ impl Session {
             return;
         }
         for name in self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -1495,21 +1557,29 @@ impl Session {
         // 3D markers cover the whole dataset, independent of the triggering 2D viewport.
         let key = Some((
             self.object_overlay_requests(),
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .object_presentation_revision()
                 .get_untracked(),
         ));
-        if self.measurement_store().last_overlay_key() != key {
-            self.measurement_store()
+        if self.resources.measurements().last_overlay_key() != key {
+            self.resources
+                .measurements()
                 .apply(crate::app::MeasurementCommand::OverlayRequestChanged(key));
             self.request_volume();
         }
     }
 
     pub(in crate::app) fn reload_object_layer(self, name: String) {
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::ObjectContentChanged);
-        for (plane, bounds) in self.measurement_store().last_plane_object_bounds().iter() {
+        for (plane, bounds) in self
+            .resources
+            .measurements()
+            .last_plane_object_bounds()
+            .iter()
+        {
             if let Some(bounds) = *bounds {
                 self.load_object_layer(name.clone(), bounds, 0, plane);
             }
@@ -1526,8 +1596,8 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let store = self.measurement_store();
-        let features = self.feature_store();
+        let store = self.resources.measurements();
+        let features = self.resources.features();
         let Some(layer) = store
             .object_layers()
             .get_untracked()
@@ -1562,7 +1632,7 @@ impl Session {
             layer
                 .summary
                 .timepoints
-                .map(|_| self.workspace_store().timepoint.get_untracked()),
+                .map(|_| self.resources.workspace().timepoint.get_untracked()),
         ) {
             Ok(target) => target,
             Err(message) => return self.fail(message.to_string()),
@@ -1627,13 +1697,15 @@ impl Session {
         };
         let dataset = identity.route_name.clone();
         let origin = identity.origin.clone();
-        let features = self.feature_store();
+        let features = self.resources.features();
         if !additive {
-            self.feature_store()
+            self.resources
+                .features()
                 .dispatch_domain(FeatureDomainCommand::ClearAllLabelSelections);
         }
         for layer in self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -1647,7 +1719,7 @@ impl Session {
                 x,
                 y,
                 z,
-                self.workspace_store().timepoint.get_untracked(),
+                self.resources.workspace().timepoint.get_untracked(),
             ) {
                 Ok(target) => target,
                 Err(message) => {
@@ -1703,7 +1775,8 @@ impl Session {
                             additive,
                         });
                         let selected_after = self
-                            .feature_store()
+                            .resources
+                            .features()
                             .label_layers()
                             .get_untracked()
                             .into_iter()
@@ -1727,7 +1800,8 @@ impl Session {
         }
         let mut nearest = None::<(f64, String, usize)>;
         for layer in self
-            .measurement_store()
+            .resources
+            .measurements()
             .object_layers()
             .get_untracked()
             .into_iter()
@@ -1755,7 +1829,8 @@ impl Session {
             };
             let layer_id = LayerId::new(name.clone());
             let content_revision = self
-                .measurement_store()
+                .resources
+                .measurements()
                 .object_content_revision()
                 .get_untracked();
             spawn_local(async move {
@@ -1763,12 +1838,14 @@ impl Session {
                     Ok(value)
                         if self.accepts_workspace_request(&identity)
                             && self
-                                .measurement_store()
+                                .resources
+                                .measurements()
                                 .object_content_revision()
                                 .get_untracked()
                                 == content_revision
                             && self
-                                .measurement_store()
+                                .resources
+                                .measurements()
                                 .object_layers()
                                 .get_untracked()
                                 .iter()
@@ -1794,9 +1871,10 @@ impl Session {
         };
         let dataset = identity.route_name.clone();
         let origin = identity.origin.clone();
-        let features = self.feature_store();
+        let features = self.resources.features();
         let names = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -1804,10 +1882,12 @@ impl Session {
             .map(|layer| layer.summary.name)
             .collect::<Vec<_>>();
         let generation = self
-            .feature_store()
+            .resources
+            .features()
             .label_hover_generation()
             .wrapping_add(1);
-        self.feature_store()
+        self.resources
+            .features()
             .dispatch_domain(FeatureDomainCommand::BeginLabelHover { generation });
         spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(60).await;
@@ -1829,7 +1909,7 @@ impl Session {
                     x,
                     y,
                     z,
-                    self.workspace_store().timepoint.get_untracked(),
+                    self.resources.workspace().timepoint.get_untracked(),
                 ) {
                     Ok(target) => target,
                     Err(message) => {
@@ -1873,10 +1953,11 @@ impl Session {
         };
         let dataset = identity.route_name.clone();
         let origin = identity.origin.clone();
-        let store = self.measurement_store();
-        let segmentations = self.feature_store().segmentations().get_untracked();
+        let store = self.resources.measurements();
+        let segmentations = self.resources.features().segmentations().get_untracked();
         for label in self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -1900,7 +1981,7 @@ impl Session {
                 x,
                 y,
                 z,
-                self.workspace_store().timepoint.get_untracked(),
+                self.resources.workspace().timepoint.get_untracked(),
             ) {
                 Ok(target) => target,
                 Err(message) => {
@@ -2009,7 +2090,8 @@ impl Session {
     }
 
     pub(in crate::app) fn clear_hovered_labels(self) {
-        self.feature_store()
+        self.resources
+            .features()
             .dispatch_domain(FeatureDomainCommand::ClearLabelHover);
     }
 
@@ -2021,7 +2103,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let features = self.feature_store();
+        let features = self.resources.features();
         let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetRegions>(
             &origin,
             &newvolim_api_contracts::endpoints::DatasetPath { dataset },

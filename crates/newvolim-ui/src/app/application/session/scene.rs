@@ -10,8 +10,7 @@ use crate::app::http_client::{get_route, post_route};
 use crate::app::{
     api, apply_saved_pane, effective_placement, instance_overlays, load_gate, save_gate,
     save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
-    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, RawChunkCache, RawLabelTileCache,
-    RawSourcePlanCache, Session, WorkspaceRequestIdentity,
+    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, Session, WorkspaceRequestIdentity,
 };
 use crate::lifecycle::RequestToken;
 use crate::workspace_presentation::Renderer;
@@ -47,31 +46,15 @@ fn label_mode_from_movie(value: MovieSelectedLabel3dMode) -> Label3dMode {
 }
 
 impl Session {
-    pub(in crate::app) fn dataset_caches(
+    pub(in crate::app) fn accepts_workspace_resource(
         self,
-        authority: &crate::dataset_workspace::DatasetAuthority,
-    ) -> Option<(RawChunkCache, RawLabelTileCache, RawSourcePlanCache)> {
-        self.resource_owners()
-            .try_update_datasets(|pool| pool.caches(authority))
-            .flatten()
+        identity: &WorkspaceRequestIdentity,
+        kind: &'static str,
+        token: RequestToken,
+    ) -> bool {
+        self.accepts_workspace_request(identity) && self.resources.accepts_request(kind, token)
     }
-    pub(in crate::app) fn dataset_caches_or_create(
-        self,
-        authority: crate::dataset_workspace::DatasetAuthority,
-    ) -> (RawChunkCache, RawLabelTileCache, RawSourcePlanCache) {
-        self.resource_owners()
-            .try_update_datasets(|pool| pool.caches_or_create(authority))
-            .expect("dataset resource pool is live")
-    }
-    pub(in crate::app) fn bind_dataset_resource(
-        self,
-        authority: crate::dataset_workspace::DatasetAuthority,
-        descriptor: crate::api::DatasetImageDescriptor,
-    ) {
-        self.resource_owners().update_datasets(|pool| {
-            let _ = pool.bind(authority, descriptor);
-        });
-    }
+
     pub(in crate::app) fn fail_workspace_request(
         self,
         identity: &WorkspaceRequestIdentity,
@@ -81,41 +64,11 @@ impl Session {
             self.fail(message.to_string());
         }
     }
-    pub(in crate::app) fn annotation_write_lock(
-        self,
-        layer: u64,
-    ) -> Option<std::rc::Rc<futures::lock::Mutex<()>>> {
-        self.resource_owners().with_tabs(|owners| {
-            owners
-                .active()
-                .map(|owner| owner.annotation_write_lock(layer))
-        })
-    }
-    pub(in crate::app) fn begin_workspace_resource(
-        self,
-        kind: &'static str,
-    ) -> Option<RequestToken> {
-        self.resource_owners()
-            .with_tabs(|owners| owners.active().map(|o| o.begin_resource_request(kind)))
-    }
-    pub(in crate::app) fn accepts_workspace_resource(
-        self,
-        identity: &WorkspaceRequestIdentity,
-        kind: &'static str,
-        token: RequestToken,
-    ) -> bool {
-        self.accepts_workspace_request(identity)
-            && self.resource_owners().with_tabs(|owners| {
-                owners
-                    .active()
-                    .is_some_and(|o| o.accepts_resource_request(kind, token))
-            })
-    }
     pub(in crate::app) fn refresh_annotation_snapshots(self, dataset: String) {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let result = async {
                 let target = api::route_target::<
@@ -142,14 +95,16 @@ impl Session {
     }
 
     pub(in crate::app) fn current_scientific_scene(self) -> SceneSnapshot {
-        let image_layers = self.workspace_store().layers.get_untracked();
-        let channel_windows = self.workspace_store().slice_windows.get_untracked();
+        let image_layers = self.resources.workspace().layers.get_untracked();
+        let channel_windows = self.resources.workspace().slice_windows.get_untracked();
         let volume_exclusions = self
-            .workspace_store()
+            .resources
+            .workspace()
             .volume_channel_exclusions
             .get_untracked();
         let volume_isosurfaces = self
-            .workspace_store()
+            .resources
+            .workspace()
             .volume_channel_isosurfaces
             .get_untracked();
         let channels = image_layers
@@ -221,7 +176,8 @@ impl Session {
             })
             .collect::<Vec<_>>();
         layers.extend(
-            self.feature_store()
+            self.resources
+                .features()
                 .label_layers()
                 .get_untracked()
                 .iter()
@@ -237,7 +193,8 @@ impl Session {
                 }),
         );
         layers.extend(
-            self.measurement_store()
+            self.resources
+                .measurements()
                 .object_layers()
                 .get_untracked()
                 .iter()
@@ -253,26 +210,27 @@ impl Session {
                 }),
         );
         layers.extend(
-            self.annotation_store()
+            self.resources
+                .annotations()
                 .layers
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
                     stable_key: format!(
                         "annotation:{}:{}",
-                        self.annotation_store().instance.get_untracked(),
+                        self.resources.annotations().instance.get_untracked(),
                         layer.id
                     ),
                     kind: MovieLayerKind::Annotation,
                     source_dataset: None,
                     source_revision: None,
                     visible: layer.visible,
-                    opacity: self.annotation_store().opacity.get_untracked() as f32,
+                    opacity: self.resources.annotations().opacity.get_untracked() as f32,
                     style_revision: None,
                     filter_revision: None,
                 }),
         );
-        for (key, visible) in self.annotation_store().visibility.get_untracked() {
+        for (key, visible) in self.resources.annotations().visibility.get_untracked() {
             if !layers.iter().any(|l| l.stable_key == key) {
                 layers.push(MovieLayerState {
                     stable_key: key,
@@ -286,9 +244,10 @@ impl Session {
                 });
             }
         }
-        let camera = self.presentation_store().camera().get_untracked();
+        let camera = self.resources.presentation().camera().get_untracked();
         let label_styles = self
-            .feature_store()
+            .resources
+            .features()
             .label_layers()
             .get_untracked()
             .into_iter()
@@ -314,21 +273,22 @@ impl Session {
         SceneSnapshot {
             camera: MovieCamera {
                 orientation: camera.orientation,
-                focus_xyz: self.workspace_store().focus.get_untracked(),
+                focus_xyz: self.resources.workspace().focus.get_untracked(),
                 zoom: camera.zoom,
                 projection: MovieProjection::Orthographic,
             },
-            timepoint: self.workspace_store().timepoint.get_untracked(),
+            timepoint: self.resources.workspace().timepoint.get_untracked(),
             channels,
             layers,
             label_styles,
             object_overlays: self.object_overlay_requests(),
-            slices_xyz: self.workspace_store().focus.get_untracked(),
-            depth_scale: self.dataset_runtime().depth_scale().get_untracked(),
+            slices_xyz: self.resources.workspace().focus.get_untracked(),
+            depth_scale: self.resources.runtime().depth_scale().get_untracked(),
             overlays: MovieOverlayState {
                 scale_bar: false,
                 scale_unit: self
-                    .workspace_store()
+                    .resources
+                    .workspace()
                     .spatial_units
                     .get_untracked()
                     .into_iter()
@@ -346,9 +306,10 @@ impl Session {
 
     pub(in crate::app) fn apply_scientific_scene(self, scene: SceneSnapshot, movie_preview: bool) {
         if movie_preview
-            && self.presentation_store().renderer().get_untracked() == Renderer::Browser
+            && self.resources.presentation().renderer().get_untracked() == Renderer::Browser
         {
-            self.presentation_store()
+            self.resources
+                .presentation()
                 .apply(crate::app::PresentationCommand::RendererSelected(
                     Renderer::Server,
                 ));
@@ -357,24 +318,27 @@ impl Session {
             ));
         }
         if movie_preview {
-            self.presentation_store()
-                .apply(crate::app::PresentationCommand::MovieFrameEvaluated(Some(
-                    scene.clone(),
-                )));
+            self.resources.presentation().apply(
+                crate::app::PresentationCommand::MovieFrameEvaluated(Some(scene.clone())),
+            );
         }
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::CameraChanged(Camera {
                 orientation: scene.camera.orientation,
                 zoom: scene.camera.zoom,
                 roll_degrees: 0.0,
             }));
-        self.workspace_store()
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::FocusMoved(scene.camera.focus_xyz));
         // Explicit saved focus must survive the first image-shape response.
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(crate::app::DatasetRuntimeCommand::NavigationSeeded);
-        self.workspace_store()
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::CrosshairMoved(
                 scene
@@ -382,21 +346,24 @@ impl Session {
                     .focus_xyz
                     .map(|value| value.max(0.0).floor() as u32),
             ));
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(crate::app::DatasetRuntimeCommand::DepthScaleChanged(
                 scene.depth_scale,
             ));
-        self.workspace_store()
+        self.resources
+            .workspace()
             .commands()
             .dispatch(DatasetCommand::TimepointSelected(
                 scene.timepoint.min(
-                    self.workspace_store()
+                    self.resources
+                        .workspace()
                         .timepoint_count
                         .get_untracked()
                         .saturating_sub(1),
                 ),
             ));
-        let mut layers = self.workspace_store().layers.get_untracked();
+        let mut layers = self.resources.workspace().layers.get_untracked();
         {
             for layer in layers.iter_mut() {
                 let source = layer.dataset_id.as_str();
@@ -429,11 +396,11 @@ impl Session {
                 }
             }
         }
-        self.workspace_store().image_layers_loaded(layers);
+        self.resources.workspace().image_layers_loaded(layers);
         let mut exclusions = HashSet::new();
         let mut isosurfaces = HashMap::new();
         let mut applied_windows = Vec::new();
-        for layer in self.workspace_store().layers.get_untracked().iter() {
+        for layer in self.resources.workspace().layers.get_untracked().iter() {
             let source = layer.dataset_id.as_str();
             let layer_key = format!("image:{}", layer.instance_id);
             for channel in &layer.channels {
@@ -462,11 +429,13 @@ impl Session {
                 }
             }
         }
-        self.workspace_store()
+        self.resources
+            .workspace()
             .slice_windows_extended(applied_windows);
-        self.workspace_store()
+        self.resources
+            .workspace()
             .volume_rendering_restored(exclusions, isosurfaces);
-        for layer in self.feature_store().label_layers().get_untracked() {
+        for layer in self.resources.features().label_layers().get_untracked() {
             let mut presentation = layer.clone().into_domains().2;
             if let Some(state) = scene
                 .layers
@@ -522,7 +491,12 @@ impl Session {
                 value: presentation,
             });
         }
-        for layer in self.measurement_store().object_layers().get_untracked() {
+        for layer in self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+        {
             let mut presentation = layer.clone().into_domains().2;
             if let Some(state) = scene
                 .layers
@@ -572,7 +546,7 @@ impl Session {
                 value: presentation,
             });
         }
-        self.annotation_store().restore_visibility(
+        self.resources.annotations().restore_visibility(
             scene
                 .layers
                 .iter()
@@ -586,24 +560,27 @@ impl Session {
                 })
                 .collect(),
         );
-        for layer in self.annotation_store().layers.get_untracked() {
+        for layer in self.resources.annotations().layers.get_untracked() {
             if let Some(state) = scene.layers.iter().find(|state| {
                 state.stable_key
                     == format!(
                         "annotation:{}:{}",
-                        self.annotation_store().instance.get_untracked(),
+                        self.resources.annotations().instance.get_untracked(),
                         layer.id
                     )
-                    || (self.annotation_store().instance.get_untracked() == "primary"
+                    || (self.resources.annotations().instance.get_untracked() == "primary"
                         && state.stable_key == format!("annotation:{}", layer.id))
             }) {
-                self.annotation_store()
+                self.resources
+                    .annotations()
                     .change_layer_visibility(layer.id, state.visible);
             }
         }
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::FeatureGenerationChanged);
-        self.dataset_runtime()
+        self.resources
+            .runtime()
             .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
         if movie_preview {
             self.request_volume();
@@ -613,16 +590,23 @@ impl Session {
     }
 
     pub(in crate::app) fn frame_movie_scene(self) -> Option<SceneSnapshot> {
-        self.presentation_store().movie().get_untracked()?;
-        if self.presentation_store().movie_playing().get_untracked() {
+        self.resources.presentation().movie().get_untracked()?;
+        if self
+            .resources
+            .presentation()
+            .movie_playing()
+            .get_untracked()
+        {
             return self
-                .presentation_store()
+                .resources
+                .presentation()
                 .movie_frame_scene()
                 .get_untracked();
         }
         let mut current = self.current_scientific_scene();
         if let Some(evaluated) = self
-            .presentation_store()
+            .resources
+            .presentation()
             .movie_frame_scene()
             .get_untracked()
         {
@@ -635,7 +619,8 @@ impl Session {
     /// because those same layers still feed the linked 2D panes.
     pub(in crate::app) fn frame_volume_scene(self) -> Option<SceneSnapshot> {
         let visible = self
-            .presentation_store()
+            .resources
+            .presentation()
             .image_volume_visible()
             .get_untracked();
         // A volume request always carries its complete display recipe. This keeps per-client LUT
@@ -656,7 +641,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let presentation = self.presentation_store();
+        let presentation = self.resources.presentation();
         spawn_local(async move {
             let result = async {
                 let target = api::route_target::<newvolim_api_contracts::endpoints::MoviesList>(
@@ -684,15 +669,20 @@ impl Session {
 
     pub(in crate::app) fn current_viewer_snapshot(self) -> ViewerSnapshot {
         let analysis =
-            if let Some(profile) = self.measurement_store().line_profile().get_untracked() {
+            if let Some(profile) = self.resources.measurements().line_profile().get_untracked() {
                 Some(AnalysisView::LineProfile {
                     plane: profile.plane,
                     line: profile.line,
                     level: profile.level,
-                    normalize: self.measurement_store().profile_normalize().get_untracked(),
+                    normalize: self
+                        .resources
+                        .measurements()
+                        .profile_normalize()
+                        .get_untracked(),
                 })
             } else {
-                self.measurement_store()
+                self.resources
+                    .measurements()
                     .gate_editor()
                     .get_untracked()
                     .map(|editor| {
@@ -720,38 +710,51 @@ impl Session {
             scene: self.current_scientific_scene(),
             workspace: WorkspaceView {
                 pane_preset: self
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .unavailable_pane()
                     .get_untracked()
                     .unwrap_or_else(|| {
                         save_pane_preset(
-                            self.presentation_store().pane_preset().get_untracked(),
-                            self.presentation_store().view_mode().get_untracked(),
-                            self.presentation_store().restored_pane(),
+                            self.resources.presentation().pane_preset().get_untracked(),
+                            self.resources.presentation().view_mode().get_untracked(),
+                            self.resources.presentation().restored_pane(),
                         )
                     }),
                 zoom_2d: {
-                    let zoom = self.workspace_store().zoom_2d.get_untracked();
+                    let zoom = self.resources.workspace().zoom_2d.get_untracked();
                     [zoom.xy, zoom.xz, zoom.yz]
                 },
                 analysis_split_ratio: self
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .analysis_split_ratio()
                     .get_untracked(),
-                grid_split_ratio: self.presentation_store().grid_split_ratio().get_untracked(),
-                centered_2d_zoom: self.presentation_store().centered_2d_zoom().get_untracked(),
+                grid_split_ratio: self
+                    .resources
+                    .presentation()
+                    .grid_split_ratio()
+                    .get_untracked(),
+                centered_2d_zoom: self
+                    .resources
+                    .presentation()
+                    .centered_2d_zoom()
+                    .get_untracked(),
                 image_volume_visible: self
-                    .presentation_store()
+                    .resources
+                    .presentation()
                     .image_volume_visible()
                     .get_untracked(),
                 time_selection_policy: self
-                    .dataset_runtime()
+                    .resources
+                    .runtime()
                     .time_selection_policy()
                     .get_untracked(),
             },
             slice_channel_windows: {
-                let windows = self.workspace_store().slice_windows.get_untracked();
-                self.workspace_store()
+                let windows = self.resources.workspace().slice_windows.get_untracked();
+                self.resources
+                    .workspace()
                     .layers
                     .get_untracked()
                     .iter()
@@ -777,7 +780,8 @@ impl Session {
                     .collect()
             },
             image_instances: self
-                .workspace_store()
+                .resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .into_iter()
@@ -804,7 +808,8 @@ impl Session {
             self.reconcile_viewer_snapshot_images(snapshot);
             return;
         }
-        self.placement_store()
+        self.resources
+            .placement()
             .apply(crate::app::PlacementCommand::OverlaySelectionsLoaded(
                 snapshot
                     .instance_overlays
@@ -826,10 +831,12 @@ impl Session {
                     })
                     .collect(),
             ));
-        self.placement_store()
+        self.resources
+            .placement()
             .apply(crate::app::PlacementCommand::OverlayRevisionAdvanced);
         let available_channels = self
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get_untracked()
             .iter()
@@ -840,7 +847,8 @@ impl Session {
             .channels
             .iter()
             .filter(|saved| {
-                self.workspace_store()
+                self.resources
+                    .workspace()
                     .layers
                     .get_untracked()
                     .iter()
@@ -859,7 +867,8 @@ impl Session {
         let mut warnings = Vec::new();
         for saved in &snapshot.image_instances {
             if let Some(current) = self
-                .workspace_store()
+                .resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .into_iter()
@@ -882,39 +891,42 @@ impl Session {
         if available_channels == 0 {
             warnings.push("dataset channel metadata is unavailable".into());
         }
-        self.workspace_store().zoom_restored(PerPlane {
+        self.resources.workspace().zoom_restored(PerPlane {
             xy: snapshot.workspace.zoom_2d[0],
             xz: snapshot.workspace.zoom_2d[1],
             yz: snapshot.workspace.zoom_2d[2],
         });
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::AnalysisSplitResized(
                 snapshot.workspace.analysis_split_ratio.clamp(0.2, 0.8),
             ));
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::GridSplitResized(
                 snapshot
                     .workspace
                     .grid_split_ratio
                     .map(|v| v.clamp(0.2, 0.8)),
             ));
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::CenteredZoomChanged(
                 snapshot.workspace.centered_2d_zoom,
             ));
-        self.presentation_store().apply(
+        self.resources.presentation().apply(
             crate::app::PresentationCommand::ImageVolumeVisibilityChanged(
                 snapshot.workspace.image_volume_visible,
             ),
         );
-        self.dataset_runtime().apply(
+        self.resources.runtime().apply(
             crate::app::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
                 snapshot.workspace.time_selection_policy,
             ),
         );
         let saved_windows = snapshot.slice_channel_windows.clone();
         let mut restored_windows = Vec::new();
-        for layer in self.workspace_store().layers.get_untracked().iter() {
+        for layer in self.resources.workspace().layers.get_untracked().iter() {
             for channel in &layer.channels {
                 if let Some(saved) = saved_windows.iter().find(|saved| {
                     saved.dataset_id == layer.dataset_id
@@ -928,10 +940,11 @@ impl Session {
                 }
             }
         }
-        self.workspace_store()
+        self.resources
+            .workspace()
             .slice_windows_extended(restored_windows);
         apply_saved_pane(self, snapshot.workspace.pane_preset);
-        if let Some(shape) = self.workspace_store().voxel_shape.get_untracked() {
+        if let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() {
             self.constrain_layout_to_shape(shape);
         }
         self.apply_scientific_scene(snapshot.scene, false);
@@ -945,7 +958,8 @@ impl Session {
                 if crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Pane(
                     crate::ui_capabilities::PaneCapability::TwoDProfile,
                 )) {
-                    self.measurement_store()
+                    self.resources
+                        .measurements()
                         .apply(crate::app::MeasurementCommand::Profile(
                             crate::app::ProfileTransition::NormalizeSet(normalize),
                         ));
@@ -968,7 +982,8 @@ impl Session {
                 )) {
                     warnings.push("saved gate adapter is not included in this build".into());
                 } else if self
-                    .measurement_store()
+                    .resources
+                    .measurements()
                     .object_layers()
                     .get_untracked()
                     .iter()
@@ -981,7 +996,8 @@ impl Session {
                         }
                     };
                     if let Some(plot) = plot {
-                        self.measurement_store()
+                        self.resources
+                            .measurements()
                             .apply(crate::app::MeasurementCommand::Gate(
                                 crate::app::GateTransition::Open(GateEditorState {
                                     object_name: object_table,
@@ -1007,9 +1023,15 @@ impl Session {
         // A restored view already supplies its final layout/navigation. Tiled
         // comparisons can render without a bootstrap Orthogonal socket reply,
         // so that legacy reply must not be the only way to reveal the layout.
-        if self.workspace_store().voxel_shape.get_untracked().is_some() {
+        if self
+            .resources
+            .workspace()
+            .voxel_shape
+            .get_untracked()
+            .is_some()
+        {
             let restored_identity = self.workspace_request_identity();
-            let runtime = self.dataset_runtime();
+            let runtime = self.resources.runtime();
             request_animation_frame(move || {
                 if restored_identity
                     .as_ref()
@@ -1036,7 +1058,7 @@ impl Session {
         self,
         wanted: &[SavedImageInstance],
     ) -> bool {
-        let current = self.workspace_store().layers.get_untracked();
+        let current = self.resources.workspace().layers.get_untracked();
         current.len() == wanted.len()
             && current.iter().zip(wanted).all(|(current, wanted)| {
                 current.instance_id == wanted.instance_id
@@ -1056,7 +1078,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let commands = self.workspace_store().commands();
+        let commands = self.resources.workspace().commands();
         self.status
             .set("Validating comparison sources and restoring placement…".into());
         spawn_local(async move {
@@ -1087,27 +1109,33 @@ impl Session {
     }
 
     pub(in crate::app) fn try_apply_pending_shared_view(self) {
-        if self.measurement_store().feature_loading().get_untracked()
-            || self.workspace_store().layers.get_untracked().is_empty()
+        if self
+            .resources
+            .measurements()
+            .feature_loading()
+            .get_untracked()
+            || self.resources.workspace().layers.get_untracked().is_empty()
         {
             return;
         }
-        let Some(shared) = self.presentation_store().pending_shared_view() else {
+        let Some(shared) = self.resources.presentation().pending_shared_view() else {
             return;
         };
         if self.dataset.get_untracked().as_deref() != Some(shared.dataset_id.as_str()) {
             return;
         }
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::SharedViewStaged(None));
-        self.presentation_store()
+        self.resources
+            .presentation()
             .apply(crate::app::PresentationCommand::DefaultViewPending(false));
         self.apply_viewer_snapshot(shared.snapshot);
     }
 
     pub(in crate::app) fn workspace_request_identity(self) -> Option<WorkspaceRequestIdentity> {
         let route_name = self.dataset.get_untracked()?;
-        let (tab_id, owner_token) = self.resource_owners().with_tabs(|owners| {
+        let (tab_id, owner_token) = self.resources.with_tabs(|owners| {
             let owner = owners.active()?;
             if !owner.authority_current() {
                 return None;
@@ -1118,7 +1146,7 @@ impl Session {
             connection_generation: self.request_authority().connection_generation(),
             origin: self.origin.get_untracked(),
             route_name,
-            workspace: self.workspace_store().identity.get_untracked()?,
+            workspace: self.resources.workspace().identity.get_untracked()?,
             tab_id,
             owner_token,
         })
@@ -1133,8 +1161,9 @@ impl Session {
             identity.connection_generation,
         ) && self.origin.get_untracked() == identity.origin
             && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
-            && self.workspace_store().identity.get_untracked().as_ref() == Some(&identity.workspace)
-            && self.resource_owners().with_tabs(|owners| {
+            && self.resources.workspace().identity.get_untracked().as_ref()
+                == Some(&identity.workspace)
+            && self.resources.with_tabs(|owners| {
                 owners
                     .active()
                     .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
@@ -1145,7 +1174,7 @@ impl Session {
         &self,
         identity: &WorkspaceRequestIdentity,
     ) -> bool {
-        let Some(active) = self.workspace_store().identity.get_untracked() else {
+        let Some(active) = self.resources.workspace().identity.get_untracked() else {
             return false;
         };
         connection_epoch_matches(
@@ -1156,7 +1185,7 @@ impl Session {
             && active.token == identity.workspace.token
             && active.dataset_id == identity.workspace.dataset_id
             && active.publication == identity.workspace.publication
-            && self.resource_owners().with_tabs(|owners| {
+            && self.resources.with_tabs(|owners| {
                 owners
                     .active()
                     .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))

@@ -51,7 +51,7 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
     // older one-layer descriptor overwrite their channel controls.
     Effect::new(move |_| {
         let dataset = session.dataset.get();
-        let layers = session.workspace_store().layers.get();
+        let layers = session.resources.workspace().layers.get();
         let peers = images.get();
         let Some(dataset) = dataset else { return };
         if loading.get_value()
@@ -87,7 +87,8 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
     });
     let already_loaded = move || {
         session
-            .workspace_store()
+            .resources
+            .workspace()
             .layers
             .get()
             .iter()
@@ -96,7 +97,7 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
     view! {
         <For each=move || {
             let companions=images.get().into_iter().filter(|p| p.same_field).map(|p| p.dataset_id).collect();
-            let groups=crate::channel_groups::display_groups(session.workspace_store().layers.get(),&companions);
+            let groups=crate::channel_groups::display_groups(session.resources.workspace().layers.get(),&companions);
             let count=groups.len();
             groups.into_iter().enumerate().map(|(index,mut group)| {
                 let key=group.iter().map(|layer|layer.instance_id.as_str()).collect::<Vec<_>>().join("\u{1f}");

@@ -1116,9 +1116,13 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         publication: descriptor.publication,
         source_revision: descriptor.source_revision.clone(),
     };
-    session.bind_dataset_resource(authority.clone(), descriptor.clone());
-    let (cache, label_cache, source_plan_cache) =
-        session.dataset_caches(&authority).expect("bound resource");
+    session
+        .resources
+        .bind_dataset(authority.clone(), descriptor.clone());
+    let (cache, label_cache, source_plan_cache) = session
+        .resources
+        .dataset_caches(&authority)
+        .expect("bound resource");
     let pane_owner = StoredValue::new_local(crate::lifecycle::CancellationSource::new());
     on_cleanup(move || pane_owner.with_value(|owner| owner.cancel()));
     let pane_generation = js_sys::Date::now() as u64;
@@ -1206,7 +1210,11 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
     let viewport = move || -> Option<PlaneViewport> {
         let _ = layout_tick.get();
         let _ = session.layout_tick.get();
-        let _ = session.presentation_store().analysis_split_ratio().get();
+        let _ = session
+            .resources
+            .presentation()
+            .analysis_split_ratio()
+            .get();
         let pane = node_ref.get()?;
         let rect = pane.get_bounding_client_rect();
         let descriptor = descriptor.get_value();

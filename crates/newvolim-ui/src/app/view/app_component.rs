@@ -126,7 +126,7 @@ fn DatasetPage() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
         <Show when=move || session.dataset.get().is_some() fallback=move || view! { <FrontPage/> }>
-            <div class="app-container" class:probing=move || !session.dataset_runtime().layout_ready().get()>
+            <div class="app-container" class:probing=move || !session.resources.runtime().layout_ready().get()>
                 <ViewerShell/>
                 <button
                     class="panel-toggle"
@@ -137,7 +137,7 @@ fn DatasetPage() -> impl IntoView {
                     {move || if session.panel_open.get() { "»" } else { "«" }}
                 </button>
                 <Sidebar/>
-                <Show when=move || !session.dataset_runtime().layout_ready().get()>
+                <Show when=move || !session.resources.runtime().layout_ready().get()>
                     <div class="dataset-loading">
                         <Show when=move || !dataset_refused(session) fallback=|| view! {
                             <span class="refused-title">"This dataset cannot be displayed as stored."</span>
@@ -150,7 +150,7 @@ fn DatasetPage() -> impl IntoView {
                         </Show>
                         {move || {
                             let shown = session.error.get().unwrap_or_default();
-                            session.workspace_store().layers.get().into_iter()
+                            session.resources.workspace().layers.get().into_iter()
                                 .filter_map(|layer| layer.storage?.three_d_error)
                                 .filter(|error| *error != shown)
                                 .map(|error| view! { <span class="error">{error}</span> })
@@ -180,16 +180,17 @@ pub fn App() -> impl IntoView {
         session.restore_workspace_route(route);
     });
     Effect::new(move |_| {
-        let _ = session.workspace_store().layers.get();
-        let _ = session.placement_store().overlay_states().get();
-        let _ = session.workspace_store().timepoint.get();
+        let _ = session.resources.workspace().layers.get();
+        let _ = session.resources.placement().overlay_states().get();
+        let _ = session.resources.workspace().timepoint.get();
         session.refresh_instance_overlays();
     });
     Effect::new(move |_| {
-        let _ = session.measurement_store().feature_generation().get();
+        let _ = session.resources.measurements().feature_generation().get();
         if session.dataset.get_untracked().is_some()
             && session
-                .measurement_store()
+                .resources
+                .measurements()
                 .object_layers()
                 .get_untracked()
                 .iter()
@@ -216,9 +217,10 @@ pub fn App() -> impl IntoView {
     });
     // Leaving the Select annotation tool (Pan, a drawing tool, Esc) ends proofreading clicks.
     Effect::new(move |_| {
-        if session.annotation_store().tool.get() != AnnotationTool::Select
+        if session.resources.annotations().tool.get() != AnnotationTool::Select
             && session
-                .measurement_store()
+                .resources
+                .measurements()
                 .proofread()
                 .with_untracked(|s| s.tool.is_some())
         {
@@ -241,32 +243,35 @@ pub fn App() -> impl IntoView {
             match ev.key().to_ascii_lowercase().as_str() {
                 "a" => session.set_timepoint(
                     session
-                        .workspace_store()
+                        .resources
+                        .workspace()
                         .timepoint
                         .get_untracked()
                         .saturating_sub(1),
                 ),
                 "d" => session.set_timepoint(
                     session
-                        .workspace_store()
+                        .resources
+                        .workspace()
                         .timepoint
                         .get_untracked()
                         .saturating_add(1)
                         .min(
                             session
-                                .workspace_store()
+                                .resources
+                                .workspace()
                                 .timepoint_count
                                 .get_untracked()
                                 .saturating_sub(1),
                         ),
                 ),
                 "w" => {
-                    let mut next = session.workspace_store().crosshair.get_untracked();
+                    let mut next = session.resources.workspace().crosshair.get_untracked();
                     next[2] = next[2].saturating_add(1);
                     session.move_crosshair(next);
                 }
                 "s" => {
-                    let mut next = session.workspace_store().crosshair.get_untracked();
+                    let mut next = session.resources.workspace().crosshair.get_untracked();
                     next[2] = next[2].saturating_sub(1);
                     session.move_crosshair(next);
                 }
@@ -297,10 +302,16 @@ pub fn App() -> impl IntoView {
             }
         } else if ev.key() == " " {
             ev.prevent_default();
-            session.annotation_store().change_temporary_pan(true);
+            session.resources.annotations().change_temporary_pan(true);
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("z") {
             ev.prevent_default();
-            if session.annotation_store().tool.get_untracked().is_sam() {
+            if session
+                .resources
+                .annotations()
+                .tool
+                .get_untracked()
+                .is_sam()
+            {
                 if ev.shift_key() {
                     session.redo_sam_prompt();
                 } else {
@@ -311,12 +322,19 @@ pub fn App() -> impl IntoView {
             }
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("y") {
             ev.prevent_default();
-            if session.annotation_store().tool.get_untracked().is_sam() {
+            if session
+                .resources
+                .annotations()
+                .tool
+                .get_untracked()
+                .is_sam()
+            {
                 session.redo_sam_prompt();
             }
         } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
             && session
-                .annotation_store()
+                .resources
+                .annotations()
                 .tool
                 .get_untracked()
                 .is_sam_brush()
@@ -328,11 +346,13 @@ pub fn App() -> impl IntoView {
                 1.25
             };
             session
-                .segmentation_store()
+                .resources
+                .segmentation()
                 .apply(SegmentationCommand::BrushDiameterScaled(factor));
         } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
             && session
-                .feature_store()
+                .resources
+                .features()
                 .selected_track()
                 .get_untracked()
                 .is_some()
@@ -346,17 +366,21 @@ pub fn App() -> impl IntoView {
             }
         } else if ev.key() == "Escape" {
             session
-                .annotation_store()
+                .resources
+                .annotations()
                 .dispatch(AnnotationCommand::ClearDraft);
             session
-                .measurement_store()
+                .resources
+                .measurements()
                 .apply(MeasurementCommand::GateDraftCleared);
             session
-                .annotation_store()
+                .resources
+                .annotations()
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::Pan));
         } else if ev.key() == "Enter"
             && session
-                .measurement_store()
+                .resources
+                .measurements()
                 .gate_polygon_draft()
                 .get_untracked()
                 .len()
@@ -364,44 +388,46 @@ pub fn App() -> impl IntoView {
         {
             session.set_polygon_gate(
                 session
-                    .measurement_store()
+                    .resources
+                    .measurements()
                     .gate_polygon_draft()
                     .get_untracked(),
                 ev.shift_key(),
             );
             session
-                .measurement_store()
+                .resources
+                .measurements()
                 .apply(MeasurementCommand::GateDraftCleared);
         } else if ev.key() == "Enter"
-            && session.annotation_store().tool.get_untracked() == AnnotationTool::SamPolygon
+            && session.resources.annotations().tool.get_untracked() == AnnotationTool::SamPolygon
         {
             session.finish_sam_polygon();
         } else if ev.key() == "Enter"
             && matches!(
-                session.annotation_store().tool.get_untracked(),
+                session.resources.annotations().tool.get_untracked(),
                 AnnotationTool::Polygon | AnnotationTool::Polyline
             )
         {
             session.finish_annotation_draft();
         } else if ev.key() == "Delete"
-            && session.annotation_store().tool.get_untracked() == AnnotationTool::Select
+            && session.resources.annotations().tool.get_untracked() == AnnotationTool::Select
         {
-            if let Some(id) = session.annotation_store().selected.get_untracked() {
+            if let Some(id) = session.resources.annotations().selected.get_untracked() {
                 session.delete_annotation(id);
             }
         }
     });
     window_event_listener(leptos::ev::keyup, move |ev| {
         if ev.key() == " " {
-            session.annotation_store().change_temporary_pan(false);
+            session.resources.annotations().change_temporary_pan(false);
         }
     });
     window_event_listener(leptos::ev::blur, move |_| {
-        session.annotation_store().change_temporary_pan(false);
+        session.resources.annotations().change_temporary_pan(false);
     });
     window_event_listener(leptos::ev::beforeunload, move |ev| {
         if session
-            .resource_owners()
+            .resources
             .with_tabs(|owners| owners.any_dirty_annotations())
         {
             ev.prevent_default();

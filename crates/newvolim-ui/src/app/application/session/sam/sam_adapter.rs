@@ -18,12 +18,16 @@ impl Session {
         // every side-plane edit fail durable work-area validation and left Preview racing stale
         // prompts/model state.
         let z = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .work_area()
             .get_untracked()
             .map(|area| area.z)
-            .unwrap_or_else(|| self.workspace_store().crosshair.get_untracked()[Axis3::Z.index()]);
-        self.segmentation_store()
+            .unwrap_or_else(|| {
+                self.resources.workspace().crosshair.get_untracked()[Axis3::Z.index()]
+            });
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::PromptEdited { z, edit });
         self.queue_sam_work_area_save();
         self.set_ui_status("SAM prompts changed; saving…");
@@ -31,12 +35,14 @@ impl Session {
 
     pub(in crate::app) fn undo_sam_prompt(self) {
         if !self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .prompt_undo()
             .get_untracked()
             .is_empty()
         {
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::PromptUndo);
             self.queue_sam_work_area_save();
             self.set_ui_status("SAM prompts changed; press Preview");
@@ -45,12 +51,14 @@ impl Session {
 
     pub(in crate::app) fn redo_sam_prompt(self) {
         if !self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .prompt_redo()
             .get_untracked()
             .is_empty()
         {
-            self.segmentation_store()
+            self.resources
+                .segmentation()
                 .apply(crate::app::SegmentationCommand::PromptRedo);
             self.queue_sam_work_area_save();
             self.set_ui_status("SAM prompts changed; press Preview");
@@ -61,13 +69,13 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         if let (Some(dataset), Some(area)) = (
             self.dataset.get_untracked(),
             segmentation.work_area().get_untracked(),
         ) {
             let origin = self.origin.get_untracked();
-            let annotations = self.annotation_store();
+            let annotations = self.resources.annotations();
             spawn_local(async move {
                 let empty = newvolim_protocol::NoParameters {};
                 let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaClear>(
@@ -116,14 +124,16 @@ impl Session {
         }
         self.discard_sam_mask_session();
         self.edit_sam_prompts(crate::app::SamPromptEdit::Clear);
-        self.annotation_store()
+        self.resources
+            .annotations()
             .dispatch(AnnotationCommand::ClearDraft);
     }
 
     pub(in crate::app) fn delete_sam_point(self, index: usize) {
         if index
             >= self
-                .segmentation_store()
+                .resources
+                .segmentation()
                 .prompts()
                 .get_untracked()
                 .points
@@ -136,10 +146,12 @@ impl Session {
     }
 
     pub(in crate::app) fn discard_sam_mask_session(self) {
-        let session = self.segmentation_store().mask_session().get_untracked();
-        self.segmentation_store()
+        let session = self.resources.segmentation().mask_session().get_untracked();
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::MaskSessionChanged(None));
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::MaskTilesLoaded(
                 HashMap::new(),
             ));
@@ -165,8 +177,9 @@ impl Session {
     }
 
     pub(in crate::app) fn finish_sam_polygon(self) {
-        let points = self.annotation_store().draft.get_untracked();
-        self.annotation_store()
+        let points = self.resources.annotations().draft.get_untracked();
+        self.resources
+            .annotations()
             .dispatch(AnnotationCommand::ClearDraft);
         if points.len() < 3 {
             return;
@@ -183,7 +196,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
             return;
@@ -213,7 +226,8 @@ impl Session {
         }
         if !sam_prompts_can_preview(&prompts)
             && !self
-                .segmentation_store()
+                .resources
+                .segmentation()
                 .mask_session()
                 .get_untracked()
                 .is_some_and(|session| session.tile_count > 0)
@@ -223,11 +237,12 @@ impl Session {
         }
         let revision = prompts.revision;
         let image_recipe_revision = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .work_area()
             .get_untracked()
             .map(|area| area.image_recipe.revision)
-            .unwrap_or_else(|| self.dataset_runtime().tile_generation().get_untracked());
+            .unwrap_or_else(|| self.resources.runtime().tile_generation().get_untracked());
         self.clear_ui_error();
         let plane = area.plane;
         let model_revision_id = segmentation.model_revision_id().get_untracked();
@@ -312,34 +327,34 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
-        let workspace = self.workspace_store();
+        let segmentation = self.resources.segmentation();
+        let workspace = self.resources.workspace();
         let prompts = segmentation.prompts().get_untracked();
         let request = SamPropagationRequest {
             prompts,
-            image_recipe_revision: self.dataset_runtime().tile_generation().get_untracked(),
+            image_recipe_revision: self.resources.runtime().tile_generation().get_untracked(),
             z_start: segmentation.z_start().get_untracked(),
             z_end: segmentation.z_end().get_untracked(),
             direction: segmentation.direction().get_untracked(),
             object_id: 1,
         };
         let generation = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .propagation_generation()
             .wrapping_add(1);
-        self.segmentation_store()
-            .apply(crate::app::SegmentationCommand::PropagationGenerationSet(
-                generation,
-            ));
-        self.segmentation_store()
+        self.resources.segmentation().apply(
+            crate::app::SegmentationCommand::PropagationGenerationSet(generation),
+        );
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::InferenceChanged(true));
-        self.segmentation_store().apply(
+        self.resources.segmentation().apply(
             crate::app::SegmentationCommand::PropagationPreviewSelected(None),
         );
-        self.segmentation_store()
-            .apply(crate::app::SegmentationCommand::PropagationMasksLoaded(
-                Vec::new(),
-            ));
+        self.resources.segmentation().apply(
+            crate::app::SegmentationCommand::PropagationMasksLoaded(Vec::new()),
+        );
         self.set_ui_status("Preparing SAM z propagation…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -512,30 +527,31 @@ impl Session {
     pub(in crate::app) fn correct_sam_propagation(self) {
         let (Some(identity), Some(current)) = (
             self.workspace_request_identity(),
-            self.segmentation_store().propagation().get_untracked(),
+            self.resources.segmentation().propagation().get_untracked(),
         ) else {
             return;
         };
-        let segmentation = self.segmentation_store();
-        let workspace = self.workspace_store();
+        let segmentation = self.resources.segmentation();
+        let workspace = self.resources.workspace();
         let correction = SamPropagationCorrection {
             expected_revision: current.revision,
-            prompts: self.segmentation_store().prompts().get_untracked(),
-            direction: self.segmentation_store().direction().get_untracked(),
+            prompts: self.resources.segmentation().prompts().get_untracked(),
+            direction: self.resources.segmentation().direction().get_untracked(),
         };
-        self.segmentation_store()
+        self.resources
+            .segmentation()
             .apply(crate::app::SegmentationCommand::InferenceChanged(true));
-        self.segmentation_store().apply(
+        self.resources.segmentation().apply(
             crate::app::SegmentationCommand::PropagationPreviewSelected(None),
         );
         let generation = self
-            .segmentation_store()
+            .resources
+            .segmentation()
             .propagation_generation()
             .wrapping_add(1);
-        self.segmentation_store()
-            .apply(crate::app::SegmentationCommand::PropagationGenerationSet(
-                generation,
-            ));
+        self.resources.segmentation().apply(
+            crate::app::SegmentationCommand::PropagationGenerationSet(generation),
+        );
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target =
@@ -631,7 +647,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(current)) = (
             self.dataset.get_untracked(),
             segmentation.propagation().get_untracked(),
@@ -679,7 +695,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(current)) = (
             self.dataset.get_untracked(),
             segmentation.propagation().get_untracked(),
@@ -741,7 +757,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         let (Some(dataset), Some(preview)) = (
             self.dataset.get_untracked(),
             segmentation.preview().get_untracked(),
@@ -849,11 +865,12 @@ impl Session {
     }
 
     pub(in crate::app) fn sam_image_recipe(self) -> SamWorkAreaImageRecipe {
-        let windows = self.workspace_store().slice_windows.get_untracked();
+        let windows = self.resources.workspace().slice_windows.get_untracked();
         SamWorkAreaImageRecipe {
-            revision: self.dataset_runtime().tile_generation().get_untracked(),
+            revision: self.resources.runtime().tile_generation().get_untracked(),
             channels: self
-                .workspace_store()
+                .resources
+                .workspace()
                 .layers
                 .get_untracked()
                 .into_iter()
@@ -889,7 +906,7 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let segmentation = self.segmentation_store();
+        let segmentation = self.resources.segmentation();
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
             return;

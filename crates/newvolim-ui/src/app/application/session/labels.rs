@@ -5,7 +5,7 @@ use crate::app::feature_store::FeatureCommand;
 
 impl Session {
     pub(in crate::app) fn clear_label_selection(self) {
-        for layer in self.feature_store().label_layers().get_untracked() {
+        for layer in self.resources.features().label_layers().get_untracked() {
             let id = layer.id().clone();
             self.dispatch_feature(FeatureCommand::ClearLabelSelection { layer: id.clone() });
             self.dispatch_feature(FeatureCommand::SetIsolate {
@@ -17,7 +17,8 @@ impl Session {
                 value: None,
             });
         }
-        self.measurement_store()
+        self.resources
+            .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::SelectionCleared,
             ));
