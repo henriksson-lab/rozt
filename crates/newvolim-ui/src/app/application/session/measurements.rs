@@ -6,15 +6,13 @@ use crate::app::features::measurements::gating_state::gateable_columns;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
 use crate::app::features::measurements::object_ui_state::typed_object_record;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
-use crate::app::services::http_client::{download_bytes, get_route, post_route_bytes};
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::ViewMode;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::{
-    ExportPopulation, ExportRequest, GateDefinition, GateReviewOperation, LabelInspection,
+    ExportPopulation, GateDefinition, GateReviewOperation, LabelInspection,
     OrthogonalPlane as Plane, ReviewOperation, SegmentMapStatus,
 };
 
@@ -322,46 +320,7 @@ impl Session {
     }
 
     pub(in crate::app) fn export_objects(self, name: String, population: ExportPopulation) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let gate = (matches!(population, ExportPopulation::Gated))
-            .then(|| self.resources.measurements().gate_editor().get_untracked())
-            .flatten()
-            .filter(|editor| editor.object_name == name)
-            .map(|editor| editor.gate);
-        if matches!(population, ExportPopulation::Gated) && gate.is_none() {
-            self.fail("Open a gate for this segmentation before exporting gated objects.");
-            return;
-        }
-        let empty = newvolim_protocol::NoParameters {};
-        let target =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::ObjectExport>(
-                &identity.origin,
-                &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                    dataset: identity.route_name.clone(),
-                    objects: name.clone(),
-                },
-                &empty,
-            );
-        spawn_local(async move {
-            let result = match target {
-                Ok(target) => post_route_bytes(&target, &ExportRequest { population, gate }).await,
-                Err(error) => Err(error.into()),
-            };
-            match result {
-                Ok(bytes) if self.workspace_requests.accepts(&identity) => {
-                    if let Err(message) = download_bytes(&bytes, &format!("{name}-objects.csv")) {
-                        self.fail(message.to_string());
-                    }
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.object_interactions.export(name, population);
     }
 
     pub(in crate::app) fn centre_object(self, centroid: [f64; 3]) {
@@ -384,51 +343,15 @@ impl Session {
     }
 
     pub(in crate::app) fn inspect_object_id(self, name: String, id: u64) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let layer_id = LayerId::new(name.clone());
-        let content_revision = self
-            .resources
-            .measurements()
-            .object_content_revision()
-            .get_untracked();
-        let target = match crate::api::annotations::object_item_target(
-            &identity.origin,
-            &identity.route_name,
-            &name,
-            id,
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            match get_route(&target).await {
-                Ok(item)
-                    if self.workspace_requests.accepts(&identity)
-                        && self
-                            .resources
-                            .measurements()
-                            .object_content_revision()
-                            .get_untracked()
-                            == content_revision
-                        && self
-                            .resources
-                            .measurements()
-                            .object_layers()
-                            .get_untracked()
-                            .iter()
-                            .any(|layer| layer.id() == &layer_id) =>
-                {
-                    self.store_selected_object(&name, item)
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("object inspection: {message}"))
-                }
-                Err(_) => {}
-            }
-        });
+        self.object_interactions.inspect(
+            name,
+            super::object_interaction_controller::ObjectLookupRequest::Id(id),
+            Callback::new(
+                move |completion: super::object_interaction_controller::ObjectLookupCompletion| {
+                    self.store_selected_object(&completion.name, completion.item)
+                },
+            ),
+        );
     }
 
     /// Keep object selection in one place so every selection route updates the slice highlight
@@ -597,11 +520,6 @@ impl Session {
         world_per_screen: f64,
         additive: bool,
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let origin = identity.origin.clone();
         self.label_inspection.inspect(
             xyz,
             plane,
@@ -632,48 +550,14 @@ impl Session {
             }
         }
         if let Some((_, name, row)) = nearest {
-            let target =
-                match crate::api::annotations::object_row_target(&origin, &dataset, &name, row) {
-                    Ok(target) => target,
-                    Err(message) => return self.fail(message.to_string()),
-                };
-            let Some(identity) = self.workspace_requests.identity() else {
-                return;
-            };
-            let layer_id = LayerId::new(name.clone());
-            let content_revision = self
-                .resources
-                .measurements()
-                .object_content_revision()
-                .get_untracked();
-            spawn_local(async move {
-                match get_route(&target).await {
-                    Ok(value)
-                        if self.workspace_requests.accepts(&identity)
-                            && self
-                                .resources
-                                .measurements()
-                                .object_content_revision()
-                                .get_untracked()
-                                == content_revision
-                            && self
-                                .resources
-                                .measurements()
-                                .object_layers()
-                                .get_untracked()
-                                .iter()
-                                .any(|layer| layer.id() == &layer_id) =>
-                    {
-                        self.select_track_from_object(&name, &value);
-                        self.store_selected_object(&name, value);
-                    }
-                    Ok(_) => {}
-                    Err(message) if self.workspace_requests.accepts(&identity) => {
-                        self.fail(format!("object inspection: {message}"))
-                    }
-                    Err(_) => {}
-                }
-            })
+            self.object_interactions.inspect(
+                name,
+                super::object_interaction_controller::ObjectLookupRequest::Row(row),
+                Callback::new(move |completion: super::object_interaction_controller::ObjectLookupCompletion| {
+                    self.select_track_from_object(&completion.name, &completion.item);
+                    self.store_selected_object(&completion.name, completion.item);
+                }),
+            );
         }
     }
 

@@ -1,6 +1,5 @@
 //! Dataset/session lifecycle service operations.
 use super::Session;
-use crate::api::{DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability};
 use crate::app::core::catalog_persistence::{
     save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
 };
@@ -20,7 +19,10 @@ use crate::workspace_presentation::{PaneId, ViewMode};
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
+    DatasetImageDescriptor, DatasetList, LoginRequest, OrthogonalPlane as Plane,
+    SegmentationPromptCapability,
+};
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 
@@ -251,6 +253,12 @@ impl Session {
             gates,
             shell,
         );
+        let object_interactions =
+            super::object_interaction_controller::ObjectInteractionController::new(
+                resources,
+                workspace_requests,
+                shell,
+            );
         let object_queries = super::object_query_controller::ObjectQueryController::new(
             resources,
             workspace_requests,
@@ -309,6 +317,7 @@ impl Session {
             gates,
             feature_manifest,
             reviews,
+            object_interactions,
             object_queries,
             label_inspection,
             segmentation_trash,
