@@ -1,6 +1,6 @@
 //! Calibrated mapping between a reference viewer grid and one source pyramid level.
 
-use newvolim_protocol::{LayerTransformValue, OrthogonalPlane};
+use newvolim_protocol::{LayerTransformValue, OrthogonalPlane, ProfileChannel};
 use newvolim_scene::LayerTransform;
 
 pub trait VoxelToWorld: Copy {
@@ -225,5 +225,189 @@ mod tests {
         assert!(mapping
             .source_plane_bounds(OrthogonalPlane::Xy, [0.0, 0.0, 10.0, 10.0], 2.0)
             .is_err());
+    }
+}
+
+pub fn adaptive_plane_tile_edge(source_to_physical_scale: [f64; 2]) -> u32 {
+    let scale = source_to_physical_scale
+        .into_iter()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .fold(1.0_f64, f64::max);
+    ((512.0 / scale).ceil().clamp(64.0, 512.0) as u32)
+        .next_power_of_two()
+        .min(512)
+}
+
+/// Scale every profile channel independently so its largest finite intensity is one.
+pub fn normalize_profile_channels(channels: &mut [ProfileChannel]) {
+    for channel in channels {
+        let maximum = channel
+            .values
+            .iter()
+            .copied()
+            .filter(|value| value.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if maximum.is_finite() && maximum > 0.0 {
+            for value in &mut channel.values {
+                *value /= maximum;
+            }
+        }
+    }
+}
+
+pub fn xy_tile_level(
+    shape0: [u32; 3],
+    levels: &[[u32; 3]],
+    physical_size: [u32; 2],
+    zoom: f64,
+) -> usize {
+    plane_tile_level(
+        OrthogonalPlane::Xy,
+        shape0,
+        levels,
+        physical_size,
+        zoom,
+        [1.0; 3],
+    )
+}
+
+pub fn plane_tile_level(
+    plane: OrthogonalPlane,
+    shape0: [u32; 3],
+    levels: &[[u32; 3]],
+    physical_size: [u32; 2],
+    zoom: f64,
+    spacing_xyz: [f64; 3],
+) -> usize {
+    let (h_axis, v_axis, _) = plane.axes();
+    let projected_extent = [
+        shape0[h_axis].max(1) as f64 * spacing_xyz[h_axis].max(f64::EPSILON),
+        shape0[v_axis].max(1) as f64 * spacing_xyz[v_axis].max(f64::EPSILON),
+    ];
+    let physical_fit = (physical_size[0] as f64 / projected_extent[0])
+        .min(physical_size[1] as f64 / projected_extent[1]);
+    let required = [
+        projected_extent[0] * physical_fit * zoom,
+        projected_extent[1] * physical_fit * zoom,
+    ];
+    levels
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| {
+            shape[h_axis] as f64 >= required[0] && shape[v_axis] as f64 >= required[1]
+        })
+        .map(|(index, _)| index)
+        .last()
+        .unwrap_or(0)
+}
+
+pub fn depth_scale_from_slider(position: f32) -> f32 {
+    10_f32.powf(position.clamp(0.05_f32.log10(), 2.0))
+}
+
+pub fn slider_from_depth_scale(scale: f32) -> f32 {
+    scale.max(1e-6).log10().clamp(0.05_f32.log10(), 2.0)
+}
+
+/// A readable 1/2/5 scale-bar length near 100 screen pixels.
+pub fn scale_bar_spec(
+    pixels_per_voxel: f64,
+    physical_per_voxel: f64,
+    unit: Option<&str>,
+) -> Option<(f64, String)> {
+    if !pixels_per_voxel.is_finite()
+        || pixels_per_voxel <= 0.0
+        || !physical_per_voxel.is_finite()
+        || physical_per_voxel <= 0.0
+    {
+        return None;
+    }
+    let target = 100.0 / pixels_per_voxel * physical_per_voxel;
+    let power = 10_f64.powf(target.log10().floor());
+    let normalized = target / power;
+    let step = if normalized >= 5.0 {
+        5.0
+    } else if normalized >= 2.0 {
+        2.0
+    } else {
+        1.0
+    };
+    let distance = step * power;
+    let width = distance / physical_per_voxel * pixels_per_voxel;
+    let normalized_unit = unit.unwrap_or("px").to_ascii_lowercase();
+    let unit = match normalized_unit.as_str() {
+        "micrometer" | "micrometre" | "um" | "µm" => "µm".to_owned(),
+        "millimeter" | "millimetre" | "mm" => "mm".to_owned(),
+        "nanometer" | "nanometre" | "nm" => "nm".to_owned(),
+        other => other.to_owned(),
+    };
+    let value = if distance >= 100.0 {
+        format!("{distance:.0}")
+    } else if distance >= 10.0 {
+        format!("{distance:.1}")
+    } else {
+        format!("{distance:.2}")
+    };
+    Some((width, format!("{value} {unit}")))
+}
+
+/// The 2D panes keep a continuous voxel-space focus; the 3D camera expects the same point as
+/// a fraction of the reference layer's physical extent.
+pub fn normalized_focus_xyz(focus: [f64; 3], shape: [u32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| (focus[axis] / f64::from(shape[axis].max(1))).clamp(0.0, 1.0) as f32)
+}
+
+/// Compose a pointer drag in the current camera's screen plane. XYZW unit quaternions keep
+/// eye and up together, including through a vertical half-turn where a yaw/pitch camera locks.
+pub fn drag_orientation(orientation: [f32; 4], dx: i32, dy: i32) -> [f32; 4] {
+    let length = (dx as f32).hypot(dy as f32);
+    if length == 0.0 {
+        return orientation;
+    }
+    let half = length * 0.005;
+    let sine = half.sin() / length;
+    let delta = [-dy as f32 * sine, -dx as f32 * sine, 0.0, half.cos()];
+    let [ax, ay, az, aw] = orientation;
+    let [bx, by, bz, bw] = delta;
+    let next = [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ];
+    let reciprocal = 1.0
+        / next
+            .iter()
+            .map(|component| component * component)
+            .sum::<f32>()
+            .sqrt();
+    next.map(|component| component * reciprocal)
+}
+
+/// Roll the camera by `delta_radians` around its own optical axis. Post-multiplication applies
+/// the Z rotation in camera-local coordinates, matching the local screen axes used by pointer
+/// orbiting.
+pub fn roll_orientation(orientation: [f32; 4], delta_radians: f32) -> [f32; 4] {
+    if !delta_radians.is_finite() || delta_radians == 0.0 {
+        return orientation;
+    }
+    let half = delta_radians * 0.5;
+    let [ax, ay, az, aw] = orientation;
+    let (sine, cosine) = half.sin_cos();
+    let next = [
+        ax * cosine + ay * sine,
+        -ax * sine + ay * cosine,
+        aw * sine + az * cosine,
+        aw * cosine - az * sine,
+    ];
+    let norm = next
+        .iter()
+        .map(|component| component * component)
+        .sum::<f32>()
+        .sqrt();
+    if norm > f32::EPSILON {
+        next.map(|component| component / norm)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
     }
 }

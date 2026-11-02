@@ -176,3 +176,33 @@ mod tests {
         assert!(colors.iter().all(|color| !channels.contains(color)));
     }
 }
+
+/// `#rrggbb` for a colour input.
+pub fn color_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+pub fn parse_color_hex(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let channel = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
+/// The colour the server gives label id `id` when the label has no colour table — and, for a
+/// categorical column, the colour of that value — so a marker coloured by `track_id` and a
+/// `labels/<layer>-tracks` pixel of the same track agree exactly. Must stay identical to
+/// `hashed_color` in `newvolim-server`'s feature store.
+pub fn hashed_color(id: u64) -> [u8; 3] {
+    let mut x = id.wrapping_mul(0x9E3779B97F4A7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+    x ^= x >> 27;
+    [
+        (80 + (x & 127)) as u8,
+        (80 + ((x >> 8) & 127)) as u8,
+        (80 + ((x >> 16) & 127)) as u8,
+    ]
+}

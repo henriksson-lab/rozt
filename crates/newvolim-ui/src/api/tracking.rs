@@ -4,7 +4,7 @@ use super::{route_path, route_target, RouteTarget};
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{
     GateDefinition, TrackingBandQuery, TrackingLineageQuery, TrackingOverviewQuery,
-    TrackingSeriesQuery, TrackingTrailsQuery,
+    TrackingSeriesQuery, TrackingTrailsQuery, TrailEvent, TrailSegment,
 };
 
 pub fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
@@ -363,4 +363,38 @@ pub(crate) fn tracking_band_target(
             lines: 60,
         },
     )
+}
+
+/// Link kind names, as the tracker encodes them.
+pub fn link_kind_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "continue",
+        1 => "divide",
+        2 => "merge",
+        3 => "gap",
+        _ => "link",
+    }
+}
+
+/// Track start/end reason names, as the tracker encodes them.
+pub fn track_reason_name(reason: u8, start: bool) -> &'static str {
+    match (reason, start) {
+        (0, true) => "first frame",
+        (0, false) => "last frame",
+        (1, true) => "appeared",
+        (1, false) => "disappeared",
+        (2, _) => "frame gap",
+        (3, true) => "division",
+        (3, false) => "divides",
+        (4, true) => "merge",
+        (4, false) => "merges",
+        _ => "?",
+    }
+}
+
+/// The trails one slice pane draws.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaneTrails {
+    pub segments: Vec<TrailSegment>,
+    pub events: Vec<TrailEvent>,
 }

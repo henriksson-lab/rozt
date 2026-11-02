@@ -1,7 +1,8 @@
 //! Pure measurement-gate transitions. Browser request cancellation is an adapter concern.
 
 use newvolim_protocol::{
-    GateClause, GateDefinition, GatePlotKind, GatePlotResponse, PolygonGate, RangeGate,
+    GateClause, GateDefinition, GatePlotKind, GatePlotResponse, ObjectSummary, PolygonGate,
+    RangeGate,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,4 +238,17 @@ mod tests {
         assert_eq!(state.request_generation, 2);
         assert_eq!(state.error, None);
     }
+}
+
+/// The numeric column that holds each object's voxel count, if the table has a conventional one
+/// (`size`, `voxels`, `voxel_count`, `num_voxels`, `pixel_count`): 3D markers are sized by it.
+pub fn default_size_column(summary: &ObjectSummary) -> Option<usize> {
+    ["size", "voxels", "voxel_count", "num_voxels", "pixel_count"]
+        .iter()
+        .find_map(|wanted| {
+            summary
+                .columns
+                .iter()
+                .position(|column| column.numeric && column.name.eq_ignore_ascii_case(wanted))
+        })
 }
