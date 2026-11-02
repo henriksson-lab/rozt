@@ -123,7 +123,7 @@ feature_report="$(run_report \
 job_report="$(run_report \
     server-job-store \
     newvolim-server \
-    crates/newvolim-server/src/jobs/store/store.rs)"
+    crates/newvolim-server/src/jobs/store/owner.rs)"
 
 validate_scope \
     "$ui_report" newvolim-ui crates/newvolim-ui/src/app/application/session wasm32-unknown-unknown
@@ -132,7 +132,7 @@ validate_scope \
 validate_scope \
     "$feature_report" newvolim-server crates/newvolim-server/src/features/store.rs
 validate_scope \
-    "$job_report" newvolim-server crates/newvolim-server/src/jobs/store/store.rs
+    "$job_report" newvolim-server crates/newvolim-server/src/jobs/store/owner.rs
 
 status=0
 check_type \
@@ -155,8 +155,13 @@ check_type \
       .file == "crates/newvolim-portable/src/render/payload.rs")' || status=1
 check_type \
     "$job_report" JobStore \
-    crates/newvolim-server/src/jobs/store/store.rs \
-    '(.file == "crates/newvolim-server/src/jobs/store/store.rs")' || status=1
+    crates/newvolim-server/src/jobs/store/owner.rs \
+    '(.kind == "inherent" and
+      .file == "crates/newvolim-server/src/jobs/store/owner.rs") or
+     (.kind == "trait" and
+      (.file == "crates/newvolim-server/src/jobs/coordinator_store_port.rs" or
+       (.file | test("crates/newvolim-server/src/jobs/(admission|cleanup|execution|publication|recovery)/store_port[.]rs$"))))' \
+    || status=1
 check_type \
     "$feature_report" FeatureStore \
     crates/newvolim-server/src/features/store.rs \

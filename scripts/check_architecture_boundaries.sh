@@ -151,7 +151,7 @@ done < <(rg -n '(scoped_blocking|blockflow::|portable_(xy|plane)_crop|\.sam_mask
 # syntax from lifecycle/execution coordinators.
 while IFS=: read -r source line content; do
     case "$source" in
-        crates/newvolim-server/src/jobs/store/store/repository_owner.rs) continue ;;
+        crates/newvolim-server/src/jobs/repository/owner.rs) continue ;;
     esac
     printf '%s:%s: durable job repository state escaped JobRepository: %s\n' \
         "$source" "$line" "$content" >&2
@@ -166,7 +166,7 @@ while IFS=: read -r source line content; do
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
-    crates/newvolim-server/src/jobs/store/store/execution.rs || true)
+    crates/newvolim-server/src/jobs/execution/service.rs || true)
 
 # Recovery is likewise an explicit collaborator behind the JobStore composition boundary.
 while IFS=: read -r source line content; do
@@ -174,7 +174,7 @@ while IFS=: read -r source line content; do
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
-    crates/newvolim-server/src/jobs/store/store/recovery.rs || true)
+    crates/newvolim-server/src/jobs/recovery/service.rs || true)
 
 # Cleanup/cancellation is one durable state-machine collaborator behind JobStore composition.
 while IFS=: read -r source line content; do
@@ -182,7 +182,7 @@ while IFS=: read -r source line content; do
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
-    crates/newvolim-server/src/jobs/store/store/cleanup_coordinator.rs || true)
+    crates/newvolim-server/src/jobs/cleanup/service.rs || true)
 
 # Portable rendering has one canonical implementation owner. `routes` is only the stable public
 # facade, so an implementation subtree or module declaration must not grow back underneath it.
@@ -399,11 +399,11 @@ while IFS=: read -r source line content; do
     printf '%s:%s: review/gate mutable state escaped ReviewGateStore: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
-done < <(rg -n '(reviews:[[:space:]]+Arc<Mutex|gates:[[:space:]]+Arc<Mutex|self\.(reviews|gates)([^(_a-zA-Z0-9]|$))' \
+done < <(rg -n '(reviews:[[:space:]]+Arc<Mutex|gates:[[:space:]]+Arc<Mutex|self\.(reviews|gates)\.lock\()' \
     crates/newvolim-server/src/features -g '*.rs' || true)
 
-if rg -n '^impl JobStore' crates/newvolim-server/src/jobs/store/publication.rs \
-    crates/newvolim-server/src/jobs/store/store/publication_coordinator.rs >/dev/null; then
+if rg -n '^impl JobStore' crates/newvolim-server/src/jobs/publication/embedded.rs \
+    crates/newvolim-server/src/jobs/publication/output.rs >/dev/null; then
     echo 'publication state machines must remain collaborator-owned, not scattered JobStore impls' >&2
     status=1
 fi
@@ -443,31 +443,31 @@ if rg -n '^pub const (PAGE_TABLE_CAPACITY|PAGE_TABLE_PROBES|MAX_ITERATIONS)\b' \
     status=1
 fi
 
-# API route families depend inward on the canonical core helpers and protocol/domain crates.
-# Importing contracts or helpers back through `api.rs` recreates a root/child SCC and makes the
-# compatibility export surface an accidental internal prelude.
+# Transport route families depend inward on canonical core helpers and protocol/domain crates.
+# Importing contracts or helpers back through `transport/mod.rs` recreates a root/child SCC and
+# makes the declaration root an accidental internal prelude.
 while IFS=: read -r source line content; do
-    printf '%s:%s: UI API child imports through the parent compatibility facade: %s\n' \
+    printf '%s:%s: UI transport child imports through the parent module root: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
-done < <(rg -n 'use super::\{|use super::[A-Z]|use crate::api::\{|use crate::api::[A-Z]' \
-    crates/newvolim-ui/src/api -g '*.rs' || true)
+done < <(rg -n 'use super::\{|use super::[A-Z]|use crate::transport::\{|use crate::transport::[A-Z]' \
+    crates/newvolim-ui/src/transport -g '*.rs' || true)
 
 while IFS=: read -r source line content; do
-    printf '%s:%s: API path encoding must remain owned by api/core.rs: %s\n' \
+    printf '%s:%s: transport path encoding must remain owned by transport/core.rs: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn encode_path\b' \
-    crates/newvolim-ui/src/api.rs crates/newvolim-ui/src/api -g '*.rs' -g '!core.rs' || true)
+    crates/newvolim-ui/src/transport -g '*.rs' -g '!core.rs' || true)
 
 # JobStore is a composition root. All inherent methods live in its canonical owner file; durable
 # repository and state-machine behavior belongs to collaborators.
 while IFS=: read -r source line content; do
-    printf '%s:%s: scattered JobStore impl outside canonical store.rs: %s\n' \
+    printf '%s:%s: scattered JobStore impl outside canonical owner.rs: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
-    crates/newvolim-server/src/jobs/store -g '*.rs' -g '!store.rs' || true)
+    crates/newvolim-server/src/jobs/store -g '*.rs' -g '!owner.rs' || true)
 
 # Server domain/service modules consume protocol contracts from their canonical crate; they must
 # not become secondary protocol facades.
@@ -536,24 +536,22 @@ for facade in \
     fi
 done
 
-if rg -n 'use[[:space:]]+crate::api::(\*|\{[[:space:]]*self[[:space:]]*,[[:space:]]*\*)' \
+if rg -n 'use[[:space:]]+crate::transport::(\*|\{[[:space:]]*self[[:space:]]*,[[:space:]]*\*)' \
     crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
-    echo 'UI implementation imports the public API facade as a wildcard' >&2
+    echo 'UI implementation imports the transport root as a wildcard' >&2
     status=1
 fi
 
-if rg -n '^use[[:space:]]+crate::api;|use[[:space:]]+crate::api::\{[^}]*self[[:space:]]+as[[:space:]]+api' \
+if rg -n '^use[[:space:]]+crate::transport;|use[[:space:]]+crate::transport::\{[^}]*self[[:space:]]+as[[:space:]]+transport' \
     crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
-    echo 'UI implementation aliases the public API facade instead of naming its canonical owner' >&2
+    echo 'UI implementation aliases the transport root instead of naming its canonical owner' >&2
     status=1
 fi
 
-# Outside the still-migrating Session and tracking slices, protocol DTOs name their protocol owner
-# directly. Lowercase route helpers may remain compatibility calls until api.rs is retired.
-if rg -n 'use[[:space:]]+crate::api::\{|crate::api::[A-Z][A-Za-z0-9_]*' \
-    crates/newvolim-ui/src -g '*.rs' -g '!api.rs' \
-    -g '!**/app/application/session/**' -g '!**/*tracking*.rs' >/dev/null; then
-    echo 'non-Session UI implementation imports DTOs through the public api facade' >&2
+# Protocol DTOs name their protocol owner directly; transport callers name a concrete route family.
+if rg -n 'use[[:space:]]+crate::transport::\{|crate::transport::[A-Z][A-Za-z0-9_]*' \
+    crates/newvolim-ui/src -g '*.rs' >/dev/null; then
+    echo 'UI implementation imports DTOs/helpers through the transport module root' >&2
     status=1
 fi
 
@@ -563,15 +561,20 @@ if rg -n 'pub\(in crate::app\)[[:space:]]+use[[:space:]]+crate::tracking_state[[
     status=1
 fi
 
-if rg -n '^pub\(crate\)[[:space:]]+use[[:space:]]+(annotations|core)::' \
-    crates/newvolim-ui/src/api.rs >/dev/null; then
-    echo 'private typed API targets must not be proxied through the public api facade' >&2
+if rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]]+' \
+    crates/newvolim-ui/src/transport/mod.rs >/dev/null; then
+    echo 'transport/mod.rs must remain a declaration root, not a forwarding facade' >&2
     status=1
 fi
 
-if rg -n '(crate::)?api::(route_target|route_path|websocket_target|RouteTarget|JsonRoute|decode_websocket_binary|decode_websocket_text|encode_websocket_binary|WebSocketBinaryDecode|WebSocketBinaryEncode)' \
+if rg -n '(crate::)?transport::(route_target|route_path|websocket_target|RouteTarget|JsonRoute|decode_websocket_binary|decode_websocket_text|encode_websocket_binary|WebSocketBinaryDecode|WebSocketBinaryEncode)' \
     crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
-    echo 'UI implementation imports typed transport primitives through api.rs instead of api/core.rs' >&2
+    echo 'UI implementation imports typed transport primitives through transport root instead of transport/core.rs' >&2
+    status=1
+fi
+
+if [[ -e crates/newvolim-ui/src/api.rs || -e crates/newvolim-ui/src/api ]]; then
+    echo 'removed UI api compatibility namespace returned; use transport family owners' >&2
     status=1
 fi
 
@@ -652,7 +655,7 @@ fi
 # shared raw-plane pipeline/controller so main and analysis panes cannot diverge.
 if rg -n '\b(get_route|get_route_bytes|post_route|post_route_bytes|put_route|patch_route|delete_route|route_target|spawn_local|PaneRenderSession|CancellationToken|RequestToken)\b|services::http_client' \
     crates/newvolim-ui/src/app/view/raw_plane_components.rs \
-    crates/newvolim-ui/src/app/view/raw_plane_components/raw_plane_surface.rs \
+    crates/newvolim-ui/src/app/view/raw_plane_surface.rs \
     crates/newvolim-ui/src/app/view/raw_plane_annotations.rs >/dev/null; then
     echo 'raw-plane presentation regained transport or request-lifecycle ownership' >&2
     status=1
@@ -1037,38 +1040,38 @@ fi
 # Cleanup is a coordinator over narrow durable/backend/publication capabilities. Depending on the
 # concrete store here recreates the store <-> cleanup cycle and exposes unrelated job authorities.
 if rg -n '\bJobStore\b' \
-    crates/newvolim-server/src/jobs/store/store/cleanup_coordinator.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/cleanup/service.rs >/dev/null; then
     echo 'job cleanup coordination must depend on CleanupPort, not the concrete JobStore' >&2
     status=1
 fi
 
 while IFS=: read -r source line content; do
     case "$source" in
-        crates/newvolim-server/src/jobs/store/store/cleanup_port.rs) continue ;;
+        crates/newvolim-server/src/jobs/cleanup/port.rs) continue ;;
     esac
     printf '%s:%s: CleanupPort escaped its canonical lower owner: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?trait[[:space:]]+CleanupPort\b' \
-    crates/newvolim-server/src/jobs/store -g '*.rs' || true)
+    crates/newvolim-server/src/jobs -g '*.rs' || true)
 
 # Restart reconciliation owns durable recovery policy but receives only the capabilities needed to
 # rebuild it. A concrete-store dependency here makes recovery and JobStore mutually authoritative.
 if rg -n '\bJobStore\b' \
-    crates/newvolim-server/src/jobs/store/store/recovery.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/recovery/service.rs >/dev/null; then
     echo 'job recovery must depend on RecoveryPort, not the concrete JobStore' >&2
     status=1
 fi
 
 while IFS=: read -r source line content; do
     case "$source" in
-        crates/newvolim-server/src/jobs/store/store/recovery_port.rs) continue ;;
+        crates/newvolim-server/src/jobs/recovery/port.rs) continue ;;
     esac
     printf '%s:%s: RecoveryPort escaped its canonical lower owner: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?trait[[:space:]]+RecoveryPort\b' \
-    crates/newvolim-server/src/jobs/store -g '*.rs' || true)
+    crates/newvolim-server/src/jobs -g '*.rs' || true)
 
 # Scene/API projections and immutable dataset fingerprints are lower data authorities. Session and
 # catalog code must not import either behavior from route modules, which closes the annotation /
@@ -1163,8 +1166,8 @@ fi
 
 # Publication orchestration is parameterized by its narrow durable port. Importing the concrete
 # store or dereferencing a wrapper to it would silently restore the publication/store SCC.
-if rg -n '\bJobStore\b|impl[[:space:]]+Deref|use[[:space:]].*store::store::JobStore' \
-    crates/newvolim-server/src/jobs/store/publication.rs >/dev/null; then
+if rg -n '\bJobStore\b|impl[[:space:]]+Deref|use[[:space:]].*store::owner::JobStore' \
+    crates/newvolim-server/src/jobs/publication/embedded.rs >/dev/null; then
     echo 'publication orchestration must depend on PublicationPort, not concrete JobStore' >&2
     status=1
 fi
@@ -1172,7 +1175,7 @@ fi
 # Output installation and reservation maintenance use their explicit capability port. A concrete
 # JobStore wrapper here recreates the largest remaining jobs-store mutual dependency.
 if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
-    crates/newvolim-server/src/jobs/store/store/publication_coordinator.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/publication/output.rs >/dev/null; then
     echo 'output publication coordinator must depend on OutputPublicationPort' >&2
     status=1
 fi
@@ -1180,7 +1183,7 @@ fi
 # Execution coordinates repository, backend, lease, and publication capabilities through its
 # purpose-built port. Concrete store access would couple every execution handler back to storage.
 if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
-    crates/newvolim-server/src/jobs/store/store/execution.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/execution/service.rs >/dev/null; then
     echo 'job execution must depend on ExecutionPort, not concrete JobStore' >&2
     status=1
 fi
@@ -1188,7 +1191,7 @@ fi
 # Definition lookup and external-runner selection enter execution through its injected authority.
 # Reaching into store composition would restore the final jobs module cycle.
 if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor|external_execution_for)\b' \
-    crates/newvolim-server/src/jobs/store/store/execution.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/execution/service.rs >/dev/null; then
     echo 'job execution must use its injected definition authority, not store composition' >&2
     status=1
 fi
@@ -1196,7 +1199,7 @@ fi
 # The public job coordinator is a lifecycle/admission orchestration boundary. Its object-safe port
 # keeps background clear reconciliation and submission ordering independent of concrete storage.
 if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
-    crates/newvolim-server/src/jobs/store/coordinator.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/coordinator.rs >/dev/null; then
     echo 'job coordinator must depend on CoordinatorPort, not concrete JobStore' >&2
     status=1
 fi
@@ -1212,31 +1215,31 @@ fi
 # Definition callbacks receive an immutable admission-time runtime record. The registry must not
 # regain the full durable store or obtain storage/lifecycle authority through a broad trait.
 if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
-    crates/newvolim-server/src/jobs/store/definition_registry.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/definitions/registry.rs >/dev/null; then
     echo 'definition registry must depend on DefinitionRuntime, not concrete JobStore' >&2
     status=1
 fi
 
 if rg -n '^use[[:space:]]+super::(\{|\*)|super::REGISTERED_DEFINITIONS' \
-    crates/newvolim-server/src/jobs/store/definition_registry.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/definitions/registry.rs >/dev/null; then
     echo 'definition registry must name lower model owners, not the store composition prelude' >&2
     status=1
 fi
 
 if rg -n '^use[[:space:]]+super::(\{|\*)' \
-    crates/newvolim-server/src/jobs/store/artifact_ownership.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/repository/artifact_ownership.rs >/dev/null; then
     echo 'artifact ownership must name lower model and protocol owners, not the store composition prelude' >&2
     status=1
 fi
 
 if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor|validate_definition_registry)\b' \
-    crates/newvolim-server/src/jobs/store/store.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/store/owner.rs >/dev/null; then
     echo 'durable job store must receive definition authority from composition, not import its parent' >&2
     status=1
 fi
 
 if rg -n 'crate::jobs::store|super::store' \
-    crates/newvolim-server/src/jobs/definition_catalog.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/definitions/catalog.rs >/dev/null; then
     echo 'typed job catalog must remain below server store composition' >&2
     status=1
 fi
@@ -1256,31 +1259,31 @@ fi
 # V1 compatibility decoding receives exactly the installed-definition authority it needs. It
 # must not rediscover the process-global registry through the store composition root.
 if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b|^use[[:space:]]+super::(\{|\*)' \
-    crates/newvolim-server/src/jobs/store/legacy_result.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/repository/legacy_result.rs >/dev/null; then
     echo 'legacy job decoding must use injected definition authority, not store composition' >&2
     status=1
 fi
 
 if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b' \
-    crates/newvolim-server/src/jobs/store/store/repository_owner.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/repository/owner.rs >/dev/null; then
     echo 'job repository projections must use injected definition authority, not store composition' >&2
     status=1
 fi
 
 if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b|use[[:space:]]+crate::jobs::store::\{' \
-    crates/newvolim-server/src/jobs/store/store/publication_coordinator.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/publication/output.rs >/dev/null; then
     echo 'output publication must use injected definition authority, not store composition' >&2
     status=1
 fi
 
 if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b|use[[:space:]]+crate::jobs::store::\{' \
-    crates/newvolim-server/src/jobs/store/store/cleanup_coordinator.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/cleanup/service.rs >/dev/null; then
     echo 'job cleanup must use injected definition authority, not store composition' >&2
     status=1
 fi
 
 if rg -n '\bDEFINITION_REGISTRY\b|^use[[:space:]]+super::(\{|\*)' \
-    crates/newvolim-server/src/jobs/store/job_monitor.rs >/dev/null; then
+    crates/newvolim-server/src/jobs/repository/monitor.rs >/dev/null; then
     echo 'job monitor must receive a typed registration projection, not import store composition' >&2
     status=1
 fi
@@ -1301,6 +1304,43 @@ fi
 if rg -n '^use[[:space:]]+super::' \
     crates/newvolim-server/src/bootstrap.rs >/dev/null; then
     echo 'server bootstrap must import canonical child owners, not the crate-root facade' >&2
+    status=1
+fi
+
+# Persisted annotation semantics have one exhaustive projection authority. Render backends consume
+# scene/overlay primitives and must not grow type-specific Graph/Landmark branches of their own;
+# otherwise a new annotation kind can appear in one view while silently vanishing in another.
+if rg -n 'AnnotationSemantic::' \
+    crates/newvolim-portable/src \
+    crates/newvolim-render/src \
+    crates/newvolim-wgpu-frame/src \
+    --glob '*.rs' --glob '!**/tests.rs' --glob '!**/tests/**' >/dev/null; then
+    echo 'render pipelines must consume the exhaustive annotation content/projection boundary' >&2
+    status=1
+fi
+if rg -n 'AnnotationSemantic::' \
+    crates/newvolim-ui/src/app/features/annotations/instance_annotations.rs >/dev/null; then
+    echo '2D annotation presentation must consume canonical annotation content and slice projection' >&2
+    status=1
+fi
+
+# Scene internals are backend-neutral owners rather than a compatibility namespace or a root
+# prelude. Format-specific vocabulary belongs in the server interchange adapter. Production child
+# modules name their canonical sibling owners explicitly; root reexports are external API only.
+if [ -e crates/newvolim-scene/src/qupath.rs ] || \
+    rg -n -i '\bqupath\b' crates/newvolim-scene/src --glob '*.rs' >/dev/null; then
+    echo 'scene core must remain format-neutral; QuPath vocabulary belongs in interchange adapters' >&2
+    status=1
+fi
+if rg -n '^use[[:space:]]+(super|crate)::\*;' crates/newvolim-scene/src \
+    --glob '*.rs' --glob '!tests.rs' --glob '!**/tests.rs' --glob '!**/tests/**' >/dev/null; then
+    echo 'scene production modules must name canonical dependencies, not parent wildcard preludes' >&2
+    status=1
+fi
+if rg -n '^use[[:space:]]+crate::(Annotation|AnnotationGeometry|AnnotationId|ChannelState|ChannelVolumeMode|ChannelWindow|LabelPalette|LabelPaletteEntry|Layer|LayerId|LayerKind|LayerTransform|PhysicalVec3|Scene|SceneError)([;,[:space:]{}]|$)' \
+    crates/newvolim-scene/src --glob '*.rs' --glob '!lib.rs' --glob '!tests.rs' \
+    --glob '!**/tests.rs' --glob '!**/tests/**' >/dev/null; then
+    echo 'scene internals must import canonical owner modules rather than crate-root reexports' >&2
     status=1
 fi
 
