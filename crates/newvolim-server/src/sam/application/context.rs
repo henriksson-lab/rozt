@@ -2,9 +2,9 @@
 
 use super::SamError;
 use crate::{
-    app_state::AppState, auth_store::AuthStore, catalog::service::CatalogSnapshotStore,
-    features::store::FeatureStore, model_catalog::ModelCatalog, sam_mask_store::SamMaskStore,
-    sam_worker::SamWorker, session_store::SessionStore,
+    auth_store::AuthStore, catalog::service::CatalogSnapshotStore, features::store::FeatureStore,
+    model_catalog::ModelCatalog, sam_mask_store::SamMaskStore, sam_worker::SamWorker,
+    session_store::SessionStore,
 };
 use std::path::PathBuf;
 
@@ -19,21 +19,27 @@ pub(crate) struct SamContext {
     pub(crate) masks: SamMaskStore,
 }
 
-impl axum::extract::FromRef<AppState> for SamContext {
-    fn from_ref(state: &AppState) -> Self {
+impl SamContext {
+    pub(crate) fn new(
+        catalog: CatalogSnapshotStore,
+        sessions: SessionStore,
+        features: FeatureStore,
+        auth: AuthStore,
+        model_catalog: ModelCatalog,
+        worker: Option<SamWorker>,
+        masks: SamMaskStore,
+    ) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            sessions: state.sessions.clone(),
-            features: state.features.clone(),
-            auth: state.auth.clone(),
-            model_catalog: state.model_catalog.clone(),
-            worker: state.sam.clone(),
-            masks: state.sam_masks.clone(),
+            catalog,
+            sessions,
+            features,
+            auth,
+            model_catalog,
+            worker,
+            masks,
         }
     }
-}
 
-impl SamContext {
     pub(crate) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, SamError> {
         let snapshot = self
             .catalog

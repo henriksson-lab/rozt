@@ -15,11 +15,10 @@ use crate::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogSnapshotStore},
+        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
     },
     collections::store::CollectionCatalog,
     features::store::FeatureStore,
-    http::error::CanonicalApiError,
     jobs::store::owner::JobStore,
     model_catalog::ModelCatalog,
     movie_store::MovieStore,
@@ -97,15 +96,17 @@ impl CatalogRouteState {
         )
     }
 
-    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog_access().snapshot()
     }
 
-    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CanonicalApiError> {
+    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CatalogAccessError> {
         self.catalog_access().collections()
     }
 
-    pub(super) fn dataset_list(&self) -> Result<newvolim_protocol::DatasetList, CanonicalApiError> {
+    pub(super) fn dataset_list(
+        &self,
+    ) -> Result<newvolim_protocol::DatasetList, CatalogAccessError> {
         self.catalog_access().dataset_list()
     }
 }
@@ -165,15 +166,15 @@ impl CollectionRouteState {
         )
     }
 
-    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CanonicalApiError> {
+    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CatalogAccessError> {
         self.catalog_access().collections()
     }
 
-    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_dataset(locator)
     }
 
-    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_features(locator)
     }
 }
@@ -228,15 +229,15 @@ impl SavedViewRouteState {
         )
     }
 
-    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog_access().snapshot()
     }
 
-    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_dataset(locator)
     }
 
-    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_features(locator)
     }
 }
@@ -265,7 +266,7 @@ impl AnnotationSnapshotRouteState {
         )
     }
 
-    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_dataset(locator)
     }
 }

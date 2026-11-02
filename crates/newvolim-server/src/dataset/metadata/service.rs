@@ -13,12 +13,13 @@ use newvolim_protocol::{
 };
 
 use crate::{
-    app_state::AppState,
     catalog::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
         lifecycle::snapshot::persist_catalog_generation_to_index,
-        service::{CatalogAccess, CatalogSnapshotStore},
+        service::{
+            CatalogAccess, CatalogAccessError, CatalogAccessErrorKind, CatalogSnapshotStore,
+        },
     },
     session_store::SessionStore,
 };
@@ -38,12 +39,17 @@ pub(crate) struct DatasetMetadataService {
 }
 
 impl DatasetMetadataService {
-    fn from_app_state(state: &AppState) -> Self {
+    pub(crate) fn new(
+        catalog: CatalogSnapshotStore,
+        catalog_scan: CatalogScanCoordinator,
+        registry_config: RegistryConfig,
+        sessions: SessionStore,
+    ) -> Self {
         Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
-            sessions: state.sessions.clone(),
+            catalog,
+            catalog_scan,
+            registry_config,
+            sessions,
         }
     }
 
@@ -56,18 +62,13 @@ impl DatasetMetadataService {
         )
     }
 
-    fn catalog_result<T>(
-        result: Result<T, crate::http::error::CanonicalApiError>,
-    ) -> Result<T, DatasetMetadataError> {
+    fn catalog_result<T>(result: Result<T, CatalogAccessError>) -> Result<T, DatasetMetadataError> {
         result.map_err(|error| {
-            let (status, message) = error.into_parts();
-            let kind = match status {
-                axum::http::StatusCode::BAD_REQUEST => DatasetMetadataErrorKind::Invalid,
-                axum::http::StatusCode::CONFLICT => DatasetMetadataErrorKind::Conflict,
-                axum::http::StatusCode::NOT_FOUND => DatasetMetadataErrorKind::NotFound,
-                _ => DatasetMetadataErrorKind::Internal,
+            let kind = match error.kind {
+                CatalogAccessErrorKind::NotFound => DatasetMetadataErrorKind::NotFound,
+                CatalogAccessErrorKind::Internal => DatasetMetadataErrorKind::Internal,
             };
-            DatasetMetadataError::new(kind, message)
+            DatasetMetadataError::new(kind, error.message)
         })
     }
 
@@ -404,12 +405,6 @@ impl DatasetMetadataService {
             status.catalog_revision = current.revision.saturating_add(1);
         }
         Ok(current.revision.saturating_add(1))
-    }
-}
-
-impl axum::extract::FromRef<AppState> for DatasetMetadataService {
-    fn from_ref(state: &AppState) -> Self {
-        Self::from_app_state(state)
     }
 }
 

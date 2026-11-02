@@ -21,7 +21,7 @@ pub(crate) fn annotation_dataset(
     dataset: &str,
 ) -> Result<PathBuf, CanonicalApiError> {
     // Review data belongs to the overlay, not to its immutable source image.
-    state.resolver.resolve_features(dataset)
+    Ok(state.resolver.resolve_features(dataset)?)
 }
 
 fn annotation_application(state: &DatasetAnnotationRouteState) -> AnnotationApplication {

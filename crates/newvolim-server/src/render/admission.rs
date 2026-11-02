@@ -19,7 +19,7 @@ use crate::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogSnapshotStore},
+        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
     },
     features::store::FeatureStore,
     http::error::CanonicalApiError,
@@ -80,23 +80,23 @@ impl RenderRouteState {
         )
     }
 
-    fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_dataset(locator)
     }
 
-    fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_features(locator)
     }
 
     pub(super) fn resolve_canonical_dataset_record(
         &self,
         locator: &newvolim_protocol::CanonicalDatasetId,
-    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
         self.catalog_access()
             .resolve_canonical_dataset_record(locator.as_str())
     }
 
-    fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+    fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog_access().snapshot()
     }
 

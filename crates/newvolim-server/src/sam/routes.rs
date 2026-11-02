@@ -5,6 +5,7 @@ use crate::{
     auth_store::Identity,
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
 };
+
 use axum::{
     extract::{Extension, Path as AxumPath, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},

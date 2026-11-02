@@ -78,7 +78,7 @@ pub(crate) async fn refresh_dataset_metadata_catalog(
         .refresh_dataset_metadata()
         .await
         .map_err(catalog_command_error_to_api)?;
-    state.dataset_list().map(Json)
+    Ok(Json(state.dataset_list()?))
 }
 
 pub(crate) async fn list_plates(

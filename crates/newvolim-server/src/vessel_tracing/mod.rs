@@ -8,7 +8,7 @@ use crate::{
     catalog::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
-        service::{CatalogAccess, CatalogSnapshotStore},
+        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
     },
     http::error::CanonicalApiError,
     server_services::scoped_blocking,
@@ -42,7 +42,7 @@ impl axum::extract::FromRef<AppState> for VesselTracingRouteState {
 }
 
 impl VesselTracingRouteState {
-    fn resolve_dataset(&self, locator: &str) -> Result<std::path::PathBuf, CanonicalApiError> {
+    fn resolve_dataset(&self, locator: &str) -> Result<std::path::PathBuf, CatalogAccessError> {
         CatalogAccess::new(
             &self.catalog,
             &self.catalog_scan,

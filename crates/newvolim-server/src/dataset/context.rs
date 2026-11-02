@@ -12,10 +12,9 @@ use crate::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogSnapshotStore},
+        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
     },
     features::store::FeatureStore,
-    http::error::CanonicalApiError,
     jobs::store::owner::JobStore,
     session_store::SessionStore,
 };
@@ -51,22 +50,22 @@ impl DatasetResolver {
         self.sessions.clone()
     }
 
-    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog().snapshot()
     }
 
-    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog().resolve_dataset(locator)
     }
 
-    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.catalog().resolve_features(locator)
     }
 
     pub(super) fn resolve_canonical_dataset_record(
         &self,
         locator: &str,
-    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
         self.catalog().resolve_canonical_dataset_record(locator)
     }
 }

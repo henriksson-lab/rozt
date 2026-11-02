@@ -12,7 +12,19 @@ use newvolim_protocol::{
     DatasetImageMetadata, ReplaceImageMetadataRequest,
 };
 
+use crate::app_state::AppState;
 use crate::{http::error::CanonicalApiError, server_services::scoped_blocking};
+
+impl axum::extract::FromRef<AppState> for DatasetMetadataService {
+    fn from_ref(state: &AppState) -> Self {
+        DatasetMetadataService::new(
+            state.catalog.clone(),
+            state.catalog_scan.clone(),
+            state.registry_config.clone(),
+            state.sessions.clone(),
+        )
+    }
+}
 
 use super::{
     error::{DatasetMetadataError, DatasetMetadataErrorKind},
