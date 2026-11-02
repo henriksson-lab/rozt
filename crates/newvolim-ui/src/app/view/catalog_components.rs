@@ -488,7 +488,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                     <input
                         type="url"
                         placeholder="server URL (empty = this page's origin)"
-                        prop:value=move || session.origin_entry.get()
+                        prop:value=move || session.shell.origin_entry_projection().get()
                         on:input=move |ev| session.dispatch_ui(crate::session_shell::SessionShellCommand::OriginEntryChanged(event_target_value(&ev)))
                         on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { session.connect() }
                     />

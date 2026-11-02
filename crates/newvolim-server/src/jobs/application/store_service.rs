@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::jobs::repository::domain::JobOutputRoot;
 use crate::jobs::store::owner::JobStore;
 use crate::jobs::{
     cleanup::store_port::CleanupApplicationPort,
@@ -10,6 +12,8 @@ use crate::jobs::{
         records::StoredJob,
     },
 };
+#[cfg(test)]
+use newvolim_protocol::JobEvent;
 use newvolim_protocol::{
     JobDetail, JobEventPage, JobLogSlice, JobOutputTarget, JobRunProgress, JobSubmission,
     JobSummary, PinnedDatasetInput,

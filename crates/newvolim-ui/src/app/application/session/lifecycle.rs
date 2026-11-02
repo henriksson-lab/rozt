@@ -328,7 +328,6 @@ impl Session {
             tracking_capability: super::capabilities::TrackingCapability,
             analysis,
             origin,
-            origin_entry: RwSignal::new(String::new()),
             dataset_locators: RwSignal::new(Vec::new()),
             catalog,
             catalog_view: CatalogViewStore::new(),
@@ -367,7 +366,6 @@ impl Session {
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
             plate,
-            panel_open: RwSignal::new(true),
         }
     }
 

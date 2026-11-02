@@ -130,11 +130,11 @@ fn DatasetPage() -> impl IntoView {
                 <ViewerShell/>
                 <button
                     class="panel-toggle"
-                    class:collapsed=move || !session.panel_open.get()
+                    class:collapsed=move || !session.shell.panel_open_projection().get()
                     title="Show or hide the layer panel"
                     on:click=move |_| session.dispatch_ui(crate::session_shell::SessionShellCommand::TogglePanel)
                 >
-                    {move || if session.panel_open.get() { "»" } else { "«" }}
+                    {move || if session.shell.panel_open_projection().get() { "»" } else { "«" }}
                 </button>
                 <Sidebar/>
                 <Show when=move || !session.resources.runtime().layout_ready().get()>

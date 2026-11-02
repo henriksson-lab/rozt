@@ -93,7 +93,7 @@ use crate::dataset_workspace::DatasetCommand;
 use crate::navigation::{VoxelFocus, VoxelIndex};
 use crate::plane_mapping::{drag_orientation, normalized_focus_xyz, roll_orientation};
 use crate::scene_requests::SceneMutation;
-use crate::session_shell::{SessionShellCommand, SessionShellState};
+use crate::session_shell::SessionShellCommand;
 use crate::tracking_state::SeriesMode;
 use crate::transport::render::api_origin;
 use crate::ui_capabilities::PaneCapability as PanePreset;
@@ -131,7 +131,6 @@ pub(in crate::app) struct Session {
     /// directly; the composition root does not mirror their projections as compatibility fields.
     pub(in crate::app) analysis: AnalysisDomainStore,
     pub(in crate::app) origin: RwSignal<String>,
-    pub(in crate::app) origin_entry: RwSignal<String>,
     /// Legacy route locators offered to job forms. They are never used as catalogue identity.
     pub(in crate::app) dataset_locators: RwSignal<Vec<String>>,
     /// Authoritative catalog ownership and tree expansion state. DOM components consume pure
@@ -191,7 +190,6 @@ pub(in crate::app) struct Session {
     /// chosen a focus, so shape availability cannot stand in for initialized navigation.
     /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
-    pub(in crate::app) panel_open: RwSignal<bool>,
 }
 
 impl Session {
@@ -208,38 +206,7 @@ impl Session {
     }
 
     pub(in crate::app) fn dispatch_ui(self, command: SessionShellCommand) {
-        let before = SessionShellState {
-            panel_open: self.panel_open.get_untracked(),
-            layout_revision: self.shell.layout_revision().get_untracked(),
-            origin_entry: self.origin_entry.get_untracked(),
-            status: self.shell.status_projection().get_untracked(),
-            error: self.shell.error_projection().get_untracked(),
-            notice: self.shell.notice_projection().get_untracked(),
-            busy: self.shell.busy_projection().get_untracked(),
-        };
-        let mut state = before.clone();
-        state.apply(command);
-        if state.panel_open != before.panel_open {
-            self.panel_open.set(state.panel_open);
-        }
-        if state.layout_revision != before.layout_revision {
-            self.shell.layout_changed();
-        }
-        if state.origin_entry != before.origin_entry {
-            self.origin_entry.set(state.origin_entry);
-        }
-        if state.status != before.status {
-            self.shell.status(state.status);
-        }
-        if state.error != before.error {
-            self.shell.error(state.error);
-        }
-        if state.notice != before.notice {
-            self.shell.notice(state.notice);
-        }
-        if state.busy != before.busy {
-            self.shell.busy(state.busy);
-        }
+        self.shell.dispatch(command);
     }
 
     pub(in crate::app) fn set_ui_status(self, status: impl Into<String>) {
@@ -267,7 +234,11 @@ impl Session {
         let location = window().location();
         let protocol = location.protocol().unwrap_or_default();
         let page_origin = location.origin().unwrap_or_default();
-        let origin = match api_origin(&protocol, &page_origin, &self.origin_entry.get_untracked()) {
+        let origin = match api_origin(
+            &protocol,
+            &page_origin,
+            &self.shell.origin_entry_projection().get_untracked(),
+        ) {
             Ok(origin) => origin,
             Err(message) => return self.fail(message.to_string()),
         };

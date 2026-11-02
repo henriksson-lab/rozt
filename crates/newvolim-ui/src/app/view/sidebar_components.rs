@@ -54,7 +54,7 @@ pub(in crate::app) fn Sidebar() -> impl IntoView {
     #[cfg(not(feature = "ui-overlay-tracking"))]
     let tracking_controls = ();
     view! {
-        <aside class="control-panel" class:hidden=move || !session.panel_open.get()>
+        <aside class="control-panel" class:hidden=move || !session.shell.panel_open_projection().get()>
             <div class="layer-block layer-block-first">
                 <h3>"Layers"</h3>
                 <Show when=move || session.resources.workspace().layers.get().is_empty()>

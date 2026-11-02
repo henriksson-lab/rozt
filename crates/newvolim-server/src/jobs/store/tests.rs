@@ -1,8 +1,13 @@
 // rust-refactor: test-only
 use super::*;
 use crate::jobs::admission::leases::DatasetLeaseManager;
+use crate::jobs::cleanup::port::CleanupPort;
+use crate::jobs::definitions::registry::DefinitionRegistry;
 use crate::jobs::repository::artifact_identity::compiled_in_server_artifact;
-use crate::jobs::repository::artifact_ownership::{prepare_bead_overlay, publish_sam_review};
+use crate::jobs::repository::artifact_ownership::{
+    cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
+    prepare_bead_overlay, publish_sam_review, publish_separate_output, validate_output_paths,
+};
 use crate::jobs::repository::domain::{
     DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, JobOutputRoot,
     ResolvedJobInput, ResolvedSeparateOutput,
@@ -17,27 +22,28 @@ use crate::jobs::repository::persistence::{now_ms, read_json, write_json_atomic}
 use crate::jobs::repository::policy::OUTPUT_OWNER_FILE;
 use crate::jobs::repository::upload_lease::acquire_upload_lease;
 use fs2::FileExt;
-use newvolim_protocol::{DatasetVersion, JobArtifactKind, JobExecutionEvent, JobResultDocument};
+use newvolim_protocol::{
+    DatasetAccess, DatasetVersion, JobArtifactKind, JobBatchChild, JobExecutionEvent, JobId,
+    JobResultDocument,
+};
 use std::fs;
 
 #[test]
 fn installed_registry_has_unique_identity_and_dispatch_parity() {
     DEFINITION_REGISTRY.validate().unwrap();
+    let installed = DEFINITION_REGISTRY.entries;
 
-    if REGISTERED_DEFINITIONS.is_empty() {
+    if installed.is_empty() {
         return;
     }
 
-    let duplicate = Box::leak(Box::new([
-        REGISTERED_DEFINITIONS[0],
-        REGISTERED_DEFINITIONS[0],
-    ]));
+    let duplicate = Box::leak(Box::new([installed[0], installed[0]]));
     let error = DefinitionRegistry { entries: duplicate }
         .validate()
         .unwrap_err();
     assert!(error.contains("duplicate installed job plugin identity"));
 
-    let mut mismatched = REGISTERED_DEFINITIONS[0];
+    let mut mismatched = installed[0];
     mismatched.execute_embedded = None;
     let mismatched = Box::leak(Box::new([mismatched]));
     let error = DefinitionRegistry {

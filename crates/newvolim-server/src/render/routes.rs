@@ -1,14 +1,10 @@
 #[cfg(test)]
 use crate::catalog::model::is_dataset_name;
 use crate::http::limits::MAX_SOCKET_REQUEST_BYTES;
-#[cfg(test)]
-pub(crate) use crate::render::admission::request_crosshair;
 use crate::render::admission::{enqueue_render, enqueue_render_work};
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
 use crate::render::encoding::RenderedFrame;
-#[cfg(test)]
-pub(crate) use crate::render::socket_state::socket_completion_is_current;
 use crate::{
     app_state::AppState,
     dataset::image_group::routes::{apply_channel_edit, apply_layer_visibility},

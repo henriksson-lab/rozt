@@ -1237,10 +1237,15 @@ fn review_state_defaults_included_and_persists_exclusion_and_deletion_by_id() {
     let root = fixture();
     let store = FeatureStore::default();
     assert_eq!(
-        store.review_summary(root.path(), "cells").unwrap().toggled,
+        store
+            .reviews()
+            .review_summary(root.path(), "cells")
+            .unwrap()
+            .toggled,
         3
     );
     let changed = store
+        .reviews()
         .mutate_review(
             root.path(),
             "cells",
@@ -1257,6 +1262,7 @@ fn review_state_defaults_included_and_persists_exclusion_and_deletion_by_id() {
         (1, 2, 0)
     );
     let changed = store
+        .reviews()
         .mutate_review(
             root.path(),
             "cells",
@@ -1275,6 +1281,7 @@ fn review_state_defaults_included_and_persists_exclusion_and_deletion_by_id() {
     assert!(review_dir.join("toggled/c/0").is_file());
     assert!(review_dir.join("deleted/c/0").is_file());
     assert!(store
+        .reviews()
         .mutate_review(
             root.path(),
             "cells",
@@ -1288,7 +1295,10 @@ fn review_state_defaults_included_and_persists_exclusion_and_deletion_by_id() {
         .unwrap_err()
         .contains("revision conflict"));
     let reopened = FeatureStore::default();
-    let summary = reopened.review_summary(root.path(), "cells").unwrap();
+    let summary = reopened
+        .reviews()
+        .review_summary(root.path(), "cells")
+        .unwrap();
     assert_eq!(
         (summary.revision, summary.toggled, summary.deleted),
         (2, 1, 1)
@@ -1352,6 +1362,7 @@ fn toggled_label_tiles_apply_the_same_review_membership_as_markers() {
         )
         .unwrap();
     store
+        .reviews()
         .mutate_review(
             root.path(),
             "nuclei",
@@ -1398,6 +1409,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         }],
     };
     let plot = store
+        .reviews()
         .gate_plot(
             root.path(),
             "cells",
@@ -1415,6 +1427,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
     assert_eq!((plot.total, plot.matching, plot.missing), (3, 2, 0));
     assert_eq!(plot.histogram.iter().map(|bin| bin.count).sum::<usize>(), 3);
     let summary = store
+        .reviews()
         .mutate_review_from_gate(
             root.path(),
             "cells",
@@ -1437,6 +1450,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         }],
     };
     let scatter = store
+        .reviews()
         .gate_plot(
             root.path(),
             "cells",
@@ -1464,6 +1478,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
     );
 
     let evaluated = store
+        .reviews()
         .evaluate_gate(
             root.path(),
             "cells",
@@ -1482,6 +1497,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         .unwrap();
     assert_eq!(evaluated.matching, 2);
     let exported = store
+        .reviews()
         .export_objects(
             root.path(),
             "cells",
@@ -1495,6 +1511,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
     assert!(exported.contains("_rozt_population,_rozt_review_revision,_rozt_result,_rozt_gate,id"));
     assert_eq!(exported.lines().count(), 3);
     let undone = store
+        .reviews()
         .mutate_review(
             root.path(),
             "cells",
@@ -1508,6 +1525,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         .unwrap();
     assert_eq!((undone.toggled, undone.can_undo), (3, false));
     let evaluated = store
+        .reviews()
         .evaluate_gate(
             root.path(),
             "cells",
@@ -1525,6 +1543,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         )
         .unwrap();
     let applied = store
+        .reviews()
         .mutate_review_from_gate(
             root.path(),
             "cells",
@@ -1538,6 +1557,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         .unwrap();
     assert_eq!((applied.revision, applied.toggled), (3, 2));
     assert!(store
+        .reviews()
         .mutate_review_from_gate(
             root.path(),
             "cells",
@@ -1556,6 +1576,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
 fn scatter_plot_can_return_a_numeric_color_variable() {
     let root = fixture();
     let plot = FeatureStore::default()
+        .reviews()
         .gate_plot(
             root.path(),
             "cells",
@@ -1595,24 +1616,28 @@ fn segmentation_trash_moves_both_groups_and_restore_rediscovers_them() {
         .iter()
         .any(|item| { item.name == "nuclei" && item.label.is_some() && item.objects.is_some() }));
 
-    let trashed = store.trash_segmentation(root.path(), "nuclei").unwrap();
+    let trashed = store
+        .trash()
+        .trash_segmentation(root.path(), "nuclei")
+        .unwrap();
     assert!(trashed.labels && trashed.objects);
     assert!(!root.path().join("labels/nuclei").exists());
     assert!(!root.path().join("tables/nuclei").exists());
     let after = store.manifests().read(root.path()).unwrap();
     assert!(!after.segmentations.iter().any(|item| item.name == "nuclei"));
     assert_eq!(
-        store.trash_entries(root.path()).unwrap(),
+        store.trash().trash_entries(root.path()).unwrap(),
         vec![trashed.clone()]
     );
 
     let restored = store
+        .trash()
         .restore_segmentation(root.path(), &trashed.id)
         .unwrap();
     assert_eq!(restored, trashed);
     assert!(root.path().join("labels/nuclei").exists());
     assert!(root.path().join("tables/nuclei").exists());
-    assert!(store.trash_entries(root.path()).unwrap().is_empty());
+    assert!(store.trash().trash_entries(root.path()).unwrap().is_empty());
     let manifest = store.manifests().read(root.path()).unwrap();
     assert!(manifest
         .segmentations
@@ -1638,12 +1663,16 @@ fn explicit_segmentation_metadata_pairs_differently_named_groups_and_trashes_tog
     assert_eq!(paired.label.as_deref(), Some("nuclei"));
     assert_eq!(paired.objects.as_deref(), Some("cells"));
 
-    let trashed = store.trash_segmentation(root.path(), "paired").unwrap();
+    let trashed = store
+        .trash()
+        .trash_segmentation(root.path(), "paired")
+        .unwrap();
     assert_eq!(trashed.label_name.as_deref(), Some("nuclei"));
     assert_eq!(trashed.object_name.as_deref(), Some("cells"));
     assert!(!root.path().join("labels/nuclei").exists());
     assert!(!root.path().join("tables/cells").exists());
     store
+        .trash()
         .restore_segmentation(root.path(), &trashed.id)
         .unwrap();
     assert!(root.path().join("labels/nuclei").exists());
@@ -1708,7 +1737,10 @@ fn source_toggle_and_delete_columns_are_defaults_overridden_by_review_state() {
     )
     .unwrap();
     let store = FeatureStore::default();
-    let summary = store.review_summary(root.path(), "cells").unwrap();
+    let summary = store
+        .reviews()
+        .review_summary(root.path(), "cells")
+        .unwrap();
     assert_eq!((summary.total, summary.toggled, summary.deleted), (3, 1, 1));
     let visible = store
         .tracking()
@@ -1732,6 +1764,7 @@ fn source_toggle_and_delete_columns_are_defaults_overridden_by_review_state() {
         vec![Some(3)]
     );
     let included = store
+        .reviews()
         .mutate_review(
             root.path(),
             "cells",
@@ -1745,6 +1778,7 @@ fn source_toggle_and_delete_columns_are_defaults_overridden_by_review_state() {
         .unwrap();
     assert_eq!(included.toggled, 2);
     let restored = store
+        .reviews()
         .mutate_review(
             root.path(),
             "cells",
@@ -1758,6 +1792,7 @@ fn source_toggle_and_delete_columns_are_defaults_overridden_by_review_state() {
         .unwrap();
     assert_eq!((restored.toggled, restored.deleted), (3, 0));
     let reopened = FeatureStore::default()
+        .reviews()
         .review_summary(root.path(), "cells")
         .unwrap();
     assert_eq!((reopened.toggled, reopened.deleted), (3, 0));

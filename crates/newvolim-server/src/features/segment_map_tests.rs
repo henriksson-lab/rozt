@@ -3,7 +3,7 @@
 use super::{
     discovery::hashed_color,
     store::{
-        segment_map::{fixture, split_fixture},
+        labels::segment_map::{fixture, split_fixture},
         FeatureStore,
     },
 };

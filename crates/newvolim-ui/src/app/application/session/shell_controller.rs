@@ -1,10 +1,13 @@
 //! Sole reactive owner for browser-shell presentation state.
 
-use leptos::prelude::{ReadSignal, RwSignal, Set, Update};
+use crate::session_shell::{SessionShellCommand, SessionShellState};
+use leptos::prelude::{GetUntracked, ReadSignal, RwSignal, Set, Update};
 use wasm_bindgen::JsValue;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SessionShellController {
+    panel_open: RwSignal<bool>,
+    origin_entry: RwSignal<String>,
     layout_revision: RwSignal<u32>,
     status: RwSignal<String>,
     error: RwSignal<Option<String>>,
@@ -15,11 +18,56 @@ pub(in crate::app) struct SessionShellController {
 impl SessionShellController {
     pub(in crate::app) fn new() -> Self {
         Self {
+            panel_open: RwSignal::new(true),
+            origin_entry: RwSignal::new(String::new()),
             layout_revision: RwSignal::new(0),
             status: RwSignal::new("Not connected".into()),
             error: RwSignal::new(None),
             notice: RwSignal::new(None),
             busy: RwSignal::new(false),
+        }
+    }
+
+    pub(in crate::app) fn panel_open_projection(self) -> ReadSignal<bool> {
+        self.panel_open.read_only()
+    }
+
+    pub(in crate::app) fn origin_entry_projection(self) -> ReadSignal<String> {
+        self.origin_entry.read_only()
+    }
+
+    pub(in crate::app) fn dispatch(self, command: SessionShellCommand) {
+        let before = SessionShellState {
+            panel_open: self.panel_open.get_untracked(),
+            layout_revision: self.layout_revision.get_untracked(),
+            origin_entry: self.origin_entry.get_untracked(),
+            status: self.status.get_untracked(),
+            error: self.error.get_untracked(),
+            notice: self.notice.get_untracked(),
+            busy: self.busy.get_untracked(),
+        };
+        let mut state = before.clone();
+        state.apply(command);
+        if state.panel_open != before.panel_open {
+            self.panel_open.set(state.panel_open);
+        }
+        if state.layout_revision != before.layout_revision {
+            self.layout_revision.set(state.layout_revision);
+        }
+        if state.origin_entry != before.origin_entry {
+            self.origin_entry.set(state.origin_entry);
+        }
+        if state.status != before.status {
+            self.status.set(state.status);
+        }
+        if state.error != before.error {
+            self.error.set(state.error);
+        }
+        if state.notice != before.notice {
+            self.notice.set(state.notice);
+        }
+        if state.busy != before.busy {
+            self.busy.set(state.busy);
         }
     }
 

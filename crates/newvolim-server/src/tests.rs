@@ -7,9 +7,6 @@ use crate::catalog::{
 use crate::http::limits::MAX_ZARR_ASSET_BYTES;
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::frame::service::render_volume_frame;
-use crate::render::model::{
-    FrameAdmission, FrameJob, FrameRenderRequest, FrameSceneAuthority, RenderResult,
-};
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{AnnotationLayer, AnnotationStore},
@@ -28,36 +25,47 @@ use crate::{
         lifecycle::scan::dataset_publication_changed,
         storage::move_catalog_paths,
     },
-    config::{CatalogSourceConfig, LiveCatalogSnapshot, RegistryConfig},
+    catalog::{
+        config::{CatalogSourceConfig, RegistryConfig},
+        model::LiveCatalogSnapshot,
+    },
     dataset::{
-        annotations::{
+        annotations::routes::{
             add_annotation, annotation_dataset, create_annotation_layer, save_annotation_layer,
         },
-        image_group::restore_image_comparison,
+        image_group::routes::restore_image_comparison,
         imaging::parse_profile_channels,
-        scene::{parse_focus_query, parse_orientation_query},
+        scene::routes::{parse_focus_query, parse_orientation_query},
     },
     dataset_identity,
     dataset_revision::zarr_metadata_revision,
     features::{self, store::FeatureStore},
-    jobs::store::{model::JobOutputRoot, JobStore},
+    jobs::{repository::domain::JobOutputRoot, store::owner::JobStore},
     model_catalog::ModelCatalog,
     movie_store::MovieStore,
     physical_object_store,
     plates::{detail::plate_detail, model::PlateCatalog},
     render::{
+        admission::{enqueue_render, request_crosshair},
         completion::RenderStageRelease,
         dispatcher::{
+            model::{FrameAdmission, FrameJob, SessionId},
             pending::{
                 PendingJobs, MAX_PENDING_SESSIONS, PENDING_SESSION_LIMIT_MESSAGE,
                 SESSION_CLOSED_MESSAGE, SUPERSEDED_MESSAGE,
             },
             service::{close_render_session, render_dispatcher},
         },
-        frame::prepared_scene::PreparedSceneBuilder,
-        model::{RenderOutput, SessionId, VolumeImageCodec, VolumeRenderWork},
+        encoding::VolumeImageCodec,
+        frame::{
+            model::{
+                FrameRenderRequest, FrameSceneAuthority, RenderOutput, RenderResult,
+                VolumeRenderWork,
+            },
+            prepared_scene::PreparedSceneBuilder,
+        },
         native::service::{PalaceNativeConfig, PalaceNativeService},
-        routes::{enqueue_render, request_crosshair, resolve_frame_dataset},
+        routes::resolve_frame_dataset,
         validation::{dataset_xyz_extent, validate_frame_extent, validate_render_extent},
     },
     sam_mask_store::SamMaskStore,
@@ -85,7 +93,7 @@ use newvolim_protocol::{
     FrameSocketRequest as SocketRequest, OperationPolicy, RenderView, VolumeRenderIntent,
 };
 use newvolim_residency::points::MarkerSet;
-use newvolim_scene::qupath::Annotation as QuPathAnnotation;
+use newvolim_scene::authoring::Annotation as QuPathAnnotation;
 use palace_frame::render_local_zarr_with_camera_attachments;
 use palace_frame::{CameraControls, FrameSize};
 use std::{
@@ -125,7 +133,7 @@ fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
 
 #[test]
 fn application_services_do_not_accept_transport_extractors_or_transport_errors() {
-    let jobs = include_str!("jobs/admission.rs");
+    let jobs = include_str!("jobs/admission/service.rs");
     let job_service = jobs
         .split("impl JobAdmissionService")
         .nth(1)
@@ -730,9 +738,15 @@ fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJo
 
 #[test]
 fn socket_completion_policy_never_publishes_superseded_generations() {
-    assert!(crate::render::routes::socket_completion_is_current(7, 7));
-    assert!(!crate::render::routes::socket_completion_is_current(6, 7));
-    assert!(!crate::render::routes::socket_completion_is_current(8, 7));
+    assert!(crate::render::socket_state::socket_completion_is_current(
+        7, 7
+    ));
+    assert!(!crate::render::socket_state::socket_completion_is_current(
+        6, 7
+    ));
+    assert!(!crate::render::socket_state::socket_completion_is_current(
+        8, 7
+    ));
 }
 
 #[test]
@@ -2450,22 +2464,22 @@ fn publication_collision_proof_covers_nested_images_and_overlays() {
 #[test]
 fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_abort() {
     let (jobs, _auth) = test_services();
+    let application =
+        crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone());
     let clear_id = uuid::Uuid::new_v4().to_string();
-    jobs.install_prepared_clear_fixture(&clear_id, vec!["job-visible".into()])
+    application
+        .install_prepared_clear_fixture(&clear_id, vec!["job-visible".into()])
         .unwrap();
     crate::jobs::recovery::service::JobRecovery::recover_clear_intents(&jobs).unwrap();
     assert_eq!(
-        crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
-            .coordinator()
-            .prepared_clear_intents()
-            .unwrap(),
+        application.coordinator().prepared_clear_intents().unwrap(),
         vec![(clear_id.clone(), vec!["job-visible".into()])]
     );
-    crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
+    application
         .coordinator()
         .reconcile_prepared_clear(&clear_id, false)
         .unwrap();
-    assert!(jobs
+    assert!(application
         .coordinator()
         .prepared_clear_intents()
         .unwrap()
@@ -3615,7 +3629,7 @@ async fn annotation_routes_edit_geojson_and_project_into_the_3d_camera() {
     assert_eq!(status, StatusCode::OK);
     let layer: AnnotationLayer = serde_json::from_slice(&layer).unwrap();
     let uri = format!("{prefix}/{}", layer.id);
-    let mut point = QuPathAnnotation::point(8.0, 8.0, newvolim_scene::qupath::Plane::at(1, 0));
+    let mut point = QuPathAnnotation::point(8.0, 8.0, newvolim_scene::authoring::Plane::at(1, 0));
     point.z_extent = 2;
     let (status, stored) = call(
         app.clone(),
@@ -4001,7 +4015,7 @@ async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let roi: AnnotationLayer = serde_json::from_slice(&body).unwrap();
-    let point = QuPathAnnotation::point(1., 1., newvolim_scene::qupath::Plane::at(1, 0));
+    let point = QuPathAnnotation::point(1., 1., newvolim_scene::authoring::Plane::at(1, 0));
     let (status, _) = call(
         app.clone(),
         "POST",
