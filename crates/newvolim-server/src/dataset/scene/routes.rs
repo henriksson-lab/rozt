@@ -1,42 +1,41 @@
 use crate::app_state::AppState;
-use crate::dataset::imaging::apply_tile_recipe;
-use crate::dataset::scene::application::{
-    apply_volume_overrides, scene_plan_request, validate_plan_authorities,
-};
+use crate::dataset::scene::application::{SceneApplication, SceneError, SceneErrorKind};
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::scene_projection::scene_settings;
-use crate::server_services::scoped_blocking;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     Json,
 };
 use newvolim_api_contracts::endpoints;
-use newvolim_portable::{
-    render_budget::is_unrenderable,
-    routes::{demand_scene_plan_only, source_chunk_plan_only},
-};
 use newvolim_protocol::{
-    encode_source_chunks_binary, SceneChunksRequest, ScenePlanRequest, SceneSettings,
-    SourceChunkScalar, SourcePlaneChunksRequest,
+    SceneChunksRequest, ScenePlanRequest, SceneSettings, SourcePlaneChunksRequest,
 };
-use std::time::Instant;
+
+fn application(state: &AppState) -> SceneApplication {
+    SceneApplication::new(state.sessions.clone())
+}
+
+fn application_error(error: SceneError) -> CanonicalApiError {
+    let status = match error.kind {
+        SceneErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        SceneErrorKind::Conflict => StatusCode::CONFLICT,
+        SceneErrorKind::Overloaded => StatusCode::TOO_MANY_REQUESTS,
+        SceneErrorKind::Unrenderable => StatusCode::UNPROCESSABLE_ENTITY,
+        SceneErrorKind::Internal | SceneErrorKind::TaskFailed => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    CanonicalApiError::new(status, error.message)
+}
 
 pub(crate) async fn dataset_settings(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<SceneSettings>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let session = scoped_blocking(move || state.sessions.session_for(&dataset, &root))
+    application(&state)
+        .settings(dataset, root)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "session task failed".to_owned(),
-            )
-        })?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    Ok(Json(scene_settings(&session)))
+        .map(Json)
+        .map_err(application_error)
 }
 
 pub(crate) async fn set_dataset_settings(
@@ -45,18 +44,11 @@ pub(crate) async fn set_dataset_settings(
     Json(settings): Json<SceneSettings>,
 ) -> Result<Json<SceneSettings>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || sessions.set_settings(&dataset, &root, settings))
+    application(&state)
+        .set_settings(dataset, root, settings)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "settings task failed".to_owned(),
-            )
-        })?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
-        .map_err(Into::into)
+        .map_err(application_error)
 }
 
 /// Client residency, step one: the plan for a camera — layers, channels, tags, owners,
@@ -70,8 +62,6 @@ pub(crate) async fn browser_scene_plan(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let request_hash = body.request_hash;
     let query = body.parameters;
-    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&dataset)?;
     let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
@@ -81,28 +71,11 @@ pub(crate) async fn browser_scene_plan(
         }))
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        if let Some(timepoint) = query.timepoint {
-            session
-                .set_timepoint(timepoint)
-                .map_err(|error| error.to_string())?;
-        }
-        apply_tile_recipe(&mut session, query.recipe.as_ref())?;
-        apply_volume_overrides(&mut session, &excluded_channels, &isosurfaces)?;
-        validate_plan_authorities(&session, &expected_authorities)?;
-        demand_scene_plan_only(&session, request, levels.as_deref())
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "plan task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(scene_error_status(&message), message))
-    .and_then(|plan| Ok((scene_plan_etag(&request_hash)?, Json(plan))))
+    application(&state)
+        .scene_plan(dataset, root, query)
+        .await
+        .map_err(application_error)
+        .and_then(|plan| Ok((scene_plan_etag(&request_hash)?, Json(plan))))
 }
 
 pub(crate) async fn browser_source_plan(
@@ -114,14 +87,6 @@ pub(crate) async fn browser_source_plan(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let request_hash = body.request_hash;
     let query = body.parameters;
-    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    let levels = levels.ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "source-plan requires one explicit pyramid level per visible image".to_owned(),
-        )
-    })?;
     let root = state.resolve_dataset(&dataset)?;
     let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
@@ -131,28 +96,11 @@ pub(crate) async fn browser_source_plan(
         }))
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        if let Some(timepoint) = query.timepoint {
-            session
-                .set_timepoint(timepoint)
-                .map_err(|error| error.to_string())?;
-        }
-        apply_tile_recipe(&mut session, query.recipe.as_ref())?;
-        apply_volume_overrides(&mut session, &excluded_channels, &isosurfaces)?;
-        validate_plan_authorities(&session, &expected_authorities)?;
-        source_chunk_plan_only(&session, request, &levels)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "source plan task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
-    .and_then(|plan| Ok((scene_plan_etag(&request_hash)?, Json(plan))))
+    application(&state)
+        .source_plan(dataset, root, query)
+        .await
+        .map_err(application_error)
+        .and_then(|plan| Ok((scene_plan_etag(&request_hash)?, Json(plan))))
 }
 
 fn scene_plan_etag(request_hash: &str) -> Result<HeaderMap, CanonicalApiError> {
@@ -180,25 +128,11 @@ pub(crate) async fn browser_scene_chunks(
         ])
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
-    let sessions = state.sessions.clone();
-    let batch = scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        crate::render::source_chunks::read_words(&mut session, &body)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "chunks task failed".to_owned(),
-        )
-    })?
-    .map_err(source_chunk_api_error)?;
-    let mut bytes = Vec::new();
-    for words in &batch.value {
-        bytes.extend_from_slice(&(words.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&words_le_bytes(words));
-    }
-    let body = batch.into_bytes(bytes).into_body();
+    let body = application(&state)
+        .scene_chunks(dataset, root, body)
+        .await
+        .map_err(application_error)?
+        .into_body();
     BinaryRouteResponse::<endpoints::PortableChunks>::from_body_parts(
         [(
             header::CONTENT_TYPE,
@@ -216,7 +150,6 @@ pub(crate) async fn browser_source_chunks(
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<SourcePlaneChunksRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::PortableSourceChunks>, CanonicalApiError> {
-    let started = Instant::now();
     let root = state.resolve_dataset(&dataset)?;
     let _dataset_read_leases = state
         .jobs
@@ -226,30 +159,15 @@ pub(crate) async fn browser_source_chunks(
         ])
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
-    let sessions = state.sessions.clone();
-    let batch = scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        crate::render::source_chunks::read_plane(&mut session, &body)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "source chunks task failed".to_owned(),
-        )
-    })?
-    .map_err(source_chunk_api_error)?;
-    let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
-
-    let encode_started = Instant::now();
-    let scalar = SourceChunkScalar::try_from(batch.value.0 as u8)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    let bytes = encode_source_chunks_binary(scalar, &batch.value.1)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
+    let encoded = application(&state)
+        .source_chunks(dataset, root, body)
+        .await
+        .map_err(application_error)?;
     let server_timing = HeaderValue::try_from(format!(
         "source;dur={source_ms:.3}, encode;dur={encode_ms:.3}, chunks;desc=\"{}\"",
-        batch.value.1.len()
+        encoded.chunk_count,
+        source_ms = encoded.source_ms,
+        encode_ms = encoded.encode_ms,
     ))
     .map_err(|_| {
         (
@@ -257,7 +175,7 @@ pub(crate) async fn browser_source_chunks(
             "could not encode source timing header".to_owned(),
         )
     })?;
-    let body = batch.into_bytes(bytes).into_body();
+    let body = encoded.body.into_body();
     BinaryRouteResponse::<endpoints::PortableSourceChunks>::from_body_parts(
         [
             (
@@ -270,44 +188,16 @@ pub(crate) async fn browser_source_chunks(
     )
 }
 
-fn source_chunk_api_error(
-    error: crate::render::source_chunks::SourceChunkError,
-) -> CanonicalApiError {
-    let status = match &error {
-        crate::render::source_chunks::SourceChunkError::Invalid(_) => StatusCode::BAD_REQUEST,
-        crate::render::source_chunks::SourceChunkError::Superseded => StatusCode::CONFLICT,
-        crate::render::source_chunks::SourceChunkError::Overloaded(_) => {
-            StatusCode::TOO_MANY_REQUESTS
-        }
-        crate::render::source_chunks::SourceChunkError::Internal(_) => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    };
-    CanonicalApiError::new(status, error.message().to_owned())
-}
-
 pub(crate) async fn retire_source_stream(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Query(query): Query<newvolim_protocol::RenderStreamRetireQuery>,
 ) -> Result<StatusCode, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
-    crate::render::source_chunks::retire_stream(
-        query.render_client,
-        query.render_stream,
-        query.through_generation,
-    )
-    .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    application(&state)
+        .retire_source_stream(query)
+        .map_err(application_error)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// A store that no route can draw is a property of the data, not of the request.
-fn scene_error_status(message: &str) -> StatusCode {
-    if is_unrenderable(message) {
-        StatusCode::UNPROCESSABLE_ENTITY
-    } else {
-        StatusCode::BAD_REQUEST
-    }
 }
 
 #[cfg(test)]
@@ -371,8 +261,4 @@ pub(crate) fn parse_focus_query(
         )));
     }
     Ok(Some(focus))
-}
-
-fn words_le_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }

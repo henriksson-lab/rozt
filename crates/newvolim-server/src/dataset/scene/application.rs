@@ -1,6 +1,280 @@
-use crate::render::validation::validate_render_extent;
-use newvolim_portable::{routes::NativePortableDrawRequest, session::LocalSession};
-use newvolim_protocol::{RenderView, ScenePlanParameters};
+use crate::{
+    dataset::imaging::apply_tile_recipe,
+    render::{
+        source_chunks::{
+            read_plane, read_words, retire_stream, AdmittedSourceBytes, SourceChunkError,
+        },
+        validation::validate_render_extent,
+    },
+    scene_projection::scene_settings,
+    server_services::scoped_blocking,
+    session_store::SessionStore,
+};
+use newvolim_portable::{
+    render_budget::is_unrenderable,
+    routes::{demand_scene_plan_only, source_chunk_plan_only, NativePortableDrawRequest},
+    session::LocalSession,
+};
+use newvolim_protocol::{
+    encode_source_chunks_binary, RenderStreamRetireQuery, RenderView, SceneChunksRequest,
+    ScenePlanParameters, SceneSettings, SourceChunkScalar, SourcePlaneChunksRequest,
+};
+use std::{path::PathBuf, time::Instant};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SceneErrorKind {
+    Invalid,
+    Conflict,
+    Overloaded,
+    Unrenderable,
+    Internal,
+    TaskFailed,
+}
+
+#[derive(Debug)]
+pub(crate) struct SceneError {
+    pub(crate) kind: SceneErrorKind,
+    pub(crate) message: String,
+}
+
+impl SceneError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            kind: SceneErrorKind::Invalid,
+            message: message.into(),
+        }
+    }
+
+    fn task_failed(task: &'static str) -> Self {
+        Self {
+            kind: SceneErrorKind::TaskFailed,
+            message: format!("{task} task failed"),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            kind: SceneErrorKind::Internal,
+            message: message.into(),
+        }
+    }
+
+    fn plan(message: String) -> Self {
+        Self {
+            kind: if is_unrenderable(&message) {
+                SceneErrorKind::Unrenderable
+            } else {
+                SceneErrorKind::Invalid
+            },
+            message,
+        }
+    }
+
+    fn source(error: SourceChunkError) -> Self {
+        let kind = match &error {
+            SourceChunkError::Invalid(_) => SceneErrorKind::Invalid,
+            SourceChunkError::Superseded => SceneErrorKind::Conflict,
+            SourceChunkError::Overloaded(_) => SceneErrorKind::Overloaded,
+            SourceChunkError::Internal(_) => SceneErrorKind::Internal,
+        };
+        Self {
+            kind,
+            message: error.message().to_owned(),
+        }
+    }
+}
+
+pub(crate) struct EncodedSourceChunks {
+    pub(crate) body: AdmittedSourceBytes,
+    pub(crate) source_ms: f64,
+    pub(crate) encode_ms: f64,
+    pub(crate) chunk_count: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct SceneApplication {
+    sessions: SessionStore,
+}
+
+impl SceneApplication {
+    pub(crate) fn new(sessions: SessionStore) -> Self {
+        Self { sessions }
+    }
+
+    async fn run<T, F>(&self, task: &'static str, operation: F) -> Result<T, SceneError>
+    where
+        T: Send + 'static,
+        F: FnOnce(SessionStore) -> Result<T, String> + Send + 'static,
+    {
+        let sessions = self.sessions.clone();
+        scoped_blocking(move || operation(sessions))
+            .await
+            .map_err(|_| SceneError::task_failed(task))?
+            .map_err(SceneError::invalid)
+    }
+
+    pub(crate) async fn settings(
+        &self,
+        dataset: String,
+        root: PathBuf,
+    ) -> Result<SceneSettings, SceneError> {
+        self.run("session", move |sessions| {
+            sessions
+                .session_for(&dataset, &root)
+                .map(|session| scene_settings(&session))
+        })
+        .await
+    }
+
+    pub(crate) async fn set_settings(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        settings: SceneSettings,
+    ) -> Result<SceneSettings, SceneError> {
+        self.run("settings", move |sessions| {
+            sessions.set_settings(&dataset, &root, settings)
+        })
+        .await
+    }
+
+    pub(crate) async fn scene_plan(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        query: ScenePlanParameters,
+    ) -> Result<newvolim_residency::ScenePlan, SceneError> {
+        let (request, levels, excluded, isosurfaces) =
+            scene_plan_request(&query).map_err(SceneError::invalid)?;
+        let authorities = query.authorities.clone();
+        let result = self
+            .run("plan", move |sessions| {
+                let mut session = sessions.session_for(&dataset, &root)?;
+                Self::prepare_session(&mut session, &query, &excluded, &isosurfaces, &authorities)?;
+                demand_scene_plan_only(&session, request, levels.as_deref())
+            })
+            .await;
+        result.map_err(|error| {
+            if error.kind == SceneErrorKind::Invalid {
+                SceneError::plan(error.message)
+            } else {
+                error
+            }
+        })
+    }
+
+    pub(crate) async fn source_plan(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        query: ScenePlanParameters,
+    ) -> Result<newvolim_residency::SourcePlan, SceneError> {
+        let (request, levels, excluded, isosurfaces) =
+            scene_plan_request(&query).map_err(SceneError::invalid)?;
+        let levels = levels.ok_or_else(|| {
+            SceneError::invalid("source-plan requires one explicit pyramid level per visible image")
+        })?;
+        let authorities = query.authorities.clone();
+        self.run("source plan", move |sessions| {
+            let mut session = sessions.session_for(&dataset, &root)?;
+            Self::prepare_session(&mut session, &query, &excluded, &isosurfaces, &authorities)?;
+            source_chunk_plan_only(&session, request, &levels)
+        })
+        .await
+    }
+
+    pub(crate) async fn scene_chunks(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        request: SceneChunksRequest,
+    ) -> Result<AdmittedSourceBytes, SceneError> {
+        let sessions = self.sessions.clone();
+        let batch = scoped_blocking(move || {
+            let mut session = sessions
+                .session_for(&dataset, &root)
+                .map_err(SceneError::internal)?;
+            read_words(&mut session, &request).map_err(SceneError::source)
+        })
+        .await
+        .map_err(|_| SceneError::task_failed("chunks"))??;
+        let mut bytes = Vec::new();
+        for words in &batch.value {
+            bytes.extend_from_slice(&(words.len() as u32).to_le_bytes());
+            bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        }
+        Ok(batch.into_bytes(bytes))
+    }
+
+    pub(crate) async fn source_chunks(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        request: SourcePlaneChunksRequest,
+    ) -> Result<EncodedSourceChunks, SceneError> {
+        let started = Instant::now();
+        let sessions = self.sessions.clone();
+        let batch = scoped_blocking(move || {
+            let mut session = sessions
+                .session_for(&dataset, &root)
+                .map_err(SceneError::internal)?;
+            read_plane(&mut session, &request).map_err(SceneError::source)
+        })
+        .await
+        .map_err(|_| SceneError::task_failed("source chunks"))??;
+        let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let encode_started = Instant::now();
+        let scalar =
+            SourceChunkScalar::try_from(batch.value.0 as u8).map_err(|message| SceneError {
+                kind: SceneErrorKind::Internal,
+                message,
+            })?;
+        let chunk_count = batch.value.1.len();
+        let bytes =
+            encode_source_chunks_binary(scalar, &batch.value.1).map_err(|message| SceneError {
+                kind: SceneErrorKind::Internal,
+                message,
+            })?;
+        Ok(EncodedSourceChunks {
+            body: batch.into_bytes(bytes),
+            source_ms,
+            encode_ms: encode_started.elapsed().as_secs_f64() * 1_000.0,
+            chunk_count,
+        })
+    }
+
+    pub(crate) fn retire_source_stream(
+        &self,
+        query: RenderStreamRetireQuery,
+    ) -> Result<(), SceneError> {
+        retire_stream(
+            query.render_client,
+            query.render_stream,
+            query.through_generation,
+        )
+        .map_err(|message| SceneError {
+            kind: SceneErrorKind::Internal,
+            message,
+        })
+    }
+
+    fn prepare_session(
+        session: &mut LocalSession,
+        query: &ScenePlanParameters,
+        excluded: &[(u64, usize)],
+        isosurfaces: &[(u64, usize, f32)],
+        authorities: &[newvolim_protocol::LayerSourceAuthority],
+    ) -> Result<(), String> {
+        if let Some(timepoint) = query.timepoint {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
+        apply_tile_recipe(session, query.recipe.as_ref())?;
+        apply_volume_overrides(session, excluded, isosurfaces)?;
+        validate_plan_authorities(session, authorities)
+    }
+}
 
 pub(crate) type ScenePlanParts = (
     NativePortableDrawRequest,

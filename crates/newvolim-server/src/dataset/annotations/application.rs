@@ -5,7 +5,7 @@ use super::{
 use crate::annotation_store::interchange::qupath_geojson;
 use crate::{
     annotation_store::AnnotationStore, dataset::imaging::apply_tile_recipe,
-    session_store::SessionStore,
+    server_services::scoped_blocking, session_store::SessionStore,
 };
 use newvolim_api_contracts::endpoints::{
     AnnotationDatasetSource, AnnotationImageInstance, InstanceAnnotationSources,
@@ -16,19 +16,42 @@ use newvolim_protocol::{
     AnnotationLayerCreateRequest, AnnotationSaveReport, RoiSaveReport, RoiTableSummary,
 };
 use newvolim_scene::authoring::Annotation as AuthoredAnnotation;
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
-pub(super) struct AnnotationApplication<'a> {
-    annotations: &'a AnnotationStore,
-    sessions: &'a SessionStore,
+#[derive(Clone)]
+pub(super) struct AnnotationApplication {
+    annotations: AnnotationStore,
+    sessions: SessionStore,
 }
 
-impl<'a> AnnotationApplication<'a> {
-    pub(super) fn new(annotations: &'a AnnotationStore, sessions: &'a SessionStore) -> Self {
+impl AnnotationApplication {
+    pub(super) fn new(annotations: AnnotationStore, sessions: SessionStore) -> Self {
         Self {
             annotations,
             sessions,
         }
+    }
+
+    pub(super) async fn pick_surface(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        request: newvolim_protocol::LandmarkSurfacePickRequest,
+    ) -> Result<newvolim_protocol::LandmarkSurfacePickResponse, AnnotationError> {
+        let sessions = self.sessions.clone();
+        scoped_blocking(move || {
+            let session = sessions
+                .session_for(&dataset, &root)
+                .map_err(AnnotationError::bad_request)?;
+            service::pick_surface(session, request)
+        })
+        .await
+        .map_err(|_| {
+            AnnotationError::Internal("landmark surface picker stopped unexpectedly".into())
+        })?
     }
 
     pub(super) fn session(
@@ -58,7 +81,14 @@ impl<'a> AnnotationApplication<'a> {
         root: &Path,
         query: newvolim_protocol::AnnotationSceneQuery,
     ) -> Result<Vec<u32>, AnnotationError> {
-        service::project_annotations(self.sessions, self.annotations, roots, dataset, root, query)
+        service::project_annotations(
+            &self.sessions,
+            &self.annotations,
+            roots,
+            dataset,
+            root,
+            query,
+        )
     }
 
     pub(super) fn layers(
@@ -365,8 +395,8 @@ impl<'a> AnnotationApplication<'a> {
         apply_tile_recipe(session, recipe).map_err(AnnotationError::bad_request)?;
         bind_instance_annotations(
             session,
-            self.sessions,
-            self.annotations,
+            &self.sessions,
+            &self.annotations,
             roots,
             scene_layers,
         )

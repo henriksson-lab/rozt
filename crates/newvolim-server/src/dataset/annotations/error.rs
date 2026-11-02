@@ -3,6 +3,7 @@ pub(super) enum AnnotationError {
     BadRequest(String),
     NotFound(String),
     Unprocessable(String),
+    Internal(String),
 }
 
 impl AnnotationError {
@@ -16,9 +17,10 @@ impl AnnotationError {
 
     pub(super) fn message(&self) -> &str {
         match self {
-            Self::BadRequest(message) | Self::NotFound(message) | Self::Unprocessable(message) => {
-                message
-            }
+            Self::BadRequest(message)
+            | Self::NotFound(message)
+            | Self::Unprocessable(message)
+            | Self::Internal(message) => message,
         }
     }
 }

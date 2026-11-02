@@ -1,10 +1,8 @@
 use super::{
     application::AnnotationApplication, error::AnnotationError, model::AnnotationLayerResponse,
-    service,
 };
 use crate::app_state::AppState;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::server_services::scoped_blocking;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderValue, StatusCode},
@@ -26,8 +24,8 @@ pub(crate) fn annotation_dataset(
     state.resolve_features(dataset)
 }
 
-fn annotation_application(state: &AppState) -> AnnotationApplication<'_> {
-    AnnotationApplication::new(&state.annotations, &state.sessions)
+fn annotation_application(state: &AppState) -> AnnotationApplication {
+    AnnotationApplication::new(state.annotations.clone(), state.sessions.clone())
 }
 
 fn annotation_error(error: AnnotationError) -> CanonicalApiError {
@@ -35,6 +33,7 @@ fn annotation_error(error: AnnotationError) -> CanonicalApiError {
         AnnotationError::BadRequest(_) => StatusCode::BAD_REQUEST,
         AnnotationError::NotFound(_) => StatusCode::NOT_FOUND,
         AnnotationError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        AnnotationError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     CanonicalApiError::new(status, error.message().to_owned())
 }
@@ -423,17 +422,9 @@ pub(crate) async fn landmark_surface_pick(
     Json(request): Json<newvolim_protocol::LandmarkSurfacePickRequest>,
 ) -> Result<Json<newvolim_protocol::LandmarkSurfacePickResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
-    let session = annotation_application(&state)
-        .session(&dataset, &root)
-        .map_err(annotation_error)?;
-    scoped_blocking(move || service::pick_surface(session, request))
+    annotation_application(&state)
+        .pick_surface(dataset, root, request)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "landmark surface picker stopped unexpectedly".into(),
-            )
-        })?
         .map(Json)
         .map_err(annotation_error)
 }
