@@ -207,6 +207,61 @@ class BenchmarkSummaryTests(unittest.TestCase):
         self.assertEqual(summary["presentedFrames"], 1)
         self.assertEqual(summary["allFrames"]["wallMs"]["median"], 12.0)
 
+    def test_scene_class_artifact_pins_p50_p95_and_exact_provenance(self) -> None:
+        summary = benchmark.summarize_frames(
+            [
+                {"type": "frame", "renderer": "palace-vulkan", "progress": "preview", "wallMs": 80.0, "renderMs": 70.0},
+                {"type": "frame", "renderer": "palace-vulkan", "progress": "preview", "wallMs": 10.0, "renderMs": 8.0},
+                {"type": "frame", "renderer": "palace-vulkan", "progress": "preview", "wallMs": 20.0, "renderMs": 16.0},
+            ]
+        )
+        identity = {"configurationId": "sha256:fixture", "durableComparison": True}
+
+        artifact = benchmark.performance_artifact(summary, "simple-volume", identity)
+
+        self.assertEqual(artifact["schemaVersion"], 1)
+        self.assertEqual(artifact["warmFrameCount"], 2)
+        self.assertEqual(artifact["metrics"]["wallMs"]["p50Ms"], 15.0)
+        self.assertEqual(artifact["metrics"]["wallMs"]["p95Ms"], 20.0)
+        self.assertIs(artifact["provenance"], identity)
+
+    def test_scene_class_budget_checks_both_p50_and_p95(self) -> None:
+        artifact = {
+            "schemaVersion": 1,
+            "sceneClass": "simple-volume",
+            "warmFrameCount": 24,
+            "metrics": {
+                "wallMs": {"p50Ms": 18.0, "p95Ms": 26.0, "maxMs": 30.0},
+                "renderMs": {"p50Ms": 15.0, "p95Ms": 20.0, "maxMs": 23.0},
+            },
+            "provenance": {},
+        }
+        budget = {
+            "schemaVersion": 1,
+            "sceneClasses": {
+                "simple-volume": {
+                    "minimumWarmFrames": 25,
+                    "metrics": {
+                        "wallMs": {"p50Ms": 20.0, "p95Ms": 24.0},
+                        "renderMs": {"p50Ms": 18.0, "p95Ms": 22.0},
+                    },
+                }
+            },
+        }
+
+        problems = benchmark.check_performance_budget(artifact, budget)
+
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(any("below required 25" in problem for problem in problems))
+        self.assertTrue(any("wallMs p95Ms" in problem for problem in problems))
+
+    def test_scene_class_budget_refuses_unknown_class(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no scene class"):
+            benchmark.check_performance_budget(
+                {"sceneClass": "combined", "metrics": {}, "warmFrameCount": 25},
+                {"schemaVersion": 1, "sceneClasses": {}},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

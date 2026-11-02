@@ -19,6 +19,9 @@ import urllib.request
 import benchmark_provenance as provenance
 
 
+PERFORMANCE_ARTIFACT_SCHEMA = 1
+
+
 def send_frame(stream: socket.socket, opcode: int, payload: bytes) -> None:
     mask = os.urandom(4)
     length = len(payload)
@@ -190,6 +193,76 @@ def summarize_frames(report: list[dict[str, object]]) -> dict[str, object]:
         "warmFrames": phase_summary(warm) if warm else {},
         "warmFrameCount": len(warm),
     }
+
+
+def performance_artifact(
+    summary: dict[str, object], scene_class: str, benchmark_identity: dict[str, object]
+) -> dict[str, object]:
+    """Build a durable, machine-checkable p50/p95 observation for one scene class."""
+    warm = summary.get("warmFrames", {})
+    assert isinstance(warm, dict)
+    metrics = {
+        name: {
+            "p50Ms": values["median"],
+            "p95Ms": values["p95"],
+            "maxMs": values["max"],
+        }
+        for name, values in warm.items()
+        if isinstance(values, dict)
+        and all(key in values for key in ("median", "p95", "max"))
+    }
+    return {
+        "schemaVersion": PERFORMANCE_ARTIFACT_SCHEMA,
+        "sceneClass": scene_class,
+        "warmFrameCount": summary.get("warmFrameCount", 0),
+        "metrics": metrics,
+        "provenance": benchmark_identity,
+    }
+
+
+def check_performance_budget(
+    artifact: dict[str, object], budget_document: dict[str, object]
+) -> list[str]:
+    """Compare an observation to the exact scene-class budget it names."""
+    if budget_document.get("schemaVersion") != PERFORMANCE_ARTIFACT_SCHEMA:
+        raise ValueError("performance budget has an unsupported schemaVersion")
+    scene_class = artifact.get("sceneClass")
+    classes = budget_document.get("sceneClasses")
+    if not isinstance(classes, dict) or scene_class not in classes:
+        raise ValueError(f"performance budget has no scene class {scene_class!r}")
+    budget = classes[scene_class]
+    if not isinstance(budget, dict):
+        raise ValueError(f"performance budget for {scene_class!r} is not an object")
+    minimum = int(budget.get("minimumWarmFrames", 0))
+    observed_count = int(artifact.get("warmFrameCount", 0))
+    problems = []
+    if observed_count < minimum:
+        problems.append(
+            f"{scene_class}: {observed_count} warm frames is below required {minimum}"
+        )
+    observed_metrics = artifact.get("metrics")
+    thresholds = budget.get("metrics")
+    if not isinstance(observed_metrics, dict) or not isinstance(thresholds, dict):
+        raise ValueError("performance artifact/budget metrics must be objects")
+    for metric, limits in thresholds.items():
+        if not isinstance(limits, dict):
+            raise ValueError(f"performance budget metric {metric!r} is not an object")
+        observed = observed_metrics.get(metric)
+        if not isinstance(observed, dict):
+            problems.append(f"{scene_class}: observation omitted metric {metric}")
+            continue
+        for percentile_name in ("p50Ms", "p95Ms"):
+            maximum = limits.get(percentile_name)
+            if maximum is None:
+                continue
+            maximum = float(maximum)
+            actual = float(observed[percentile_name])
+            if actual > maximum:
+                problems.append(
+                    f"{scene_class} {metric} {percentile_name} {actual:.3f} ms "
+                    f"exceeds {maximum:.3f} ms"
+                )
+    return problems
 
 
 def decode_binary_volume(payload: bytes) -> tuple[dict[str, object], bytes]:
@@ -476,6 +549,20 @@ def main() -> int:
     )
     parser.add_argument("--max-warm-median-wall-ms", type=float)
     parser.add_argument("--max-warm-median-render-ms", type=float)
+    parser.add_argument("--max-warm-p95-wall-ms", type=float)
+    parser.add_argument("--max-warm-p95-render-ms", type=float)
+    parser.add_argument(
+        "--scene-class",
+        help="stable class name recorded in a p50/p95 performance artifact",
+    )
+    parser.add_argument(
+        "--performance-budget",
+        help="versioned JSON p50/p95 budget; requires --scene-class",
+    )
+    parser.add_argument(
+        "--performance-artifact",
+        help="write the versioned observation and exact benchmark provenance as JSON",
+    )
     parser.add_argument(
         "--server-build-id",
         help="exact deployed revision/build ID (or set ROZT_BUILD_ID)",
@@ -509,10 +596,17 @@ def main() -> int:
     ):
         parser.error("--channel-window must contain two increasing finite values")
     args.channel_window = channel_window
-    for name in ("max_warm_median_wall_ms", "max_warm_median_render_ms"):
+    for name in (
+        "max_warm_median_wall_ms",
+        "max_warm_median_render_ms",
+        "max_warm_p95_wall_ms",
+        "max_warm_p95_render_ms",
+    ):
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value <= 0.0):
             parser.error(f"--{name.replace('_', '-')} must be a positive finite number")
+    if (args.performance_budget or args.performance_artifact) and not args.scene_class:
+        parser.error("--performance-budget/--performance-artifact require --scene-class")
     view_scope = None if args.legacy_scene else (
         args.view_scope or bootstrap_view_scope(args.url, args.timeout_seconds)
     )
@@ -622,6 +716,14 @@ def main() -> int:
         harness_files=[__file__, provenance.__file__],
     )
     summary["provenance"] = benchmark_identity
+    artifact = None
+    if args.scene_class:
+        artifact = performance_artifact(summary, args.scene_class, benchmark_identity)
+        summary["performanceArtifact"] = artifact
+    if args.performance_artifact:
+        with open(args.performance_artifact, "w", encoding="utf-8") as output:
+            json.dump(artifact, output, indent=2, sort_keys=True)
+            output.write("\n")
     if args.summary_only:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
@@ -652,6 +754,28 @@ def main() -> int:
                 f"warm median render time {median:.3f} ms exceeds "
                 f"{args.max_warm_median_render_ms:.3f} ms"
             )
+    for argument, metric in (
+        ("max_warm_p95_wall_ms", "wallMs"),
+        ("max_warm_p95_render_ms", "renderMs"),
+    ):
+        maximum = getattr(args, argument)
+        if maximum is None:
+            continue
+        values = [float(entry[metric]) for entry in warm if metric in entry]
+        if not values:
+            raise RuntimeError(f"warm {metric} p95 threshold needs visible warm frames")
+        observed = percentile(values, 0.95)
+        if observed > maximum:
+            raise RuntimeError(
+                f"warm {metric} p95 {observed:.3f} ms exceeds {maximum:.3f} ms"
+            )
+    if args.performance_budget:
+        assert artifact is not None
+        with open(args.performance_budget, encoding="utf-8") as source:
+            budget_document = json.load(source)
+        problems = check_performance_budget(artifact, budget_document)
+        if problems:
+            raise RuntimeError("performance budget failed: " + "; ".join(problems))
     return 0
 
 
