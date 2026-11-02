@@ -62,7 +62,7 @@ use resources::SessionResources;
 
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
 #[derive(Clone, Copy)]
-pub struct Session {
+pub(in crate::app) struct Session {
     capabilities: SessionCapabilities,
     /// Active-tab scientific state is owned by domain stores. Components address these owners
     /// directly; the composition root does not mirror their projections as compatibility fields.
@@ -820,7 +820,7 @@ impl Session {
         });
     }
 
-    pub(in crate::app) fn execute_feature_effects(self, effects: FeatureEffects) {
+    fn execute_feature_effects(self, effects: FeatureEffects) {
         if effects.label_presentation {
             self.resources
                 .features()

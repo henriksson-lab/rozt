@@ -8,6 +8,7 @@ use crate::api::{
     SamPreviewRequest, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
     SamPropagationRequest, SamWorkAreaChannel, SamWorkAreaImageRecipe, SAM_MASK_TILE_SIDE,
 };
+use crate::app::core::sam_mask_raster::{rasterize_sam_mask_tiles, sam_prompts_can_preview};
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::http_client::{
     delete_route, get_route, get_route_bytes, patch_route_binary, post_route, post_route_bytes,
@@ -15,7 +16,6 @@ use crate::app::http_client::{
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::segmentation_store::SegmentationDomainStore;
-use crate::app::view::overlay_components::{rasterize_sam_mask_tiles, sam_prompts_can_preview};
 use crate::dataset_workspace::DatasetCommand;
 use crate::overlay_colors::assign_distinct_colors;
 use crate::ui_capabilities::PaneCapability as PanePreset;

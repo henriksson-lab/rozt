@@ -380,7 +380,7 @@ use services::{dataset_resource_pool, dataset_tab_session};
 pub type Plane = OrthogonalPlane;
 
 /// Two-dimensional label sources have no Z samples and therefore expose only their XY plane.
-use view::raw_plane_components::label_supports_plane;
+use core::plane_support::label_supports_plane;
 
 fn saved_analysis_split_ratio() -> f64 {
     window()
@@ -490,7 +490,7 @@ fn default_sam_label_schema() -> AnnotationClassSchema {
 }
 
 use dataset_tab_session::DatasetRuntimeCommand;
-pub use session::Session;
+pub(in crate::app) use session::Session;
 use session::SessionUiCommand;
 
 // ---- the browser renderer's plumbing -------------------------------------------------------
@@ -979,8 +979,7 @@ use workspace_components::measurement_lut_gradient;
 use workspace_components::profile_length_label;
 use workspace_components::ViewerShell;
 
-use raw_plane_components::annotation_geometry;
-use raw_plane_components::annotation_svg_path;
+use core::annotation_geometry::{annotation_geometry, annotation_svg_path};
 use raw_plane_components::annotation_z_fade;
 use raw_plane_components::build_raw_plane_tiles;
 use raw_plane_components::closest_annotation_edge;
@@ -1000,13 +999,13 @@ use view::raw_plane_components;
 use ortho_components::OrthoPaneLeaf;
 use view::ortho_components;
 
+use core::sam_mask_raster::rasterize_sam_mask_tiles;
+use core::sam_mask_raster::sam_prompts_can_preview;
 use overlay_components::apply_sam_preview_corrections;
 use overlay_components::draw_object_overlay;
 use overlay_components::draw_sam_mask_preview;
-use overlay_components::rasterize_sam_mask_tiles;
 use overlay_components::sam_mask_svg_path;
 use overlay_components::sam_mask_value_at;
-use overlay_components::sam_prompts_can_preview;
 use view::overlay_components;
 
 use features::measurements::gating_state::{

@@ -182,6 +182,10 @@ impl DatasetRequestContext {
     pub(in crate::app) fn accepts(&self) -> bool {
         self.authority.accepts(&self.identity)
     }
+
+    pub(in crate::app) fn accepts_resource(&self, kind: &'static str, token: RequestToken) -> bool {
+        self.authority.accepts_resource(&self.identity, kind, token)
+    }
 }
 
 fn connection_epoch_matches(current: u64, captured: u64) -> bool {

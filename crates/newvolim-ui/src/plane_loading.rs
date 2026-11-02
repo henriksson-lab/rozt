@@ -2,7 +2,6 @@
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::{LayerChannelSummary, SourceChunkValues};
-#[cfg(target_arch = "wasm32")]
 use crate::dataset_workspace::DatasetAuthority;
 use crate::lifecycle::{CancellationSource, CancellationToken, RequestToken, ResourceLifecycle};
 #[cfg(target_arch = "wasm32")]
@@ -79,15 +78,6 @@ pub(crate) struct RawChunkCache(
 
 #[cfg(target_arch = "wasm32")]
 impl RawChunkCache {
-    pub(crate) fn new(authority: DatasetAuthority, budget: usize) -> Self {
-        Self(
-            Rc::new(RefCell::new(ResourceCache::new(budget, |values| {
-                values.byte_len()
-            }))),
-            authority,
-        )
-    }
-
     pub(crate) fn key(&self, request: &RawChunkRequest) -> RawChunkKey {
         RawChunkKey {
             authority: self.1.clone(),
@@ -227,8 +217,9 @@ pub(crate) struct RawLabelTileCache(
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RawLabelTileKey {
-    pub(crate) origin: String,
-    pub(crate) dataset: String,
+    /// Full immutable catalogue authority. Label tiles share one aggregate cache across every
+    /// open source, so a route/display name alone is not a sufficient cache namespace.
+    pub(crate) authority: DatasetAuthority,
     pub(crate) label: String,
     pub(crate) plane: u8,
     pub(crate) level: u32,
@@ -236,8 +227,6 @@ pub(crate) struct RawLabelTileKey {
     pub(crate) tile_u: u32,
     pub(crate) tile_v: u32,
     pub(crate) timepoint: u32,
-    pub(crate) source_revision: String,
-    pub(crate) publication: PinnedDatasetVersion,
     pub(crate) content_revision: String,
     pub(crate) label_revision: u64,
 }
@@ -494,10 +483,15 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
 
-    fn label_key(origin: &str) -> RawLabelTileKey {
+    fn label_key(source_id: &str) -> RawLabelTileKey {
         RawLabelTileKey {
-            origin: origin.into(),
-            dataset: "image".into(),
+            authority: DatasetAuthority {
+                origin: "https://one.test".into(),
+                source_id: source_id.into(),
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("image".into()).unwrap(),
+                publication: PinnedDatasetVersion::new(NonZeroU64::new(1).unwrap()),
+                source_revision: "source-r1".into(),
+            },
             label: "cells".into(),
             plane: 0,
             level: 0,
@@ -505,8 +499,6 @@ mod tests {
             tile_u: 0,
             tile_v: 0,
             timepoint: 0,
-            source_revision: "source-r1".into(),
-            publication: PinnedDatasetVersion::new(NonZeroU64::new(1).unwrap()),
             content_revision: "labels-r1".into(),
             label_revision: 1,
         }
@@ -516,7 +508,7 @@ mod tests {
     fn cache_clones_share_values_but_authority_keys_do_not_alias() {
         let main = RawLabelTileCache::default();
         let analysis = main.clone();
-        let key = label_key("https://one.test");
+        let key = label_key("source-one");
         let claim = main.claim_fetch(&key).expect("one fetch owner");
         claim.complete(Arc::new(BinaryLabelTile {
             texture_width: 1,
@@ -528,7 +520,7 @@ mod tests {
             ids: vec![7],
         }));
         assert_eq!(analysis.get(&key).unwrap().ids, [7]);
-        assert!(analysis.get(&label_key("https://two.test")).is_none());
+        assert!(analysis.get(&label_key("source-two")).is_none());
     }
 
     #[test]

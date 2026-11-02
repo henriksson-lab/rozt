@@ -4,6 +4,7 @@ use crate::api::{
     SamPointPrompt,
 };
 use crate::app::application::session::Session;
+use crate::app::core::annotation_geometry::{annotation_geometry, annotation_svg_path};
 use crate::app::features::annotations::instance_annotations;
 use crate::app::features::annotations::instance_annotations::PeerAnnotations;
 use crate::app::features::annotations::instance_overlays::InstanceOverlayPlane;
@@ -21,9 +22,8 @@ use crate::app::view::overlay_components::{
     apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,
 };
 use crate::app::view::raw_plane_components::{
-    annotation_geometry, annotation_svg_path, annotation_z_fade, closest_annotation_edge,
-    implicitly_inspects_lineage, is_rectangle_annotation, move_annotation_drag, selected_handle,
-    RawPlaneCanvas,
+    annotation_z_fade, closest_annotation_edge, implicitly_inspects_lineage,
+    is_rectangle_annotation, move_annotation_drag, selected_handle, RawPlaneCanvas,
 };
 use crate::app::view::raw_plane_components::{AnnotationDrag, AnnotationHandle};
 use crate::app::view::workspace_components::profile_length_label;

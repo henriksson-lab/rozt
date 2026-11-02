@@ -16,7 +16,7 @@ mod tests {
     }
 
     fn session_declaration() -> &'static str {
-        let source = include_str!("app/services/session.rs");
+        let source = include_str!("app/application/session/mod.rs");
         let (_, tail) = source
             .split_once("pub struct Session {")
             .expect("Session declaration");
@@ -46,7 +46,7 @@ mod tests {
             field_count <= 50,
             "Session grew beyond its reviewed composition-root field budget: {field_count}"
         );
-        for owner in ["analysis:", "tab_owners:", "dataset_resources:"] {
+        for owner in ["analysis:", "resources:", "workspace_requests:"] {
             assert!(declaration.contains(owner), "missing domain owner {owner}");
         }
 
@@ -133,6 +133,21 @@ mod tests {
             assert!(
                 !declaration.contains(forbidden),
                 "Session reintroduced store-owned state: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn application_layer_never_depends_on_view_modules() {
+        let mut sources = Vec::new();
+        rust_sources_below(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/application"),
+            &mut sources,
+        );
+        for source in sources {
+            assert!(
+                !source.contains("crate::app::view::"),
+                "application code imported a presentation module"
             );
         }
     }
@@ -340,9 +355,10 @@ mod tests {
 
     #[test]
     fn catalogue_request_epoch_is_owned_not_a_public_signal() {
-        let session = include_str!("app/services/session.rs");
-        assert!(session.contains("struct CatalogRefreshAuthority(StoredValue<u64>)"));
-        assert!(!session.contains("catalog_refresh_generation:"));
+        let requests = include_str!("app/application/session/requests.rs");
+        assert!(requests.contains("catalog: StoredValue<u64"));
+        assert!(requests.contains("fn begin_catalog"));
+        assert!(!requests.contains("pub catalog:"));
         let catalog = include_str!("app/view/catalog_components.rs");
         for bypass in [
             "catalog_refresh.0",
@@ -426,19 +442,19 @@ mod tests {
 
     #[test]
     fn optional_overlay_sessions_apply_compiled_projection_before_loading() {
-        let annotations = include_str!("app/features/annotations/session.rs");
+        let annotations = include_str!("app/application/session/annotations.rs");
         assert!(annotations.contains("OverlayCapability::Annotations"));
         assert!(annotations.contains("OverlayCapability::Landmarks"));
         assert!(annotations.contains("layers.retain"));
 
-        let measurements = include_str!("app/features/measurements/session.rs");
+        let measurements = include_str!("app/application/session/measurements.rs");
         for capability in ["Labels", "Measurements", "Tracking"] {
             assert!(
                 measurements.contains(&format!("OverlayCapability::{capability}")),
                 "missing compiled projection for {capability}"
             );
         }
-        let sam = include_str!("app/features/sam/preview/sam_adapter.rs");
+        let sam = include_str!("app/application/session/sam/sam_adapter.rs");
         assert!(sam.contains("OverlayCapability::SamObjects"));
     }
 
@@ -509,16 +525,10 @@ mod tests {
             "#[cfg(feature = \"ui-pane-gating\")]\n#[component]\npub(in crate::app) fn GatePanel"
         ));
 
-        let sam = include_str!("app/features/sam/mod.rs");
-        for module in ["areas", "preview"] {
-            assert!(
-                sam.contains(&format!(
-                    "#[cfg(any(feature = \"ui-ribbon-sam\", feature = \"ui-overlay-sam\"))]\npub(in crate::app) mod {module};"
-                )),
-                "SAM browser adapter {module} must be absent from feature-off builds"
-            );
-        }
-        assert!(sam.contains("mod unavailable;"));
+        let sam = include_str!("app/application/session/sam/mod.rs");
+        assert!(sam.contains(
+            "#[cfg(any(feature = \"ui-ribbon-sam\", feature = \"ui-overlay-sam\"))]\nmod sam_adapter;"
+        ));
 
         let tracking = include_str!("app/features/tracking/mod.rs");
         assert!(tracking.contains("pub(in crate::app) mod controller;"));
@@ -526,7 +536,7 @@ mod tests {
 
         let services = include_str!("app/services/mod.rs");
         assert!(services.contains("pub(in crate::app) mod layer_loader;"));
-        assert!(!include_str!("app/features/sam/preview.rs").contains("fn refresh_layers"));
+        assert!(!sam.contains("fn refresh_layers"));
     }
 
     #[test]
@@ -575,7 +585,7 @@ mod tests {
             .join("src/app/features/tracking/state.rs")
             .exists());
 
-        let jobs = include_str!("app/features/jobs/session.rs");
+        let jobs = include_str!("app/application/session/jobs.rs");
         assert!(jobs.contains("Always-on background-job application-service adapter"));
         assert!(!jobs.contains("#[component]"));
         assert!(!jobs.contains("view!"));

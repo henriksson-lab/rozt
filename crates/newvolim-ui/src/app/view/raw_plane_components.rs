@@ -32,9 +32,10 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
 pub(in crate::app) use super::raw_plane_annotations::{
-    annotation_geometry, annotation_svg_path, annotation_z_fade, closest_annotation_edge,
-    implicitly_inspects_lineage, is_rectangle_annotation, move_annotation_drag, selected_handle,
+    annotation_z_fade, closest_annotation_edge, implicitly_inspects_lineage,
+    is_rectangle_annotation, move_annotation_drag, selected_handle,
 };
+use crate::app::core::plane_support::label_supports_plane;
 
 const CHUNKS_PER_REQUEST: usize = 256;
 
@@ -49,10 +50,6 @@ extern "C" {
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_namespace = ["window", "newvolimPlaneWebGl"], js_name = hasTexture)]
     fn plane_webgl_has_texture(canvas: &web_sys::HtmlCanvasElement, key: &str) -> bool;
-}
-
-pub(in crate::app) fn label_supports_plane(shape_xyz: [u32; 3], plane: Plane) -> bool {
-    shape_xyz[2] > 1 || plane == Plane::Xy
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -952,8 +949,7 @@ async fn build_raw_label_tiles(
         for tile_v in minimum[1]..=maximum[1] {
             for tile_u in minimum[0]..=maximum[0] {
                 let key = RawLabelTileKey {
-                    origin: state.origin.clone(),
-                    dataset: state.dataset.clone(),
+                    authority: state.tab_id.authority.clone(),
                     label: layer.summary.name.clone(),
                     plane: plane.index() as u8,
                     level: level as u32,
@@ -961,8 +957,6 @@ async fn build_raw_label_tiles(
                     tile_u,
                     tile_v,
                     timepoint: state.timepoint,
-                    source_revision: state.source_revision.clone(),
-                    publication: state.publication,
                     content_revision: layer.summary.content_revision.clone(),
                     label_revision: state.label_content_revision,
                 };

@@ -4,12 +4,12 @@
 
 use std::collections::HashSet;
 
-use super::overlay_components::sam_prompts_can_preview;
 use crate::api::{
     AnnotationLayerKind, OrthogonalPlane, SamAcceptMode, SamPropagationDirection,
     SamPropagationState,
 };
 use crate::app::application::session::Session;
+use crate::app::core::sam_mask_raster::sam_prompts_can_preview;
 use crate::app::core::Camera;
 use crate::app::feature_store::LayerId;
 use crate::app::services::annotation_store::AnnotationCommand;

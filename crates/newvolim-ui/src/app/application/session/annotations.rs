@@ -6,13 +6,13 @@ use crate::api::{
     Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfaceTarget,
 };
+use crate::app::core::annotation_geometry::annotation_geometry;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::http_client::{delete_route, get_route, post_route, put_route, put_route_binary};
 use crate::app::services::annotation_store::{
     AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
 };
 use crate::app::services::measurement_store::LineProfileView;
-use crate::app::view::raw_plane_components::annotation_geometry;
 use crate::overlay_colors::assign_distinct_colors;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use leptos::prelude::*;
@@ -198,28 +198,28 @@ impl Session {
                 }
             }
         });
-        let origin = self.origin.get_untracked();
         let annotations = self.resources.annotations();
-        let request_identity = self.workspace_requests.identity();
-        spawn_local(async move {
-            let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsRoiTables>(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath { dataset },
-                &empty,
-            );
-            if let Ok(tables) = match target {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            } {
-                if request_identity
-                    .as_ref()
-                    .is_some_and(|identity| self.workspace_requests.accepts(identity))
-                {
-                    annotations.load_roi_tables(tables);
+        if let Some(context) = self.workspace_requests.context() {
+            spawn_local(async move {
+                let empty = newvolim_protocol::NoParameters {};
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::AnnotationsRoiTables>(
+                        context.origin(),
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: context.dataset().to_owned(),
+                        },
+                        &empty,
+                    );
+                if let Ok(tables) = match target {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                } {
+                    if context.accepts() {
+                        annotations.load_roi_tables(tables);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn set_annotation_layer_for_store(
@@ -379,15 +379,17 @@ impl Session {
         line: [[f64; 2]; 2],
         level: u32,
     ) {
-        let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
-            self.resources
-                .workspace()
-                .layers
-                .get_untracked()
-                .into_iter()
-                .next(),
-        ) else {
+        let Some(context) = self.workspace_requests.context() else {
+            return;
+        };
+        let Some(layer) = self
+            .resources
+            .workspace()
+            .layers
+            .get_untracked()
+            .into_iter()
+            .next()
+        else {
             return;
         };
         if self
@@ -427,29 +429,23 @@ impl Session {
                 ));
             return;
         }
-        let generation = self
-            .resources
-            .measurements()
-            .profile_generation()
-            .wrapping_add(1);
-        self.resources
-            .measurements()
-            .apply(crate::app::MeasurementCommand::Profile(
-                crate::app::ProfileTransition::RequestStarted {
-                    generation,
-                    view: LineProfileView {
-                        plane,
-                        line,
-                        level,
-                        response: None,
-                        loading: true,
-                        error: None,
-                    },
+        let measurements = self.resources.measurements();
+        let generation = measurements.profile_generation().wrapping_add(1);
+        measurements.apply(crate::app::MeasurementCommand::Profile(
+            crate::app::ProfileTransition::RequestStarted {
+                generation,
+                view: LineProfileView {
+                    plane,
+                    line,
+                    level,
+                    response: None,
+                    loading: true,
+                    error: None,
                 },
-            ));
-        let origin = self.origin.get_untracked();
+            },
+        ));
         let path = newvolim_api_contracts::endpoints::DatasetPlanePath {
-            dataset,
+            dataset: context.dataset().to_owned(),
             plane: plane.route_token().into(),
         };
         let query = newvolim_api_contracts::endpoints::PlaneProfileQuery {
@@ -468,22 +464,20 @@ impl Session {
         spawn_local(async move {
             let result = match api::route_target::<
                 newvolim_api_contracts::endpoints::DatasetPlaneProfile,
-            >(&origin, &path, &query)
+            >(context.origin(), &path, &query)
             {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            if self.resources.measurements().profile_generation() != generation {
+            if !context.accepts() || measurements.profile_generation() != generation {
                 return;
             }
-            self.resources
-                .measurements()
-                .apply(crate::app::MeasurementCommand::Profile(
-                    crate::app::ProfileTransition::RequestFinished {
-                        generation,
-                        result: result.map_err(|message| message.to_string()),
-                    },
-                ));
+            measurements.apply(crate::app::MeasurementCommand::Profile(
+                crate::app::ProfileTransition::RequestFinished {
+                    generation,
+                    result: result.map_err(|message| message.to_string()),
+                },
+            ));
         });
     }
 

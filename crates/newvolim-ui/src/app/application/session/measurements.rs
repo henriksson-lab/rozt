@@ -6,6 +6,7 @@ use crate::api::{
     GateReviewMutation, GateReviewOperation, LabelInspection, PaneTrails, PerPlane, ReviewMutation,
     ReviewOperation, SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest,
 };
+use crate::app::core::plane_support::label_supports_plane;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::labels::proofread::ProofContext;
 use crate::app::features::labels::ui_state::LabelUiState;
@@ -19,7 +20,6 @@ use crate::app::services::feature_store::{
 use crate::app::services::http_client::{
     delete_route, download_bytes, get_route, patch_route, post_route, post_route_bytes,
 };
-use crate::app::view::raw_plane_components::label_supports_plane;
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
 use crate::overlay_colors::assign_distinct_colors;

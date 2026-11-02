@@ -39,47 +39,34 @@ impl Session {
             .or_else(|| self.dataset.get_untracked())
     }
     pub(in crate::app) fn refresh_peer_annotations(self) {
-        let Some(dataset) = self.dataset.get_untracked() else {
-            return;
-        };
-        let origin = self.origin.get_untracked();
-        let Some(request_identity) = self.workspace_requests.identity() else {
+        let Some(context) = self.workspace_requests.context() else {
             return;
         };
         let Some(resource_token) = self.resources.begin_request("peer-annotations") else {
             return;
         };
         let annotations = self.resources.annotations();
+        let shell = self.shell;
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target =
                 api::route_target::<newvolim_api_contracts::endpoints::AnnotationsInstanceSources>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                    context.origin(),
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: context.dataset().to_owned(),
+                    },
                     &empty,
                 );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(sources)
-                    if self.workspace_requests.accepts_resource(
-                        &request_identity,
-                        "peer-annotations",
-                        resource_token,
-                    ) =>
-                {
+                Ok(sources) if context.accepts_resource("peer-annotations", resource_token) => {
                     annotations.refresh_peer_sources(sources.sources)
                 }
                 Ok(_) => {}
-                Err(e)
-                    if self.workspace_requests.accepts_resource(
-                        &request_identity,
-                        "peer-annotations",
-                        resource_token,
-                    ) =>
-                {
-                    self.fail(e.to_string())
+                Err(e) if context.accepts_resource("peer-annotations", resource_token) => {
+                    shell.fail(e.to_string())
                 }
                 Err(_) => {}
             }
