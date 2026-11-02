@@ -1,9 +1,11 @@
 //! Render request and presentation orchestration for the active session.
+mod binary_admission;
 mod clipboard_controller;
 mod frame_socket_controller;
 mod scene_mutation_transport;
 mod scene_request;
 
+use binary_admission::BinaryFrameAdmission;
 use clipboard_controller::{ClipboardWrite, ViewClipboardController};
 use frame_socket_controller::{FrameSocketController, FrameSocketPresentationPort};
 use scene_mutation_transport::SceneMutationTransport;
@@ -243,8 +245,9 @@ impl Session {
             },
             move || self.update_busy(),
         );
+        let origin = identity.origin.clone();
         if let Err(message) = FrameSocketController::open(
-            &identity.origin,
+            &origin,
             identity,
             self.workspace_requests,
             self.resources.render(),
@@ -1256,40 +1259,11 @@ impl Session {
 
     pub(in crate::app) fn handle_binary_volume_frame(self, frame: BinaryVolumeFrame) {
         let received_ms = js_sys::Date::now();
-        let request_id = frame.request_id;
-        let expected_scene = self
-            .resources
-            .render()
-            .transport()
-            .wire_scene()
-            .map(|(revision, _)| revision);
-        let request_start = self
-            .resources
-            .render()
-            .transport()
-            .request_start()
-            .filter(|start| start.request_id == request_id);
-        let latest_request = request_start.as_ref().is_some_and(|start| {
-            !start.owner_token.cancelled()
-                && self
-                    .resources
-                    .render()
-                    .transport()
-                    .lifecycle()
-                    .accepts(start.lifecycle_token, &start.presentation_key)
-        });
-        if frame.view_generation != request_id
-            || expected_scene != Some(frame.scene_revision)
-            || request_id <= self.resources.render().transport().last_presented_request()
-        {
-            self.resources
-                .render()
-                .apply(crate::app::services::render_store::RenderCommand::SupersededFrameObserved);
+        let Some(admission) = BinaryFrameAdmission::admit(self.resources.render(), &frame) else {
             return;
-        }
-        self.resources.render().apply(
-            crate::app::services::render_store::RenderCommand::PresentedRequestAdvanced(request_id),
-        );
+        };
+        let request_start = admission.request_start;
+        let latest_request = admission.latest_request;
         let timings = frame.timings;
         let render_ms = f64::from(timings.render_ms);
         let refinement_ms = f64::from(timings.refinement_ms);
