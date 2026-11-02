@@ -17,13 +17,13 @@ pub(super) use super::table_metadata::length_unit_meters;
 #[cfg(test)]
 pub(super) use super::table_metadata::physical_column_unit;
 use super::{
+    label_metadata::discover_region_graph,
     measured_features,
     model::{AtlasEntry, DatasetFeatures, LabelLayer, ObjectGrid, ObjectTable},
     object_io::{
         read_atlas, read_csv_table_with_identity, read_measurement_csv, read_measurement_parquet,
         read_native_object_table, read_parquet_table_with_identity,
     },
-    segment_map,
     table_metadata::measurement_binding,
 };
 
@@ -834,7 +834,7 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
         colors,
         properties,
         segment_map,
-        region_graph: segment_map::discover_region_graph(root),
+        region_graph: discover_region_graph(root),
         identity_graph,
         scoped_relations,
     })

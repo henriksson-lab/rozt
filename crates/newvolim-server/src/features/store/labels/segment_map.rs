@@ -44,38 +44,6 @@ use ngff_label_map::{
 
 use super::{identity_segment_maps::current, proofreading_context::ProofreadingContext};
 
-/// The `attributes.region_graph` of a label group, resolved to the file, if declared and valid.
-pub(in crate::features) fn discover_region_graph(label_dir: &Path) -> Option<PathBuf> {
-    let attributes = [label_dir.join("zarr.json"), label_dir.join(".zattrs")]
-        .into_iter()
-        .filter_map(|path| std::fs::read(path).ok())
-        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .find_map(|json| {
-            json.get("attributes")
-                .unwrap_or(&json)
-                .get("region_graph")
-                .cloned()
-        })?;
-    let version = attributes.get("version").and_then(|v| v.as_u64());
-    let format = attributes.get("format").and_then(|v| v.as_str());
-    let path = attributes.get("path").and_then(|v| v.as_str())?;
-    let relative = Path::new(path);
-    if version != Some(1)
-        || format.is_some_and(|f| f != "blockflow-rag")
-        || relative.is_absolute()
-        || relative
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-    {
-        eprintln!(
-            "label {}: ignoring its region graph declaration {attributes}",
-            label_dir.display()
-        );
-        return None;
-    }
-    Some(label_dir.join(relative))
-}
-
 /// A loaded region graph with its adjacency index.
 pub(super) struct RegionGraph {
     rag: Rag,

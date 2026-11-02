@@ -62,6 +62,7 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let tracking_service = include_str!("store/tracking/mod.rs");
     let feature_store = include_str!("store.rs");
     let table_metadata = include_str!("table_metadata.rs");
+    let label_metadata = include_str!("label_metadata.rs");
     let object_io = include_str!("object_io.rs");
     let measurements = include_str!("measured_features.rs");
     let segmentation_summary = include_str!("segmentation_summary.rs");
@@ -102,6 +103,11 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!object_io.contains("discovery::"));
     assert!(!object_io.contains("measured_features"));
     assert!(!measurements.contains("object_io::"));
+    assert!(!measurements.contains("FeatureStore"));
+    assert!(!measurements.contains("tracking_fixture"));
+    assert!(label_metadata.contains("fn discover_region_graph"));
+    assert!(!include_str!("discovery.rs").contains("segment_map::discover_region_graph"));
+    assert!(!segment_map_service.contains("fn discover_region_graph"));
     assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
     assert!(!segmentation_summary.contains("use super::*"));
     assert!(!root.contains("LabelIdentityResolver"));
@@ -2063,4 +2069,100 @@ fn physical_coordinate_tables_are_converted_to_level_zero_voxels() {
         .objects
         .iter()
         .all(|table| table.name != "unrecognized"));
+}
+
+fn publish_measurement_fixture(root: &std::path::Path, csv: &str) -> std::path::PathBuf {
+    let array = root.join("labels/cells/0");
+    fs::create_dir_all(&array).unwrap();
+    fs::write(array.join("zarr.json"), b"mask revision one").unwrap();
+    let table = root.join("tables/fluorescence");
+    fs::create_dir_all(&table).unwrap();
+    let descriptor = serde_json::json!({"label":"Green total", "unit":"camera count", "source":"Green", "statistic":"sum", "producer":"test"});
+    fs::write(
+        table.join(".zattrs"),
+        serde_json::to_vec(&serde_json::json!({
+            "rozt_features": {"version":1, "objects":"cells", "identityColumn":"detection_id",
+                "masks":"labels/cells/0", "masksSha256":super::measured_features::mask_digest(&array).unwrap(),
+                "columns":{"green_sum":descriptor,"all_missing":descriptor}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(table.join("table.csv"), csv).unwrap();
+    fs::write(
+        root.join("tables/cells/.zattrs"),
+        r#"{"region":{"path":"../../labels/cells"}}"#,
+    )
+    .unwrap();
+    array
+}
+
+#[test]
+fn joins_exact_ids_keeps_zero_and_null_and_only_published_features() {
+    let root = tracking_fixture();
+    publish_measurement_fixture(
+        root.path(),
+        "detection_id,green_sum,all_missing\n2,7,\n1,0,\n",
+    );
+    let store = FeatureStore::default();
+    let manifest = store.manifest(root.path()).unwrap();
+    let columns = &manifest
+        .objects
+        .iter()
+        .find(|object| object.name == "cells")
+        .unwrap()
+        .columns;
+    assert!(columns
+        .iter()
+        .any(|column| column.name == "fluorescence::all_missing" && column.range.is_none()));
+    assert!(!columns
+        .iter()
+        .any(|column| column.name.contains("phase_intensity")));
+    assert_eq!(
+        columns
+            .iter()
+            .find(|column| column.name == "fluorescence::green_sum")
+            .unwrap()
+            .feature
+            .as_ref()
+            .unwrap()
+            .label,
+        "Green total"
+    );
+    let lines = store
+        .tracking()
+        .tracking_series(root.path(), "cells", &[1, 3], "fluorescence::green_sum")
+        .unwrap();
+    assert_eq!(
+        lines[0]
+            .points
+            .iter()
+            .map(|point| point.value)
+            .collect::<Vec<_>>(),
+        vec![Some(0.0), Some(7.0)]
+    );
+    assert!(lines[1].points.iter().all(|point| point.value.is_none()));
+}
+
+#[test]
+fn rejects_duplicate_ids_and_stale_masks() {
+    let root = tracking_fixture();
+    let array = publish_measurement_fixture(
+        root.path(),
+        "detection_id,green_sum,all_missing\n1,2,\n1,3,\n",
+    );
+    assert!(FeatureStore::default()
+        .manifest(root.path())
+        .unwrap_err()
+        .contains("duplicate measurement"));
+    fs::write(
+        root.path().join("tables/fluorescence/table.csv"),
+        "detection_id,green_sum,all_missing\n1,2,\n",
+    )
+    .unwrap();
+    fs::write(array.join("chunk"), b"changed masks").unwrap();
+    assert!(FeatureStore::default()
+        .manifest(root.path())
+        .unwrap_err()
+        .contains("mask revision differs"));
 }
