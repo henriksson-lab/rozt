@@ -892,4 +892,10 @@ if rg -n '^use[[:space:]]+super::(\{|\*)' \
     status=1
 fi
 
+if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor|validate_definition_registry)\b' \
+    crates/newvolim-server/src/jobs/store/store.rs >/dev/null; then
+    echo 'durable job store must receive definition authority from composition, not import its parent' >&2
+    status=1
+fi
+
 exit "$status"

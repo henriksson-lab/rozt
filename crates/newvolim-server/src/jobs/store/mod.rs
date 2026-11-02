@@ -57,7 +57,9 @@ use lifecycle::{
     mark_summary_lost, quarantine_corrupt_record, recover_projection_transition,
     recovery_manifest_from_summary,
 };
-use model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use model::{
+    JobOutputRoot, ModelJobConfig, OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput,
+};
 
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
 #[cfg(test)]
@@ -393,6 +395,57 @@ pub(crate) use dataset_lease_manager::DatasetLeaseGuard;
 
 mod store;
 pub use store::JobStore;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_job_store(
+    root: PathBuf,
+    maximum_memory_per_node: u64,
+    cpus_per_node: u32,
+    gpus_per_node: u32,
+    gpu_kind: Option<String>,
+    wall_time_seconds: u64,
+    scratch_bytes: u64,
+    local_concurrency: usize,
+    local_total_memory: u64,
+    local_gpu_capacity: u32,
+    sam_checkpoint: Option<PathBuf>,
+    sam2_small_checkpoint: Option<PathBuf>,
+    sam2_base_plus_checkpoint: Option<PathBuf>,
+    sam2_large_checkpoint: Option<PathBuf>,
+    sam1_checkpoint: Option<PathBuf>,
+    cellpose: Option<ModelJobConfig>,
+    stardist: Option<ModelJobConfig>,
+    registration_executable: Option<PathBuf>,
+    bead_executable: Option<PathBuf>,
+    slurm: Option<SlurmBackendConfig>,
+    output_roots: Vec<JobOutputRoot>,
+) -> Result<JobStore, String> {
+    validate_definition_registry()?;
+    JobStore::open_with_registry(
+        &DEFINITION_REGISTRY,
+        root,
+        maximum_memory_per_node,
+        cpus_per_node,
+        gpus_per_node,
+        gpu_kind,
+        wall_time_seconds,
+        scratch_bytes,
+        local_concurrency,
+        local_total_memory,
+        local_gpu_capacity,
+        sam_checkpoint,
+        sam2_small_checkpoint,
+        sam2_base_plus_checkpoint,
+        sam2_large_checkpoint,
+        sam1_checkpoint,
+        cellpose,
+        stardist,
+        registration_executable,
+        bead_executable,
+        slurm,
+        output_roots,
+    )
+}
 
 mod job_monitor;
 use job_monitor::JobMonitor;

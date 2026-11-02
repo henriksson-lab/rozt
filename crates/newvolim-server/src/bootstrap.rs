@@ -58,7 +58,7 @@ use super::{
     CatalogSourceConfig, CheckpointDigestCache, CollectionCatalog, Command, CompressionLayer,
     CompressionLevel, CorsLayer, DatasetId, DatasetPixels, DatasetVersionStore, DefaultBodyLimit,
     Duration, FeatureStore, GuestCommand, HashMap, HashSet, HeaderName, HeaderValue,
-    JobBackendChoice, JobStore, LiveCatalogSnapshot, LocalSourcePolicy, Method, ModelCatalog,
+    JobBackendChoice, LiveCatalogSnapshot, LocalSourcePolicy, Method, ModelCatalog,
     ModelJobConfig, MovieStore, PalaceNativeConfig, Path, PathBuf, PersistedCatalogSnapshot,
     PlateCatalog, RegistryConfig, Router, RwLock, Sam2Variant, SamMaskStore, SamWorker,
     SegmentationModelRevision, ServeDir, SessionStore, SetResponseHeaderLayer, SlurmBackendConfig,
@@ -422,7 +422,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             poll_interval_ms: args.slurm_poll_interval_ms,
         }),
     };
-    let jobs = JobStore::open(
+    let jobs = crate::jobs::store::open_job_store(
         args.job_dir
             .or_else(default_job_dir)
             .ok_or("no writable job directory")?,

@@ -596,7 +596,7 @@ fn test_services() -> (JobStore, AuthStore) {
         "rozt-server-test-services-{}-{serial}",
         std::process::id()
     ));
-    let jobs = JobStore::open(
+    let jobs = crate::jobs::store::open_job_store(
         root.join("jobs"),
         128 * 1024 * 1024,
         1,

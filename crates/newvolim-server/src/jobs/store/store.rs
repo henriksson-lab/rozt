@@ -5,6 +5,7 @@ use super::definition_model::{
     DefinitionRuntime, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobResourcePolicy,
 };
+use super::definition_registry::DefinitionRegistry;
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
     ResolvedJobInput, ResolvedSeparateOutput,
@@ -20,25 +21,25 @@ use super::{
     add_job_scratch_artifacts, append_lifecycle_transition, broadcast, capability_child_path,
     cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
     cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
-    commit_projection_transition, definition_descriptor, executable_artifact, json,
-    lost_summary_from_manifest, mark_summary_lost, marker_owned_by_job, prepare_bead_overlay,
-    publish_sam_review, publish_separate_output, quarantine_corrupt_record, read_backend_handle,
-    rebase_sam_review, recover_projection_transition, recovery_manifest_from_summary,
-    remove_owned_tree, stable_output_dataset_name, validate_definition_registry,
-    validate_output_paths, verify_attempt_owner, Arc, BackendHandle, BackendLaunch, BackendState,
-    BatchBackend, BuiltinJobDefinition, ComputeBackendId, ComputeBackendRegistry,
-    CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet, InspectDatasetJobPayload,
-    JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
-    JobBatchSummary, JobCleanupStatus, JobCompatibilityResult, JobCoordinator, JobDefinitionId,
-    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
-    JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
-    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
-    JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent, JobResources,
-    JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend,
-    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, OsString, OwnedSemaphorePermit,
-    PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput, PinnedDatasetLocator,
-    SamJobReview, SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
-    SlurmBackendConfig, Uuid, Value, DEFINITION_REGISTRY, SAM_REVIEW_SCHEMA_VERSION,
+    commit_projection_transition, executable_artifact, json, lost_summary_from_manifest,
+    mark_summary_lost, marker_owned_by_job, prepare_bead_overlay, publish_sam_review,
+    publish_separate_output, quarantine_corrupt_record, read_backend_handle, rebase_sam_review,
+    recover_projection_transition, recovery_manifest_from_summary, remove_owned_tree,
+    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, Arc, BackendHandle,
+    BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition, ComputeBackendId,
+    ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet,
+    InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
+    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
+    JobCoordinator, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail,
+    JobEvent, JobEventPage, JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId,
+    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
+    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
+    JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
+    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
+    OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput,
+    PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload, Semaphore,
+    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, Uuid, Value,
+    SAM_REVIEW_SCHEMA_VERSION,
 };
 use repository_model::StoredJob;
 use std::{
@@ -48,6 +49,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct JobStore {
+    definition_registry: &'static DefinitionRegistry,
     repository: JobRepository,
     pub(super) admission_lock: Arc<Mutex<()>>,
     pub(super) profile: JobResources,
@@ -315,7 +317,7 @@ impl ExecutionPort for JobStore {
         id: &'a str,
         input: &'a ResolvedJobInput,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        match DEFINITION_REGISTRY.embedded_execution(definition) {
+        match self.definition_registry.embedded_execution(definition) {
             Ok(Some(execute)) => execute(self, id, input),
             Ok(None) => Box::pin(async { Err("job has no embedded handler".into()) }),
             Err(error) => Box::pin(async move { Err(error) }),
@@ -449,7 +451,7 @@ impl ExecutionPort for JobStore {
             "ROZT_MODEL_REGISTRY".into(),
             self.model_registry_root.as_os_str().to_owned(),
         ));
-        DEFINITION_REGISTRY.append_environment(
+        self.definition_registry.append_environment(
             &self.definition_runtime(),
             manifest,
             input,
@@ -875,7 +877,8 @@ impl JobStore {
     }
     pub const MAX_BATCH_JOBS: usize = 64;
 
-    pub fn open(
+    pub(super) fn open_with_registry(
+        definition_registry: &'static DefinitionRegistry,
         mut root: PathBuf,
         maximum_memory_per_node: u64,
         cpus_per_node: u32,
@@ -898,7 +901,6 @@ impl JobStore {
         slurm: Option<SlurmBackendConfig>,
         output_roots: Vec<JobOutputRoot>,
     ) -> Result<Self, String> {
-        validate_definition_registry()?;
         if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err(format!(
                 "job directory must not be a symlink: {}",
@@ -1036,6 +1038,7 @@ impl JobStore {
             revision
         };
         let store = Self {
+            definition_registry,
             repository: JobRepository::new(root, projection_revision, projection_events),
             admission_lock: Arc::new(Mutex::new(())),
             profile: JobResources {
@@ -1143,11 +1146,11 @@ impl JobStore {
     }
 
     pub(super) fn compute_definitions(&self) -> Vec<JobDefinitionSummary> {
-        DEFINITION_REGISTRY
+        self.definition_registry
             .descriptors()
             .filter(|descriptor| self.definition_available(*descriptor))
             .map(|descriptor| {
-                DEFINITION_REGISTRY.summary(
+                self.definition_registry.summary(
                     descriptor,
                     self.resources_for(descriptor),
                     self.artifact_for(descriptor).ok(),
@@ -1254,7 +1257,7 @@ impl JobStore {
         descriptor: JobDefinitionDescriptor,
         payload: &serde_json::Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-        DEFINITION_REGISTRY.model_artifacts(
+        self.definition_registry.model_artifacts(
             &self.definition_runtime(),
             descriptor.kind.id(),
             payload,
@@ -1268,9 +1271,13 @@ impl JobStore {
         request: &JobSubmission,
         input_root: &Path,
     ) -> Result<(), String> {
-        DEFINITION_REGISTRY.validate_payload(
+        self.definition_registry.validate_payload(
             &request.definition_id,
-            JobDefinitionVersion(definition_descriptor(&request.definition_id)?.version),
+            JobDefinitionVersion(
+                self.definition_registry
+                    .descriptor(&request.definition_id)?
+                    .version,
+            ),
             request.payload.clone(),
         )?;
         self.definitions()
@@ -1278,7 +1285,8 @@ impl JobStore {
             .find(|definition| definition.id == request.definition_id)
             .ok_or_else(|| format!("unknown job definition {}", request.definition_id))?;
         self.resolve_separate_output(
-            definition_descriptor(&request.definition_id)?,
+            self.definition_registry
+                .descriptor(&request.definition_id)?,
             &request.output,
             "batch-preflight",
             input_root,
@@ -1394,8 +1402,10 @@ impl JobStore {
         } else {
             self.admit_job_capacity(&submitter)?;
         }
-        let descriptor = definition_descriptor(&request.definition_id)?;
-        let payload = DEFINITION_REGISTRY.validate_payload(
+        let descriptor = self
+            .definition_registry
+            .descriptor(&request.definition_id)?;
+        let payload = self.definition_registry.validate_payload(
             &request.definition_id,
             JobDefinitionVersion(descriptor.version),
             request.payload,
@@ -1542,7 +1552,9 @@ impl JobStore {
         write_json_atomic(&directory.join("manifest.json"), &manifest)?;
         write_json_atomic(
             &directory.join("cleanup/ownership.json"),
-            &DEFINITION_REGISTRY.owned_artifacts(&request.definition_id, &manifest)?,
+            &self
+                .definition_registry
+                .owned_artifacts(&request.definition_id, &manifest)?,
         )?;
         commit_projection_transition(
             &self.root(),

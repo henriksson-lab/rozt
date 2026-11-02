@@ -137,7 +137,7 @@ fn bead_store_with_validator_and_output_roots(
     validator: DatasetVersionValidator,
     output_roots: Vec<JobOutputRoot>,
 ) -> JobStore {
-    let store = JobStore::open(
+    let store = open_job_store(
         root.join("jobs"),
         128 * 1024 * 1024,
         2,
