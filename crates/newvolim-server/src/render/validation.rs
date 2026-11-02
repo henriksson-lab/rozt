@@ -3,7 +3,7 @@ use std::path::Path;
 
 use newvolim_protocol::RenderView;
 
-use crate::MAX_FRAME_PIXELS;
+use crate::http::limits::MAX_FRAME_PIXELS;
 #[cfg(test)]
 use newvolim_io::{read_array_info, read_dataset_metadata};
 

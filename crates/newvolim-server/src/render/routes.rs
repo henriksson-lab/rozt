@@ -1,8 +1,10 @@
+use crate::http::limits::MAX_SOCKET_REQUEST_BYTES;
+use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::dispatcher::pending::PENDING_SESSION_LIMIT_MESSAGE;
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
 use crate::{
     apply_channel_edit, apply_layer_visibility, default_slice_axis, SocketRequest,
-    MAX_SOCKET_REQUEST_BYTES, PALACE_REFINEMENT_IDLE, REQUEST_VIEW_SCOPE,
+    PALACE_REFINEMENT_IDLE,
 };
 use crate::{
     current_view_scope, endpoints, header, is_unrenderable, mpsc, oneshot, AppState, Arc,

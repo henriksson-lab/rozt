@@ -1,16 +1,17 @@
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
+use crate::render::frame::service::render_volume_frame;
 #[cfg(test)]
 use crate::{
     is_dataset_name, movie_job, portable_orthogonal_slice_pngs_for_view,
     render_local_zarr_orthogonal_at_png, PathBuf, RenderedOrthogonal,
 };
 use crate::{
-    mpsc, render_volume_frame, scoped_blocking, Arc, CameraControls, FeatureStore, FrameJob,
-    FrameSize, HashMap, HashSet, Instant, LocalSession, MarkerSet, ObjectOverlayRequest,
-    PalaceNativeConfig, PalaceNativeService, Path, PendingJobs, PersistentRefineResult,
-    PreparedSceneBuilder, PreparedScientificScene, RenderCompletion, RenderDispatchCommand,
-    RenderOutput, RenderStageRelease, RenderView, RenderedFrame, RenderedRefinement,
-    SelectedLabel3dRequest, SessionId, VolumeImageCodec, VolumeRenderIntent, VolumeRenderWork,
+    mpsc, scoped_blocking, Arc, CameraControls, FeatureStore, FrameJob, FrameSize, HashMap,
+    HashSet, Instant, LocalSession, MarkerSet, ObjectOverlayRequest, PalaceNativeConfig,
+    PalaceNativeService, Path, PendingJobs, PersistentRefineResult, PreparedSceneBuilder,
+    PreparedScientificScene, RenderCompletion, RenderDispatchCommand, RenderOutput,
+    RenderStageRelease, RenderView, RenderedFrame, RenderedRefinement, SelectedLabel3dRequest,
+    SessionId, VolumeImageCodec, VolumeRenderIntent, VolumeRenderWork,
 };
 #[cfg(feature = "renderer-native")]
 use crate::{palace_native_scalar_request, PALACE_REFINEMENT_BUDGET};

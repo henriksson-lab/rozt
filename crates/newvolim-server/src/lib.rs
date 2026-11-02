@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -52,9 +52,6 @@ use dataset_version_store::DatasetVersionStore;
 use features::FeatureStore;
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
-use newvolim_render::planner::{
-    finish_composition, CompositionSemantic, ExecutedComposition, OverlayOwner, RenderBackend,
-};
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
 use upload_store::{UploadStore, UPLOAD_CHUNK_SIZE};
@@ -99,11 +96,10 @@ use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
 use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
-        composite_scene_overlays, demand_scene_plan_only, empty_scene_frame,
-        execute_portable_render_plan, palace_annotation_primitives, planned_scene_route_frame,
-        portable_plane_crop_rgba, portable_plane_line_profile, portable_pyramid_shapes_xyz,
-        portable_xy_crop_rgba, rgba_over_black_rgb, scene_render_plan, source_chunk_plan_only,
-        ChannelStateInput, ChannelStateInputExt, NativePortableDrawRequest, RouteRenderer,
+        demand_scene_plan_only, planned_scene_route_frame, portable_plane_crop_rgba,
+        portable_plane_line_profile, portable_pyramid_shapes_xyz, portable_xy_crop_rgba,
+        rgba_over_black_rgb, source_chunk_plan_only, ChannelStateInput, ChannelStateInputExt,
+        NativePortableDrawRequest,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
 };
@@ -138,8 +134,6 @@ use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
 #[cfg(test)]
 use palace_frame::render_local_zarr_orthogonal_at_png;
-#[cfg(feature = "renderer-native")]
-use palace_frame::render_local_zarr_with_camera_attachments;
 use palace_frame::{CameraControls, FrameSize, PersistentRefineResult};
 #[cfg(feature = "renderer-native")]
 use palace_frame::{
@@ -155,12 +149,6 @@ use tower_http::{
     services::ServeDir,
     set_header::SetResponseHeaderLayer,
 };
-
-/// Bounds a single unauthenticated loopback frame request before it reaches the renderer.
-const MAX_FRAME_PIXELS: u64 = newvolim_protocol::MAX_VOLUME_FRAME_PIXELS;
-
-static MOVIE_THUMBNAIL_RENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static SCIENTIFIC_SESSION_STORE: OnceLock<SessionStore> = OnceLock::new();
 
 mod cli;
 use cli::{Args, AuthMode, Command, GuestCommand, JobBackendChoice, UserCommand};
@@ -194,506 +182,19 @@ fn unix_now_ms() -> u64 {
 mod session_store;
 use session_store::SessionStore;
 
-// A tab gets its own mutable recipe. Native readers/chunk caches remain shared.
-tokio::task_local! { static REQUEST_VIEW_SCOPE: Option<newvolim_protocol::ViewSessionId>; }
-
+#[cfg(feature = "renderer-native")]
+use render::model::PALACE_REFINEMENT_BUDGET;
 use render::model::{
-    FrameJob, InstalledVolumeScene, PortablePhaseTelemetry, PreparedScientificScene,
-    RenderCacheTelemetry, RenderDispatchCommand, RenderedFrame, SessionId, VolumeImageCodec,
-    VolumeRenderFrame, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
+    FrameJob, InstalledVolumeScene, PreparedScientificScene, RenderDispatchCommand, RenderedFrame,
+    SessionId, VolumeImageCodec, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
 };
-#[cfg(feature = "renderer-native")]
-use render::model::{PALACE_INTERACTIVE_BUDGET, PALACE_REFINEMENT_BUDGET, PALACE_SETTLED_BUDGET};
 
-#[cfg(feature = "renderer-native")]
-use crate::render::encoding::encode_palace_volume_transport;
-use crate::render::encoding::encode_portable_volume_transport;
-#[cfg(feature = "renderer-native")]
-use crate::render::encoding::palace_native_markers;
-#[cfg(feature = "renderer-native")]
-use crate::render::encoding::palace_native_masks;
 #[cfg(feature = "renderer-native")]
 use crate::render::encoding::palace_native_scalar_request;
-
-/// The volume frame for one request. With the dataset's portable session available this is
-/// `scene_route_frame` — the same function the desktop displays and picks against, in its own
-/// order of preference (demand-driven, static Palace scene, native recorder) — with the
-/// session's annotations composited over a Palace frame. Without a session (a dataset that
-/// cannot be opened as a portable layer, or a route error) it is Palace's Vulkan raycaster,
-/// which is what every server frame was before.
-fn render_volume_frame(
-    session: Option<&LocalSession>,
-    root: &Path,
-    size: FrameSize,
-    controls: CameraControls,
-    markers: &MarkerSet,
-    palace_native: Option<&PalaceNativeService>,
-    render_intent: VolumeRenderIntent,
-    wants_depth: bool,
-    image_codec: VolumeImageCodec,
-    stage: &mut RenderStageRelease,
-) -> Result<VolumeRenderFrame, String> {
-    if let Some(session) = session {
-        #[cfg(feature = "renderer-native")]
-        let native_request = palace_native_scalar_request(session);
-        #[cfg(feature = "renderer-native")]
-        let native_available = palace_native.is_some() && native_request.is_some();
-        #[cfg(not(feature = "renderer-native"))]
-        let native_available = false;
-        let render_plan = scene_render_plan(session, markers, wants_depth, true, native_available);
-        let semantics = render_plan.intent;
-        #[cfg(not(feature = "overlay-scientific"))]
-        if semantics.projected_annotations
-            || semantics.world_annotations
-            || semantics.marker_points
-            || semantics.marker_segments
-            || semantics.mask_volumes
-        {
-            return Err(
-                "scientific overlay compositor is not installed in this server build".into(),
-            );
-        }
-        let request = NativePortableDrawRequest {
-            orientation: controls.orientation,
-            focus_xyz: controls.focus_xyz,
-            origin_xyz: [0; 3],
-            extent_xyz: [1; 3],
-            width: size.width,
-            height: size.height,
-            orbit_x: controls.orbit_delta[0],
-            orbit_y: controls.orbit_delta[1],
-            zoom: controls.zoom,
-        };
-        // Every image layer hidden: overlays over an empty frame of the same camera geometry.
-        if let Some(empty_plan) = render_plan.attempt(RenderBackend::EmptyScene) {
-            let mut executed_composition = ExecutedComposition::default();
-            let composition = empty_plan.composition_for(&executed_composition);
-            let attachments = composite_scene_overlays(
-                session,
-                request,
-                empty_scene_frame(request)?,
-                markers,
-                true,
-                false,
-            )?;
-            finish_composition(&composition, &mut executed_composition)
-                .map_err(|error| format!("empty-scene composition contract failed: {error:?}"))?;
-            stage.release();
-            let (png, pfm) =
-                encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
-            return Ok(VolumeRenderFrame {
-                png,
-                mime_type: image_codec.mime_type(),
-                codec: image_codec,
-                ray_distance_pfm: pfm,
-                renderer: "portable-empty",
-                native_timings: None,
-                portable_gpu_ms: 0.0,
-                attachment_ms: 0.0,
-                overlay_ms: 0.0,
-                encode_ms: 0.0,
-                annotation_projection_ms: 0.0,
-                cache: Default::default(),
-                portable_phases: Default::default(),
-            });
-        }
-        // Prefer Palace's mature native Vulkan runtime when it can represent the scene exactly.
-        // The capability check is deliberately narrow. One to four scalar volumes with matched
-        // source pyramids may carry independent proper-rigid placements and are integrated in one
-        // Palace ray march; a lone scalar may instead be an isosurface. Unsupported geometry
-        // stays on the portable ordered-scene renderer rather than silently losing a layer.
-        // Keep embedded trace graphs on the native path. Palace composites their projected
-        // ribbon triangles against the volume's first-opacity depth attachment on the GPU.
-        // The portable renderer can integrate those triangles as ray events, but making that
-        // exact translucent ordering the default turned every graph-bearing dataset into a
-        // multi-second CPU preparation path even when the graph was modest.
-        #[cfg(feature = "renderer-native")]
-        let native_admitted = render_plan.attempt(RenderBackend::PalaceNativeScene);
-        #[cfg(feature = "renderer-native")]
-        if let (Some(service), Some((native_root, transfers)), Some(plan)) =
-            (palace_native, native_request, native_admitted)
-        {
-            let annotation_projection_started = Instant::now();
-            let annotations = palace_annotation_primitives(session, root, size, controls)?;
-            let world_annotations = session.world_graph_annotations().cloned();
-            let projected_on_gpu = !annotations.is_empty();
-            let world_on_gpu = world_annotations.is_some();
-            let annotation_projection_ms =
-                annotation_projection_started.elapsed().as_secs_f64() * 1_000.0;
-            let marker_camera =
-                newvolim_portable::routes::session_marker_camera(session, controls)?;
-            let mixed_depth_overlays = !markers.masks.is_empty()
-                && (!markers.points.is_empty() || !markers.segments.is_empty());
-            let native_masks = if mixed_depth_overlays {
-                Vec::new()
-            } else {
-                palace_native_masks(markers).unwrap_or_default()
-            };
-            let masks_on_gpu = native_masks.len() == markers.masks.len();
-            // Points and masks each stay on the GPU independently. Their mixed three-fragment
-            // path remains on the exact CPU compositor until Palace and the CPU ray caster share
-            // one deterministic depth-order key at near-coincident surfaces. Trails likewise
-            // retain the CPU fallback for translucent overlap ordering.
-            let native_markers = if markers.masks.is_empty() {
-                palace_native_markers(markers, &marker_camera, size)
-            } else {
-                None
-            };
-            let points_on_gpu = native_markers.is_some();
-            let native_markers = native_markers.unwrap_or_default();
-            let overlay_camera = if native_masks.is_empty() && world_annotations.is_none() {
-                None
-            } else {
-                Some(palace_frame::CameraRayBasis {
-                    origin: marker_camera.origin,
-                    forward: marker_camera.forward,
-                    right: marker_camera.right,
-                    up: marker_camera.up,
-                    focal_scale: marker_camera.focal_scale,
-                })
-            };
-            let markers_need_depth = !markers.segments.is_empty()
-                || (!points_on_gpu && !markers.points.is_empty())
-                || (!masks_on_gpu && !markers.masks.is_empty());
-            let read_depth = markers_need_depth || wants_depth;
-            let frame_duration = match render_intent {
-                VolumeRenderIntent::Interactive => PALACE_INTERACTIVE_BUDGET,
-                VolumeRenderIntent::Settled | VolumeRenderIntent::Final => PALACE_SETTLED_BUDGET,
-            };
-            let palace_worker_started = Instant::now();
-            let native_result = service.render(
-                &native_root,
-                size,
-                controls,
-                transfers,
-                annotations,
-                world_annotations,
-                native_masks,
-                native_markers,
-                overlay_camera,
-                ProgressiveFramePolicy {
-                    frame_duration,
-                    read_depth,
-                },
-            );
-            let palace_worker_ms = palace_worker_started.elapsed().as_secs_f64() * 1_000.0;
-            match native_result {
-                Ok(native) => {
-                    let mut executed_composition = ExecutedComposition::default();
-                    if projected_on_gpu {
-                        executed_composition.consumed(
-                            CompositionSemantic::ProjectedAnnotations,
-                            OverlayOwner::Backend,
-                        );
-                    }
-                    if world_on_gpu {
-                        executed_composition
-                            .consumed(CompositionSemantic::WorldAnnotations, OverlayOwner::Backend);
-                    }
-                    if points_on_gpu && semantics.marker_points {
-                        executed_composition
-                            .consumed(CompositionSemantic::MarkerPoints, OverlayOwner::Backend);
-                    }
-                    if masks_on_gpu && semantics.mask_volumes {
-                        executed_composition
-                            .consumed(CompositionSemantic::MaskVolumes, OverlayOwner::Backend);
-                    }
-                    let composition = plan.composition_for(&executed_composition);
-                    // Palace has returned CPU-resident attachments and its dedicated Vulkan
-                    // worker is free. Permit the next camera now; overlays and encoding below
-                    // run concurrently on this blocking worker.
-                    stage.release();
-                    let native_timings = native.timings;
-                    let renderer = if native.is_final() {
-                        "palace-vulkan-final"
-                    } else {
-                        "palace-vulkan-preview"
-                    };
-                    let attachment_started = Instant::now();
-                    if let Some(native) = native.attachments.portable_frame_attachments() {
-                        let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
-                        let overlay_started = Instant::now();
-                        let mut cpu_markers = markers.clone();
-                        if masks_on_gpu {
-                            cpu_markers.masks.clear();
-                        }
-                        if points_on_gpu {
-                            cpu_markers.points.clear();
-                        }
-                        let composite_annotations = !executed_composition
-                            .is_consumed(CompositionSemantic::ProjectedAnnotations)
-                            || !executed_composition
-                                .is_consumed(CompositionSemantic::WorldAnnotations);
-                        let attachments = composite_scene_overlays(
-                            session,
-                            request,
-                            native,
-                            &cpu_markers,
-                            composite_annotations,
-                            false,
-                        )?;
-                        finish_composition(&composition, &mut executed_composition).map_err(
-                            |error| format!("native composition contract failed: {error:?}"),
-                        )?;
-                        let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
-                        let encode_started = Instant::now();
-                        let (png, pfm) = encode_portable_volume_transport(
-                            &attachments,
-                            wants_depth,
-                            image_codec,
-                        )?;
-                        let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
-                        return Ok(VolumeRenderFrame {
-                            png,
-                            mime_type: image_codec.mime_type(),
-                            codec: image_codec,
-                            ray_distance_pfm: pfm,
-                            renderer,
-                            native_timings: Some(native_timings),
-                            portable_gpu_ms: palace_worker_ms,
-                            attachment_ms,
-                            overlay_ms,
-                            encode_ms,
-                            annotation_projection_ms,
-                            cache: Default::default(),
-                            portable_phases: Default::default(),
-                        });
-                    }
-                    if !read_depth {
-                        finish_composition(&composition, &mut executed_composition).map_err(
-                            |error| {
-                                format!("native backend omitted required composition: {error:?}")
-                            },
-                        )?;
-                        let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
-                        let encode_started = Instant::now();
-                        let (png, pfm) = encode_palace_volume_transport(
-                            &native.attachments,
-                            false,
-                            image_codec,
-                        )?;
-                        let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
-                        return Ok(VolumeRenderFrame {
-                            png,
-                            mime_type: image_codec.mime_type(),
-                            codec: image_codec,
-                            ray_distance_pfm: pfm,
-                            renderer,
-                            native_timings: Some(native_timings),
-                            portable_gpu_ms: palace_worker_ms,
-                            attachment_ms,
-                            overlay_ms: 0.0,
-                            encode_ms,
-                            annotation_projection_ms,
-                            cache: Default::default(),
-                            portable_phases: Default::default(),
-                        });
-                    }
-                    eprintln!(
-                        "Palace native route returned no depth attachment for {}",
-                        root.display()
-                    );
-                }
-                Err(error) => eprintln!(
-                    "Palace native route declined {} after capability admission: {error}",
-                    root.display()
-                ),
-            }
-        } else if palace_native.is_some() {
-            eprintln!(
-                "Palace native route capability check declined {}",
-                root.display()
-            );
-        }
-        #[cfg(not(feature = "renderer-portable"))]
-        return Err(
-            "portable server renderer is not installed in this server build and the native route did not admit the scene"
-                .into(),
-        );
-        #[cfg(feature = "renderer-portable")]
-        {
-            let chunks_before = session.chunk_cache_stats();
-            let pages_before = session.page_cache_stats();
-            let portable_gpu_before = session.portable_gpu_total_ms();
-            let portable_phases_before = session.portable_host_phase_totals();
-            let portable_started = Instant::now();
-            let portable_result =
-                execute_portable_render_plan(session, request, markers, &render_plan);
-            match portable_result {
-                Ok((plan, executed_frame)) => {
-                    if executed_frame.execution.backend != plan.backend {
-                        return Err(format!(
-                            "renderer receipt backend {} differs from admitted {}",
-                            executed_frame.execution.backend.name(),
-                            plan.backend.name()
-                        ));
-                    }
-                    let route = executed_frame.renderer;
-                    let mut executed_composition = executed_frame.backend_composition;
-                    let composition = plan.composition_for(&executed_composition);
-                    let route_ms = portable_started.elapsed().as_secs_f64() * 1_000.0;
-                    let portable_gpu_ms =
-                        (session.portable_gpu_total_ms() - portable_gpu_before).max(0.0);
-                    let portable_phases_after = session.portable_host_phase_totals();
-                    let portable_phases = PortablePhaseTelemetry {
-                        pack_ms: (portable_phases_after.pack_ms - portable_phases_before.pack_ms)
-                            .max(0.0),
-                        prepare_ms: (portable_phases_after.prepare_ms
-                            - portable_phases_before.prepare_ms)
-                            .max(0.0),
-                        submit_wait_ms: (portable_phases_after.submit_wait_ms
-                            - portable_phases_before.submit_wait_ms)
-                            .max(0.0),
-                        decode_ms: (portable_phases_after.decode_ms
-                            - portable_phases_before.decode_ms)
-                            .max(0.0),
-                        passes: portable_phases_after
-                            .passes
-                            .saturating_sub(portable_phases_before.passes),
-                    };
-                    let chunks_after = session.chunk_cache_stats();
-                    let pages_after = session.page_cache_stats();
-                    let cache = RenderCacheTelemetry {
-                        chunk_hits: chunks_after.0.saturating_sub(chunks_before.0),
-                        chunk_misses: chunks_after.1.saturating_sub(chunks_before.1),
-                        page_hits: pages_after.0.saturating_sub(pages_before.0),
-                        page_misses: pages_after.1.saturating_sub(pages_before.1),
-                    };
-                    let renderer = match route {
-                        RouteRenderer::Demand => "portable-demand",
-                        RouteRenderer::Palace => "portable-palace",
-                        RouteRenderer::Native => "portable-native",
-                    };
-                    let overlay_started = Instant::now();
-                    let composite_annotations = !executed_composition
-                        .is_consumed(CompositionSemantic::ProjectedAnnotations)
-                        || !executed_composition.is_consumed(CompositionSemantic::WorldAnnotations);
-                    let attachments = composite_scene_overlays(
-                        session,
-                        request,
-                        executed_frame.attachments,
-                        markers,
-                        composite_annotations,
-                        executed_frame.physical_surfaces_are_integrated,
-                    )?;
-                    finish_composition(&composition, &mut executed_composition).map_err(
-                        |error| format!("portable composition contract failed: {error:?}"),
-                    )?;
-                    stage.release();
-                    let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
-                    let encode_started = Instant::now();
-                    let (png, pfm) =
-                        encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
-                    let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
-                    return Ok(VolumeRenderFrame {
-                        png,
-                        mime_type: image_codec.mime_type(),
-                        codec: image_codec,
-                        ray_distance_pfm: pfm,
-                        renderer,
-                        native_timings: None,
-                        portable_gpu_ms,
-                        attachment_ms: route_ms,
-                        overlay_ms,
-                        encode_ms,
-                        annotation_projection_ms: 0.0,
-                        cache,
-                        portable_phases,
-                    });
-                }
-                // The store's chunks defeat every route, Vulkan included: report it, do not try.
-                Err(portable_error)
-                    if is_unrenderable(&portable_error)
-                        || newvolim_portable::comparison_slice::needs_common_frame(session) =>
-                {
-                    return Err(portable_error);
-                }
-                Err(portable_error) => {
-                    // A root-only Vulkan retry cannot preserve the selected source channel, LUT,
-                    // transfer function, transforms or overlays. Returning the route failure is
-                    // preferable to a plausible-looking but scientifically different frame.
-                    return Err(format!(
-                        "{portable_error} (no semantics-preserving fallback was admitted)"
-                    ));
-                }
-            }
-        }
-    }
-    #[cfg(not(feature = "renderer-native"))]
-    {
-        let _ = (
-            palace_native,
-            root,
-            size,
-            controls,
-            wants_depth,
-            image_codec,
-            stage,
-        );
-        Err("native Palace renderer is not installed in this server build".into())
-    }
-    #[cfg(feature = "renderer-native")]
-    {
-        let attachments = render_palace_native(palace_native, root, size, controls)?;
-        stage.release();
-        let (png, pfm) = encode_palace_volume_transport(&attachments, wants_depth, image_codec)?;
-        Ok(VolumeRenderFrame {
-            png,
-            mime_type: image_codec.mime_type(),
-            codec: image_codec,
-            ray_distance_pfm: pfm,
-            renderer: "vulkan",
-            native_timings: None,
-            portable_gpu_ms: 0.0,
-            attachment_ms: 0.0,
-            overlay_ms: 0.0,
-            encode_ms: 0.0,
-            annotation_projection_ms: 0.0,
-            cache: Default::default(),
-            portable_phases: Default::default(),
-        })
-    }
-}
-
-#[cfg(feature = "renderer-native")]
-fn render_palace_native(
-    service: Option<&PalaceNativeService>,
-    root: &Path,
-    size: FrameSize,
-    controls: CameraControls,
-) -> Result<palace_png::FrameAttachments, String> {
-    match service {
-        Some(service) => service
-            .render(
-                root,
-                size,
-                controls,
-                Vec::new(),
-                Vec::new(),
-                None,
-                Vec::new(),
-                Vec::new(),
-                None,
-                ProgressiveFramePolicy::default(),
-            )
-            .map(|result| result.attachments),
-        None => render_local_zarr_with_camera_attachments(root, size, controls)
-            .map_err(|error| error.to_string()),
-    }
-}
 
 #[cfg(test)]
 use render::completion::RenderedOrthogonal;
 use render::completion::{RenderCompletion, RenderOutput, RenderStageRelease, RenderedRefinement};
-
-/// Maximum accepted control message. Frame bytes travel server-to-client and are separately
-/// bounded by [`MAX_FRAME_PIXELS`]; this limits untrusted JSON before deserialization.
-const MAX_SOCKET_REQUEST_BYTES: usize = 64 * 1024;
-
-/// Hard upper bound for one metadata document or chunk served to browser clients. The direct
-/// browser page pool is 4 MiB today, but metadata can be larger; callers must not turn this
-/// local service into an unbounded file reader.
-const MAX_ZARR_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 use http::error::CanonicalApiError;
 

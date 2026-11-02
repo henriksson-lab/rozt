@@ -1,8 +1,9 @@
+use crate::http::limits::MAX_ZARR_ASSET_BYTES;
 use crate::{
     endpoints, header, portable_plane_line_profile, portable_xy_crop_rgba, scoped_blocking,
     zarr_asset_path, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, HashSet,
     HeaderValue, Json, LocalSession, OrthogonalPlane, PlaneProfileQuery, Query, State, StatusCode,
-    ThumbnailQuery, TileDisplayRecipe, MAX_ZARR_ASSET_BYTES,
+    ThumbnailQuery, TileDisplayRecipe,
 };
 use newvolim_portable::routes::ChannelStateInputExt;
 

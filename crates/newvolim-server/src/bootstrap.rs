@@ -62,11 +62,11 @@ use super::{
     ModelJobConfig, MovieStore, PalaceNativeConfig, Path, PathBuf, PersistedCatalogSnapshot,
     PlateCatalog, RegistryConfig, Router, RwLock, Sam2Variant, SamMaskStore, SamWorker,
     SegmentationModelRevision, ServeDir, SessionStore, SetResponseHeaderLayer, SlurmBackendConfig,
-    UploadStore, UserCommand, ViewStore, MAX_SAM_MASK_PATCH_BYTES, SCIENTIFIC_SESSION_STORE,
-    UPLOAD_CHUNK_SIZE,
+    UploadStore, UserCommand, ViewStore, MAX_SAM_MASK_PATCH_BYTES, UPLOAD_CHUNK_SIZE,
 };
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::http::contract::ContractRouterExt;
+use crate::render::context::SCIENTIFIC_SESSION_STORE;
 use axum::middleware;
 use clap::Parser;
 use newvolim_protocol::{

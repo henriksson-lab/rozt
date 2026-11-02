@@ -9,6 +9,7 @@ pub(crate) mod routes;
 pub(crate) mod encoding;
 
 pub(crate) mod completion;
+pub(crate) mod context;
 pub(crate) mod model;
 pub(crate) mod socket_state;
 pub(crate) mod source_chunks;

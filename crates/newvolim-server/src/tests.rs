@@ -1,5 +1,8 @@
 // rust-refactor: test-only
 use super::*;
+use crate::http::limits::MAX_ZARR_ASSET_BYTES;
+use crate::render::context::REQUEST_VIEW_SCOPE;
+use crate::render::frame::service::render_volume_frame;
 
 #[test]
 fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {

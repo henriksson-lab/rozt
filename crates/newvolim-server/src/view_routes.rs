@@ -1,15 +1,16 @@
 use super::{
     access_policy, apply_sam_image_recipe, dataset_identity, endpoints, header, movie_job,
-    portable_plane_crop_rgba, render_volume_frame, rgba_over_black_rgb, scoped_blocking,
-    AccessClass, AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary, AppState,
-    AuthSession, AuthStore, AxumPath, BinaryRouteResponse, Body, CameraControls, CanonicalApiError,
-    Extension, FrameSize, HeaderMap, HeaderValue, Identity, Json, LocalSession, LoginRequest,
-    MatchedPath, ModelAliasRequest, ModelArchiveRequest, MovieProject, MovieProjectCreate,
-    MovieProjectSummary, MovieProjectUpdate, Mutex, Next, OperationPolicy, Path, PathBuf,
-    PreparedSceneBuilder, RenderStageRelease, Request, Response, SamRleMask, SamWorkArea,
-    SegmentationModelRevision, Sha256, State, StatusCode, VolumeImageCodec, VolumeRenderIntent,
-    MOVIE_THUMBNAIL_RENDER_LOCK,
+    portable_plane_crop_rgba, rgba_over_black_rgb, scoped_blocking, AccessClass,
+    AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary, AppState, AuthSession,
+    AuthStore, AxumPath, BinaryRouteResponse, Body, CameraControls, CanonicalApiError, Extension,
+    FrameSize, HeaderMap, HeaderValue, Identity, Json, LocalSession, LoginRequest, MatchedPath,
+    ModelAliasRequest, ModelArchiveRequest, MovieProject, MovieProjectCreate, MovieProjectSummary,
+    MovieProjectUpdate, Mutex, Next, OperationPolicy, Path, PathBuf, PreparedSceneBuilder,
+    RenderStageRelease, Request, Response, SamRleMask, SamWorkArea, SegmentationModelRevision,
+    Sha256, State, StatusCode, VolumeImageCodec, VolumeRenderIntent,
 };
+use crate::render::context::MOVIE_THUMBNAIL_RENDER_LOCK;
+use crate::render::frame::service::render_volume_frame;
 use axum::response::IntoResponse;
 use sha2::Digest;
 

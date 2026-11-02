@@ -72,4 +72,35 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+Session([[:space:]]|\{)' \
     crates/newvolim-ui/src -g '*.rs' || true)
 
+# Server crate roots compose services; they must not regain rendering implementation or process
+# authorities. Those have one canonical owner so route adapters cannot create parallel caches,
+# scopes, or request limits.
+while IFS=: read -r source line content; do
+    printf '%s:%s: server render implementation/authority has a canonical module owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n \
+    '^(fn render_volume_frame|fn render_palace_native|static (MOVIE_THUMBNAIL_RENDER_LOCK|SCIENTIFIC_SESSION_STORE)|tokio::task_local!.*REQUEST_VIEW_SCOPE|const (MAX_FRAME_PIXELS|MAX_SOCKET_REQUEST_BYTES|MAX_ZARR_ASSET_BYTES))' \
+    crates/newvolim-server/src/lib.rs || true)
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/render/context.rs) continue ;;
+    esac
+    printf '%s:%s: render process authority must be declared in render/context.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^(pub\(crate\)[[:space:]]+)?static[[:space:]]+(MOVIE_THUMBNAIL_RENDER_LOCK|SCIENTIFIC_SESSION_STORE)' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/http/limits.rs) continue ;;
+    esac
+    printf '%s:%s: request limit must be declared in http/limits.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^(pub\(crate\)[[:space:]]+)?const[[:space:]]+(MAX_FRAME_PIXELS|MAX_SOCKET_REQUEST_BYTES|MAX_ZARR_ASSET_BYTES)' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
 exit "$status"

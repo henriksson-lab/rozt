@@ -672,7 +672,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000010".into(),
         )
         .unwrap();
-        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+        crate::render::context::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
             let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
             let old = scheduler
                 .begin(&selector, client, RenderStreamId::pane(0), 4)
@@ -710,7 +710,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000011".into(),
         )
         .unwrap();
-        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+        crate::render::context::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
             let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
             scheduler
                 .begin(&selector, client, RenderStreamId::workspace_pane(11, 0), 1)
@@ -765,7 +765,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000012".into(),
         )
         .unwrap();
-        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+        crate::render::context::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
             let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
             let stream = RenderStreamId::workspace_pane(21, 0);
             scheduler.begin(&selector, client, stream, 8).unwrap();
@@ -805,7 +805,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000013".into(),
         )
         .unwrap();
-        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+        crate::render::context::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
             let client = newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN);
             let stream = RenderStreamId::pane(0);
             let lease = scheduler.begin(&selector, client, stream, 4).unwrap();
@@ -841,7 +841,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000014".into(),
         )
         .unwrap();
-        crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
+        crate::render::context::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
             let first =
                 newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::new(1).unwrap());
             let second =

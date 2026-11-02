@@ -1,4 +1,4 @@
-use crate::MAX_SOCKET_REQUEST_BYTES;
+use crate::http::limits::MAX_SOCKET_REQUEST_BYTES;
 use axum::extract::ws::WebSocket;
 use axum::{
     extract::{State, WebSocketUpgrade},

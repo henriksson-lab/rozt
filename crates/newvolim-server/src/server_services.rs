@@ -2,9 +2,9 @@
 use super::{
     annotation_store, dataset_identity, delete, get, movie_job, patch, post, put, AuthStore, Body,
     FeatureStore, Handler, HashMap, LocalSession, Path, PreparedScientificScene, Request, Response,
-    Router, SessionStore, State, StatusCode, SCIENTIFIC_SESSION_STORE,
+    Router, SessionStore, State, StatusCode,
 };
-use crate::REQUEST_VIEW_SCOPE;
+use crate::render::context::{REQUEST_VIEW_SCOPE, SCIENTIFIC_SESSION_STORE};
 use axum::{middleware, response::IntoResponse};
 
 /// The only method/path registration primitive. It is intentionally not a `Router` extension:
