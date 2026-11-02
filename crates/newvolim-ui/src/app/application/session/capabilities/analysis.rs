@@ -1,10 +1,5 @@
 //! Analysis feature operations.
 use super::SessionCapabilities;
-use crate::api::{
-    CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
-    CollectionHistogramRequest, CollectionId, CollectionRangePredicate, EmbeddingId,
-    EmbeddingPoint, ObservationLookupRequest,
-};
 use crate::app::core::route_store::RouteCommand;
 use crate::app::services::http_client::{get_route, post_route};
 use crate::lifecycle::RequestToken;
@@ -12,6 +7,11 @@ use crate::request_store::{AnalysisConnectionAuthority, AnalysisQueryKey};
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
+    CollectionHistogramRequest, CollectionId, CollectionRangePredicate, EmbeddingId,
+    EmbeddingPoint, ObservationLookupRequest,
+};
 use std::{collections::HashSet, sync::Arc};
 
 const ANALYSIS_WORKSPACE_CACHE_VERSION: u32 = 1;
@@ -28,7 +28,7 @@ struct AnalysisWorkspaceCache {
     #[serde(default)]
     histogram_column: Option<String>,
     #[serde(default)]
-    selected_objects: Vec<crate::api::ObjectRef>,
+    selected_objects: Vec<newvolim_protocol::ObjectRef>,
     #[serde(default)]
     axes: Vec<String>,
     #[serde(default)]

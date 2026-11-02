@@ -1,9 +1,9 @@
 // Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
 use super::Session;
-use crate::api::{ImageInstancePlacementEdit, RigidPlacement};
 use crate::app::features::annotations::placement::{effective_placement, Candidate};
 use crate::scene_requests::SceneMutation;
 use leptos::prelude::*;
+use newvolim_protocol::{ImageInstancePlacementEdit, RigidPlacement};
 
 impl Session {
     pub(in crate::app) fn placement_key(self, instance: &str) -> String {

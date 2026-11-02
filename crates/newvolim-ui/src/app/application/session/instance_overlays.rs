@@ -1,7 +1,4 @@
 use super::Session;
-use crate::api::{
-    FeatureManifest, ImageInstanceOverlays, ObjectOverlayRequest, SelectedLabel3dRequest,
-};
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
@@ -10,6 +7,9 @@ use crate::app::services::http_client::{get_route_abortable, post_route_bytes_ab
 use crate::app::services::placement_store::InstanceOverlayKey;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    FeatureManifest, ImageInstanceOverlays, ObjectOverlayRequest, SelectedLabel3dRequest,
+};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -1,11 +1,5 @@
 //! Scene state and request authority orchestration for the active session.
 use super::Session;
-use crate::api::{
-    AnalysisView, GateClause, LabelInspection, MovieCamera, MovieChannelState, MovieLabelState,
-    MovieLayerKind, MovieLayerState, MovieOverlayState, MovieProjection, MovieSelectedLabel3dMode,
-    PerPlane, SavedChannelWindow, SavedGatePlot, SavedImageInstance, SceneSnapshot, ViewerSnapshot,
-    WorkspaceView, VIEWER_SNAPSHOT_VERSION,
-};
 use crate::app::core::{camera::Camera, workspace_request::WorkspaceRequestIdentity};
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::feature_store::FeatureCommand;
@@ -20,9 +14,15 @@ use crate::ui_capabilities::{project_persisted, CapabilityProjection, UiCapabili
 use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    AnalysisView, GateClause, LabelInspection, MovieCamera, MovieChannelState, MovieLabelState,
+    MovieLayerKind, MovieLayerState, MovieOverlayState, MovieProjection, MovieSelectedLabel3dMode,
+    PerPlane, SavedChannelWindow, SavedGatePlot, SavedImageInstance, SceneSnapshot, ViewerSnapshot,
+    WorkspaceView, VIEWER_SNAPSHOT_VERSION,
+};
 use std::collections::{HashMap, HashSet};
 
-fn apply_saved_pane(session: Session, saved: crate::api::PersistedUiCapability) {
+fn apply_saved_pane(session: Session, saved: newvolim_protocol::PersistedUiCapability) {
     match project_persisted(saved.clone()) {
         CapabilityProjection::Available(spec) => {
             let UiCapability::Pane(pane) = spec.capability else {

@@ -6,10 +6,8 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use super::Session;
-use crate::api::{
-    core::RouteTarget,
-    tracking::{self, PaneTrails},
-};
+use crate::api::core::RouteTarget;
+use crate::api::tracking::{self, PaneTrails};
 use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{get_route, patch_route};
 use crate::label_presentation::Label3dMode;

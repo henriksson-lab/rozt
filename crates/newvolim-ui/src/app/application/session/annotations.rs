@@ -1,18 +1,19 @@
 //! Annotation feature operations.
 use super::Session;
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::{
-    normalized_focus_xyz, AnnotationLayerKind, LandmarkData, LandmarkPosition,
-    LandmarkSurfacePickRequest, LandmarkSurfaceTarget,
-};
 use crate::app::core::annotation_geometry::annotation_geometry;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::http_client::{get_route, post_route};
 use crate::app::services::measurement_store::LineProfileView;
+use crate::plane_mapping::normalized_focus_xyz;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
+    AnnotationLayerKind, LandmarkData, LandmarkPosition, LandmarkSurfacePickRequest,
+    LandmarkSurfaceTarget,
+};
 use newvolim_scene::qupath::{Annotation, Geometry, Plane as AnnotationPlane};
 
 impl Session {

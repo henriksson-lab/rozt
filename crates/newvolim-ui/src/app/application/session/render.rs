@@ -5,13 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::Session;
-use crate::api::{
-    frames_socket_url, normalized_focus_xyz, ChannelEdit, GateClause, GateDefinition,
-    ImageChannelDisplayState, ImageInstanceDisplayState, ImageInstanceDisplayStateRequest,
-    LayerChannelSummary, LayerVisibility, MovieLayerState, ObjectOverlayRequest, RangeGate,
-    SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest, SocketReply,
-    TileDisplayRecipe,
-};
+use crate::api::render::frames_socket_url;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::camera::Camera;
 use crate::app::core::render_identity::{
@@ -47,12 +41,19 @@ use crate::app::view::browser_geometry::physical_size;
 use crate::dataset_workspace::DatasetCommand;
 use crate::lifecycle::{is_unrenderable_message, RequestToken};
 use crate::measurement_gate::ObjectDisplayMode;
+use crate::plane_mapping::normalized_focus_xyz;
 use crate::scene_requests::{SceneMutation, SceneMutationTicket};
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{PaneContent, PaneId, PaneLayout, Renderer, ViewMode};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{BinaryVolumeFrame, OrthogonalPlane as Plane};
+use newvolim_protocol::{
+    ChannelEdit, FrameSocketControlReply as SocketReply, GateClause, GateDefinition,
+    ImageChannelDisplayState, ImageInstanceDisplayState, ImageInstanceDisplayStateRequest,
+    LayerChannelSummary, LayerVisibility, MovieLayerState, ObjectOverlayRequest, RangeGate,
+    SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest, TileDisplayRecipe,
+};
 use wasm_bindgen::prelude::*;
 
 #[allow(clippy::too_many_arguments)]

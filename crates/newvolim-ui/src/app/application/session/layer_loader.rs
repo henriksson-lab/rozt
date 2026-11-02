@@ -1,5 +1,4 @@
 use super::Session;
-use crate::api::PerPlane;
 use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::http_client::get_route;
 use crate::dataset_workspace::DatasetCommand;
@@ -7,6 +6,7 @@ use crate::overlay_colors::assign_distinct_colors;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::PerPlane;
 impl Session {
     pub(in crate::app) fn refresh_layers(self) {
         let Some(dataset) = self.dataset.get() else {

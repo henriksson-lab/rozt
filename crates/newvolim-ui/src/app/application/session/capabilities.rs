@@ -4,8 +4,6 @@
 //! dozens of no-op methods. Enabled features keep their real controllers; Rust method lookup
 //! prefers those inherent operations over this unavailable projection.
 
-use crate::api::{ObjectColumn, OrthogonalPlane as Plane, ReviewOperation};
-use crate::api::{SamWorkAreaChannel, SamWorkAreaImageRecipe};
 use crate::app::application::session::requests::SessionRequestAuthority;
 use crate::app::application::session::shell_controller::SessionShellController;
 use crate::app::core::route_store::{RouteCommand, RouteStore};
@@ -16,7 +14,9 @@ use crate::segmentation_state::PromptEdit as SamPromptEdit;
 use crate::tracking_state::{SeriesMode, TrackScope};
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::RwSignal;
+use newvolim_protocol::{ObjectColumn, OrthogonalPlane as Plane, ReviewOperation};
 use newvolim_protocol::{ObjectOverlayRequest, TrailOverlay};
+use newvolim_protocol::{SamWorkAreaChannel, SamWorkAreaImageRecipe};
 use std::collections::HashSet;
 
 mod analysis;

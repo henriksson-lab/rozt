@@ -5,13 +5,7 @@
 //! events. Optional forms and diagnostics live in `components.rs`; revision ordering belongs to
 //! the native `job_projection` reducer.
 use super::Session;
-use crate::api::{
-    jobs_socket_url, BuildCollectionJobPayload, CellposeJobPayload, JobBatchSubmission,
-    JobDefinitionId, JobDefinitionVersion, JobLaunchDraft, JobLifecycleState,
-    JobOutputConflictPolicy, JobOutputTarget, JobSummary, ModelAliasRequest, ModelArchiveRequest,
-    RegisterMergeJobPayload, RequestedJobResources, RequestedOutputPlacement,
-    SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
-};
+use crate::api::jobs_socket_url;
 use crate::app::core::job_support::{
     close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
 };
@@ -25,6 +19,13 @@ use leptos::task::spawn_local;
 use newvolim_protocol::{
     BuildCollectionJob, BuildPyramidJob, CellposeJob, JobDefinition, JobProjectionEvent,
     RegisterMergeJob, SamWholeImageJob, StardistJob, TrainSamDecoderJob,
+};
+use newvolim_protocol::{
+    BuildCollectionJobPayload, CellposeJobPayload, JobBatchSubmission, JobDefinitionId,
+    JobDefinitionVersion, JobLaunchDraft, JobLifecycleState, JobOutputConflictPolicy,
+    JobOutputTarget, JobSummary, ModelAliasRequest, ModelArchiveRequest, RegisterMergeJobPayload,
+    RequestedJobResources, RequestedOutputPlacement, SamWholeImageJobPayload, StardistJobPayload,
+    TrainSamDecoderJobPayload,
 };
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use wasm_bindgen::prelude::*;

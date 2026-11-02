@@ -1,5 +1,4 @@
 use super::Session;
-use crate::api::{AnnotationLayerKind, OrthogonalPlane as Plane};
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::features::annotations::instance_annotations;
 use crate::app::services::feature_store::FeatureDomainCommand;
@@ -8,6 +7,7 @@ use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{AnnotationLayerKind, OrthogonalPlane as Plane};
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
 use newvolim_scene::qupath::Annotation;
 impl Session {

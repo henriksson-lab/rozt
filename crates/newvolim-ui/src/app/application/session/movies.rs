@@ -1,11 +1,5 @@
 //! Bookmark and movie feature operations.
 use super::Session;
-use crate::api::{
-    BookmarkCreate, BookmarkUpdate, JobOutputTarget, MovieEasing, MovieOutputFormat,
-    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectUpdate, MovieRenderJobPayload,
-    MovieRenderSettings, MovieSceneKeyframe, MovieTrack, QuaternionKeyframe, ScalarKeyframe,
-    ShareCurrentView, U32Keyframe, Vec3Keyframe,
-};
 use crate::app::core::camera::quaternion_product;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::http_client::{delete_route, get_route, post_route, put_route};
@@ -13,6 +7,12 @@ use crate::workspace_route::show_share_link;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::RenderMovieJob;
+use newvolim_protocol::{
+    BookmarkCreate, BookmarkUpdate, JobOutputTarget, MovieEasing, MovieOutputFormat,
+    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectUpdate, MovieRenderJobPayload,
+    MovieRenderSettings, MovieSceneKeyframe, MovieTrack, QuaternionKeyframe, ScalarKeyframe,
+    ShareCurrentView, U32Keyframe, Vec3Keyframe,
+};
 
 fn dataset_route<R>(origin: &str, dataset: &str) -> Result<crate::api::core::RouteTarget<R>, String>
 where

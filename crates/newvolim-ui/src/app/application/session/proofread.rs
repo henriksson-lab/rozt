@@ -1,8 +1,4 @@
 use super::Session;
-use crate::api::{
-    LabelInspection, LabelPaintRequest, LabelPaintTarget, OrthogonalPlane as Plane,
-    SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
-};
 use crate::app::features::labels::proofread::{
     conflict_message, typed_display_entity, ProofContext, ProofTool, ProofreadState, SeedSide,
 };
@@ -11,6 +7,10 @@ use crate::app::services::http_client::{get_route, post_route};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    LabelInspection, LabelPaintRequest, LabelPaintTarget, OrthogonalPlane as Plane,
+    SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
+};
 impl Session {
     fn proof_failed(self, name: &str, action: &str, message: String) {
         let text = conflict_message(action, &message);

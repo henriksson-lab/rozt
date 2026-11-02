@@ -1,9 +1,10 @@
 use super::Session;
-use crate::api::{AnnotationLayer, AnnotationLayerKind};
+use crate::api::annotations::AnnotationLayer;
 use crate::app::features::annotations::editors::{EditorMemory, EditorTarget};
 use crate::app::services::annotation_store::{AnnotationCommand, AnnotationViewStyle};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use newvolim_protocol::AnnotationLayerKind;
 use newvolim_scene::qupath::Annotation;
 impl Session {
     fn editor_index(landmarks: bool) -> usize {

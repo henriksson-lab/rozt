@@ -2,13 +2,13 @@
 
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
-use crate::api::{GatePlotKind, GatePlotRequest};
 use crate::app::services::http_client::post_route_abortable;
 use crate::app::services::measurement_store::{GateTransition, MeasurementCommand};
 use crate::measurement_gate::GatePlotSpec;
 use crate::measurement_gate::MeasurementLut;
 use leptos::prelude::GetUntracked;
 use leptos::task::spawn_local;
+use newvolim_protocol::{GatePlotKind, GatePlotRequest};
 
 /// Owns gate editing and its latest-request-wins lifecycle.
 ///

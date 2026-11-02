@@ -1,16 +1,16 @@
 //! SAM work-area operations.
 use super::super::Session;
-use crate::api::{
-    decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
-    AnnotationSnapshotCreate, AnnotationSnapshotSelection, OrthogonalPlane as Plane, SamPromptSet,
-    SamWorkAreaCreate, SamWorkAreaUpdate,
-};
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::http_client::{delete_route, get_route_bytes, patch_route, post_route};
 use crate::dataset_workspace::DatasetCommand;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
+    AnnotationSnapshotCreate, AnnotationSnapshotSelection, OrthogonalPlane as Plane, SamPromptSet,
+    SamWorkAreaCreate, SamWorkAreaUpdate,
+};
 use std::collections::HashMap;
 
 impl Session {

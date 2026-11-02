@@ -1,6 +1,5 @@
 //! Dataset-tab lifetimes and authority-keyed decoded-resource ownership.
 
-use crate::api::DatasetImageDescriptor;
 use crate::app::services::dataset_resource_pool::DatasetResourcePool;
 use crate::app::services::dataset_tab_session::{
     CatalogTabProjection, DatasetRuntimeStore, DatasetTabProjection, DatasetTabRegistry,
@@ -16,6 +15,7 @@ use crate::dataset_workspace::{DatasetAuthority, DatasetTabKey};
 use crate::lifecycle::RequestToken;
 use crate::plane_loading::{RawChunkCache, RawLabelTileCache, RawSourcePlanCache};
 use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
+use newvolim_protocol::DatasetImageDescriptor;
 
 /// The independently lived resource bundle composed by a browser session.
 ///

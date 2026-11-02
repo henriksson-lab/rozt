@@ -1,13 +1,6 @@
 //! SAM prompt and preview operations.
 mod areas;
 use super::Session;
-use crate::api::{
-    decode_sam_preview_binary, encode_sam_mask_patch, Axis3, PerPlane, SamAcceptMode,
-    SamAcceptRequest, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
-    SamMaskSessionRef, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
-    SamPreviewRequest, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationRequest, SamWorkAreaChannel, SamWorkAreaImageRecipe, SAM_MASK_TILE_SIDE,
-};
 use crate::app::core::sam_mask_raster::{rasterize_sam_mask_tiles, sam_prompts_can_preview};
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::services::annotation_store::AnnotationCommand;
@@ -21,9 +14,16 @@ use crate::overlay_colors::assign_distinct_colors;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    decode_sam_preview_binary, encode_sam_mask_patch, Axis3, PerPlane, SamAcceptMode,
+    SamAcceptRequest, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
+    SamMaskSessionRef, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
+    SamPreviewRequest, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationRequest, SamWorkAreaChannel, SamWorkAreaImageRecipe, SAM_MASK_TILE_SIDE,
+};
 use std::collections::{HashMap, HashSet};
 
-use crate::api::OrthogonalPlane as Plane;
+use newvolim_protocol::OrthogonalPlane as Plane;
 
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam_adapter;

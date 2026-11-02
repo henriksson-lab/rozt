@@ -1,10 +1,10 @@
 use super::Session;
-use crate::api::{LandmarkPosition, LayerChannelSummary, OrthogonalPlane as Plane};
 use crate::app::features::annotations::instance_annotations::AnnotationDatasetSource;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use newvolim_protocol::{LandmarkPosition, LayerChannelSummary, OrthogonalPlane as Plane};
 use newvolim_scene::qupath::{Annotation, Geometry};
 use std::collections::HashMap;
 impl Session {

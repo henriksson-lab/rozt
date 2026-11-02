@@ -1,12 +1,12 @@
 //! Render request identity and active-tab presentation state.
 
 use super::resources::SessionResources;
-use crate::api::SceneSnapshot;
 use crate::app::core::render_identity::{
     VolumeChannelProfileKey, VolumePresentationKey, VolumeProfileKey,
 };
 use crate::workspace_presentation::Renderer;
 use leptos::prelude::{GetUntracked, RwSignal};
+use newvolim_protocol::SceneSnapshot;
 
 /// Owns render request IDs and the keys that admit asynchronous presentations.
 ///
