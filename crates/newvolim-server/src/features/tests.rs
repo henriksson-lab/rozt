@@ -60,6 +60,7 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let read_context = include_str!("store/read_context.rs");
     let label_service = include_str!("store/labels/mod.rs");
     let tracking_service = include_str!("store/tracking/mod.rs");
+    let feature_store = include_str!("store.rs");
     let table_metadata = include_str!("table_metadata.rs");
     let object_io = include_str!("object_io.rs");
     let measurements = include_str!("measured_features.rs");
@@ -93,6 +94,8 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!tracking_service.contains("FeatureStore"));
     assert!(!label_service.contains("self.store"));
     assert!(!tracking_service.contains("self.store"));
+    assert!(!feature_store.contains("server_services"));
+    assert!(!feature_store.contains("published_scientific_revision"));
     assert!(table_metadata.contains("struct MeasurementBinding"));
     assert!(table_metadata.contains("fn table_region"));
     assert!(table_metadata.contains("fn length_unit_meters"));

@@ -1060,7 +1060,8 @@ impl FeatureStore {
 
     pub fn manifest(&self, root: &Path) -> Result<FeatureManifest, String> {
         let data = self.dataset(root)?;
-        let content_revision = crate::published_scientific_revision("", root)?;
+        let content_revision =
+            crate::scientific_session_registry::get_or_default().revision_for("", root)?;
         let segmentations = segmentation_summaries(root, &data);
         let labels = data
             .labels
