@@ -16,7 +16,7 @@ use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
 use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
 use newvolim_scene::{
-    qupath::{containing_parent, Annotation},
+    authoring::{containing_parent, Annotation},
     Annotation as SceneAnnotation,
 };
 use rayon::prelude::*;
@@ -278,7 +278,7 @@ impl AnnotationLayer {
             (
                 AnnotationLayerKind::Landmark,
                 Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)),
-            ) => validate_landmark(landmark, self.coordinate_system.as_ref()),
+            ) => validate_landmark(&landmark, self.coordinate_system.as_ref()),
             (AnnotationLayerKind::Landmark, _) => {
                 Err("landmark layers accept only typed landmark observations".into())
             }
