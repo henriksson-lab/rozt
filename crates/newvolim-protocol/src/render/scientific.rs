@@ -10,9 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::problem::QueryValueV1;
+use crate::sources::authority::{LayerSourceAuthority, SourceIdentity};
+use crate::tracking::landmarks::LandmarkCoordinateSystem;
 use crate::{
     LabelSummary, LineagePropertyValue, MeasurementSummary, ObjectSummary, SegmentationSummary,
-    SourceIdentity,
 };
 
 fn identity_scene_to_source() -> [[f32; 4]; 3] {
@@ -125,7 +126,7 @@ fn default_scene_zoom() -> f32 {
 pub struct ScenePlanParameters {
     /// Ordered immutable authorities for every visible image layer. The server rejects a plan
     /// rather than silently substituting a newer publication.
-    pub authorities: Vec<crate::LayerSourceAuthority>,
+    pub authorities: Vec<LayerSourceAuthority>,
     #[serde(default)]
     pub recipe: Option<TileDisplayRecipe>,
     pub width: u32,
@@ -432,7 +433,7 @@ pub struct AnnotationLayerWire<Annotations> {
     #[serde(default)]
     pub source_revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coordinate_system: Option<crate::LandmarkCoordinateSystem>,
+    pub coordinate_system: Option<LandmarkCoordinateSystem>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

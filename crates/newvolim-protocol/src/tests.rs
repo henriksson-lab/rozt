@@ -93,6 +93,10 @@ fn job_projection_event_is_strict_revisioned_and_camel_case() {
 
 #[test]
 fn landmark_contract_is_typed_strict_and_camel_case() {
+    let canonical_space = crate::tracking::landmarks::LandmarkCoordinateSpace::Physical;
+    let root_space: LandmarkCoordinateSpace = canonical_space;
+    assert_eq!(root_space, LandmarkCoordinateSpace::Physical);
+
     let coordinate_system = LandmarkCoordinateSystem {
         id: "dataset:cells:level-zero-voxel-centres".into(),
         dataset_id: "cells".into(),
@@ -625,6 +629,12 @@ fn orthogonal_plane_frames_round_trip_axis_permutations() {
 
 #[test]
 fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
+    fn root_export_is_canonical(
+        value: crate::sources::authority::SourceIdentity,
+    ) -> SourceIdentity {
+        value
+    }
+
     let request = SourcePlaneChunksRequest {
         render_client: RenderClientId::new(std::num::NonZeroU64::MIN),
         batch_generation: 3,
@@ -645,6 +655,7 @@ fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
         cut: 11,
         chunks: vec![Xyz::new(2, 0, 1)],
     };
+    let _ = root_export_is_canonical(request.source.clone());
     let value = serde_json::to_value(&request).unwrap();
     assert_eq!(value["source"]["sourceRevision"], "immutable");
     assert_eq!(value["plane"], "xz");

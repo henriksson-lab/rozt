@@ -50,8 +50,13 @@ pub use render::movie::*;
 pub use render::scientific::*;
 pub use render::wire::*;
 pub use sam::contracts::*;
+pub use sources::authority::{LabelContentAuthority, LayerSourceAuthority, SourceIdentity};
 pub use sources::catalog::*;
 pub use sources::metadata::*;
+pub use tracking::landmarks::{
+    LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
+    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
+};
 pub use tracking::trace_graph::*;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,104 +78,6 @@ pub enum VolumeRenderIntent {
     /// A matching interactive preview is already visible. Refine without transporting another
     /// preview, then push only the full-resolution final frame.
     Final,
-}
-
-/// Immutable identity of source pixels. Every chunk request must carry this complete value;
-/// omitting a revision or timepoint would make its meaning depend on mutable session state.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SourceIdentity {
-    pub dataset_id: CanonicalDatasetId,
-    pub publication: PinnedDatasetVersion,
-    pub source_revision: String,
-    pub layer_instance: String,
-    pub timepoint: u32,
-}
-
-/// One layer and the exact immutable source publication the client planned to render.
-/// Keeping the layer ID beside the source identity makes ordered multi-image scenes auditable
-/// without relying on a mutable session's current layer ordering.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LayerSourceAuthority {
-    pub layer_id: u64,
-    pub source: SourceIdentity,
-}
-
-/// Immutable authority for dataset-local feature content such as a raw label pyramid.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LabelContentAuthority {
-    pub dataset_id: CanonicalDatasetId,
-    pub publication: PinnedDatasetVersion,
-    pub source_revision: String,
-    pub label: String,
-    pub content_revision: String,
-}
-
-impl SourceIdentity {
-    /// Unambiguous local cache/debug key. The HTTP wire remains the typed object above.
-    pub fn cache_key(&self) -> String {
-        format!(
-            "{}\0{}\0{}\0{}\0{}",
-            self.dataset_id.as_str(),
-            self.publication.get(),
-            self.source_revision,
-            self.layer_instance,
-            self.timepoint
-        )
-    }
-}
-
-/// An explicitly named coordinate system for a stored landmark.  The first landmark delivery
-/// writes level-zero voxel-centre coordinates; the tagged space prevents a future physical or
-/// workspace coordinate from being mistaken for the same numbers.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LandmarkCoordinateSystem {
-    pub id: String,
-    pub dataset_id: String,
-    pub source_revision: String,
-    pub axes: Vec<Axis3>,
-    pub units: Vec<Option<String>>,
-    pub space: LandmarkCoordinateSpace,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LandmarkCoordinateSpace {
-    LevelZeroVoxelCenter,
-    Physical,
-}
-
-/// Exact landmark coordinates.  Dimensionality is part of the wire contract rather than being
-/// inferred from a missing Z value.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "dimensions", rename_all = "camelCase", deny_unknown_fields)]
-pub enum LandmarkPosition {
-    D2 { coordinates: [f64; 2] },
-    D3 { coordinates: [f64; 3] },
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LandmarkData {
-    /// Stable inside its dataset/layer.  Cross-image references also carry both container IDs.
-    pub landmark_id: String,
-    pub coordinate_system: LandmarkCoordinateSystem,
-    pub position: LandmarkPosition,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landmark_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confidence: Option<f64>,
-    #[serde(default = "landmark_enabled")]
-    pub enabled: bool,
-}
-
-const fn landmark_enabled() -> bool {
-    true
 }
 
 /// Typed semantic extension on a compatibility annotation geometry.
@@ -206,42 +113,6 @@ pub struct AnnotationLayerCreateRequest {
     pub kind: AnnotationLayerKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_system: Option<LandmarkCoordinateSystem>,
-}
-
-/// One exact isosurface pick.  Camera, extent and pixel form one immutable request so a reply
-/// cannot be applied to a newer pointer/camera interaction accidentally.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LandmarkSurfacePickRequest {
-    pub request_id: String,
-    pub width: u32,
-    pub height: u32,
-    pub pixel: [u32; 2],
-    pub orientation: [f32; 4],
-    pub zoom: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_xyz: Option<[f32; 3]>,
-    pub targets: Vec<LandmarkSurfaceTarget>,
-}
-
-/// One isosurface currently displayed by the client and eligible for a landmark hit.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LandmarkSurfaceTarget {
-    pub layer_id: u64,
-    pub channel: usize,
-    pub isosurface_value: f32,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LandmarkSurfacePickResponse {
-    pub request_id: String,
-    pub physical_xyz: [f64; 3],
-    pub voxel_xyz: [f64; 3],
-    pub layer_id: u64,
-    pub channel: usize,
-    pub isosurface_value: f32,
 }
 
 /// One of the three axis-aligned slice planes.

@@ -7,6 +7,10 @@ use std::marker::PhantomData;
 
 use serde::de::{SeqAccess, Visitor};
 
+use crate::sources::authority::LayerSourceAuthority;
+#[cfg(test)]
+use crate::sources::authority::SourceIdentity;
+
 const MAGIC: [u8; 4] = *b"ROZT";
 pub const RENDER_WIRE_VERSION: u16 = 4;
 const KIND_VOLUME_FRAME: u8 = 1;
@@ -598,7 +602,7 @@ pub struct VolumeScene {
     pub wire_version: u16,
     /// Ordered complete authority for every visible image layer in this installed scene.
     #[serde(deserialize_with = "deserialize_scene_sources")]
-    pub sources: Vec<crate::LayerSourceAuthority>,
+    pub sources: Vec<LayerSourceAuthority>,
     #[serde(default, deserialize_with = "deserialize_scene_overlays")]
     pub object_overlays: Vec<crate::ObjectOverlayRequest>,
     #[serde(default, deserialize_with = "deserialize_scene_overlays")]
@@ -1393,9 +1397,9 @@ mod tests {
     fn named_scene_payload_round_trips_omitted_optional_overlay_fields() {
         let scene = VolumeScene {
             wire_version: VOLUME_SCENE_VERSION,
-            sources: vec![crate::LayerSourceAuthority {
+            sources: vec![LayerSourceAuthority {
                 layer_id: 0,
-                source: crate::SourceIdentity {
+                source: SourceIdentity {
                     dataset_id: crate::CanonicalDatasetId::new("ds_fixture".into()).unwrap(),
                     publication: crate::PinnedDatasetVersion::try_from(crate::DatasetVersion(7))
                         .unwrap(),
