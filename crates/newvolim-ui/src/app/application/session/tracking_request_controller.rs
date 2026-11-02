@@ -33,6 +33,95 @@ impl TrackingRequestController {
         }
     }
 
+    pub(in crate::app) fn resolve_detection(
+        self,
+        objects: String,
+        detection: u64,
+        select: Callback<(String, u64)>,
+    ) {
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let target = match tracking::tracking_resolve_target(
+            context.origin(),
+            context.dataset(),
+            &objects,
+            detection,
+        ) {
+            Ok(target) => target,
+            Err(error) => return self.shell.fail(error.to_string()),
+        };
+        spawn_local(async move {
+            match get_route(&target).await {
+                Ok(resolved) if context.accepts() => select.run((objects, resolved.track_id)),
+                Ok(_) => {}
+                Err(error) if context.accepts() => {
+                    self.shell.fail(format!("track lookup: {error}"))
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn load_track(
+        self,
+        objects: String,
+        track: u64,
+        commit: Callback<FeatureDomainCommand>,
+    ) {
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let detail = match tracking::tracking_track_target(
+            context.origin(),
+            context.dataset(),
+            &objects,
+            track,
+        ) {
+            Ok(target) => target,
+            Err(error) => return self.shell.fail(error.to_string()),
+        };
+        let lineage = match tracking::tracking_lineage_target(
+            context.origin(),
+            context.dataset(),
+            &objects,
+            track,
+            None,
+            None,
+        ) {
+            Ok(target) => target,
+            Err(error) => return self.shell.fail(error.to_string()),
+        };
+        let features = self.resources.features();
+        spawn_local(async move {
+            match get_route(&detail).await {
+                Ok(detail) if context.accepts() => {
+                    commit.run(FeatureDomainCommand::TrackDetailLoaded {
+                        track_id: track,
+                        detail,
+                    })
+                }
+                Ok(_) => return,
+                Err(error) if context.accepts() => {
+                    self.shell.fail(format!("track {track}: {error}"))
+                }
+                Err(_) => return,
+            }
+            if let Ok(lineage) = get_route(&lineage).await {
+                if context.accepts()
+                    && features
+                        .selected_track()
+                        .get_untracked()
+                        .is_some_and(|selection| {
+                            selection.track_id == track && selection.objects == objects
+                        })
+                {
+                    commit.run(FeatureDomainCommand::TrackLineageLoaded(lineage));
+                }
+            }
+        });
+    }
+
     fn scoped_tracks(self) -> Vec<u64> {
         let features = self.resources.features();
         let Some(selection) = features.selected_track().get_untracked() else {

@@ -16,7 +16,7 @@ use leptos::task::spawn_local;
 pub(in crate::app) struct ProofreadController {
     resources: SessionResources,
     requests: WorkspaceRequestController,
-    shell: SessionShellController,
+    _shell: SessionShellController,
 }
 
 impl ProofreadController {
@@ -28,7 +28,7 @@ impl ProofreadController {
         Self {
             resources,
             requests,
-            shell,
+            _shell: shell,
         }
     }
 
@@ -152,7 +152,6 @@ impl ProofreadController {
                 Ok(_) => {}
                 Err(error) if context.accepts() => {
                     self.message(format!("Fragment count unavailable: {error}"));
-                    self.shell.clear_error();
                 }
                 Err(_) => {}
             }

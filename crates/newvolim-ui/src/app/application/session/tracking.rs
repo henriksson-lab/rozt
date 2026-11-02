@@ -10,7 +10,7 @@ use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, 
 use crate::app::services::http_client::{get_route, patch_route};
 use crate::label_presentation::Label3dMode;
 use crate::tracking_lineage::{
-    accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
+    LineageMutationSnapshot, accepts_completion as accepts_lineage_completion,
 };
 use crate::transport::tracking::{self, PaneTrails};
 use newvolim_protocol::{
@@ -64,30 +64,11 @@ impl Session {
     }
 
     pub(in crate::app) fn select_track_by_detection(self, objects: String, id: u64) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let target = match tracking::tracking_resolve_target(
-            &identity.origin,
-            &identity.route_name,
-            &objects,
+        self.tracking_requests.resolve_detection(
+            objects,
             id,
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            match get_route(&target).await {
-                Ok(resolved) if self.workspace_requests.accepts(&identity) => {
-                    self.select_track(objects, resolved.track_id)
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("track lookup: {message}"))
-                }
-                Err(_) => {}
-            }
-        });
+            Callback::new(move |(objects, track)| self.select_track(objects, track)),
+        );
     }
 
     pub(in crate::app) fn select_track(self, objects: String, track: u64) {
@@ -106,56 +87,11 @@ impl Session {
                 detail: None,
                 scope,
             }));
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let features = self.resources.features();
-        let detail_target = match tracking::tracking_track_target(
-            &identity.origin,
-            &identity.route_name,
-            &objects,
+        self.tracking_requests.load_track(
+            objects,
             track,
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        let lineage_target = match tracking::tracking_lineage_target(
-            &identity.origin,
-            &identity.route_name,
-            &objects,
-            track,
-            None,
-            None,
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            match get_route(&detail_target).await {
-                Ok(detail) if self.workspace_requests.accepts(&identity) => {
-                    self.commit_tracking_transition(FeatureDomainCommand::TrackDetailLoaded {
-                        track_id: track,
-                        detail,
-                    });
-                }
-                Ok(_) => return,
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("track {track}: {message}"))
-                }
-                Err(_) => return,
-            }
-            if let Ok(lineage) = get_route(&lineage_target).await {
-                if !self.workspace_requests.accepts(&identity)
-                    || !features
-                        .selected_track()
-                        .get_untracked()
-                        .is_some_and(|s| s.track_id == track && s.objects == objects)
-                {
-                    return;
-                }
-                self.commit_tracking_transition(FeatureDomainCommand::TrackLineageLoaded(lineage));
-            }
-        });
+            Callback::new(move |command| self.commit_tracking_transition(command)),
+        );
     }
 
     pub(in crate::app) fn clear_track(self) {
