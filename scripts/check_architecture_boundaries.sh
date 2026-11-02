@@ -146,6 +146,19 @@ while IFS=: read -r source line content; do
 done < <(rg -n '(scoped_blocking|blockflow::|portable_(xy|plane)_crop|\.sam_masks|\.model_catalog|\.sessions|\.features|\.auth|fn (compute_sam_preview|apply_sam_image_recipe|require_propagation_dataset|sam_propagation_error))' \
     crates/newvolim-server/src/sam/routes.rs || true)
 
+# Durable job records, the cross-process launch lock, and projection revision/snapshot state are
+# one repository invariant. They must not return as loose JobStore fields or be accessed by field
+# syntax from lifecycle/execution coordinators.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/jobs/store/store/repository_owner.rs) continue ;;
+    esac
+    printf '%s:%s: durable job repository state escaped JobRepository: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(pub\([^)]*\)[[:space:]]+(root|jobs|launch_state_lock|notification_revision|notification_lock|projection_events|projection_snapshot):|self\.(root|jobs|launch_state_lock|notification_revision|notification_lock|projection_events|projection_snapshot)([^(_a-zA-Z0-9]|$))' \
+    crates/newvolim-server/src/jobs/store -g '*.rs' || true)
+
 # Portable render implementations depend on canonical model/algorithm siblings, never on the
 # public `routes` facade or a catch-all `engine` dependency bag.
 while IFS=: read -r source line content; do
@@ -226,5 +239,22 @@ while IFS=: read -r source line content; do
     status=1
 done < <(rg -n '^[[:space:]]*pub\(super\)[[:space:]]+(scene|next_annotation_id|landmark_annotation_ids|graph_volume_modes|source_annotation_ids|instance_annotation_owners|annotation_overlays|world_graph_annotations|portable_world_annotations|defer_portable_annotation_fusion|prepared_scene_overlay):' \
     crates/newvolim-portable/src/session -g '*.rs' || true)
+
+# Protocol contracts have canonical module owners. Child modules import those siblings directly;
+# the crate root is compatibility export surface only and must not become an internal dependency
+# facade again.
+while IFS=: read -r source line content; do
+    printf '%s:%s: protocol child imports a moved contract through crate root: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'crate::(Axis3|Xyz|Zyx|ApiProblem|NoParameters|QueryValueV1)|crate::\{[^}]*\b(Axis3|Xyz|Zyx|ApiProblem|NoParameters|QueryValueV1)\b' \
+    crates/newvolim-protocol/src -g '*.rs' -g '!lib.rs' -g '!tests.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: protocol contract must be declared in its canonical child module: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^pub (struct|enum) (Axis3|Xyz|Zyx|ApiProblem|NoParameters|QueryValueV1)\b' \
+    crates/newvolim-protocol/src/lib.rs || true)
 
 exit "$status"

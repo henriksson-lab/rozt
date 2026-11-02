@@ -172,7 +172,7 @@ fn stale_output_reservations_are_reaped_and_corruption_is_quarantined() {
 fn corrupt_clear_intent_is_quarantined_without_blocking_recovery() {
     let root = tempfile::tempdir().unwrap();
     let store = bead_store(root.path(), false);
-    let intents = store.root.join("clear-intents");
+    let intents = store.root().join("clear-intents");
     fs::create_dir_all(&intents).unwrap();
     let corrupt = intents.join("broken.json");
     fs::write(&corrupt, b"not-json").unwrap();
@@ -204,7 +204,7 @@ fn incomplete_batch_recovery_releases_its_durable_output_reservations() {
     let (reservation, _) =
         create_durable_reservation(&store.output_reservation_root, &destination, &job_id).unwrap();
     let batch_id = "planned-batch";
-    let directory = store.root.join("launch-batches");
+    let directory = store.root().join("launch-batches");
     fs::create_dir_all(&directory).unwrap();
     write_json_atomic(
         &directory.join(format!("{batch_id}.json")),
@@ -362,7 +362,7 @@ async fn multi_input_job_does_not_start_when_any_pinned_version_mismatches() {
         *validated.lock().unwrap(),
         vec![DatasetId("primary".into()), DatasetId("stale".into())]
     );
-    let directory = store.root.join(&summary.id);
+    let directory = store.root().join(&summary.id);
     assert!(!directory.join("launch/backend.json").exists());
     assert!(!directory.join("result.json").exists());
 }
@@ -604,8 +604,8 @@ fn failed_batch_reservation_creates_no_children_and_leaves_no_reservations() {
     assert!(error.contains("same output destination"), "{error}");
     assert!(store.output_reservations.lock().unwrap().is_empty());
     assert!(store.list().unwrap().is_empty());
-    assert!(!store.root.join("batch-child-a").exists());
-    assert!(!store.root.join("batch-child-b").exists());
+    assert!(!store.root().join("batch-child-a").exists());
+    assert!(!store.root().join("batch-child-b").exists());
 }
 
 #[test]
@@ -625,16 +625,16 @@ fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
         )
         .unwrap();
     for child in &admission.jobs {
-        fs::create_dir_all(store.root.join(&child.job_id.0)).unwrap();
+        fs::create_dir_all(store.root().join(&child.job_id.0)).unwrap();
     }
 
     store.recover_incomplete_batch_admissions().unwrap();
 
     for child in &admission.jobs {
-        assert!(!store.root.join(&child.job_id.0).exists());
+        assert!(!store.root().join(&child.job_id.0).exists());
     }
     assert!(!store
-        .root
+        .root()
         .join("launch-batches")
         .join(format!("{}.json", admission.batch_id.0))
         .exists());
@@ -726,7 +726,7 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
         )
         .unwrap();
     let resolved: ResolvedJobInput =
-        read_json(&store.root.join(job_id).join("launch/input.json")).unwrap();
+        read_json(&store.root().join(job_id).join("launch/input.json")).unwrap();
     let output = resolved.separate_output.unwrap();
     fs::create_dir_all(&output.staging_root).unwrap();
     write_json_atomic(
@@ -735,7 +735,7 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     )
     .unwrap();
     write_json_atomic(
-        &store.root.join(job_id).join("result.json"),
+        &store.root().join(job_id).join("result.json"),
         &json!({"seriesWritten":[0], "inputFile":"image.tif"}),
     )
     .unwrap();
@@ -746,9 +746,9 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     assert_eq!(publishing.state, JobLifecycleState::Running);
     assert_eq!(publishing.progress.phase, "publishing");
     assert!(publishing.finished_at_ms.is_none());
-    assert!(store.root.join(job_id).join("publication.json").is_file());
+    assert!(store.root().join(job_id).join("publication.json").is_file());
     let publication: DatasetPublication =
-        read_json(&store.root.join(job_id).join("publication.json")).unwrap();
+        read_json(&store.root().join(job_id).join("publication.json")).unwrap();
     assert_eq!(publication.phase, DatasetPublicationPhase::Ready);
     assert_eq!(store.output_reservations.lock().unwrap().len(), 1);
 
@@ -758,7 +758,7 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     assert_eq!(published.state, JobLifecycleState::Succeeded);
     assert_eq!(published.progress.phase, "complete");
     assert!(published.finished_at_ms.is_some());
-    assert!(!store.root.join(job_id).join("publication.json").exists());
+    assert!(!store.root().join(job_id).join("publication.json").exists());
     assert!(store.output_reservations.lock().unwrap().is_empty());
 }
 
@@ -792,7 +792,7 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
         )
         .unwrap();
     let resolved: ResolvedJobInput =
-        read_json(&store.root.join(job_id).join("launch/input.json")).unwrap();
+        read_json(&store.root().join(job_id).join("launch/input.json")).unwrap();
     let output = resolved.separate_output.unwrap();
     fs::create_dir_all(&output.staging_root).unwrap();
     write_json_atomic(
@@ -801,7 +801,7 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
     )
     .unwrap();
     write_json_atomic(
-        &store.root.join(job_id).join("result.json"),
+        &store.root().join(job_id).join("result.json"),
         &json!({"seriesWritten":[0]}),
     )
     .unwrap();
@@ -812,22 +812,26 @@ fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
     store
         .rollback_installed_publication(job_id, &output)
         .unwrap();
-    fs::remove_file(store.root.join(job_id).join("result.json")).unwrap();
+    fs::remove_file(store.root().join(job_id).join("result.json")).unwrap();
 
     assert!(!output.destination_root.exists());
-    assert!(!store.root.join(job_id).join("publication.json").exists());
+    assert!(!store.root().join(job_id).join("publication.json").exists());
     // Simulate the stale Installed record written by an older server after it had already
     // cleaned the destination and result. Recovery must retire it locally, not abort startup or
     // publish a phantom dataset.
     write_json_atomic(
-        &store.root.join(job_id).join("publication.json"),
+        &store.root().join(job_id).join("publication.json"),
         &installed,
     )
     .unwrap();
     drop(store);
     let reopened = bead_store(root.path(), false);
     assert!(reopened.detail(job_id).is_ok());
-    assert!(!reopened.root.join(job_id).join("publication.json").exists());
+    assert!(!reopened
+        .root()
+        .join(job_id)
+        .join("publication.json")
+        .exists());
     assert!(reopened.publication_coordinator().pending().is_empty());
 }
 
@@ -866,7 +870,7 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
     submit("healthy-recovery", "healthy.ome.zarr");
 
     let bad_id = "missing-output-config";
-    let input_path = store.root.join(bad_id).join("launch/input.json");
+    let input_path = store.root().join(bad_id).join("launch/input.json");
     let resolved: ResolvedJobInput = read_json(&input_path).unwrap();
     let output = resolved.separate_output.as_ref().unwrap().clone();
     fs::create_dir_all(&output.staging_root).unwrap();
@@ -876,16 +880,16 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
     )
     .unwrap();
     write_json_atomic(
-        &store.root.join(bad_id).join("result.json"),
+        &store.root().join(bad_id).join("result.json"),
         &json!({"seriesWritten":[0]}),
     )
     .unwrap();
     let prepared = store.persist_publication_intent(bad_id, &output).unwrap();
     publish_separate_output(store.output_root_for(&output).unwrap(), &output, bad_id).unwrap();
     store.mark_publication_installed(bad_id, prepared).unwrap();
-    assert!(store.root.join(bad_id).join("publication.json").is_file());
+    assert!(store.root().join(bad_id).join("publication.json").is_file());
     assert_eq!(
-        read_json::<DatasetPublication>(&store.root.join(bad_id).join("publication.json"))
+        read_json::<DatasetPublication>(&store.root().join(bad_id).join("publication.json"))
             .unwrap()
             .phase,
         DatasetPublicationPhase::Installed
@@ -894,7 +898,7 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
 
     fs::write(
         store
-            .root
+            .root()
             .join("corrupt-publication")
             .join("publication.json"),
         b"{not-json",
@@ -904,7 +908,7 @@ fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
     // worker. The two damaged terminal projections must be quarantined while the healthy one is
     // retained, proving that one job cannot abort or poison recovery of its siblings.
     for id in [bad_id, "corrupt-publication", "healthy-recovery"] {
-        let status_path = store.root.join(id).join("status.json");
+        let status_path = store.root().join(id).join("status.json");
         let mut summary: JobSummary = read_json(&status_path).unwrap();
         summary.state = JobLifecycleState::Succeeded;
         summary.finished_at_ms = Some(now_ms());

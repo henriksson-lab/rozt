@@ -147,7 +147,7 @@ pub(super) fn training_definition_environment(
     };
     Uuid::parse_str(source_id)
         .map_err(|_| "training retry source is not a valid job ID".to_owned())?;
-    let source_directory = store.root.join(source_id);
+    let source_directory = store.root().join(source_id);
     let source_manifest: JobManifest = read_json(&source_directory.join("manifest.json"))?;
     if source_manifest.definition_id != manifest.definition_id
         || source_manifest.payload != manifest.payload

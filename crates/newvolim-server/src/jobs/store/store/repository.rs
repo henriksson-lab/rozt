@@ -1,14 +1,14 @@
 use super::{
-    commit_projection_transition, decode_legacy_result, definition_descriptor, fs, now_ms,
-    read_json, read_log_slice, remove_file_durable, validate_store_id, viewer_links,
-    write_json_atomic, BatchAdmissionState, BatchCancellationIntent, CreateJobLaunchDraftRequest,
-    DatasetId, File, HashMap, HashSet, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
-    JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityResult, JobDefinitionId,
-    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobId, JobLaunchDraft,
-    JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobPhaseProgress, JobProgress,
-    JobProgressTile, JobRunProgress, JobStateMachine, JobStore, JobSummary, JobTileState,
-    OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path, PathBuf, PersistedJobBatch,
-    PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid, LAUNCH_DRAFT_LIFETIME_MS,
+    commit_projection_transition, decode_legacy_result, fs, now_ms, read_json, read_log_slice,
+    remove_file_durable, validate_store_id, viewer_links, write_json_atomic, BatchAdmissionState,
+    BatchCancellationIntent, CreateJobLaunchDraftRequest, DatasetId, File, HashMap, HashSet,
+    JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
+    JobBatchSummary, JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail,
+    JobEvent, JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState,
+    JobLogSlice, JobPhaseProgress, JobProgress, JobProgressTile, JobRunProgress, JobStateMachine,
+    JobStore, JobSummary, JobTileState, OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path,
+    PathBuf, PersistedJobBatch, PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid,
+    LAUNCH_DRAFT_LIFETIME_MS,
 };
 use fs2::FileExt;
 use std::path::Component;
@@ -18,7 +18,7 @@ impl JobStore {
     /// in-process mutex provides cheap thread exclusion; the file lock extends the same critical
     /// section to other ROZT processes sharing this job-state root.
     fn durable_launch_state_lock(&self) -> Result<File, String> {
-        let path = self.root.join("launch-state.lock");
+        let path = self.root().join("launch-state.lock");
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -31,12 +31,8 @@ impl JobStore {
         Ok(file)
     }
 
-    pub(in super::super) fn projected_summary(&self, mut summary: JobSummary) -> JobSummary {
-        let supports_pause = definition_descriptor(&summary.definition_id)
-            .map(|descriptor| descriptor.supports_pause)
-            .unwrap_or(false);
-        summary.capabilities = summary.state.capabilities(supports_pause);
-        summary
+    pub(in super::super) fn projected_summary(&self, summary: JobSummary) -> JobSummary {
+        self.repository.projected_summary(summary)
     }
 
     /// Persist a principal-scoped launch draft next to durable job state. Drafts deliberately
@@ -48,7 +44,8 @@ impl JobStore {
         compatibility: JobCompatibilityResult,
     ) -> Result<JobLaunchDraft, String> {
         let _guard = self
-            .launch_state_lock
+            .repository
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -91,7 +88,7 @@ impl JobStore {
         compatibility: JobCompatibilityResult,
     ) -> Result<JobLaunchDraft, String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -122,7 +119,7 @@ impl JobStore {
 
     pub fn delete_launch_draft(&self, owner: &str, id: &str) -> Result<(), String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -139,7 +136,7 @@ impl JobStore {
         batch_id: JobBatchId,
     ) -> Result<(), String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -165,7 +162,7 @@ impl JobStore {
         children: Vec<(String, Option<String>)>,
     ) -> Result<JobBatchSubmissionResult, String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -189,7 +186,7 @@ impl JobStore {
             cancellation: None,
             result: result.clone(),
         };
-        let directory = self.root.join("launch-batches");
+        let directory = self.root().join("launch-batches");
         fs::create_dir_all(&directory)
             .map_err(|error| format!("create launch batch directory: {error}"))?;
         write_json_atomic(&directory.join(format!("{}.json", batch_id.0)), &persisted)?;
@@ -208,7 +205,7 @@ impl JobStore {
         children: Vec<(String, Option<String>)>,
     ) -> Result<JobBatchSubmissionResult, String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -232,7 +229,7 @@ impl JobStore {
             cancellation: None,
             result: result.clone(),
         };
-        let directory = self.root.join("launch-batches");
+        let directory = self.root().join("launch-batches");
         fs::create_dir_all(&directory)
             .map_err(|error| format!("create launch batch directory: {error}"))?;
         write_json_atomic(&directory.join(format!("{}.json", batch_id.0)), &persisted)?;
@@ -245,7 +242,7 @@ impl JobStore {
         batch_id: &str,
     ) -> Result<JobBatchSubmissionResult, String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -256,7 +253,7 @@ impl JobStore {
         persisted.admission = BatchAdmissionState::Committed;
         write_json_atomic(
             &self
-                .root
+                .root()
                 .join("launch-batches")
                 .join(format!("{batch_id}.json")),
             &persisted,
@@ -275,7 +272,7 @@ impl JobStore {
         id: &str,
     ) -> Result<Vec<String>, String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -294,7 +291,10 @@ impl JobStore {
                 requested_at_ms: now_ms(),
             });
             write_json_atomic(
-                &self.root.join("launch-batches").join(format!("{id}.json")),
+                &self
+                    .root()
+                    .join("launch-batches")
+                    .join(format!("{id}.json")),
                 &stored,
             )?;
         }
@@ -310,7 +310,7 @@ impl JobStore {
         child_id: &str,
     ) -> Result<(), String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -323,7 +323,10 @@ impl JobStore {
                 stored.cancellation = None;
             }
             write_json_atomic(
-                &self.root.join("launch-batches").join(format!("{id}.json")),
+                &self
+                    .root()
+                    .join("launch-batches")
+                    .join(format!("{id}.json")),
                 &stored,
             )?;
         }
@@ -332,7 +335,7 @@ impl JobStore {
 
     pub fn discard_batch(&self, owner: &str, id: &str) -> Result<(), String> {
         let _guard = self
-            .launch_state_lock
+            .launch_state_lock()
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _durable_guard = self.durable_launch_state_lock()?;
@@ -340,8 +343,13 @@ impl JobStore {
         if stored.owner != owner {
             return Err("job batch does not exist".into());
         }
-        remove_file_durable(&self.root.join("launch-batches").join(format!("{id}.json")))
-            .map_err(|error| format!("discard job batch: {error}"))
+        remove_file_durable(
+            &self
+                .root()
+                .join("launch-batches")
+                .join(format!("{id}.json")),
+        )
+        .map_err(|error| format!("discard job batch: {error}"))
     }
 
     #[cfg(test)]
@@ -438,7 +446,10 @@ impl JobStore {
 
     pub(in super::super) fn read_batch(&self, id: &str) -> Result<PersistedJobBatch, String> {
         validate_store_id(id)?;
-        let path = self.root.join("launch-batches").join(format!("{id}.json"));
+        let path = self
+            .root()
+            .join("launch-batches")
+            .join(format!("{id}.json"));
         let bytes = fs::read(&path).map_err(|_| "job batch does not exist".to_owned())?;
         serde_json::from_slice(&bytes).map_err(|error| format!("decode job batch: {error}"))
     }
@@ -448,7 +459,7 @@ impl JobStore {
         owner: &str,
         draft: &JobLaunchDraft,
     ) -> Result<(), String> {
-        let directory = self.root.join("launch-drafts");
+        let directory = self.root().join("launch-drafts");
         fs::create_dir_all(&directory)
             .map_err(|error| format!("create launch draft directory: {error}"))?;
         let path = self.launch_draft_path(&draft.id.0)?;
@@ -472,7 +483,7 @@ impl JobStore {
 
     pub(in super::super) fn launch_draft_path(&self, id: &str) -> Result<PathBuf, String> {
         validate_store_id(id)?;
-        Ok(self.root.join("launch-drafts").join(format!("{id}.json")))
+        Ok(self.root().join("launch-drafts").join(format!("{id}.json")))
     }
 
     pub fn list(&self) -> Result<Vec<JobSummary>, String> {
@@ -505,7 +516,7 @@ impl JobStore {
             .get(id)
             .cloned()
             .ok_or_else(|| "job does not exist".to_owned())?;
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         let result_path = directory.join("result.json");
         let result = result_path
             .is_file()
@@ -629,7 +640,7 @@ impl JobStore {
             _ => return Err("unknown job log stream".into()),
         };
         read_log_slice(
-            &self.root.join(id).join(filename),
+            &self.root().join(id).join(filename),
             offset,
             limit.clamp(1, 1024 * 1024),
         )
@@ -646,7 +657,7 @@ impl JobStore {
         {
             return Err("invalid job artifact name".into());
         }
-        let path = self.root.join(id).join("artifacts").join(relative);
+        let path = self.root().join(id).join("artifacts").join(relative);
         if !path.is_file() {
             return Err("job artifact does not exist".into());
         }
@@ -689,7 +700,7 @@ impl JobStore {
         if next == job.summary {
             return Ok(result);
         }
-        commit_projection_transition(&self.root, &next, phase, message, actor)?;
+        commit_projection_transition(&self.root(), &next, phase, message, actor)?;
         job.summary = next;
         drop(jobs);
         self.notify();
@@ -769,8 +780,6 @@ impl JobStore {
     pub(in super::super) fn lock(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {
-        self.jobs
-            .lock()
-            .map_err(|_| "job store lock was poisoned".into())
+        self.repository.lock()
     }
 }

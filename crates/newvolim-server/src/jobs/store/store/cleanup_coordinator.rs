@@ -54,7 +54,7 @@ impl JobStore {
             job.cancel.store(true, Ordering::Release);
         }
         if !prepared_review {
-            let handle_path = self.root.join(id).join("launch/backend.json");
+            let handle_path = self.root().join(id).join("launch/backend.json");
             if let Ok(handle) = read_backend_handle(&handle_path) {
                 let first_error = self
                     .backend_for_handle(&handle)
@@ -64,12 +64,12 @@ impl JobStore {
                     // Cancellation intent is already durable. Keep it authoritative and let the
                     // runner/recovery path retry or clean up when the backend exits.
                     append_text(
-                        &self.root.join(id).join("stderr.log"),
+                        &self.root().join(id).join("stderr.log"),
                         &format!("backend cancellation will be retried: {error}\n"),
                     )?;
                 }
                 write_json_atomic(
-                    &self.root.join(id).join("cleanup/cancel-intent.json"),
+                    &self.root().join(id).join("cleanup/cancel-intent.json"),
                     &BackendCancellationIntent {
                         attempts: 1,
                         last_error: first_error,
@@ -111,7 +111,7 @@ impl JobStore {
                 return Err("this job definition does not support pause".into());
             }
         }
-        let handle = read_backend_handle(&self.root.join(id).join("launch/backend.json"))?;
+        let handle = read_backend_handle(&self.root().join(id).join("launch/backend.json"))?;
         self.backend_for_handle(&handle)?.pause(&handle)?;
         let summary = self.commit_summary_change(
             id,
@@ -144,7 +144,7 @@ impl JobStore {
                 return Err("only a paused job can be resumed".into());
             }
         }
-        let handle = read_backend_handle(&self.root.join(id).join("launch/backend.json"))?;
+        let handle = read_backend_handle(&self.root().join(id).join("launch/backend.json"))?;
         let backend = self.backend_for_handle(&handle)?;
         backend.resume(&handle)?;
         let summary = self.commit_summary_change(
@@ -171,7 +171,7 @@ impl JobStore {
     }
 
     pub fn approve_review(&self, id: &str) -> Result<JobSummary, String> {
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let mut review: SamJobReview = read_json(&directory.join("review/artifacts.json"))?;
         let result_path = directory.join("result.json");
@@ -264,7 +264,7 @@ impl JobStore {
             "Reviewed result published"
         };
         commit_projection_transition(
-            &self.root,
+            &self.root(),
             &next,
             Some(lifecycle_phase),
             Some(lifecycle_message),
@@ -274,7 +274,7 @@ impl JobStore {
         let summary = next;
         drop(jobs);
         let publication = if awaiting_publication {
-            let installed = read_json(&self.root.join(id).join("publication.json"))?;
+            let installed = read_json(&self.root().join(id).join("publication.json"))?;
             Some(self.mark_publication_ready(id, installed)?)
         } else {
             None
@@ -321,7 +321,7 @@ impl JobStore {
                 payload.result_name.trim().to_owned(),
             )
         };
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let working_root = resolved
             .separate_output
@@ -387,7 +387,7 @@ impl JobStore {
     }
 
     pub fn retry_cleanup(&self, id: &str) -> Result<JobSummary, String> {
-        read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
+        read_json::<ResolvedJobInput>(&self.root().join(id).join("launch/input.json"))
             .map_err(|error| format!("cancelled job input is unavailable: {error}"))?;
         {
             let jobs = self.lock()?;
@@ -398,7 +398,7 @@ impl JobStore {
                 return Err("cleanup can only be retried for a cleanup-failed job".into());
             }
         }
-        let failure_marker = self.root.join(id).join("cleanup/failure.json");
+        let failure_marker = self.root().join(id).join("cleanup/failure.json");
         if failure_marker.is_file() {
             self.resume_failed_cleanup(id)?;
         } else {
@@ -414,7 +414,7 @@ impl JobStore {
     /// cleanup was already in progress. The durable failure marker disambiguates this path from
     /// cancellation cleanup; recovery must not require a transient CleanupFailed transition.
     pub(in super::super) fn resume_failed_cleanup(&self, id: &str) -> Result<(), String> {
-        let failure_marker = self.root.join(id).join("cleanup/failure.json");
+        let failure_marker = self.root().join(id).join("cleanup/failure.json");
         let failure: FailureCleanupIntent = read_json(&failure_marker)?;
         let state = self
             .lock()?
@@ -501,7 +501,7 @@ impl JobStore {
             .collect::<Vec<_>>();
         let mut details = Vec::with_capacity(candidates.len());
         for job in candidates {
-            let directory = self.root.join(&job.summary.id);
+            let directory = self.root().join(&job.summary.id);
             let result_path = directory.join("result.json");
             let result = result_path
                 .is_file()
@@ -549,7 +549,7 @@ impl JobStore {
             }
         }
 
-        let clear_intents = self.root.join("clear-intents");
+        let clear_intents = self.root().join("clear-intents");
         fs::create_dir_all(&clear_intents)
             .map_err(|error| format!("create clear-intent directory: {error}"))?;
         let clear_id = Uuid::new_v4().to_string();
@@ -573,7 +573,7 @@ impl JobStore {
     ) -> Result<(), String> {
         validate_store_id(clear_id)?;
         let path = self
-            .root
+            .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
         let intent: DurableClearIntent = read_json(&path)?;
@@ -593,7 +593,7 @@ impl JobStore {
         }
         validate_store_id(clear_id)?;
         let clear_intent_path = self
-            .root
+            .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
         let mut clear_intent: DurableClearIntent = read_json(&clear_intent_path)?;
@@ -643,7 +643,7 @@ impl JobStore {
             }
         }
 
-        let retired_root = self.root.join(".cleared");
+        let retired_root = self.root().join(".cleared");
         fs::create_dir_all(&retired_root)
             .map_err(|error| format!("create retired job directory: {error}"))?;
         #[cfg(unix)]
@@ -657,7 +657,7 @@ impl JobStore {
         let mut retired = Vec::with_capacity(expected.len());
         for detail in expected {
             let id = detail.summary.id.clone();
-            let directory = self.root.join(&id);
+            let directory = self.root().join(&id);
             let retired_directory = retired_root.join(&id);
             if let Err(error) = fs::rename(&directory, &retired_directory) {
                 for (original, staged) in retired.iter().rev() {
@@ -672,7 +672,7 @@ impl JobStore {
             cleared.push(detail.clone());
         }
         sync_directory(&retired_root)?;
-        sync_directory(&self.root)?;
+        sync_directory(&self.root())?;
         clear_intent.phase = DurableClearPhase::Retired;
         write_json_atomic(&clear_intent_path, &clear_intent)?;
 
@@ -691,7 +691,7 @@ impl JobStore {
     pub(in crate::jobs::store) fn prepared_clear_intents(
         &self,
     ) -> Result<Vec<(String, Vec<String>)>, String> {
-        let directory = self.root.join("clear-intents");
+        let directory = self.root().join("clear-intents");
         let Ok(entries) = fs::read_dir(directory) else {
             return Ok(Vec::new());
         };
@@ -715,7 +715,7 @@ impl JobStore {
     ) -> Result<(), String> {
         validate_store_id(clear_id)?;
         let path = self
-            .root
+            .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
         write_json_atomic(
@@ -734,7 +734,7 @@ impl JobStore {
         clear_id: &str,
     ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
         let intent_path = self
-            .root
+            .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
         let intent: DurableClearIntent = read_json(&intent_path)?;
@@ -745,7 +745,7 @@ impl JobStore {
                 intent
                     .job_ids
                     .iter()
-                    .map(|id| self.root.join(".cleared").join(id))
+                    .map(|id| self.root().join(".cleared").join(id))
                     .collect(),
             ));
         }
@@ -766,7 +766,7 @@ impl JobStore {
     ) -> Result<(), String> {
         validate_store_id(clear_id)?;
         let intent_path = self
-            .root
+            .root()
             .join("clear-intents")
             .join(format!("{clear_id}.json"));
         let mut intent: DurableClearIntent = read_json(&intent_path)?;
@@ -774,7 +774,7 @@ impl JobStore {
             return Err("clear intent is not ready for purge".into());
         }
         for path in retired {
-            if path.parent() != Some(self.root.join(".cleared").as_path()) {
+            if path.parent() != Some(self.root().join(".cleared").as_path()) {
                 return Err("retired job path escapes the clear directory".into());
             }
             if path.exists() {
@@ -782,7 +782,7 @@ impl JobStore {
                     .map_err(|error| format!("purge retired job {}: {error}", path.display()))?;
             }
         }
-        sync_directory(&self.root.join(".cleared"))?;
+        sync_directory(&self.root().join(".cleared"))?;
         intent.phase = DurableClearPhase::Purged;
         write_json_atomic(&intent_path, &intent)?;
         remove_file_durable(&intent_path)
@@ -793,11 +793,11 @@ impl JobStore {
         self.update(id, JobEvent::Cancelled, "cancelled", 0, 1, "Cancelled")?;
         self.release_output_reservation(id)?;
         if let Ok(input) =
-            read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
+            read_json::<ResolvedJobInput>(&self.root().join(id).join("launch/input.json"))
         {
             release_upload_lease(&input.input_root, id);
         }
-        let intent = self.root.join(id).join("cleanup/cancel-intent.json");
+        let intent = self.root().join(id).join("cleanup/cancel-intent.json");
         if intent.is_file() {
             let _ = remove_file_durable(&intent);
         }
@@ -810,7 +810,7 @@ impl JobStore {
             .read(true)
             .write(true)
             .truncate(false)
-            .open(self.root.join(id).join("cleanup/operation.lock"))
+            .open(self.root().join(id).join("cleanup/operation.lock"))
             .map_err(|error| format!("open cancellation cleanup lock: {error}"))?;
         cleanup_lock
             .lock_exclusive()
@@ -853,7 +853,7 @@ impl JobStore {
         id: &str,
         message: &str,
     ) -> Result<(), String> {
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         let status_path = directory.join("cleanup/status.json");
         if !status_path.is_file() {
             let owned_artifacts =
@@ -904,7 +904,7 @@ impl JobStore {
             .ok_or("job disappeared")?;
         let descriptor = DEFINITION_REGISTRY
             .persisted_descriptor(&manifest.definition_id, manifest.definition_version)?;
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let cleanup_root =
             resolved
@@ -1056,7 +1056,7 @@ impl JobStore {
         id: &str,
         message: String,
     ) -> Result<(), String> {
-        let marker = self.root.join(id).join("cleanup/failure.json");
+        let marker = self.root().join(id).join("cleanup/failure.json");
         write_json_atomic(
             &marker,
             &FailureCleanupIntent {
@@ -1091,7 +1091,7 @@ impl JobStore {
         if message == "cancelled" {
             return Ok(());
         }
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         append_text(&directory.join("stderr.log"), &(message.clone() + "\n"))?;
         self.commit_summary_change(id, Some("failed"), Some(&message), None, |_, next| {
             next.state =

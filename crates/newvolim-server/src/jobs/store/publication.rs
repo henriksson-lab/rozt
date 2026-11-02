@@ -48,7 +48,7 @@ impl JobStore {
         let mut publications = Vec::new();
         let mut corrupt = Vec::new();
         for id in ids {
-            let directory = self.root.join(&id);
+            let directory = self.root().join(&id);
             if directory.join("publication-finalization.json").is_file()
                 || !directory.join("publication.json").is_file()
             {
@@ -65,7 +65,7 @@ impl JobStore {
         if !corrupt.is_empty() {
             for (id, error) in corrupt {
                 let message = format!("corrupt publication intent: {error}");
-                let path = self.root.join(&id).join("publication.json");
+                let path = self.root().join(&id).join("publication.json");
                 if let Err(quarantine) = quarantine_corrupt_record(&path) {
                     eprintln!("could not quarantine {path:?}: {quarantine}");
                     continue;
@@ -83,7 +83,7 @@ impl JobStore {
     /// The catalog calls this only after the immutable snapshot containing the output is visible.
     fn acknowledge_publication(&self, publication_id: &str) -> Result<(), String> {
         validate_store_id(publication_id)?;
-        let directory = self.root.join(publication_id);
+        let directory = self.root().join(publication_id);
         let intent: DatasetPublication = read_json(&directory.join("publication.json"))?;
         if intent.publication_id != publication_id || intent.job_id != publication_id {
             return Err("publication acknowledgement identity mismatch".into());
@@ -112,7 +112,7 @@ impl JobStore {
         publication_id: &str,
     ) -> Result<(), String> {
         validate_store_id(publication_id)?;
-        let directory = self.root.join(publication_id);
+        let directory = self.root().join(publication_id);
         let finalization_path = directory.join("publication-finalization.json");
         let finalization: PublicationFinalization = read_json(&finalization_path)?;
         if finalization.publication.publication_id != publication_id
@@ -135,7 +135,7 @@ impl JobStore {
                     message: "Finalizing acknowledged dataset publication".into(),
                 };
                 commit_projection_transition(
-                    &self.root,
+                    &self.root(),
                     &next,
                     Some("finalizingPublication"),
                     Some("Finalizing acknowledged dataset publication"),
@@ -181,7 +181,7 @@ impl JobStore {
                 message: "Published output is visible in the catalog".into(),
             };
             commit_projection_transition(
-                &self.root,
+                &self.root(),
                 &next,
                 Some("complete"),
                 Some("Published output is visible in the catalog"),
@@ -210,7 +210,7 @@ impl JobStore {
             conflict_policy: output.conflict_policy,
             phase: DatasetPublicationPhase::Prepared,
         };
-        write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
+        write_json_atomic(&self.root().join(id).join("publication.json"), &publication)?;
         Ok(publication)
     }
 
@@ -220,7 +220,7 @@ impl JobStore {
         mut publication: DatasetPublication,
     ) -> Result<DatasetPublication, String> {
         publication.phase = DatasetPublicationPhase::Installed;
-        write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
+        write_json_atomic(&self.root().join(id).join("publication.json"), &publication)?;
         Ok(publication)
     }
 
@@ -233,7 +233,7 @@ impl JobStore {
             return Err("only an installed publication can become catalog-ready".into());
         }
         publication.phase = DatasetPublicationPhase::Ready;
-        write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
+        write_json_atomic(&self.root().join(id).join("publication.json"), &publication)?;
         Ok(publication)
     }
 

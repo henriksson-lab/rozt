@@ -96,7 +96,7 @@ impl JobStore {
                 job.manifest.clone()
             };
             if let Err(message) = write_json_atomic(
-                &self.root.join(&id).join("manifest.json"),
+                &self.root().join(&id).join("manifest.json"),
                 &upgraded_manifest,
             ) {
                 let _ = self.complete_failed_attempt(
@@ -213,7 +213,7 @@ impl JobStore {
         let payload: InspectDatasetJobPayload =
             serde_json::from_value(job.manifest.payload.clone())
                 .map_err(|error| format!("stored dataset.inspect payload is invalid: {error}"))?;
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         write_json_atomic(
             &directory.join("launch/intent.json"),
             &json!({"atMs":now_ms(),"backend":ComputeBackendId::EMBEDDED_LOCAL.as_str()}),
@@ -290,7 +290,7 @@ impl JobStore {
         let payload: MovieRenderJobPayload =
             serde_json::from_value(job.manifest.payload.clone())
                 .map_err(|error| format!("stored movie.render payload is invalid: {error}"))?;
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         write_json_atomic(
             &directory.join("launch/intent.json"),
             &json!({"atMs":now_ms(),"backend":ComputeBackendId::EMBEDDED_LOCAL.as_str()}),
@@ -460,7 +460,7 @@ impl JobStore {
         }
         fs::remove_dir(&converted).map_err(|error| format!("finalize conversion: {error}"))?;
         write_json_atomic(
-            &self.root.join(id).join("result.json"),
+            &self.root().join(id).join("result.json"),
             &json!({
                 "seriesWritten": report.first().map(|report| report.series_written.clone()).unwrap_or_default(),
                 "inputFile": payload.input_file,
@@ -517,7 +517,7 @@ impl JobStore {
         .await
         .map_err(|error| format!("separate output preparation stopped: {error}"))??;
         self.check_cancelled(id)?;
-        let directory = self.root.join(id);
+        let directory = self.root().join(id);
         let manifest_path = directory.join("manifest.json");
         let progress_path = directory.join("progress/blockflow.jsonl");
         let mut environment: Vec<(OsString, OsString)> = vec![

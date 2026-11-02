@@ -65,9 +65,7 @@ fn quarantine_output_reservation(root: &Path, path: &Path) -> Result<(), String>
 
 #[derive(Clone)]
 pub struct JobStore {
-    pub(super) root: Arc<PathBuf>,
-    pub(super) jobs: Arc<Mutex<HashMap<String, StoredJob>>>,
-    pub(super) launch_state_lock: Arc<Mutex<()>>,
+    repository: JobRepository,
     pub(super) admission_lock: Arc<Mutex<()>>,
     pub(super) profile: JobResources,
     pub(super) backends: ComputeBackendRegistry,
@@ -91,10 +89,6 @@ pub struct JobStore {
     pub(super) definitions_cache: Arc<OnceLock<Vec<JobDefinitionSummary>>>,
     pub(super) output_roots: Arc<HashMap<String, JobOutputRoot>>,
     pub(super) server_artifact: JobArtifact,
-    pub(super) notification_revision: Arc<AtomicU64>,
-    pub(super) notification_lock: Arc<Mutex<()>>,
-    pub(super) projection_events: broadcast::Sender<JobProjectionEvent>,
-    pub(super) projection_snapshot: Arc<Mutex<HashMap<String, JobSummary>>>,
     pub(super) publications: broadcast::Sender<DatasetPublication>,
     pub(super) dataset_change_hooks: Arc<OnceLock<Vec<DatasetChangeHook>>>,
     pub(super) input_version_validator: Arc<OnceLock<DatasetVersionValidator>>,
@@ -120,10 +114,20 @@ mod publication_coordinator;
 mod execution;
 
 mod repository;
+mod repository_owner;
+use repository_owner::JobRepository;
 
 impl JobStore {
     const MAX_ACTIVE_JOBS_PER_SUBMITTER: usize = 64;
     const MAX_ACTIVE_JOBS_GLOBAL: usize = 1024;
+
+    pub(super) fn root(&self) -> &Path {
+        self.repository.root()
+    }
+
+    fn launch_state_lock(&self) -> &Mutex<()> {
+        self.repository.launch_state_lock()
+    }
 
     /// Viewer/source reads participate in the same dataset lease graph as batch jobs. The owned
     /// guards are intentionally transferable into render jobs and HTTP bodies so publication
@@ -297,9 +301,7 @@ impl JobStore {
             revision
         };
         let store = Self {
-            root: Arc::new(root),
-            jobs: Arc::new(Mutex::new(HashMap::new())),
-            launch_state_lock: Arc::new(Mutex::new(())),
+            repository: JobRepository::new(root, projection_revision, projection_events),
             admission_lock: Arc::new(Mutex::new(())),
             profile: JobResources {
                 profile_id: "local-default".into(),
@@ -330,10 +332,6 @@ impl JobStore {
             definitions_cache: Default::default(),
             output_roots: Arc::new(configured_output_roots),
             server_artifact,
-            notification_revision: Arc::new(AtomicU64::new(projection_revision)),
-            notification_lock: Default::default(),
-            projection_events,
-            projection_snapshot: Default::default(),
             publications,
             dataset_change_hooks: Default::default(),
             input_version_validator: Default::default(),
@@ -367,86 +365,19 @@ impl JobStore {
     }
 
     pub fn subscribe_projection(&self) -> broadcast::Receiver<JobProjectionEvent> {
-        self.projection_events.subscribe()
+        self.repository.subscribe_projection()
     }
 
     pub fn job_projection(&self) -> Result<JobProjectionEvent, String> {
-        let jobs = self.lock()?;
-        let mut upserts = jobs
-            .values()
-            .map(|job| self.projected_summary(job.summary.clone()))
-            .collect::<Vec<_>>();
-        drop(jobs);
-        upserts.sort_by_key(|job| std::cmp::Reverse(job.submitted_at_ms));
-        Ok(JobProjectionEvent {
-            revision: self.notification_revision(),
-            upserts,
-            removals: Vec::new(),
-            dataset_changes: Vec::new(),
-        })
-    }
-
-    pub fn notification_revision(&self) -> u64 {
-        self.notification_revision.load(Ordering::Acquire)
+        self.repository.job_projection()
     }
 
     pub(super) fn notify(&self) {
-        let Ok(_notification_guard) = self.notification_lock.lock() else {
-            return;
-        };
-        let revision = self.notification_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        if write_json_atomic(&self.root.join("projection-revision.json"), &revision).is_err() {
-            // Never publish a revision which recovery cannot continue monotonically.
-            self.notification_revision.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
-        let Ok(current) = self.lock().map(|jobs| {
-            jobs.iter()
-                .map(|(id, job)| (id.clone(), self.projected_summary(job.summary.clone())))
-                .collect::<HashMap<_, _>>()
-        }) else {
-            return;
-        };
-        let Ok(mut previous) = self.projection_snapshot.lock() else {
-            return;
-        };
-        let mut upserts = current
-            .iter()
-            .filter(|(id, summary)| previous.get(*id) != Some(*summary))
-            .map(|(_, summary)| summary.clone())
-            .collect::<Vec<_>>();
-        upserts.sort_by_key(|summary| std::cmp::Reverse(summary.submitted_at_ms));
-        let mut removals = previous
-            .keys()
-            .filter(|id| !current.contains_key(*id))
-            .cloned()
-            .map(JobId)
-            .collect::<Vec<_>>();
-        removals.sort_by(|left, right| left.0.cmp(&right.0));
-        *previous = current;
-        let _ = self.projection_events.send(JobProjectionEvent {
-            revision,
-            upserts,
-            removals,
-            dataset_changes: Vec::new(),
-        });
+        self.repository.notify()
     }
 
     pub fn publish_dataset_change(&self, change: newvolim_protocol::DatasetChangeEvent) {
-        let Ok(_notification_guard) = self.notification_lock.lock() else {
-            return;
-        };
-        let revision = self.notification_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        if write_json_atomic(&self.root.join("projection-revision.json"), &revision).is_err() {
-            self.notification_revision.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
-        let _ = self.projection_events.send(JobProjectionEvent {
-            revision,
-            upserts: Vec::new(),
-            removals: Vec::new(),
-            dataset_changes: vec![change],
-        });
+        self.repository.publish_dataset_change(change)
     }
 
     pub fn definitions(&self) -> Vec<JobDefinitionSummary> {
@@ -735,7 +666,7 @@ impl JobStore {
             .ok_or_else(|| format!("unknown job definition {}", request.definition_id))?;
         let monitor_definition = definition.id.clone();
         let id = reserved_job_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        if self.root.join(&id).exists() {
+        if self.root().join(&id).exists() {
             return Err(format!("job {id} already exists"));
         }
         let additional_input_locations = additional_input_roots.clone();
@@ -858,7 +789,7 @@ impl JobStore {
         {
             backend.validate(&manifest)?;
         }
-        let directory = self.root.join(&id);
+        let directory = self.root().join(&id);
         fs::create_dir_all(directory.join("progress"))
             .map_err(|error| format!("create job {}: {error}", directory.display()))?;
         fs::create_dir_all(directory.join("launch"))
@@ -872,7 +803,13 @@ impl JobStore {
             &directory.join("cleanup/ownership.json"),
             &DEFINITION_REGISTRY.owned_artifacts(&request.definition_id, &manifest)?,
         )?;
-        commit_projection_transition(&self.root, &summary, None, None, Some(&manifest.submitter))?;
+        commit_projection_transition(
+            &self.root(),
+            &summary,
+            None,
+            None,
+            Some(&manifest.submitter),
+        )?;
         fs::write(directory.join("stdout.log"), b"")
             .map_err(|error| format!("create stdout log: {error}"))?;
         fs::write(directory.join("stderr.log"), b"")
@@ -992,7 +929,7 @@ impl JobStore {
     }
 
     pub fn launch_deferred(&self, id: &str) -> Result<(), String> {
-        let input = read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))?;
+        let input = read_json::<ResolvedJobInput>(&self.root().join(id).join("launch/input.json"))?;
         // Claim launch durably before creating a task. Repeated launch requests observe Starting
         // and are idempotent; no second runner can later clean artifacts owned by the first.
         let claimed = self.commit_summary_change(
@@ -1051,19 +988,19 @@ impl JobStore {
                     .is_some_and(|job| job.summary.state == JobLifecycleState::Accepted)
                 {
                     jobs.remove(id);
-                    if let Ok(input) =
-                        read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
-                    {
+                    if let Ok(input) = read_json::<ResolvedJobInput>(
+                        &self.root().join(id).join("launch/input.json"),
+                    ) {
                         release_upload_lease(&input.input_root, id);
                     }
-                    let _ = fs::remove_dir_all(self.root.join(id));
+                    let _ = fs::remove_dir_all(self.root().join(id));
                     removed = true;
                     let _ = self.release_output_reservation(id);
                 }
             }
         }
         if removed {
-            let _ = sync_directory(&self.root);
+            let _ = sync_directory(&self.root());
         }
         self.notify();
     }

@@ -332,9 +332,10 @@ impl JobStore {
     }
 
     pub(in super::super) fn finish_succeeded_from_result(&self, id: &str) -> Result<(), String> {
-        let result_path = self.root.join(id).join("result.json");
+        let result_path = self.root().join(id).join("result.json");
         let mut result: Value = read_json(&result_path)?;
-        let resolved: ResolvedJobInput = read_json(&self.root.join(id).join("launch/input.json"))?;
+        let resolved: ResolvedJobInput =
+            read_json(&self.root().join(id).join("launch/input.json"))?;
         let message = match (result.get("files"), result.get("bytes")) {
             (Some(files), Some(bytes)) => format!("{files} files, {bytes} bytes"),
             _ => match result.get("addedLevels").and_then(Value::as_array) {
@@ -399,7 +400,7 @@ impl JobStore {
                 message: "Result is ready for review before publication".into(),
             };
             commit_projection_transition(
-                &self.root,
+                &self.root(),
                 &next,
                 Some("review"),
                 Some("Result is ready for review before publication"),
@@ -466,7 +467,7 @@ impl JobStore {
             &message
         };
         if let Err(error) = commit_projection_transition(
-            &self.root,
+            &self.root(),
             &next,
             Some(phase),
             Some(transition_message),
@@ -480,7 +481,7 @@ impl JobStore {
         job.summary = next;
         drop(jobs);
         let publication = if awaiting_publication {
-            let installed = read_json(&self.root.join(id).join("publication.json"))?;
+            let installed = read_json(&self.root().join(id).join("publication.json"))?;
             Some(self.mark_publication_ready(id, installed)?)
         } else {
             None
@@ -501,7 +502,7 @@ impl JobStore {
         id: &str,
         output: &ResolvedSeparateOutput,
     ) -> Result<(), String> {
-        let intent = self.root.join(id).join("publication.json");
+        let intent = self.root().join(id).join("publication.json");
         let publication: DatasetPublication = read_json(&intent)?;
         if publication.phase != DatasetPublicationPhase::Installed {
             return Err("only an installed publication can be rolled back".into());

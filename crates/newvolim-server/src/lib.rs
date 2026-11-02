@@ -317,7 +317,7 @@ use crate::catalog::storage::move_catalog_paths;
 #[cfg(test)]
 use crate::plates::detail::plate_detail;
 
-use crate::sam::routes::apply_sam_image_recipe;
+use crate::sam::application::preview::apply_sam_image_recipe;
 use crate::sam::routes::clear_sam_work_area;
 use crate::sam::routes::create_sam_mask_session;
 use crate::sam::routes::create_sam_work_area;
