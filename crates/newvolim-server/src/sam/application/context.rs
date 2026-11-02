@@ -2,14 +2,18 @@
 
 use super::SamError;
 use crate::{
-    AppState, Arc, AuthStore, LiveCatalogSnapshot, PathBuf, RwLock, SamMaskStore, SessionStore,
+    AppState, Arc, AuthStore, FeatureStore, LiveCatalogSnapshot, ModelCatalog, PathBuf, RwLock,
+    SamMaskStore, SamWorker, SessionStore,
 };
 
 #[derive(Clone)]
 pub(crate) struct SamContext {
     catalog: Arc<RwLock<Arc<LiveCatalogSnapshot>>>,
     pub(crate) sessions: SessionStore,
+    pub(crate) features: FeatureStore,
     pub(crate) auth: AuthStore,
+    pub(crate) model_catalog: ModelCatalog,
+    pub(crate) worker: Option<SamWorker>,
     pub(crate) masks: SamMaskStore,
 }
 
@@ -18,7 +22,10 @@ impl SamContext {
         Self {
             catalog: state.catalog.clone(),
             sessions: state.sessions.clone(),
+            features: state.features.clone(),
             auth: state.auth.clone(),
+            model_catalog: state.model_catalog.clone(),
+            worker: state.sam.clone(),
             masks: state.sam_masks.clone(),
         }
     }

@@ -137,6 +137,15 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^fn (apply_sam_corrections|decode_sam_rle|encode_binary_runs|sam_side_mask_as_xy_slices|sam_mask_digest|sam_correction_counts|sam_prompt_bounds|sam_prompts_have_seed|merge_bounds|ellipse_boundary)' \
     crates/newvolim-server/src/sam/routes.rs || true)
 
+# SAM routes are protocol adapters only. Dataset decoding, model/store access, publication, and
+# lifecycle validation belong to the typed application services above.
+while IFS=: read -r source line content; do
+    printf '%s:%s: SAM route adapter contains application/storage work: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(scoped_blocking|blockflow::|portable_(xy|plane)_crop|\.sam_masks|\.model_catalog|\.sessions|\.features|\.auth|fn (compute_sam_preview|apply_sam_image_recipe|require_propagation_dataset|sam_propagation_error))' \
+    crates/newvolim-server/src/sam/routes.rs || true)
+
 # Portable render implementations depend on canonical model/algorithm siblings, never on the
 # public `routes` facade or a catch-all `engine` dependency bag.
 while IFS=: read -r source line content; do
@@ -156,18 +165,12 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*use[[:space:]]+super::super(::|[;{])' \
     crates/newvolim-portable/src/routes/render/*.rs 2>/dev/null || true)
 
-# LocalSession is an application coordinator, not an open extension point. Its remaining
-# inherent implementation owners are explicit while domain behavior migrates onto owned state;
-# this allowlist may contract, but a new scattered impl must not appear unnoticed.
+# LocalSession is an application coordinator, not an open extension point. Stable public adapters
+# have exactly one canonical owner; domain algorithms live on owned state or explicit read-only
+# contexts instead of growing new inherent implementation fragments.
 while IFS=: read -r source line content; do
     case "$source" in
-        crates/newvolim-portable/src/session/cache/session.rs|\
-        crates/newvolim-portable/src/session/chunks/plans.rs|\
-        crates/newvolim-portable/src/session/chunks/session.rs|\
-        crates/newvolim-portable/src/session/annotations/scene.rs|\
-        crates/newvolim-portable/src/session/model/layers_timeline.rs|\
-        crates/newvolim-portable/src/session/model/renderer_context.rs|\
-        crates/newvolim-portable/src/session/open/session.rs) continue ;;
+        crates/newvolim-portable/src/session/orchestration.rs) continue ;;
     esac
     printf '%s:%s: impl LocalSession is outside its explicit orchestration owners: %s\n' \
         "$source" "$line" "$content" >&2

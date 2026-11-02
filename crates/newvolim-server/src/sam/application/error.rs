@@ -5,6 +5,7 @@ pub(crate) enum SamErrorKind {
     BadRequest,
     NotFound,
     Conflict,
+    Unavailable,
     Internal,
 }
 
@@ -44,5 +45,11 @@ impl SamError {
 
     pub(crate) fn into_message(self) -> String {
         self.message
+    }
+}
+
+impl From<(SamErrorKind, String)> for SamError {
+    fn from((kind, message): (SamErrorKind, String)) -> Self {
+        Self::new(kind, message)
     }
 }
