@@ -14,6 +14,7 @@ import statistics
 import struct
 import time
 import urllib.parse
+import urllib.request
 
 
 def send_frame(stream: socket.socket, opcode: int, payload: bytes) -> None:
@@ -57,7 +58,54 @@ def read_frame(stream: socket.socket) -> tuple[int, bytes]:
     return opcode, payload
 
 
-def connect(url: str, timeout: float) -> socket.socket:
+def bootstrap_view_scope(url: str, timeout: float) -> str:
+    """Mint the same server-owned view capability that a browser obtains at startup."""
+    parsed = urllib.parse.urlparse(url)
+    http_scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme)
+    if http_scheme is None:
+        raise ValueError("frame URL must use ws:// or wss://")
+    auth_url = urllib.parse.urlunparse(
+        (http_scheme, parsed.netloc, "/v1/auth/session", "", "", "")
+    )
+    with urllib.request.urlopen(auth_url, timeout=timeout) as response:
+        session = json.load(response)
+    scope = session.get("viewSession")
+    if not isinstance(scope, str) or not scope:
+        raise RuntimeError("auth bootstrap did not return a viewSession")
+    return scope
+
+
+def fetch_layer_sources(url: str, dataset: str, view_scope: str, timeout: float) -> list[dict[str, object]]:
+    """Resolve the immutable source authorities required by the installed scene."""
+    parsed = urllib.parse.urlparse(url)
+    http_scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme)
+    if http_scheme is None:
+        raise ValueError("frame URL must use ws:// or wss://")
+    path = f"/v1/datasets/{urllib.parse.quote(dataset, safe='')}/channels"
+    channels_url = urllib.parse.urlunparse((http_scheme, parsed.netloc, path, "", "", ""))
+    request = urllib.request.Request(channels_url, headers={"X-ROZT-View": view_scope})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        layers = json.load(response)
+    sources = [
+        {
+            "layerId": layer["layerId"],
+            "source": {
+                "datasetId": layer["datasetId"],
+                "publication": layer["publication"],
+                "sourceRevision": layer["sourceRevision"],
+                "layerInstance": layer["instanceId"],
+                "timepoint": 0,
+            },
+        }
+        for layer in layers
+        if layer.get("visible", True)
+    ]
+    if not sources:
+        raise RuntimeError("dataset channel discovery returned no visible source layers")
+    return sources
+
+
+def connect(url: str, timeout: float, view_scope: str | None) -> socket.socket:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "ws":
         raise ValueError("this dependency-free benchmark supports ws:// URLs only")
@@ -69,9 +117,11 @@ def connect(url: str, timeout: float) -> socket.socket:
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
+    scope_header = f"X-ROZT-View: {view_scope}\r\n" if view_scope else ""
     request = (
         f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
-        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+        f"{scope_header}\r\n"
     )
     stream.sendall(request.encode())
     response = bytearray()
@@ -166,6 +216,24 @@ def decode_binary_volume(payload: bytes) -> tuple[dict[str, object], bytes]:
         "portablePrepareMs", "portableSubmitWaitMs", "portableDecodeMs",
     ]
     report: dict[str, object] = dict(zip(names, timings))
+    # These phases are siblings inside the server's render interval. Resolve/source/frame-graph
+    # and GPU overlay phases are nested inside gpuMs and must not be subtracted again. The
+    # remainder exposes planning, scalar/marker conversion, attachment handling and other host
+    # work which protocol v4 does not yet name explicitly.
+    report["unattributedRenderMs"] = max(
+        0.0,
+        float(report["renderMs"])
+        - sum(
+            float(report[name])
+            for name in (
+                "scenePrepareMs",
+                "annotationProjectionMs",
+                "gpuMs",
+                "overlayMs",
+                "encodeMs",
+            )
+        ),
+    )
     report.update(
         {
             "type": "frame",
@@ -256,9 +324,10 @@ def msgpack_value(value: object) -> bytes:
     raise TypeError(f"unsupported benchmark MessagePack value {type(value)!r}")
 
 
-def set_scene_message(dataset: str, revision: int = 1, label_3d: str | None = None,
+def set_scene_message(dataset: str, sources: list[dict[str, object]], revision: int = 1,
+                      label_3d: str | None = None,
                       label_opacity: float = 0.7, label_surface: bool = False,
-                      single_channel: bool = False) -> bytes:
+                      single_channel: bool = False, legacy_scene: bool = False) -> bytes:
     labels: list[dict[str, object]] = []
     if label_3d:
         labels.append({
@@ -285,13 +354,24 @@ def set_scene_message(dataset: str, revision: int = 1, label_3d: str | None = No
             "layers": [{"stableKey": "image:primary", "kind": "image",
                         "sourceDataset": dataset, "visible": True, "opacity": 1.0}],
         }
-    payload = msgpack_value({
-        "dataset": dataset,
-        "object_overlays": [],
-        "selected_label_overlays": labels,
-        "movie_scene": movie_scene,
-        "instance_overlays": [],
-    })
+    if legacy_scene:
+        scene = {
+            "dataset": dataset,
+            "object_overlays": [],
+            "selected_label_overlays": labels,
+            "movie_scene": movie_scene,
+            "instance_overlays": [],
+        }
+    else:
+        scene = {
+            "wireVersion": 1,
+            "sources": sources,
+            "objectOverlays": [],
+            "selectedLabelOverlays": labels,
+            "movieScene": movie_scene,
+            "instanceOverlays": [],
+        }
+    payload = msgpack_value(scene)
     return rozt_message(2, 0, struct.pack("<Q", revision), payload)
 
 
@@ -342,6 +422,15 @@ def main() -> int:
     parser.add_argument("--single-channel", action="store_true")
     parser.add_argument("--timeout-seconds", type=float, default=120.0)
     parser.add_argument(
+        "--view-scope",
+        help="existing server-issued view scope; default obtains one from /v1/auth/session",
+    )
+    parser.add_argument(
+        "--legacy-scene",
+        action="store_true",
+        help="use the pre-source-authority scene envelope for checkpoint comparisons",
+    )
+    parser.add_argument(
         "--summary-only",
         action="store_true",
         help="print cold/warm phase percentiles instead of every frame",
@@ -363,15 +452,23 @@ def main() -> int:
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value <= 0.0):
             parser.error(f"--{name.replace('_', '-')} must be a positive finite number")
-    stream = connect(args.url, args.timeout_seconds)
+    view_scope = None if args.legacy_scene else (
+        args.view_scope or bootstrap_view_scope(args.url, args.timeout_seconds)
+    )
+    sources = [] if args.legacy_scene else fetch_layer_sources(
+        args.url, args.dataset, view_scope, args.timeout_seconds
+    )
+    stream = connect(args.url, args.timeout_seconds, view_scope)
     if args.isosurface_value is not None:
         raise ValueError("the dependency-free benchmark supports the default typed scene only")
     send_frame(stream, 2, set_scene_message(
         args.dataset,
+        sources,
         label_3d=args.label_3d,
         label_opacity=args.label_opacity,
         label_surface=args.label_surface,
         single_channel=args.single_channel,
+        legacy_scene=args.legacy_scene,
     ))
     common = {
         "dataset": args.dataset,
@@ -448,7 +545,10 @@ def main() -> int:
             output.write(image)
     visible = [entry for entry in report if entry.get("type") == "frame"]
     if not visible or visible[0].get("progress") not in {"preview", "final"}:
-        raise RuntimeError("interactive request did not produce one visible frame")
+        raise RuntimeError(
+            "interactive request did not produce one visible frame: "
+            + json.dumps(report[-3:], sort_keys=True)
+        )
     if not args.preview_only and visible[-1].get("progress") != "final":
         raise RuntimeError("final request did not converge to one final frame")
     summary = summarize_frames(report)

@@ -505,8 +505,29 @@ and a five-unit orbit step, its first cold frame was 481 ms wall / 420 ms render
 source residency, six warm frames had 18.79 ms median wall (21.11 ms p95) and 17.55 ms median
 render (19.75 ms p95). Median warm phases were 0.03 ms scene lookup, 0.41 ms session, 0.11 ms
 annotation projection, 0.84 ms overlay preparation, 12.08 ms Palace worker / 9.50 ms resolve, and
-3.37 ms lossless WebP. The current-build half of the matched comparison remains required before
-claiming either a regression or an improvement.
+3.37 ms lossless WebP. Its missing embedded revision prevents treating it as a durable automated
+gate, but the same retained binary was used for the matched comparison below.
+
+The matched current comparison now confirms a regression for this scalar-volume case. A longer
+warm trace used 25 cameras at a two-unit orbit step and excluded the first frame. The retained
+binary measured 17.94 ms wall p50 / 20.44 ms p95 and 16.74 / 19.26 ms render. The current release
+tree at `0326adb` + `ae3b33c` + `684395c` measured 24.43 / 36.74 ms wall and 21.64 / 33.54 ms
+render: respectively 36% / 80% and 29% / 74% slower. Median session admission increased from
+0.41 to 2.26 ms, and render time not attributed to scene lookup, annotation projection, Palace,
+CPU overlay or encoding increased from 1.86 to 5.44 ms. Palace itself increased more modestly at
+the median (11.04 to 12.50 ms), but its p95 increased from 13.89 to 25.75 ms. Encoding remained
+near 3.4 ms.
+
+Source inspection matches those phases. One socket camera currently checks source authority
+before enqueue; admission then reopens/clones the session, acquires leases and resolves and
+validates all layer authorities; presentation acquires leases and validates them again. Inside
+rendering, the refactored `RenderScene` implementation independently calls `layer_channels()` for
+visible-layer count, enabled-channel count and transformed-layer detection. Each call constructs
+a full layer-summary vector and clones metadata, whereas the retained code constructed that vector
+once. Native scalar selection and the render plan are also reconstructed for every camera even
+though they are properties of the installed scene revision. These are the first optimization
+targets; source correctness must be retained through one authoritative admission check or an
+installed revision/lease handle, not several filesystem-derived checks per frame.
 
 ### Hot-path ownership/API target
 

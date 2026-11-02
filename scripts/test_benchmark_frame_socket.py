@@ -13,6 +13,39 @@ import benchmark_frame_socket as benchmark
 
 
 class BenchmarkSummaryTests(unittest.TestCase):
+    def test_unattributed_render_formula_excludes_nested_gpu_phases(self) -> None:
+        timings = [
+            20.0,  # render
+            0.5,   # session (outside render sibling accounting)
+            1.0,   # scene preparation
+            2.0,   # annotation projection
+            0.1,   # queue
+            10.0,  # GPU worker
+            8.0,   # nested resolve
+            1.0,   # nested source
+            1.0,   # nested frame graph
+            0.0, 0.0, 0.0, 0.0,
+            0.0,   # portable route
+            1.0,   # CPU overlay
+            3.0,   # encode
+            0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+        ]
+        values = [
+            1, 1, 1, 2, 2, 2, 3, 1, 0, 4, 0,
+            *timings,
+            0, 0, 0, 0,
+            1, 0, 0, 2**64 - 1, 2**64 - 1,
+        ]
+        header = benchmark.VOLUME_HEADER.pack(*values)
+        payload = b"ROZT" + __import__("struct").pack(
+            "<HBBII", 4, 1, 0, len(header), 4
+        ) + header + b"RIFF"
+
+        report, _ = benchmark.decode_binary_volume(payload)
+
+        self.assertEqual(report["unattributedRenderMs"], 3.0)
+
     def test_summary_separates_first_and_warm_frames(self) -> None:
         report = [
             {
