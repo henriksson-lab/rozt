@@ -82,17 +82,25 @@ pub(crate) fn acquire_upload_lease(
     })
 }
 
-pub(crate) fn release_upload_lease(input_root: &Path, job_id: &str) {
+/// Release a durable upload lease and report failure to callers that own a retry journal.
+///
+/// Ordinary terminal cleanup uses [`release_upload_lease`] and logs best-effort failures. Batch
+/// admission rollback must retain its journal and child input record until this succeeds, or a
+/// stale lease can outlive the only durable record that identifies its upload session.
+pub(crate) fn try_release_upload_lease(input_root: &Path, job_id: &str) -> Result<(), String> {
     let Some(session) = input_root.parent() else {
-        return;
+        return Ok(());
     };
     let path = session.join("leases").join(format!("{job_id}.json"));
     if path.is_file() {
-        if let Err(error) = remove_file_durable(&path) {
-            eprintln!(
-                "could not release durable upload lease {}: {error}; startup reconciliation will retry",
-                path.display()
-            );
-        }
+        remove_file_durable(&path)
+            .map_err(|error| format!("release durable upload lease {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn release_upload_lease(input_root: &Path, job_id: &str) {
+    if let Err(error) = try_release_upload_lease(input_root, job_id) {
+        eprintln!("{error}; startup reconciliation will retry");
     }
 }

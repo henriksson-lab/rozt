@@ -1216,7 +1216,8 @@ fn categorical_marker_colours_are_the_label_palette() {
     let track_column = manifest.objects[0]
         .columns
         .iter()
-        .position(|c| c.name == "track_id");
+        .position(|c| c.name == "track_id")
+        .map(|index| u32::try_from(index).expect("fixture column index fits the wire contract"));
     let request = ObjectOverlayRequest {
         color_by: track_column,
         categorical: true,
@@ -1572,7 +1573,7 @@ fn gates_are_exact_and_can_atomically_replace_the_toggled_population() {
         )
         .unwrap();
     assert_eq!((plot.total, plot.matching, plot.missing), (3, 2, 0));
-    assert_eq!(plot.histogram.iter().map(|bin| bin.count).sum::<usize>(), 3);
+    assert_eq!(plot.histogram.iter().map(|bin| bin.count).sum::<u64>(), 3);
     let summary = store
         .reviews()
         .mutate_review_from_gate(

@@ -22,7 +22,7 @@ use crate::jobs::repository::persistence::{
 };
 use crate::jobs::repository::policy::MANIFEST_SCHEMA_VERSION;
 use crate::jobs::repository::records::{PersistedJobBatch, StoredJob};
-use crate::jobs::repository::upload_lease::release_upload_lease;
+use crate::jobs::repository::upload_lease::{release_upload_lease, try_release_upload_lease};
 use newvolim_protocol::{
     DatasetId, JobEvent, JobLifecycleState, JobManifest, JobOutputTarget, JobStateMachine,
     JobSummary,
@@ -731,8 +731,24 @@ impl JobRecovery {
         for child_id in &child_ids {
             let child_directory = store.root().join(child_id);
             let input_path = child_directory.join("launch/input.json");
-            if let Ok(input) = read_json::<ResolvedJobInput>(&input_path) {
-                release_upload_lease(&input.input_root, child_id);
+            if input_path.is_file() {
+                match read_json::<ResolvedJobInput>(&input_path) {
+                    Ok(input) => {
+                        if let Err(error) = try_release_upload_lease(&input.input_root, child_id) {
+                            failures.push(error);
+                            // Keep the child input record so the retained batch journal can retry
+                            // the exact lease cleanup after a transient filesystem failure.
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        failures.push(format!(
+                            "read deferred child input {} for rollback: {error}",
+                            input_path.display()
+                        ));
+                        continue;
+                    }
+                }
             }
             if child_directory.is_dir() {
                 if let Err(error) = fs::remove_dir_all(&child_directory) {

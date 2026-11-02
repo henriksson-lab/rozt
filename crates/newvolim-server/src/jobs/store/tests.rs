@@ -821,11 +821,11 @@ fn partial_batch_admission_rollback_clears_every_child_authority() {
 
     let upload_a = root.path().join("upload-a/data");
     let upload_b = root.path().join("upload-b/data");
-    for upload in [&upload_a, &upload_b] {
+    for (upload, upload_id) in [(&upload_a, "upload-a"), (&upload_b, "upload-b")] {
         fs::create_dir_all(upload).unwrap();
         write_json_atomic(
             &upload.parent().unwrap().join("manifest.json"),
-            &json!({"id":"upload", "complete":true}),
+            &json!({"id":upload_id, "complete":true}),
         )
         .unwrap();
     }
