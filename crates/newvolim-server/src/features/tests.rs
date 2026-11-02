@@ -95,6 +95,10 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!tracking_service.contains("FeatureStore"));
     assert!(!label_service.contains("self.store"));
     assert!(!tracking_service.contains("self.store"));
+    assert!(label_service.contains("fn render_staged_label_plane_tile"));
+    assert!(label_service.contains("enum LabelReviewFilter"));
+    assert!(!root.contains("fn render_staged_label_plane_tile"));
+    assert!(!root.contains("enum LabelReviewFilter"));
     assert!(!feature_store.contains("server_services"));
     assert!(!feature_store.contains("published_scientific_revision"));
     assert!(table_metadata.contains("struct MeasurementBinding"));
