@@ -729,8 +729,10 @@ fi
 # Typed transport contracts support Axum substates; cohesive route families must not regain the
 # full server authority after being migrated.
 if rg -n 'State<AppState>' crates/newvolim-server/src/views/auth.rs \
-    crates/newvolim-server/src/views/models.rs >/dev/null; then
-    echo 'auth/model routes must use their narrow substates, not AppState' >&2
+    crates/newvolim-server/src/views/models.rs \
+    crates/newvolim-server/src/views/annotation_snapshots.rs \
+    crates/newvolim-server/src/collections/routes.rs >/dev/null; then
+    echo 'migrated route families must use their narrow substates, not AppState' >&2
     status=1
 fi
 
