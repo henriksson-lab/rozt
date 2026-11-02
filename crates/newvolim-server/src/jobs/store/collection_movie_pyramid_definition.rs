@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 
 use super::definition_model::{
-    DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
-    JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
-    SeparateOutputStaging, SubmissionPolicy,
+    DefinitionRuntime, EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort,
+    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
+    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
+    SubmissionPolicy,
 };
 use super::legacy_result::{legacy_string, legacy_u64, legacy_viewer_links};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
@@ -17,8 +18,8 @@ use serde_json::{json, Value};
 
 use super::{
     contract_result, dataset_input_contract, decode_job_payload, descriptor, push_owned,
-    ArtifactCallback, ContractCallback, EmbeddedExecution, EmbeddedExecutionFuture,
-    EnvironmentCallback, JobStore, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
+    ArtifactCallback, ContractCallback, EnvironmentCallback, ResultDecoderCallback,
+    ServerJobDefinition, ValidationCallback,
 };
 
 #[cfg(feature = "job-collection")]
@@ -90,11 +91,11 @@ impl ServerJobDefinition for BuildPyramidJob {
 }
 
 pub(super) fn execute_movie<'a>(
-    store: &'a JobStore,
+    runtime: &'a dyn EmbeddedExecutionPort,
     id: &'a str,
     input: &'a ResolvedJobInput,
 ) -> EmbeddedExecutionFuture<'a> {
-    Box::pin(store.run_embedded_movie(id, input))
+    runtime.run_embedded_movie(id, input)
 }
 
 pub(super) fn collection_definition_environment(

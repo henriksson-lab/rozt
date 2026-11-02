@@ -2,9 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::OpenOptions,
-    future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -19,9 +17,9 @@ use newvolim_protocol::{
     JobInputContract, JobLaunchDraft, JobLaunchDraftId, JobLifecycleEvent, JobLifecycleState,
     JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputContract, JobOutputRootSummary,
     JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent,
-    JobResources, JobResultDocument, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
-    JobTileState, MovieRenderJobPayload, OutputTopology, PatchJobLaunchDraftRequest,
-    PinnedDatasetInput, PinnedDatasetLocator, PublicationMode, RoleSpec, SamWholeImageJobPayload,
+    JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState,
+    MovieRenderJobPayload, OutputTopology, PatchJobLaunchDraftRequest, PinnedDatasetInput,
+    PinnedDatasetLocator, PublicationMode, RoleSpec, SamWholeImageJobPayload,
     SequencedJobExecutionEvent, TrainSamDecoderJobPayload,
 };
 use serde_json::{json, Value};
@@ -33,10 +31,12 @@ use crate::batch_backend::{
     BatchBackend, ComputeBackendId, ComputeBackendRegistry, JobExecutionBackend,
     LocalProcessBackend, SlurmBackend, SlurmBackendConfig,
 };
+use crate::jobs::definition_catalog::ExternalExecution;
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
 mod artifact_identity;
 pub(crate) mod definition_model;
+pub(crate) mod definition_registry;
 mod legacy_result;
 mod lifecycle;
 pub(crate) mod model;
@@ -46,9 +46,12 @@ mod publication;
 mod store_policy;
 mod upload_lease;
 use definition_model::{
-    DefinitionRuntime, JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints,
-    SubmissionPolicy,
+    ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,
+    JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback, ModelArtifactCallback,
+    PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback, ResultDecoderCallback,
+    SubmissionPolicy, ValidationCallback,
 };
+use definition_registry::{DefinitionRegistry, RegisteredDefinition};
 use lifecycle::{
     append_lifecycle_transition, commit_projection_transition, lost_summary_from_manifest,
     mark_summary_lost, quarantine_corrupt_record, recover_projection_transition,
@@ -69,37 +72,6 @@ impl JobDefinitionDescriptor {
             .expect("every built-in job definition is registered")
             .descriptor
     }
-}
-
-use crate::jobs::definition_catalog::ExternalExecution;
-
-#[derive(Clone, Copy, Debug)]
-struct RegisteredDefinition {
-    descriptor: JobDefinitionDescriptor,
-    summary: fn(JobDefinitionDescriptor, JobResources, Option<JobArtifact>) -> JobDefinitionSummary,
-    validate: fn(Value) -> Result<Value, String>,
-    validate_launch: fn(&str, Value) -> Result<Value, String>,
-    contracts: fn(
-        JobDefinitionDescriptor,
-    ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String>,
-    artifacts: fn(&JobManifest) -> Result<OwnedArtifactInventory, String>,
-    decode_result: fn(Value) -> Result<JobResultDocument, String>,
-    environment: fn(
-        &DefinitionRuntime<'_>,
-        &JobManifest,
-        &ResolvedJobInput,
-        &mut Vec<(OsString, OsString)>,
-    ) -> Result<(), String>,
-    execute_embedded: Option<EmbeddedExecution>,
-    external_execution: Option<ExternalExecution>,
-    catalog_advertised: bool,
-    resolve_payload: fn(Value, &[DatasetCompatibility]) -> Result<Value, String>,
-    submission_policy: SubmissionPolicy,
-    model_artifacts: fn(
-        &DefinitionRuntime<'_>,
-        &Value,
-    ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>,
-    payload_bindings: fn(&Value) -> Result<PayloadBindingHints, String>,
 }
 
 fn no_payload_bindings(_payload: &Value) -> Result<PayloadBindingHints, String> {
@@ -129,10 +101,6 @@ mod model_segmentation_definition;
 
 #[cfg(any(feature = "job-bead", feature = "job-registration"))]
 mod bead_registration_definition;
-
-type EmbeddedExecutionFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
-type EmbeddedExecution =
-    for<'a> fn(&'a JobStore, &'a str, &'a ResolvedJobInput) -> EmbeddedExecutionFuture<'a>;
 
 #[cfg(feature = "job-inspect")]
 mod inspect_definition;
@@ -272,26 +240,6 @@ fn no_model_artifacts(
     Ok((None, None))
 }
 
-type ValidationCallback = fn(Value) -> Result<Value, String>;
-type LaunchValidationCallback = fn(&str, Value) -> Result<Value, String>;
-type ContractCallback = fn(
-    JobDefinitionDescriptor,
-) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String>;
-type ArtifactCallback = fn(&JobManifest) -> Result<OwnedArtifactInventory, String>;
-type ResultDecoderCallback = fn(Value) -> Result<JobResultDocument, String>;
-type EnvironmentCallback = fn(
-    &DefinitionRuntime<'_>,
-    &JobManifest,
-    &ResolvedJobInput,
-    &mut Vec<(OsString, OsString)>,
-) -> Result<(), String>;
-type ResolvePayloadCallback = fn(Value, &[DatasetCompatibility]) -> Result<Value, String>;
-type ModelArtifactCallback = fn(
-    &DefinitionRuntime<'_>,
-    &Value,
-) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>;
-type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHints, String>;
-
 /// Server behavior owned by one typed protocol definition. Adding a built-in job requires one
 /// implementation of this trait; registry construction never selects behavior by job kind.
 pub(crate) trait ServerJobDefinition: TypedJobDefinition + Sized {
@@ -388,7 +336,6 @@ const fn registered<D: ServerJobDefinition>() -> RegisteredDefinition {
         decode_result: D::DECODE_RESULT,
         environment: D::ENVIRONMENT,
         execute_embedded: D::EXECUTE_EMBEDDED,
-        external_execution: external_execution::<D>(),
         catalog_advertised: D::CATALOG_ADVERTISED,
         resolve_payload: D::RESOLVE_PAYLOAD,
         submission_policy: D::SUBMISSION_POLICY,
@@ -406,8 +353,37 @@ macro_rules! registered_definitions {
 static REGISTERED_DEFINITIONS: &[RegisteredDefinition] =
     crate::jobs::definition_catalog::for_each_job_definition!(registered_definitions);
 
-pub(crate) mod definition_registry;
-use definition_registry::DEFINITION_REGISTRY;
+pub(crate) static DEFINITION_REGISTRY: DefinitionRegistry = DefinitionRegistry {
+    entries: REGISTERED_DEFINITIONS,
+};
+
+fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
+    DEFINITION_REGISTRY.descriptor(id)
+}
+
+fn validate_definition_registry() -> Result<(), String> {
+    DEFINITION_REGISTRY.validate()?;
+    let mut installed = 0_usize;
+    for descriptor in DEFINITION_REGISTRY.descriptors() {
+        installed += 1;
+        let id = descriptor.kind.id();
+        let catalog = crate::jobs::definition_catalog::definition(id)?;
+        if catalog.version != descriptor.version
+            || catalog.external_execution.is_some()
+                != matches!(descriptor.execution, JobExecutionClass::Batch)
+        {
+            return Err(format!(
+                "worker/server dispatch mismatch for job plugin {id}@{}",
+                descriptor.version
+            ));
+        }
+    }
+    if installed != crate::jobs::definition_catalog::JOB_DEFINITION_CATALOG.len() {
+        return Err("installed job plugin registry and worker catalogue differ".into());
+    }
+    Ok(())
+}
+
 mod coordinator;
 pub use coordinator::JobCoordinator;
 

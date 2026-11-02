@@ -25,7 +25,7 @@ fn compatibility_submission(
             "job definition version changed",
         ));
     }
-    let policy = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
+    let policy = crate::jobs::store::DEFINITION_REGISTRY
         .submission_policy(&definition.id)
         .map_err(CompatibilityError::invalid)?;
     let (input_dataset, input_dataset_version) = match &request.inputs {
@@ -83,7 +83,7 @@ pub(crate) async fn resolve_compatibility(
     if !basic.compatible {
         return Ok(basic);
     }
-    let policy = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
+    let policy = crate::jobs::store::DEFINITION_REGISTRY
         .submission_policy(&request.definition_id.0)
         .map_err(CompatibilityError::invalid)?;
     if !matches!(

@@ -1,20 +1,20 @@
 use super::{
-    Arc, BackendLaunch, BatchBackend, InspectDatasetJobPayload, JobEvent, JobExecutionBackend,
-    JobOutputConflictPolicy, JobOutputRoot, JobProgress, JobResources, MovieRenderJobPayload,
-    Ordering, OsString, OwnedSemaphorePermit, Path, PathBuf, PinnedDatasetLocator,
     capability_child_path, clone_dataset_for_output, fs, json, prepare_bead_overlay,
-    remove_owned_tree, validate_output_paths, verify_attempt_owner,
+    remove_owned_tree, validate_output_paths, verify_attempt_owner, Arc, BackendLaunch,
+    BatchBackend, InspectDatasetJobPayload, JobEvent, JobExecutionBackend, JobOutputConflictPolicy,
+    JobOutputRoot, JobProgress, JobResources, MovieRenderJobPayload, Ordering, OsString,
+    OwnedSemaphorePermit, Path, PathBuf, PinnedDatasetLocator,
 };
 #[cfg(feature = "job-convert")]
 use super::{AtomicU64, ConvertOmeZarrJobPayload};
 use crate::jobs::store::{
-    ComputeBackendId,
     dataset_lease_manager::DatasetLeaseGuard,
+    definition_descriptor,
     definition_model::SeparateOutputStaging,
-    definition_registry::{DEFINITION_REGISTRY, definition_descriptor},
     model::ResolvedJobInput,
     persistence::{append_text, now_ms, write_json_atomic},
     store_policy::OUTPUT_OWNER_FILE,
+    ComputeBackendId, DEFINITION_REGISTRY,
 };
 use newvolim_protocol::{DatasetAccess, JobManifest, PinnedDatasetInput};
 use std::future::Future;
@@ -573,8 +573,8 @@ impl JobExecution {
         store.check_cancelled(id)?;
         store.claim_execution_start(id, "Waiting for a batch submission slot")?;
         let manifest = store.job(id)?.manifest;
-        if DEFINITION_REGISTRY
-            .external_execution(&manifest.definition_id)?
+        if crate::jobs::definition_catalog::definition(&manifest.definition_id)?
+            .external_execution
             .is_none()
         {
             return Err(format!(

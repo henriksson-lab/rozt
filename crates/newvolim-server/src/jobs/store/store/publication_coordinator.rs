@@ -5,7 +5,6 @@ use super::{
     validate_output_paths,
 };
 use crate::jobs::store::definition_model::JobDefinitionDescriptor;
-use crate::jobs::store::definition_registry::{DEFINITION_REGISTRY, definition_descriptor};
 use crate::jobs::store::model::{
     DatasetPublication, DatasetPublicationPhase, JobOutputRoot, ResolvedJobInput,
     ResolvedSeparateOutput,
@@ -16,6 +15,7 @@ use crate::jobs::store::output_reservation::{
     durable_reservation_path, quarantine_output_reservation,
 };
 use crate::jobs::store::persistence::{now_ms, read_json, remove_file_durable, write_json_atomic};
+use crate::jobs::store::{definition_descriptor, DEFINITION_REGISTRY};
 use newvolim_protocol::{JobLifecycleState, JobManifest, JobSummary};
 use std::collections::HashMap;
 use std::path::Component;

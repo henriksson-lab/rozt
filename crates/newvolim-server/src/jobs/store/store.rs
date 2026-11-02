@@ -2,10 +2,9 @@ use super::artifact_identity::compiled_in_server_artifact;
 use super::coordinator::{CoordinatorPort, CoordinatorSubmission};
 use super::dataset_lease_manager::{DatasetLeaseGuard, DatasetLeaseManager};
 use super::definition_model::{
-    DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
-    JobImplementationPolicy, JobResourcePolicy,
+    DefinitionRuntime, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
+    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobResourcePolicy,
 };
-use super::definition_registry::{definition_descriptor, DEFINITION_REGISTRY};
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
     ResolvedJobInput, ResolvedSeparateOutput,
@@ -21,25 +20,25 @@ use super::{
     add_job_scratch_artifacts, append_lifecycle_transition, broadcast, capability_child_path,
     cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
     cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
-    commit_projection_transition, executable_artifact, json, lost_summary_from_manifest,
-    mark_summary_lost, marker_owned_by_job, prepare_bead_overlay, publish_sam_review,
-    publish_separate_output, quarantine_corrupt_record, read_backend_handle, rebase_sam_review,
-    recover_projection_transition, recovery_manifest_from_summary, remove_owned_tree,
-    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, Arc, BackendHandle,
-    BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition, ComputeBackendId,
-    ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet,
-    InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
-    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
-    JobCoordinator, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail,
-    JobEvent, JobEventPage, JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId,
-    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
-    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
-    JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
-    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
-    OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput,
-    PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload, Semaphore,
-    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, Uuid, Value,
-    SAM_REVIEW_SCHEMA_VERSION,
+    commit_projection_transition, definition_descriptor, executable_artifact, json,
+    lost_summary_from_manifest, mark_summary_lost, marker_owned_by_job, prepare_bead_overlay,
+    publish_sam_review, publish_separate_output, quarantine_corrupt_record, read_backend_handle,
+    rebase_sam_review, recover_projection_transition, recovery_manifest_from_summary,
+    remove_owned_tree, stable_output_dataset_name, validate_definition_registry,
+    validate_output_paths, verify_attempt_owner, Arc, BackendHandle, BackendLaunch, BackendState,
+    BatchBackend, BuiltinJobDefinition, ComputeBackendId, ComputeBackendRegistry,
+    CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet, InspectDatasetJobPayload,
+    JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
+    JobBatchSummary, JobCleanupStatus, JobCompatibilityResult, JobCoordinator, JobDefinitionId,
+    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
+    JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
+    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent, JobResources,
+    JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend,
+    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, OsString, OwnedSemaphorePermit,
+    PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput, PinnedDatasetLocator,
+    SamJobReview, SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
+    SlurmBackendConfig, Uuid, Value, DEFINITION_REGISTRY, SAM_REVIEW_SCHEMA_VERSION,
 };
 use repository_model::StoredJob;
 use std::{
@@ -102,6 +101,33 @@ use execution::{ExecutionJob, ExecutionPort, JobExecution};
 mod repository;
 mod repository_owner;
 use repository_owner::JobRepository;
+
+impl EmbeddedExecutionPort for JobStore {
+    fn run_embedded_inspection<'a>(
+        &'a self,
+        id: &'a str,
+        input_root: &'a Path,
+    ) -> EmbeddedExecutionFuture<'a> {
+        Box::pin(JobStore::run_embedded_inspection(self, id, input_root))
+    }
+
+    fn run_embedded_movie<'a>(
+        &'a self,
+        id: &'a str,
+        input: &'a ResolvedJobInput,
+    ) -> EmbeddedExecutionFuture<'a> {
+        Box::pin(JobStore::run_embedded_movie(self, id, input))
+    }
+
+    #[cfg(feature = "job-convert")]
+    fn run_embedded_conversion<'a>(
+        &'a self,
+        id: &'a str,
+        input: &'a ResolvedJobInput,
+    ) -> EmbeddedExecutionFuture<'a> {
+        Box::pin(JobStore::run_embedded_conversion(self, id, input))
+    }
+}
 
 impl CoordinatorPort for JobStore {
     fn cancel(&self, id: &str) -> Result<JobSummary, String> {
@@ -872,7 +898,7 @@ impl JobStore {
         slurm: Option<SlurmBackendConfig>,
         output_roots: Vec<JobOutputRoot>,
     ) -> Result<Self, String> {
-        DEFINITION_REGISTRY.validate()?;
+        validate_definition_registry()?;
         if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err(format!(
                 "job directory must not be a symlink: {}",

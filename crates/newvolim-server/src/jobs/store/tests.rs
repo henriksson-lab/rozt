@@ -13,6 +13,34 @@ use super::upload_lease::acquire_upload_lease;
 use super::*;
 
 #[test]
+fn installed_registry_has_unique_identity_and_dispatch_parity() {
+    DEFINITION_REGISTRY.validate().unwrap();
+
+    if REGISTERED_DEFINITIONS.is_empty() {
+        return;
+    }
+
+    let duplicate = Box::leak(Box::new([
+        REGISTERED_DEFINITIONS[0],
+        REGISTERED_DEFINITIONS[0],
+    ]));
+    let error = DefinitionRegistry { entries: duplicate }
+        .validate()
+        .unwrap_err();
+    assert!(error.contains("duplicate installed job plugin identity"));
+
+    let mut mismatched = REGISTERED_DEFINITIONS[0];
+    mismatched.execute_embedded = None;
+    let mismatched = Box::leak(Box::new([mismatched]));
+    let error = DefinitionRegistry {
+        entries: mismatched,
+    }
+    .validate()
+    .unwrap_err();
+    assert!(error.contains("advertised/dispatch mismatch"));
+}
+
+#[test]
 fn descriptor_registry_is_exhaustive_unique_and_versioned() {
     let descriptors = BuiltinJobDefinition::ALL
         .into_iter()

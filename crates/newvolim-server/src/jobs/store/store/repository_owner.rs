@@ -5,7 +5,7 @@ use super::{
     broadcast, write_json_atomic, Arc, AtomicU64, HashMap, JobId, JobProjectionEvent, JobSummary,
     Mutex, Ordering, Path, PathBuf,
 };
-use crate::jobs::store::definition_registry::definition_descriptor;
+use crate::jobs::store::definition_descriptor;
 
 #[derive(Clone)]
 pub(super) struct JobRepository {

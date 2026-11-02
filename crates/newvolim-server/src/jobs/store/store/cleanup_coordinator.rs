@@ -9,7 +9,6 @@ use super::{
     publish_sam_review, publish_separate_output, read_backend_handle, rebase_sam_review,
 };
 use crate::jobs::store::definition_model::{JobPreviewPolicy, JobRetryPolicy};
-use crate::jobs::store::definition_registry::DEFINITION_REGISTRY;
 use crate::jobs::store::legacy_result::decode_legacy_result;
 use crate::jobs::store::model::lifecycle_state_name;
 use crate::jobs::store::model::{
@@ -22,6 +21,7 @@ use crate::jobs::store::persistence::{
 };
 use crate::jobs::store::store_policy::OUTPUT_OWNER_FILE;
 use crate::jobs::store::upload_lease::release_upload_lease;
+use crate::jobs::store::DEFINITION_REGISTRY;
 use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 

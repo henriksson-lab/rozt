@@ -122,7 +122,7 @@ pub(crate) async fn resolve_submission(
     actor: &str,
     mut request: JobSubmission,
 ) -> Result<ResolvedSubmission, CanonicalApiError> {
-    let policy = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
+    let policy = crate::jobs::store::DEFINITION_REGISTRY
         .submission_policy(&request.definition_id)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     if policy == crate::jobs::store::definition_model::SubmissionPolicy::Movie {
@@ -673,7 +673,7 @@ pub(crate) async fn resolve_submission(
                 .unwrap_or_else(|_| "resolved inputs are incompatible".into()),
         )));
     }
-    let resolved_payload = crate::jobs::store::definition_registry::DEFINITION_REGISTRY
+    let resolved_payload = crate::jobs::store::DEFINITION_REGISTRY
         .resolve_submission_payload(
             &request.definition_id,
             request.payload.clone(),

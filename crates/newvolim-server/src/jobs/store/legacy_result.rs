@@ -5,7 +5,7 @@ use newvolim_protocol::{
 };
 use serde_json::Value;
 
-use super::definition_registry::{definition_descriptor, DEFINITION_REGISTRY};
+use super::{definition_descriptor, DEFINITION_REGISTRY};
 
 pub(super) fn viewer_links(
     summary: &JobSummary,

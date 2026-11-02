@@ -1,12 +1,15 @@
 //! Definition metadata shared by the registry, admission and execution layers.
 
-use std::path::Path;
+use std::{ffi::OsString, future::Future, path::Path, pin::Pin};
 
 use newvolim_protocol::{
-    BuiltinJobDefinition, CleanupContract, DatasetAccess, JobOutputTarget, PublicationMode,
+    BuiltinJobDefinition, CleanupContract, DatasetAccess, DatasetCompatibility, JobArtifact,
+    JobBatchMode, JobInputContract, JobManifest, JobOutputContract, JobOutputTarget,
+    JobResultDocument, PublicationMode,
 };
+use serde_json::Value;
 
-use super::model::ModelJobConfig;
+use super::model::{ModelJobConfig, OwnedArtifactInventory, ResolvedJobInput};
 
 /// Immutable runtime inputs exposed to definition callbacks during admission. Keeping this record
 /// below the registry prevents a definition from acquiring storage or lifecycle authority merely
@@ -23,6 +26,59 @@ pub(crate) struct DefinitionRuntime<'a> {
     pub(super) registration_executable: Option<&'a Path>,
     pub(super) bead_executable: Option<&'a Path>,
 }
+
+pub(crate) type EmbeddedExecutionFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Capabilities available to embedded definition callbacks. This deliberately excludes durable
+/// repository, admission, publication, and cleanup operations.
+pub(crate) trait EmbeddedExecutionPort: Send + Sync {
+    fn run_embedded_inspection<'a>(
+        &'a self,
+        id: &'a str,
+        input_root: &'a Path,
+    ) -> EmbeddedExecutionFuture<'a>;
+    fn run_embedded_movie<'a>(
+        &'a self,
+        id: &'a str,
+        input: &'a ResolvedJobInput,
+    ) -> EmbeddedExecutionFuture<'a>;
+    #[cfg(feature = "job-convert")]
+    fn run_embedded_conversion<'a>(
+        &'a self,
+        id: &'a str,
+        input: &'a ResolvedJobInput,
+    ) -> EmbeddedExecutionFuture<'a>;
+}
+
+pub(crate) type EmbeddedExecution = for<'a> fn(
+    &'a dyn EmbeddedExecutionPort,
+    &'a str,
+    &'a ResolvedJobInput,
+) -> EmbeddedExecutionFuture<'a>;
+
+pub(super) type ValidationCallback = fn(Value) -> Result<Value, String>;
+pub(super) type LaunchValidationCallback = fn(&str, Value) -> Result<Value, String>;
+pub(super) type ContractCallback =
+    fn(
+        JobDefinitionDescriptor,
+    ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String>;
+pub(super) type ArtifactCallback = fn(&JobManifest) -> Result<OwnedArtifactInventory, String>;
+pub(super) type ResultDecoderCallback = fn(Value) -> Result<JobResultDocument, String>;
+pub(super) type EnvironmentCallback = fn(
+    &DefinitionRuntime<'_>,
+    &JobManifest,
+    &ResolvedJobInput,
+    &mut Vec<(OsString, OsString)>,
+) -> Result<(), String>;
+pub(super) type ResolvePayloadCallback =
+    fn(Value, &[DatasetCompatibility]) -> Result<Value, String>;
+pub(super) type ModelArtifactCallback =
+    fn(
+        &DefinitionRuntime<'_>,
+        &Value,
+    ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>;
+pub(super) type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHints, String>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum JobExecutionClass {

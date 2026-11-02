@@ -1,6 +1,7 @@
 use super::definition_model::{
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
+    EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
+    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
+    JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
 };
 use super::legacy_result::legacy_u64;
 use super::model::ResolvedJobInput;
@@ -11,16 +12,15 @@ use newvolim_protocol::{
 use serde_json::{json, Value};
 
 use super::{
-    canonical_payload, descriptor, EmbeddedExecution, EmbeddedExecutionFuture, JobStore,
-    ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
+    canonical_payload, descriptor, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 fn execute_inspection<'a>(
-    store: &'a JobStore,
+    runtime: &'a dyn EmbeddedExecutionPort,
     id: &'a str,
     input: &'a ResolvedJobInput,
 ) -> EmbeddedExecutionFuture<'a> {
-    Box::pin(store.run_embedded_inspection(id, &input.input_root))
+    runtime.run_embedded_inspection(id, &input.input_root)
 }
 
 impl ServerJobDefinition for InspectDatasetJob {

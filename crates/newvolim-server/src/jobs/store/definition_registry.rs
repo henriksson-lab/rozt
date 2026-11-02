@@ -1,14 +1,38 @@
+use std::{collections::HashSet, ffi::OsString};
+
+use newvolim_protocol::{
+    BuiltinJobDefinition, DatasetCompatibility, JobArtifact, JobBatchMode, JobDefinitionSummary,
+    JobDefinitionVersion, JobInputContract, JobManifest, JobOutputContract, JobResources,
+    JobResultDocument,
+};
+use serde_json::Value;
+
 use super::definition_model::{
-    DefinitionRuntime, JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints,
-    SubmissionPolicy,
+    ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,
+    JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback, ModelArtifactCallback,
+    PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback, ResultDecoderCallback,
+    SubmissionPolicy, ValidationCallback,
 };
 use super::model::{OwnedArtifactInventory, ResolvedJobInput};
-use super::{
-    BuiltinJobDefinition, DatasetCompatibility, EmbeddedExecution, ExternalExecution, JobArtifact,
-    JobBatchMode, JobDefinitionSummary, JobDefinitionVersion, JobInputContract, JobManifest,
-    JobOutputContract, JobResources, JobResultDocument, RegisteredDefinition, Value,
-};
-use std::{collections::HashSet, ffi::OsString};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RegisteredDefinition {
+    pub(super) descriptor: JobDefinitionDescriptor,
+    pub(super) summary:
+        fn(JobDefinitionDescriptor, JobResources, Option<JobArtifact>) -> JobDefinitionSummary,
+    pub(super) validate: ValidationCallback,
+    pub(super) validate_launch: LaunchValidationCallback,
+    pub(super) contracts: ContractCallback,
+    pub(super) artifacts: ArtifactCallback,
+    pub(super) decode_result: ResultDecoderCallback,
+    pub(super) environment: EnvironmentCallback,
+    pub(super) execute_embedded: Option<EmbeddedExecution>,
+    pub(super) catalog_advertised: bool,
+    pub(super) resolve_payload: ResolvePayloadCallback,
+    pub(super) submission_policy: SubmissionPolicy,
+    pub(super) model_artifacts: ModelArtifactCallback,
+    pub(super) payload_bindings: PayloadBindingsCallback,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnavailableJobPlugin {
@@ -26,14 +50,6 @@ pub struct DefinitionRegistry {
     pub(super) entries: &'static [RegisteredDefinition],
 }
 
-pub(crate) static DEFINITION_REGISTRY: DefinitionRegistry = DefinitionRegistry {
-    entries: super::REGISTERED_DEFINITIONS,
-};
-
-pub(super) fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
-    DEFINITION_REGISTRY.descriptor(id)
-}
-
 impl DefinitionRegistry {
     pub fn validate(self) -> Result<(), String> {
         let mut ids = HashSet::new();
@@ -48,29 +64,16 @@ impl DefinitionRegistry {
                 ));
             }
             let embedded = entry.execute_embedded.is_some();
-            let external = entry.external_execution.is_some();
             match descriptor.execution {
-                JobExecutionClass::Embedded if embedded && !external => {}
-                JobExecutionClass::Batch if external && !embedded => {}
+                JobExecutionClass::Embedded if embedded => {}
+                JobExecutionClass::Batch if !embedded => {}
                 _ => {
                     return Err(format!(
                         "advertised/dispatch mismatch for job plugin {id}@{}",
                         descriptor.version
-                    ))
+                    ));
                 }
             }
-            let catalog = crate::jobs::definition_catalog::definition(id)?;
-            if catalog.version != descriptor.version
-                || catalog.external_execution.is_some() != external
-            {
-                return Err(format!(
-                    "worker/server dispatch mismatch for job plugin {id}@{}",
-                    descriptor.version
-                ));
-            }
-        }
-        if ids.len() != crate::jobs::definition_catalog::JOB_DEFINITION_CATALOG.len() {
-            return Err("installed job plugin registry and worker catalogue differ".into());
         }
         Ok(())
     }
@@ -120,10 +123,6 @@ impl DefinitionRegistry {
 
     pub fn descriptor(self, id: &str) -> Result<JobDefinitionDescriptor, String> {
         Ok(self.entry(id)?.descriptor)
-    }
-
-    pub fn external_execution(self, id: &str) -> Result<Option<ExternalExecution>, String> {
-        Ok(self.entry(id)?.external_execution)
     }
 
     pub fn catalog_advertised(self, id: &str) -> Result<bool, String> {
@@ -249,41 +248,12 @@ impl DefinitionRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::DEFINITION_REGISTRY;
     use super::*;
-    use crate::jobs::store::REGISTERED_DEFINITIONS;
-
-    #[test]
-    fn installed_registry_has_unique_identity_and_dispatch_parity() {
-        DEFINITION_REGISTRY.validate().unwrap();
-
-        if REGISTERED_DEFINITIONS.is_empty() {
-            return;
-        }
-
-        let duplicate = Box::leak(Box::new([
-            REGISTERED_DEFINITIONS[0],
-            REGISTERED_DEFINITIONS[0],
-        ]));
-        let error = DefinitionRegistry { entries: duplicate }
-            .validate()
-            .unwrap_err();
-        assert!(error.contains("duplicate installed job plugin identity"));
-
-        let mut mismatched = REGISTERED_DEFINITIONS[0];
-        mismatched.execute_embedded = None;
-        let mismatched = Box::leak(Box::new([mismatched]));
-        let error = DefinitionRegistry {
-            entries: mismatched,
-        }
-        .validate()
-        .unwrap_err();
-        assert!(error.contains("advertised/dispatch mismatch"));
-    }
 
     #[test]
     fn missing_persisted_plugin_stays_explicitly_unavailable() {
-        match DEFINITION_REGISTRY.resolve_persisted("plugin.removed", 7) {
+        let registry = DefinitionRegistry { entries: &[] };
+        match registry.resolve_persisted("plugin.removed", 7) {
             JobPluginResolution::Unavailable(identity) => {
                 assert_eq!(identity.persisted_id, "plugin.removed");
                 assert_eq!(identity.persisted_version, 7);

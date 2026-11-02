@@ -1,5 +1,5 @@
-use super::definition_registry::DEFINITION_REGISTRY;
 use super::legacy_result::decode_legacy_execution_event;
+use super::DEFINITION_REGISTRY;
 use super::{JobExecutionEvent, Value};
 use std::{collections::VecDeque, path::PathBuf};
 

@@ -1,9 +1,9 @@
 use std::path::{Component, Path};
 
 use super::definition_model::{
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
-    SubmissionPolicy,
+    EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
+    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
+    JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging, SubmissionPolicy,
 };
 use super::legacy_result::legacy_string;
 use super::model::ResolvedJobInput;
@@ -15,17 +15,16 @@ use newvolim_protocol::{
 use serde_json::Value;
 
 use super::{
-    contract_result, decode_job_payload, descriptor, ContractCallback, EmbeddedExecution,
-    EmbeddedExecutionFuture, JobStore, ResultDecoderCallback, ServerJobDefinition,
-    ValidationCallback,
+    contract_result, decode_job_payload, descriptor, ContractCallback, ResultDecoderCallback,
+    ServerJobDefinition, ValidationCallback,
 };
 
 fn execute_conversion<'a>(
-    store: &'a JobStore,
+    runtime: &'a dyn EmbeddedExecutionPort,
     id: &'a str,
     input: &'a ResolvedJobInput,
 ) -> EmbeddedExecutionFuture<'a> {
-    Box::pin(store.run_embedded_conversion(id, input))
+    runtime.run_embedded_conversion(id, input)
 }
 
 fn conversion_contracts(

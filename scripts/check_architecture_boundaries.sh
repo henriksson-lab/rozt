@@ -687,9 +687,9 @@ if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn[[:space:]]+(acquire_uplo
     status=1
 fi
 
-if rg -n 'crate::jobs::store::(DEFINITION_REGISTRY|SubmissionPolicy)' \
+if rg -n 'crate::jobs::store::definition_registry::(DEFINITION_REGISTRY|definition_descriptor)' \
     crates/newvolim-server/src/jobs -g '*.rs' >/dev/null; then
-    echo 'job consumers must import definition authority from its canonical child module' >&2
+    echo 'job consumers must use the one-way store composition authority' >&2
     status=1
 fi
 
@@ -877,6 +877,12 @@ fi
 if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
     crates/newvolim-server/src/jobs/store/definition_registry.rs >/dev/null; then
     echo 'definition registry must depend on DefinitionRuntime, not concrete JobStore' >&2
+    status=1
+fi
+
+if rg -n '^use[[:space:]]+super::(\{|\*)|super::REGISTERED_DEFINITIONS' \
+    crates/newvolim-server/src/jobs/store/definition_registry.rs >/dev/null; then
+    echo 'definition registry must name lower model owners, not the store composition prelude' >&2
     status=1
 fi
 
