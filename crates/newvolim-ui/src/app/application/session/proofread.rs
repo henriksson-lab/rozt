@@ -373,7 +373,7 @@ impl Session {
                 ),
             ),
         );
-        self.proofread.split(name.clone(), request, UnsyncCallback::new(move |result| {
+        self.proofread.split(name.clone(), request, UnsyncCallback::new(move |result: Result<newvolim_protocol::SegmentSplitResponse, String>| {
             match result {
                 Ok(response) => {
                     if !self.commit_segment_map_status(
@@ -423,18 +423,22 @@ impl Session {
         self.proofread.detach(
             name.clone(),
             request,
-            UnsyncCallback::new(move |result| match result {
-                Ok(response) => {
-                    let new_id = response.edit.segments.first().copied().unwrap_or(0);
-                    if !self.commit_segment_map_status(&identity, &name, response.status) {
-                        return;
+            UnsyncCallback::new(
+                move |result: Result<newvolim_protocol::SegmentMapEditResponse, String>| {
+                    match result {
+                        Ok(response) => {
+                            let new_id = response.edit.segments.first().copied().unwrap_or(0);
+                            if !self.commit_segment_map_status(&identity, &name, response.status) {
+                                return;
+                            }
+                            self.proofread
+                                .message(format!("Detached the fragment into segment {new_id}"));
+                            self.select_proof_segment(name.clone(), new_id);
+                        }
+                        Err(message) => self.proof_failed(&name, "Detach", message),
                     }
-                    self.proofread
-                        .message(format!("Detached the fragment into segment {new_id}"));
-                    self.select_proof_segment(name.clone(), new_id);
-                }
-                Err(message) => self.proof_failed(&name, "Detach", message),
-            }),
+                },
+            ),
         );
     }
 
