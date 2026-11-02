@@ -4533,8 +4533,8 @@ fn scene_render_command_payload_is_the_webview_contract_over_the_route_frame() {
 
 mod render_invariants;
 #[cfg(test)]
-use render_invariants::fixture_box_crossing;
+use render_invariants::support::fixture_box_crossing;
 #[cfg(test)]
-use render_invariants::place_on_ray;
+use render_invariants::support::place_on_ray;
 #[cfg(test)]
-use render_invariants::roomiest_pixel;
+use render_invariants::support::roomiest_pixel;
