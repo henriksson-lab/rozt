@@ -12,7 +12,7 @@ use newvolim_protocol::SourceChunkValues;
 use newvolim_scene::authoring::Annotation;
 use wasm_bindgen::prelude::*;
 
-pub(in crate::app) use super::raw_plane_annotations::{
+use super::raw_plane_annotations::{
     annotation_z_fade, closest_annotation_edge, implicitly_inspects_lineage,
     is_rectangle_annotation, move_annotation_drag, selected_handle,
 };
@@ -44,8 +44,7 @@ pub(in crate::app) struct AnnotationDrag {
     pub(in crate::app) handle: AnnotationHandle,
 }
 
-mod raw_plane_surface;
-pub(in crate::app) use raw_plane_surface::RawPlaneSurface;
+use super::raw_plane_surface::RawPlaneSurface;
 
 #[component]
 pub(in crate::app) fn RawPlaneCanvas(

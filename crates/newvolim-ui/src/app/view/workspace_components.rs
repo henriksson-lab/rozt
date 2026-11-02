@@ -14,8 +14,8 @@ use crate::app::services::measurement_store::{
 use crate::app::services::presentation_store::PresentationCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
 #[cfg(feature = "ui-pane-movies")]
-use crate::app::view::sidebar_components::MoviePane;
-use crate::app::view::Ribbon;
+use crate::app::view::ribbon::Ribbon;
+use crate::app::view::sidebar_saved_views::MoviePane;
 use crate::measurement_gate::MeasurementLut;
 use crate::overlay_colors::color_hex;
 use crate::plane_mapping::normalize_profile_channels;

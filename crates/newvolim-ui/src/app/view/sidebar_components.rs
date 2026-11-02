@@ -39,7 +39,6 @@ use super::sidebar_feature_cards::{
     CardMenu, FeatureControls, LabelCardMenu, LandmarkControls, LayerCardShell, ObjectCardMenu,
     SamObjectControls,
 };
-pub(in crate::app) use super::sidebar_saved_views::MoviePane;
 use super::sidebar_saved_views::{BookmarkControls, MovieControls};
 
 #[component]

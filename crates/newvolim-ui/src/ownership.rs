@@ -490,7 +490,7 @@ mod tests {
         let analysis = include_str!("app/features/analysis/components.rs");
         assert!(!analysis.contains("fn RawPlaneSurface"));
 
-        let rendering = include_str!("app/view/raw_plane_components/raw_plane_surface.rs");
+        let rendering = include_str!("app/view/raw_plane_surface.rs");
         assert!(rendering.contains("fn RawPlaneSurface"));
 
         let feature = include_str!("app/features/analysis/mod.rs");

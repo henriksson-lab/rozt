@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 
 use crate::app::application::session::Session;
+use crate::app::core::camera::Camera;
 use crate::app::core::sam_mask_raster::sam_prompts_can_preview;
-use crate::app::core::Camera;
 #[cfg(feature = "ui-ribbon-vessel")]
 use crate::app::features::annotations::vessel_tracing::VesselTraceTab;
 use crate::app::services::annotation_store::AnnotationCommand;

@@ -11,7 +11,7 @@ use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::raw_plane_pipeline::{RawLabelLayer, RawPlaneState};
 use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
 use crate::app::view::metadata_components::metadata_property_text;
-use crate::app::view::raw_plane_components::RawPlaneSurface;
+use crate::app::view::raw_plane_surface::RawPlaneSurface;
 use crate::app::view::workspace_components::format_gate_axis_value;
 use crate::transport::collections::collection_object_crop_url;
 use leptos::prelude::*;

@@ -16,7 +16,7 @@ pub use view::app_component::App;
 mod composition_regression_tests {
     use super::core::render_policy::should_present_server_volume_frame;
     use super::services::analysis_display_state::preserve_analysis_display;
-    use super::view::raw_plane_components::implicitly_inspects_lineage;
+    use super::view::raw_plane_annotations::implicitly_inspects_lineage;
     use crate::plane_loading::SourcePlanKey;
     use crate::ui_capabilities::{PaneCapability, ToolCapability};
     use newvolim_protocol::{ChannelSummary, FrameProgress};

@@ -1,6 +1,6 @@
 //! Canvas adapter for the shared progressive raw-plane controller.
 
-use super::{present_raw_plane_tiles, texture_resident};
+use super::raw_plane_components::{present_raw_plane_tiles, texture_resident};
 use crate::app::application::session::raw_plane_controller::{
     RawPlaneCommand, RawPlaneController, RawPlanePresentationPort,
 };

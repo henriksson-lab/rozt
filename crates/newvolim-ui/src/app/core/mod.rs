@@ -13,5 +13,4 @@ pub(in crate::app) mod route_store;
 pub(in crate::app) mod sam_mask_raster;
 pub(in crate::app) mod workspace_request;
 
-pub use camera::Camera;
 pub(in crate::app) mod plane_support;
