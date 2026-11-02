@@ -1,6 +1,7 @@
 #[test]
 fn render_jobs_and_results_keep_capabilities_grouped() {
     let model = include_str!("model.rs");
+    let completion = include_str!("completion.rs");
     let frame_job = model
         .split("pub(crate) struct FrameJob {")
         .nth(1)
@@ -41,6 +42,10 @@ fn render_jobs_and_results_keep_capabilities_grouped() {
             "RenderedFrame flattened {leaked}"
         );
     }
+    assert!(model.contains("enum RenderOutput"));
+    assert!(model.contains("type RenderResult"));
+    assert!(!completion.contains("struct RenderedFrame"));
+    assert!(!completion.contains("enum RenderOutput"));
 }
 
 #[test]

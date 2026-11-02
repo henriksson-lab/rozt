@@ -4,10 +4,7 @@ use newvolim_protocol::{FrameRequest, LayerSourceAuthority};
 
 use crate::{
     http::error::CanonicalApiError,
-    render::{
-        completion::RenderOutput,
-        model::{PreparedScientificScene, VolumeRenderWork},
-    },
+    render::model::{PreparedScientificScene, RenderOutput, VolumeRenderWork},
 };
 
 pub(crate) struct SocketRenderCompletion {

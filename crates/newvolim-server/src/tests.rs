@@ -5,10 +5,11 @@ use crate::catalog::{
     model::{NgffNodeClassifier, NgffNodeKind},
 };
 use crate::http::limits::MAX_ZARR_ASSET_BYTES;
-use crate::render::completion::RenderResult;
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::frame::service::render_volume_frame;
-use crate::render::model::{FrameAdmission, FrameJob, FrameRenderRequest, FrameSceneAuthority};
+use crate::render::model::{
+    FrameAdmission, FrameJob, FrameRenderRequest, FrameSceneAuthority, RenderResult,
+};
 use newvolim_portable::routes::palace_annotation_primitives;
 use palace_frame::render_local_zarr_with_camera_attachments;
 

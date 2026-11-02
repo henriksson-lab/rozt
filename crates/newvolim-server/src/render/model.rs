@@ -14,8 +14,7 @@ use palace_frame::{CameraControls, FrameSize};
 use tokio::sync::oneshot;
 
 use crate::{
-    annotation_store::AnnotationStore, features::store::FeatureStore,
-    render::completion::RenderResult, session_store::SessionStore,
+    annotation_store::AnnotationStore, features::store::FeatureStore, session_store::SessionStore,
 };
 
 /// Default orthogonal slice axis for socket clients which have not selected a plane yet.
@@ -199,6 +198,37 @@ pub(crate) struct RenderedFrameTelemetry {
     pub(crate) session_prepare_ms: f64,
     pub(crate) cache: RenderCacheTelemetry,
     pub(crate) portable_phases: PortablePhaseTelemetry,
+}
+
+/// Result payloads produced by the renderer. They live with the frame model rather than the
+/// completion channel so request admission and result types form a one-way dependency.
+pub(crate) enum RenderOutput {
+    Volume(RenderedFrame),
+    #[cfg(test)]
+    Orthogonal(RenderedOrthogonal),
+    Refinement(RenderedRefinement),
+}
+
+pub(crate) type RenderResult = Result<RenderOutput, String>;
+
+pub(crate) struct RenderedRefinement {
+    pub(crate) render_ms: f64,
+    pub(crate) renderer: &'static str,
+    pub(crate) progress: &'static str,
+    pub(crate) native_timings: palace_frame::PersistentRenderTimings,
+    pub(crate) queue_ms: f64,
+}
+
+// Orthogonal movie/export work still uses the serialized render worker even though interactive
+// panes use raw source chunks. Keep this internal result distinct from the removed legacy HTTP
+// slice contract.
+#[cfg(test)]
+pub(crate) struct RenderedOrthogonal {
+    pub(crate) png: [Vec<u8>; 3],
+    pub(crate) render_ms: f64,
+    pub(crate) voxel_shape_xyz: [u32; 3],
+    pub(crate) crosshair_xyz: [u32; 3],
+    pub(crate) viewport: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

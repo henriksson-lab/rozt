@@ -185,16 +185,16 @@ mod scene_projection;
 #[cfg(feature = "renderer-native")]
 use render::model::PALACE_REFINEMENT_BUDGET;
 use render::model::{
-    InstalledVolumeScene, PreparedScientificScene, RenderDispatchCommand, SessionId,
-    VolumeImageCodec, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
+    InstalledVolumeScene, PreparedScientificScene, RenderDispatchCommand, RenderOutput,
+    RenderedRefinement, SessionId, VolumeImageCodec, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
 };
 
 #[cfg(feature = "renderer-native")]
 use crate::render::encoding::palace_native_scalar_request;
 
+use render::completion::{RenderCompletion, RenderStageRelease};
 #[cfg(test)]
-use render::completion::RenderedOrthogonal;
-use render::completion::{RenderCompletion, RenderOutput, RenderStageRelease, RenderedRefinement};
+use render::model::RenderedOrthogonal;
 
 use http::error::CanonicalApiError;
 
