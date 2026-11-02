@@ -9,9 +9,26 @@ use super::{
     ResolvedSeparateOutput, Value, DEFINITION_REGISTRY, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
 use newvolim_protocol::JobLifecycleState;
+use std::ops::Deref;
 use std::path::Component;
 
-impl JobStore {
+pub(super) struct JobOutputPublication<'a>(&'a JobStore);
+
+impl<'a> JobOutputPublication<'a> {
+    pub(super) fn new(store: &'a JobStore) -> Self {
+        Self(store)
+    }
+}
+
+impl Deref for JobOutputPublication<'_> {
+    type Target = JobStore;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl<'a> JobOutputPublication<'a> {
     pub(in super::super) fn resolve_separate_output(
         &self,
         descriptor: JobDefinitionDescriptor,
@@ -304,7 +321,7 @@ impl JobStore {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let store = self.clone();
+        let store = self.0.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.tick().await;
@@ -318,10 +335,11 @@ impl JobStore {
     }
 
     pub(in super::super) fn output_root_for(
-        &self,
+        &'_ self,
         output: &ResolvedSeparateOutput,
-    ) -> Result<&JobOutputRoot, String> {
-        self.output_roots
+    ) -> Result<&'a JobOutputRoot, String> {
+        self.0
+            .output_roots
             .get(&output.configured_root_id)
             .ok_or_else(|| {
                 format!(

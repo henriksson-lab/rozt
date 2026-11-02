@@ -112,6 +112,8 @@ mod cleanup_coordinator;
 use cleanup_coordinator::JobCleanup;
 
 mod publication_coordinator;
+use super::publication::{JobPublication, JobPublicationCoordinator};
+use publication_coordinator::JobOutputPublication;
 
 mod execution;
 use execution::JobExecution;
@@ -1227,5 +1229,117 @@ impl JobStore {
 
     pub(in super::super) fn finish_failed(&self, id: &str, message: String) -> Result<(), String> {
         JobCleanup::finish_failed(self, id, message)
+    }
+
+    pub fn publication_coordinator(&self) -> JobPublicationCoordinator {
+        JobPublicationCoordinator::new(self.clone())
+    }
+
+    pub(in crate::jobs::store) fn subscribe_publications(
+        &self,
+    ) -> broadcast::Receiver<DatasetPublication> {
+        JobPublication::new(self).subscribe_publications()
+    }
+
+    pub(in crate::jobs::store) fn pending_publications(&self) -> Vec<DatasetPublication> {
+        JobPublication::new(self).pending_publications()
+    }
+
+    pub(in crate::jobs::store) fn acknowledge_publication(&self, id: &str) -> Result<(), String> {
+        JobPublication::new(self).acknowledge_publication(id)
+    }
+
+    pub(super) fn finalize_acknowledged_publication(&self, id: &str) -> Result<(), String> {
+        JobPublication::new(self).finalize_acknowledged_publication(id)
+    }
+
+    pub(super) fn persist_publication_intent(
+        &self,
+        id: &str,
+        output: &ResolvedSeparateOutput,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).persist_publication_intent(id, output)
+    }
+
+    pub(super) fn mark_publication_installed(
+        &self,
+        id: &str,
+        publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).mark_publication_installed(id, publication)
+    }
+
+    pub(super) fn mark_publication_ready(
+        &self,
+        id: &str,
+        publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).mark_publication_ready(id, publication)
+    }
+
+    pub(super) fn notify_publication(&self, publication: DatasetPublication) {
+        JobPublication::new(self).notify_publication(publication)
+    }
+
+    pub(in crate::jobs::store) fn resolve_separate_output(
+        &self,
+        descriptor: JobDefinitionDescriptor,
+        target: &JobOutputTarget,
+        job_id: &str,
+        input_root: &Path,
+    ) -> Result<Option<ResolvedSeparateOutput>, String> {
+        JobOutputPublication::new(self)
+            .resolve_separate_output(descriptor, target, job_id, input_root)
+    }
+
+    pub(in crate::jobs::store) fn reserve_output(
+        &self,
+        job_id: &str,
+        output: Option<&ResolvedSeparateOutput>,
+    ) -> Result<OutputReservationGuard, String> {
+        JobOutputPublication::new(self).reserve_output(job_id, output)
+    }
+
+    pub fn reserve_batch_outputs(
+        &self,
+        children: &[(String, JobSubmission, PathBuf)],
+    ) -> Result<(), String> {
+        JobOutputPublication::new(self).reserve_batch_outputs(children)
+    }
+
+    pub fn release_batch_output_reservations(&self, ids: &[String]) -> Result<(), String> {
+        JobOutputPublication::new(self).release_batch_output_reservations(ids)
+    }
+
+    pub(in crate::jobs::store) fn release_output_reservation(&self, id: &str) -> Result<(), String> {
+        JobOutputPublication::new(self).release_output_reservation(id)
+    }
+
+    pub fn reap_stale_output_reservations(&self) -> Result<usize, String> {
+        JobOutputPublication::new(self).reap_stale_output_reservations()
+    }
+
+    pub(super) fn start_output_reservation_reaper(&self) {
+        JobOutputPublication::new(self).start_output_reservation_reaper()
+    }
+
+    pub(in crate::jobs::store) fn output_root_for(
+        &self,
+        output: &ResolvedSeparateOutput,
+    ) -> Result<&JobOutputRoot, String> {
+        JobOutputPublication::new(self).output_root_for(output)
+    }
+
+    pub(in super::super) fn finish_succeeded_from_result(&self, id: &str) -> Result<(), String> {
+        JobOutputPublication::new(self).finish_succeeded_from_result(id)
+    }
+
+    #[cfg(test)]
+    pub(in crate::jobs::store) fn rollback_installed_publication(
+        &self,
+        id: &str,
+        output: &ResolvedSeparateOutput,
+    ) -> Result<(), String> {
+        JobOutputPublication::new(self).rollback_installed_publication(id, output)
     }
 }

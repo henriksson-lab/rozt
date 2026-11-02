@@ -176,6 +176,14 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
     crates/newvolim-server/src/jobs/store/store/recovery.rs || true)
 
+# Cleanup/cancellation is one durable state-machine collaborator behind JobStore composition.
+while IFS=: read -r source line content; do
+    printf '%s:%s: cleanup behavior returned to a scattered JobStore impl: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
+    crates/newvolim-server/src/jobs/store/store/cleanup_coordinator.rs || true)
+
 # Portable render implementations depend on canonical model/algorithm siblings, never on the
 # public `routes` facade or a catch-all `engine` dependency bag.
 while IFS=: read -r source line content; do
@@ -318,5 +326,37 @@ while IFS=: read -r source line content; do
     status=1
 done < <(rg -n '^pub (struct|enum|type) (OrthogonalPlane|PlaneFrame|PerPlane|SamPlane|SamRleMask|RenderClientId|RenderStreamId|RenderStreamRetireQuery|VolumeRenderIntent|ObjectsQuery|ObjectOverlayRequest|SelectedLabel3dRequest|SelectedLabel3dSelection|ObjectMarkersQuery|TrailOverlay|AnnotationLayerKind|AnnotationLayerCreateRequest|LineagePropertyValue)\b' \
     crates/newvolim-protocol/src/lib.rs || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: protocol child imports label/job/gating contract through crate root: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'crate::label_map|crate::(GateDefinition|GateClause|TrackStat|TrackGate|FrameGate|RangeGate|PolygonGate|DatasetVersion|PinnedDatasetVersion|JobOutputConflictPolicy|JobLifecycleState|JobViewerLink)|crate::\{[^}]*\b(GateDefinition|GateClause|TrackStat|TrackGate|FrameGate|RangeGate|PolygonGate|DatasetVersion|PinnedDatasetVersion|JobOutputConflictPolicy|JobLifecycleState|JobViewerLink)\b' \
+    crates/newvolim-protocol/src -g '*.rs' -g '!lib.rs' -g '!tests.rs' -g '!bin/*.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: label/job/gating contract must be declared in its canonical module: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^pub (struct|enum|type) (GateDefinition|GateClause|TrackStat|TrackGate|FrameGate|RangeGate|PolygonGate|DatasetVersion|PinnedDatasetVersion|JobOutputConflictPolicy|JobLifecycleState|JobViewerLink)\b' \
+    crates/newvolim-protocol/src/lib.rs || true)
+
+# Review cache locking and evaluated-gate token lifetime have one state owner. Feature APIs may
+# compose that owner, but loose fields/direct lock access would recreate the former split authority.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/features/store/review_gate_store.rs) continue ;;
+    esac
+    printf '%s:%s: review/gate mutable state escaped ReviewGateStore: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '(reviews:[[:space:]]+Arc<Mutex|gates:[[:space:]]+Arc<Mutex|self\.(reviews|gates)([^(_a-zA-Z0-9]|$))' \
+    crates/newvolim-server/src/features -g '*.rs' || true)
+
+if rg -n '^impl JobStore' crates/newvolim-server/src/jobs/store/publication.rs \
+    crates/newvolim-server/src/jobs/store/store/publication_coordinator.rs >/dev/null; then
+    echo 'publication state machines must remain collaborator-owned, not scattered JobStore impls' >&2
+    status=1
+fi
 
 exit "$status"

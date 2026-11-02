@@ -5,6 +5,23 @@ use super::{
     JobStateMachine, JobStore, PublicationFinalization, ResolvedJobInput, ResolvedSeparateOutput,
 };
 use std::fs;
+use std::ops::Deref;
+
+pub(super) struct JobPublication<'a>(&'a JobStore);
+
+impl<'a> JobPublication<'a> {
+    pub(super) fn new(store: &'a JobStore) -> Self {
+        Self(store)
+    }
+}
+
+impl Deref for JobPublication<'_> {
+    type Target = JobStore;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
 
 #[derive(Clone)]
 pub struct JobPublicationCoordinator {
@@ -29,16 +46,12 @@ impl JobPublicationCoordinator {
     }
 }
 
-impl JobStore {
-    pub fn publication_coordinator(&self) -> JobPublicationCoordinator {
-        JobPublicationCoordinator::new(self.clone())
-    }
-
-    fn subscribe_publications(&self) -> broadcast::Receiver<DatasetPublication> {
+impl JobPublication<'_> {
+    pub(super) fn subscribe_publications(&self) -> broadcast::Receiver<DatasetPublication> {
         self.publications.subscribe()
     }
 
-    fn pending_publications(&self) -> Vec<DatasetPublication> {
+    pub(super) fn pending_publications(&self) -> Vec<DatasetPublication> {
         let Ok(ids) = self
             .lock()
             .map(|jobs| jobs.keys().cloned().collect::<Vec<_>>())
@@ -81,7 +94,7 @@ impl JobStore {
     }
 
     /// The catalog calls this only after the immutable snapshot containing the output is visible.
-    fn acknowledge_publication(&self, publication_id: &str) -> Result<(), String> {
+    pub(super) fn acknowledge_publication(&self, publication_id: &str) -> Result<(), String> {
         validate_store_id(publication_id)?;
         let directory = self.root().join(publication_id);
         let intent: DatasetPublication = read_json(&directory.join("publication.json"))?;
