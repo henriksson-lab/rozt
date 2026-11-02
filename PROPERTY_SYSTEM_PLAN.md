@@ -239,13 +239,13 @@ exist, otherwise users could corrupt operational attributes.
       domains implement each capability.
 - [x] Adapt tracking/lineage first, preserving its wire/storage contract; add division/link subjects
       and focused remap/invalidation rules.
-- [ ] Add shared pure UI drafts, inputs, chips and column descriptors; replace duplicated track and
+- [x] Add shared pure UI drafts, inputs, chips and column descriptors; replace duplicated track and
       lineage property editors.
 - [ ] Unify scalar predicate compilation/evaluation for object and collection columns; migrate
       gating/color/plot pickers to shared descriptors.
 - [x] Adapt image metadata while preserving its current document persistence and bulk operations.
 - [x] Add annotation adapter and typed revisioned mutation operations with QuPath round-trip tests.
-- [ ] Split trace algorithm provenance from editable graph properties, add graph/node/edge adapters
+- [x] Split trace algorithm provenance from editable graph properties, add graph/node/edge adapters
       and legacy string-attribute readers.
 - [ ] Add columnar delta overlays only for domains whose scale requires them; benchmark query/edit
       behavior before generalizing.

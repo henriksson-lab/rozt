@@ -38,11 +38,11 @@ Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
 - [x] Adapt image metadata and remove duplicated conversions/formatting without initially changing
       its persistence contract.
 - [x] Adapt annotation measurements/metadata with QuPath foreign-field round-trip preservation.
-- [ ] Split trace algorithm/provenance state from editable graph/node/edge properties and retain
+- [x] Split trace algorithm/provenance state from editable graph/node/edge properties and retain
       backward readers for string attributes.
 - [ ] Compile common scalar predicates once against columnar batches; keep polygon/time/track
       expressions domain-specific.
-- [ ] Add shared headless UI drafts, typed inputs, chips, editor rows and column descriptors; adapt
+- [x] Add shared headless UI drafts, typed inputs, chips, editor rows and column descriptors; adapt
       track/lineage and metadata first.
 - [ ] Add delta overlays/compaction only for high-cardinality editable data whose benchmarks require
       it; keep values dataset-local and rendering property-free.
@@ -82,7 +82,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
 
 ## D. Server authority and plugin cleanup
 
-- [ ] Make each registered job definition own scientific resolution/admission through a narrow
+- [x] Make each registered job definition own scientific resolution/admission through a narrow
       `JobResolutionPort` and immutable `ResolvedJobPlan`; keep pinning, leasing, publication and
       persistence generic. Remove central `SubmissionPolicy` branches as definitions migrate.
 - [x] Remove the process-global `scientific_session_registry` and fallback `SessionStore`. Inject a
