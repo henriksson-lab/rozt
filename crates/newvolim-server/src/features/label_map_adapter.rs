@@ -117,6 +117,55 @@ pub(crate) fn metadata_to_wire(
     }
 }
 
+pub(crate) fn metadata_to_engine(
+    value: &wire::IdentityGraphMetadata,
+) -> engine::IdentityGraphMetadata {
+    engine::IdentityGraphMetadata {
+        version: value.version,
+        stored_domain: domain_to_engine(&value.stored_domain),
+        default_display_domain: domain_to_engine(&value.default_display_domain),
+        domains: value
+            .domains
+            .iter()
+            .map(|(id, domain)| {
+                (
+                    domain_to_engine(id),
+                    engine::IdentityDomain {
+                        role: domain.role.clone(),
+                        scope: match domain.scope {
+                            wire::IdScope::Dataset => engine::IdScope::Dataset,
+                            wire::IdScope::Timepoint => engine::IdScope::Timepoint,
+                        },
+                    },
+                )
+            })
+            .collect(),
+        relations: value
+            .relations
+            .iter()
+            .map(|relation| engine::RelationDescriptor {
+                name: relation.name.clone(),
+                kind: match relation.kind {
+                    wire::RelationKind::Partition => engine::RelationKind::Partition,
+                    wire::RelationKind::Column => engine::RelationKind::Column,
+                    wire::RelationKind::GraphComponent => engine::RelationKind::GraphComponent,
+                    wire::RelationKind::Lookup => engine::RelationKind::Lookup,
+                    wire::RelationKind::Identity => engine::RelationKind::Identity,
+                },
+                from: domain_to_engine(&relation.from),
+                to: domain_to_engine(&relation.to),
+                editable: relation.editable,
+                unmapped: match relation.unmapped {
+                    wire::UnmappedBehavior::Identity => engine::UnmappedBehavior::Identity,
+                    wire::UnmappedBehavior::Zero => engine::UnmappedBehavior::Zero,
+                    wire::UnmappedBehavior::Missing => engine::UnmappedBehavior::Missing,
+                },
+                parameters: relation.parameters.clone(),
+            })
+            .collect(),
+    }
+}
+
 pub(crate) fn edit_op_to_wire(value: engine::EditOp) -> wire::EditOp {
     match value {
         engine::EditOp::Merge => wire::EditOp::Merge,

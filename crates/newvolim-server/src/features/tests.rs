@@ -4,13 +4,14 @@ use super::table_metadata::{length_unit_meters, physical_column_unit};
 use super::*;
 use super::{object_io::trail_event_color, store::FeatureStore};
 use newvolim_protocol::{
+    label_map::{EntityKey, IdScope, RelationKind, ScopedId, TrackingEditOperation},
     DaughterOutcome, DivisionOutcome, ExportPopulation, ExportRequest, GateClause, GateDefinition,
     GateEvaluateRequest, GatePlotRequest, GateReviewMutation, GateReviewOperation,
     LineageAnnotationMutation, LineageAnnotationOperation, LineagePropertyTarget,
     ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
     TrackingEditRequest,
 };
-use ngff_label_map::{EntityKey, IdScope, IdentityGraph, RelationKind, ScopedId};
+use ngff_label_map::{IdentityGraph, RelationKind as EngineRelationKind};
 use std::collections::BTreeSet;
 use std::fs;
 
@@ -538,13 +539,15 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
         .get(domain("track"))
         .unwrap()
         .clone();
+    let track_domain = super::label_map_adapter::domain_to_engine(domain("track"));
+    let engine_track_generation = super::label_map_adapter::generation_to_engine(&track_generation);
     store
         .labels()
         .validate_identity_generation(
             root.path(),
             "cells",
-            Some(domain("track")),
-            Some(&track_generation),
+            Some(&track_domain),
+            Some(&engine_track_generation),
         )
         .unwrap();
     assert!(store
@@ -552,7 +555,7 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
         .validate_identity_generation(
             root.path(),
             "cells",
-            Some(domain("track")),
+            Some(&track_domain),
             Some(&ngff_label_map::Generation(Vec::new())),
         )
         .is_err());
@@ -587,10 +590,11 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
     let default_t0 = render(0, None);
     let default_t1 = render(1, None);
     assert_ne!(default_t0[0], default_t1[0], "detection IDs differ");
-    let track_t0 = render(0, Some(domain("track")));
-    let track_t1 = render(1, Some(domain("track")));
+    let track_t0 = render(0, Some(&track_domain));
+    let track_t1 = render(1, Some(&track_domain));
     assert_eq!(track_t0[0], track_t1[0], "track 1 keeps one color");
-    let lineage_t2 = render(2, Some(domain("lineage")));
+    let lineage_domain = super::label_map_adapter::domain_to_engine(domain("lineage"));
+    let lineage_t2 = render(2, Some(&lineage_domain));
     assert_eq!(
         lineage_t2[0], lineage_t2[1],
         "daughter tracks 3 and 4 share lineage 1 color"
@@ -661,7 +665,7 @@ fn tracking_edits_are_revisioned_persisted_and_rebuild_durable_tracks() {
             TrackingEditRequest {
                 expected_revision: 0,
                 transaction_id: Some("split-at-1".into()),
-                operation: ngff_label_map::TrackingEditOperation::Unlink {
+                operation: TrackingEditOperation::Unlink {
                     from: ScopedId::at_time(0, 1),
                     to: ScopedId::at_time(1, 2),
                 },
@@ -687,7 +691,7 @@ fn tracking_edits_are_revisioned_persisted_and_rebuild_durable_tracks() {
             TrackingEditRequest {
                 expected_revision: 0,
                 transaction_id: None,
-                operation: ngff_label_map::TrackingEditOperation::Link {
+                operation: TrackingEditOperation::Link {
                     from: ScopedId::at_time(0, 1),
                     to: ScopedId::at_time(1, 2),
                     kind: 0,
@@ -1167,7 +1171,7 @@ fn topology_edits_invalidate_unmappable_link_and_division_properties() {
             TrackingEditRequest {
                 expected_revision: 0,
                 transaction_id: None,
-                operation: ngff_label_map::TrackingEditOperation::Unlink {
+                operation: TrackingEditOperation::Unlink {
                     from: ScopedId::at_time(1, 2),
                     to: ScopedId::at_time(2, 3),
                 },
@@ -2079,17 +2083,18 @@ fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
     let store = FeatureStore::default();
     let manifest = store.manifests().read(root.path()).unwrap();
     let identities = manifest.labels[0].identity_graph.as_ref().unwrap();
-    let path = IdentityGraph::new(identities.clone())
+    let engine_identities = super::label_map_adapter::metadata_to_engine(identities);
+    let path = IdentityGraph::new(engine_identities.clone())
         .unwrap()
         .path(
-            &identities.stored_domain,
-            &identities.default_display_domain,
+            &engine_identities.stored_domain,
+            &engine_identities.default_display_domain,
         )
         .unwrap();
     assert_eq!(path.relations.len(), 1);
     assert_eq!(
-        identities.relations[path.relations[0]].kind,
-        RelationKind::Partition
+        engine_identities.relations[path.relations[0]].kind,
+        EngineRelationKind::Partition
     );
     let selected = store
         .overlays()
@@ -2133,7 +2138,7 @@ fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
     let mask = &selected.masks[0];
     assert_eq!(
         &mask.rgba[..3],
-        &hashed_domain_color(&identities.default_display_domain, 10)[..3],
+        &hashed_domain_color(&engine_identities.default_display_domain, 10)[..3],
         "the default 3D mask colour matches the label identity colour"
     );
     assert_eq!(mask.dimensions_xyz, [6, 4, 1]);
