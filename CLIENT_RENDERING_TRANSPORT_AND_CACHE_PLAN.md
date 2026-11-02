@@ -22,6 +22,10 @@ native and WASM compilation, raw source and 64-bit label responses, a headless W
 real dataset, and a complete binary Palace-Vulkan preview/final exchange. The deployed server is
 served through `scripts/serve-teresa.sh` on `0.0.0.0:9876`.
 
+Open reliability follow-up (reported 2026-11-02): initial loading can briefly report a fetch error
+for `2079_merged_registered`, and multiple datasets can report `shared source chunk fetch ended
+without inserting chunk …`. The startup/single-flight correction below remains open.
+
 ## Objective
 
 ROZT must have one explicit, bounded, revision-aware client data/cache model and renderer-owned
@@ -236,6 +240,51 @@ same semantic plane. Stale completions may warm caches but cannot modify `back` 
 
 This state machine supersedes `TILE_RENDER_STATE_MACHINE.md` where that document treats a
 previously loaded URL as decoded data.
+
+### Startup and shared-source fetch reliability follow-up
+
+The raw-plane and volume chunk paths currently pass only an optional HTTP status into
+`PlaneRetryState`, and that policy retries only status 429. A browser transport failure has no
+status and is therefore terminal on its first occurrence. In addition, a waiter on a shared source
+chunk receives only a Boolean completion result. If the owning fetch fails, the waiter reports the
+secondary `shared source chunk fetch ended without inserting chunk …` message, loses the original
+typed cause and has no defined transition to become a new owner. This affects multiple datasets and
+is not a dataset-specific workaround.
+
+Required correction:
+
+- [ ] Reproduce and record which initial/shared requests fail, starting with
+      `2079_merged_registered`; retain route, typed error class, source/chunk identity, request
+      generation and elapsed phase in diagnostics without placing noisy details in the ordinary UI.
+- [ ] Replace `retry_delay(Option<u16>)` with a typed retry classification owned by transport:
+      retry browser/network transport failures and explicitly transient HTTP statuses such as 408,
+      425, 429, 502, 503 and 504; do not retry contract, decode, authorization, not-found or
+      deterministic validation failures.
+- [ ] Make the shared cache's single-flight state publish a typed terminal outcome (`Ready`,
+      `RetryableFailure`, `PermanentFailure`, or cancellation/supersession) rather than a Boolean.
+      All waiters receive the original failure class without parsing an error string.
+- [ ] Define ownership recovery: after a retryable owner failure, exactly one admitted waiter may
+      atomically claim the missing chunk and retry while the others keep waiting. A failed or
+      cancelled claim must never remain permanently in flight or produce a false cache hit.
+- [ ] Use bounded exponential backoff with jitter and cancellation. A superseded dataset/tab/pane
+      generation stops retrying immediately, and retry retains the same semantic request identity
+      rather than creating competing startup loads.
+- [ ] Keep the last valid framebuffer when refresh fails. During first load, show a concise
+      `Loading — retrying…` state instead of a terminal pane error until the bounded policy is
+      exhausted. After exhaustion, show the original actionable failure, not the secondary shared
+      fetch symptom.
+- [ ] Add headless tests for owner-failure/waiter takeover, several waiters with exactly one new
+      owner, transport-failure-then-success, transient-status-then-success, permanent failure
+      without retry, cancellation during backoff, stale completion after tab replacement and claim
+      cleanup under cache eviction.
+- [ ] Add browser regressions opening several representative datasets from empty caches while the
+      first source request is deliberately failed once. Every pane must recover without manual
+      interaction or reload, and no `shared source chunk fetch ended…` message may escape for a
+      retryable underlying failure.
+
+Acceptance: a one-off transport/owner failure is visible only as a temporary loading indicator;
+deterministic failures surface promptly with their original cause; retries cannot resurrect stale
+dataset state, duplicate a source request, or leave a cache claim permanently in flight.
 
 ### WebGL ownership
 

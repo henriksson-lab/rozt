@@ -484,6 +484,10 @@ Done since (2026-10-12):
 Status: version-1 implementation deployed and browser-verified on 2026-10-28.
 Contract and usage are documented in `docs/feature-tables-v1.md`. The design
 below records the intended behaviour; see that contract for the supported subset.
+Cross-domain typed properties, including track, lineage, division and link
+subjects, are designed in `PROPERTY_SYSTEM_PLAN.md`. That plan deliberately
+keeps measured feature columns distinct from sparse editable assertions while
+sharing schemas, predicates and presentation components.
 
 ### User requirements
 
