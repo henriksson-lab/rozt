@@ -393,11 +393,6 @@ pub(crate) use dataset_lease_manager::DatasetLeaseGuard;
 mod store;
 pub use store::JobStore;
 
-#[cfg(feature = "job-convert")]
-mod conversion_job_progress;
-#[cfg(feature = "job-convert")]
-use conversion_job_progress::ConversionJobProgress;
-
 mod job_monitor;
 use job_monitor::JobMonitor;
 

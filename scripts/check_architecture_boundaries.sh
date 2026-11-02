@@ -848,4 +848,12 @@ if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
     status=1
 fi
 
+# Execution coordinates repository, backend, lease, and publication capabilities through its
+# purpose-built port. Concrete store access would couple every execution handler back to storage.
+if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
+    crates/newvolim-server/src/jobs/store/store/execution.rs >/dev/null; then
+    echo 'job execution must depend on ExecutionPort, not concrete JobStore' >&2
+    status=1
+fi
+
 exit "$status"
