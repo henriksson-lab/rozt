@@ -814,11 +814,66 @@ if rg --files crates/newvolim-ui/src/app/application/session \
     status=1
 fi
 
+# Segment-map synchronization has one revision-admission owner. Measurement views and Session
+# keep only typed commands; route construction and peer refresh stay in SegmentMapController.
+if rg -n 'endpoints::SegmentMap(Merge|Undo)\b|segment_map_target\(' \
+    crates/newvolim-ui/src/app/application/session/measurements.rs >/dev/null; then
+    echo 'segment-map transport must remain in SegmentMapController' >&2
+    status=1
+fi
+
+if rg -n 'super::Session|use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-ui/src/app/application/session/segment_map_controller.rs >/dev/null; then
+    echo 'SegmentMapController must not depend on the Session composition root' >&2
+    status=1
+fi
+
 # Tracking views emit typed commands. CSV construction, download transport and failure reporting
 # stay behind TrackingPanelController rather than returning to the presentation component.
 if rg -n 'download_bytes|track_id,t,elapsed_seconds,value|tracking_(series_)?target|\b(get|post|patch|delete)_route(_abortable)?\b' \
     crates/newvolim-ui/src/app/features/tracking/view.rs >/dev/null; then
     echo 'tracking view owns export or HTTP transport instead of emitting a typed command' >&2
+    status=1
+fi
+
+# Durable review revisions and gate-to-review mutations have one request/admission owner.
+if rg -n 'endpoints::(LabelsReviewEdit|ObjectsReviewEdit|ObjectGateEvaluate|ObjectReviewFromGate)\b|\b(object_review_target|label_review_target)\(' \
+    crates/newvolim-ui/src/app/application/session/measurements.rs >/dev/null; then
+    echo 'review synchronization transport must remain in ReviewController' >&2
+    status=1
+fi
+
+if rg -n 'super::Session|use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-ui/src/app/application/session/review_controller.rs >/dev/null; then
+    echo 'ReviewController must not depend on the Session composition root' >&2
+    status=1
+fi
+
+# Object-plane query generations and stale admission have one transport owner. Session computes
+# optional tracking policy and emits typed feature effects only.
+if rg -n '\bobjects_target\(|ObjectQueryStarted|object_query_generations\(' \
+    crates/newvolim-ui/src/app/application/session/measurements.rs >/dev/null; then
+    echo 'measurement object query lifecycle must remain in ObjectQueryController' >&2
+    status=1
+fi
+
+if rg -n 'super::Session|use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-ui/src/app/application/session/object_query_controller.rs >/dev/null; then
+    echo 'ObjectQueryController must not depend on the Session composition root' >&2
+    status=1
+fi
+
+# Label hover/context/region requests share one latest-only admission owner. Session receives
+# typed inspection completions only for proofread and cross-feature coordination.
+if rg -n '\blabel_value_target\(|endpoints::(LabelsReviewItem|DatasetRegions)\b|label_hover_generation\(' \
+    crates/newvolim-ui/src/app/application/session/measurements.rs >/dev/null; then
+    echo 'label inspection transport must remain in LabelInspectionController' >&2
+    status=1
+fi
+
+if rg -n 'super::Session|use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-ui/src/app/application/session/label_inspection_controller.rs >/dev/null; then
+    echo 'LabelInspectionController must not depend on the Session composition root' >&2
     status=1
 fi
 
