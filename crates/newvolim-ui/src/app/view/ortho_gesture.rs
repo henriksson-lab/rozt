@@ -1,8 +1,9 @@
 //! Typed pointer-gesture state for an orthogonal pane.
 
 use super::raw_plane_components::AnnotationDrag;
+use super::slice_pane::SliceNavigationGesture;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
-use leptos::prelude::{GetValue, RwSignal, Set, SetValue, StoredValue};
+use leptos::prelude::{GetValue, RwSignal, Set, SetValue, StoredValue, UpdateValue};
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct ClickPanGesture {
@@ -16,9 +17,7 @@ pub(in crate::app) struct ClickPanGesture {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct OrthoGestureController {
-    last_client: StoredValue<Option<[i32; 2]>>,
-    active_pointer: StoredValue<Option<i32>>,
-    panning: StoredValue<bool>,
+    navigation: StoredValue<SliceNavigationGesture>,
     pending_click: StoredValue<Option<ClickPanGesture>>,
     annotation_drag: StoredValue<Option<AnnotationDrag>>,
     sam_pick_mode: StoredValue<Option<newvolim_protocol::SamMaskMode>>,
@@ -34,9 +33,7 @@ pub(in crate::app) struct FinishedPointerGesture {
 impl OrthoGestureController {
     pub(in crate::app) fn new() -> Self {
         Self {
-            last_client: StoredValue::new(None),
-            active_pointer: StoredValue::new(None),
-            panning: StoredValue::new(false),
+            navigation: StoredValue::new(SliceNavigationGesture::default()),
             pending_click: StoredValue::new(None),
             annotation_drag: StoredValue::new(None),
             sam_pick_mode: StoredValue::new(None),
@@ -46,21 +43,24 @@ impl OrthoGestureController {
     }
 
     pub(in crate::app) fn begin_pointer(self, pointer: i32) {
-        self.active_pointer.set_value(Some(pointer));
+        self.navigation
+            .update_value(|navigation| navigation.begin_pointer(pointer));
     }
 
     pub(in crate::app) fn tracks(self, pointer: i32) -> bool {
-        self.active_pointer.get_value() == Some(pointer)
+        self.navigation.get_value().tracks(pointer)
     }
 
     pub(in crate::app) fn set_last(self, client: [i32; 2]) {
-        self.last_client.set_value(Some(client));
+        self.navigation
+            .update_value(|navigation| navigation.set_last(client));
     }
 
     pub(in crate::app) fn replace_last(self, client: [i32; 2]) -> Option<[i32; 2]> {
-        let previous = self.last_client.get_value();
-        self.last_client.set_value(Some(client));
-        previous
+        let pointer = self.active_pointer()?;
+        self.navigation
+            .try_update_value(|navigation| navigation.replace_last(pointer, client))
+            .flatten()
     }
 
     pub(in crate::app) fn begin_click(self, click: ClickPanGesture) {
@@ -73,11 +73,12 @@ impl OrthoGestureController {
     }
 
     pub(in crate::app) fn set_panning(self, value: bool) {
-        self.panning.set_value(value);
+        self.navigation
+            .update_value(|navigation| navigation.set_panning(value));
     }
 
     pub(in crate::app) fn is_panning(self) -> bool {
-        self.panning.get_value()
+        self.navigation.get_value().is_panning()
     }
 
     pub(in crate::app) fn set_annotation_drag(self, drag: Option<AnnotationDrag>) {
@@ -100,14 +101,15 @@ impl OrthoGestureController {
         if !self.tracks(pointer) {
             return None;
         }
-        self.active_pointer.set_value(None);
-        self.last_client.set_value(None);
+        let was_panning = self
+            .navigation
+            .try_update_value(|navigation| navigation.finish(pointer))
+            .flatten()?;
         let result = FinishedPointerGesture {
             click: self.pending_click.get_value(),
-            was_panning: self.panning.get_value(),
+            was_panning,
         };
         self.pending_click.set_value(None);
-        self.panning.set_value(false);
         Some(result)
     }
 
@@ -115,13 +117,18 @@ impl OrthoGestureController {
         if !self.tracks(pointer) {
             return false;
         }
-        self.active_pointer.set_value(None);
-        self.last_client.set_value(None);
-        self.panning.set_value(false);
+        self.navigation
+            .update_value(|navigation| {
+                navigation.cancel(pointer);
+            });
         self.pending_click.set_value(None);
         self.annotation_drag.set_value(None);
         self.sam_pick_mode.set_value(None);
         true
+    }
+
+    fn active_pointer(self) -> Option<i32> {
+        self.navigation.get_value().active_pointer()
     }
 
     pub(in crate::app) fn clear_cursors(self) {

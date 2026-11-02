@@ -12,7 +12,10 @@ use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::raw_plane_pipeline::{RawLabelLayer, RawPlaneState};
 use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
 use crate::app::view::metadata_components::metadata_property_text;
-use crate::app::view::raw_plane_surface::RawPlaneSurface;
+use crate::app::view::slice_pane::{
+    wheel_zoom, SliceNavigationGesture, SlicePaneCapabilities, SlicePaneChrome,
+    SlicePaneImageSource, SlicePaneSurface,
+};
 use crate::app::view::workspace_components::format_gate_axis_value;
 use crate::transport::collections::collection_object_crop_url;
 use crate::transport::render;
@@ -185,7 +188,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
             cut.get(),
         ))
     });
-    view! { <RawPlaneSurface plane=plane source=source/> }
+    view! { <SlicePaneSurface plane=plane source=SlicePaneImageSource::Raw { source }/> }
 }
 
 #[component]
@@ -228,12 +231,14 @@ fn ImagePaneCore(
             zoom.get(),
         )
     };
-    let drag = StoredValue::new(None::<(i32, i32, [f64; 3])>);
+    let navigation = StoredValue::new(SliceNavigationGesture::default());
     let on_down = move |ev: web_sys::PointerEvent| {
         if ev.button() != 0 {
             return;
         }
-        drag.set_value(Some((ev.client_x(), ev.client_y(), focus.get_untracked())));
+        navigation.update_value(|gesture| {
+            gesture.begin(ev.pointer_id(), [ev.client_x(), ev.client_y()]);
+        });
         if let Some(target) = ev
             .current_target()
             .and_then(|value| value.dyn_into::<web_sys::Element>().ok())
@@ -243,34 +248,32 @@ fn ImagePaneCore(
         ev.prevent_default();
     };
     let on_move = move |ev: web_sys::PointerEvent| {
-        let Some((x, y, start)) = drag.get_value() else {
-            return;
-        };
-        if ev.buttons() & 1 == 0 {
-            drag.set_value(None);
+        if !navigation.get_value().tracks(ev.pointer_id()) {
             return;
         }
-        if let Some(current) = viewport() {
-            let start_viewport = PlaneViewport::new(
-                current.plane,
-                current.cut,
-                current.pane_size,
-                current.shape_xyz,
-                current.spacing_xyz,
-                start,
-                current.zoom,
-            )
-            .expect("the current viewport geometry is valid");
+        if ev.buttons() & 1 == 0 {
+            navigation.update_value(|gesture| {
+                gesture.cancel(ev.pointer_id());
+            });
+            return;
+        }
+        let client = [ev.client_x(), ev.client_y()];
+        let previous = navigation
+            .try_update_value(|gesture| gesture.replace_last(ev.pointer_id(), client))
+            .flatten();
+        if let (Some(current), Some(previous)) = (viewport(), previous) {
             inspector.dispatch(AnalysisInspectorCommand::Focus(
-                start_viewport
-                    .focus_after_pan([f64::from(ev.client_x() - x), f64::from(ev.client_y() - y)]),
+                current.focus_after_pan([
+                    f64::from(client[0] - previous[0]),
+                    f64::from(client[1] - previous[1]),
+                ]),
             ));
         }
         ev.prevent_default();
     };
     let on_wheel = move |ev: web_sys::WheelEvent| {
         inspector.dispatch(AnalysisInspectorCommand::Zoom(
-            (zoom.get_untracked() * (-ev.delta_y() * 0.0015).exp()).max(0.05),
+            wheel_zoom(zoom.get_untracked(), ev.delta_y(), 0.0015, 0.05),
         ));
         ev.prevent_default();
     };
@@ -281,21 +284,18 @@ fn ImagePaneCore(
     view! {
         <div class="image-pane-core" data-pane-id=pane_id.0 node_ref=node_ref
             on:pointerdown=on_down on:pointermove=on_move
-            on:pointerup=move |_| drag.set_value(None) on:pointercancel=move |_| drag.set_value(None)
+            on:pointerup=move |ev| { navigation.update_value(|gesture| { gesture.finish(ev.pointer_id()); }); }
+            on:pointercancel=move |ev| { navigation.update_value(|gesture| { gesture.cancel(ev.pointer_id()); }); }
             on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default() on:wheel=on_wheel>
             <AnalysisRawPlaneCanvas controller=image_controller/>
-            <div class="image-pane-status">{move || {
-                if descriptor.get_value().voxel_shape_xyz[2] > 1 {
+            <SlicePaneChrome
+                plane=Plane::Xy
+                capabilities=SlicePaneCapabilities::ANALYSIS
+                scale_bar=Signal::derive(move || scale_bar())
+                status=Signal::derive(move || if descriptor.get_value().voxel_shape_xyz[2] > 1 {
                     format!("XY · Z {}", cut.get())
-                } else {
-                    "XY".to_owned()
-                }
-            }}</div>
-            <div class="scale-bar-row">
-                {move || scale_bar().map(|(width, label)| view! {
-                    <div class="scale-bar" style:width=format!("{width}px")><span>{label}</span></div>
-                })}
-            </div>
+                } else { "XY".to_owned() })
+            />
         </div>
     }
 }
@@ -389,7 +389,8 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                 let enabled = !automatic_display.get_untracked();
                                 inspector.dispatch(AnalysisInspectorCommand::AutomaticDisplay(enabled));
                             }>"Auto color"</button>
-                        <Show when=move || descriptor.get().is_some_and(|image| image.voxel_shape_xyz[2] > 1)>
+                        <Show when=move || SlicePaneCapabilities::ANALYSIS.plane_controls
+                            && descriptor.get().is_some_and(|image| image.voxel_shape_xyz[2] > 1)>
                             <button class="plain-button" on:click=move |_| inspector.dispatch(AnalysisInspectorCommand::Cut(cut.get_untracked().saturating_sub(1)))>"− Z"</button>
                             <input type="range" aria-label="Z plane" min="0" max=move || descriptor.get().map(|image| image.voxel_shape_xyz[2].saturating_sub(1)).unwrap_or(0).to_string()
                                 prop:value=move || cut.get().to_string() on:input=move |ev| if let Ok(value) = event_target_value(&ev).parse() { inspector.dispatch(AnalysisInspectorCommand::Cut(value)); }/>
@@ -398,7 +399,8 @@ pub(super) fn source_object_pane() -> impl IntoView {
                             }>"Z +"</button>
                             <span>{move || format!("Z {}", cut.get())}</span>
                         </Show>
-                        <Show when=move || descriptor.get().is_some_and(|image| image.timepoint_count > 1)>
+                        <Show when=move || SlicePaneCapabilities::ANALYSIS.time_controls
+                            && descriptor.get().is_some_and(|image| image.timepoint_count > 1)>
                             <span>"T"</span>
                             <input type="range" aria-label="Timepoint" min="0"
                                 max=move || descriptor.get().map(|image| image.timepoint_count.saturating_sub(1)).unwrap_or(0).to_string()

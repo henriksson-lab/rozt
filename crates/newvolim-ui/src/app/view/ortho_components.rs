@@ -15,7 +15,9 @@ use crate::app::services::segmentation_store::SamAreaContextMenu;
 use crate::app::view::input_policy::implicitly_inspects_lineage;
 use crate::app::view::ortho_gesture::{ClickPanGesture, OrthoGestureController};
 use crate::app::view::ortho_projection::OrthoPaneProjection;
-use crate::app::view::ortho_tile_surface::OrthoTileSurface;
+use crate::app::view::slice_pane::{
+    wheel_zoom, SlicePaneCapabilities, SlicePaneChrome, SlicePaneImageSource, SlicePaneSurface,
+};
 use crate::app::view::overlay_components::{
     apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,
 };
@@ -1208,12 +1210,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             .zoom_2d
             .get_untracked()
             .get(plane);
-        let candidate = old_zoom * (1.0 - ev.delta_y() * 0.001);
-        let new_zoom = if candidate.is_finite() {
-            candidate.max(0.25)
-        } else {
-            old_zoom
-        };
+        let new_zoom = wheel_zoom(old_zoom, ev.delta_y(), 0.001, 0.25);
         // In linked-plane mode the shared focus stays fixed. Pointer mode instead keeps the
         // voxel under the cursor under the cursor.
         let focus = projection.viewport.focus_for_zoom_at(cursor, new_zoom);
@@ -1400,11 +1397,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             on:wheel=on_wheel
             on:contextmenu=on_context
         >
-            <OrthoTileSurface
+            <SlicePaneSurface
                 plane=plane
-                cut=Signal::derive(move || render_cut.get())
-                pane_id=pane_id
-                content_bounds=Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h]))
+                source=SlicePaneImageSource::Cached {
+                    pane_id,
+                    cut: Signal::derive(move || render_cut.get()),
+                    content_bounds: Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h])),
+                }
             />
             <canvas class="object-overlay" node_ref=object_canvas></canvas>
 
@@ -1731,16 +1730,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     </div>
                 </div>
             </details>
-            <div class="scale-bar-row">
-                {move || scale_bar().map(|(width, label)| view! {
-                    <div class="scale-bar" style:width=format!("{width}px")>
-                        <span>{label}</span>
-                    </div>
-                })}
-                <span class="plane-position">{plane_position}</span>
-            </div>
-            <span class="pane-label">{plane.label()}</span>
-            <span class="pane-zoom">{move || format!("{:.2}×", session.resources.workspace().zoom_2d.get().get(plane))}</span>
+            <SlicePaneChrome
+                plane=plane
+                capabilities=SlicePaneCapabilities::ORTHOGONAL
+                scale_bar=Signal::derive(move || scale_bar())
+                status=Signal::derive(move || plane_position())
+                zoom=Signal::derive(move || *session.resources.workspace().zoom_2d.get().get(plane))
+            />
         </div>
     }
 }
