@@ -15,7 +15,7 @@ use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
     AnnotationLayerCreateRequest, AnnotationSaveReport, RoiSaveReport, RoiTableSummary,
 };
-use newvolim_scene::qupath::Annotation as QuPathAnnotation;
+use newvolim_scene::authoring::Annotation as AuthoredAnnotation;
 use std::{collections::HashSet, path::Path};
 
 pub(super) struct AnnotationApplication<'a> {
@@ -141,8 +141,8 @@ impl<'a> AnnotationApplication<'a> {
         dataset: &str,
         root: &Path,
         layer: u64,
-        annotation: QuPathAnnotation,
-    ) -> Result<QuPathAnnotation, AnnotationError> {
+        annotation: AuthoredAnnotation,
+    ) -> Result<AuthoredAnnotation, AnnotationError> {
         self.annotations
             .edit(dataset, root, layer, |item| item.add(annotation))
             .map_err(AnnotationError::bad_request)
@@ -154,8 +154,8 @@ impl<'a> AnnotationApplication<'a> {
         root: &Path,
         layer: u64,
         id: u64,
-        annotation: QuPathAnnotation,
-    ) -> Result<QuPathAnnotation, AnnotationError> {
+        annotation: AuthoredAnnotation,
+    ) -> Result<AuthoredAnnotation, AnnotationError> {
         self.annotations
             .edit(dataset, root, layer, |item| item.update(id, annotation))
             .map_err(AnnotationError::bad_request)
@@ -402,7 +402,7 @@ impl<'a> AnnotationApplication<'a> {
         dataset: &str,
         root: &Path,
         layer: u64,
-        items: Vec<QuPathAnnotation>,
+        items: Vec<AuthoredAnnotation>,
     ) -> Result<AnnotationLayerResponse, AnnotationError> {
         self.annotations
             .edit(dataset, root, layer, |current| {

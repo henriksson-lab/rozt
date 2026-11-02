@@ -2222,12 +2222,12 @@ fn portable_fallback_composites_world_graphs_without_changing_depth() {
             "nodes":[{"id":"a","position":[8.,16.,8.]},{"id":"b","position":[24.,16.,8.]}],
             "edges":[{"id":"ab","source":"a","target":"b"}]
         })).unwrap();
-    let item = |g| newvolim_scene::qupath::Annotation {
+    let item = |g| newvolim_scene::authoring::Annotation {
         semantic: Some(newvolim_protocol::AnnotationSemantic::Graph(g)),
         ..Default::default()
     };
     session
-        .set_qupath_annotations(&[item(graph.clone())])
+        .set_authored_annotations(&[item(graph.clone())])
         .unwrap();
     assert!(session.world_graph_annotations().is_some());
     let request = NativePortableDrawRequest {
@@ -2270,7 +2270,7 @@ fn portable_fallback_composites_world_graphs_without_changing_depth() {
     );
     assert_eq!(output.first_opacity_distance, frame.first_opacity_distance);
     graph.show_through_volume = false;
-    session.set_qupath_annotations(&[item(graph)]).unwrap();
+    session.set_authored_annotations(&[item(graph)]).unwrap();
     let hidden = composite_palace_scene_annotations(&session, request, frame.clone()).unwrap();
     assert_eq!(
         hidden.rgba, frame.rgba,
@@ -2298,7 +2298,7 @@ fn fused_detection_overlays_precede_complete_graphs_with_one_final_frame() {
         .collect();
     let graph:newvolim_protocol::TraceGraphData=serde_json::from_value(serde_json::json!({"graphId":"overlay-order","coordinateSystem":{"id":"test","datasetId":"test","sourceRevision":"r","axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},"showThroughVolume":true,"nodes":[{"id":"a","position":points[0]},{"id":"b","position":points[5000]}],"edges":[{"id":"ab","source":"a","target":"b","points":points}]})).unwrap();
     session
-        .set_qupath_annotations(&[newvolim_scene::qupath::Annotation {
+        .set_authored_annotations(&[newvolim_scene::authoring::Annotation {
             semantic: Some(newvolim_protocol::AnnotationSemantic::Graph(graph)),
             ..Default::default()
         }])
@@ -2543,7 +2543,7 @@ fn hidden_image_large_graph_updates_with_camera_without_changing_depth() {
             "edges":[{"id":"ab","source":"a","target":"b","points":points}]
         })).unwrap();
     session
-        .set_qupath_annotations(&[newvolim_scene::qupath::Annotation {
+        .set_authored_annotations(&[newvolim_scene::authoring::Annotation {
             semantic: Some(newvolim_protocol::AnnotationSemantic::Graph(graph)),
             ..Default::default()
         }])

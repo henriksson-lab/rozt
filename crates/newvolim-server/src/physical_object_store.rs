@@ -327,16 +327,16 @@ mod tests {
         session
             .set_registered_surfaces(second.annotations.clone())
             .unwrap();
-        let point = newvolim_scene::qupath::Annotation::point(
+        let point = newvolim_scene::authoring::Annotation::point(
             1.,
             1.,
-            newvolim_scene::qupath::Plane::at(1, 0),
+            newvolim_scene::authoring::Plane::at(1, 0),
         );
-        session.set_qupath_annotations(&[point]).unwrap();
+        session.set_authored_annotations(&[point]).unwrap();
         assert_eq!(session.layer_channels().len(), layers);
         assert_eq!(session.annotations().len(), 3);
         assert!(session.annotations().iter().any(|a| a.id == id));
-        session.set_qupath_annotations(&[]).unwrap();
+        session.set_authored_annotations(&[]).unwrap();
         assert_eq!(session.annotations().len(), 2);
         let restored = PhysicalObjectStore::with_root(Some(state.path().to_owned()));
         assert_eq!(
@@ -555,7 +555,7 @@ mod tests {
         session
             .set_registered_surfaces(saved.annotations.clone())
             .unwrap();
-        session.set_qupath_annotations(&[]).unwrap();
+        session.set_authored_annotations(&[]).unwrap();
         assert_eq!(session.annotations(), saved.annotations);
         let loaded = PhysicalObjectStore::with_root(Some(state.path().to_owned()))
             .list(&root, &session)

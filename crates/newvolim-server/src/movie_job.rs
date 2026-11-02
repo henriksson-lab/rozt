@@ -382,7 +382,7 @@ fn prepare_frozen_scientific_scene(
         .flat_map(|layer| layer.annotations.iter().cloned())
         .collect::<Vec<_>>();
     session
-        .set_qupath_annotations(&visible)
+        .set_authored_annotations(&visible)
         .map_err(|error| error.to_string())?;
     let spacing = session
         .portable_level_spacings()

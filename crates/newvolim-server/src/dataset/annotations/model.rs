@@ -1,4 +1,4 @@
-use newvolim_scene::qupath::Annotation as QuPathAnnotation;
+use newvolim_scene::authoring::Annotation as AuthoredAnnotation;
 
 pub(crate) type AnnotationLayerResponse =
-    newvolim_protocol::AnnotationLayerWire<Vec<QuPathAnnotation>>;
+    newvolim_protocol::AnnotationLayerWire<Vec<AuthoredAnnotation>>;

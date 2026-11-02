@@ -1172,8 +1172,8 @@ fn roi_row_to_annotation(
             return Err("AnnData spatial position must be finite".into());
         }
         return Ok(Annotation {
-            geometry: newvolim_scene::qupath::Geometry::Point([x, y]),
-            plane: newvolim_scene::qupath::Plane::at(z.round() as i32, 0),
+            geometry: newvolim_scene::authoring::Geometry::Point([x, y]),
+            plane: newvolim_scene::authoring::Plane::at(z.round() as i32, 0),
             label: row
                 .get("class")
                 .or_else(|| row.get("label"))
@@ -1214,15 +1214,15 @@ fn roi_row_to_annotation(
         )
     };
     let geometry = if (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9 {
-        newvolim_scene::qupath::Geometry::Point([a[0], a[1]])
+        newvolim_scene::authoring::Geometry::Point([a[0], a[1]])
     } else {
-        newvolim_scene::qupath::Geometry::rect(a[0], a[1], b[0], b[1])
+        newvolim_scene::authoring::Geometry::rect(a[0], a[1], b[0], b[1])
     };
     let z_start = a[2].round().max(0.0) as i32;
     let z_extent = (b[2] - a[2]).abs().round().max(0.0) as u32;
     Ok(Annotation {
         geometry,
-        plane: newvolim_scene::qupath::Plane::at(
+        plane: newvolim_scene::authoring::Plane::at(
             z_start,
             (number("t_second").unwrap_or(0.0) / scale.map_or(1.0, |scale| scale.seconds)).round()
                 as i32,
@@ -1241,7 +1241,7 @@ fn roi_row_to_annotation(
 }
 
 fn is_axis_aligned_roi(item: &Annotation) -> bool {
-    use newvolim_scene::qupath::Geometry;
+    use newvolim_scene::authoring::Geometry;
     match &item.geometry {
         Geometry::Point(_) => true,
         Geometry::Polygon(rings) if !item.is_ellipse && rings.len() == 1 && rings[0].len() == 5 => {
@@ -1581,7 +1581,7 @@ fn load_annotation_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use newvolim_scene::qupath::{Geometry, Plane};
+    use newvolim_scene::authoring::{Geometry, Plane};
 
     #[test]
     fn annotation_cache_is_root_qualified_and_publication_invalidation_retires_it() {

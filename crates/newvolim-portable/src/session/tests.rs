@@ -6,7 +6,7 @@ use std::{
 };
 
 use newvolim_render::{LayerRenderLimits, PortableScalarType};
-use newvolim_scene::qupath::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
+use newvolim_scene::authoring::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
 use newvolim_scene::{
     Annotation, AnnotationGeometry, AnnotationId, ChannelState, ChannelWindow, LayerId,
 };
@@ -1715,8 +1715,8 @@ fn qupath_annotations_project_from_level_zero_pixels_into_anisotropic_physical_s
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/cells3d-anisotropic.ome.zarr");
     let mut session = LocalSession::default();
     session.open_local_omezarr(root).unwrap();
-    let point = QuPathAnnotation::point(8.0, 6.0, newvolim_scene::qupath::Plane::at(2, 0));
-    session.set_qupath_annotations(&[point]).unwrap();
+    let point = QuPathAnnotation::point(8.0, 6.0, newvolim_scene::authoring::Plane::at(2, 0));
+    session.set_authored_annotations(&[point]).unwrap();
     assert_eq!(session.annotations().len(), 1);
     let AnnotationGeometry::Point(actual) = session.annotations()[0].geometry else {
         panic!("point")
@@ -1735,10 +1735,10 @@ fn qupath_annotations_project_from_level_zero_pixels_into_anisotropic_physical_s
             ],
             vec![[2.0, 2.0], [2.0, 4.0], [4.0, 4.0], [2.0, 2.0]],
         ]),
-        plane: newvolim_scene::qupath::Plane::at(2, 0),
+        plane: newvolim_scene::authoring::Plane::at(2, 0),
         ..QuPathAnnotation::default()
     };
-    session.set_qupath_annotations(&[polygon]).unwrap();
+    session.set_authored_annotations(&[polygon]).unwrap();
     assert!(matches!(
         session.annotations()[0].geometry,
         AnnotationGeometry::Polygon(_)
@@ -1753,11 +1753,11 @@ fn qupath_annotations_project_from_level_zero_pixels_into_anisotropic_physical_s
 
     let span = QuPathAnnotation {
         geometry: QuPathGeometry::Point([8.0, 6.0]),
-        plane: newvolim_scene::qupath::Plane::at(2, 0),
+        plane: newvolim_scene::authoring::Plane::at(2, 0),
         z_extent: 3,
         ..QuPathAnnotation::default()
     };
-    session.set_qupath_annotations(&[span]).unwrap();
+    session.set_authored_annotations(&[span]).unwrap();
     assert_eq!(
         session.annotations().len(),
         3,

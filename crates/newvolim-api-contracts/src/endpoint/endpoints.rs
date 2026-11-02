@@ -228,8 +228,8 @@ pub struct DatasetObjectIdPath {
     pub id: u64,
 }
 
-pub type QuPathAnnotation = newvolim_scene::qupath::Annotation;
-pub type AnnotationLayerResponse = newvolim_protocol::AnnotationLayerWire<Vec<QuPathAnnotation>>;
+pub type AuthoredAnnotation = newvolim_scene::authoring::Annotation;
+pub type AnnotationLayerResponse = newvolim_protocol::AnnotationLayerWire<Vec<AuthoredAnnotation>>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2194,8 +2194,8 @@ declare_route!(
     "/v1/datasets/{dataset}/annotations/{layer}",
     path_params = DatasetLayerPath,
     query = NoParameters,
-    body = QuPathAnnotation,
-    response = QuPathAnnotation,
+    body = AuthoredAnnotation,
+    response = AuthoredAnnotation,
     access = AccessClass::Write
 );
 declare_route!(
@@ -2211,7 +2211,7 @@ declare_route!(
 );
 declare_transport_route!(AnnotationsGeojsonExport, Get, "/v1/datasets/{dataset}/annotations/{layer}/geojson", path_params = DatasetLayerPath, query = NoParameters, body = (), response = Vec<u8>, access = AccessClass::Read, request_content = WireContentType::Json, response_content = WireContentType::Binary("application/geo+json"));
 declare_transport_route!(AnnotationsGeojsonImport, Put, "/v1/datasets/{dataset}/annotations/{layer}/geojson", path_params = DatasetLayerPath, query = NoParameters, body = Vec<u8>, response = AnnotationLayerResponse, access = AccessClass::Write, request_content = WireContentType::Binary("application/geo+json"), response_content = WireContentType::Json);
-declare_route!(ANNOTATIONS_STATE_REPLACE, AnnotationsStateReplace, Put, "/v1/datasets/{dataset}/annotations/{layer}/state", path_params = DatasetLayerPath, query = NoParameters, body = Vec<QuPathAnnotation>, response = AnnotationLayerResponse, access = AccessClass::Write);
+declare_route!(ANNOTATIONS_STATE_REPLACE, AnnotationsStateReplace, Put, "/v1/datasets/{dataset}/annotations/{layer}/state", path_params = DatasetLayerPath, query = NoParameters, body = Vec<AuthoredAnnotation>, response = AnnotationLayerResponse, access = AccessClass::Write);
 declare_route!(
     DISPLAY_ANNOTATION_VISIBILITY,
     DisplayAnnotationVisibility,
@@ -2230,8 +2230,8 @@ declare_route!(
     "/v1/datasets/{dataset}/annotations/{layer}/{id}",
     path_params = DatasetAnnotationPath,
     query = NoParameters,
-    body = QuPathAnnotation,
-    response = QuPathAnnotation,
+    body = AuthoredAnnotation,
+    response = AuthoredAnnotation,
     access = AccessClass::Write
 );
 declare_route!(

@@ -115,7 +115,7 @@ pub(crate) fn bind_instance_annotations(
             }
             let layer_started = Instant::now();
             native
-                .set_qupath_annotations(&layer.annotations)
+                .set_authored_annotations(&layer.annotations)
                 .map_err(|e| e.to_string())?;
             let geometry_ms = layer_started.elapsed().as_secs_f64() * 1_000.0;
             let copy_started = Instant::now();

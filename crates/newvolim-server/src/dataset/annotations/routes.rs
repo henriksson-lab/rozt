@@ -16,7 +16,7 @@ use newvolim_api_contracts::endpoints::{
 use newvolim_api_contracts::endpoints::{PhysicalObjectDisplayEdit, PhysicalObjectDocument};
 use newvolim_protocol::{AnnotationLayerCreateRequest, AnnotationSaveTarget, AnnotationSceneQuery};
 use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
-use newvolim_scene::qupath::Annotation as QuPathAnnotation;
+use newvolim_scene::authoring::Annotation as AuthoredAnnotation;
 use std::{collections::HashMap, path::PathBuf};
 pub(crate) fn annotation_dataset(
     state: &AppState,
@@ -185,8 +185,8 @@ pub(crate) async fn set_annotation_visibility(
 pub(crate) async fn add_annotation(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
-    Json(body): Json<QuPathAnnotation>,
-) -> Result<Json<QuPathAnnotation>, CanonicalApiError> {
+    Json(body): Json<AuthoredAnnotation>,
+) -> Result<Json<AuthoredAnnotation>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     annotation_application(&state)
         .add(&dataset, &root, layer, body)
@@ -199,8 +199,8 @@ pub(crate) async fn update_annotation(
     AxumPath(endpoints::DatasetAnnotationPath { dataset, layer, id }): AxumPath<
         endpoints::DatasetAnnotationPath,
     >,
-    Json(body): Json<QuPathAnnotation>,
-) -> Result<Json<QuPathAnnotation>, CanonicalApiError> {
+    Json(body): Json<AuthoredAnnotation>,
+) -> Result<Json<AuthoredAnnotation>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     annotation_application(&state)
         .update(&dataset, &root, layer, id, body)
@@ -347,7 +347,7 @@ pub(crate) async fn import_annotation_geojson(
 pub(crate) async fn replace_annotation_state(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
-    Json(items): Json<Vec<QuPathAnnotation>>,
+    Json(items): Json<Vec<AuthoredAnnotation>>,
 ) -> Result<Json<AnnotationLayerResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     annotation_application(&state)

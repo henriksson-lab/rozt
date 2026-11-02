@@ -20,8 +20,8 @@ use newvolim_render::{
     NativeLayerDescriptor, NativePortableSceneInput, NativePortableVolumeInput, OverlayPrimitive,
     OverlayStyle, PortableScalarType,
 };
-use newvolim_scene::qupath::{
-    Annotation as QuPathAnnotation, AnnotationContent, Geometry as QuPathGeometry,
+use newvolim_scene::authoring::{
+    Annotation as AuthoredAnnotation, AnnotationContent, Geometry as AuthoredGeometry,
 };
 use newvolim_scene::{
     Annotation, AnnotationGeometry, AnnotationId, ChannelState, ChannelWindow, LayerId,
@@ -1885,11 +1885,11 @@ impl LocalSession {
         Ok(())
     }
 
-    /// Project QuPath's level-zero XY annotations into this session's physical scene. The
-    /// browser editor keeps QuPath GeoJSON as the authority; the scene is the 3D display copy.
-    pub fn set_qupath_annotations(
+    /// Project authored level-zero annotations into this session's physical scene. The authoring
+    /// model remains authoritative; the scene is an immutable, cacheable display projection.
+    pub fn set_authored_annotations(
         &mut self,
-        items: &[QuPathAnnotation],
+        items: &[AuthoredAnnotation],
     ) -> Result<(), SessionError> {
         let mut next_annotations = self
             .annotation_scene
@@ -1983,10 +1983,10 @@ impl LocalSession {
             let end_plane = (item.plane.z as u64 + item.z_extent as u64).min(shape_cut - 1);
             let end_cut = end_plane as f64 + 0.5;
             for geometry in std::iter::once(&item.geometry).chain(item.nucleus.iter()) {
-                let mut display = self.qupath_scene_geometry(geometry, frame, cut)?;
+                let mut display = self.authored_scene_geometry(geometry, frame, cut)?;
                 if end_cut > cut {
-                    display.extend(self.qupath_scene_geometry(geometry, frame, end_cut)?);
-                    display.extend(self.qupath_span_connectors(geometry, frame, cut, end_cut)?);
+                    display.extend(self.authored_scene_geometry(geometry, frame, end_cut)?);
+                    display.extend(self.authored_span_connectors(geometry, frame, cut, end_cut)?);
                 }
                 for geometry in display {
                     Arc::make_mut(&mut self.annotation_scene.source_ids)
@@ -2105,12 +2105,12 @@ impl LocalSession {
         self.annotation_scene.landmark_ids.contains(&id)
     }
 
-    /// A Z-spanning QuPath shape becomes two planar end caps and vertical edges in the 3D
+    /// A Z-spanning authored shape becomes two planar end caps and vertical edges in the 3D
     /// overlay. A long freehand path uses sampled vertical edges to keep the projected packet
     /// bounded independently of the number of Z slices it covers.
-    pub(super) fn qupath_span_connectors(
+    pub(super) fn authored_span_connectors(
         &self,
-        geometry: &QuPathGeometry,
+        geometry: &AuthoredGeometry,
         frame: newvolim_protocol::PlaneFrame,
         cut0: f64,
         cut1: f64,
@@ -2139,9 +2139,9 @@ impl LocalSession {
             .collect()
     }
 
-    pub(super) fn qupath_scene_geometry(
+    pub(super) fn authored_scene_geometry(
         &self,
-        geometry: &QuPathGeometry,
+        geometry: &AuthoredGeometry,
         frame: newvolim_protocol::PlaneFrame,
         cut: f64,
     ) -> Result<Vec<AnnotationGeometry>, SessionError> {
@@ -2156,25 +2156,27 @@ impl LocalSession {
         };
         let mut out = Vec::new();
         match geometry {
-            QuPathGeometry::Point(point) => out.push(AnnotationGeometry::Point(physical(*point)?)),
-            QuPathGeometry::MultiPoint(points) => {
+            AuthoredGeometry::Point(point) => {
+                out.push(AnnotationGeometry::Point(physical(*point)?))
+            }
+            AuthoredGeometry::MultiPoint(points) => {
                 for point in points {
                     out.push(AnnotationGeometry::Point(physical(*point)?));
                 }
             }
-            QuPathGeometry::LineString(points) => {
+            AuthoredGeometry::LineString(points) => {
                 if points.len() >= 2 {
                     out.push(AnnotationGeometry::Polyline(line(points)?));
                 }
             }
-            QuPathGeometry::MultiLineString(lines) => {
+            AuthoredGeometry::MultiLineString(lines) => {
                 for points in lines {
                     if points.len() >= 2 {
                         out.push(AnnotationGeometry::Polyline(line(points)?));
                     }
                 }
             }
-            QuPathGeometry::Polygon(rings) => {
+            AuthoredGeometry::Polygon(rings) => {
                 for (index, ring) in rings.iter().enumerate() {
                     if ring.len() >= 3 {
                         let points = line(ring)?;
@@ -2186,10 +2188,10 @@ impl LocalSession {
                     }
                 }
             }
-            QuPathGeometry::MultiPolygon(polygons) => {
+            AuthoredGeometry::MultiPolygon(polygons) => {
                 for rings in polygons {
-                    out.extend(self.qupath_scene_geometry(
-                        &QuPathGeometry::Polygon(rings.clone()),
+                    out.extend(self.authored_scene_geometry(
+                        &AuthoredGeometry::Polygon(rings.clone()),
                         frame,
                         cut,
                     )?);
