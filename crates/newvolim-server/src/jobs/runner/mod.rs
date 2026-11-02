@@ -1,34 +1,15 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     env, fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
-    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use arrow_array::{ArrayRef, Float64Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 
-use blockflow::model_registry::{
-    AnnotationClass, ClassRole, Dimensionality, LabelSchema, ModelArtifact, ModelBundleManifest,
-    ModelCapabilities, ModelRegistry, PromptCapability, TaskKind, TrainingLineage, TrainingScope,
-    MODEL_BUNDLE_SCHEMA_VERSION,
-};
-use blockflow::model_training::{
-    AnnotationSample, AnnotationSnapshotManifest, ClassEvaluationMetrics, DataSplit,
-    EvaluationReport, ImageSourceRevision, NativeTrainerOptions, TrainingDevice, TrainingRecipe,
-    ANNOTATION_SNAPSHOT_SCHEMA_VERSION, EVALUATION_REPORT_SCHEMA_VERSION,
-    TRAINING_RECIPE_SCHEMA_VERSION,
-};
-use blockflow::sam::{
-    AutomaticGenerator, AutomaticInstance, BoxPrompt, PointPrompt, PromptSet, Sam2Variant,
-};
-use blockflow::sam_training::{
-    simulate_point_prompts, NativeSamDecoderExample, NativeSamDecoderTrainingSession,
-    NativeSamEncodedImage, Sam1DecoderTrainingSession, Sam2DecoderLossConfig,
-    Sam2DecoderTrainingSession, Sam2TrainingCheckpointMetadata, Sam2TrainingDevice,
-};
+use blockflow::sam::{AutomaticGenerator, AutomaticInstance, Sam2Variant};
 #[cfg(feature = "job-collection")]
 use blockflow_embedding::{DenseFeatures, EmbeddingResult, UmapOptions};
 use newvolim_portable::{
@@ -36,32 +17,24 @@ use newvolim_portable::{
     session::{DatasetPixels, LocalSession},
 };
 use newvolim_protocol::{
-    AnnotationDataSplit, AnnotationSnapshot, BuildCollectionJobPayload, BuildPyramidJobPayload,
-    CellposeJobPayload, CollectionColumn, CollectionColumnRole, CollectionColumnType,
-    CollectionEmbedding, CollectionEmbeddingComputation, CollectionEmbeddingDiagnostics,
-    CollectionManifest, CollectionProvenance, CollectionSource, InspectDatasetJobPayload,
-    JobArtifactKind, JobManifest, MeasureLabelsJobPayload, RegisterMergeJobPayload,
-    SamWholeImageJobPayload, SamWorkAreaImageRecipe, StardistJobPayload, TrainSamDecoderJobPayload,
+    BuildCollectionJobPayload, BuildPyramidJobPayload, CellposeJobPayload, CollectionColumn,
+    CollectionColumnRole, CollectionColumnType, CollectionEmbedding,
+    CollectionEmbeddingComputation, CollectionEmbeddingDiagnostics, CollectionManifest,
+    CollectionProvenance, CollectionSource, InspectDatasetJobPayload, JobArtifactKind, JobManifest,
+    MeasureLabelsJobPayload, RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
+    TrainSamDecoderJobPayload,
 };
 use newvolim_scene::ChannelState;
 use ngff_object_table::{
     ColumnRole, ColumnSpec, CoordinateColumn, DType, SpatialIndexSpec, TableSpec, TableWriter,
 };
-use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{inspect_job, pyramid_job};
 
-const TRAINING_CHECKPOINT_POINTER_SCHEMA_VERSION: u32 = 1;
-
-#[derive(serde::Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TrainingCheckpointPointer {
-    schema_version: u32,
-    completed_epochs: u32,
-    resume_key: String,
-}
+mod execution_support;
+use execution_support::{now_ms, path_sha256, write_json_atomic};
 
 pub fn main() {
     if let Err(error) = run() {
@@ -816,44 +789,6 @@ fn validate_executable_implementation(
         return Err("configured executable differs from the immutable manifest artifact".into());
     }
     Ok(())
-}
-
-fn path_sha256(path: &Path) -> Result<String, String> {
-    fn entries(root: &Path, at: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
-        for entry in fs::read_dir(at).map_err(|error| format!("read {}: {error}", at.display()))? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let path = entry.path();
-            if entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_dir()
-            {
-                entries(root, &path, output)?;
-            } else if path.is_file() {
-                output.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
-            }
-        }
-        Ok(())
-    }
-    let mut digest = Sha256::new();
-    if path.is_file() {
-        digest.update(fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?);
-    } else if path.is_dir() {
-        let mut files = Vec::new();
-        entries(path, path, &mut files)?;
-        files.sort();
-        for relative in files {
-            digest.update(relative.to_string_lossy().as_bytes());
-            digest.update([0]);
-            digest
-                .update(fs::read(path.join(&relative)).map_err(|error| {
-                    format!("read {}: {error}", path.join(&relative).display())
-                })?);
-        }
-    } else {
-        return Err(format!("model artifact is missing: {}", path.display()));
-    }
-    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn executable_sha256(executable: &Path) -> Result<String, String> {
@@ -1619,38 +1554,6 @@ fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
     } else {
         0.0
     }
-}
-
-fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let parent = path.parent().ok_or("output path has no parent")?;
-    fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
-    let temporary = path.with_extension("tmp");
-    let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(&temporary, bytes)
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, path).map_err(|error| format!("publish {}: {error}", path.display()))
-}
-
-fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let parent = path.parent().ok_or("history path has no parent")?;
-    fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
-    let mut output = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| format!("open {}: {error}", path.display()))?;
-    serde_json::to_writer(&mut output, value).map_err(|error| error.to_string())?;
-    output.write_all(b"\n").map_err(|error| error.to_string())?;
-    output.sync_data().map_err(|error| error.to_string())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

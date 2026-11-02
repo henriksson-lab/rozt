@@ -864,4 +864,12 @@ if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
     status=1
 fi
 
+# Training is an execution implementation, not a child of the runner composition prelude. Shared
+# filesystem/time helpers live in execution_support; every domain dependency names its real owner.
+if rg -n '^use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-server/src/jobs/runner/training.rs >/dev/null; then
+    echo 'runner training must not import through the parent module prelude' >&2
+    status=1
+fi
+
 exit "$status"

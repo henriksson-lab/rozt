@@ -1,20 +1,51 @@
-use super::{
-    append_jsonl, env, fs, json, now_ms, path_sha256, portable_xy_crop_rgba, rgba_over_black_rgb,
-    simulate_point_prompts, write_json_atomic, AnnotationClass, AnnotationDataSplit,
-    AnnotationSample, AnnotationSnapshot, AnnotationSnapshotManifest, BTreeMap, BoxPrompt,
-    ChannelState, ClassEvaluationMetrics, ClassRole, DataSplit, DatasetPixels, Dimensionality,
-    EvaluationReport, HashMap, ImageSourceRevision, Instant, JobManifest, LabelSchema,
-    LocalSession, ModelArtifact, ModelBundleManifest, ModelCapabilities, ModelRegistry,
-    NativeSamDecoderExample, NativeSamDecoderTrainingSession, NativeSamEncodedImage,
-    NativeTrainerOptions, Path, PathBuf, PointPrompt, PromptCapability, PromptSet,
-    Sam1DecoderTrainingSession, Sam2DecoderLossConfig, Sam2DecoderTrainingSession,
-    Sam2TrainingCheckpointMetadata, Sam2TrainingDevice, Sam2Variant, SamWorkAreaImageRecipe,
-    Sha256, TaskKind, TrainSamDecoderJobPayload, TrainingCheckpointPointer, TrainingDevice,
-    TrainingLineage, TrainingRecipe, TrainingScope, ANNOTATION_SNAPSHOT_SCHEMA_VERSION,
-    EVALUATION_REPORT_SCHEMA_VERSION, MODEL_BUNDLE_SCHEMA_VERSION,
-    TRAINING_CHECKPOINT_POINTER_SCHEMA_VERSION, TRAINING_RECIPE_SCHEMA_VERSION,
+use std::{
+    collections::{BTreeMap, HashMap},
+    env, fs,
+    path::{Path, PathBuf},
+    time::Instant,
 };
-use sha2::Digest;
+
+use blockflow::model_registry::{
+    AnnotationClass, ClassRole, Dimensionality, LabelSchema, ModelArtifact, ModelBundleManifest,
+    ModelCapabilities, ModelRegistry, PromptCapability, TaskKind, TrainingLineage, TrainingScope,
+    MODEL_BUNDLE_SCHEMA_VERSION,
+};
+use blockflow::model_training::{
+    AnnotationSample, AnnotationSnapshotManifest, ClassEvaluationMetrics, DataSplit,
+    EvaluationReport, ImageSourceRevision, NativeTrainerOptions, TrainingDevice, TrainingRecipe,
+    ANNOTATION_SNAPSHOT_SCHEMA_VERSION, EVALUATION_REPORT_SCHEMA_VERSION,
+    TRAINING_RECIPE_SCHEMA_VERSION,
+};
+use blockflow::sam::{BoxPrompt, PointPrompt, PromptSet, Sam2Variant};
+use blockflow::sam_training::{
+    simulate_point_prompts, NativeSamDecoderExample, NativeSamDecoderTrainingSession,
+    NativeSamEncodedImage, Sam1DecoderTrainingSession, Sam2DecoderLossConfig,
+    Sam2DecoderTrainingSession, Sam2TrainingCheckpointMetadata, Sam2TrainingDevice,
+};
+use newvolim_portable::{
+    routes::{portable_xy_crop_rgba, rgba_over_black_rgb},
+    session::{DatasetPixels, LocalSession},
+};
+use newvolim_protocol::{
+    AnnotationDataSplit, AnnotationSnapshot, JobManifest, SamWorkAreaImageRecipe,
+    TrainSamDecoderJobPayload,
+};
+use newvolim_scene::ChannelState;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::execution_support::{append_jsonl, now_ms, path_sha256, write_json_atomic};
+
+const TRAINING_CHECKPOINT_POINTER_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrainingCheckpointPointer {
+    schema_version: u32,
+    completed_epochs: u32,
+    resume_key: String,
+}
 
 struct CachedTrainingImage {
     encoded: NativeSamEncodedImage,
