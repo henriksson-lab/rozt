@@ -1,5 +1,10 @@
-use super::super::{AnnotationId, AnnotationOverlay, HashMap, HashSet, Scene};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use newvolim_render::AnnotationOverlay;
+use newvolim_scene::{AnnotationId, Scene};
 
 /// Canonical annotation records and every revision-derived renderer/index projection.
 ///

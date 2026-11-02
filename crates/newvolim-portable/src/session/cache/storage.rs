@@ -1,5 +1,8 @@
-use super::super::{PortableScalarType, SessionError};
 use std::{collections::HashMap, path::PathBuf};
+
+use newvolim_render::PortableScalarType;
+
+use crate::session::model::SessionError;
 
 /// Complete immutable identity of packed scalar pages. Mutable display state is deliberately
 /// absent; every source/publication/array/scalar field that can change page bytes is present.

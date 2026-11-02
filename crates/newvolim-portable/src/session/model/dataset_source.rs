@@ -1,6 +1,9 @@
-use super::super::{
-    level_transform, portable_axis_aligned_transform, DatasetMetadata, Path, PathBuf, SessionError,
-};
+use std::path::{Path, PathBuf};
+
+use newvolim_io::{level_transform, DatasetMetadata};
+
+use super::SessionError;
+use crate::session::open::portable_axis_aligned_transform;
 
 /// The opened dataset's indivisible coordinate/source identity.
 ///

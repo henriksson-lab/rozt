@@ -1,15 +1,24 @@
-use super::super::{
-    assemble_portable_xyz_tiles, chunk_address, native_layer_descriptors,
-    portable_axis_aligned_transform, portable_dimensions_xyz, portable_scalar_type,
-    portable_words_xyz, DatasetMetadata, ImageLayerRenderRequest, LayerId, LayerRenderLimits,
-    LayerRenderPlan, LayerTransform, LoadedLocalChunk, LocalLayerChunkPlan,
-    LocalLayerRenderRequest, LocalOmeZarrSource, NativeLayerDescriptor, NativePortableFrameInput,
-    NativePortableSceneInput, NativePortableVolumeInput, Path, PortableChannelTransfer,
-    PortablePageSubmission, PortablePageUpload, PortableSceneLayerInput, PortableVolumeChannel,
-    SessionError, SpatialChunkRegion,
+use std::path::Path;
+
+use newvolim_io::DatasetMetadata;
+use newvolim_render::{
+    native_layer_descriptors, ImageLayerRenderRequest, LayerRenderLimits, LayerRenderPlan,
+    NativeLayerDescriptor, NativePortableFrameInput, NativePortableSceneInput,
+    NativePortableVolumeInput, PortableChannelTransfer, PortablePageSubmission, PortablePageUpload,
+    PortableSceneLayerInput, PortableVolumeChannel, SelectedChannel,
+};
+use newvolim_scene::{LayerId, LayerTransform};
+
+use super::model::{
+    assemble_portable_xyz_tiles, chunk_address, portable_dimensions_xyz, portable_scalar_type,
+    portable_words_xyz, LoadedLocalChunk, LocalLayerChunkPlan, LocalLayerRenderRequest,
+    SpatialChunkRegion,
 };
 use super::ChunkSessionView;
-use newvolim_render::SelectedChannel;
+use crate::session::{
+    model::SessionError,
+    open::{portable_axis_aligned_transform, LocalOmeZarrSource},
+};
 
 impl ChunkSessionView<'_> {
     pub(in crate::session) fn layer_dataset(

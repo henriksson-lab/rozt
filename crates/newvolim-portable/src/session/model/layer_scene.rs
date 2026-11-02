@@ -1,7 +1,12 @@
-use super::super::{
-    scene_time_in_layer_units, select_timeline_index, CachePublicationProof, ChannelState,
-    ChannelWindow, HashMap, LayerDataset, LayerId, LayerTransform, LocalOmeZarrSource,
-    PackedPageKey, Scene, SessionError, TimeSelectionPolicy,
+use std::collections::HashMap;
+
+use newvolim_io::{select_timeline_index, TimeSelectionPolicy};
+use newvolim_scene::{ChannelState, ChannelWindow, LayerId, LayerTransform, Scene};
+
+use super::{CachePublicationProof, LayerDataset, SessionError};
+use crate::session::{
+    cache::PackedPageKey,
+    open::{scene_time_in_layer_units, LocalOmeZarrSource},
 };
 
 /// Image-layer scene state with one mutation and timeline lifetime.

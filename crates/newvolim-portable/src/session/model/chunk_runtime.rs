@@ -1,8 +1,16 @@
-use super::super::{
-    DatasetPixels, PackedPageKey, PortableRendererContext, PortableScalarType, SessionError,
-    SessionPageCache,
-};
 use std::sync::{Arc, Mutex};
+
+use newvolim_render::PortableScalarType;
+
+use super::SessionError;
+#[cfg(feature = "gpu-runtime")]
+use crate::session::renderer_context::PortableRendererContext;
+#[cfg(not(feature = "gpu-runtime"))]
+use crate::session::renderer_context_disabled::PortableRendererContext;
+use crate::session::{
+    cache::{PackedPageKey, SessionPageCache},
+    chunks::DatasetPixels,
+};
 
 /// Runtime resources shared by chunk decoding, packed-page reuse, and portable rendering.
 ///

@@ -1,8 +1,9 @@
-use super::super::model::{AnnotationSceneState, DatasetSourceState};
-use super::super::{
-    fs, Annotation, AnnotationDocument, AnnotationGeometry, AnnotationId, Path, Scene,
-    SessionError, ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,
-};
+use std::{fs, path::Path};
+
+use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId, Scene};
+
+use super::document::{AnnotationDocument, ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES};
+use crate::session::model::{AnnotationSceneState, DatasetSourceState, SessionError};
 
 impl AnnotationSceneState {
     /// Projects the visible perimeter of a persisted annotation to display-only level-zero voxel

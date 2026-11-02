@@ -1,4 +1,6 @@
-use super::{Arc, OnceLock, Ordering, PORTABLE_DEVICE_ACQUISITIONS};
+use std::sync::{atomic::Ordering, Arc, OnceLock};
+
+use super::model::PORTABLE_DEVICE_ACQUISITIONS;
 
 /// Process-owned portable GPU state shared by every dataset and tab session of one server.
 ///

@@ -1,10 +1,17 @@
-use super::super::{
+use std::sync::Arc;
+
+use blockflow::{cache::ArrayPolicy, region::Region};
+use newvolim_io::read_array_region;
+use newvolim_render::LayerRenderLimits;
+use newvolim_scene::LayerId;
+
+use super::model::{
     blockflow_dtype, linear_chunk_index, native_chunk_scalar, native_chunk_words,
-    portable_dtype_width, portable_native_bytes_xyz, portable_words_xyz, read_array_region, Arc,
-    ArrayPolicy, CachePublicationProof, ChunkTransportBudget, LayerId, LayerRenderLimits,
-    LoadedLocalChunk, LocalLayerChunkPlan, NativeChunkScalar, Region, SessionError,
+    portable_dtype_width, portable_native_bytes_xyz, portable_words_xyz, ChunkTransportBudget,
+    LoadedLocalChunk, LocalLayerChunkPlan, NativeChunkScalar,
 };
 use super::ChunkSessionView;
+use crate::session::model::{CachePublicationProof, SessionError};
 
 impl ChunkSessionView<'_> {
     /// Native-width X-fastest XYZ chunks from the shared decoded source cache.

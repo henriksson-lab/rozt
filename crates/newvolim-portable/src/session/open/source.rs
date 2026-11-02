@@ -1,7 +1,24 @@
-use super::super::{DatasetMetadata, LocalChunkKeyEncoding, SessionError, VIRTUAL_SPATIAL_AXIS};
 use newvolim_io::read_array_info;
+use newvolim_io::DatasetMetadata;
 use serde::Serialize;
 use std::path::Path;
+
+use crate::session::model::SessionError;
+
+/// A missing Z axis is represented as a virtual singleton dimension. NGFF permits 2D
+/// multiscales (`c,y,x`), while the renderer always consumes XYZ volumes.
+pub(in crate::session) const VIRTUAL_SPATIAL_AXIS: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalChunkKeyEncoding {
+    /// Zarr v2 with the default `.` dimension separator: `0/1.2.3.4`.
+    V2Dot,
+    /// Zarr v2 with `"dimension_separator": "/"`.
+    V2Slash,
+    /// Zarr v3 `default` chunk key encoding with a `/` separator.
+    V3Slash,
+}
 
 /// A local, canonicalized OME-Zarr address for one image layer.  The layer plan selects display
 /// channels; this source states exactly which array axis and timepoint those indices address.

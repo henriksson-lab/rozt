@@ -1,11 +1,21 @@
 //! Source chunk addressing, decoding, and portable render admission.
 
 mod io;
+mod model;
 mod plans;
 mod session;
 
 pub use io::DatasetPixels;
-pub(in crate::session) use io::LocalArrayReaderPool;
+pub(in crate::session) use model::portable_words;
+#[cfg(test)]
+pub(in crate::session) use model::{
+    assemble_portable_xyz_tiles, linear_chunk_index, portable_words_xyz,
+};
+pub(crate) use model::{portable_dtype_width, portable_scalar_type};
+pub use model::{
+    ChunkTransportBudget, LoadedLocalChunk, LocalChunkAddress, LocalLayerChunkPlan,
+    LocalLayerRenderRequest, NativeChunkScalar, SpatialChunkRegion,
+};
 
 use super::model::{AnnotationSceneState, ChunkRuntime, DatasetSourceState, LayerSceneState};
 

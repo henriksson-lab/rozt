@@ -1,8 +1,8 @@
-use super::super::{
-    level_transform, portable_axis_aligned_transform, CoordinateTransformation, PalacePhysicalRay,
-    PickRay, SessionError,
-};
-use super::DatasetSourceState;
+use newvolim_io::{level_transform, CoordinateTransformation};
+use newvolim_render::PickRay;
+
+use super::{DatasetSourceState, PalacePhysicalRay, SessionError};
+use crate::session::open::portable_axis_aligned_transform;
 
 impl DatasetSourceState {
     /// Converts a unit Palace camera ray in the opened level-zero array's native axis order to

@@ -1,7 +1,22 @@
 // rust-refactor: test-only
-use std::fs;
+use std::{
+    fs,
+    path::Path,
+    sync::{atomic::Ordering, Arc},
+};
+
+use newvolim_render::{LayerRenderLimits, PortableScalarType};
+use newvolim_scene::qupath::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
+use newvolim_scene::{
+    Annotation, AnnotationGeometry, AnnotationId, ChannelState, ChannelWindow, LayerId,
+};
 
 use super::*;
+use super::{
+    annotations::MAX_ANNOTATION_VERTICES,
+    chunks::{assemble_portable_xyz_tiles, linear_chunk_index, portable_words, portable_words_xyz},
+    open::VIRTUAL_SPATIAL_AXIS,
+};
 
 fn test_annotation_owner(annotation_id: u64) -> newvolim_protocol::ImageAnnotationOwner {
     newvolim_protocol::ImageAnnotationOwner {

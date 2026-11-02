@@ -1,4 +1,10 @@
-use super::DepthScale;
+mod state;
+
+pub(in crate::session) use state::{default_publication, CachePublicationProof, LayerDataset};
+pub use state::{
+    DepthScale, PalaceNativeScalarChannel, PalacePhysicalRay, SessionSummary,
+    PORTABLE_DEVICE_ACQUISITIONS,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalSession {
@@ -15,10 +21,12 @@ pub struct LocalSession {
 mod annotation_scene;
 mod chunk_runtime;
 mod dataset_source;
+mod error;
 mod layer_scene;
 mod ray_context;
 
 pub(in crate::session) use annotation_scene::AnnotationSceneState;
 pub(in crate::session) use chunk_runtime::ChunkRuntime;
 pub(in crate::session) use dataset_source::DatasetSourceState;
+pub use error::SessionError;
 pub(in crate::session) use layer_scene::LayerSceneState;

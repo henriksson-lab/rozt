@@ -1,9 +1,16 @@
-use super::super::{ChunkCache, LocalArrayFetcher, MemoryBudget, SessionError};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+
+use blockflow::{
+    budget::MemoryBudget,
+    cache::{ChunkCache, ChunkFetcher},
+    region::Region,
+};
+
+use crate::session::model::SessionError;
 
 const LOCAL_ARRAY_READER_CACHE_ENTRIES: usize = 256;
 
@@ -15,6 +22,32 @@ struct LocalArrayReaderCache {
 
 #[derive(Clone, Default)]
 pub(in crate::session) struct LocalArrayReaderPool(Arc<Mutex<LocalArrayReaderCache>>);
+
+/// Fetches one admitted local array through the session-shared reader pool.
+pub(in crate::session) struct LocalArrayFetcher {
+    pub(in crate::session) readers: LocalArrayReaderPool,
+    pub(in crate::session) identity: String,
+    pub(in crate::session) root: PathBuf,
+    pub(in crate::session) array_path: String,
+}
+
+impl ChunkFetcher for LocalArrayFetcher {
+    fn fetch(&self, region: &Region) -> blockflow::Result<Vec<u8>> {
+        let start = region
+            .start
+            .iter()
+            .map(|&value| value as u64)
+            .collect::<Vec<_>>();
+        let shape = region
+            .shape
+            .iter()
+            .map(|&value| value as u64)
+            .collect::<Vec<_>>();
+        self.readers
+            .read_region(&self.identity, &self.root, &self.array_path, &start, &shape)
+            .map_err(|error| blockflow::Error::backend(error.to_string()))
+    }
+}
 
 impl LocalArrayReaderPool {
     fn reader(

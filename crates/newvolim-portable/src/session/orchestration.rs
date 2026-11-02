@@ -1,21 +1,49 @@
-use super::chunks::ChunkSessionView;
-use super::model::ChunkRuntime;
-use super::{
-    annotation_overlay, assess_storage, default_publication, image_layer_for_dataset,
-    layer_timeline, level_transform, local_source_identity, portable_axis_aligned_transform,
-    portable_dtype_width, read_array_info, read_dataset_metadata, scene_time_in_layer_units,
-    scene_unit_conversion, select_timeline_index, Annotation, AnnotationGeometry, AnnotationId,
-    AnnotationOverlay, Arc, AtomicU64, CachePublicationProof, ChannelState, ChannelSummary,
-    ChannelWindow, ChunkTransportBudget, DatasetMetadata, DatasetPixels, DepthScale, HashMap,
-    HashSet, ImageInstanceDisplayState, LayerChannelSummary, LayerDataset, LayerId,
-    LayerRenderLimits, LayerRenderPlan, LayerTransform, LevelGeometry, LoadedLocalChunk,
-    LocalLayerChunkPlan, LocalLayerRenderRequest, LocalOmeZarrSource, LocalSession, MetadataError,
-    NativeChunkScalar, NativeLayerDescriptor, NativePortableSceneInput, NativePortableVolumeInput,
-    Ordering, OverlayPrimitive, OverlayStyle, PackedPageKey, PalaceNativeScalarChannel, Path,
-    PathBuf, PinnedDatasetVersion, PortableRendererContext, PortableScalarType, QuPathAnnotation,
-    QuPathGeometry, SessionError, SessionPageCache, SessionSummary, SpatialChunkRegion,
-    StorageBudget, TimeSelectionPolicy, VIRTUAL_SPATIAL_AXIS,
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
+
+use crate::render_budget::{assess_storage, LevelGeometry, StorageBudget};
+use newvolim_io::{
+    level_transform, read_array_info, read_dataset_metadata, select_timeline_index,
+    DatasetMetadata, MetadataError, TimeSelectionPolicy,
+};
+use newvolim_protocol::{
+    ChannelSummary, ImageInstanceDisplayState, LayerChannelSummary, PinnedDatasetVersion,
+};
+use newvolim_render::{
+    annotation_overlay, AnnotationOverlay, LayerRenderLimits, LayerRenderPlan,
+    NativeLayerDescriptor, NativePortableSceneInput, NativePortableVolumeInput, OverlayPrimitive,
+    OverlayStyle, PortableScalarType,
+};
+use newvolim_scene::qupath::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
+use newvolim_scene::{
+    Annotation, AnnotationGeometry, AnnotationId, ChannelState, ChannelWindow, LayerId,
+    LayerTransform,
+};
+
+use super::cache::{PackedPageKey, SessionPageCache};
+use super::chunks::{
+    portable_dtype_width, ChunkSessionView, ChunkTransportBudget, DatasetPixels, LoadedLocalChunk,
+    LocalLayerChunkPlan, LocalLayerRenderRequest, NativeChunkScalar, SpatialChunkRegion,
+};
+use super::model::{
+    default_publication, CachePublicationProof, ChunkRuntime, DepthScale, LayerDataset,
+    LocalSession, PalaceNativeScalarChannel, SessionError, SessionSummary,
+};
+use super::open::{
+    image_layer_for_dataset, layer_timeline, local_source_identity,
+    portable_axis_aligned_transform, scene_time_in_layer_units, scene_unit_conversion,
+    LocalOmeZarrSource, VIRTUAL_SPATIAL_AXIS,
+};
+#[cfg(feature = "gpu-runtime")]
+use super::renderer_context::PortableRendererContext;
+#[cfg(not(feature = "gpu-runtime"))]
+use super::renderer_context_disabled::PortableRendererContext;
 
 impl LocalSession {
     fn chunk_view(&self) -> ChunkSessionView<'_> {
