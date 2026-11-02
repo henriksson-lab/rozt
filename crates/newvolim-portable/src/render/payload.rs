@@ -992,7 +992,7 @@ fn composite_palace_scene_annotations_inner(
     frame: palace_core::gpu::PortableFrameAttachments,
     physical_surfaces_are_integrated: bool,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
-    if session.annotations().is_empty() {
+    if session.annotation_primitives().spans().is_empty() {
         return Ok(frame);
     }
     if let Some(packet) = session.portable_world_annotations() {

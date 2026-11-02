@@ -20,6 +20,9 @@ pub(in crate::session) struct AnnotationSceneState {
     pub(in crate::session) source_ids: Arc<HashMap<AnnotationId, u64>>,
     pub(in crate::session) instance_owners:
         Arc<HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner>>,
+    /// Source-semantic projections that intentionally bypass per-geometry `Scene` staging.
+    /// They are immutable and merged with ordinary scene annotations only when a revision binds.
+    pub(in crate::session) authored_overlays: Arc<AnnotationPrimitiveBatch>,
     pub(in crate::session) overlays: Arc<AnnotationPrimitiveBatch>,
     pub(in crate::session) native_world: Option<palace_frame::NativeWorldAnnotationPacket>,
     pub(in crate::session) portable_world:

@@ -2229,6 +2229,11 @@ fn portable_fallback_composites_world_graphs_without_changing_depth() {
     session
         .set_authored_annotations(&[item(graph.clone())])
         .unwrap();
+    assert!(
+        session.annotations().is_empty(),
+        "semantic graphs must not expand into per-path scene annotations"
+    );
+    assert_eq!(session.annotation_primitives().spans().len(), 1);
     assert!(session.world_graph_annotations().is_some());
     let request = NativePortableDrawRequest {
         focus_xyz: None,

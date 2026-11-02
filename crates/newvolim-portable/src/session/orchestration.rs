@@ -16,9 +16,9 @@ use newvolim_protocol::{
     ChannelSummary, ImageInstanceDisplayState, LayerChannelSummary, PinnedDatasetVersion,
 };
 use newvolim_render::{
-    annotation_primitive_batch, AnnotationPrimitiveBatch, LayerRenderLimits, LayerRenderPlan,
-    NativeLayerDescriptor, NativePortableSceneInput, NativePortableVolumeInput, OverlayPrimitive,
-    OverlayStyle, PortableScalarType,
+    annotation_primitive_batch, AnnotationPrimitiveBatch, AnnotationPrimitiveBatchBuilder,
+    LayerRenderLimits, LayerRenderPlan, NativeLayerDescriptor, NativePortableSceneInput,
+    NativePortableVolumeInput, OverlayPrimitive, OverlayStyle, PortableScalarType,
 };
 use newvolim_scene::authoring::{
     Annotation as AuthoredAnnotation, AnnotationContent, Geometry as AuthoredGeometry,
@@ -1667,6 +1667,8 @@ impl LocalSession {
             prepared.annotation_scene.graph_volume_modes.clone();
         self.annotation_scene.source_ids = prepared.annotation_scene.source_ids.clone();
         self.annotation_scene.instance_owners = prepared.annotation_scene.instance_owners.clone();
+        self.annotation_scene.authored_overlays =
+            prepared.annotation_scene.authored_overlays.clone();
         self.annotation_scene.overlays = prepared.annotation_scene.overlays.clone();
         self.annotation_scene.native_world = prepared.annotation_scene.native_world.clone();
         self.annotation_scene.portable_world = prepared.annotation_scene.portable_world.clone();
@@ -1677,10 +1679,14 @@ impl LocalSession {
             point_radius: 0.5,
             line_radius: 0.25,
         };
-        self.annotation_scene.overlays = Arc::new(annotation_primitive_batch(
-            self.annotation_scene.scene.annotations(),
-            STYLE,
-        ));
+        let scene_batch =
+            annotation_primitive_batch(self.annotation_scene.scene.annotations(), STYLE);
+        let mut combined = AnnotationPrimitiveBatchBuilder::with_source_capacity(
+            scene_batch.spans().len() + self.annotation_scene.authored_overlays.spans().len(),
+        );
+        combined.append_batch(&scene_batch);
+        combined.append_batch(&self.annotation_scene.authored_overlays);
+        self.annotation_scene.overlays = Arc::new(combined.finish());
         self.annotation_scene.native_world = self.build_world_graph_annotations();
         self.annotation_scene.portable_world = self.build_portable_world_annotations();
     }
@@ -1903,6 +1909,8 @@ impl LocalSession {
         self.annotation_scene.graph_volume_modes = Arc::new(HashMap::new());
         self.annotation_scene.source_ids = Arc::new(HashMap::new());
         self.annotation_scene.instance_owners = Arc::new(HashMap::new());
+        let mut authored_overlays =
+            AnnotationPrimitiveBatchBuilder::with_source_capacity(items.len());
         let mut next_id = 0_u64;
         for item in items {
             match item.content() {
@@ -1912,26 +1920,28 @@ impl LocalSession {
                             self.voxel_point_physical_f64(p).map_err(|e| e.to_string())
                         })
                         .map_err(SessionError::Annotation)?;
-                    for geometry in geometries {
-                        if next_id >= (1_u64 << 31) {
-                            return Err(SessionError::Annotation(
-                                "trace display ID namespace exhausted".into(),
-                            ));
-                        }
-                        let id = AnnotationId(next_id);
-                        let converted = Annotation::new(
-                            id,
-                            item.display_name(),
-                            geometry,
-                            item.effective_color().unwrap_or([51, 230, 255]),
-                        )
-                        .map_err(|e| SessionError::Annotation(e.to_string()))?;
-                        next_annotations.push(converted);
-                        Arc::make_mut(&mut self.annotation_scene.source_ids).insert(id, item.id);
-                        Arc::make_mut(&mut self.annotation_scene.graph_volume_modes)
-                            .insert(id, graph.show_through_volume);
-                        next_id += 1;
+                    if next_id >= (1_u64 << 31) {
+                        return Err(SessionError::Annotation(
+                            "trace display ID namespace exhausted".into(),
+                        ));
                     }
+                    let id = AnnotationId(next_id);
+                    authored_overlays.append_source(
+                        id,
+                        geometries.iter(),
+                        item.effective_color().unwrap_or([51, 230, 255]),
+                        1.0,
+                        graph.show_through_volume,
+                        true,
+                        OverlayStyle {
+                            point_radius: 0.5,
+                            line_radius: 0.25,
+                        },
+                    );
+                    Arc::make_mut(&mut self.annotation_scene.source_ids).insert(id, item.id);
+                    Arc::make_mut(&mut self.annotation_scene.graph_volume_modes)
+                        .insert(id, graph.show_through_volume);
+                    next_id += 1;
                     continue;
                 }
                 AnnotationContent::Landmark(landmark) => {
@@ -2014,6 +2024,7 @@ impl LocalSession {
             .scene
             .replace_annotations(next_annotations)
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
+        self.annotation_scene.authored_overlays = Arc::new(authored_overlays.finish());
         self.refresh_annotation_overlays();
         self.annotation_scene.next_id = next_id;
         Ok(())
@@ -2085,6 +2096,7 @@ impl LocalSession {
         self.annotation_scene.graph_volume_modes = Arc::new(graph_modes);
         self.annotation_scene.source_ids = Arc::new(sources);
         self.annotation_scene.instance_owners = Arc::new(owners);
+        self.annotation_scene.authored_overlays = Arc::new(AnnotationPrimitiveBatch::default());
         self.refresh_annotation_overlays();
         Ok(())
     }
