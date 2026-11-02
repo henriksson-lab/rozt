@@ -37,7 +37,7 @@ Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
       atomic persistence semantics.
 - [x] Adapt image metadata and remove duplicated conversions/formatting without initially changing
       its persistence contract.
-- [ ] Adapt annotation measurements/metadata with QuPath foreign-field round-trip preservation.
+- [x] Adapt annotation measurements/metadata with QuPath foreign-field round-trip preservation.
 - [ ] Split trace algorithm/provenance state from editable graph/node/edge properties and retain
       backward readers for string attributes.
 - [ ] Compile common scalar predicates once against columnar batches; keep polygon/time/track
@@ -91,7 +91,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       query, projection, artifact and control services so routes cannot mutate by construction.
 - [x] Split identity persistence, authentication/rate limiting, view-session scope, audit events and
       job-clear tombstones from `AuthStore`; HTTP adapters alone parse/format cookies and headers.
-- [ ] Separate immutable `CatalogQuery` from `CatalogPublisher`; compose the repeated catalog,
+- [x] Separate immutable `CatalogQuery` from `CatalogPublisher`; compose the repeated catalog,
       coordinator, registry and session dependencies once.
 - [ ] Encode batch admission/compensation as typed persistent states (`Planned`, `Journaled`,
       `Reserved`, `Admitted`, `Committed`) with one recovery path per transition.
