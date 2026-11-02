@@ -125,17 +125,22 @@ impl TrackingSet {
         }
         let mut track_of_row = Vec::with_capacity(rows);
         for value in input.track_ids {
-            if !value.is_finite() || *value < 0.0 {
+            if !value.is_finite()
+                || *value < 0.0
+                || value.fract() != 0.0
+                || *value > 9_007_199_254_740_991.0
+                || (*value as u64) as f64 != *value
+            {
                 return Err("track column holds a value that is not a track id".into());
             }
             track_of_row.push(*value as u64);
         }
-        let row_of_id: HashMap<u64, usize> = input
-            .ids
-            .iter()
-            .enumerate()
-            .map(|(row, id)| (*id, row))
-            .collect();
+        let mut row_of_id = HashMap::with_capacity(rows);
+        for (row, &id) in input.ids.iter().enumerate() {
+            if row_of_id.insert(id, row).is_some() {
+                return Err(format!("tracking detection id {id} occurs more than once"));
+            }
+        }
         let mut tracks: BTreeMap<u64, TrackNode> = BTreeMap::new();
         for (row, &track) in track_of_row.iter().enumerate() {
             tracks.entry(track).or_default().rows.push(row);
@@ -682,5 +687,31 @@ mod tests {
         assert_eq!(length[0], 2.0);
         let mean = set.track_statistic(&values, TrackStat::Mean);
         assert_eq!(mean[0], 0.5);
+    }
+
+    fn minimal(ids: &[u64], track_ids: &[f64]) -> Result<TrackingSet, String> {
+        let times = vec![0; ids.len()];
+        TrackingSet::build(TrackingInput {
+            detections: "cells".into(),
+            track_column: "track_id".into(),
+            time_column: None,
+            elapsed_column: None,
+            label: None,
+            track_label: None,
+            linker: None,
+            drift_voxels: None,
+            ids,
+            track_ids,
+            times: &times,
+            links: Vec::new(),
+            reasons: HashMap::new(),
+        })
+    }
+
+    #[test]
+    fn tracking_identity_rejects_fractional_and_duplicate_ids() {
+        assert!(minimal(&[1], &[1.5]).is_err());
+        assert!(minimal(&[1, 1], &[1.0, 2.0]).is_err());
+        assert!(minimal(&[1], &[9_007_199_254_740_992.0]).is_err());
     }
 }

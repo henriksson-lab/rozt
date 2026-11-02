@@ -14,13 +14,30 @@ pub use registry::{
 };
 
 mod composition;
-pub use composition::*;
+pub use composition::{
+    composite_additive_channels, composite_ordered_layers, composite_portable_scene_samples,
+    CompositionDepthMode, CompositionEntry, CompositionError, CompositionOwner, CompositionPlan,
+    CompositionSemantic, ExecutedComposition, LayerCompositeError,
+};
 
 mod contracts;
-pub use contracts::*;
+pub use contracts::{
+    native_layer_descriptors, ColorEncoding, ColorFormat, DepthAttachment, FrameProgress,
+    ImageLayerRenderRequest, LayerRenderError, LayerRenderLimits, LayerRenderPlan,
+    NativeLayerDescriptor, NativePortableCameraDrawInput, NativePortableDrawInput,
+    NativePortableFrameInput, NativePortableSceneCameraDrawInput, NativePortableSceneDrawInput,
+    NativePortableSceneInput, NativePortableVolumeInput, PhysicalExtent, PortableCameraControls,
+    PortableCameraRay, PortableChannelTransfer, PortableLayerRay, PortablePageSubmission,
+    PortablePageUpload, PortableScalarType, PortableSceneLayerInput, PortableVolumeChannel,
+    PortableWorldRay, RayDistance, RayDistanceError, RenderContractError, RenderGeneration,
+    RenderRequest, RenderTarget, SelectedChannel,
+};
 
 mod packets;
-pub use packets::*;
+pub use packets::{
+    Admission, BrickKey, BrickLocation, BrickPool, BrickPoolError, BrickResidency, FrameDescriptor,
+    RenderAdmission,
+};
 
 mod annotations;
 #[cfg(test)]
