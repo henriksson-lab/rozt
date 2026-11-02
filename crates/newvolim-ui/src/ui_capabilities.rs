@@ -78,6 +78,10 @@ pub enum ToolWorkspace {
 }
 
 impl ToolCapability {
+    pub(crate) fn label(self) -> &'static str {
+        capability(UiCapability::Tool(self)).label
+    }
+
     pub const fn is_sam_brush(self) -> bool {
         matches!(
             self,

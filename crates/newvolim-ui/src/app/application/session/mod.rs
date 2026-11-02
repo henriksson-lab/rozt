@@ -35,6 +35,11 @@ mod tracking;
 mod vessel_tracing;
 
 use crate::api::render::api_origin;
+use crate::app::core::camera::rotate_xyz;
+use crate::app::core::render_policy::{
+    fit_size_to_aspect, nearest_interaction_scale_bucket, scaled_preview_size,
+    INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+};
 use crate::app::core::route_store::{RouteCommand, RouteStore};
 use crate::app::services::dataset_tab_session;
 use crate::app::services::dataset_tab_session::DatasetRuntimeCommand;
@@ -57,10 +62,8 @@ use crate::app::services::{
     segmentation_store::{SegmentationCommand, SegmentationDomainStore},
 };
 use crate::app::{
-    css_display_size, drag_orientation, fit_size_to_aspect, nearest_interaction_scale_bucket,
-    normalized_focus_xyz, physical_size, roll_orientation, rotate_xyz, save_open_datasets,
-    scaled_preview_size, spawn_local, update_workspace_url, INTERACTION_SCALE_RANGE,
-    MIN_VOLUME_ZOOM,
+    css_display_size, drag_orientation, normalized_focus_xyz, physical_size, roll_orientation,
+    save_open_datasets, spawn_local, update_workspace_url,
 };
 use crate::catalog::CatalogStore;
 use crate::dataset_workspace::DatasetCommand;

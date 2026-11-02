@@ -5,13 +5,29 @@ use crate::api::{
     SamMaskStroke, SamMaskTilePlanes, SamPreviewResponse, SamPromptSet, SamPropagationDirection,
     SamPropagationStatus, SamRleMask, SamWorkArea, SegmentationModelRevision,
 };
-use crate::app::default_sam_label_schema;
 use crate::segmentation_state::PromptEdit as SamPromptEdit;
 use crate::segmentation_state::{
     record_propagation_mask, upsert_work_area, CorrectionHistory, PromptCommand, PromptHistory,
 };
 use leptos::prelude::*;
 use std::collections::HashMap;
+
+fn default_sam_label_schema() -> AnnotationClassSchema {
+    AnnotationClassSchema {
+        schema_id: "rozt-annotation-types".into(),
+        revision_id: "initial".into(),
+        name: "Annotation types".into(),
+        classes: vec![crate::api::AnnotationClassDefinition {
+            class_id: 1,
+            name: "Object".into(),
+            color_rgba: [55, 196, 255, 255],
+            parent_class_id: None,
+            description: None,
+            ontology_term: None,
+            disabled: false,
+        }],
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct SamAreaContextMenu {

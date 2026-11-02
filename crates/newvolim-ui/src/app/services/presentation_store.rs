@@ -4,13 +4,33 @@ use crate::api::{
     Bookmark, BookmarkSummary, MovieProject, MovieProjectSummary, SceneSnapshot, SharedView,
     SharedViewSummary,
 };
-use crate::app::{
-    saved_analysis_split_ratio, saved_grid_split_ratio, Camera, HashMap, PanePreset, Renderer,
-    ViewMode,
-};
+use crate::app::{Camera, HashMap, PanePreset, Renderer, ViewMode};
 use crate::ui_capabilities::{capability, UiCapability};
 use leptos::prelude::*;
 use newvolim_protocol::PersistedUiCapability;
+
+fn saved_analysis_split_ratio() -> f64 {
+    window()
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|storage| storage.get_item("rozt.analysisSplitRatio").ok().flatten())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.5_f64)
+        .clamp(0.2, 0.8)
+}
+
+fn saved_grid_split_ratio() -> [f64; 2] {
+    let storage = window().local_storage().ok().flatten();
+    ["rozt.gridSplitX", "rozt.gridSplitY"].map(|key| {
+        storage
+            .as_ref()
+            .and_then(|storage| storage.get_item(key).ok().flatten())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.5_f64)
+            .clamp(0.2, 0.8)
+    })
+}
 
 pub(in crate::app) fn encode_pane_preset(
     preset: PanePreset,

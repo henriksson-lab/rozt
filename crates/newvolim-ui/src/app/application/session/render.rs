@@ -13,6 +13,10 @@ use crate::api::{
     TileDisplayRecipe,
 };
 use crate::app::core::camera::Camera;
+use crate::app::core::render_policy::{
+    interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE,
+    INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
+};
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
@@ -39,10 +43,6 @@ use crate::app::services::render_store::{
 };
 use crate::app::services::socket::Socket;
 use crate::app::view::browser_geometry::physical_size;
-use crate::app::{
-    interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE,
-    INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
-};
 use crate::dataset_workspace::DatasetCommand;
 use crate::lifecycle::{is_unrenderable_message, RequestToken};
 use crate::measurement_gate::ObjectDisplayMode;

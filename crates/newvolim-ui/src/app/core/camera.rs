@@ -17,6 +17,21 @@ impl Default for Camera {
     }
 }
 
+/// Rotate a physical XYZ vector by the camera's XYZW orientation.
+pub(in crate::app) fn rotate_xyz(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, w] = quaternion;
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let first = cross([x, y, z], vector);
+    let second = cross([x, y, z], first);
+    std::array::from_fn(|axis| vector[axis] + 2.0 * (w * first[axis] + second[axis]))
+}
+
 pub(in crate::app) fn quaternion_product(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
     let [lx, ly, lz, lw] = left;
     let [rx, ry, rz, rw] = right;

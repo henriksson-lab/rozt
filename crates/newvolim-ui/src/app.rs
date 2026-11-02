@@ -137,25 +137,6 @@ use tracking_view::TrackingControls;
 #[cfg(feature = "ui-pane-tracking")]
 use tracking_view::{LineagePanel, TimeSeriesPanel};
 
-const MIN_VOLUME_ZOOM: f32 = 0.25;
-// Continuous pointer movement keeps replacing the preview request. Once input stops, start the
-// sharp server frame promptly; 180 ms made an otherwise-fast Palace frame feel sluggish.
-const INTERACTION_SETTLE_MS: u32 = 110;
-// Keep moving-frame service below one 60 Hz browser interval. A 30 ms target let slow motion
-// increase preview resolution until fast pointer input crossed the renderer's service rate; most
-// replies were then superseded and rotation appeared to hit a sudden frame-rate cliff. Settled
-// frames restore full resolution 110 ms after input stops, so transient resolution is preferable
-// to camera lag.
-/// End-to-end service target for moving-camera frames. About 75 ms keeps interaction in the
-/// requested 10--15 fps band without forcing every dataset to the minimum resolution. The
-/// controller includes server, transport and browser presentation time; settled frames remain
-/// full resolution regardless of this profile.
-const INTERACTION_TARGET_MS: f64 = 75.0;
-const INTERACTION_SCALE_RANGE: (f64, f64) = (0.20, 0.75);
-const INTERACTION_SCALE_BUCKETS: [f64; 6] = [0.20, 0.25, 1.0 / 3.0, 0.50, 2.0 / 3.0, 0.75];
-/// One fifth of the old logarithmic 1.1× wheel step. Five detents now produce approximately the
-/// zoom change one detent produced before, while reciprocal in/out steps still cancel cleanly.
-
 // Start with four centre-first fragments so a cold pane obtains useful pixels promptly, then
 // amortize HTTP/session/packing overhead over a larger bulk request. A fixed tiny batch made a
 // 50-chunk side plane pay the route overhead 13 times; a fixed large batch delayed first paint.
@@ -165,30 +146,9 @@ pub(in crate::app) use crate::workspace_presentation::{
     PaneContent, PaneId, PaneLayout, PaneSplitId, Renderer, SplitAxis, ViewMode,
 };
 
-impl AnnotationTool {
-    fn label(self) -> &'static str {
-        crate::ui_capabilities::capability(crate::ui_capabilities::UiCapability::Tool(self)).label
-    }
-}
-
 mod tool_icon;
 
 pub use core::Camera;
-
-/// Rotate a physical XYZ vector by the camera's XYZW orientation.
-fn rotate_xyz(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
-    let [x, y, z, w] = quaternion;
-    let cross = |a: [f32; 3], b: [f32; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let first = cross([x, y, z], vector);
-    let second = cross([x, y, z], first);
-    std::array::from_fn(|axis| vector[axis] + 2.0 * (w * first[axis] + second[axis]))
-}
 
 pub(in crate::app) use crate::measurement_gate::{
     GateEditorState, GatePlotSpec, MeasurementLut, ObjectDisplayMode,
@@ -220,47 +180,7 @@ pub type Plane = OrthogonalPlane;
 /// Two-dimensional label sources have no Z samples and therefore expose only their XY plane.
 use core::plane_support::label_supports_plane;
 
-fn saved_analysis_split_ratio() -> f64 {
-    window()
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|storage| storage.get_item("rozt.analysisSplitRatio").ok().flatten())
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0.5_f64)
-        .clamp(0.2, 0.8)
-}
-
-fn saved_grid_split_ratio() -> [f64; 2] {
-    let storage = window().local_storage().ok().flatten();
-    ["rozt.gridSplitX", "rozt.gridSplitY"].map(|key| {
-        storage
-            .as_ref()
-            .and_then(|storage| storage.get_item(key).ok().flatten())
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0.5_f64)
-            .clamp(0.2, 0.8)
-    })
-}
-
 use core::job_support::BUILD_PYRAMID_DEFINITION;
-
-fn default_sam_label_schema() -> AnnotationClassSchema {
-    AnnotationClassSchema {
-        schema_id: "rozt-annotation-types".into(),
-        revision_id: "initial".into(),
-        name: "Annotation types".into(),
-        classes: vec![AnnotationClassDefinition {
-            class_id: 1,
-            name: "Object".into(),
-            color_rgba: [55, 196, 255, 255],
-            parent_class_id: None,
-            description: None,
-            ontology_term: None,
-            disabled: false,
-        }],
-    }
-}
 
 use dataset_tab_session::DatasetRuntimeCommand;
 pub(in crate::app) use session::Session;
@@ -274,47 +194,6 @@ use crate::workspace_route::open_jobs_launch_url;
 
 /// A pane's size in physical pixels: the renderer's targets are sized in device pixels.
 use view::browser_geometry::{css_display_size, physical_size};
-
-fn scaled_preview_size(size: (u32, u32), scale: f64) -> (u32, u32) {
-    let scale = scale.clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
-    (
-        (f64::from(size.0) * scale).ceil().max(1.0) as u32,
-        (f64::from(size.1) * scale).ceil().max(1.0) as u32,
-    )
-}
-
-fn nearest_interaction_scale_bucket(scale: f64) -> f64 {
-    INTERACTION_SCALE_BUCKETS
-        .into_iter()
-        .min_by(|left, right| (scale - left).abs().total_cmp(&(scale - right).abs()))
-        .unwrap_or(INTERACTION_SCALE_BUCKETS[0])
-}
-
-fn interaction_settle_delay_ms(last_settled_ms: Option<f64>) -> u32 {
-    // About one third of the last convergence prevents a costly final request during a natural
-    // hand pause without making the sharp frame feel detached from interaction.
-    last_settled_ms
-        .filter(|milliseconds| milliseconds.is_finite() && *milliseconds >= 0.0)
-        .map(|milliseconds| (110.0 + milliseconds * 0.35).clamp(110.0, 450.0) as u32)
-        .unwrap_or(INTERACTION_SETTLE_MS)
-}
-
-fn fit_size_to_aspect(size: (u32, u32), aspect_width: u32, aspect_height: u32) -> (u32, u32) {
-    let (width, height) = size;
-    let aspect_width = u64::from(aspect_width.max(1));
-    let aspect_height = u64::from(aspect_height.max(1));
-    if u64::from(width) * aspect_height > u64::from(height) * aspect_width {
-        (
-            (u64::from(height) * aspect_width / aspect_height).max(1) as u32,
-            height,
-        )
-    } else {
-        (
-            width,
-            (u64::from(width) * aspect_height / aspect_width).max(1) as u32,
-        )
-    }
-}
 
 use view::input_policy::keyboard_event_edits_field;
 
