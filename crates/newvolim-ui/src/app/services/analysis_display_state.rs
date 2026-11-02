@@ -12,7 +12,9 @@ fn channel_key(channel: &ChannelSummary) -> Option<String> {
         .map(str::to_lowercase)
 }
 
-pub(super) fn default_windows(layers: &[LayerChannelSummary]) -> HashMap<(u64, usize), [f64; 2]> {
+pub(in crate::app) fn default_windows(
+    layers: &[LayerChannelSummary],
+) -> HashMap<(u64, usize), [f64; 2]> {
     layers
         .iter()
         .flat_map(|layer| {

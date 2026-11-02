@@ -3,6 +3,7 @@
 //! Components import these owners explicitly through `crate::app`; this module exports no
 //! compatibility prelude.
 
+pub(in crate::app) mod analysis_display_state;
 pub(in crate::app) mod analysis_store;
 pub(in crate::app) mod annotation_store;
 pub(in crate::app) mod browser_clipboard;

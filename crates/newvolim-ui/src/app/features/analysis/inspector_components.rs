@@ -1,18 +1,18 @@
 use crate::api::{
     collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
-    CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
-    EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
+    CollectionColumnScope, CollectionColumnType, EmbeddingPoint, EmbeddingSample,
+    LayerChannelSummary,
 };
 use crate::api::{render, OrthogonalPlane as Plane};
+use crate::app::application::session::analysis_inspector_controller::{
+    AnalysisInspectorCommand, AnalysisInspectorController,
+};
 use crate::app::application::session::Session;
 use crate::app::core::job_support::format_job_timestamp;
-use crate::app::core::request_authority::RequestAuthority;
 use crate::app::features::analysis::model::{
-    AnalysisHistogramMode, AnalysisLabelPreference, Embedding3dTransform, EmbeddingCanvasTransform,
-    EmbeddingProjector, ImageViewState, PlanePaneController,
+    AnalysisHistogramMode, Embedding3dTransform, EmbeddingCanvasTransform, EmbeddingProjector,
+    ImageViewState, PlanePaneController,
 };
-use crate::app::services::analysis_store::AnalysisImageRequestKey;
-use crate::app::services::http_client::get_route_abortable;
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::raw_plane_pipeline::{RawLabelLayer, RawPlaneState};
@@ -21,89 +21,8 @@ use crate::app::view::metadata_components::metadata_property_text;
 use crate::app::view::raw_plane_components::RawPlaneSurface;
 use crate::app::view::workspace_components::format_gate_axis_value;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
-
-fn analysis_image_request_key(
-    origin: String,
-    connection_generation: u64,
-    object: &ObjectRef,
-    catalog: &crate::catalog::CatalogStore,
-) -> Result<AnalysisImageRequestKey, String> {
-    let record = if let Some(authority) = &object.authority {
-        catalog.records.iter().find(|record| {
-            record.id == authority.dataset_id
-                && record.source_id == authority.source_id
-                && record.publication_version == authority.publication
-                && record.source_revision() == authority.source_revision
-        })
-    } else {
-        // Explicit decode adapter for collections created before source-qualified authority.
-        // A moved or duplicated locator is unsafe: never choose the first catalog match.
-        let mut candidates = catalog.records.iter().filter(|record| {
-            record.id.as_str() == object.dataset_id.0
-                || record
-                    .legacy_names
-                    .iter()
-                    .any(|name| name == &object.dataset_id.0)
-        });
-        let candidate = candidates.next();
-        if candidates.next().is_some() {
-            return Err(format!(
-                "Legacy collection dataset {:?} is ambiguous; rebuild the collection to pin its source",
-                object.dataset_id.0
-            ));
-        }
-        candidate
-    }
-    .ok_or_else(|| {
-        if object.authority.is_some() {
-            "The collection's pinned image publication is no longer available".to_owned()
-        } else {
-            format!(
-                "Legacy collection dataset {:?} does not resolve uniquely in this catalog",
-                object.dataset_id.0
-            )
-        }
-    })?;
-    let source_revision = object
-        .authority
-        .as_ref()
-        .map(|authority| authority.source_revision.clone())
-        .unwrap_or_else(|| record.source_revision());
-    Ok(AnalysisImageRequestKey {
-        origin,
-        connection_generation,
-        source_id: record.source_id.clone(),
-        dataset_id: record.id.as_str().to_owned(),
-        publication: record.publication_version.get(),
-        source_revision,
-    })
-}
-
-fn set_analysis_descriptor_display(
-    image: &DatasetImageDescriptor,
-    automatic: bool,
-    layers: RwSignal<Vec<LayerChannelSummary>>,
-    windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
-    display_epoch: RwSignal<u64>,
-) {
-    let defaults = image.layers.clone();
-    let (next_layers, next_windows) = if automatic || layers.get_untracked().is_empty() {
-        let windows = super::display_state::default_windows(&defaults);
-        (defaults, windows)
-    } else {
-        super::display_state::preserve_analysis_display(
-            &layers.get_untracked(),
-            &windows.get_untracked(),
-            defaults,
-        )
-    };
-    layers.set(next_layers);
-    windows.set(next_windows);
-    display_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
-}
 
 #[component]
 fn AnalysisChannelRow(
@@ -289,8 +208,7 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
     let descriptor = StoredValue::new(descriptor);
     let node_ref = NodeRef::<leptos::html::Div>::new();
     let layout_tick = RwSignal::new(0_u32);
-    spawn_local(async move {
-        gloo_timers::future::TimeoutFuture::new(0).await;
+    request_animation_frame(move || {
         layout_tick.update(|tick| *tick = tick.wrapping_add(1));
     });
     let viewport = move || -> Option<PlaneViewport> {
@@ -386,213 +304,28 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
 
 pub(super) fn source_object_pane() -> impl IntoView {
     let session = expect_context::<Session>();
-    let descriptor = RwSignal::new(None::<DatasetImageDescriptor>);
-    let layers = RwSignal::new(Vec::<LayerChannelSummary>::new());
-    let windows = RwSignal::new(HashMap::<(u64, usize), [f64; 2]>::new());
-    let label_summaries = RwSignal::new(Vec::<LabelSummary>::new());
-    let label_preferences = RwSignal::new(HashMap::<String, AnalysisLabelPreference>::new());
-    let labels_loading = RwSignal::new(false);
-    let labels_error = RwSignal::new(None::<String>);
-    let automatic_display = RwSignal::new(true);
-    let display_epoch = RwSignal::new(0_u64);
-    let focus = RwSignal::new([0.0; 3]);
-    let zoom = RwSignal::new(1.0_f64);
-    let cut = RwSignal::new(0_u32);
-    let timepoint = RwSignal::new(0_u32);
+    let inspector = AnalysisInspectorController::new(session);
+    let descriptor = inspector.descriptor();
+    let layers = inspector.layers();
+    let windows = inspector.windows();
+    let label_summaries = inspector.label_summaries();
+    let label_preferences = inspector.label_preferences();
+    let labels_loading = inspector.labels_loading();
+    let labels_error = inspector.labels_error();
+    let automatic_display = inspector.automatic_display();
+    let display_epoch = inspector.display_epoch();
+    let focus = inspector.focus();
+    let zoom = inspector.zoom();
+    let cut = inspector.cut();
+    let timepoint = inspector.timepoint();
+    let descriptor_error = inspector.descriptor_error();
     let pane_id = session.allocate_pane_id();
-    let requested_dataset = StoredValue::new(None::<AnalysisImageRequestKey>);
-    let feature_request = RequestAuthority::<AnalysisImageRequestKey>::new();
-    let descriptor_request = RequestAuthority::<AnalysisImageRequestKey>::new();
-    on_cleanup({
-        let feature_request = feature_request.clone();
-        let descriptor_request = descriptor_request.clone();
-        move || {
-            feature_request.retire();
-            descriptor_request.retire();
-        }
-    });
-    let descriptor_error = RwSignal::new(None::<String>);
-    let descriptor_retry = RwSignal::new(0_u32);
-    let fitted_object = StoredValue::new(None::<ObjectRef>);
-
-    let fit_selected = move || {
-        let (Some(point), Some(image)) = (
-            session.analysis.selected_object.get_untracked(),
-            descriptor.get_untracked(),
-        ) else {
-            return;
-        };
-        let locator = point.locator;
-        focus.set(locator.centroid_xyz);
-        cut.set(
-            locator.centroid_xyz[2]
-                .round()
-                .clamp(0.0, f64::from(image.voxel_shape_xyz[2].saturating_sub(1)))
-                as u32,
-        );
-        timepoint.set(
-            point
-                .object
-                .timepoint
-                .unwrap_or(0)
-                .min(image.timepoint_count.saturating_sub(1)),
-        );
-        let object_width = (locator.bounds_max_xyz[0] - locator.bounds_min_xyz[0]).max(1.0) * 1.5;
-        let object_height = (locator.bounds_max_xyz[1] - locator.bounds_min_xyz[1]).max(1.0) * 1.5;
-        zoom.set(
-            (f64::from(image.voxel_shape_xyz[0]) / object_width)
-                .min(f64::from(image.voxel_shape_xyz[1]) / object_height)
-                .max(0.05),
-        );
-        fitted_object.set_value(Some(point.object));
-    };
-
+    on_cleanup(move || inspector.dispatch(AnalysisInspectorCommand::Retire));
     Effect::new(move |_| {
-        let _ = descriptor_retry.get();
-        let Some(point) = session.analysis.selected_object.get() else {
-            descriptor.set(None);
-            descriptor_error.set(None);
-            label_summaries.set(Vec::new());
-            labels_loading.set(false);
-            labels_error.set(None);
-            requested_dataset.set_value(None);
-            return;
-        };
-        let origin = session.origin.get();
-        let request_key = match analysis_image_request_key(
-            origin,
-            session.request_authority().connection_generation(),
-            &point.object,
-            &session.catalog.get(),
-        ) {
-            Ok(key) => key,
-            Err(message) => {
-                feature_request.retire();
-                descriptor_request.retire();
-                requested_dataset.set_value(None);
-                descriptor.set(None);
-                labels_loading.set(false);
-                descriptor_error.set(Some(message));
-                return;
-            }
-        };
-        let dataset_route = request_key.route_token();
-        if requested_dataset.get_value().as_ref() != Some(&request_key) {
-            feature_request.retire();
-            descriptor_request.retire();
-            requested_dataset.set_value(Some(request_key.clone()));
-            descriptor.set(None);
-            descriptor_error.set(None);
-            label_summaries.set(Vec::new());
-            labels_loading.set(true);
-            labels_error.set(None);
-            let feature_target = crate::api::core::route_target::<
-                newvolim_api_contracts::endpoints::DatasetFeatures,
-            >(
-                &request_key.origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset_route.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
-            let Ok(feature_ticket) = feature_request.issue(request_key.clone()) else {
-                return;
-            };
-            let feature_authority = feature_request.clone();
-            spawn_local(async move {
-                match match feature_target {
-                    Ok(target) => get_route_abortable(&target, feature_ticket.signal()).await,
-                    Err(error) => Err(error.into()),
-                } {
-                    Ok(manifest) if feature_authority.finish(&feature_ticket) => {
-                        // Preferences deliberately live outside this dataset's summaries. A
-                        // same-named label therefore inherits its previous display choices.
-                        label_preferences.update(|preferences| {
-                            for summary in &manifest.labels {
-                                preferences.entry(summary.name.clone()).or_default();
-                            }
-                        });
-                        label_summaries.set(manifest.labels);
-                        labels_loading.set(false);
-                    }
-                    Ok(_) => {}
-                    Err(message) if feature_authority.finish(&feature_ticket) => {
-                        labels_loading.set(false);
-                        labels_error.set(Some(message.to_string()));
-                    }
-                    Err(_) => {}
-                }
-            });
-            let analysis_origin = request_key.origin.clone();
-            let descriptor_key = request_key.clone();
-            let cached = session.analysis.cached_image_descriptor(&descriptor_key);
-            if let Some(cached) = cached {
-                set_analysis_descriptor_display(
-                    &cached,
-                    automatic_display.get_untracked(),
-                    layers,
-                    windows,
-                    display_epoch,
-                );
-                descriptor.set(Some(cached));
-            } else {
-                let target = crate::api::core::route_target::<
-                    newvolim_api_contracts::endpoints::DatasetImageDescriptor,
-                >(
-                    &analysis_origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset_route.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                );
-                let Ok(descriptor_ticket) = descriptor_request.issue(request_key) else {
-                    return;
-                };
-                let descriptor_authority = descriptor_request.clone();
-                spawn_local(async move {
-                    match match target {
-                        Ok(target) => {
-                            get_route_abortable(&target, descriptor_ticket.signal()).await
-                        }
-                        Err(error) => Err(error.into()),
-                    } {
-                        Ok(image) if descriptor_authority.finish(&descriptor_ticket) => {
-                            let matches = descriptor_key
-                                .dataset_authority()
-                                .is_ok_and(|authority| authority.matches_descriptor(&image));
-                            if !matches {
-                                session
-                                    .fail("Image descriptor authority did not match its request");
-                                return;
-                            }
-                            session.analysis.apply(
-                                crate::app::services::analysis_store::AnalysisCommand::ImageDescriptorCached {
-                                    key: descriptor_key,
-                                    descriptor: image.clone(),
-                                },
-                            );
-                            set_analysis_descriptor_display(
-                                &image,
-                                automatic_display.get_untracked(),
-                                layers,
-                                windows,
-                                display_epoch,
-                            );
-                            descriptor.set(Some(image));
-                        }
-                        Ok(_) => {}
-                        Err(message) if descriptor_authority.finish(&descriptor_ticket) => {
-                            descriptor_error.set(Some(message.to_string()));
-                            session.fail(message.to_string());
-                        }
-                        Err(_) => {}
-                    }
-                });
-            }
-        }
-        if descriptor.get().is_some() && fitted_object.get_value().as_ref() != Some(&point.object) {
-            fit_selected();
-        }
+        let _ = session.analysis.selected_object.get();
+        let _ = session.origin.get();
+        let _ = session.catalog.get();
+        inspector.dispatch(AnalysisInspectorCommand::Synchronize);
     });
 
     view! {
@@ -609,14 +342,14 @@ pub(super) fn source_object_pane() -> impl IntoView {
                     .map(|authority| crate::catalog::CatalogDatasetKey {
                         source_id: authority.source_id.clone(),
                         dataset_id: authority.dataset_id.clone(),
-                    }).or_else(|| requested_dataset.get_value().and_then(|key| Some(crate::catalog::CatalogDatasetKey {
+                    }).or_else(|| inspector.requested_key().and_then(|key| Some(crate::catalog::CatalogDatasetKey {
                         source_id: key.source_id,
                         dataset_id: newvolim_protocol::CanonicalDatasetId::new(key.dataset_id).ok()?,
                     })));
                 let open_dataset_disabled = open_dataset.clone();
                 let open_dataset_click = open_dataset;
-                let open_authority = requested_dataset
-                    .get_value()
+                let open_authority = inspector
+                    .requested_key()
                     .and_then(|key| key.dataset_authority().ok());
                 let open_authority_disabled = open_authority.clone();
                 let gallery_collection_id = StoredValue::new(collection_id);
@@ -645,20 +378,13 @@ pub(super) fn source_object_pane() -> impl IntoView {
                         }>"Open dataset"</button>
                     </div>
                     <div class="source-image-toolbar">
-                        <button class="plain-button" on:click=move |_| fit_selected()>"Fit object"</button>
+                        <button class="plain-button" on:click=move |_| inspector.dispatch(AnalysisInspectorCommand::FitSelected)>"Fit object"</button>
                         <button class="plain-button" class:active=move || automatic_display.get()
                             aria-pressed=move || automatic_display.get().to_string()
                             title="Use each source image's own channel colors and contrast"
                             on:click=move |_| {
                                 let enabled = !automatic_display.get_untracked();
-                                automatic_display.set(enabled);
-                                if enabled {
-                                    if let Some(image) = descriptor.get_untracked() {
-                                        set_analysis_descriptor_display(
-                                            &image, true, layers, windows, display_epoch,
-                                        );
-                                    }
-                                }
+                                inspector.dispatch(AnalysisInspectorCommand::AutomaticDisplay(enabled));
                             }>"Auto color"</button>
                         <Show when=move || descriptor.get().is_some_and(|image| image.voxel_shape_xyz[2] > 1)>
                             <button class="plain-button" on:click=move |_| cut.update(|value| *value = value.saturating_sub(1))>"− Z"</button>
@@ -691,9 +417,7 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                     <div class="source-image-error" role="alert">
                                         <span>{message}</span>
                                         <button class="plain-button" on:click=move |_| {
-                                            requested_dataset.set_value(None);
-                                            descriptor_error.set(None);
-                                            descriptor_retry.update(|value| *value = value.wrapping_add(1));
+                                            inspector.dispatch(AnalysisInspectorCommand::Retry);
                                         }>"Retry"</button>
                                     </div>
                                 }.into_any()
@@ -708,8 +432,8 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                 Plane::Xy,
                                 ImageViewState::new(
                                     descriptor,
-                                    requested_dataset
-                                        .get_value()
+                                    inspector
+                                        .requested_key()
                                         .map(|key| key.route_token())
                                         .unwrap_or_default(),
                                     layers,

@@ -15,7 +15,7 @@ pub use view::app_component::App;
 #[cfg(test)]
 mod composition_regression_tests {
     use super::core::render_policy::should_present_server_volume_frame;
-    use super::features::analysis::display_state::preserve_analysis_display;
+    use super::services::analysis_display_state::preserve_analysis_display;
     use super::view::raw_plane_components::implicitly_inspects_lineage;
     use crate::api::{LayerChannelSummary, OrthogonalPlane};
     use crate::plane_loading::SourcePlanKey;
