@@ -2,7 +2,7 @@
 
 use super::annotation_controller::AnnotationController;
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::AnnotationContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::services::annotation_store::{
     AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
@@ -27,7 +27,7 @@ use std::collections::HashMap;
 #[derive(Clone, Copy)]
 pub(in crate::app) struct AnnotationMutationController {
     dataset: ReadSignal<Option<String>>,
-    resources: SessionResources,
+    contexts: AnnotationContextAuthority,
     requests: WorkspaceRequestController,
     annotations: AnnotationController,
     shell: SessionShellController,
@@ -36,14 +36,14 @@ pub(in crate::app) struct AnnotationMutationController {
 impl AnnotationMutationController {
     pub(in crate::app) fn new(
         dataset: ReadSignal<Option<String>>,
-        resources: SessionResources,
+        contexts: AnnotationContextAuthority,
         requests: WorkspaceRequestController,
         annotations: AnnotationController,
         shell: SessionShellController,
     ) -> Self {
         Self {
             dataset,
-            resources,
+            contexts,
             requests,
             annotations,
             shell,
@@ -51,8 +51,9 @@ impl AnnotationMutationController {
     }
 
     fn dataset_id(self) -> Option<String> {
-        let instance = self.resources.annotations().instance.get_untracked();
-        self.resources
+        let context = self.contexts.capture();
+        let instance = context.annotations().instance.get_untracked();
+        context
             .workspace()
             .layers
             .get_untracked()
@@ -87,8 +88,8 @@ impl AnnotationMutationController {
     }
 
     fn reserved_overlay_colors(self) -> Vec<[u8; 3]> {
-        let mut colors = self
-            .resources
+        let context = self.contexts.capture();
+        let mut colors = context
             .workspace()
             .layers
             .get_untracked()
@@ -97,7 +98,7 @@ impl AnnotationMutationController {
             .map(|channel| channel.color_srgb)
             .collect::<Vec<_>>();
         colors.extend(
-            self.resources
+            context
                 .measurements()
                 .object_layers()
                 .get_untracked()
@@ -105,7 +106,7 @@ impl AnnotationMutationController {
                 .map(|layer| layer.color),
         );
         colors.extend(
-            self.resources
+            context
                 .annotations()
                 .styles()
                 .values()
@@ -148,7 +149,7 @@ impl AnnotationMutationController {
         let Some(context) = self.requests.context() else {
             return;
         };
-        let segmentation = self.resources.segmentation();
+        let segmentation = self.contexts.capture().segmentation();
         spawn_local(async move {
             let result = async {
                 let target = crate::transport::core::route_target::<
@@ -193,13 +194,15 @@ impl AnnotationMutationController {
         if annotations_enabled {
             self.refresh_peers();
         }
-        let annotations = self.resources.annotations();
+        let context_stores = self.contexts.capture();
+        let annotations = context_stores.annotations();
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let Some(resource_token) = self.resources.begin_request("annotations") else {
+        let Some(resource_token) = context_stores.begin_request("annotations") else {
             return;
         };
+        let voxel_shape = context_stores.workspace().voxel_shape;
         annotations.change_loading_state(true);
         annotations.change_loading_progress(None);
         update_busy.run(());
@@ -307,10 +310,7 @@ impl AnnotationMutationController {
                     annotations.load_layers(layers);
                     annotations.change_loading_progress(Some(annotation_count));
                     if has_annotations
-                        && self
-                            .resources
-                            .workspace()
-                            .voxel_shape
+                        && voxel_shape
                             .get_untracked()
                             .is_some_and(|shape| shape[2] > 1)
                     {
@@ -347,7 +347,7 @@ impl AnnotationMutationController {
             }
         });
 
-        let annotations = self.resources.annotations();
+        let annotations = context_stores.annotations();
         if let Some(context) = self.requests.context() {
             spawn_local(async move {
                 let empty = newvolim_protocol::NoParameters {};
@@ -376,10 +376,11 @@ impl AnnotationMutationController {
         let Some(context) = self.requests.context() else {
             return;
         };
-        let Some(resource_token) = self.resources.begin_request("peer-annotations") else {
+        let context_stores = self.contexts.capture();
+        let Some(resource_token) = context_stores.begin_request("peer-annotations") else {
             return;
         };
-        let annotations = self.resources.annotations();
+        let annotations = context_stores.annotations();
         let shell = self.shell;
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -409,12 +410,12 @@ impl AnnotationMutationController {
     }
 
     pub(in crate::app) fn create_layer(self, name: String, kind: AnnotationLayerKind) {
+        let stores = self.contexts.capture();
         let Some(dataset) = self.dataset_id() else {
             return;
         };
         let coordinate_system = (kind == AnnotationLayerKind::Landmark).then(|| {
-            let dimensions = if self
-                .resources
+            let dimensions = if stores
                 .workspace()
                 .voxel_shape
                 .get_untracked()
@@ -429,9 +430,8 @@ impl AnnotationMutationController {
             } else {
                 vec![Axis3::X, Axis3::Y]
             };
-            let instance = self.resources.annotations().instance.get_untracked();
-            let source_revision = self
-                .resources
+            let instance = stores.annotations().instance.get_untracked();
+            let source_revision = stores
                 .workspace()
                 .layers
                 .get_untracked()
@@ -451,7 +451,7 @@ impl AnnotationMutationController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
+        let annotations = self.contexts.capture().annotations();
         spawn_local(async move {
             let body = AnnotationLayerCreateRequest {
                 name,
@@ -517,8 +517,9 @@ impl AnnotationMutationController {
     }
 
     pub(in crate::app) fn selected_layer_requires_removal_confirmation(self) -> bool {
-        let selected = self.resources.annotations().layer.get_untracked();
-        self.resources
+        let selected = self.contexts.capture().annotations().layer.get_untracked();
+        self.contexts
+            .capture()
             .annotations()
             .layers
             .get_untracked()
@@ -529,14 +530,14 @@ impl AnnotationMutationController {
     pub(in crate::app) fn remove_layer(self, render: Callback<()>) {
         let (Some(dataset), Some(id)) = (
             self.dataset_id(),
-            self.resources.annotations().layer.get_untracked(),
+            self.contexts.capture().annotations().layer.get_untracked(),
         ) else {
             return;
         };
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
+        let annotations = self.contexts.capture().annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = crate::transport::core::route_target::<
@@ -591,7 +592,8 @@ impl AnnotationMutationController {
         let Some(dataset) = self.dataset_id() else {
             return;
         };
-        let annotations = self.resources.annotations();
+        let context_stores = self.contexts.capture();
+        let annotations = context_stores.annotations();
         let Some(identity) = self.requests.identity() else {
             return;
         };
@@ -646,7 +648,7 @@ impl AnnotationMutationController {
             return;
         };
         self.annotations.remember();
-        let Some(write_lock) = self.resources.annotation_write_lock(layer_id) else {
+        let Some(write_lock) = context_stores.annotation_write_lock(layer_id) else {
             return;
         };
         spawn_local(async move {
@@ -706,15 +708,16 @@ impl AnnotationMutationController {
     pub(in crate::app) fn update(self, annotation: Annotation, render: Callback<()>) {
         let (Some(dataset), Some(layer)) = (
             self.dataset_id(),
-            self.resources.annotations().layer.get_untracked(),
+            self.contexts.capture().annotations().layer.get_untracked(),
         ) else {
             return;
         };
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
-        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
+        let context_stores = self.contexts.capture();
+        let annotations = context_stores.annotations();
+        let Some(write_lock) = context_stores.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {
@@ -759,7 +762,7 @@ impl AnnotationMutationController {
     pub(in crate::app) fn delete(self, id: u64, render: Callback<()>) {
         let (Some(dataset), Some(layer)) = (
             self.dataset_id(),
-            self.resources.annotations().layer.get_untracked(),
+            self.contexts.capture().annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -767,8 +770,9 @@ impl AnnotationMutationController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
-        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
+        let context_stores = self.contexts.capture();
+        let annotations = context_stores.annotations();
+        let Some(write_lock) = context_stores.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {
@@ -812,7 +816,8 @@ impl AnnotationMutationController {
     }
 
     pub(in crate::app) fn undo(self, render: Callback<()>) {
-        let Some((layer, rows)) = self.resources.annotations().undo().last().cloned() else {
+        let Some((layer, rows)) = self.contexts.capture().annotations().undo().last().cloned()
+        else {
             return;
         };
         let Some(dataset) = self.dataset_id() else {
@@ -821,8 +826,9 @@ impl AnnotationMutationController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
-        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
+        let context_stores = self.contexts.capture();
+        let annotations = context_stores.annotations();
+        let Some(write_lock) = context_stores.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {
@@ -869,7 +875,7 @@ impl AnnotationMutationController {
     pub(in crate::app) fn save_roi(self, render: Callback<()>, update_busy: Callback<()>) {
         let (Some(dataset), Some(layer)) = (
             self.dataset_id(),
-            self.resources.annotations().layer.get_untracked(),
+            self.contexts.capture().annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -913,7 +919,7 @@ impl AnnotationMutationController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
+        let annotations = self.contexts.capture().annotations();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let route = crate::transport::core::route_target::<
@@ -953,7 +959,7 @@ impl AnnotationMutationController {
     pub(in crate::app) fn import_geojson(self, text: String, render: Callback<()>) {
         let (Some(dataset), Some(layer)) = (
             self.dataset_id(),
-            self.resources.annotations().layer.get_untracked(),
+            self.contexts.capture().annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -961,8 +967,9 @@ impl AnnotationMutationController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
-        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
+        let context_stores = self.contexts.capture();
+        let annotations = context_stores.annotations();
+        let Some(write_lock) = context_stores.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {
@@ -1012,7 +1019,7 @@ impl AnnotationMutationController {
     ) {
         let (Some(dataset), Some(layer)) = (
             self.dataset_id(),
-            self.resources.annotations().layer.get_untracked(),
+            self.contexts.capture().annotations().layer.get_untracked(),
         ) else {
             return;
         };
@@ -1072,12 +1079,13 @@ impl AnnotationMutationController {
     pub(in crate::app) fn save(self) {
         let (Some(dataset), Some(layer)) = (
             self.dataset_id(),
-            self.resources.annotations().layer.get_untracked(),
+            self.contexts.capture().annotations().layer.get_untracked(),
         ) else {
             return;
         };
         let Some(target) = self
-            .resources
+            .contexts
+            .capture()
             .annotations()
             .layers
             .get_untracked()
@@ -1090,8 +1098,9 @@ impl AnnotationMutationController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
-        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
+        let context_stores = self.contexts.capture();
+        let annotations = context_stores.annotations();
+        let Some(write_lock) = context_stores.annotation_write_lock(layer) else {
             return;
         };
         spawn_local(async move {

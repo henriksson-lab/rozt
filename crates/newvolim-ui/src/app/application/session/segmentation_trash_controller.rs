@@ -1,7 +1,7 @@
 //! Dataset-scoped segmentation trash transport and admission.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::services::feature_store::FeatureDomainCommand;
 use crate::app::services::http_client::{delete_route, get_route, post_route};
@@ -16,26 +16,27 @@ pub(in crate::app) enum SegmentationTrashEffect {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SegmentationTrashController {
-    resources: SessionResources,
+    contexts: LabelContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
 }
 
 impl SegmentationTrashController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: LabelContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
         }
     }
 
     pub(in crate::app) fn contents_description(self, name: &str) -> String {
-        self.resources
+        self.contexts
+            .capture()
             .features()
             .segmentations()
             .get_untracked()
@@ -56,6 +57,7 @@ impl SegmentationTrashController {
     }
 
     pub(in crate::app) fn trash(self, name: String, effects: Callback<SegmentationTrashEffect>) {
+        let context = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
@@ -79,8 +81,7 @@ impl SegmentationTrashController {
             }
             match result {
                 Ok(_) => {
-                    if self
-                        .resources
+                    if context
                         .measurements()
                         .gate_editor()
                         .get_untracked()
@@ -97,6 +98,7 @@ impl SegmentationTrashController {
     }
 
     pub(in crate::app) fn refresh(self) {
+        let context = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
@@ -109,7 +111,7 @@ impl SegmentationTrashController {
             },
             &newvolim_protocol::NoParameters {},
         );
-        let features = self.resources.features();
+        let features = context.features();
         spawn_local(async move {
             let result = match target {
                 Ok(target) => get_route(&target).await,

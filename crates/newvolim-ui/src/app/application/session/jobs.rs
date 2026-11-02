@@ -16,7 +16,7 @@ impl Session {
             self.identity.dataset(),
             self.identity.auth_session(),
             self.request_authority(),
-            self.resources,
+            self.resources.job_contexts(),
             self.job_store,
             self.shell,
             Callback::new(move |effect| self.apply_job_effect(effect)),

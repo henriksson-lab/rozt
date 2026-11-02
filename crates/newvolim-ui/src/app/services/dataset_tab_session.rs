@@ -141,6 +141,43 @@ pub(in crate::app) struct DatasetTabDomains {
     pub(in crate::app) runtime: DatasetRuntimeStore,
 }
 
+/// One immutable view of the scientific owners belonging to exactly one tab activation.
+///
+/// Controllers capture this value before starting work. Switching the active tab can therefore
+/// never redirect an in-flight operation to a different tab's stores.
+#[derive(Clone)]
+pub(in crate::app) struct DatasetTabBinding {
+    owner: Rc<DatasetTabOwner>,
+    active: bool,
+}
+
+impl DatasetTabBinding {
+    pub(in crate::app) fn domains(&self) -> DatasetTabDomains {
+        DatasetTabDomains {
+            workspace: self.owner.workspace,
+            annotations: self.owner.annotations,
+            segmentation: self.owner.segmentation,
+            measurements: self.owner.measurements,
+            features: self.owner.features,
+            placement: self.owner.placement,
+            presentation: self.owner.presentation,
+            render: self.owner.render,
+            runtime: self.owner.runtime,
+        }
+    }
+
+    pub(in crate::app) fn begin_request(&self, kind: &'static str) -> Option<RequestToken> {
+        self.active.then(|| self.owner.begin_resource_request(kind))
+    }
+
+    pub(in crate::app) fn annotation_write_lock(
+        &self,
+        layer: u64,
+    ) -> Option<Rc<futures::lock::Mutex<()>>> {
+        self.active.then(|| self.owner.annotation_write_lock(layer))
+    }
+}
+
 /// Catalogue reconciliation projection. Domain handles are copied explicitly; the registry and
 /// owner lifetime remain private to the tab service.
 #[derive(Clone)]
@@ -203,20 +240,24 @@ impl DatasetTabRegistry {
         }
     }
 
-    pub(in crate::app) fn annotation_write_lock(
-        &self,
-        layer: u64,
-    ) -> Option<Rc<futures::lock::Mutex<()>>> {
-        self.active()
-            .map(|owner| owner.annotation_write_lock(layer))
+    pub(in crate::app) fn current_binding(&self) -> DatasetTabBinding {
+        match self.active() {
+            Some(owner) => DatasetTabBinding {
+                owner,
+                active: true,
+            },
+            None => DatasetTabBinding {
+                owner: self.staging.clone(),
+                active: false,
+            },
+        }
     }
 
-    pub(in crate::app) fn begin_resource_request(
-        &self,
-        kind: &'static str,
-    ) -> Option<RequestToken> {
-        self.active()
-            .map(|owner| owner.begin_resource_request(kind))
+    pub(in crate::app) fn active_binding(&self) -> Option<DatasetTabBinding> {
+        self.active().map(|owner| DatasetTabBinding {
+            owner,
+            active: true,
+        })
     }
 
     pub(in crate::app) fn accepts_resource_request(

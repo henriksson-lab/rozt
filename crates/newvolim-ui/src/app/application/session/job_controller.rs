@@ -5,7 +5,7 @@
 //! events. Optional forms and diagnostics live in `components.rs`; revision ordering belongs to
 //! the native `job_projection` reducer.
 use super::requests::SessionRequestAuthority;
-use super::resources::SessionResources;
+use super::resources::JobContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::core::job_support::{
     close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
@@ -50,7 +50,7 @@ pub(in crate::app) struct JobController {
     dataset: ReadSignal<Option<String>>,
     auth_session: ReadSignal<Option<AuthSession>>,
     requests: SessionRequestAuthority,
-    resources: SessionResources,
+    contexts: JobContextAuthority,
     store: JobStore,
     shell: SessionShellController,
     effects: Callback<JobEffect>,
@@ -62,7 +62,7 @@ impl JobController {
         dataset: ReadSignal<Option<String>>,
         auth_session: ReadSignal<Option<AuthSession>>,
         requests: SessionRequestAuthority,
-        resources: SessionResources,
+        contexts: JobContextAuthority,
         store: JobStore,
         shell: SessionShellController,
         effects: Callback<JobEffect>,
@@ -72,7 +72,7 @@ impl JobController {
             dataset,
             auth_session,
             requests,
-            resources,
+            contexts,
             store,
             shell,
             effects,
@@ -100,6 +100,7 @@ impl JobController {
     }
 
     pub(in crate::app) fn refresh_jobs(self) {
+        let context = self.contexts.capture();
         if !self.store.requests().begin_refresh() {
             return;
         }
@@ -182,7 +183,7 @@ impl JobController {
                     self.store
                         .domain()
                         .catalog_loaded(definitions, output_roots);
-                    self.resources.segmentation().apply(
+                    context.segmentation().apply(
                         crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
                             models,
                         ),
@@ -217,7 +218,7 @@ impl JobController {
                                     }
                                 }
                             }
-                            self.resources
+                            context
                                 .runtime()
                                 .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                         } else {
@@ -262,8 +263,9 @@ impl JobController {
     }
 
     pub(in crate::app) fn apply_job_projection(self, event: JobProjectionEvent) {
+        let context = self.contexts.capture();
         let dataset_changes = event.dataset_changes.clone();
-        if let Some(identity) = self.resources.workspace().identity.get_untracked() {
+        if let Some(identity) = context.workspace().identity.get_untracked() {
             let mut object_reviews = false;
             let mut label_reviews = false;
             let mut segment_maps = false;
@@ -347,6 +349,7 @@ impl JobController {
     }
 
     pub(in crate::app) fn set_model_alias(self, alias: String, revision_id: String) {
+        let context = self.contexts.capture();
         let origin = self.origin.get_untracked();
         let connection_generation = self.requests.connection_generation();
         let mutation_generation = self.store.requests().begin_model_mutation();
@@ -369,7 +372,7 @@ impl JobController {
                 return;
             }
             match result {
-                Ok(models) => self.resources.segmentation().apply(
+                Ok(models) => context.segmentation().apply(
                     crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
                         models,
                     ),
@@ -385,6 +388,7 @@ impl JobController {
         revision_id: String,
         archived: bool,
     ) {
+        let context = self.contexts.capture();
         let origin = self.origin.get_untracked();
         let connection_generation = self.requests.connection_generation();
         let mutation_generation = self.store.requests().begin_model_mutation();
@@ -414,7 +418,7 @@ impl JobController {
                 return;
             }
             match result {
-                Ok(models) => self.resources.segmentation().apply(
+                Ok(models) => context.segmentation().apply(
                     crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
                         models,
                     ),
@@ -978,6 +982,7 @@ impl JobController {
     }
 
     pub(in crate::app) fn open_job_label_preview(self, id: String) {
+        let context = self.contexts.capture();
         let origin = self.origin.get_untracked();
         let connection_generation = self.requests.connection_generation();
         spawn_local(async move {
@@ -1001,7 +1006,7 @@ impl JobController {
                         * preview.shape_xyz[1].div_ceil(512) as u64;
                     self.emit(JobEffect::OpenDataset(preview.input_dataset.0.clone()));
                     self.store.presentation().label_preview_opened(preview);
-                    self.resources
+                    context
                         .runtime()
                         .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                     self.set_ui_status(if level_zero_tiles > 64 {
@@ -1016,6 +1021,7 @@ impl JobController {
     }
 
     pub(in crate::app) fn job_action(self, id: String, action: &'static str) {
+        let context = self.contexts.capture();
         let origin = self.origin.get_untracked();
         let connection_generation = self.requests.connection_generation();
         spawn_local(async move {
@@ -1095,7 +1101,7 @@ impl JobController {
                         .is_some_and(|preview| preview.job_id == id)
                     {
                         self.store.presentation().clear_label_preview();
-                        self.resources
+                        context
                             .runtime()
                             .apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                     }
@@ -1136,6 +1142,7 @@ impl JobController {
     }
 
     pub(in crate::app) fn clear_completed_jobs(self) {
+        let context = self.contexts.capture();
         let origin = self.origin.get_untracked();
         let connection_generation = self.requests.connection_generation();
         let completed = self
@@ -1175,7 +1182,7 @@ impl JobController {
             .is_some_and(|preview| completed.contains(&preview.job_id));
         if preview_was_cleared {
             self.store.presentation().clear_label_preview();
-            self.resources.runtime().apply(
+            context.runtime().apply(
                 crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
             );
         }

@@ -15,7 +15,7 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
     let instance_id = StoredValue::new(instance_id);
     let open = RwSignal::new(false);
     let controller = InstanceManifestController::new(
-        session.resources,
+        session.resources.render_contexts(),
         session.identity,
         session.request_authority(),
         session.shell,

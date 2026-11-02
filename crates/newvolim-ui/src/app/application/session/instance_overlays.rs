@@ -1,6 +1,6 @@
 use super::identity_store::SessionIdentityStore;
 use super::requests::SessionRequestAuthority;
-use super::resources::SessionResources;
+use super::resources::{RenderContext, RenderContextAuthority};
 use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
@@ -31,7 +31,7 @@ pub(in crate::app) enum InstanceManifestCommand {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct InstanceManifestController {
-    resources: SessionResources,
+    contexts: RenderContextAuthority,
     identity: SessionIdentityStore,
     session_requests: SessionRequestAuthority,
     shell: SessionShellController,
@@ -44,14 +44,14 @@ pub(in crate::app) struct InstanceManifestController {
 
 impl InstanceManifestController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: RenderContextAuthority,
         identity: SessionIdentityStore,
         session_requests: SessionRequestAuthority,
         shell: SessionShellController,
         instance_id: String,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             identity,
             session_requests,
             shell,
@@ -77,8 +77,8 @@ impl InstanceManifestController {
     }
 
     fn synchronize(self) {
-        let Some(source) = self
-            .resources
+        let context = self.contexts.capture();
+        let Some(source) = context
             .workspace()
             .layers
             .get_untracked()
@@ -164,7 +164,7 @@ struct InstanceOverlayRenderKey {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct InstanceOverlayRenderController {
-    resources: SessionResources,
+    contexts: RenderContextAuthority,
     workspace_requests: super::requests::WorkspaceRequestController,
     shell: SessionShellController,
     requests: RequestAuthority<InstanceOverlayRenderKey>,
@@ -173,12 +173,12 @@ pub(in crate::app) struct InstanceOverlayRenderController {
 
 impl InstanceOverlayRenderController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: RenderContextAuthority,
         workspace_requests: super::requests::WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             workspace_requests,
             shell,
             requests: RequestAuthority::new(),
@@ -187,21 +187,21 @@ impl InstanceOverlayRenderController {
     }
 
     pub(in crate::app) fn refresh(self, request_volume: Callback<()>) {
+        let context = self.contexts.capture();
         let Some(identity) = self.workspace_requests.identity() else {
             self.retire();
             return;
         };
-        let overlays = instance_overlay_requests(self.resources);
+        let overlays = instance_overlay_requests(&context);
         if overlays.is_empty() {
             self.retire();
-            self.resources.placement().apply(
+            context.placement().apply(
                 crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared,
             );
             return;
         }
         let overlay_key = InstanceOverlayKey(overlays.clone());
-        if self
-            .resources
+        if context
             .placement()
             .display_markers()
             .get_untracked()
@@ -233,7 +233,7 @@ impl InstanceOverlayRenderController {
             }
         };
         self.requested_key.set_value(Some(request_key.clone()));
-        self.resources
+        context
             .placement()
             .apply(crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared);
         let target = crate::transport::core::route_target::<
@@ -255,7 +255,7 @@ impl InstanceOverlayRenderController {
             });
             if !self.requests.accepts(&ticket)
                 || !self.workspace_requests.accepts_metadata(&identity)
-                || InstanceOverlayKey(instance_overlay_requests(self.resources)) != overlay_key
+                || InstanceOverlayKey(instance_overlay_requests(&context)) != overlay_key
             {
                 return;
             }
@@ -263,7 +263,7 @@ impl InstanceOverlayRenderController {
             self.requested_key.set_value(None);
             match result {
                 Ok(markers) => {
-                    self.resources.placement().apply(
+                    context.placement().apply(
                         crate::app::services::placement_store::PlacementCommand::DisplayMarkersLoaded {
                             key: overlay_key,
                             markers: Arc::new(markers),
@@ -282,9 +282,9 @@ impl InstanceOverlayRenderController {
     }
 }
 
-fn instance_overlay_requests(resources: SessionResources) -> Vec<ImageInstanceOverlays> {
-    let states = resources.placement().overlay_states().get_untracked();
-    resources
+fn instance_overlay_requests(context: &RenderContext) -> Vec<ImageInstanceOverlays> {
+    let states = context.placement().overlay_states().get_untracked();
+    context
         .workspace()
         .layers
         .get_untracked()
@@ -321,7 +321,7 @@ fn instance_overlay_requests(resources: SessionResources) -> Vec<ImageInstanceOv
                         opacity: s.opacity,
                         surface_only: false,
                         exclude_volume_boundary: false,
-                        t: resources.workspace().timepoint.get_untracked(),
+                        t: context.workspace().timepoint.get_untracked(),
                         segment_map_revision: None,
                     })
                     .collect(),
@@ -347,7 +347,7 @@ fn instance_overlay_requests(resources: SessionResources) -> Vec<ImageInstanceOv
                         color_range: None,
                         size_by: None,
                         radius_pixels: Some(4.),
-                        t: Some(resources.workspace().timepoint.get_untracked()),
+                        t: Some(context.workspace().timepoint.get_untracked()),
                         categorical: false,
                         trails: None,
                     })
@@ -359,7 +359,7 @@ fn instance_overlay_requests(resources: SessionResources) -> Vec<ImageInstanceOv
 
 impl super::Session {
     pub(in crate::app) fn instance_overlay_requests(self) -> Vec<ImageInstanceOverlays> {
-        instance_overlay_requests(self.resources)
+        instance_overlay_requests(&self.resources.render_contexts().capture())
     }
     pub(in crate::app) fn instance_overlay_key(self) -> InstanceOverlayKey {
         InstanceOverlayKey(self.instance_overlay_requests())

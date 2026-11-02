@@ -1,6 +1,6 @@
 //! Annotation selection, style, and local undo ownership.
 
-use super::resources::SessionResources;
+use super::resources::AnnotationContextAuthority;
 use crate::app::services::annotation_store::{
     AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
 };
@@ -9,16 +9,16 @@ use newvolim_scene::authoring::Annotation;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct AnnotationController {
-    resources: SessionResources,
+    contexts: AnnotationContextAuthority,
 }
 
 impl AnnotationController {
-    pub(in crate::app) fn new(resources: SessionResources) -> Self {
-        Self { resources }
+    pub(in crate::app) fn new(contexts: AnnotationContextAuthority) -> Self {
+        Self { contexts }
     }
 
     pub(in crate::app) fn active(self) -> Vec<Annotation> {
-        let store = self.resources.annotations();
+        let store = self.contexts.capture().annotations();
         let id = store.layer.get_untracked();
         store
             .layers
@@ -30,11 +30,11 @@ impl AnnotationController {
     }
 
     pub(in crate::app) fn current_style(self) -> AnnotationViewStyle {
-        Self::style_for(self.resources.annotations())
+        Self::style_for(self.contexts.capture().annotations())
     }
 
     pub(in crate::app) fn select_layer(self, next: Option<u64>) {
-        self.select_store(self.resources.annotations(), next);
+        self.select_store(self.contexts.capture().annotations(), next);
     }
 
     pub(in crate::app) fn select_store(self, store: AnnotationDomainStore, next: Option<u64>) {
@@ -67,7 +67,7 @@ impl AnnotationController {
     }
 
     pub(in crate::app) fn remember(self) {
-        let store = self.resources.annotations();
+        let store = self.contexts.capture().annotations();
         let Some(layer) = store.layer.get_untracked() else {
             return;
         };

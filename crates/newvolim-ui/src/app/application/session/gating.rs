@@ -1,7 +1,7 @@
 //! Measurement-gate request lifecycle and gate-state transitions.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::MeasurementContextAuthority;
 use crate::app::services::http_client::post_route_abortable;
 use crate::app::services::measurement_store::{GateTransition, MeasurementCommand};
 use crate::measurement_gate::GatePlotSpec;
@@ -17,22 +17,19 @@ use newvolim_protocol::{GatePlotKind, GatePlotRequest};
 #[derive(Clone, Copy)]
 pub(in crate::app) struct GateController {
     requests: WorkspaceRequestController,
-    resources: SessionResources,
+    contexts: MeasurementContextAuthority,
 }
 
 impl GateController {
     pub(in crate::app) fn new(
         requests: WorkspaceRequestController,
-        resources: SessionResources,
+        contexts: MeasurementContextAuthority,
     ) -> Self {
-        Self {
-            requests,
-            resources,
-        }
+        Self { requests, contexts }
     }
 
     pub(in crate::app) fn request_plot(self) {
-        let store = self.resources.measurements();
+        let store = self.contexts.capture().measurements();
         let Some(identity) = self.requests.identity() else {
             return;
         };
@@ -90,7 +87,7 @@ impl GateController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let store = self.resources.measurements();
+        let store = self.contexts.capture().measurements();
         let generation = store.gate_generation().wrapping_add(1);
         store.apply(MeasurementCommand::Gate(GateTransition::RequestScheduled(
             generation,
@@ -104,14 +101,16 @@ impl GateController {
     }
 
     pub(in crate::app) fn set_kind(self, kind: GatePlotKind) {
-        self.resources
+        self.contexts
+            .capture()
             .measurements()
             .apply(MeasurementCommand::Gate(GateTransition::KindSelected(kind)));
         self.request_plot();
     }
 
     pub(in crate::app) fn set_axis(self, axis: usize, column: String) {
-        self.resources
+        self.contexts
+            .capture()
             .measurements()
             .apply(MeasurementCommand::Gate(GateTransition::AxisSelected {
                 axis,
@@ -121,7 +120,8 @@ impl GateController {
     }
 
     pub(in crate::app) fn set_color(self, column: String) {
-        self.resources
+        self.contexts
+            .capture()
             .measurements()
             .apply(MeasurementCommand::Gate(GateTransition::ColorSelected(
                 (!column.is_empty()).then_some(column),
@@ -130,13 +130,15 @@ impl GateController {
     }
 
     pub(in crate::app) fn set_lut(self, lut: MeasurementLut) {
-        self.resources
+        self.contexts
+            .capture()
             .measurements()
             .apply(MeasurementCommand::Gate(GateTransition::LutSelected(lut)));
     }
 
     pub(in crate::app) fn set_range(self, endpoint: usize, value: f64, additive: bool) {
-        self.resources
+        self.contexts
+            .capture()
             .measurements()
             .apply(MeasurementCommand::Gate(GateTransition::RangeSet {
                 endpoint,
@@ -147,7 +149,8 @@ impl GateController {
     }
 
     pub(in crate::app) fn set_polygon(self, vertices: Vec<[f64; 2]>, additive: bool) {
-        self.resources
+        self.contexts
+            .capture()
             .measurements()
             .apply(MeasurementCommand::Gate(GateTransition::PolygonSet {
                 vertices,
@@ -157,7 +160,8 @@ impl GateController {
     }
 
     pub(in crate::app) fn remove_clause(self, index: usize) {
-        self.resources
+        self.contexts
+            .capture()
             .measurements()
             .apply(MeasurementCommand::Gate(GateTransition::ClauseRemoved(
                 index,

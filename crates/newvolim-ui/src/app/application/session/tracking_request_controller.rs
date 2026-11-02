@@ -1,11 +1,12 @@
 //! Request ownership for tracking trails and measurement series.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::TrackingContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::feature_store::FeatureDomainStore;
 use crate::app::services::http_client::{get_route, get_route_abortable};
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_state::SeriesMode;
@@ -19,7 +20,7 @@ use newvolim_protocol::{
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct TrackingRequestController {
-    resources: SessionResources,
+    contexts: TrackingContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
     lineage_jump: RequestAuthority<(String, u64, bool)>,
@@ -27,12 +28,12 @@ pub(in crate::app) struct TrackingRequestController {
 
 impl TrackingRequestController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: TrackingContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
             lineage_jump: RequestAuthority::new(),
@@ -63,7 +64,7 @@ impl TrackingRequestController {
             Ok(ticket) => ticket,
             Err(error) => return self.shell.fail(js_error(error)),
         };
-        let features = self.resources.features();
+        let features = self.contexts.capture().features();
         spawn_local(async move {
             let result = get_route_abortable(&target, ticket.signal()).await;
             if !context.accepts() || !self.lineage_jump.accepts(&ticket) {
@@ -155,7 +156,7 @@ impl TrackingRequestController {
             Ok(target) => target,
             Err(error) => return self.shell.fail(error.to_string()),
         };
-        let features = self.resources.features();
+        let features = self.contexts.capture().features();
         spawn_local(async move {
             match get_route(&detail).await {
                 Ok(detail) if context.accepts() => {
@@ -239,8 +240,7 @@ impl TrackingRequestController {
         });
     }
 
-    fn scoped_tracks(self) -> Vec<u64> {
-        let features = self.resources.features();
+    fn scoped_tracks(features: FeatureDomainStore) -> Vec<u64> {
         let Some(selection) = features.selected_track().get_untracked() else {
             return Vec::new();
         };
@@ -272,10 +272,11 @@ impl TrackingRequestController {
     }
 
     pub(in crate::app) fn load_trails(self, plane: Plane, bounds: [f64; 6]) {
+        let context_stores = self.contexts.capture();
         let Some(context) = self.requests.context() else {
             return;
         };
-        let features = self.resources.features();
+        let features = context_stores.features();
         let settings = features.trail_settings().get_untracked();
         let generation = features.trail_generation().get(plane).wrapping_add(1);
         let sets = features.tracking().get_untracked();
@@ -287,9 +288,11 @@ impl TrackingRequestController {
         if !settings.enabled || sets.is_empty() {
             return;
         }
-        let t = self.resources.workspace().timepoint.get_untracked();
+        let t = context_stores.workspace().timepoint.get_untracked();
         let selection = features.selected_track().get_untracked();
-        let only = settings.selected_only.then(|| self.scoped_tracks());
+        let only = settings
+            .selected_only
+            .then(|| Self::scoped_tracks(features));
         let targets = sets
             .iter()
             .filter(|set| {
@@ -345,10 +348,11 @@ impl TrackingRequestController {
     }
 
     pub(in crate::app) fn load_series(self) {
+        let context_stores = self.contexts.capture();
         let Some(context) = self.requests.context() else {
             return;
         };
-        let features = self.resources.features();
+        let features = context_stores.features();
         let state = features.series().get_untracked();
         let objects = features
             .selected_track()
@@ -365,7 +369,7 @@ impl TrackingRequestController {
         let Some(column) = state
             .column
             .clone()
-            .or_else(|| self.default_series_column(&objects))
+            .or_else(|| Self::default_series_column(context_stores.measurements(), &objects))
         else {
             return;
         };
@@ -410,16 +414,14 @@ impl TrackingRequestController {
                 }
             }
             SeriesMode::Population => {
-                let Some(bounds) = *self
-                    .resources
+                let Some(bounds) = *context_stores
                     .measurements()
                     .last_plane_object_bounds()
                     .get(Plane::Xy)
                 else {
                     return;
                 };
-                let gate = self
-                    .resources
+                let gate = context_stores
                     .measurements()
                     .object_layers()
                     .get_untracked()
@@ -428,7 +430,7 @@ impl TrackingRequestController {
                         layer.summary.name == objects
                             && layer.display_mode == ObjectDisplayMode::Gated
                     })
-                    .and(self.resources.measurements().gate_editor().get_untracked())
+                    .and(context_stores.measurements().gate_editor().get_untracked())
                     .filter(|editor| editor.object_name == objects)
                     .map(|editor| editor.gate);
                 match tracking::tracking_band_target(
@@ -436,7 +438,7 @@ impl TrackingRequestController {
                     context.dataset(),
                     &objects,
                     &column,
-                    self.resources.workspace().timepoint.get_untracked(),
+                    context_stores.workspace().timepoint.get_untracked(),
                     bounds,
                     gate.as_ref(),
                 ) {
@@ -468,10 +470,11 @@ impl TrackingRequestController {
         });
     }
 
-    fn default_series_column(self, objects: &str) -> Option<String> {
-        let layer = self
-            .resources
-            .measurements()
+    fn default_series_column(
+        measurements: crate::app::services::measurement_store::MeasurementDomainStore,
+        objects: &str,
+    ) -> Option<String> {
+        let layer = measurements
             .object_layers()
             .get_untracked()
             .into_iter()

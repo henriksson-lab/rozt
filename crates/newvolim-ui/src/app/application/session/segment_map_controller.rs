@@ -1,7 +1,7 @@
 //! Revision-guarded segment-map synchronization and mutation workflow.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
@@ -12,19 +12,19 @@ use newvolim_protocol::{SegmentMapStatus, SegmentMergeRequest, SegmentUndoReques
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SegmentMapController {
-    resources: SessionResources,
+    contexts: LabelContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
 }
 
 impl SegmentMapController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: LabelContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
         }
@@ -37,7 +37,8 @@ impl SegmentMapController {
             return;
         };
         let names = self
-            .resources
+            .contexts
+            .capture()
             .features()
             .label_layers()
             .get_untracked()
@@ -79,7 +80,8 @@ impl SegmentMapController {
             return false;
         }
         let Some(current) = self
-            .resources
+            .contexts
+            .capture()
             .features()
             .label_layers()
             .get_untracked()
@@ -116,7 +118,8 @@ impl SegmentMapController {
             return;
         };
         let expected_revision = self
-            .resources
+            .contexts
+            .capture()
             .features()
             .label_layers()
             .get_untracked()
@@ -159,7 +162,8 @@ impl SegmentMapController {
     pub(in crate::app) fn undo(self, name: String, dispatch: Callback<FeatureCommand>) {
         let (Some(identity), Some(expected_revision)) = (
             self.requests.identity(),
-            self.resources
+            self.contexts
+                .capture()
                 .features()
                 .label_layers()
                 .get_untracked()

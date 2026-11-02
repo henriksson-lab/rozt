@@ -1,6 +1,6 @@
 //! Request generations and stale-response admission shared by UI application controllers.
 
-use super::resources::SessionResources;
+use super::resources::WorkspaceContextAuthority;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::lifecycle::RequestToken;
 use leptos::prelude::{GetUntracked, GetValue, LocalStorage, ReadSignal, SetValue, StoredValue};
@@ -71,7 +71,7 @@ pub(in crate::app) struct WorkspaceRequestController {
     origin: ReadSignal<String>,
     dataset: ReadSignal<Option<String>>,
     requests: SessionRequestAuthority,
-    resources: SessionResources,
+    contexts: WorkspaceContextAuthority,
 }
 
 impl WorkspaceRequestController {
@@ -79,29 +79,30 @@ impl WorkspaceRequestController {
         origin: ReadSignal<String>,
         dataset: ReadSignal<Option<String>>,
         requests: SessionRequestAuthority,
-        resources: SessionResources,
+        contexts: WorkspaceContextAuthority,
     ) -> Self {
         Self {
             origin,
             dataset,
             requests,
-            resources,
+            contexts,
         }
     }
 
     pub(in crate::app) fn identity(self) -> Option<WorkspaceRequestIdentity> {
         let route_name = self.dataset.get_untracked()?;
-        let owner = self.resources.active_tab()?;
+        let context = self.contexts.capture_active()?;
+        let owner = context.projection();
         if !owner.authority_current {
             return None;
         }
-        let tab_id = owner.id;
-        let owner_token = owner.request_token;
+        let tab_id = owner.id.clone();
+        let owner_token = owner.request_token.clone();
         Some(WorkspaceRequestIdentity {
             connection_generation: self.requests.connection_generation(),
             origin: self.origin.get_untracked(),
             route_name,
-            workspace: self.resources.workspace().identity.get_untracked()?,
+            workspace: context.workspace().identity.get_untracked()?,
             tab_id,
             owner_token,
         })
@@ -116,13 +117,21 @@ impl WorkspaceRequestController {
 
     pub(in crate::app) fn accepts(self, identity: &WorkspaceRequestIdentity) -> bool {
         self.route_matches(identity)
-            && self.resources.workspace().identity.get_untracked().as_ref()
+            && self
+                .contexts
+                .capture_active()
+                .and_then(|context| context.workspace().identity.get_untracked())
+                .as_ref()
                 == Some(&identity.workspace)
             && self.owner_accepts(identity)
     }
 
     pub(in crate::app) fn accepts_metadata(self, identity: &WorkspaceRequestIdentity) -> bool {
-        let Some(active) = self.resources.workspace().identity.get_untracked() else {
+        let Some(active) = self
+            .contexts
+            .capture_active()
+            .and_then(|context| context.workspace().identity.get_untracked())
+        else {
             return false;
         };
         self.route_matches(identity)
@@ -138,7 +147,7 @@ impl WorkspaceRequestController {
         kind: &'static str,
         token: RequestToken,
     ) -> bool {
-        self.accepts(identity) && self.resources.accepts_request(kind, token)
+        self.accepts(identity) && self.contexts.accepts_request(kind, token)
     }
 
     fn route_matches(self, identity: &WorkspaceRequestIdentity) -> bool {
@@ -150,11 +159,7 @@ impl WorkspaceRequestController {
     }
 
     fn owner_accepts(self, identity: &WorkspaceRequestIdentity) -> bool {
-        self.resources.active_tab().is_some_and(|owner| {
-            owner.authority_current
-                && owner.id == identity.tab_id
-                && !identity.owner_token.cancelled()
-        })
+        self.contexts.accepts_owner(&identity.tab_id) && !identity.owner_token.cancelled()
     }
 }
 

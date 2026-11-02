@@ -57,7 +57,11 @@ use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(in crate::app) fn refresh_settings(self) {
-        SceneSettingsController::refresh(self.workspace_requests, self.resources, self.shell);
+        SceneSettingsController::refresh(
+            self.workspace_requests,
+            self.resources.render_contexts(),
+            self.shell,
+        );
     }
     /// Re-query every visible timed object layer for the current timepoint, in the XY, XZ and
     /// YZ panes, and the 3D markers.
@@ -98,7 +102,7 @@ impl Session {
         );
         SceneSettingsController::queue(
             self.workspace_requests,
-            self.resources,
+            self.resources.render_contexts(),
             self.shell,
             presentation,
         );

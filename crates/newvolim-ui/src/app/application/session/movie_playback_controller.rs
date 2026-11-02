@@ -1,33 +1,30 @@
 //! Revisioned movie-preview playback independent of workspace coordination.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::RenderContextAuthority;
 use crate::app::services::presentation_store::PresentationCommand;
 use leptos::prelude::{Callable, Callback, GetUntracked};
 use leptos::task::spawn_local;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct MoviePlaybackController {
-    resources: SessionResources,
+    contexts: RenderContextAuthority,
     requests: WorkspaceRequestController,
 }
 
 impl MoviePlaybackController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: RenderContextAuthority,
         requests: WorkspaceRequestController,
     ) -> Self {
-        Self {
-            resources,
-            requests,
-        }
+        Self { contexts, requests }
     }
 
     pub(in crate::app) fn preview(self, seek: Callback<f64>) {
         let Some(context) = self.requests.context() else {
             return;
         };
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         let Some(project) = presentation.movie().get_untracked() else {
             return;
         };
@@ -55,7 +52,7 @@ impl MoviePlaybackController {
     }
 
     pub(in crate::app) fn stop(self) {
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         presentation.apply(PresentationCommand::PreviewInvalidated);
         presentation.apply(PresentationCommand::MoviePlaybackChanged(false));
     }

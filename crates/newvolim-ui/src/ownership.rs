@@ -658,4 +658,81 @@ mod tests {
         let core = include_str!("app/core/mod.rs");
         assert!(!core.contains("image_group"));
     }
+
+    #[test]
+    fn dataset_domain_controllers_capture_authority_bound_tab_contexts() {
+        let cases = [
+            (
+                include_str!("app/application/session/annotation_controller.rs"),
+                "AnnotationContextAuthority",
+            ),
+            (
+                include_str!("app/application/session/label_inspection_controller.rs"),
+                "LabelContextAuthority",
+            ),
+            (
+                include_str!("app/application/session/measurement_request_controller.rs"),
+                "MeasurementContextAuthority",
+            ),
+            (
+                include_str!("app/application/session/object_query_controller.rs"),
+                "MeasurementContextAuthority",
+            ),
+            (
+                include_str!("app/application/session/render_lifecycle.rs"),
+                "RenderContextAuthority",
+            ),
+            (
+                include_str!("app/application/session/tracking_request_controller.rs"),
+                "TrackingContextAuthority",
+            ),
+        ];
+        for (source, authority) in cases {
+            assert!(source.contains(authority), "controller lacks {authority}");
+            assert!(
+                source.contains(".capture()"),
+                "controller never captures {authority}"
+            );
+            assert!(
+                !source.contains("SessionResources"),
+                "domain controller retained the session service locator"
+            );
+        }
+
+        for source in [
+            include_str!("app/application/session/annotation_mutation_controller.rs"),
+            include_str!("app/application/session/feature_manifest_controller.rs"),
+            include_str!("app/application/session/gating.rs"),
+            include_str!("app/application/session/instance_overlays.rs"),
+            include_str!("app/application/session/job_controller.rs"),
+            include_str!("app/application/session/movie_playback_controller.rs"),
+            include_str!("app/application/session/movie_request_controller.rs"),
+            include_str!("app/application/session/object_interaction_controller.rs"),
+            include_str!("app/application/session/proofread_controller.rs"),
+            include_str!("app/application/session/requests.rs"),
+            include_str!("app/application/session/review_controller.rs"),
+            include_str!("app/application/session/segment_map_controller.rs"),
+            include_str!("app/application/session/segmentation_trash_controller.rs"),
+            include_str!("app/application/session/render/settings_controller.rs"),
+        ] {
+            assert!(
+                !source.contains("SessionResources"),
+                "controller retained the session service locator"
+            );
+        }
+
+        let resources = include_str!("app/application/session/resources.rs");
+        assert!(resources.contains("struct AnnotationContext"));
+        assert!(resources.contains("struct LabelContext"));
+        assert!(resources.contains("struct MeasurementContext"));
+        assert!(resources.contains("struct RenderContext"));
+        assert!(resources.contains("struct TrackingContext"));
+        assert!(resources.contains("let binding = tabs.current_binding()"));
+
+        let tabs = include_str!("app/services/dataset_tab_session.rs");
+        assert!(tabs.contains("struct DatasetTabBinding"));
+        assert!(tabs.contains("owner: Rc<DatasetTabOwner>"));
+        assert!(tabs.contains("fn active_binding"));
+        assert!(tabs.contains("owner: self.staging.clone()"));
+    }
 }

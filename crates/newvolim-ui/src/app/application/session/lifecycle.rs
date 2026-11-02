@@ -230,36 +230,48 @@ impl Session {
         let dataset = identity.dataset_signal();
         let requests = super::requests::SessionRequestAuthority::new();
         let resources = super::resources::SessionResources::new();
-        let workspace_requests =
-            super::requests::WorkspaceRequestController::new(origin, dataset, requests, resources);
-        let gates = super::gating::GateController::new(workspace_requests, resources);
-        let render_lifecycle =
-            super::render_lifecycle::RenderLifecycleController::new(dataset, resources);
-        let annotations = super::annotation_controller::AnnotationController::new(resources);
+        let workspace_requests = super::requests::WorkspaceRequestController::new(
+            origin,
+            dataset,
+            requests,
+            resources.workspace_contexts(),
+        );
+        let gates = super::gating::GateController::new(
+            workspace_requests,
+            resources.measurement_contexts(),
+        );
+        let render_lifecycle = super::render_lifecycle::RenderLifecycleController::new(
+            dataset,
+            resources.render_contexts(),
+        );
+        let annotations = super::annotation_controller::AnnotationController::new(
+            resources.annotation_contexts(),
+        );
         let shell = super::shell_controller::SessionShellController::new();
         let instance_overlay_render =
             super::instance_overlays::InstanceOverlayRenderController::new(
-                resources,
+                resources.render_contexts(),
                 workspace_requests,
                 shell,
             );
         let proofread = super::proofread_controller::ProofreadController::new(
-            resources,
+            resources.label_contexts(),
+            resources.annotation_contexts(),
             workspace_requests,
             shell,
         );
         let movie_playback = super::movie_playback_controller::MoviePlaybackController::new(
-            resources,
+            resources.render_contexts(),
             workspace_requests,
         );
         let movie_requests = super::movie_request_controller::MovieRequestController::new(
-            resources,
+            resources.render_contexts(),
             workspace_requests,
             shell,
         );
         let measurement_requests =
             super::measurement_request_controller::MeasurementRequestController::new(
-                resources,
+                resources.measurement_contexts(),
                 workspace_requests,
             );
         #[cfg(feature = "ui-ribbon-vessel")]
@@ -275,54 +287,54 @@ impl Session {
             feature = "ui-overlay-tracking"
         ))]
         let tracking_requests = super::tracking_request_controller::TrackingRequestController::new(
-            resources,
+            resources.tracking_contexts(),
             workspace_requests,
             shell,
         );
         let plate = PlateDomainStore::new();
         let feature_manifest = super::feature_manifest_controller::FeatureManifestController::new(
-            resources,
+            resources.label_contexts(),
             workspace_requests,
             shell,
         );
         let reviews = super::review_controller::ReviewController::new(
-            resources,
+            resources.label_contexts(),
             workspace_requests,
             gates,
             shell,
         );
         let object_interactions =
             super::object_interaction_controller::ObjectInteractionController::new(
-                resources,
+                resources.measurement_contexts(),
                 workspace_requests,
                 shell,
             );
         let object_queries = super::object_query_controller::ObjectQueryController::new(
-            resources,
+            resources.measurement_contexts(),
             workspace_requests,
             shell,
         );
         let label_inspection = super::label_inspection_controller::LabelInspectionController::new(
-            resources,
+            resources.label_contexts(),
             workspace_requests,
             shell,
         );
         let segmentation_trash =
             super::segmentation_trash_controller::SegmentationTrashController::new(
-                resources,
+                resources.label_contexts(),
                 workspace_requests,
                 shell,
             );
         let annotation_mutations =
             super::annotation_mutation_controller::AnnotationMutationController::new(
                 dataset,
-                resources,
+                resources.annotation_contexts(),
                 workspace_requests,
                 annotations,
                 shell,
             );
         let segment_maps = super::segment_map_controller::SegmentMapController::new(
-            resources,
+            resources.label_contexts(),
             workspace_requests,
             shell,
         );

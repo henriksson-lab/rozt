@@ -1,7 +1,7 @@
 //! Latest-only label inspection, hover, context-menu, and region-count requests.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::features::labels::proofread::ProofContext;
@@ -15,19 +15,19 @@ use newvolim_protocol::{LabelInspection, OrthogonalPlane as Plane};
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct LabelInspectionController {
-    resources: SessionResources,
+    contexts: LabelContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
 }
 
 impl LabelInspectionController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: LabelContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
         }
@@ -40,17 +40,17 @@ impl LabelInspectionController {
         additive: bool,
         selected: Callback<(String, LabelInspection)>,
     ) {
+        let context_stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
         if !additive {
-            self.resources
+            context_stores
                 .features()
                 .dispatch_domain(FeatureDomainCommand::ClearAllLabelSelections);
         }
         let [x, y, z] = xyz;
-        for layer in self
-            .resources
+        for layer in context_stores
             .features()
             .label_layers()
             .get_untracked()
@@ -65,7 +65,7 @@ impl LabelInspectionController {
                 x,
                 y,
                 z,
-                self.resources.workspace().timepoint.get_untracked(),
+                context_stores.workspace().timepoint.get_untracked(),
             ) {
                 Ok(target) => target,
                 Err(error) => {
@@ -90,11 +90,12 @@ impl LabelInspectionController {
     }
 
     pub(in crate::app) fn hover(self, plane: Plane, xyz: [u32; 3]) {
+        let context_stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
         let [x, y, z] = xyz;
-        let features = self.resources.features();
+        let features = context_stores.features();
         let names = features
             .label_layers()
             .get_untracked()
@@ -123,7 +124,7 @@ impl LabelInspectionController {
                     x,
                     y,
                     z,
-                    self.resources.workspace().timepoint.get_untracked(),
+                    context_stores.workspace().timepoint.get_untracked(),
                 ) {
                     Ok(target) => target,
                     Err(error) => {
@@ -161,7 +162,8 @@ impl LabelInspectionController {
     }
 
     pub(in crate::app) fn clear_hover(self) {
-        self.resources
+        self.contexts
+            .capture()
             .features()
             .dispatch_domain(FeatureDomainCommand::ClearLabelHover);
     }
@@ -172,14 +174,14 @@ impl LabelInspectionController {
         client: [i32; 2],
         object_selected: Callback<(String, serde_json::Value)>,
     ) {
+        let context_stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
         let [x, y, z] = xyz;
-        let store = self.resources.measurements();
-        let segmentations = self.resources.features().segmentations().get_untracked();
-        for label in self
-            .resources
+        let store = context_stores.measurements();
+        let segmentations = context_stores.features().segmentations().get_untracked();
+        for label in context_stores
             .features()
             .label_layers()
             .get_untracked()
@@ -204,7 +206,7 @@ impl LabelInspectionController {
                 x,
                 y,
                 z,
-                self.resources.workspace().timepoint.get_untracked(),
+                context_stores.workspace().timepoint.get_untracked(),
             ) {
                 Ok(target) => target,
                 Err(error) => {
@@ -304,10 +306,11 @@ impl LabelInspectionController {
     }
 
     pub(in crate::app) fn count_regions(self, label: String, objects: String) {
+        let context_stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let features = self.resources.features();
+        let features = context_stores.features();
         let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::DatasetRegions,
         >(

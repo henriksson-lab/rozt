@@ -1,5 +1,6 @@
 use super::super::{
-    requests::WorkspaceRequestController, resources::SessionResources,
+    requests::WorkspaceRequestController,
+    resources::{RenderContext, RenderContextAuthority},
     shell_controller::SessionShellController,
 };
 use crate::app::services::http_client::{get_route, post_route};
@@ -33,14 +34,15 @@ pub(super) struct SceneSettingsController;
 impl SceneSettingsController {
     pub(super) fn refresh(
         requests: WorkspaceRequestController,
-        resources: SessionResources,
+        contexts: RenderContextAuthority,
         shell: SessionShellController,
     ) {
         let Some(identity) = requests.identity() else {
             return;
         };
-        let commands = resources.workspace().commands();
-        let runtime = resources.runtime();
+        let context = contexts.capture();
+        let commands = context.workspace().commands();
+        let runtime = context.runtime();
         spawn_local(async move {
             let result = async {
                 let target = crate::transport::core::route_target::<
@@ -71,23 +73,24 @@ impl SceneSettingsController {
         });
     }
 
-    pub(super) fn current(resources: SessionResources) -> SceneSettings {
+    pub(super) fn current(context: &RenderContext) -> SceneSettings {
         SceneSettings {
-            depth_scale: resources.runtime().depth_scale().get_untracked(),
-            timepoint: resources.workspace().timepoint.get_untracked(),
-            timepoint_count: resources.workspace().timepoint_count.get_untracked(),
-            time_selection_policy: resources.runtime().time_selection_policy().get_untracked(),
+            depth_scale: context.runtime().depth_scale().get_untracked(),
+            timepoint: context.workspace().timepoint.get_untracked(),
+            timepoint_count: context.workspace().timepoint_count.get_untracked(),
+            time_selection_policy: context.runtime().time_selection_policy().get_untracked(),
         }
     }
 
     pub(super) fn queue(
         requests: WorkspaceRequestController,
-        resources: SessionResources,
+        contexts: RenderContextAuthority,
         shell: SessionShellController,
         presentation: SceneSettingsPresentationPort,
     ) {
-        let wanted = Self::current(resources);
-        let render = resources.render();
+        let context = contexts.capture();
+        let wanted = Self::current(&context);
+        let render = context.render();
         if render.invalidation().settings_inflight() {
             render.apply(crate::app::services::render_store::RenderCommand::SettingsQueued(wanted));
             return;
@@ -100,8 +103,8 @@ impl SceneSettingsController {
             shell,
             presentation,
             identity,
-            resources.workspace(),
-            resources.runtime(),
+            context.workspace(),
+            context.runtime(),
             render,
             wanted,
         );

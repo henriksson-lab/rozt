@@ -1,7 +1,7 @@
 //! Generation-guarded measurement-object plane queries.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::MeasurementContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::app::services::http_client::get_route;
@@ -14,19 +14,19 @@ use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct ObjectQueryController {
-    resources: SessionResources,
+    contexts: MeasurementContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
 }
 
 impl ObjectQueryController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: MeasurementContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
         }
@@ -44,8 +44,9 @@ impl ObjectQueryController {
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let store = self.resources.measurements();
-        let features = self.resources.features();
+        let context_stores = self.contexts.capture();
+        let store = context_stores.measurements();
+        let features = context_stores.features();
         let Some(layer) = store
             .object_layers()
             .get_untracked()
@@ -80,7 +81,7 @@ impl ObjectQueryController {
             layer
                 .summary
                 .timepoints
-                .map(|_| self.resources.workspace().timepoint.get_untracked()),
+                .map(|_| context_stores.workspace().timepoint.get_untracked()),
         ) {
             Ok(target) => target,
             Err(error) => return self.shell.fail(error.to_string()),

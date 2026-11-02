@@ -1,7 +1,7 @@
 //! Dataset feature-manifest discovery, reconciliation, and request admission.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::features::measurements::object_ui_state::ObjectUiState;
@@ -30,25 +30,26 @@ pub(in crate::app) enum FeatureManifestEffect {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct FeatureManifestController {
-    resources: SessionResources,
+    contexts: LabelContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
 }
 
 impl FeatureManifestController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: LabelContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
         }
     }
 
     pub(in crate::app) fn refresh(self, effects: Callback<FeatureManifestEffect>) {
+        let context = self.contexts.capture();
         let labels_enabled =
             crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
                 crate::ui_capabilities::OverlayCapability::Labels,
@@ -67,7 +68,7 @@ impl FeatureManifestController {
         let Some(request_identity) = self.requests.identity() else {
             return;
         };
-        let Some(resource_token) = self.resources.begin_request("features") else {
+        let Some(resource_token) = context.begin_request("features") else {
             return;
         };
         let target = match crate::transport::annotations::features_target(
@@ -77,7 +78,7 @@ impl FeatureManifestController {
             Ok(target) => target,
             Err(message) => return self.shell.fail(message.to_string()),
         };
-        self.resources
+        context
             .measurements()
             .apply(crate::app::services::measurement_store::MeasurementCommand::FeatureLoadStarted);
         effects.run(FeatureManifestEffect::UpdateBusy);
@@ -103,28 +104,27 @@ impl FeatureManifestController {
                     if !tracking_enabled {
                         manifest.tracking.clear();
                     }
-                    self.resources.features().dispatch_domain(
+                    context.features().dispatch_domain(
                         FeatureDomainCommand::DiscoverSegmentations(manifest.segmentations.clone()),
                     );
                     let tracking = manifest.tracking.clone();
                     effects.run(FeatureManifestEffect::ResetTrackingIsolation);
-                    self.resources
+                    context
                         .features()
                         .dispatch_domain(FeatureDomainCommand::DiscoverTracking(tracking.clone()));
-                    self.resources
+                    context
                         .features()
                         .dispatch_domain(FeatureDomainCommand::TrackingStateReset);
-                    self.resources
+                    context
                         .features()
                         .dispatch_domain(FeatureDomainCommand::LoadLineageOverview(Vec::new()));
-                    self.resources
+                    context
                         .features()
                         .dispatch_domain(FeatureDomainCommand::TrailsLoaded(PerPlane::from_fn(
                             |_| PaneTrails::default(),
                         )));
 
-                    let mut previous = self
-                        .resources
+                    let mut previous = context
                         .features()
                         .label_layers()
                         .get_untracked()
@@ -137,8 +137,9 @@ impl FeatureManifestController {
                                 .get(&summary.name)
                                 .is_none_or(|layer| layer.summary != *summary)
                         });
-                    self.resources.features().dispatch_domain(
-                        FeatureDomainCommand::ReconcileLabels(
+                    context
+                        .features()
+                        .dispatch_domain(FeatureDomainCommand::ReconcileLabels(
                             manifest
                                 .labels
                                 .into_iter()
@@ -171,17 +172,16 @@ impl FeatureManifestController {
                                     }
                                 })
                                 .collect(),
-                        ),
-                    );
+                        ));
                     if labels_changed {
-                        self.resources
+                        context
                             .features()
                             .dispatch_domain(FeatureDomainCommand::LabelPixelsChanged);
                     }
 
                     let object_colors = assign_distinct_colors(
                         manifest.objects.iter().map(|summary| summary.name.as_str()),
-                        self.resources
+                        context
                             .workspace()
                             .layers
                             .get_untracked()
@@ -189,8 +189,7 @@ impl FeatureManifestController {
                             .flat_map(|layer| layer.channels)
                             .map(|channel| channel.color_srgb),
                     );
-                    let mut previous_objects = self
-                        .resources
+                    let mut previous_objects = context
                         .measurements()
                         .object_layers()
                         .get_untracked()
@@ -259,8 +258,7 @@ impl FeatureManifestController {
                             }
                         })
                         .collect();
-                    let mut previous_tables = self
-                        .resources
+                    let mut previous_tables = context
                         .measurements()
                         .measurement_tables()
                         .get_untracked()
@@ -284,14 +282,14 @@ impl FeatureManifestController {
                             }
                         })
                         .collect();
-                    self.resources.measurements().apply(
+                    context.measurements().apply(
                         crate::app::services::measurement_store::MeasurementCommand::ObjectsDiscovered {
                             layers: object_layers,
                             tables: measurement_tables,
                             changed: objects_changed,
                         },
                     );
-                    self.resources.measurements().apply(
+                    context.measurements().apply(
                         crate::app::services::measurement_store::MeasurementCommand::FeatureGenerationChanged,
                     );
                     if measurements_enabled {
@@ -310,7 +308,7 @@ impl FeatureManifestController {
                                 resource_token,
                             )
                         {
-                            self.resources.measurements().apply(
+                            context.measurements().apply(
                                 crate::app::services::measurement_store::MeasurementCommand::FeatureLoadFinished,
                             );
                             effects.run(FeatureManifestEffect::UpdateBusy);
@@ -326,7 +324,7 @@ impl FeatureManifestController {
                             resource_token,
                         )
                     {
-                        self.resources.measurements().apply(
+                        context.measurements().apply(
                             crate::app::services::measurement_store::MeasurementCommand::FeatureLoadFinished,
                         );
                         effects.run(FeatureManifestEffect::UpdateBusy);

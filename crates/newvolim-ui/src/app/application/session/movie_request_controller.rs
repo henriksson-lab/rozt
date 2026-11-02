@@ -1,7 +1,7 @@
 //! Bookmark, shared-view, and movie persistence request lifecycle.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::RenderContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::services::http_client::{delete_route, get_route, post_route, put_route};
 use crate::app::services::presentation_store::PresentationCommand;
@@ -66,7 +66,7 @@ impl RequestLane {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct MovieRequestController {
-    resources: SessionResources,
+    contexts: RenderContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
     bookmark_list: RequestLane,
@@ -79,12 +79,12 @@ pub(in crate::app) struct MovieRequestController {
 
 impl MovieRequestController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: RenderContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
             bookmark_list: RequestLane::new(),
@@ -101,7 +101,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.bookmark_list.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         spawn_local(async move {
             let bookmarks = match dataset_route::<newvolim_api_contracts::endpoints::BookmarksList>(
                 &context.identity().origin,
@@ -149,7 +149,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.bookmark_mutation.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         spawn_local(async move {
             let result = async {
                 let target = dataset_route::<newvolim_api_contracts::endpoints::BookmarksCreate>(
@@ -178,7 +178,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.bookmark_open.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         spawn_local(async move {
             let result = async {
                 let target = dataset_item_route::<newvolim_api_contracts::endpoints::BookmarksGet>(
@@ -208,7 +208,8 @@ impl MovieRequestController {
         };
         let generation = self.bookmark_mutation.begin();
         let Some(current) = self
-            .resources
+            .contexts
+            .capture()
             .presentation()
             .active_bookmark()
             .get_untracked()
@@ -216,7 +217,7 @@ impl MovieRequestController {
         else {
             return;
         };
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         let request = BookmarkUpdate {
             expected_revision: current.revision,
             name: current.name,
@@ -252,7 +253,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.bookmark_mutation.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         spawn_local(async move {
             let result = async {
                 let target =
@@ -373,7 +374,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.movie_list.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         spawn_local(async move {
             let result = async {
                 let target = dataset_route::<newvolim_api_contracts::endpoints::MoviesList>(
@@ -403,7 +404,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.movie_mutation.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         let request = MovieProjectCreate {
             name,
             duration_seconds: 4.0,
@@ -441,7 +442,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.movie_open.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         spawn_local(async move {
             let result = async {
                 let target = dataset_item_route::<newvolim_api_contracts::endpoints::MoviesGet>(
@@ -473,7 +474,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.movie_mutation.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         let id = project.id.clone();
         let request = MovieProjectUpdate {
             expected_revision: project.revision,
@@ -511,7 +512,7 @@ impl MovieRequestController {
             return;
         };
         let generation = self.movie_mutation.begin();
-        let presentation = self.resources.presentation();
+        let presentation = self.contexts.capture().presentation();
         spawn_local(async move {
             let result = async {
                 let target = dataset_item_route::<newvolim_api_contracts::endpoints::MoviesDelete>(

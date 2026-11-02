@@ -1,7 +1,7 @@
 //! Measurement request lifecycles admitted against the active workspace.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::MeasurementContextAuthority;
 use crate::app::services::http_client::get_route;
 use crate::app::services::measurement_store::LineProfileView;
 use leptos::task::spawn_local;
@@ -9,19 +9,16 @@ use newvolim_protocol::OrthogonalPlane as Plane;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct MeasurementRequestController {
-    resources: SessionResources,
+    contexts: MeasurementContextAuthority,
     requests: WorkspaceRequestController,
 }
 
 impl MeasurementRequestController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: MeasurementContextAuthority,
         requests: WorkspaceRequestController,
     ) -> Self {
-        Self {
-            resources,
-            requests,
-        }
+        Self { contexts, requests }
     }
 
     pub(in crate::app) fn line_profile(
@@ -32,7 +29,8 @@ impl MeasurementRequestController {
         cut: f64,
         channels: Vec<u32>,
     ) {
-        let measurements = self.resources.measurements();
+        let context_stores = self.contexts.capture();
+        let measurements = context_stores.measurements();
         if channels.is_empty() {
             measurements.apply(
                 crate::app::services::measurement_store::MeasurementCommand::Profile(

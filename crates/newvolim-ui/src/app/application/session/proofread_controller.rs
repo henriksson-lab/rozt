@@ -1,7 +1,7 @@
 //! Label-proofreading selection and local tool state.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::{AnnotationContextAuthority, LabelContextAuthority};
 use super::shell_controller::SessionShellController;
 use crate::app::features::labels::proofread::ProofTool;
 use crate::app::features::labels::ui_state::LabelUiState;
@@ -44,19 +44,22 @@ macro_rules! post_proofread_edit {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct ProofreadController {
-    resources: SessionResources,
+    labels: LabelContextAuthority,
+    annotations: AnnotationContextAuthority,
     requests: WorkspaceRequestController,
     _shell: SessionShellController,
 }
 
 impl ProofreadController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        labels: LabelContextAuthority,
+        annotations: AnnotationContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            labels,
+            annotations,
             requests,
             _shell: shell,
         }
@@ -67,13 +70,13 @@ impl ProofreadController {
     }
 
     pub(in crate::app) fn layer(self) -> Option<LabelUiState> {
-        let wanted = self
-            .resources
+        let context = self.labels.capture();
+        let wanted = context
             .measurements()
             .proofread()
             .with_untracked(|state| state.target_layer.clone());
         self.pick_layer(
-            &self.resources.features().label_layers().get_untracked(),
+            &context.features().label_layers().get_untracked(),
             wanted.as_ref().map(LayerId::as_str),
         )
     }
@@ -92,14 +95,11 @@ impl ProofreadController {
 
     pub(in crate::app) fn set_tool(self, tool: Option<ProofTool>) {
         if tool.is_some() {
-            self.resources
-                .annotations()
-                .dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select));
-            self.resources
-                .annotations()
-                .dispatch(AnnotationCommand::ClearDraft);
+            let annotations = self.annotations.capture().annotations();
+            annotations.dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select));
+            annotations.dispatch(AnnotationCommand::ClearDraft);
         }
-        self.resources.measurements().apply(
+        self.labels.capture().measurements().apply(
             crate::app::services::measurement_store::MeasurementCommand::Proofread(
                 crate::app::services::measurement_store::ProofreadTransition::ToolSelected(tool),
             ),
@@ -107,7 +107,7 @@ impl ProofreadController {
     }
 
     pub(in crate::app) fn message(self, message: impl Into<String>) {
-        self.resources.measurements().apply(
+        self.labels.capture().measurements().apply(
             crate::app::services::measurement_store::MeasurementCommand::Proofread(
                 crate::app::services::measurement_store::ProofreadTransition::MessageFinished(
                     message.into(),
@@ -117,7 +117,8 @@ impl ProofreadController {
     }
 
     pub(in crate::app) fn revision(self, name: &str) -> u64 {
-        self.resources
+        self.labels
+            .capture()
             .features()
             .label_layers()
             .get_untracked()
@@ -129,6 +130,7 @@ impl ProofreadController {
 
     /// Resolve fragment metadata under both workspace and label-content revisions.
     pub(in crate::app) fn resolve_fragment_count(self, layer: LayerId, segment: u64) {
+        let stores = self.labels.capture();
         let Some(context) = self.requests.context() else {
             return;
         };
@@ -146,30 +148,21 @@ impl ProofreadController {
             Ok(target) => target,
             Err(error) => return self.message(error),
         };
-        let revision = self
-            .resources
-            .features()
-            .label_content_revision()
-            .get_untracked();
+        let revision = stores.features().label_content_revision().get_untracked();
         spawn_local(async move {
             match get_route(&target).await {
                 Ok(info)
                     if context.accepts()
-                        && self
-                            .resources
-                            .features()
-                            .label_content_revision()
-                            .get_untracked()
+                        && stores.features().label_content_revision().get_untracked()
                             == revision
-                        && self
-                            .resources
+                        && stores
                             .features()
                             .label_layers()
                             .get_untracked()
                             .iter()
                             .any(|candidate| candidate.id() == &layer) =>
                 {
-                    self.resources.measurements().apply(
+                    stores.measurements().apply(
                         crate::app::services::measurement_store::MeasurementCommand::Proofread(
                             crate::app::services::measurement_store::ProofreadTransition::FragmentCountResolved {
                                 layer,

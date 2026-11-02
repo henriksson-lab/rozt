@@ -2,7 +2,7 @@
 
 use super::gating::GateController;
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::LabelContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::app::services::http_client::{get_route, patch_route, post_route};
@@ -21,7 +21,7 @@ struct ReviewSync {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct ReviewController {
-    resources: SessionResources,
+    contexts: LabelContextAuthority,
     requests: WorkspaceRequestController,
     gates: GateController,
     shell: SessionShellController,
@@ -29,13 +29,13 @@ pub(in crate::app) struct ReviewController {
 
 impl ReviewController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: LabelContextAuthority,
         requests: WorkspaceRequestController,
         gates: GateController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             gates,
             shell,
@@ -47,11 +47,11 @@ impl ReviewController {
         dispatch: Callback<FeatureCommand>,
         reload: Callback<String>,
     ) {
+        let stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        for name in self
-            .resources
+        for name in stores
             .measurements()
             .object_layers()
             .get_untracked()
@@ -60,8 +60,7 @@ impl ReviewController {
         {
             let sync = ReviewSync {
                 layer: LayerId::new(name.clone()),
-                content_revision: self
-                    .resources
+                content_revision: stores
                     .measurements()
                     .object_content_revision()
                     .get_untracked(),
@@ -78,10 +77,11 @@ impl ReviewController {
                 }
             };
             let identity = identity.clone();
+            let request_stores = stores.clone();
             spawn_local(async move {
                 match get_route(&target).await {
                     Ok(review) if self.requests.accepts(&identity) => {
-                        let current = self.resources.measurements();
+                        let current = request_stores.measurements();
                         if current.object_content_revision().get_untracked()
                             != sync.content_revision
                             || !current
@@ -122,11 +122,11 @@ impl ReviewController {
     }
 
     pub(in crate::app) fn refresh_labels(self, dispatch: Callback<FeatureCommand>) {
+        let stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let labels = self
-            .resources
+        let labels = stores
             .features()
             .segmentations()
             .get_untracked()
@@ -137,8 +137,7 @@ impl ReviewController {
         for name in labels {
             let sync = ReviewSync {
                 layer: LayerId::new(name.clone()),
-                content_revision: self
-                    .resources
+                content_revision: stores
                     .features()
                     .label_content_revision()
                     .get_untracked()
@@ -156,10 +155,11 @@ impl ReviewController {
                 }
             };
             let identity = identity.clone();
+            let request_stores = stores.clone();
             spawn_local(async move {
                 match get_route(&target).await {
                     Ok(review) if self.requests.accepts(&identity) => {
-                        let features = self.resources.features();
+                        let features = request_stores.features();
                         if features.label_content_revision().get_untracked().value()
                             != sync.content_revision
                             || !features
@@ -205,11 +205,11 @@ impl ReviewController {
         operation: ReviewOperation,
         dispatch: Callback<FeatureCommand>,
     ) {
+        let stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let Some(layer) = self
-            .resources
+        let Some(layer) = stores
             .features()
             .label_layers()
             .get_untracked()
@@ -221,7 +221,7 @@ impl ReviewController {
         let Some(review) = layer.review else {
             return;
         };
-        let timepoint = self.resources.workspace().timepoint.get_untracked();
+        let timepoint = stores.workspace().timepoint.get_untracked();
         let entities = layer
             .summary
             .identity_graph
@@ -296,11 +296,11 @@ impl ReviewController {
         dispatch: Callback<FeatureCommand>,
         reload: Callback<String>,
     ) {
+        let stores = self.contexts.capture();
         let Some(identity) = self.requests.identity() else {
             return;
         };
-        let Some(layer) = self
-            .resources
+        let Some(layer) = stores
             .measurements()
             .object_layers()
             .get_untracked()
@@ -365,14 +365,14 @@ impl ReviewController {
                     });
                     reload.run(name.clone());
                     if let Some(object_id) = deleted_id {
-                        self.resources.measurements().apply(
-                            MeasurementCommand::ReviewUndoOffered {
+                        stores
+                            .measurements()
+                            .apply(MeasurementCommand::ReviewUndoOffered {
                                 layer: name,
                                 object_id,
-                            },
-                        );
+                            });
                     } else if operation == ReviewOperation::Restore {
-                        self.resources
+                        stores
                             .measurements()
                             .apply(MeasurementCommand::ReviewUndoDismissed);
                     }
@@ -394,14 +394,14 @@ impl ReviewController {
         dispatch: Callback<FeatureCommand>,
         reload: Callback<String>,
     ) {
+        let stores = self.contexts.capture();
         let (Some(identity), Some(editor)) = (
             self.requests.identity(),
-            self.resources.measurements().gate_editor().get_untracked(),
+            stores.measurements().gate_editor().get_untracked(),
         ) else {
             return;
         };
-        let Some(review) = self
-            .resources
+        let Some(review) = stores
             .measurements()
             .object_layers()
             .get_untracked()

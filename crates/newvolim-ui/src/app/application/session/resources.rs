@@ -2,7 +2,8 @@
 
 use crate::app::services::dataset_resource_pool::DatasetResourcePool;
 use crate::app::services::dataset_tab_session::{
-    CatalogTabProjection, DatasetRuntimeStore, DatasetTabProjection, DatasetTabRegistry,
+    CatalogTabProjection, DatasetRuntimeStore, DatasetTabBinding, DatasetTabProjection,
+    DatasetTabRegistry,
 };
 use crate::app::services::{
     annotation_store::AnnotationDomainStore, dataset_workspace::DatasetWorkspace,
@@ -33,6 +34,34 @@ impl SessionResources {
             tabs: StoredValue::new_local(DatasetTabRegistry::default()),
             decoded_resources: StoredValue::new_local(DatasetResourcePool::default()),
         }
+    }
+
+    pub(in crate::app) fn annotation_contexts(self) -> AnnotationContextAuthority {
+        AnnotationContextAuthority { tabs: self.tabs }
+    }
+
+    pub(in crate::app) fn measurement_contexts(self) -> MeasurementContextAuthority {
+        MeasurementContextAuthority { tabs: self.tabs }
+    }
+
+    pub(in crate::app) fn label_contexts(self) -> LabelContextAuthority {
+        LabelContextAuthority { tabs: self.tabs }
+    }
+
+    pub(in crate::app) fn render_contexts(self) -> RenderContextAuthority {
+        RenderContextAuthority { tabs: self.tabs }
+    }
+
+    pub(in crate::app) fn tracking_contexts(self) -> TrackingContextAuthority {
+        TrackingContextAuthority { tabs: self.tabs }
+    }
+
+    pub(in crate::app) fn workspace_contexts(self) -> WorkspaceContextAuthority {
+        WorkspaceContextAuthority { tabs: self.tabs }
+    }
+
+    pub(in crate::app) fn job_contexts(self) -> JobContextAuthority {
+        JobContextAuthority { tabs: self.tabs }
     }
 
     pub(in crate::app) fn annotations(self) -> AnnotationDomainStore {
@@ -180,18 +209,208 @@ impl SessionResources {
             .try_update_value(|pool| pool.bind(authority, descriptor))
             .unwrap_or(false)
     }
+}
 
+macro_rules! context_authority {
+    ($authority:ident, $context:ident, $build:expr) => {
+        #[derive(Clone, Copy)]
+        pub(in crate::app) struct $authority {
+            tabs: StoredValue<DatasetTabRegistry, LocalStorage>,
+        }
+
+        impl $authority {
+            pub(in crate::app) fn capture(self) -> $context {
+                self.tabs.with_value(|tabs| {
+                    let binding = tabs.current_binding();
+                    ($build)(binding)
+                })
+            }
+        }
+    };
+}
+
+/// The captured contexts intentionally expose fields through narrow accessors. They are values,
+/// not locators: every accessor below addresses owners from the same immutable tab binding.
+#[derive(Clone)]
+pub(in crate::app) struct AnnotationContext {
+    binding: DatasetTabBinding,
+}
+impl AnnotationContext {
+    pub(in crate::app) fn workspace(&self) -> DatasetWorkspace {
+        self.binding.domains().workspace
+    }
+    pub(in crate::app) fn annotations(&self) -> AnnotationDomainStore {
+        self.binding.domains().annotations
+    }
+    pub(in crate::app) fn segmentation(&self) -> SegmentationDomainStore {
+        self.binding.domains().segmentation
+    }
+    pub(in crate::app) fn measurements(&self) -> MeasurementDomainStore {
+        self.binding.domains().measurements
+    }
+    pub(in crate::app) fn begin_request(&self, kind: &'static str) -> Option<RequestToken> {
+        self.binding.begin_request(kind)
+    }
     pub(in crate::app) fn annotation_write_lock(
-        self,
+        &self,
         layer: u64,
     ) -> Option<std::rc::Rc<futures::lock::Mutex<()>>> {
-        self.tabs
-            .with_value(|tabs| tabs.annotation_write_lock(layer))
+        self.binding.annotation_write_lock(layer)
+    }
+}
+context_authority!(AnnotationContextAuthority, AnnotationContext, |binding| {
+    AnnotationContext { binding }
+});
+
+#[derive(Clone)]
+pub(in crate::app) struct MeasurementContext {
+    binding: DatasetTabBinding,
+}
+impl MeasurementContext {
+    pub(in crate::app) fn workspace(&self) -> DatasetWorkspace {
+        self.binding.domains().workspace
+    }
+    pub(in crate::app) fn measurements(&self) -> MeasurementDomainStore {
+        self.binding.domains().measurements
+    }
+    pub(in crate::app) fn features(&self) -> FeatureDomainStore {
+        self.binding.domains().features
+    }
+}
+context_authority!(MeasurementContextAuthority, MeasurementContext, |binding| {
+    MeasurementContext { binding }
+});
+
+#[derive(Clone)]
+pub(in crate::app) struct LabelContext {
+    binding: DatasetTabBinding,
+}
+impl LabelContext {
+    pub(in crate::app) fn workspace(&self) -> DatasetWorkspace {
+        self.binding.domains().workspace
+    }
+    pub(in crate::app) fn measurements(&self) -> MeasurementDomainStore {
+        self.binding.domains().measurements
+    }
+    pub(in crate::app) fn features(&self) -> FeatureDomainStore {
+        self.binding.domains().features
+    }
+    pub(in crate::app) fn begin_request(&self, kind: &'static str) -> Option<RequestToken> {
+        self.binding.begin_request(kind)
+    }
+}
+context_authority!(LabelContextAuthority, LabelContext, |binding| {
+    LabelContext { binding }
+});
+
+#[derive(Clone)]
+pub(in crate::app) struct RenderContext {
+    binding: DatasetTabBinding,
+}
+impl RenderContext {
+    pub(in crate::app) fn workspace(&self) -> DatasetWorkspace {
+        self.binding.domains().workspace
+    }
+    pub(in crate::app) fn measurements(&self) -> MeasurementDomainStore {
+        self.binding.domains().measurements
+    }
+    pub(in crate::app) fn features(&self) -> FeatureDomainStore {
+        self.binding.domains().features
+    }
+    pub(in crate::app) fn placement(&self) -> PlacementDomainStore {
+        self.binding.domains().placement
+    }
+    pub(in crate::app) fn presentation(&self) -> PresentationDomainStore {
+        self.binding.domains().presentation
+    }
+    pub(in crate::app) fn render(&self) -> RenderStore {
+        self.binding.domains().render
+    }
+    pub(in crate::app) fn runtime(&self) -> DatasetRuntimeStore {
+        self.binding.domains().runtime
+    }
+}
+context_authority!(RenderContextAuthority, RenderContext, |binding| {
+    RenderContext { binding }
+});
+
+#[derive(Clone)]
+pub(in crate::app) struct TrackingContext {
+    binding: DatasetTabBinding,
+}
+impl TrackingContext {
+    pub(in crate::app) fn workspace(&self) -> DatasetWorkspace {
+        self.binding.domains().workspace
+    }
+    pub(in crate::app) fn measurements(&self) -> MeasurementDomainStore {
+        self.binding.domains().measurements
+    }
+    pub(in crate::app) fn features(&self) -> FeatureDomainStore {
+        self.binding.domains().features
+    }
+}
+context_authority!(TrackingContextAuthority, TrackingContext, |binding| {
+    TrackingContext { binding }
+});
+
+#[derive(Clone)]
+pub(in crate::app) struct JobContext {
+    binding: DatasetTabBinding,
+}
+
+impl JobContext {
+    pub(in crate::app) fn workspace(&self) -> DatasetWorkspace {
+        self.binding.domains().workspace
+    }
+    pub(in crate::app) fn segmentation(&self) -> SegmentationDomainStore {
+        self.binding.domains().segmentation
+    }
+    pub(in crate::app) fn runtime(&self) -> DatasetRuntimeStore {
+        self.binding.domains().runtime
+    }
+}
+context_authority!(JobContextAuthority, JobContext, |binding| JobContext {
+    binding
+});
+
+#[derive(Clone)]
+pub(in crate::app) struct WorkspaceContext {
+    binding: DatasetTabBinding,
+    projection: DatasetTabProjection,
+}
+
+impl WorkspaceContext {
+    pub(in crate::app) fn workspace(&self) -> DatasetWorkspace {
+        self.binding.domains().workspace
     }
 
-    pub(in crate::app) fn begin_request(self, kind: &'static str) -> Option<RequestToken> {
-        self.tabs
-            .with_value(|tabs| tabs.begin_resource_request(kind))
+    pub(in crate::app) fn projection(&self) -> &DatasetTabProjection {
+        &self.projection
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct WorkspaceContextAuthority {
+    tabs: StoredValue<DatasetTabRegistry, LocalStorage>,
+}
+
+impl WorkspaceContextAuthority {
+    pub(in crate::app) fn capture_active(self) -> Option<WorkspaceContext> {
+        self.tabs.with_value(|tabs| {
+            let binding = tabs.active_binding()?;
+            let projection = tabs.active_projection()?;
+            Some(WorkspaceContext {
+                binding,
+                projection,
+            })
+        })
+    }
+
+    pub(in crate::app) fn accepts_owner(self, id: &crate::dataset_workspace::DatasetTabId) -> bool {
+        self.tabs.with_value(|tabs| {
+            tabs.active_projection()
+                .is_some_and(|owner| owner.authority_current && owner.id == *id)
+        })
     }
 
     pub(in crate::app) fn accepts_request(self, kind: &'static str, token: RequestToken) -> bool {

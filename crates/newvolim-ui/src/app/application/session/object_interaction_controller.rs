@@ -1,7 +1,7 @@
 //! Object inspection and export transport with dataset/revision admission.
 
 use super::requests::WorkspaceRequestController;
-use super::resources::SessionResources;
+use super::resources::MeasurementContextAuthority;
 use super::shell_controller::SessionShellController;
 use crate::app::services::feature_store::LayerId;
 use crate::app::services::http_client::{download_bytes, get_route, post_route_bytes};
@@ -27,19 +27,19 @@ pub(in crate::app) struct ObjectLookupCompletion {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct ObjectInteractionController {
-    resources: SessionResources,
+    contexts: MeasurementContextAuthority,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
 }
 
 impl ObjectInteractionController {
     pub(in crate::app) fn new(
-        resources: SessionResources,
+        contexts: MeasurementContextAuthority,
         requests: WorkspaceRequestController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            resources,
+            contexts,
             requests,
             shell,
         }
@@ -51,15 +51,12 @@ impl ObjectInteractionController {
         request: ObjectLookupRequest,
         completed: Callback<ObjectLookupCompletion>,
     ) {
+        let measurements = self.contexts.capture().measurements();
         let Some(identity) = self.requests.identity() else {
             return;
         };
         let layer_id = LayerId::new(name.clone());
-        let content_revision = self
-            .resources
-            .measurements()
-            .object_content_revision()
-            .get_untracked();
+        let content_revision = measurements.object_content_revision().get_untracked();
         let target = match request {
             ObjectLookupRequest::Id(id) => crate::transport::annotations::object_item_target(
                 &identity.origin,
@@ -88,15 +85,9 @@ impl ObjectInteractionController {
             match result {
                 Ok(item)
                     if self.requests.accepts(&identity)
-                        && self
-                            .resources
-                            .measurements()
-                            .object_content_revision()
-                            .get_untracked()
+                        && measurements.object_content_revision().get_untracked()
                             == content_revision
-                        && self
-                            .resources
-                            .measurements()
+                        && measurements
                             .object_layers()
                             .get_untracked()
                             .iter()
@@ -114,11 +105,12 @@ impl ObjectInteractionController {
     }
 
     pub(in crate::app) fn export(self, name: String, population: ExportPopulation) {
+        let measurements = self.contexts.capture().measurements();
         let Some(identity) = self.requests.identity() else {
             return;
         };
         let gate = (matches!(population, ExportPopulation::Gated))
-            .then(|| self.resources.measurements().gate_editor().get_untracked())
+            .then(|| measurements.gate_editor().get_untracked())
             .flatten()
             .filter(|editor| editor.object_name == name)
             .map(|editor| editor.gate);
