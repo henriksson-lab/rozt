@@ -1,7 +1,6 @@
 use super::super::{
-    fs, level_transform, portable_axis_aligned_transform, Annotation, AnnotationDocument,
-    AnnotationGeometry, AnnotationId, LocalSession, Path, Scene, SessionError,
-    ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,
+    fs, Annotation, AnnotationDocument, AnnotationGeometry, AnnotationId, LocalSession, Path,
+    Scene, SessionError, ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,
 };
 
 impl LocalSession {
@@ -65,7 +64,7 @@ impl LocalSession {
     /// Export only stable physical annotation state. This is an explicit desktop action; the
     /// app never writes annotations merely by opening a dataset.
     pub fn export_annotations(&self, path: impl AsRef<Path>) -> Result<(), SessionError> {
-        let dataset_root = self.dataset_root.as_ref().ok_or_else(|| {
+        let dataset_root = self.dataset_source.root().ok_or_else(|| {
             SessionError::AnnotationDocument(
                 "open an OME-Zarr dataset before exporting annotations".into(),
             )
@@ -125,7 +124,7 @@ impl LocalSession {
                 document.format_version
             )));
         }
-        let dataset_root = self.dataset_root.as_ref().ok_or_else(|| {
+        let dataset_root = self.dataset_source.root().ok_or_else(|| {
             SessionError::AnnotationDocument(
                 "open an OME-Zarr dataset before importing annotations".into(),
             )
@@ -324,63 +323,10 @@ impl LocalSession {
     }
 
     pub(super) fn validate_voxel_point(&self, voxel_xyz: [u64; 3]) -> Result<(), SessionError> {
-        if let Some(shape) = self.voxel_shape_xyz {
-            if voxel_xyz
-                .iter()
-                .zip(shape)
-                .any(|(value, extent)| *value >= extent)
-            {
-                return Err(SessionError::Annotation(
-                    "annotation voxel point lies outside array bounds".into(),
-                ));
-            }
-        }
-        Ok(())
+        self.dataset_source.validate_voxel_point(voxel_xyz)
     }
 
     pub(super) fn physical_point(&self, voxel_xyz: [u64; 3]) -> Result<[f64; 3], SessionError> {
-        let metadata = self
-            .metadata
-            .as_ref()
-            .ok_or_else(|| SessionError::Annotation("open an OME-Zarr dataset first".into()))?;
-        let multiscale = metadata
-            .multiscales
-            .first()
-            .ok_or_else(|| SessionError::Annotation("dataset has no multiscale metadata".into()))?;
-        if multiscale.datasets.is_empty() {
-            return Err(SessionError::Annotation(
-                "dataset has no level-zero array metadata".into(),
-            ));
-        }
-        let axis_index = |name: &str| {
-            multiscale
-                .axes
-                .iter()
-                .position(|axis| axis.name.eq_ignore_ascii_case(name))
-        };
-        let x = axis_index("x")
-            .ok_or_else(|| SessionError::Annotation("multiscale lacks an x axis".into()))?;
-        let y = axis_index("y")
-            .ok_or_else(|| SessionError::Annotation("multiscale lacks a y axis".into()))?;
-        let z = axis_index("z");
-        let mut point = vec![0.0; multiscale.axes.len()];
-        point[x] = voxel_xyz[0] as f64;
-        point[y] = voxel_xyz[1] as f64;
-        if let Some(z) = z {
-            point[z] = voxel_xyz[2] as f64;
-        }
-        let transformed = level_transform(multiscale, 0)
-            .and_then(|transform| transform.apply(&point))
-            .map_err(|error| SessionError::Annotation(error.to_string()))?;
-        let physical_z = match z {
-            Some(z) => transformed[z],
-            None => {
-                voxel_xyz[2] as f64
-                    * portable_axis_aligned_transform(multiscale, 0)
-                        .map_err(|error| SessionError::Annotation(error.to_string()))?
-                        .scale[2]
-            }
-        };
-        Ok([transformed[x], transformed[y], physical_z])
+        self.dataset_source.physical_point(voxel_xyz)
     }
 }

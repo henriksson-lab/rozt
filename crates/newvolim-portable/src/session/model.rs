@@ -1,11 +1,9 @@
-use super::{AnnotationId, AnnotationOverlay, DatasetMetadata, DepthScale, HashMap, HashSet};
-use std::{path::PathBuf, sync::Arc};
+use super::{AnnotationId, AnnotationOverlay, DepthScale, HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalSession {
-    pub(super) dataset_root: Option<PathBuf>,
-    pub(super) metadata: Option<DatasetMetadata>,
-    pub(super) voxel_shape_xyz: Option<[u64; 3]>,
+    pub(super) dataset_source: DatasetSourceState,
     pub(super) layer_scene: LayerSceneState,
     pub(super) next_annotation_id: u64,
     /// Scene annotation IDs originating from typed landmarks. Their semantic survives the
@@ -37,10 +35,12 @@ pub struct LocalSession {
 }
 
 mod chunk_runtime;
+mod dataset_source;
 mod layer_scene;
 mod layers_timeline;
 mod ray_context;
 mod renderer_context;
 
 pub(in crate::session) use chunk_runtime::ChunkRuntime;
+pub(in crate::session) use dataset_source::DatasetSourceState;
 pub(in crate::session) use layer_scene::LayerSceneState;

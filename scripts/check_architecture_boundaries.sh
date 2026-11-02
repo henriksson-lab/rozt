@@ -149,7 +149,6 @@ while IFS=: read -r source line content; do
         crates/newvolim-portable/src/session/annotations/io.rs|\
         crates/newvolim-portable/src/session/annotations/scene.rs|\
         crates/newvolim-portable/src/session/model/layers_timeline.rs|\
-        crates/newvolim-portable/src/session/model/ray_context.rs|\
         crates/newvolim-portable/src/session/model/renderer_context.rs|\
         crates/newvolim-portable/src/session/open/session.rs) continue ;;
     esac
@@ -182,6 +181,18 @@ while IFS=: read -r source line content; do
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+(scene|layer_sources|layer_datasets|scene_time|time_selection_policy|next_layer_id):' \
+    crates/newvolim-portable/src/session -g '*.rs' || true)
+
+# DatasetSourceState is the only owner of the opened root, parsed metadata, and matching voxel
+# bounds. Splitting these fields makes coordinate transforms capable of observing mixed datasets.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-portable/src/session/model/dataset_source.rs) continue ;;
+    esac
+    printf '%s:%s: dataset source field must be owned by model/dataset_source.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub\(super\)[[:space:]]+(dataset_root|metadata|voxel_shape_xyz):' \
     crates/newvolim-portable/src/session -g '*.rs' || true)
 
 exit "$status"

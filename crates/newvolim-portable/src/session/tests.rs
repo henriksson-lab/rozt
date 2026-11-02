@@ -1930,7 +1930,7 @@ fn local_source_admits_each_declared_pyramid_level() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/cells3d-anisotropic.ome.zarr");
     let mut session = LocalSession::default();
     session.open_local_omezarr(&root).unwrap();
-    let metadata = session.metadata.as_ref().unwrap();
+    let metadata = session.dataset_source.metadata().unwrap();
     let fine = LocalOmeZarrSource::for_level(&root, metadata, 0).unwrap();
     let coarse = LocalOmeZarrSource::for_level(&root, metadata, 1).unwrap();
     assert_eq!(fine.level, 0);

@@ -351,7 +351,8 @@ impl LocalSession {
             let frame = item.orthogonal_plane.frame();
             let cut_axis = frame.cut.index();
             let shape_cut = self
-                .voxel_shape_xyz
+                .dataset_source
+                .voxel_shape_xyz()
                 .map(|shape| shape[cut_axis])
                 .unwrap_or(0);
             if item.plane.z < 0 || item.plane.z as u64 >= shape_cut {
@@ -577,8 +578,8 @@ impl LocalSession {
     /// Map a continuous level-zero XYZ voxel coordinate through the declared NGFF transform.
     pub fn voxel_point_physical_f64(&self, voxel_xyz: [f64; 3]) -> Result<[f64; 3], SessionError> {
         let metadata = self
-            .metadata
-            .as_ref()
+            .dataset_source
+            .metadata()
             .ok_or_else(|| SessionError::Annotation("open an OME-Zarr dataset first".into()))?;
         let multiscale = metadata
             .multiscales

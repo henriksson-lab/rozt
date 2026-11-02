@@ -1,9 +1,8 @@
 use super::super::{
-    assess_storage, default_publication, portable_axis_aligned_transform, portable_dtype_width,
-    ChannelState, ChannelSummary, ChannelWindow, HashMap, ImageInstanceDisplayState,
-    LayerChannelSummary, LayerId, LayerRenderLimits, LayerTransform, LevelGeometry,
-    LocalOmeZarrSource, LocalSession, PalaceNativeScalarChannel, SessionError, StorageBudget,
-    VIRTUAL_SPATIAL_AXIS,
+    assess_storage, default_publication, portable_dtype_width, ChannelState, ChannelSummary,
+    ChannelWindow, HashMap, ImageInstanceDisplayState, LayerChannelSummary, LayerId,
+    LayerRenderLimits, LayerTransform, LevelGeometry, LocalOmeZarrSource, LocalSession,
+    PalaceNativeScalarChannel, SessionError, StorageBudget, VIRTUAL_SPATIAL_AXIS,
 };
 
 impl LocalSession {
@@ -573,22 +572,7 @@ impl LocalSession {
     /// desktop and remote render paths aligned: pane clicks select a voxel, while direct IPC
     /// callers cannot turn an oversized coordinate into an invalid slice request.
     pub fn clamp_crosshair_xyz(&self, requested: [u32; 3]) -> Result<[u32; 3], SessionError> {
-        let shape = self.voxel_shape_xyz.ok_or_else(|| {
-            SessionError::Annotation(
-                "opened OME-Zarr dataset has no usable level-zero X/Y/Z array shape".into(),
-            )
-        })?;
-        let clamp_axis = |axis: usize| {
-            let maximum = shape[axis].checked_sub(1).ok_or_else(|| {
-                SessionError::Annotation("level-zero array has an empty spatial axis".into())
-            })?;
-            u32::try_from(u64::from(requested[axis]).min(maximum)).map_err(|_| {
-                SessionError::Annotation(
-                    "level-zero array extent cannot be represented by the slice API".into(),
-                )
-            })
-        };
-        Ok([clamp_axis(0)?, clamp_axis(1)?, clamp_axis(2)?])
+        self.dataset_source.clamp_crosshair_xyz(requested)
     }
 
     /// Physical horizontal-to-vertical aspect ratios for the linked XY, XZ, and YZ panes.
@@ -596,31 +580,6 @@ impl LocalSession {
     /// the legacy Palace slice route remains usable while the portable route is restricted to
     /// its explicitly axis-aligned admission contract.
     pub fn orthogonal_physical_aspect_ratios(&self) -> [f64; 3] {
-        let Some(multiscale) = self
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.multiscales.first())
-        else {
-            return [1.0; 3];
-        };
-        let Ok(transform) = portable_axis_aligned_transform(multiscale, 0) else {
-            return [1.0; 3];
-        };
-        let spacing = transform.scale.map(f64::abs);
-        let Some(shape) = self.voxel_shape_xyz else {
-            return [1.0; 3];
-        };
-        let ratio = |horizontal: usize, vertical: usize| {
-            let horizontal_extent = spacing[horizontal] * shape[horizontal] as f64;
-            let vertical_extent = spacing[vertical] * shape[vertical] as f64;
-            (horizontal_extent.is_finite()
-                && vertical_extent.is_finite()
-                && horizontal_extent > 0.0
-                && vertical_extent > 0.0)
-                .then_some(horizontal_extent / vertical_extent)
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .unwrap_or(1.0)
-        };
-        [ratio(0, 1), ratio(0, 2), ratio(1, 2)]
+        self.dataset_source.orthogonal_physical_aspect_ratios()
     }
 }

@@ -42,10 +42,10 @@ impl LocalSession {
                 layer_id.0
             )));
         }
-        let root = self.dataset_root.as_ref().ok_or_else(|| {
+        let root = self.dataset_source.root().ok_or_else(|| {
             SessionError::LayerSource("open a local OME-Zarr dataset before binding a layer".into())
         })?;
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.dataset_source.metadata().ok_or_else(|| {
             SessionError::LayerSource("opened dataset has no parsed metadata".into())
         })?;
         let source = LocalOmeZarrSource::level_zero(root, metadata)?;
@@ -280,7 +280,7 @@ impl LocalSession {
 
     /// The physical transform of one pyramid level, for a renderer choosing a level per frame.
     pub fn portable_level_transform(&self, level: u32) -> Result<LayerTransform, SessionError> {
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.dataset_source.metadata().ok_or_else(|| {
             SessionError::LayerSource("opened dataset has no parsed metadata".into())
         })?;
         let multiscale = metadata.multiscales.first().ok_or_else(|| {
@@ -925,7 +925,7 @@ impl LocalSession {
     /// different factors per level, which is exactly the case the committed anisotropic fixture
     /// covers, so reusing level zero's spacing would choose the wrong level.
     pub fn portable_level_spacings(&self) -> Result<Vec<[f32; 3]>, SessionError> {
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.dataset_source.metadata().ok_or_else(|| {
             SessionError::LayerSource("open a local OME-Zarr dataset before reading levels".into())
         })?;
         let multiscale = metadata.multiscales.first().ok_or_else(|| {

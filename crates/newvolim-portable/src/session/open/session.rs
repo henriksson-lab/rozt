@@ -1,10 +1,9 @@
 use super::super::{
     default_publication, image_layer_for_dataset, layer_timeline, local_source_identity,
-    portable_axis_aligned_transform, read_array_info, read_dataset_metadata,
-    scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Arc,
-    CachePublicationProof, DatasetMetadata, DepthScale, LayerDataset, LayerId, LocalOmeZarrSource,
-    LocalSession, MetadataError, Path, PathBuf, PinnedDatasetVersion, SessionError, SessionSummary,
-    TimeSelectionPolicy,
+    read_array_info, read_dataset_metadata, scene_time_in_layer_units, scene_unit_conversion,
+    select_timeline_index, Arc, CachePublicationProof, DatasetMetadata, DepthScale, LayerDataset,
+    LayerId, LocalOmeZarrSource, LocalSession, MetadataError, Path, PathBuf, PinnedDatasetVersion,
+    SessionError, SessionSummary, TimeSelectionPolicy,
 };
 
 impl LocalSession {
@@ -31,12 +30,12 @@ impl LocalSession {
                 "default portable layer can only be prepared for an empty scene".into(),
             ));
         }
-        let root = self.dataset_root.clone().ok_or_else(|| {
+        let root = self.dataset_source.cloned_root().ok_or_else(|| {
             SessionError::LayerSource(
                 "open a local OME-Zarr dataset before preparing a layer".into(),
             )
         })?;
-        let metadata = self.metadata.clone().ok_or_else(|| {
+        let metadata = self.dataset_source.cloned_metadata().ok_or_else(|| {
             SessionError::LayerSource("opened dataset has no parsed metadata".into())
         })?;
         let layer_id = LayerId(0);
@@ -168,7 +167,7 @@ impl LocalSession {
         source_revision: String,
         requested_instance_id: String,
     ) -> Result<LayerId, SessionError> {
-        if self.dataset_root.is_none() {
+        if self.dataset_source.root().is_none() {
             return Err(SessionError::LayerSource(
                 "open a local OME-Zarr dataset before adding a layer".into(),
             ));
@@ -245,8 +244,8 @@ impl LocalSession {
             })?;
         }
         let reference = self
-            .metadata
-            .as_ref()
+            .dataset_source
+            .metadata()
             .ok_or_else(|| SessionError::LayerSource("missing reference metadata".into()))?;
         let scene_unit_scale = scene_unit_conversion(reference, &metadata)?;
         layer.transform.scale =
@@ -307,10 +306,10 @@ impl LocalSession {
         if let Some(dataset) = self.layer_scene.datasets.get(&layer_id) {
             return Ok((&dataset.root, &dataset.metadata));
         }
-        let root = self.dataset_root.as_ref().ok_or_else(|| {
+        let root = self.dataset_source.root().ok_or_else(|| {
             SessionError::LayerSource("open a local OME-Zarr dataset before rendering".into())
         })?;
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.dataset_source.metadata().ok_or_else(|| {
             SessionError::LayerSource("opened dataset has no parsed metadata".into())
         })?;
         Ok((root, metadata))
@@ -361,9 +360,7 @@ impl LocalSession {
         // dataset cannot alias old source chunks. Renderer-specific packed pages still reset.
         self.chunk_runtime.reset_packed_pages();
         self.layer_scene.reset_for_dataset();
-        self.dataset_root = Some(root);
-        self.metadata = Some(metadata);
-        self.voxel_shape_xyz = voxel_shape_xyz;
+        self.dataset_source.install(root, metadata, voxel_shape_xyz);
         // Physical annotation coordinates are meaningful only for the dataset that supplied
         // their NGFF transform. Never carry them into a newly opened root.
         self.annotation_overlays = Arc::new(Vec::new());
@@ -375,18 +372,18 @@ impl LocalSession {
     }
 
     pub fn summary(&self) -> SessionSummary {
-        self.summary_with_shape(self.voxel_shape_xyz)
+        self.summary_with_shape(self.dataset_source.voxel_shape_xyz())
     }
 
     pub(in crate::session) fn summary_with_shape(
         &self,
         voxel_shape_xyz: Option<[u64; 3]>,
     ) -> SessionSummary {
-        let metadata = self.metadata.as_ref();
+        let metadata = self.dataset_source.metadata();
         SessionSummary {
             dataset_root: self
-                .dataset_root
-                .as_ref()
+                .dataset_source
+                .root()
                 .map(|path| path.display().to_string()),
             multiscale_count: metadata.map_or(0, |value| value.multiscales.len()),
             channel_count: metadata.map_or(0, |value| {
@@ -401,14 +398,43 @@ impl LocalSession {
     }
 
     pub fn dataset_root(&self) -> Option<PathBuf> {
-        self.dataset_root.clone()
+        self.dataset_source.cloned_root()
+    }
+
+    pub fn palace_ray_to_physical(
+        &self,
+        palace_origin: [f64; 3],
+        palace_direction: [f64; 3],
+    ) -> Result<super::super::PalacePhysicalRay, SessionError> {
+        self.dataset_source
+            .palace_ray_to_physical(palace_origin, palace_direction)
+    }
+
+    pub fn portable_voxel_ray_to_physical(
+        &self,
+        origin_xyz: [f64; 3],
+        direction_xyz: [f64; 3],
+    ) -> Result<super::super::PalacePhysicalRay, SessionError> {
+        self.dataset_source
+            .portable_voxel_ray_to_physical(origin_xyz, direction_xyz)
+    }
+
+    pub fn physical_point_voxel_xyz(&self, physical: [f64; 3]) -> Result<[u64; 3], SessionError> {
+        self.dataset_source.physical_point_voxel_xyz(physical)
+    }
+
+    pub fn physical_point_voxel_xyz_f64(
+        &self,
+        physical: [f64; 3],
+    ) -> Result<[f64; 3], SessionError> {
+        self.dataset_source.physical_point_voxel_xyz_f64(physical)
     }
 
     /// Every store this session reads: the opened dataset and each added layer's own root.
     pub fn dataset_roots(&self) -> Vec<PathBuf> {
-        self.dataset_root
-            .iter()
-            .cloned()
+        self.dataset_source
+            .cloned_root()
+            .into_iter()
             .chain(
                 self.layer_scene
                     .datasets
@@ -452,34 +478,7 @@ impl LocalSession {
 
     /// Finest-level spatial calibration in XYZ order and the declared unit of each axis.
     pub fn spatial_calibration(&self) -> Result<([f64; 3], [Option<String>; 3]), SessionError> {
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
-            SessionError::LayerSource("opened dataset has no parsed metadata".into())
-        })?;
-        let multiscale = metadata.multiscales.first().ok_or_else(|| {
-            SessionError::LayerSource("dataset has no multiscale metadata".into())
-        })?;
-        let transform = portable_axis_aligned_transform(multiscale, 0)?;
-        let units = std::array::from_fn(|output_axis| {
-            let name = ["x", "y", "z"][output_axis];
-            multiscale
-                .axes
-                .iter()
-                .find(|axis| axis.name.eq_ignore_ascii_case(name))
-                .and_then(|axis| axis.unit.clone())
-        });
-        let spacing = std::array::from_fn(|axis| {
-            if units[axis].is_some()
-                || multiscale
-                    .axes
-                    .iter()
-                    .any(|candidate| candidate.name.eq_ignore_ascii_case(["x", "y", "z"][axis]))
-            {
-                transform.scale[axis].abs()
-            } else {
-                1.0
-            }
-        });
-        Ok((spacing, units))
+        self.dataset_source.spatial_calibration()
     }
 
     pub fn set_depth_scale(&mut self, scale: f32) -> Result<(), SessionError> {

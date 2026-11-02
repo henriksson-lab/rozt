@@ -1,9 +1,10 @@
 use super::super::{
-    level_transform, portable_axis_aligned_transform, CoordinateTransformation, LocalSession,
-    PalacePhysicalRay, PickRay, SessionError,
+    level_transform, portable_axis_aligned_transform, CoordinateTransformation, PalacePhysicalRay,
+    PickRay, SessionError,
 };
+use super::DatasetSourceState;
 
-impl LocalSession {
+impl DatasetSourceState {
     /// Converts a unit Palace camera ray in the opened level-zero array's native axis order to
     /// physical annotation coordinates. Palace currently embeds an NGFF source with the first
     /// *dataset-local* scale operation; this bridge intentionally mirrors that representation,
@@ -14,7 +15,7 @@ impl LocalSession {
     /// world distance, while annotation picking runs in the physical NGFF coordinate system.
     /// A translated or anisotropic transform therefore cannot silently compare incompatible
     /// units.
-    pub fn palace_ray_to_physical(
+    pub(in crate::session) fn palace_ray_to_physical(
         &self,
         palace_origin: [f64; 3],
         palace_direction: [f64; 3],
@@ -28,7 +29,7 @@ impl LocalSession {
                 "Palace camera ray contains a non-finite component".into(),
             ));
         }
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.metadata().ok_or_else(|| {
             SessionError::Annotation(
                 "open an OME-Zarr dataset before converting a camera ray".into(),
             )
@@ -123,7 +124,7 @@ impl LocalSession {
     /// Converts a normalized direct-portable XYZ voxel ray to physical annotation coordinates.
     /// Unlike Palace's source-local ray, this starts in level-zero voxel units already; its
     /// distance factor therefore converts one unit of the portable ray parameter to NGFF space.
-    pub fn portable_voxel_ray_to_physical(
+    pub(in crate::session) fn portable_voxel_ray_to_physical(
         &self,
         origin_xyz: [f64; 3],
         direction_xyz: [f64; 3],
@@ -147,7 +148,7 @@ impl LocalSession {
                 "portable camera ray direction is not normalized".into(),
             ));
         }
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.metadata().ok_or_else(|| {
             SessionError::Annotation(
                 "open an OME-Zarr dataset before converting a camera ray".into(),
             )
@@ -219,7 +220,10 @@ impl LocalSession {
 
     /// Converts one physical `[x, y, z]` coordinate into a nearest level-zero voxel for a
     /// display overlay. The physical coordinate remains the persisted authority.
-    pub fn physical_point_voxel_xyz(&self, physical: [f64; 3]) -> Result<[u64; 3], SessionError> {
+    pub(in crate::session) fn physical_point_voxel_xyz(
+        &self,
+        physical: [f64; 3],
+    ) -> Result<[u64; 3], SessionError> {
         Ok(self
             .physical_point_voxel_xyz_f64(physical)?
             .map(|value| value.round() as u64))
@@ -228,11 +232,11 @@ impl LocalSession {
     /// Converts one physical point into an unrounded level-zero voxel position. This is the
     /// camera-projection form: rounding first would visibly move an annotation before Palace's
     /// perspective transform is applied.
-    pub fn physical_point_voxel_xyz_f64(
+    pub(in crate::session) fn physical_point_voxel_xyz_f64(
         &self,
         physical: [f64; 3],
     ) -> Result<[f64; 3], SessionError> {
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.metadata().ok_or_else(|| {
             SessionError::Annotation(
                 "open an OME-Zarr dataset before projecting annotations".into(),
             )
@@ -276,7 +280,7 @@ impl LocalSession {
                 "physical point maps outside voxel space".into(),
             ));
         }
-        if let Some(shape) = self.voxel_shape_xyz {
+        if let Some(shape) = self.voxel_shape_xyz() {
             if xyz
                 .iter()
                 .zip(shape)
