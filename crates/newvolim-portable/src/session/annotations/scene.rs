@@ -6,16 +6,129 @@ use super::super::{
 };
 
 impl LocalSession {
+    pub fn annotation_voxel_points(
+        &self,
+        annotation: &Annotation,
+    ) -> Result<Vec<[u64; 3]>, SessionError> {
+        self.annotation_scene
+            .annotation_voxel_points(&self.dataset_source, annotation)
+    }
+
+    pub fn remove_annotation(&mut self, id: AnnotationId) -> Result<Annotation, SessionError> {
+        let removed = self.annotation_scene.remove_annotation(id)?;
+        self.refresh_annotation_overlays();
+        Ok(removed)
+    }
+
+    pub fn export_annotations(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), SessionError> {
+        self.annotation_scene
+            .export_annotations(&self.dataset_source, path)
+    }
+
+    pub fn import_annotations(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), SessionError> {
+        self.annotation_scene
+            .import_annotations(&self.dataset_source, path)?;
+        self.refresh_annotation_overlays();
+        Ok(())
+    }
+
+    pub fn merge_annotations(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), SessionError> {
+        self.annotation_scene
+            .merge_annotations(&self.dataset_source, path)?;
+        self.refresh_annotation_overlays();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn add_point_annotation_physical(
+        &mut self,
+        label: impl Into<String>,
+        physical: [f64; 3],
+    ) -> Result<Annotation, SessionError> {
+        let annotation = self
+            .annotation_scene
+            .add_point_annotation_physical(label, physical)?;
+        self.refresh_annotation_overlays();
+        Ok(annotation)
+    }
+
+    pub fn add_point_annotation(
+        &mut self,
+        label: impl Into<String>,
+        voxel_xyz: [u64; 3],
+    ) -> Result<Annotation, SessionError> {
+        let annotation =
+            self.annotation_scene
+                .add_point_annotation(&self.dataset_source, label, voxel_xyz)?;
+        self.refresh_annotation_overlays();
+        Ok(annotation)
+    }
+
+    pub fn add_polygon_annotation(
+        &mut self,
+        label: impl Into<String>,
+        voxel_points: impl IntoIterator<Item = [u64; 3]>,
+    ) -> Result<Annotation, SessionError> {
+        let annotation = self.annotation_scene.add_polygon_annotation(
+            &self.dataset_source,
+            label,
+            voxel_points,
+        )?;
+        self.refresh_annotation_overlays();
+        Ok(annotation)
+    }
+
+    pub fn add_rectangle_annotation(
+        &mut self,
+        label: impl Into<String>,
+        first: [u64; 3],
+        opposite: [u64; 3],
+    ) -> Result<Annotation, SessionError> {
+        let annotation = self.annotation_scene.add_rectangle_annotation(
+            &self.dataset_source,
+            label,
+            first,
+            opposite,
+        )?;
+        self.refresh_annotation_overlays();
+        Ok(annotation)
+    }
+
+    pub fn add_ellipse_annotation(
+        &mut self,
+        label: impl Into<String>,
+        first: [u64; 3],
+        opposite: [u64; 3],
+    ) -> Result<Annotation, SessionError> {
+        let annotation = self.annotation_scene.add_ellipse_annotation(
+            &self.dataset_source,
+            label,
+            first,
+            opposite,
+        )?;
+        self.refresh_annotation_overlays();
+        Ok(annotation)
+    }
+
     pub fn annotations(&self) -> &[Annotation] {
-        self.layer_scene.scene.annotations()
+        self.annotation_scene.scene.annotations()
     }
 
     pub fn annotation_overlays(&self) -> &[AnnotationOverlay] {
-        &self.annotation_overlays
+        &self.annotation_scene.overlays
     }
 
     pub fn world_graph_annotations(&self) -> Option<&palace_frame::NativeWorldAnnotationPacket> {
-        self.world_graph_annotations.as_ref()
+        self.annotation_scene.native_world.as_ref()
     }
 
     /// Whether any annotation still needs camera-dependent CPU projection. Trace-graph points
@@ -30,17 +143,18 @@ impl LocalSession {
     /// Image layers and camera/display state remain owned by `self`; only the annotation lane and
     /// its derived immutable packets are shared.
     pub fn install_prepared_annotation_binding(&mut self, prepared: &LocalSession) {
-        self.layer_scene
+        self.annotation_scene
             .scene
-            .replace_annotations_shared(prepared.layer_scene.scene.shared_annotations());
-        self.next_annotation_id = prepared.next_annotation_id;
-        self.landmark_annotation_ids = prepared.landmark_annotation_ids.clone();
-        self.graph_volume_modes = prepared.graph_volume_modes.clone();
-        self.source_annotation_ids = prepared.source_annotation_ids.clone();
-        self.instance_annotation_owners = prepared.instance_annotation_owners.clone();
-        self.annotation_overlays = prepared.annotation_overlays.clone();
-        self.world_graph_annotations = prepared.world_graph_annotations.clone();
-        self.portable_world_annotations = prepared.portable_world_annotations.clone();
+            .replace_annotations_shared(prepared.annotation_scene.scene.shared_annotations());
+        self.annotation_scene.next_id = prepared.annotation_scene.next_id;
+        self.annotation_scene.landmark_ids = prepared.annotation_scene.landmark_ids.clone();
+        self.annotation_scene.graph_volume_modes =
+            prepared.annotation_scene.graph_volume_modes.clone();
+        self.annotation_scene.source_ids = prepared.annotation_scene.source_ids.clone();
+        self.annotation_scene.instance_owners = prepared.annotation_scene.instance_owners.clone();
+        self.annotation_scene.overlays = prepared.annotation_scene.overlays.clone();
+        self.annotation_scene.native_world = prepared.annotation_scene.native_world.clone();
+        self.annotation_scene.portable_world = prepared.annotation_scene.portable_world.clone();
     }
 
     pub(super) fn refresh_annotation_overlays(&mut self) {
@@ -48,26 +162,26 @@ impl LocalSession {
             point_radius: 0.5,
             line_radius: 0.25,
         };
-        self.annotation_overlays = Arc::new(
-            self.layer_scene
+        self.annotation_scene.overlays = Arc::new(
+            self.annotation_scene
                 .scene
                 .annotations()
                 .iter()
                 .map(|annotation| annotation_overlay(annotation, STYLE))
                 .collect(),
         );
-        self.world_graph_annotations = self.build_world_graph_annotations();
-        self.portable_world_annotations = self.build_portable_world_annotations();
+        self.annotation_scene.native_world = self.build_world_graph_annotations();
+        self.annotation_scene.portable_world = self.build_portable_world_annotations();
     }
 
     /// Marker/mask compatibility path keeps their established before-annotation ordering.
     pub fn with_deferred_portable_annotations(&self) -> Self {
         let mut result = self.clone();
-        result.defer_portable_annotation_fusion = true;
+        result.annotation_scene.defer_portable_fusion = true;
         result
     }
     pub fn portable_annotation_fusion_enabled(&self) -> bool {
-        !self.defer_portable_annotation_fusion
+        !self.annotation_scene.defer_portable_fusion
     }
 
     pub fn with_prepared_scene_overlay(
@@ -75,19 +189,19 @@ impl LocalSession {
         packet: palace_core::gpu::scene_overlay::SceneOverlayPacket,
     ) -> Self {
         let mut result = self.clone();
-        result.prepared_scene_overlay = Some(Arc::new(packet));
+        result.annotation_scene.prepared_overlay = Some(Arc::new(packet));
         result
     }
     pub fn prepared_scene_overlay(
         &self,
     ) -> Option<&palace_core::gpu::scene_overlay::SceneOverlayPacket> {
-        self.prepared_scene_overlay.as_deref()
+        self.annotation_scene.prepared_overlay.as_deref()
     }
 
     pub fn portable_world_annotations(
         &self,
     ) -> Option<&palace_core::gpu::world_annotation::WorldAnnotationPacket> {
-        self.portable_world_annotations.as_ref()
+        self.annotation_scene.portable_world.as_ref()
     }
 
     pub(super) fn build_portable_world_annotations(
@@ -111,7 +225,7 @@ impl LocalSession {
         for (annotation, overlay) in self
             .annotations()
             .iter()
-            .zip(self.annotation_overlays.iter())
+            .zip(self.annotation_scene.overlays.iter())
         {
             let id = u32::try_from(annotation.id.0.checked_add(1)?).ok()?;
             let show = self.graph_volume_mode(annotation.id) == Some(true)
@@ -176,7 +290,7 @@ impl LocalSession {
         for (annotation, overlay) in self
             .annotations()
             .iter()
-            .zip(self.annotation_overlays.iter())
+            .zip(self.annotation_scene.overlays.iter())
         {
             let Some(show_through) = self.graph_volume_mode(annotation.id) else {
                 continue;
@@ -238,7 +352,7 @@ impl LocalSession {
         annotations: Vec<Annotation>,
     ) -> Result<(), SessionError> {
         let mut next_annotations = self
-            .layer_scene
+            .annotation_scene
             .scene
             .annotations()
             .iter()
@@ -260,7 +374,7 @@ impl LocalSession {
                 .map_err(|e| SessionError::Annotation(e.to_string()))?;
             next_annotations.push(item);
         }
-        self.layer_scene
+        self.annotation_scene
             .scene
             .replace_annotations(next_annotations)
             .map_err(|e| SessionError::Annotation(e.to_string()))?;
@@ -275,17 +389,17 @@ impl LocalSession {
         items: &[QuPathAnnotation],
     ) -> Result<(), SessionError> {
         let mut next_annotations = self
-            .layer_scene
+            .annotation_scene
             .scene
             .annotations()
             .iter()
             .filter(|annotation| annotation.id.0 >= (1_u64 << 31))
             .cloned()
             .collect::<Vec<_>>();
-        self.landmark_annotation_ids = Arc::new(HashSet::new());
-        self.graph_volume_modes = Arc::new(HashMap::new());
-        self.source_annotation_ids = Arc::new(HashMap::new());
-        self.instance_annotation_owners = Arc::new(HashMap::new());
+        self.annotation_scene.landmark_ids = Arc::new(HashSet::new());
+        self.annotation_scene.graph_volume_modes = Arc::new(HashMap::new());
+        self.annotation_scene.source_ids = Arc::new(HashMap::new());
+        self.annotation_scene.instance_owners = Arc::new(HashMap::new());
         let mut next_id = 0_u64;
         for item in items {
             if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
@@ -308,8 +422,8 @@ impl LocalSession {
                     )
                     .map_err(|e| SessionError::Annotation(e.to_string()))?;
                     next_annotations.push(converted);
-                    Arc::make_mut(&mut self.source_annotation_ids).insert(id, item.id);
-                    Arc::make_mut(&mut self.graph_volume_modes)
+                    Arc::make_mut(&mut self.annotation_scene.source_ids).insert(id, item.id);
+                    Arc::make_mut(&mut self.annotation_scene.graph_volume_modes)
                         .insert(id, graph.show_through_volume);
                     next_id += 1;
                 }
@@ -340,9 +454,10 @@ impl LocalSession {
                 )
                 .map_err(|error| SessionError::Annotation(error.to_string()))?;
                 next_annotations.push(converted);
-                Arc::make_mut(&mut self.source_annotation_ids)
+                Arc::make_mut(&mut self.annotation_scene.source_ids)
                     .insert(AnnotationId(next_id), item.id);
-                Arc::make_mut(&mut self.landmark_annotation_ids).insert(AnnotationId(next_id));
+                Arc::make_mut(&mut self.annotation_scene.landmark_ids)
+                    .insert(AnnotationId(next_id));
                 next_id = next_id
                     .checked_add(1)
                     .ok_or_else(|| SessionError::Annotation("annotation IDs exhausted".into()))?;
@@ -368,7 +483,7 @@ impl LocalSession {
                     display.extend(self.qupath_span_connectors(geometry, frame, cut, end_cut)?);
                 }
                 for geometry in display {
-                    Arc::make_mut(&mut self.source_annotation_ids)
+                    Arc::make_mut(&mut self.annotation_scene.source_ids)
                         .insert(AnnotationId(next_id), item.id);
                     if next_id >= (1_u64 << 31) {
                         return Err(SessionError::Annotation(
@@ -389,23 +504,23 @@ impl LocalSession {
                 }
             }
         }
-        self.layer_scene
+        self.annotation_scene
             .scene
             .replace_annotations(next_annotations)
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
         self.refresh_annotation_overlays();
-        self.next_annotation_id = next_id;
+        self.annotation_scene.next_id = next_id;
         Ok(())
     }
 
     pub fn source_annotation_id(&self, id: AnnotationId) -> Option<u64> {
-        self.source_annotation_ids.get(&id).copied()
+        self.annotation_scene.source_ids.get(&id).copied()
     }
 
     pub fn instance_annotation_owners(
         &self,
     ) -> &HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner> {
-        &self.instance_annotation_owners
+        &self.annotation_scene.instance_owners
     }
 
     /// Replace only ephemeral source-annotation display records. Registered physical
@@ -420,7 +535,7 @@ impl LocalSession {
         )>,
     ) -> Result<(), SessionError> {
         let mut next_annotations = self
-            .layer_scene
+            .annotation_scene
             .scene
             .annotations()
             .iter()
@@ -456,29 +571,32 @@ impl LocalSession {
             }
             next_annotations.push(annotation);
         }
-        self.layer_scene
+        self.annotation_scene
             .scene
             .replace_annotations(next_annotations)
             .map_err(|e| SessionError::Annotation(e.to_string()))?;
-        self.landmark_annotation_ids = Arc::new(landmarks);
-        self.graph_volume_modes = Arc::new(graph_modes);
-        self.source_annotation_ids = Arc::new(sources);
-        self.instance_annotation_owners = Arc::new(owners);
+        self.annotation_scene.landmark_ids = Arc::new(landmarks);
+        self.annotation_scene.graph_volume_modes = Arc::new(graph_modes);
+        self.annotation_scene.source_ids = Arc::new(sources);
+        self.annotation_scene.instance_owners = Arc::new(owners);
         self.refresh_annotation_overlays();
         Ok(())
     }
 
     /// Whether a renderer annotation was created from a typed landmark observation.
     pub fn has_embedded_graph_annotations(&self) -> bool {
-        self.graph_volume_modes.values().any(|mode| !mode)
+        self.annotation_scene
+            .graph_volume_modes
+            .values()
+            .any(|mode| !mode)
     }
 
     pub fn graph_volume_mode(&self, id: AnnotationId) -> Option<bool> {
-        self.graph_volume_modes.get(&id).copied()
+        self.annotation_scene.graph_volume_modes.get(&id).copied()
     }
 
     pub fn is_landmark_annotation(&self, id: AnnotationId) -> bool {
-        self.landmark_annotation_ids.contains(&id)
+        self.annotation_scene.landmark_ids.contains(&id)
     }
 
     /// A Z-spanning QuPath shape becomes two planar end caps and vertical edges in the 3D

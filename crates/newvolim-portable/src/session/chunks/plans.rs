@@ -18,7 +18,7 @@ impl LocalSession {
         &self,
         limits: LayerRenderLimits,
     ) -> Result<LayerRenderPlan, SessionError> {
-        let mut scene = self.layer_scene.scene.clone();
+        let mut scene = self.annotation_scene.scene.clone();
         for (id, dataset) in &self.layer_scene.datasets {
             if !dataset.time_visible {
                 if let Some(layer) = scene.layer_mut(*id) {
@@ -33,7 +33,7 @@ impl LocalSession {
     /// Callers that add another source must bind it explicitly; a layer ID alone never implies a
     /// filesystem path or channel-axis convention.
     pub fn bind_layer_to_open_dataset(&mut self, layer_id: LayerId) -> Result<(), SessionError> {
-        let layer = self.layer_scene.scene.layer(layer_id).ok_or_else(|| {
+        let layer = self.annotation_scene.scene.layer(layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
         })?;
         if layer.kind != newvolim_scene::LayerKind::Image {
@@ -138,7 +138,7 @@ impl LocalSession {
         level: u32,
         source_index: u32,
     ) -> Result<LocalLayerRenderRequest, SessionError> {
-        let layer = self.layer_scene.scene.layer(layer_id).ok_or_else(|| {
+        let layer = self.annotation_scene.scene.layer(layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
         })?;
         if layer.kind != newvolim_scene::LayerKind::Image {
@@ -300,7 +300,7 @@ impl LocalSession {
             SessionError::LayerSource("dataset has no multiscale metadata".into())
         })?;
         let mut transform = portable_axis_aligned_transform(multiscale, level as usize)?;
-        if let Some(layer) = self.layer_scene.scene.layer(layer_id) {
+        if let Some(layer) = self.annotation_scene.scene.layer(layer_id) {
             if let Some(source) = self.layer_scene.datasets.get(&layer_id) {
                 for d in 0..3 {
                     transform.scale[d] *= source.scene_unit_scale[d];

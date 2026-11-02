@@ -55,24 +55,24 @@ fn prepared_graph_binding_shares_all_revision_geometry_and_metadata() {
     );
 
     assert!(Arc::ptr_eq(
-        &frame.layer_scene.scene.shared_annotations(),
-        &prepared.layer_scene.scene.shared_annotations()
+        &frame.annotation_scene.scene.shared_annotations(),
+        &prepared.annotation_scene.scene.shared_annotations()
     ));
     assert!(Arc::ptr_eq(
-        &frame.annotation_overlays,
-        &prepared.annotation_overlays
+        &frame.annotation_scene.overlays,
+        &prepared.annotation_scene.overlays
     ));
     assert!(Arc::ptr_eq(
-        &frame.graph_volume_modes,
-        &prepared.graph_volume_modes
+        &frame.annotation_scene.graph_volume_modes,
+        &prepared.annotation_scene.graph_volume_modes
     ));
     assert!(Arc::ptr_eq(
-        &frame.source_annotation_ids,
-        &prepared.source_annotation_ids
+        &frame.annotation_scene.source_ids,
+        &prepared.annotation_scene.source_ids
     ));
     assert!(Arc::ptr_eq(
-        &frame.instance_annotation_owners,
-        &prepared.instance_annotation_owners
+        &frame.annotation_scene.instance_owners,
+        &prepared.annotation_scene.instance_owners
     ));
     assert!(Arc::ptr_eq(
         &frame.world_graph_annotations().unwrap().words,
@@ -120,7 +120,7 @@ fn palace_native_capability_admits_coregistered_scalar_channels() {
     // against Palace's paired depth attachment. A sidebar label layer therefore must not
     // evict an otherwise exact scalar scene from the native base-volume path.
     session
-        .layer_scene
+        .annotation_scene
         .scene
         .insert_layer(newvolim_scene::Layer::labels(
             LayerId(7),
@@ -132,7 +132,7 @@ fn palace_native_capability_admits_coregistered_scalar_channels() {
     assert_eq!(session.palace_native_scalar_channels().unwrap().len(), 2);
 
     let mut first = session
-        .layer_scene
+        .annotation_scene
         .scene
         .layer(LayerId(0))
         .unwrap()
@@ -227,7 +227,7 @@ BLAZE_pancreas_disc_alignment/Consecutive discs/h2760_5a_inspp_c00.ome.zarr",
     let mut session = LocalSession::default();
     session.open_local_omezarr(root).unwrap();
     session.prepare_default_portable_image_layer().unwrap();
-    let layer = session.layer_scene.scene.layers().first().unwrap();
+    let layer = session.annotation_scene.scene.layers().first().unwrap();
     let source = session.layer_scene.sources.get(&layer.id).unwrap();
     assert!(
         session.palace_native_scalar_channels().is_some(),
@@ -1173,7 +1173,7 @@ fn two_dimensional_ngff_is_admitted_as_a_singleton_z_volume() {
         [129, 307, 1]
     );
     assert_eq!(
-        session.layer_scene.scene.layers()[0].transform.scale,
+        session.annotation_scene.scene.layers()[0].transform.scale,
         [0.325, 0.325, 0.325]
     );
     assert_eq!(session.layer_channels()[0].channels[0].window_end, 255.0);
@@ -1488,7 +1488,7 @@ fn session_exposes_the_shared_bounded_layer_render_plan() {
 
     let mut session = LocalSession::default();
     session
-        .layer_scene
+        .annotation_scene
         .scene
         .insert_layer(Layer::image(
             LayerId(42),
@@ -1534,7 +1534,7 @@ fn local_layer_request_binds_c_axis_and_rejects_an_unbound_layer() {
     let mut session = LocalSession::default();
     session.open_local_omezarr(root.path()).unwrap();
     session
-        .layer_scene
+        .annotation_scene
         .scene
         .insert_layer(Layer::image(
             LayerId(17),
@@ -1826,7 +1826,7 @@ fn portable_preparation_and_admission_keep_two_active_ome_channels_separate() {
     session
         .retain_isosurface_target(LayerId(0), 1, 0.625)
         .unwrap();
-    let layer = &session.layer_scene.scene.layers()[0];
+    let layer = &session.annotation_scene.scene.layers()[0];
     assert!(layer.visible);
     assert!(!layer.channels[0].enabled);
     assert!(layer.channels[1].enabled);
@@ -1856,7 +1856,13 @@ fn portable_layer_admission_follows_the_chosen_level_in_both_array_and_transform
             .unwrap();
         let spatial: [usize; 3] = source.spatial_axes_xyz.map(|axis| axis as usize);
         let voxels: [u64; 3] = std::array::from_fn(|axis| source.shape[spatial[axis]]);
-        let layer = session.layer_scene.scene.layers().first().unwrap().clone();
+        let layer = session
+            .annotation_scene
+            .scene
+            .layers()
+            .first()
+            .unwrap()
+            .clone();
         let scale = layer.transform.scale;
         (
             voxels,

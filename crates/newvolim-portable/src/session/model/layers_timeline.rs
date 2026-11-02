@@ -12,7 +12,7 @@ impl LocalSession {
             translation: value.translation,
             placement: value.placement,
         };
-        self.layer_scene
+        self.annotation_scene
             .scene
             .layers()
             .iter()
@@ -104,7 +104,7 @@ impl LocalSession {
             .first()
             .ok_or_else(|| SessionError::LayerSource("dataset declares no levels".into()))?;
         let channels = self
-            .layer_scene
+            .annotation_scene
             .scene
             .layer(layer_id)
             .map(|layer| {
@@ -140,7 +140,7 @@ impl LocalSession {
                 .three_d_error?;
             Some(if several {
                 let name = self
-                    .layer_scene
+                    .annotation_scene
                     .scene
                     .layer(request.layer.layer_id)
                     .map(|layer| layer.name.clone())
@@ -161,13 +161,15 @@ impl LocalSession {
         layer_id: LayerId,
         visible: bool,
     ) -> Result<(), SessionError> {
-        self.layer_scene.set_layer_visible(layer_id, visible)
+        self.layer_scene
+            .set_layer_visible(&mut self.annotation_scene.scene, layer_id, visible)
     }
 
     /// Remove one added image instance. The primary image is the coordinate/navigation anchor
     /// and cannot be removed from its own dataset session.
     pub fn remove_image_layer(&mut self, layer_id: LayerId) -> Result<(), SessionError> {
-        self.layer_scene.remove_image_layer(layer_id)
+        self.layer_scene
+            .remove_image_layer(&mut self.annotation_scene.scene, layer_id)
     }
 
     /// Move an image one position in image compositing order. Non-image scene overlays retain
@@ -177,7 +179,8 @@ impl LocalSession {
         layer_id: LayerId,
         direction: i8,
     ) -> Result<(), SessionError> {
-        self.layer_scene.move_image_layer(layer_id, direction)
+        self.layer_scene
+            .move_image_layer(&mut self.annotation_scene.scene, layer_id, direction)
     }
 
     /// Apply a presentation translation while preserving the dataset's authored scale. The
@@ -188,8 +191,11 @@ impl LocalSession {
         layer_id: LayerId,
         translation: [f64; 3],
     ) -> Result<(), SessionError> {
-        self.layer_scene
-            .set_image_layer_translation(layer_id, translation)
+        self.layer_scene.set_image_layer_translation(
+            &mut self.annotation_scene.scene,
+            layer_id,
+            translation,
+        )
     }
 
     /// Apply proper physical placement after the immutable source calibration.
@@ -199,15 +205,19 @@ impl LocalSession {
         layer_id: LayerId,
         placement: newvolim_scene::RigidPlacement,
     ) -> Result<(), SessionError> {
-        self.layer_scene
-            .set_image_layer_placement(layer_id, placement)
+        self.layer_scene.set_image_layer_placement(
+            &mut self.annotation_scene.scene,
+            layer_id,
+            placement,
+        )
     }
 
     /// Whether any image layer is visible with at least one enabled channel: when none is,
     /// renderers draw overlays alone. A layer whose channels are all disabled contributes
     /// nothing to a render plan, so it counts as hidden here.
     pub fn has_visible_image_layer(&self) -> bool {
-        self.layer_scene.has_visible_image_layer()
+        self.layer_scene
+            .has_visible_image_layer(&self.annotation_scene.scene)
     }
 
     /// The narrow scene shape Palace's native scalar-volume raycaster can reproduce without
@@ -218,7 +228,7 @@ impl LocalSession {
     /// same geometry so one conservative LOD can be selected across all sources. A lone channel
     /// may instead be an isosurface.
     pub fn palace_native_scalar_channels(&self) -> Option<Vec<PalaceNativeScalarChannel>> {
-        let images = self.layer_scene.scene.layers().iter().filter(|layer| {
+        let images = self.annotation_scene.scene.layers().iter().filter(|layer| {
             layer.kind == newvolim_scene::LayerKind::Image
                 && layer.visible
                 && self
@@ -359,8 +369,13 @@ impl LocalSession {
         state: ChannelState,
         enforce_renderer_limit: bool,
     ) -> Result<(), SessionError> {
-        self.layer_scene
-            .set_channel_state(layer_id, channel, state, enforce_renderer_limit)
+        self.layer_scene.set_channel_state(
+            &mut self.annotation_scene.scene,
+            layer_id,
+            channel,
+            state,
+            enforce_renderer_limit,
+        )
     }
 
     /// Atomically replace the complete display state of every loaded image instance.
@@ -374,7 +389,7 @@ impl LocalSession {
         states: &[ImageInstanceDisplayState],
     ) -> Result<(), SessionError> {
         let image_layers = self
-            .layer_scene
+            .annotation_scene
             .scene
             .layers()
             .iter()
@@ -419,7 +434,7 @@ impl LocalSession {
                 ))
             })?;
             let layer = self
-                .layer_scene
+                .annotation_scene
                 .scene
                 .layer(*layer_id)
                 .expect("indexed image layer exists");
@@ -468,7 +483,7 @@ impl LocalSession {
         // Disable first so exchanging channels across images never observes a transient fifth.
         for layer_id in &image_layers {
             let channel_count = next
-                .layer_scene
+                .annotation_scene
                 .scene
                 .layer(*layer_id)
                 .expect("validated image layer exists")
@@ -476,7 +491,7 @@ impl LocalSession {
                 .len();
             for index in 0..channel_count {
                 let mut channel = next
-                    .layer_scene
+                    .annotation_scene
                     .scene
                     .layer(*layer_id)
                     .expect("validated image layer exists")
@@ -498,7 +513,7 @@ impl LocalSession {
             }
             for desired in &state.channels {
                 let mut channel = next
-                    .layer_scene
+                    .annotation_scene
                     .scene
                     .layer(layer_id)
                     .expect("validated image layer exists")
@@ -533,7 +548,7 @@ impl LocalSession {
         }
         let mut found = false;
         let image_layers = self
-            .layer_scene
+            .annotation_scene
             .scene
             .layers()
             .iter()
@@ -542,7 +557,7 @@ impl LocalSession {
             .collect::<Vec<_>>();
         for id in image_layers {
             let layer = self
-                .layer_scene
+                .annotation_scene
                 .scene
                 .layer_mut(id)
                 .expect("image layer still exists");

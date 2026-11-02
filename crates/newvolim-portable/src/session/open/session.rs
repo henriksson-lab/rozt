@@ -1,7 +1,7 @@
 use super::super::{
     default_publication, image_layer_for_dataset, layer_timeline, local_source_identity,
     read_array_info, read_dataset_metadata, scene_time_in_layer_units, scene_unit_conversion,
-    select_timeline_index, Arc, CachePublicationProof, DatasetMetadata, DepthScale, LayerDataset,
+    select_timeline_index, CachePublicationProof, DatasetMetadata, DepthScale, LayerDataset,
     LayerId, LocalOmeZarrSource, LocalSession, MetadataError, Path, PathBuf, PinnedDatasetVersion,
     SessionError, SessionSummary, TimeSelectionPolicy,
 };
@@ -25,7 +25,7 @@ impl LocalSession {
         &mut self,
         level: u32,
     ) -> Result<LocalOmeZarrSource, SessionError> {
-        if !self.layer_scene.scene.layers().is_empty() {
+        if !self.annotation_scene.scene.layers().is_empty() {
             return Err(SessionError::LayerSource(
                 "default portable layer can only be prepared for an empty scene".into(),
             ));
@@ -44,7 +44,7 @@ impl LocalSession {
         let (timeline, time_unit) = layer_timeline(&root, &metadata, &source)?;
         self.layer_scene.scene_time = timeline.first().copied().unwrap_or(0.0);
         let source_transform = layer.transform;
-        self.layer_scene
+        self.annotation_scene
             .scene
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
@@ -254,7 +254,7 @@ impl LocalSession {
             std::array::from_fn(|d| layer.transform.translation[d] * scene_unit_scale[d]);
         let source_transform = layer.transform;
         let enabled_channels = self
-            .layer_scene
+            .annotation_scene
             .scene
             .layers()
             .iter()
@@ -268,7 +268,7 @@ impl LocalSession {
                 remaining = remaining.saturating_sub(1);
             }
         }
-        self.layer_scene
+        self.annotation_scene
             .scene
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
@@ -360,14 +360,8 @@ impl LocalSession {
         // dataset cannot alias old source chunks. Renderer-specific packed pages still reset.
         self.chunk_runtime.reset_packed_pages();
         self.layer_scene.reset_for_dataset();
+        self.annotation_scene.reset_for_dataset();
         self.dataset_source.install(root, metadata, voxel_shape_xyz);
-        // Physical annotation coordinates are meaningful only for the dataset that supplied
-        // their NGFF transform. Never carry them into a newly opened root.
-        self.annotation_overlays = Arc::new(Vec::new());
-        self.world_graph_annotations = None;
-        self.portable_world_annotations = None;
-        self.prepared_scene_overlay = None;
-        self.next_annotation_id = 0;
         Ok(self.summary())
     }
 

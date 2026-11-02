@@ -11,7 +11,6 @@ use super::super::{
 /// a visual layer while leaving its source/cache identity or physical time selection stale.
 #[derive(Clone, Debug, Default)]
 pub(in crate::session) struct LayerSceneState {
-    pub(in crate::session) scene: Scene,
     pub(in crate::session) sources: HashMap<LayerId, LocalOmeZarrSource>,
     pub(in crate::session) datasets: HashMap<LayerId, LayerDataset>,
     /// Physical time in the primary image's declared unit. Every image layer maps this value
@@ -24,7 +23,6 @@ pub(in crate::session) struct LayerSceneState {
 
 impl LayerSceneState {
     pub(in crate::session) fn reset_for_dataset(&mut self) {
-        self.scene = Scene::default();
         self.sources.clear();
         self.datasets.clear();
         self.scene_time = 0.0;
@@ -33,16 +31,18 @@ impl LayerSceneState {
 
     pub(in crate::session) fn set_layer_visible(
         &mut self,
+        scene: &mut Scene,
         layer_id: LayerId,
         visible: bool,
     ) -> Result<(), SessionError> {
-        let layer = self.image_layer_mut(layer_id)?;
+        let layer = Self::image_layer_mut(scene, layer_id)?;
         layer.visible = visible;
         Ok(())
     }
 
     pub(in crate::session) fn remove_image_layer(
         &mut self,
+        scene: &mut Scene,
         layer_id: LayerId,
     ) -> Result<(), SessionError> {
         if layer_id == LayerId(0) {
@@ -50,8 +50,8 @@ impl LayerSceneState {
                 "the primary image cannot be removed from its dataset session".into(),
             ));
         }
-        self.image_layer(layer_id)?;
-        self.scene.remove_layer(layer_id);
+        Self::image_layer(scene, layer_id)?;
+        scene.remove_layer(layer_id);
         self.sources.remove(&layer_id);
         self.datasets.remove(&layer_id);
         Ok(())
@@ -59,6 +59,7 @@ impl LayerSceneState {
 
     pub(in crate::session) fn move_image_layer(
         &mut self,
+        scene: &mut Scene,
         layer_id: LayerId,
         direction: i8,
     ) -> Result<(), SessionError> {
@@ -67,8 +68,7 @@ impl LayerSceneState {
                 "image layer direction must be -1 or 1".into(),
             ));
         }
-        let images = self
-            .scene
+        let images = scene
             .layers()
             .iter()
             .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
@@ -86,7 +86,7 @@ impl LayerSceneState {
             (index + 1 < images.len()).then_some(index + 1)
         };
         if let Some(other) = other {
-            self.scene
+            scene
                 .swap_layers(layer_id, images[other])
                 .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         }
@@ -95,10 +95,11 @@ impl LayerSceneState {
 
     pub(in crate::session) fn set_image_layer_translation(
         &mut self,
+        scene: &mut Scene,
         layer_id: LayerId,
         translation: [f64; 3],
     ) -> Result<(), SessionError> {
-        let layer = self.image_layer_mut(layer_id)?;
+        let layer = Self::image_layer_mut(scene, layer_id)?;
         layer.transform = LayerTransform::new(layer.transform.scale, translation)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         Ok(())
@@ -106,11 +107,12 @@ impl LayerSceneState {
 
     pub(in crate::session) fn set_image_layer_placement(
         &mut self,
+        scene: &mut Scene,
         layer_id: LayerId,
         placement: newvolim_scene::RigidPlacement,
     ) -> Result<(), SessionError> {
         let placement = placement.validated().map_err(SessionError::LayerSource)?;
-        let layer = self.image_layer(layer_id)?;
+        let layer = Self::image_layer(scene, layer_id)?;
         let authored = self
             .datasets
             .get(&layer_id)
@@ -119,12 +121,12 @@ impl LayerSceneState {
         let transformed = authored
             .with_placement(placement)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-        self.image_layer_mut(layer_id)?.transform = transformed;
+        Self::image_layer_mut(scene, layer_id)?.transform = transformed;
         Ok(())
     }
 
-    pub(in crate::session) fn has_visible_image_layer(&self) -> bool {
-        self.scene.layers().iter().any(|layer| {
+    pub(in crate::session) fn has_visible_image_layer(&self, scene: &Scene) -> bool {
+        scene.layers().iter().any(|layer| {
             layer.kind == newvolim_scene::LayerKind::Image
                 && layer.visible
                 && self
@@ -137,6 +139,7 @@ impl LayerSceneState {
 
     pub(in crate::session) fn set_channel_state(
         &mut self,
+        scene: &mut Scene,
         layer_id: LayerId,
         channel: usize,
         state: ChannelState,
@@ -150,8 +153,7 @@ impl LayerSceneState {
                 state.opacity
             )));
         }
-        let enabled_elsewhere = self
-            .scene
+        let enabled_elsewhere = scene
             .layers()
             .iter()
             .flat_map(|layer| {
@@ -171,7 +173,7 @@ impl LayerSceneState {
                     .into(),
             ));
         }
-        let layer = self.image_layer_mut(layer_id)?;
+        let layer = Self::image_layer_mut(scene, layer_id)?;
         if channel >= layer.channels.len() {
             return Err(SessionError::LayerSource(format!(
                 "layer {} has {} channels, so channel {channel} does not exist",
@@ -257,8 +259,11 @@ impl LayerSceneState {
         self.set_timepoint(self.timepoint())
     }
 
-    fn image_layer(&self, layer_id: LayerId) -> Result<&newvolim_scene::Layer, SessionError> {
-        let layer = self.scene.layer(layer_id).ok_or_else(|| {
+    fn image_layer(
+        scene: &Scene,
+        layer_id: LayerId,
+    ) -> Result<&newvolim_scene::Layer, SessionError> {
+        let layer = scene.layer(layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
         })?;
         if layer.kind != newvolim_scene::LayerKind::Image {
@@ -271,10 +276,10 @@ impl LayerSceneState {
     }
 
     fn image_layer_mut(
-        &mut self,
+        scene: &mut Scene,
         layer_id: LayerId,
     ) -> Result<&mut newvolim_scene::Layer, SessionError> {
-        let layer = self.scene.layer_mut(layer_id).ok_or_else(|| {
+        let layer = scene.layer_mut(layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
         })?;
         if layer.kind != newvolim_scene::LayerKind::Image {

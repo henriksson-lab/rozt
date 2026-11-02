@@ -1,17 +1,19 @@
+use super::super::model::{AnnotationSceneState, DatasetSourceState};
 use super::super::{
-    fs, Annotation, AnnotationDocument, AnnotationGeometry, AnnotationId, LocalSession, Path,
-    Scene, SessionError, ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,
+    fs, Annotation, AnnotationDocument, AnnotationGeometry, AnnotationId, Path, Scene,
+    SessionError, ANNOTATION_DOCUMENT_VERSION, MAX_ANNOTATION_VERTICES,
 };
 
-impl LocalSession {
+impl AnnotationSceneState {
     /// Projects the visible perimeter of a persisted annotation to display-only level-zero voxel
     /// points. Rectangles and ellipses deliberately become their outlines here: physical scene
     /// geometry remains authoritative while the 2D canvas receives enough points to draw the
     /// same shape without inventing a voxel-aligned ROI.
     /// A caller must keep the physical geometry as the source of truth and avoid drawing a
     /// marker if any vertex cannot be inverted safely.
-    pub fn annotation_voxel_points(
+    pub(in crate::session) fn annotation_voxel_points(
         &self,
+        dataset_source: &DatasetSourceState,
         annotation: &Annotation,
     ) -> Result<Vec<[u64; 3]>, SessionError> {
         let points: Vec<[f64; 3]> = match &annotation.geometry {
@@ -42,35 +44,38 @@ impl LocalSession {
         points
             .iter()
             .copied()
-            .map(|physical| self.physical_point_voxel_xyz(physical))
+            .map(|physical| dataset_source.physical_point_voxel_xyz(physical))
             .collect()
     }
 
     /// Removes an annotation by its stable session-local identifier. Coordinates remain owned by
     /// the scene until this explicit operation; reopening a dataset is the other deliberate
     /// reset boundary.
-    pub fn remove_annotation(&mut self, id: AnnotationId) -> Result<Annotation, SessionError> {
-        let removed = self
-            .layer_scene
-            .scene
-            .remove_annotation(id)
-            .ok_or_else(|| {
-                SessionError::Annotation(format!("annotation {} does not exist", id.0))
-            })?;
-        self.refresh_annotation_overlays();
+    pub(in crate::session) fn remove_annotation(
+        &mut self,
+        id: AnnotationId,
+    ) -> Result<Annotation, SessionError> {
+        let removed = self.scene.remove_annotation(id).ok_or_else(|| {
+            SessionError::Annotation(format!("annotation {} does not exist", id.0))
+        })?;
         Ok(removed)
     }
 
     /// Export only stable physical annotation state. This is an explicit desktop action; the
     /// app never writes annotations merely by opening a dataset.
-    pub fn export_annotations(&self, path: impl AsRef<Path>) -> Result<(), SessionError> {
-        let dataset_root = self.dataset_source.root().ok_or_else(|| {
+    pub(in crate::session) fn export_annotations(
+        &self,
+        dataset_source: &DatasetSourceState,
+        path: impl AsRef<Path>,
+    ) -> Result<(), SessionError> {
+        let dataset_root = dataset_source.root().ok_or_else(|| {
             SessionError::AnnotationDocument(
                 "open an OME-Zarr dataset before exporting annotations".into(),
             )
         })?;
         let document = AnnotationDocument {
             format_version: if self
+                .scene
                 .annotations()
                 .iter()
                 .any(|a| matches!(a.geometry, AnnotationGeometry::TriangleMesh { .. }))
@@ -80,8 +85,8 @@ impl LocalSession {
                 1
             },
             dataset_root: dataset_root.display().to_string(),
-            coordinate_units: self.annotation_coordinate_units(),
-            annotations: self.annotations().to_vec(),
+            coordinate_units: Self::annotation_coordinate_units(dataset_source),
+            annotations: self.scene.annotations().to_vec(),
         };
         let encoded = serde_json::to_vec_pretty(&document)
             .map_err(|error| SessionError::AnnotationDocument(error.to_string()))?;
@@ -91,17 +96,25 @@ impl LocalSession {
 
     /// Validate the entire document before changing session state. Importing annotations for a
     /// different canonical root is rejected rather than relying on coincidental voxel geometry.
-    pub fn import_annotations(&mut self, path: impl AsRef<Path>) -> Result<(), SessionError> {
-        self.import_annotation_document(path.as_ref(), false)
+    pub(in crate::session) fn import_annotations(
+        &mut self,
+        dataset_source: &DatasetSourceState,
+        path: impl AsRef<Path>,
+    ) -> Result<(), SessionError> {
+        self.import_annotation_document(dataset_source, path.as_ref(), false)
     }
 
     /// Merge a dataset-bound document atomically, assigning fresh IDs while retaining existing annotations.
-    pub fn merge_annotations(&mut self, path: impl AsRef<Path>) -> Result<(), SessionError> {
-        self.import_annotation_document(path.as_ref(), true)
+    pub(in crate::session) fn merge_annotations(
+        &mut self,
+        dataset_source: &DatasetSourceState,
+        path: impl AsRef<Path>,
+    ) -> Result<(), SessionError> {
+        self.import_annotation_document(dataset_source, path.as_ref(), true)
     }
 
-    pub(super) fn annotation_coordinate_units(&self) -> Option<String> {
-        let (_, units) = self.spatial_calibration().ok()?;
+    fn annotation_coordinate_units(dataset_source: &DatasetSourceState) -> Option<String> {
+        let (_, units) = dataset_source.spatial_calibration().ok()?;
         let first = units[0].clone()?;
         units
             .iter()
@@ -109,8 +122,9 @@ impl LocalSession {
             .then_some(first)
     }
 
-    pub(super) fn import_annotation_document(
+    pub(in crate::session) fn import_annotation_document(
         &mut self,
+        dataset_source: &DatasetSourceState,
         path: &Path,
         merge: bool,
     ) -> Result<(), SessionError> {
@@ -124,7 +138,7 @@ impl LocalSession {
                 document.format_version
             )));
         }
-        let dataset_root = self.dataset_source.root().ok_or_else(|| {
+        let dataset_root = dataset_source.root().ok_or_else(|| {
             SessionError::AnnotationDocument(
                 "open an OME-Zarr dataset before importing annotations".into(),
             )
@@ -141,7 +155,7 @@ impl LocalSession {
         if has_mesh
             && (document.format_version < 2
                 || document.coordinate_units.is_none()
-                || document.coordinate_units != self.annotation_coordinate_units())
+                || document.coordinate_units != Self::annotation_coordinate_units(dataset_source))
         {
             return Err(SessionError::AnnotationDocument(
                 "mesh document requires version 2 and matching explicit physical coordinate units"
@@ -149,15 +163,11 @@ impl LocalSession {
             ));
         }
         let mut scene = if merge {
-            self.layer_scene.scene.clone()
+            self.scene.clone()
         } else {
             Scene::default()
         };
-        let mut next_annotation_id = if merge {
-            self.next_annotation_id
-        } else {
-            0_u64
-        };
+        let mut next_annotation_id = if merge { self.next_id } else { 0_u64 };
         for mut annotation in document.annotations {
             if merge {
                 annotation.id = AnnotationId(next_annotation_id);
@@ -176,9 +186,8 @@ impl LocalSession {
                 .insert_annotation(annotation)
                 .map_err(|error| SessionError::AnnotationDocument(error.to_string()))?;
         }
-        self.layer_scene.scene = scene;
-        self.refresh_annotation_overlays();
-        self.next_annotation_id = next_annotation_id;
+        self.scene = scene;
+        self.next_id = next_annotation_id;
         Ok(())
     }
 
@@ -186,7 +195,7 @@ impl LocalSession {
     /// place annotations on a pixel's own ray at a chosen distance from the first-opacity
     /// surface, which only means something if the point is *exactly* there.
     #[cfg(test)]
-    pub fn add_point_annotation_physical(
+    pub(in crate::session) fn add_point_annotation_physical(
         &mut self,
         label: impl Into<String>,
         physical: [f64; 3],
@@ -201,21 +210,23 @@ impl LocalSession {
     /// Add a point from the linked slice crosshair. `voxel_xyz` is converted through the first
     /// displayed NGFF level before being retained, so annotations never encode an accidental
     /// cubic-voxel assumption.
-    pub fn add_point_annotation(
+    pub(in crate::session) fn add_point_annotation(
         &mut self,
+        dataset_source: &DatasetSourceState,
         label: impl Into<String>,
         voxel_xyz: [u64; 3],
     ) -> Result<Annotation, SessionError> {
-        self.validate_voxel_point(voxel_xyz)?;
-        let physical = self.physical_point(voxel_xyz)?;
+        dataset_source.validate_voxel_point(voxel_xyz)?;
+        let physical = dataset_source.physical_point(voxel_xyz)?;
         self.insert_annotation(label, AnnotationGeometry::Point(physical))
     }
 
     /// Add a polygon from level-zero voxel vertices. The persisted geometry is converted through
     /// the declared NGFF transform point-by-point, so a planar 2D ROI remains physically correct
     /// on anisotropic data rather than storing display-pixel or cubic-voxel coordinates.
-    pub fn add_polygon_annotation(
+    pub(in crate::session) fn add_polygon_annotation(
         &mut self,
+        dataset_source: &DatasetSourceState,
         label: impl Into<String>,
         voxel_points: impl IntoIterator<Item = [u64; 3]>,
     ) -> Result<Annotation, SessionError> {
@@ -234,8 +245,8 @@ impl LocalSession {
         let physical = voxel_points
             .into_iter()
             .map(|point| {
-                self.validate_voxel_point(point)?;
-                self.physical_point(point)
+                dataset_source.validate_voxel_point(point)?;
+                dataset_source.physical_point(point)
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.insert_annotation(label, AnnotationGeometry::Polygon(physical))
@@ -244,34 +255,36 @@ impl LocalSession {
     /// Add an axis-aligned-on-the-selected-slice rectangle from opposite level-zero voxel
     /// corners. The resulting centre and half axes remain fully physical, so anisotropic and
     /// affine NGFF datasets do not acquire display-pixel geometry.
-    pub fn add_rectangle_annotation(
+    pub(in crate::session) fn add_rectangle_annotation(
         &mut self,
+        dataset_source: &DatasetSourceState,
         label: impl Into<String>,
         first: [u64; 3],
         opposite: [u64; 3],
     ) -> Result<Annotation, SessionError> {
-        let (center, half_axes) = self.planar_roi_basis(first, opposite)?;
+        let (center, half_axes) = Self::planar_roi_basis(dataset_source, first, opposite)?;
         self.insert_annotation(label, AnnotationGeometry::Rectangle { center, half_axes })
     }
 
     /// Add an ellipse inscribed in the rectangle defined by two opposite voxel corners.
-    pub fn add_ellipse_annotation(
+    pub(in crate::session) fn add_ellipse_annotation(
         &mut self,
+        dataset_source: &DatasetSourceState,
         label: impl Into<String>,
         first: [u64; 3],
         opposite: [u64; 3],
     ) -> Result<Annotation, SessionError> {
-        let (center, radii) = self.planar_roi_basis(first, opposite)?;
+        let (center, radii) = Self::planar_roi_basis(dataset_source, first, opposite)?;
         self.insert_annotation(label, AnnotationGeometry::Ellipse { center, radii })
     }
 
-    pub(super) fn planar_roi_basis(
-        &self,
+    fn planar_roi_basis(
+        dataset_source: &DatasetSourceState,
         first: [u64; 3],
         opposite: [u64; 3],
     ) -> Result<([f64; 3], [[f64; 3]; 2]), SessionError> {
-        self.validate_voxel_point(first)?;
-        self.validate_voxel_point(opposite)?;
+        dataset_source.validate_voxel_point(first)?;
+        dataset_source.validate_voxel_point(opposite)?;
         let fixed_axes = (0..3).filter(|&axis| first[axis] == opposite[axis]).count();
         if fixed_axes != 1 {
             return Err(SessionError::Annotation(
@@ -285,10 +298,10 @@ impl LocalSession {
         first_axis[varying[0]] = opposite[varying[0]];
         let mut second_axis = first;
         second_axis[varying[1]] = opposite[varying[1]];
-        let first_physical = self.physical_point(first)?;
-        let opposite_physical = self.physical_point(opposite)?;
-        let first_axis_physical = self.physical_point(first_axis)?;
-        let second_axis_physical = self.physical_point(second_axis)?;
+        let first_physical = dataset_source.physical_point(first)?;
+        let opposite_physical = dataset_source.physical_point(opposite)?;
+        let first_axis_physical = dataset_source.physical_point(first_axis)?;
+        let second_axis_physical = dataset_source.physical_point(second_axis)?;
         Ok((
             std::array::from_fn(|axis| (first_physical[axis] + opposite_physical[axis]) * 0.5),
             [
@@ -302,31 +315,21 @@ impl LocalSession {
         ))
     }
 
-    pub(super) fn insert_annotation(
+    pub(in crate::session) fn insert_annotation(
         &mut self,
         label: impl Into<String>,
         geometry: AnnotationGeometry,
     ) -> Result<Annotation, SessionError> {
-        let id = AnnotationId(self.next_annotation_id);
-        let next_annotation_id = self.next_annotation_id.checked_add(1).ok_or_else(|| {
+        let id = AnnotationId(self.next_id);
+        let next_annotation_id = self.next_id.checked_add(1).ok_or_else(|| {
             SessionError::Annotation("annotation identifier space is exhausted".into())
         })?;
         let annotation = Annotation::new(id, label, geometry, [255, 216, 72])
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
-        self.layer_scene
-            .scene
+        self.scene
             .insert_annotation(annotation.clone())
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
-        self.refresh_annotation_overlays();
-        self.next_annotation_id = next_annotation_id;
+        self.next_id = next_annotation_id;
         Ok(annotation)
-    }
-
-    pub(super) fn validate_voxel_point(&self, voxel_xyz: [u64; 3]) -> Result<(), SessionError> {
-        self.dataset_source.validate_voxel_point(voxel_xyz)
-    }
-
-    pub(super) fn physical_point(&self, voxel_xyz: [u64; 3]) -> Result<[f64; 3], SessionError> {
-        self.dataset_source.physical_point(voxel_xyz)
     }
 }
