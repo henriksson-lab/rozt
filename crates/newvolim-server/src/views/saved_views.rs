@@ -1,7 +1,7 @@
 use crate::render::context::MOVIE_THUMBNAIL_RENDER_LOCK;
 use crate::render::frame::service::render_volume_frame;
 use crate::{
-    app_state::AppState,
+    app_state::SavedViewRouteState,
     auth_store::Identity,
     dataset_identity,
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
@@ -25,7 +25,7 @@ use palace_frame::{CameraControls, FrameSize};
 use std::sync::Mutex;
 
 pub(crate) async fn list_movies(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<MovieProjectSummary>>, CanonicalApiError> {
@@ -38,7 +38,7 @@ pub(crate) async fn list_movies(
 }
 
 pub(crate) async fn list_bookmarks(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<newvolim_protocol::BookmarkSummary>>, CanonicalApiError> {
@@ -51,7 +51,7 @@ pub(crate) async fn list_bookmarks(
 }
 
 pub(crate) async fn create_bookmark(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<newvolim_protocol::BookmarkCreate>,
@@ -66,7 +66,7 @@ pub(crate) async fn create_bookmark(
 }
 
 pub(crate) async fn get_bookmark(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<Json<newvolim_protocol::Bookmark>, CanonicalApiError> {
@@ -79,7 +79,7 @@ pub(crate) async fn get_bookmark(
 }
 
 pub(crate) async fn update_bookmark(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(request): Json<newvolim_protocol::BookmarkUpdate>,
@@ -102,7 +102,7 @@ pub(crate) async fn update_bookmark(
 }
 
 pub(crate) async fn delete_bookmark(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, CanonicalApiError> {
@@ -115,7 +115,7 @@ pub(crate) async fn delete_bookmark(
 }
 
 pub(crate) async fn share_bookmark(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<(StatusCode, Json<newvolim_protocol::ShareLink>), CanonicalApiError> {
@@ -128,7 +128,7 @@ pub(crate) async fn share_bookmark(
 }
 
 pub(crate) async fn share_current_view(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<newvolim_protocol::ShareCurrentView>,
@@ -143,7 +143,7 @@ pub(crate) async fn share_current_view(
 }
 
 pub(crate) async fn list_shared_views(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<newvolim_protocol::SharedViewSummary>>, CanonicalApiError> {
@@ -156,7 +156,7 @@ pub(crate) async fn list_shared_views(
 }
 
 pub(crate) async fn get_shared_view(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     AxumPath(token): AxumPath<String>,
 ) -> Result<Json<newvolim_protocol::SharedView>, CanonicalApiError> {
     let value = state
@@ -168,7 +168,7 @@ pub(crate) async fn get_shared_view(
 }
 
 pub(crate) async fn revoke_shared_view(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(token): AxumPath<String>,
 ) -> Result<StatusCode, CanonicalApiError> {
@@ -198,7 +198,7 @@ fn require_movie_placement_support(
 }
 
 pub(crate) async fn create_movie(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(mut request): Json<MovieProjectCreate>,
@@ -226,7 +226,7 @@ pub(crate) async fn create_movie(
 }
 
 pub(crate) async fn get_movie(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<Json<MovieProject>, CanonicalApiError> {
@@ -239,7 +239,7 @@ pub(crate) async fn get_movie(
 }
 
 pub(crate) async fn movie_keyframe_thumbnail(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id, keyframe)): AxumPath<(String, String, String)>,
 ) -> Result<BinaryRouteResponse<endpoints::MoviesThumbnail>, CanonicalApiError> {
@@ -401,7 +401,7 @@ pub(crate) async fn movie_keyframe_thumbnail(
 }
 
 pub(crate) async fn update_movie(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(mut request): Json<MovieProjectUpdate>,
@@ -511,7 +511,7 @@ fn hydrate_movie_scene_revisions(
 }
 
 pub(crate) async fn delete_movie(
-    State(state): State<AppState>,
+    State(state): State<SavedViewRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, CanonicalApiError> {

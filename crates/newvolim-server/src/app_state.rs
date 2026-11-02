@@ -132,6 +132,58 @@ pub(super) struct AnnotationSnapshotRouteState {
     pub(super) auth: AuthStore,
 }
 
+#[derive(Clone)]
+pub(super) struct SavedViewRouteState {
+    catalog: CatalogSnapshotStore,
+    catalog_scan: CatalogScanCoordinator,
+    registry_config: RegistryConfig,
+    pub(super) sessions: SessionStore,
+    pub(super) auth: AuthStore,
+    pub(super) annotations: AnnotationStore,
+    pub(super) features: FeatureStore,
+    pub(super) movies: MovieStore,
+    pub(super) views: ViewStore,
+}
+
+impl axum::extract::FromRef<AppState> for SavedViewRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+            auth: state.auth.clone(),
+            annotations: state.annotations.clone(),
+            features: state.features.clone(),
+            movies: state.movies.clone(),
+            views: state.views.clone(),
+        }
+    }
+}
+
+impl SavedViewRouteState {
+    fn catalog_access(&self) -> CatalogAccess<'_> {
+        CatalogAccess::new(
+            &self.catalog,
+            &self.catalog_scan,
+            &self.registry_config,
+            &self.sessions,
+        )
+    }
+
+    pub(super) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+        self.catalog_access().snapshot()
+    }
+
+    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_dataset(locator)
+    }
+
+    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_features(locator)
+    }
+}
+
 impl axum::extract::FromRef<AppState> for AnnotationSnapshotRouteState {
     fn from_ref(state: &AppState) -> Self {
         Self {
