@@ -58,6 +58,35 @@ ownership.
 - [ ] Internal facade/re-export-chain checks.
 - [ ] A restricted server crate-root item/import policy.
 
+## UI findings
+
+- [ ] Fix `RawLabelTileKey` to contain the full `DatasetAuthority`, including `source_id`, and add a
+      cross-source collision regression while preserving the shared aggregate cache.
+- [ ] Migrate annotation, SAM, measurement, movie, tracking, and render requests from raw Session
+      identity/admission calls to `DatasetRequestContext` plus narrow owner/effect handles. Add a
+      corresponding connection/origin request context for non-dataset jobs.
+- [ ] Break the UI's 61-module dependency cycle. Move pure plane/annotation helpers out of view
+      modules, replace the broad `app` prelude with canonical imports, and enforce
+      `core/domain <- services <- application <- view`.
+- [ ] Remove direct HTTP/request lifecycle ownership from presentation modules. Views emit typed
+      commands and consume projections; controllers own admission, cancellation, and transport.
+- [ ] Semantically decompose `OrthoPane` into gesture state, projection, tile surface, and overlay
+      composition without duplicating or partitioning shared cache owners.
+- [ ] Semantically decompose `JobsPage` into typed draft owners/components, one launch coordinator,
+      and a job-detail projection; eliminate its 62 unrelated local signals.
+- [ ] Split `MeasurementDomainStore`, `RenderStore`, and UI `JobStore` by domain state, request/
+      transport lifecycle, presentation cache, DOM handles, and GPU resource ownership.
+- [ ] Continue moving feature request/mutation workflows off Session while retaining dataset/tab
+      lifecycle and genuine cross-capability coordination.
+- [ ] Complete typed shell ownership for notice, busy, layout, status, and error; remove raw writable
+      shell signals from feature code.
+- [ ] Remove UI compatibility/re-export facades and API child-to-root backreferences; import
+      canonical owners directly.
+- [ ] Tighten Session and resource visibility and replace broad callable surfaces with typed command
+      ports.
+- [ ] Remove residual empty/one-child directories and co-locate `PlateDisplayKey` conversion with
+      its owner.
+
 Round two must rerun independent audits after these items are fixed; it is not a reclassification of
 this list. Every actionable finding is fixed or explicitly justified before the main reorganization
 plan can be marked complete.
