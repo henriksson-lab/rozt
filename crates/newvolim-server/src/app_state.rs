@@ -53,6 +53,51 @@ pub(super) struct AppState {
     pub(super) next_session_id: Arc<AtomicU64>,
 }
 
+/// Narrow authority installed for object/measurement feature routes.
+#[derive(Clone)]
+pub(super) struct FeatureRouteState {
+    catalog: CatalogSnapshotStore,
+    catalog_scan: CatalogScanCoordinator,
+    registry_config: RegistryConfig,
+    sessions: SessionStore,
+    pub(super) features: FeatureStore,
+}
+
+impl axum::extract::FromRef<AppState> for FeatureRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+            features: state.features.clone(),
+        }
+    }
+}
+
+impl FeatureRouteState {
+    fn catalog_access(&self) -> CatalogAccess<'_> {
+        CatalogAccess::new(
+            &self.catalog,
+            &self.catalog_scan,
+            &self.registry_config,
+            &self.sessions,
+        )
+    }
+
+    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_features(locator)
+    }
+
+    pub(super) fn resolve_canonical_dataset_record(
+        &self,
+        locator: &str,
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
+        self.catalog_access()
+            .resolve_canonical_dataset_record(locator)
+    }
+}
+
 impl AppState {
     fn catalog_access(&self) -> CatalogAccess<'_> {
         CatalogAccess::new(
