@@ -6,6 +6,7 @@ use super::definition_model::{
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobResourcePolicy,
 };
 use super::definition_registry::DefinitionRegistry;
+use super::legacy_result::LegacyDefinitionAuthority;
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
     ResolvedJobInput, ResolvedSeparateOutput,
@@ -585,6 +586,10 @@ impl CleanupPort for JobStore {
         self.repository.root()
     }
 
+    fn legacy_definitions(&self) -> LegacyDefinitionAuthority {
+        LegacyDefinitionAuthority::new(self.definition_registry)
+    }
+
     fn lock_jobs(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {
         self.repository.lock()
     }
@@ -1043,7 +1048,12 @@ impl JobStore {
         };
         let store = Self {
             definition_registry,
-            repository: JobRepository::new(root, projection_revision, projection_events),
+            repository: JobRepository::new(
+                LegacyDefinitionAuthority::new(definition_registry),
+                root,
+                projection_revision,
+                projection_events,
+            ),
             admission_lock: Arc::new(Mutex::new(())),
             profile: JobResources {
                 profile_id: "local-default".into(),

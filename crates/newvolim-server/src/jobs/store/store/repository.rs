@@ -498,11 +498,16 @@ impl JobRepository {
         let result = result_path
             .is_file()
             .then(|| {
-                read_json(&result_path)
-                    .and_then(|value| decode_legacy_result(&job.manifest.definition_id, value))
+                read_json(&result_path).and_then(|value| {
+                    decode_legacy_result(
+                        self.legacy_definitions(),
+                        &job.manifest.definition_id,
+                        value,
+                    )
+                })
             })
             .transpose()?;
-        let viewer_links = viewer_links(&job.summary, result.as_ref());
+        let viewer_links = viewer_links(self.legacy_definitions(), &job.summary, result.as_ref());
         Ok(JobDetail {
             summary: self.projected_summary(job.summary),
             manifest: job.manifest,

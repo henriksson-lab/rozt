@@ -9,12 +9,14 @@ use std::{
 use newvolim_protocol::{DatasetId, JobDetail, JobEvent, JobManifest, JobSummary};
 
 use crate::batch_backend::{BackendHandle, BatchBackend};
+use crate::jobs::store::legacy_result::LegacyDefinitionAuthority;
 use crate::jobs::store::model::{DatasetPublication, JobOutputRoot, ResolvedSeparateOutput};
 
 use super::repository_model::StoredJob;
 
 pub(super) trait CleanupPort: Clone + Send + Sync + 'static {
     fn root(&self) -> &Path;
+    fn legacy_definitions(&self) -> LegacyDefinitionAuthority;
     fn lock_jobs(&self) -> Result<MutexGuard<'_, HashMap<String, StoredJob>>, String>;
     fn commit_summary_change<R>(
         &self,

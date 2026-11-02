@@ -517,8 +517,13 @@ impl JobCleanup {
             let result = result_path
                 .is_file()
                 .then(|| {
-                    read_json(&result_path)
-                        .and_then(|value| decode_legacy_result(&job.manifest.definition_id, value))
+                    read_json(&result_path).and_then(|value| {
+                        decode_legacy_result(
+                            store.legacy_definitions(),
+                            &job.manifest.definition_id,
+                            value,
+                        )
+                    })
                 })
                 .transpose()?;
             details.push(JobDetail {

@@ -759,6 +759,28 @@ while IFS=: read -r source line content; do
     status=1
 done < <(rg -n '\bDatasetTabOwner\b' crates/newvolim-ui/src/app -g '*.rs' || true)
 
+# Ordered annotation CRUD is an independently owned application workflow. Session keeps only
+# UI-friendly delegators; transport, write-lane ordering, stale admission, peer refresh, and shell
+# effects stay in the mutation controller rather than spreading across Session impl blocks.
+if rg -n 'endpoints::Annotations(Add|Update|Delete|SaveTo|InstanceSources)\b' \
+    crates/newvolim-ui/src/app/application/session/annotations.rs \
+    crates/newvolim-ui/src/app/application/session/instance_annotations.rs >/dev/null; then
+    echo 'annotation CRUD transport must remain in AnnotationMutationController' >&2
+    status=1
+fi
+
+if rg -n 'super::Session|use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-ui/src/app/application/session/annotation_mutation_controller.rs >/dev/null; then
+    echo 'AnnotationMutationController must not depend on the Session composition root' >&2
+    status=1
+fi
+
+if rg --files crates/newvolim-ui/src/app/application/session \
+    | rg '/annotations/.*legacy' >/dev/null; then
+    echo 'temporary annotation mutation compatibility modules must not remain' >&2
+    status=1
+fi
+
 if rg -n '^(struct (ClipboardViewPosition|CachedVolumeFrame|VolumeRequestStart|VolumeInteractionTelemetry|VolumeInteractionProfile|DatasetResourceKey)|enum VolumeFramePresentation|async fn (write_browser_clipboard|read_view_position_text|dispatch_on_gpu)|fn (write_legacy_browser_clipboard|install_shader|projected_annotations_from_words|should_present_server_volume_frame|unrenderable_text))\b' \
     crates/newvolim-ui/src/app.rs >/dev/null; then
     echo 'browser/render/resource implementation must not return to the UI composition root' >&2
@@ -1124,6 +1146,14 @@ fi
 if rg -n '\b(ServerJobDefinition|execute_external)\b' \
     crates/newvolim-server/src/jobs/runner/mod.rs >/dev/null; then
     echo 'job runner must invoke typed execution authority without importing store definition traits' >&2
+    status=1
+fi
+
+# V1 compatibility decoding receives exactly the installed-definition authority it needs. It
+# must not rediscover the process-global registry through the store composition root.
+if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b|^use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-server/src/jobs/store/legacy_result.rs >/dev/null; then
+    echo 'legacy job decoding must use injected definition authority, not store composition' >&2
     status=1
 fi
 

@@ -6,9 +6,11 @@ use super::{
     Mutex, Ordering, Path, PathBuf,
 };
 use crate::jobs::store::definition_descriptor;
+use crate::jobs::store::legacy_result::LegacyDefinitionAuthority;
 
 #[derive(Clone)]
 pub(super) struct JobRepository {
+    legacy_definitions: LegacyDefinitionAuthority,
     root: Arc<PathBuf>,
     jobs: Arc<Mutex<HashMap<String, StoredJob>>>,
     launch_state_lock: Arc<Mutex<()>>,
@@ -20,11 +22,13 @@ pub(super) struct JobRepository {
 
 impl JobRepository {
     pub(super) fn new(
+        legacy_definitions: LegacyDefinitionAuthority,
         root: PathBuf,
         projection_revision: u64,
         projection_events: broadcast::Sender<JobProjectionEvent>,
     ) -> Self {
         Self {
+            legacy_definitions,
             root: Arc::new(root),
             jobs: Default::default(),
             launch_state_lock: Default::default(),
@@ -41,6 +45,10 @@ impl JobRepository {
 
     pub(super) fn launch_state_lock(&self) -> &Mutex<()> {
         self.launch_state_lock.as_ref()
+    }
+
+    pub(super) fn legacy_definitions(&self) -> LegacyDefinitionAuthority {
+        self.legacy_definitions
     }
 
     pub(super) fn lock(

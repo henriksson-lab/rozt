@@ -5,9 +5,35 @@ use newvolim_protocol::{
 };
 use serde_json::Value;
 
-use super::{definition_descriptor, DEFINITION_REGISTRY};
+use super::definition_registry::DefinitionRegistry;
+
+/// The deliberately narrow installed-definition authority needed while reading V1 records.
+///
+/// Keeping this handle beside the compatibility codec prevents persistence adapters from
+/// reaching back into the job-store composition module for its process-global registry.
+#[derive(Clone, Copy)]
+pub(super) struct LegacyDefinitionAuthority {
+    registry: &'static DefinitionRegistry,
+}
+
+impl LegacyDefinitionAuthority {
+    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+        Self { registry }
+    }
+
+    fn decode_result(self, id: &str, value: Value) -> Result<JobResultDocument, String> {
+        self.registry.decode_result(id, value)
+    }
+
+    fn publishes_viewer_output(self, id: &str) -> Result<bool, String> {
+        self.registry
+            .descriptor(id)
+            .map(|descriptor| descriptor.publishes_viewer_output)
+    }
+}
 
 pub(super) fn viewer_links(
+    definitions: LegacyDefinitionAuthority,
     summary: &JobSummary,
     result: Option<&JobResultDocument>,
 ) -> Vec<JobViewerLink> {
@@ -18,8 +44,9 @@ pub(super) fn viewer_links(
         return emitted.to_vec();
     }
     if summary.state != JobLifecycleState::Succeeded
-        || definition_descriptor(&summary.definition_id)
-            .is_ok_and(|descriptor| !descriptor.publishes_viewer_output)
+        || definitions
+            .publishes_viewer_output(&summary.definition_id)
+            .is_ok_and(|publishes| !publishes)
     {
         return Vec::new();
     }
@@ -49,11 +76,12 @@ pub(super) fn legacy_dataset(value: &Value, field: &str) -> Option<DatasetId> {
 }
 
 pub(super) fn decode_legacy_result(
+    definitions: LegacyDefinitionAuthority,
     definition_id: &str,
     value: Value,
 ) -> Result<JobResultDocument, String> {
-    if DEFINITION_REGISTRY.descriptor(definition_id).is_ok() {
-        return DEFINITION_REGISTRY.decode_result(definition_id, value);
+    if definitions.registry.descriptor(definition_id).is_ok() {
+        return definitions.decode_result(definition_id, value);
     }
     Ok(JobResultDocument::ExternalPlugin {
         definition_id: definition_id.to_owned(),

@@ -1,5 +1,8 @@
 // rust-refactor: test-only
 use super::artifact_identity::compiled_in_server_artifact;
+use super::legacy_result::{
+    decode_legacy_execution_event, decode_legacy_result, LegacyDefinitionAuthority,
+};
 use super::model::{
     DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, JobOutputRoot,
     ResolvedJobInput, ResolvedSeparateOutput,
@@ -1073,6 +1076,7 @@ fn reviewed_sam_pair_publishes_together_and_refreshes_registry() {
 #[test]
 fn legacy_result_and_execution_files_decode_at_the_persistence_boundary() {
     let result = decode_legacy_result(
+        LegacyDefinitionAuthority::new(&DEFINITION_REGISTRY),
         BuiltinJobDefinition::InspectDataset.id(),
         json!({"files":3,"bytes":17,"provenance":{"old":true}}),
     )
