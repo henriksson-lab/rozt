@@ -1,7 +1,6 @@
 //! Plate feature operations.
 use super::SessionCapabilities;
 use crate::app::services::http_client::get_route;
-use crate::request_store::PlateDisplayKey;
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -76,7 +75,7 @@ impl SessionCapabilities {
         update_workspace_url(WorkspacePage::Plates, Some(&id), None);
         let origin = self.plates.origin.get_untracked();
         let connection_generation = self.plates.requests.connection_generation();
-        let display = PlateDisplayKey::from(self.plates.store.display.get_untracked());
+        let display = self.plates.store.display.get_untracked();
         let (request_token, request_key) =
             self.plates
                 .store

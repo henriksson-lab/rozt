@@ -4,7 +4,7 @@ use crate::app::application::session::plate_statistics_controller::{
     PlateStatisticsCommand, PlateStatisticsController,
 };
 use crate::app::application::session::Session;
-use crate::app::services::plate_store::PlateDisplayMode;
+use crate::plate_domain::PlateDisplayMode;
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use std::collections::HashMap;

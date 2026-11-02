@@ -17,19 +17,19 @@ use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
 
 /// The independently lived resource bundle composed by a browser session.
 ///
-/// Registry and cache mutations stay behind closure boundaries so views cannot replace either
-/// owner or retain mutable references beyond one synchronous operation.
+/// Tab-registry mutation stays behind synchronous closure boundaries. Decoded resources expose
+/// only typed cache operations, so callers cannot replace or inspect the resource pool.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SessionResources {
     tabs: StoredValue<DatasetTabRegistry, LocalStorage>,
-    datasets: StoredValue<DatasetResourcePool, LocalStorage>,
+    decoded_resources: StoredValue<DatasetResourcePool, LocalStorage>,
 }
 
 impl SessionResources {
     pub(in crate::app) fn new() -> Self {
         Self {
             tabs: StoredValue::new_local(DatasetTabRegistry::default()),
-            datasets: StoredValue::new_local(DatasetResourcePool::default()),
+            decoded_resources: StoredValue::new_local(DatasetResourcePool::default()),
         }
     }
 
@@ -77,26 +77,12 @@ impl SessionResources {
         self.with_tabs(|tabs| tabs.current().runtime)
     }
 
-    pub(in crate::app) fn with_datasets<R>(self, f: impl FnOnce(&DatasetResourcePool) -> R) -> R {
-        self.datasets.with_value(f)
-    }
-
-    pub(in crate::app) fn update_datasets(self, f: impl FnOnce(&mut DatasetResourcePool)) {
-        self.datasets.update_value(f)
-    }
-
-    pub(in crate::app) fn try_update_datasets<R>(
-        self,
-        f: impl FnOnce(&mut DatasetResourcePool) -> R,
-    ) -> Option<R> {
-        self.datasets.try_update_value(f)
-    }
-
     pub(in crate::app) fn dataset_caches(
         self,
         authority: &DatasetAuthority,
     ) -> Option<(RawChunkCache, RawLabelTileCache, RawSourcePlanCache)> {
-        self.try_update_datasets(|pool| pool.caches(authority))
+        self.decoded_resources
+            .try_update_value(|pool| pool.caches(authority))
             .flatten()
     }
 
@@ -104,7 +90,8 @@ impl SessionResources {
         self,
         authority: DatasetAuthority,
     ) -> (RawChunkCache, RawLabelTileCache, RawSourcePlanCache) {
-        self.try_update_datasets(|pool| pool.caches_or_create(authority))
+        self.decoded_resources
+            .try_update_value(|pool| pool.caches_or_create(authority))
             .expect("dataset resource pool is live")
     }
 
@@ -112,10 +99,10 @@ impl SessionResources {
         self,
         authority: DatasetAuthority,
         descriptor: DatasetImageDescriptor,
-    ) {
-        self.update_datasets(|pool| {
-            let _ = pool.bind(authority, descriptor);
-        });
+    ) -> bool {
+        self.decoded_resources
+            .try_update_value(|pool| pool.bind(authority, descriptor))
+            .unwrap_or(false)
     }
 
     pub(in crate::app) fn annotation_write_lock(

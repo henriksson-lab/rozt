@@ -4,6 +4,7 @@
 //! selected object, plate field, or display mode therefore creates a distinct request identity.
 
 use crate::lifecycle::{RequestToken, ResourceLifecycle};
+use crate::plate_domain::PlateDisplayMode;
 use newvolim_protocol::{
     CollectionEmbeddingQuery, CollectionHistogramRequest, CollectionId, CollectionRangePredicate,
     ObjectRef, ObservationLookupRequest,
@@ -175,23 +176,12 @@ impl AnalysisStore {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PlateDisplayKey {
-    None,
-    Layout,
-    Miniatures,
-    Detections,
-    Tracks,
-    Statistics,
-    Qc,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlateQueryKey {
     pub origin: String,
     pub plate_id: Option<String>,
     pub field: Option<u32>,
-    pub display: PlateDisplayKey,
+    pub display: PlateDisplayMode,
     pub generation: u64,
 }
 
@@ -208,7 +198,7 @@ impl PlateStore {
         origin: String,
         plate_id: Option<String>,
         field: Option<u32>,
-        display: PlateDisplayKey,
+        display: PlateDisplayMode,
     ) -> PlateQueryKey {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         PlateQueryKey {
@@ -221,7 +211,7 @@ impl PlateStore {
     }
 
     pub fn request_list(&mut self, origin: String) -> (RequestToken, PlateQueryKey) {
-        let key = self.key(origin, None, None, PlateDisplayKey::None);
+        let key = self.key(origin, None, None, PlateDisplayMode::None);
         (self.list.request(key.clone(), "http"), key)
     }
 
@@ -230,7 +220,7 @@ impl PlateStore {
         origin: String,
         plate_id: String,
         field: Option<u32>,
-        display: PlateDisplayKey,
+        display: PlateDisplayMode,
     ) -> (RequestToken, PlateQueryKey) {
         let key = self.key(origin, Some(plate_id), field, display);
         (self.detail.request(key.clone(), "http"), key)
@@ -293,13 +283,13 @@ mod tests {
             "server".into(),
             "plate-a".into(),
             Some(1),
-            PlateDisplayKey::Miniatures,
+            PlateDisplayMode::Miniatures,
         );
         let (current, current_key) = store.request_detail(
             "server".into(),
             "plate-a".into(),
             Some(2),
-            PlateDisplayKey::Statistics,
+            PlateDisplayMode::Statistics,
         );
         assert!(!store.finish_detail(old, &old_key));
         assert!(store.finish_detail(current, &current_key));

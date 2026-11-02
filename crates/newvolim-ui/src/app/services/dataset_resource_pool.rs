@@ -9,11 +9,6 @@ use std::collections::HashMap;
 
 const RAW_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::app) struct DatasetResourceKey {
-    authority: DatasetAuthority,
-}
-
 #[derive(Clone)]
 struct DatasetResource {
     descriptor: Option<DatasetImageDescriptor>,
@@ -23,9 +18,8 @@ struct DatasetResource {
 }
 
 pub(in crate::app) struct DatasetResourcePool {
-    resources: HashMap<DatasetResourceKey, DatasetResource>,
-    current_by_authority: HashMap<DatasetAuthority, DatasetResourceKey>,
-    policy: newvolim_cache::BoundedCachePolicy<DatasetResourceKey>,
+    resources: HashMap<DatasetAuthority, DatasetResource>,
+    policy: newvolim_cache::BoundedCachePolicy<DatasetAuthority>,
     plane_caches: SharedPlaneCaches,
 }
 
@@ -69,7 +63,6 @@ impl Default for DatasetResourcePool {
     fn default() -> Self {
         Self {
             resources: HashMap::new(),
-            current_by_authority: HashMap::new(),
             policy: newvolim_cache::BoundedCachePolicy::new(12),
             plane_caches: SharedPlaneCaches::new(RAW_CHUNK_CACHE_BYTES, LABEL_TILE_CACHE_BYTES),
         }
@@ -81,18 +74,13 @@ impl DatasetResourcePool {
         &mut self,
         authority: DatasetAuthority,
         descriptor: DatasetImageDescriptor,
-    ) -> Option<DatasetResourceKey> {
+    ) -> bool {
         if !authority.matches_descriptor(&descriptor) {
-            return None;
+            return false;
         }
-        let key = DatasetResourceKey {
-            authority: authority.clone(),
-        };
-        self.current_by_authority
-            .insert(authority.clone(), key.clone());
         let (raw_chunks, label_tiles) = self.plane_caches.for_authority(authority.clone());
         self.resources
-            .entry(key.clone())
+            .entry(authority.clone())
             .and_modify(|resource| {
                 resource.descriptor = Some(descriptor.clone());
             })
@@ -102,21 +90,18 @@ impl DatasetResourcePool {
                 label_tiles,
                 source_plans: RawSourcePlanCache::default(),
             });
-        for evict in self.policy.preload(key.clone(), 1) {
+        for evict in self.policy.preload(authority, 1) {
             self.resources.remove(&evict);
-            self.current_by_authority
-                .retain(|_, current| current != &evict);
         }
-        Some(key)
+        true
     }
 
     pub(in crate::app) fn caches(
         &mut self,
         authority: &DatasetAuthority,
     ) -> Option<(RawChunkCache, RawLabelTileCache, RawSourcePlanCache)> {
-        let key = self.current_by_authority.get(authority)?.clone();
-        let resource = self.resources.get(&key)?;
-        let _ = self.policy.preload(key, 0);
+        let resource = self.resources.get(authority)?;
+        let _ = self.policy.preload(authority.clone(), 0);
         Some((
             resource.raw_chunks.clone(),
             resource.label_tiles.clone(),
@@ -128,15 +113,10 @@ impl DatasetResourcePool {
         &mut self,
         authority: DatasetAuthority,
     ) -> (RawChunkCache, RawLabelTileCache, RawSourcePlanCache) {
-        let key = DatasetResourceKey {
-            authority: authority.clone(),
-        };
-        self.current_by_authority
-            .insert(authority.clone(), key.clone());
         let (raw_chunks, label_tiles) = self.plane_caches.for_authority(authority.clone());
         let resource = self
             .resources
-            .entry(key.clone())
+            .entry(authority.clone())
             .or_insert_with(|| DatasetResource {
                 descriptor: None,
                 raw_chunks,
@@ -148,10 +128,8 @@ impl DatasetResourcePool {
             resource.label_tiles.clone(),
             resource.source_plans.clone(),
         );
-        for evict in self.policy.preload(key, 1) {
+        for evict in self.policy.preload(authority, 1) {
             self.resources.remove(&evict);
-            self.current_by_authority
-                .retain(|_, current| current != &evict);
         }
         caches
     }

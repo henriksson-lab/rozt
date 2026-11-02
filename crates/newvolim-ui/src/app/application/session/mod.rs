@@ -61,7 +61,6 @@ use crate::app::services::{
     analysis_store::AnalysisDomainStore,
     annotation_store::AnnotationDomainStore,
     catalog_view_store::CatalogViewStore,
-    dataset_resource_pool::DatasetResourcePool,
     dataset_workspace::{DatasetWorkspace, VolumeChannelMode},
     feature_store::{FeatureCommand, FeatureDomainCommand, FeatureDomainStore, FeatureEffects},
     job_store::PyramidJobView,

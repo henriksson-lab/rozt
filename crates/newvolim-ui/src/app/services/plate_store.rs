@@ -1,33 +1,9 @@
 //! Plate workspace state and request identity service.
 
 use crate::api::PlateDetail;
-use crate::request_store::{PlateDisplayKey, PlateStore as PlateRequestStore};
+use crate::plate_domain::PlateDisplayMode;
+use crate::request_store::PlateStore as PlateRequestStore;
 use leptos::prelude::*;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::app) enum PlateDisplayMode {
-    None,
-    Layout,
-    Miniatures,
-    Detections,
-    Tracks,
-    Statistics,
-    Qc,
-}
-
-impl From<PlateDisplayMode> for PlateDisplayKey {
-    fn from(value: PlateDisplayMode) -> Self {
-        match value {
-            PlateDisplayMode::None => Self::None,
-            PlateDisplayMode::Layout => Self::Layout,
-            PlateDisplayMode::Miniatures => Self::Miniatures,
-            PlateDisplayMode::Detections => Self::Detections,
-            PlateDisplayMode::Tracks => Self::Tracks,
-            PlateDisplayMode::Statistics => Self::Statistics,
-            PlateDisplayMode::Qc => Self::Qc,
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct PlateDomainStore {
@@ -139,7 +115,7 @@ impl PlateDomainStore {
         origin: String,
         id: String,
         field: Option<u32>,
-        display: PlateDisplayKey,
+        display: PlateDisplayMode,
     ) -> (
         crate::lifecycle::RequestToken,
         crate::request_store::PlateQueryKey,

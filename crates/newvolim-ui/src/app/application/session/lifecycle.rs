@@ -7,7 +7,6 @@ use crate::app::core::catalog_persistence::{
 use crate::app::core::route_store::RouteStore;
 use crate::app::services::analysis_store::AnalysisDomainStore;
 use crate::app::services::catalog_view_store::{CatalogViewCommand, CatalogViewStore};
-use crate::app::services::dataset_resource_pool::{DatasetResourceKey, DatasetResourcePool};
 use crate::app::services::http_client::{delete_route, post_route};
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::job_store::JobStore;
@@ -32,19 +31,14 @@ impl Session {
         PaneId(id)
     }
 
-    pub(in crate::app) fn cache_image_descriptor(
-        self,
-        descriptor: DatasetImageDescriptor,
-    ) -> Option<DatasetResourceKey> {
+    pub(in crate::app) fn cache_image_descriptor(self, descriptor: DatasetImageDescriptor) -> bool {
         let authority = self
             .resources
             .with_tabs(|owners| owners.current().id.authority.clone());
         if !authority.matches_descriptor(&descriptor) {
-            return None;
+            return false;
         }
-        self.resources
-            .try_update_datasets(|pool| pool.bind(authority, descriptor))
-            .flatten()
+        self.resources.bind_dataset(authority, descriptor)
     }
 
     pub(in crate::app) fn open_from_image_view(self, view: PendingImageView) {
