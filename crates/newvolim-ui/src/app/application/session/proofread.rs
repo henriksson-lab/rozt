@@ -309,7 +309,7 @@ impl Session {
                             }
                             self.proofread
                                 .message(format!("Merged {a} and {b} into {survivor}"));
-                            self.select_proof_segment(name, survivor);
+                            self.select_proof_segment(name.clone(), survivor);
                         }
                         Err(message) => {
                             self.proof_failed(&name, &format!("Merge {a} + {b}"), message)
@@ -396,7 +396,7 @@ impl Session {
                         response.fragments_b,
                         response.cut_edges
                     ));
-                    self.select_proof_segment(name, response.segment_a);
+                    self.select_proof_segment(name.clone(), response.segment_a);
                 }
                 Err(message) => self.proof_failed(&name, "Split", message),
             }
@@ -431,7 +431,7 @@ impl Session {
                     }
                     self.proofread
                         .message(format!("Detached the fragment into segment {new_id}"));
-                    self.select_proof_segment(name, new_id);
+                    self.select_proof_segment(name.clone(), new_id);
                 }
                 Err(message) => self.proof_failed(&name, "Detach", message),
             }),
@@ -621,7 +621,7 @@ impl Session {
                                 .message(format!("{action} done (segments {op})"));
                             let selected = self.proofread.selected_id();
                             if let Some(selected) = selected {
-                                self.select_proof_segment(name, selected);
+                                self.select_proof_segment(name.clone(), selected);
                             }
                         }
                         Err(message) => self.proof_failed(&name, action, message),

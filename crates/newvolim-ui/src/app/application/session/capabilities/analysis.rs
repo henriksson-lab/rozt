@@ -4,7 +4,7 @@ use crate::app::core::route_store::RouteCommand;
 use crate::app::services::http_client::{get_route, post_route};
 use crate::lifecycle::RequestToken;
 use crate::request_store::{AnalysisConnectionAuthority, AnalysisQueryKey};
-use crate::workspace_route::{WorkspacePage, update_workspace_url};
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -69,6 +69,7 @@ impl AnalysisActions {
             .apply(RouteCommand::PageOpened(WorkspacePage::Analysis));
         let selected = self
             .analysis
+            .store
             .selected_collection
             .get_untracked()
             .map(|collection| collection.id.0);
@@ -392,6 +393,7 @@ impl AnalysisActions {
                     }
                     if let Some(column) = self
                         .analysis
+                        .store
                         .histogram_column
                         .get_untracked()
                         .or(first_measurement)
@@ -463,6 +465,7 @@ impl AnalysisActions {
                     }
                     let selected_objects = self
                         .analysis
+                        .store
                         .selected_objects
                         .get_untracked()
                         .into_iter()
@@ -621,6 +624,7 @@ impl AnalysisActions {
             bins: 64,
             predicates: self
                 .analysis
+                .store
                 .predicates
                 .get_untracked()
                 .into_iter()
@@ -650,7 +654,7 @@ impl AnalysisActions {
                 Err(error) => Err(error.into()),
             } {
                 Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => {
-                    self.analysis.apply(
+                    self.analysis.store.apply(
                         crate::app::services::analysis_store::AnalysisCommand::PresentHistogram(
                             Some(histogram),
                         ),
@@ -719,6 +723,7 @@ impl AnalysisActions {
             bins: 64,
             predicates: self
                 .analysis
+                .store
                 .predicates
                 .get_untracked()
                 .into_iter()
@@ -757,6 +762,7 @@ impl AnalysisActions {
             } {
                 Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => self
                     .analysis
+                    .store
                     .apply(crate::app::services::analysis_store::AnalysisCommand::GroupedPresentHistogram(Some(
                         histogram,
                     ))),
@@ -855,6 +861,7 @@ impl AnalysisActions {
         }
         let primary = self
             .analysis
+            .store
             .selected_objects
             .get_untracked()
             .last()
@@ -925,6 +932,7 @@ impl AnalysisActions {
             histogram_column: self.analysis.store.histogram_column.get_untracked(),
             selected_objects: self
                 .analysis
+                .store
                 .selected_objects
                 .get_untracked()
                 .into_iter()
