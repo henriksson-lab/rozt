@@ -49,7 +49,7 @@ pub fn palace_annotation_primitives(
 
 // The native Vulkan route consumes a world graph packet separately. Portable
 // fallback routes do not, so their compositor must retain projected graph paths.
-pub(in crate::routes) fn palace_annotation_primitives_for_route(
+pub(crate) fn palace_annotation_primitives_for_route(
     session: &LocalSession,
     root: &Path,
     size: FrameSize,
@@ -168,7 +168,7 @@ pub fn empty_scene_frame(
 
 /// The browser plan with no image layer visible: the fitted level-zero camera and scene box and
 /// no layers. A client draws an empty frame from it and composites overlays as usual.
-pub(in crate::routes) fn hidden_scene_plan(
+pub(crate) fn hidden_scene_plan(
     session: &LocalSession,
     request: NativePortableDrawRequest,
 ) -> Result<newvolim_residency::ScenePlan, String> {
@@ -304,7 +304,7 @@ fn project_session_annotation_records_impl(
 
 /// Camera-facing display ribbons at true graph depth, admitted as volume surface events.
 /// Width is a screen-space style, not an estimate of vessel caliber.
-pub(in crate::routes) fn embedded_graph_ribbons(
+pub(crate) fn embedded_graph_ribbons(
     records: &[newvolim_render::PortableAnnotationPrimitive],
 ) -> Vec<newvolim_render::PortableAnnotationPrimitive> {
     use newvolim_render::{PortableAnnotationPrimitiveKind as Kind, ProjectedAnnotationVertex};

@@ -12,16 +12,16 @@ use palace_frame::{CameraControls, FrameSize};
 /// Owner identifiers reserved per channel, so two channels' planned pages can never alias.
 pub const DEMAND_SCENE_OWNERS_PER_CHANNEL: u64 = 1_000_000;
 
-pub(in crate::routes) struct DemandLayer {
-    pub(in crate::routes) layer_id: newvolim_scene::LayerId,
-    pub(in crate::routes) level: u32,
-    pub(in crate::routes) channels: Vec<newvolim_render::SelectedChannel>,
-    pub(in crate::routes) dimensions: [u32; 3],
-    pub(in crate::routes) grid: palace_core::gpu::PortableChunkGrid,
-    pub(in crate::routes) scalar_type: newvolim_render::PortableScalarType,
-    pub(in crate::routes) transform: newvolim_scene::LayerTransform,
-    pub(in crate::routes) minimum: [f32; 3],
-    pub(in crate::routes) maximum: [f32; 3],
+pub(crate) struct DemandLayer {
+    pub(crate) layer_id: newvolim_scene::LayerId,
+    pub(crate) level: u32,
+    pub(crate) channels: Vec<newvolim_render::SelectedChannel>,
+    pub(crate) dimensions: [u32; 3],
+    pub(crate) grid: palace_core::gpu::PortableChunkGrid,
+    pub(crate) scalar_type: newvolim_render::PortableScalarType,
+    pub(crate) transform: newvolim_scene::LayerTransform,
+    pub(crate) minimum: [f32; 3],
+    pub(crate) maximum: [f32; 3],
 }
 
 /// A scene prepared for the demand route: every visible image layer's geometry, one residency
@@ -30,17 +30,17 @@ pub(in crate::routes) struct DemandLayer {
 /// have planned into one shader input; the demand route iterates that with the shader's
 /// feedback, and [`full_level_scene_inputs`] plans every chunk up front instead.
 pub struct PreparedDemandScene {
-    pub(in crate::routes) size: FrameSize,
-    pub(in crate::routes) limits: LayerRenderLimits,
-    pub(in crate::routes) layers: Vec<DemandLayer>,
-    pub(in crate::routes) loops: Vec<(usize, u32, u32, palace_core::gpu::PortableResidencyLoop)>,
-    pub(in crate::routes) transfers: Vec<palace_core::gpu::PortableTransferFunction>,
-    pub(in crate::routes) owners: Vec<u64>,
-    pub(in crate::routes) rays: Vec<palace_core::gpu::PortableRayInterval>,
-    pub(in crate::routes) step: f32,
-    pub(in crate::routes) opacity_reference: f32,
-    pub(in crate::routes) surface_events: Vec<Option<palace_core::gpu::PortableSurfaceEvent>>,
-    pub(in crate::routes) cache_seeded: bool,
+    pub(crate) size: FrameSize,
+    pub(crate) limits: LayerRenderLimits,
+    pub(crate) layers: Vec<DemandLayer>,
+    pub(crate) loops: Vec<(usize, u32, u32, palace_core::gpu::PortableResidencyLoop)>,
+    pub(crate) transfers: Vec<palace_core::gpu::PortableTransferFunction>,
+    pub(crate) owners: Vec<u64>,
+    pub(crate) rays: Vec<palace_core::gpu::PortableRayInterval>,
+    pub(crate) step: f32,
+    pub(crate) opacity_reference: f32,
+    pub(crate) surface_events: Vec<Option<palace_core::gpu::PortableSurfaceEvent>>,
+    pub(crate) cache_seeded: bool,
 }
 
 pub fn prepare_demand_scene(
@@ -51,7 +51,7 @@ pub fn prepare_demand_scene(
     prepare_demand_scene_inner(session, request, levels, true, LayerRenderLimits::new(4, 4))
 }
 
-pub(in crate::routes) fn prepare_demand_scene_inner(
+pub(crate) fn prepare_demand_scene_inner(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     levels: &[u32],
@@ -309,7 +309,7 @@ pub fn demand_scene_step_size(transform: newvolim_scene::LayerTransform) -> f32 
         .fold(f32::INFINITY, f32::min)
 }
 
-pub(in crate::routes) fn demand_scene_step_fitting_rays(
+pub(crate) fn demand_scene_step_fitting_rays(
     nominal_step: f32,
     rays: &[palace_core::gpu::PortableRayInterval],
 ) -> f32 {

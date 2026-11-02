@@ -534,7 +534,7 @@ pub(crate) fn portable_scalar_value(
     }
 }
 
-pub(in crate::routes) fn palace_scalar_encoding(
+pub(crate) fn palace_scalar_encoding(
     scalar_type: newvolim_render::PortableScalarType,
 ) -> palace_core::gpu::PortableScalarEncoding {
     match scalar_type {

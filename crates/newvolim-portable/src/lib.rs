@@ -6,6 +6,8 @@ pub mod render_budget;
 pub mod routes;
 pub mod session;
 
+mod render;
+
 pub mod comparison_slice;
 
 #[cfg(test)]

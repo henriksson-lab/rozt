@@ -207,7 +207,7 @@ pub fn demand_driven_scene_camera_draw_with_rays_at_levels(
     demand_scene_feedback_at_levels(session, request, levels)
 }
 
-pub(in crate::routes) fn demand_scene_feedback_at_levels(
+pub(crate) fn demand_scene_feedback_at_levels(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     levels: &[u32],

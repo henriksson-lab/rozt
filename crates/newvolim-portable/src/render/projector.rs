@@ -62,19 +62,16 @@ impl AnnotationProjector for DesktopAnnotationProjector<'_> {
     }
 }
 
-pub(in crate::routes) struct FittedAnnotationProjector {
-    pub(in crate::routes) calibration: newvolim_scene::LayerTransform,
-    pub(in crate::routes) shape: [u64; 3],
-    pub(in crate::routes) basis: palace_frame::CameraRayBasis,
-    pub(in crate::routes) spacing_zyx: [f32; 3],
-    pub(in crate::routes) size: FrameSize,
+pub(crate) struct FittedAnnotationProjector {
+    pub(crate) calibration: newvolim_scene::LayerTransform,
+    pub(crate) shape: [u64; 3],
+    pub(crate) basis: palace_frame::CameraRayBasis,
+    pub(crate) spacing_zyx: [f32; 3],
+    pub(crate) size: FrameSize,
 }
 
 impl FittedAnnotationProjector {
-    pub(in crate::routes) fn projection(
-        &self,
-        position: [f64; 3],
-    ) -> Option<ProjectedAnnotationVertex> {
+    pub(crate) fn projection(&self, position: [f64; 3]) -> Option<ProjectedAnnotationVertex> {
         // Calibration is camera-independent. Resolve it once per projection pass rather than
         // rebuilding/inverting the NGFF affine and allocating axis vectors for each of the
         // seven projection queries per graph segment.

@@ -18,7 +18,7 @@ pub fn layer_world_box(
 
 /// A channel's scalar pages remain in their authored physical box. Scene bounds
 /// use layer_world_box; sampling uses this unplaced box plus an inverse rigid map.
-pub(in crate::routes) fn source_layer_world_box(
+pub(crate) fn source_layer_world_box(
     mut transform: newvolim_scene::LayerTransform,
     origin: [u64; 3],
     dimensions: [u32; 3],
@@ -27,7 +27,7 @@ pub(in crate::routes) fn source_layer_world_box(
     layer_world_box(transform, origin, dimensions)
 }
 
-pub(in crate::routes) fn scene_to_source_rows(
+pub(crate) fn scene_to_source_rows(
     transform: newvolim_scene::LayerTransform,
 ) -> Result<[[f32; 4]; 3], String> {
     let inverse = transform.placement.inverse()?;

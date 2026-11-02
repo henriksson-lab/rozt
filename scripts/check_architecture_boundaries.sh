@@ -184,24 +184,36 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
     crates/newvolim-server/src/jobs/store/store/cleanup_coordinator.rs || true)
 
+# Portable rendering has one canonical implementation owner. `routes` is only the stable public
+# facade, so an implementation subtree or module declaration must not grow back underneath it.
+if [[ -e crates/newvolim-portable/src/routes/render \
+    || -e crates/newvolim-portable/src/routes/render.rs ]]; then
+    echo 'portable render implementation returned beneath the routes facade' >&2
+    status=1
+fi
+if rg -n '^[[:space:]]*mod[[:space:]]+render[[:space:]]*;' \
+    crates/newvolim-portable/src/routes/mod.rs >/dev/null; then
+    echo 'portable routes facade owns render implementation again' >&2
+    status=1
+fi
+
 # Portable render implementations depend on canonical model/algorithm siblings, never on the
 # public `routes` facade or a catch-all `engine` dependency bag.
 while IFS=: read -r source line content; do
     printf '%s:%s: portable render child depends on routes facade/engine: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
-done < <(rg -n '^[[:space:]]*use[[:space:]]+(crate::routes|super::engine)(::|[;{])' \
-    crates/newvolim-portable/src/routes/render -g '*.rs' || true)
+done < <(rg -n '\b(crate|super(::super)*)::routes(::|[;{])|^[[:space:]]*use[[:space:]]+super::engine(::|[;{])' \
+    crates/newvolim-portable/src/render -g '*.rs' || true)
 
-# From a direct child of `render`, `super::super` is the routes facade. Nested demand-runtime
-# modules may use the same spelling to reach their render owner, so this check is intentionally
-# limited to direct children.
+# The render owner is a private crate-root sibling. A direct child reaching above it is coupled to
+# crate composition rather than its canonical render siblings.
 while IFS=: read -r source line content; do
-    printf '%s:%s: top-level portable render child imports routes parent: %s\n' \
+    printf '%s:%s: top-level portable render child imports above render owner: %s\n' \
         "$source" "$line" "$content" >&2
     status=1
 done < <(rg -n '^[[:space:]]*use[[:space:]]+super::super(::|[;{])' \
-    crates/newvolim-portable/src/routes/render/*.rs 2>/dev/null || true)
+    crates/newvolim-portable/src/render/*.rs 2>/dev/null || true)
 
 # LocalSession is an application coordinator, not an open extension point. Stable public adapters
 # have exactly one canonical owner; domain algorithms live on owned state or explicit read-only

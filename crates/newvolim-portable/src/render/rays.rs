@@ -3,7 +3,7 @@ use crate::session::LocalSession;
 use palace_frame::{CameraControls, FrameSize};
 use std::path::Path;
 
-pub(in crate::routes) fn fixed_reference_geometry(
+pub(crate) fn fixed_reference_geometry(
     session: &LocalSession,
 ) -> Result<(newvolim_scene::LayerTransform, [u32; 3]), String> {
     let dimensions = session
@@ -21,7 +21,7 @@ pub(in crate::routes) fn fixed_reference_geometry(
     Ok((transform, [dimensions[0], dimensions[1], dimensions[2]]))
 }
 
-pub(in crate::routes) fn fitted_session_basis(
+pub(crate) fn fitted_session_basis(
     session: &LocalSession,
     controls: CameraControls,
 ) -> Result<(palace_frame::CameraRayBasis, [f32; 3]), String> {
