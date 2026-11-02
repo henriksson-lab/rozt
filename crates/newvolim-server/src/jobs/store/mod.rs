@@ -31,8 +31,10 @@ use crate::batch_backend::{
     BatchBackend, ComputeBackendId, ComputeBackendRegistry, JobExecutionBackend,
     LocalProcessBackend, SlurmBackend, SlurmBackendConfig,
 };
-use crate::jobs::definition_catalog::ExternalExecution;
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
+
+pub(crate) type ExternalExecution =
+    for<'a> fn(&crate::jobs::runner::RunnerContext<'a>) -> Result<(), String>;
 
 mod artifact_identity;
 pub(crate) mod definition_model;
@@ -309,6 +311,30 @@ pub(crate) const fn external_execution<D: ServerJobDefinition>() -> Option<Exter
     }
 }
 
+macro_rules! select_external_execution {
+    ($( $(#[$attribute:meta])* $definition:ty),* $(,)?) => {
+        |requested_id: &str| {
+            let _ = requested_id;
+            #[allow(unused_mut)]
+            let mut execution = None;
+            $(
+                $(#[$attribute])*
+                if <$definition as TypedJobDefinition>::KIND.id() == requested_id {
+                    execution = external_execution::<$definition>();
+                }
+            )*
+            execution
+        }
+    };
+}
+
+pub(crate) fn external_execution_for(id: &str) -> Result<Option<ExternalExecution>, String> {
+    DEFINITION_REGISTRY.descriptor(id)?;
+    Ok(crate::jobs::definition_catalog::for_each_job_definition!(
+        select_external_execution
+    )(id))
+}
+
 fn typed_definition<D: TypedJobDefinition>(
     descriptor: JobDefinitionDescriptor,
     profile: JobResources,
@@ -372,7 +398,7 @@ fn validate_definition_registry() -> Result<(), String> {
         let id = descriptor.kind.id();
         let catalog = crate::jobs::definition_catalog::definition(id)?;
         if catalog.version != descriptor.version
-            || catalog.external_execution.is_some()
+            || external_execution_for(id)?.is_some()
                 != matches!(descriptor.execution, JobExecutionClass::Batch)
         {
             return Err(format!(

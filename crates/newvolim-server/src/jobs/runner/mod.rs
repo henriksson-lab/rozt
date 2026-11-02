@@ -80,7 +80,7 @@ fn run() -> Result<(), String> {
         manifest: &manifest,
         input_root: &input_root,
     };
-    definition.external_execution.ok_or_else(|| {
+    crate::jobs::store::external_execution_for(&manifest.definition_id)?.ok_or_else(|| {
         format!(
             "definition {} is registered as embedded-only and cannot run in rozt-job-runner",
             manifest.definition_id

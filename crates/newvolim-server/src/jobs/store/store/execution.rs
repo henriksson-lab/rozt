@@ -573,10 +573,7 @@ impl JobExecution {
         store.check_cancelled(id)?;
         store.claim_execution_start(id, "Waiting for a batch submission slot")?;
         let manifest = store.job(id)?.manifest;
-        if crate::jobs::definition_catalog::definition(&manifest.definition_id)?
-            .external_execution
-            .is_none()
-        {
+        if crate::jobs::store::external_execution_for(&manifest.definition_id)?.is_none() {
             return Err(format!(
                 "definition {} has no external runner",
                 manifest.definition_id

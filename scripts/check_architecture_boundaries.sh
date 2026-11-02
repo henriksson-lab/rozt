@@ -898,4 +898,10 @@ if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor|validate_definition_regis
     status=1
 fi
 
+if rg -n 'crate::jobs::store|super::store' \
+    crates/newvolim-server/src/jobs/definition_catalog.rs >/dev/null; then
+    echo 'typed job catalog must remain below server store composition' >&2
+    status=1
+fi
+
 exit "$status"

@@ -18,21 +18,16 @@ impl JobDefinition for BeadLayerDistanceJob {
     const VERSION: u32 = rozt_bead_job::DEFINITION_VERSION;
 }
 
-pub type ExternalExecution =
-    for<'a> fn(&crate::jobs::runner::RunnerContext<'a>) -> Result<(), String>;
-
 #[derive(Clone, Copy, Debug)]
 pub struct JobDefinitionCatalogEntry {
     pub kind: BuiltinJobDefinition,
     pub version: u32,
-    pub external_execution: Option<ExternalExecution>,
 }
 
-const fn entry<D: crate::jobs::store::ServerJobDefinition>() -> JobDefinitionCatalogEntry {
+const fn entry<D: newvolim_protocol::JobDefinition>() -> JobDefinitionCatalogEntry {
     JobDefinitionCatalogEntry {
         kind: D::KIND,
         version: D::VERSION,
-        external_execution: crate::jobs::store::external_execution::<D>(),
     }
 }
 
