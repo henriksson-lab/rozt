@@ -5,6 +5,7 @@ mod annotation_editors;
 mod annotation_placement;
 mod annotations;
 mod capabilities;
+pub(in crate::app) mod catalog_controller;
 mod gating;
 mod instance_annotations;
 mod instance_overlays;
