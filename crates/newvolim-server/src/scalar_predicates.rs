@@ -112,7 +112,7 @@ impl<Column> CompiledScalarPredicates<Column> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, collections::BTreeMap};
+    use std::{cell::Cell, collections::BTreeMap, time::Instant};
 
     #[test]
     fn compilation_resolves_columns_once_and_evaluation_is_typed() {
@@ -203,5 +203,116 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn object_collection_and_tracking_scalar_semantics_agree() {
+        let columns = [
+            vec![Some(0.0), Some(2.0), None, Some(f64::NAN), Some(8.0)],
+            vec![Some(1.0), Some(4.0), Some(5.0), Some(6.0), Some(9.0)],
+        ];
+        let ranges = [
+            ScalarRange {
+                column: "area",
+                minimum: 0.0,
+                maximum: 8.0,
+            },
+            ScalarRange {
+                column: "signal",
+                minimum: 1.0,
+                maximum: 6.0,
+            },
+        ];
+        let object = CompiledScalarPredicates::compile(
+            ranges,
+            RangeOrder::Normalize,
+            |name| match name {
+                "area" => Ok(0usize),
+                "signal" => Ok(1usize),
+                _ => Err("unknown object column".into()),
+            },
+        )
+        .unwrap();
+        let collection = CompiledScalarPredicates::compile(
+            ranges,
+            RangeOrder::RejectReversed,
+            |name| match name {
+                "area" => Ok(0usize),
+                "signal" => Ok(1usize),
+                _ => Err("unknown collection column".into()),
+            },
+        )
+        .unwrap();
+        let mut object_mask = vec![true; columns[0].len()];
+        let mut collection_mask = object_mask.clone();
+        object
+            .intersect_mask(&mut object_mask, |column, row| Ok(columns[*column][row]))
+            .unwrap();
+        collection
+            .intersect_mask(&mut collection_mask, |column, row| {
+                Ok(columns[*column][row])
+            })
+            .unwrap();
+        assert_eq!(object_mask, collection_mask);
+        assert_eq!(object_mask, [true, true, false, false, false]);
+        for row in 0..object_mask.len() {
+            assert_eq!(
+                object_mask[row],
+                object
+                    .matches(|column| Ok(columns[*column][row]))
+                    .unwrap(),
+                "tracking row evaluation diverged at row {row}"
+            );
+        }
+    }
+
+    /// Evidence-only release benchmark. It deliberately has no wall-clock assertion: CI machine
+    /// speed is not a semantic contract. The mask and numeric columns are the only row-sized
+    /// allocations, proving that evaluation does not construct a property map per observation.
+    #[test]
+    #[ignore = "run explicitly in release mode when evaluating columnar scale"]
+    fn columnar_predicate_scale_100k_and_500k() {
+        for rows in [100_000usize, 500_000] {
+            let area = (0..rows).map(|row| (row % 101) as f64).collect::<Vec<_>>();
+            let signal = (0..rows)
+                .map(|row| ((row.wrapping_mul(17)) % 97) as f64)
+                .collect::<Vec<_>>();
+            let plan = CompiledScalarPredicates::compile(
+                [
+                    ScalarRange {
+                        column: "area",
+                        minimum: 20.0,
+                        maximum: 80.0,
+                    },
+                    ScalarRange {
+                        column: "signal",
+                        minimum: 10.0,
+                        maximum: 70.0,
+                    },
+                ],
+                RangeOrder::RejectReversed,
+                |name| match name {
+                    "area" => Ok(0usize),
+                    "signal" => Ok(1usize),
+                    _ => Err("unknown benchmark column".into()),
+                },
+            )
+            .unwrap();
+            let mut mask = vec![true; rows];
+            let started = Instant::now();
+            plan.intersect_mask(&mut mask, |column, row| {
+                Ok(Some(if *column == 0 { area[row] } else { signal[row] }))
+            })
+            .unwrap();
+            let matched = mask.iter().filter(|included| **included).count();
+            assert!(matched > 0 && matched < rows);
+            eprintln!(
+                "columnar predicate: {rows} rows, {matched} matched, {:.3} ms, {} row bytes",
+                started.elapsed().as_secs_f64() * 1_000.0,
+                area.len() * size_of::<f64>()
+                    + signal.len() * size_of::<f64>()
+                    + mask.len() * size_of::<bool>()
+            );
+        }
     }
 }

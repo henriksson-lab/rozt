@@ -2,6 +2,7 @@
 
 use crate::app::features::measurements::object_ui_state::ObjectUiState;
 use crate::measurement_gate::GateEditorState;
+use crate::property_ui::PropertyColumnDescriptor;
 use crate::tracking_state::is_identity_column;
 use newvolim_protocol::{GateClause, ObjectPoint, TrackingSummary};
 
@@ -62,7 +63,11 @@ pub(in crate::app) fn gateable_columns(
         .columns
         .iter()
         .filter(|column| {
-            column.numeric && !is_identity_column(&column.name, &layer.summary, tracking)
+            PropertyColumnDescriptor::from_object_column(
+                column,
+                is_identity_column(&column.name, &layer.summary, tracking),
+            )
+            .gateable
         })
         .map(|column| column.name.clone())
         .collect()

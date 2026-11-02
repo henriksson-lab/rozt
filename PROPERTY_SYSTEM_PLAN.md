@@ -241,8 +241,10 @@ exist, otherwise users could corrupt operational attributes.
       and focused remap/invalidation rules.
 - [x] Add shared pure UI drafts, inputs, chips and column descriptors; replace duplicated track and
       lineage property editors.
-- [ ] Unify scalar predicate compilation/evaluation for object and collection columns; migrate
-      gating/color/plot pickers to shared descriptors.
+- [x] Unify scalar predicate compilation/evaluation for object and collection columns; migrate
+      gating/color/plot pickers to shared descriptors. Object, collection and tracking-style row
+      evaluation now share null/non-finite/range semantics; identity, locator and embedding
+      columns are excluded by descriptor policy rather than picker-local name rules.
 - [x] Adapt image metadata while preserving its current document persistence and bulk operations.
 - [x] Add annotation adapter and typed revisioned mutation operations with QuPath round-trip tests.
 - [x] Split trace algorithm provenance from editable graph properties, add graph/node/edge adapters

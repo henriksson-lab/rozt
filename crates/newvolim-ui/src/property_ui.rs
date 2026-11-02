@@ -6,9 +6,10 @@
 //! giving a generic widget access to `Session` or to a service locator.
 
 use newvolim_protocol::{
-    FinitePropertyNumber, ImageMetadataColumnSchema, ImageMetadataProperty,
-    LineageAnnotationOperation, LineagePropertyTarget, LineagePropertyValue, ObjectColumn,
-    PropertyDefinition, PropertyValue, PropertyValueKind,
+    CollectionColumn, CollectionColumnRole, CollectionColumnType, FinitePropertyNumber,
+    ImageMetadataColumnSchema, ImageMetadataProperty, LineageAnnotationOperation,
+    LineagePropertyTarget, LineagePropertyValue, ObjectColumn, PropertyDefinition, PropertyValue,
+    PropertyValueKind,
 };
 
 /// Stable choices presented by property type pickers.
@@ -191,6 +192,7 @@ pub struct PropertyColumnDescriptor {
     pub categories: Vec<String>,
     pub gateable: bool,
     pub colorable: bool,
+    pub plottable: bool,
 }
 
 impl PropertyColumnDescriptor {
@@ -204,6 +206,11 @@ impl PropertyColumnDescriptor {
             categories: definition.categories.clone(),
             gateable: definition.gateable,
             colorable: definition.colorable,
+            plottable: definition.gateable
+                && matches!(
+                    definition.value_kind,
+                    PropertyValueKind::Integer | PropertyValueKind::Number
+                ),
         }
     }
 
@@ -220,6 +227,10 @@ impl PropertyColumnDescriptor {
             categories: column.categories.clone(),
             gateable: !matches!(column.value_kind, PropertyValueKind::Text),
             colorable: !matches!(column.value_kind, PropertyValueKind::Text),
+            plottable: matches!(
+                column.value_kind,
+                PropertyValueKind::Integer | PropertyValueKind::Number
+            ),
         }
     }
 
@@ -245,6 +256,48 @@ impl PropertyColumnDescriptor {
             categories: Vec::new(),
             gateable: !identity,
             colorable: !identity,
+            plottable: column.numeric && !identity,
+        }
+    }
+
+    /// Normalize a cross-dataset collection column for histogram, color and gate pickers. Roles
+    /// that encode locators or embedding coordinates remain operational even when numeric and are
+    /// therefore not silently offered as scientific measurements.
+    pub fn from_collection_column(column: &CollectionColumn) -> Self {
+        let value_kind = match column.data_type {
+            CollectionColumnType::Boolean => PropertyValueKind::Boolean,
+            CollectionColumnType::UnsignedInteger | CollectionColumnType::SignedInteger => {
+                PropertyValueKind::Integer
+            }
+            CollectionColumnType::Float => PropertyValueKind::Number,
+            CollectionColumnType::String => PropertyValueKind::Text,
+            CollectionColumnType::Categorical => PropertyValueKind::Category,
+        };
+        let scientific = matches!(
+            column.role,
+            CollectionColumnRole::Measurement
+                | CollectionColumnRole::Classification
+                | CollectionColumnRole::Population
+                | CollectionColumnRole::Feature
+                | CollectionColumnRole::ImageMetadata
+        );
+        let numeric = matches!(
+            value_kind,
+            PropertyValueKind::Integer | PropertyValueKind::Number
+        );
+        Self {
+            key: column.name.clone(),
+            label: column
+                .display_name
+                .clone()
+                .unwrap_or_else(|| column.name.clone()),
+            value_kind,
+            unit: column.unit.clone(),
+            description: None,
+            categories: column.categories.clone(),
+            gateable: scientific && numeric,
+            colorable: scientific && !matches!(value_kind, PropertyValueKind::Text),
+            plottable: scientific && numeric,
         }
     }
 
@@ -455,5 +508,31 @@ mod tests {
         let descriptor = PropertyColumnDescriptor::from_object_column(&column, true);
         assert!(!descriptor.gateable);
         assert!(!descriptor.colorable);
+        assert!(!descriptor.plottable);
+    }
+
+    #[test]
+    fn collection_descriptors_exclude_operational_numeric_columns() {
+        let coordinate = CollectionColumn {
+            name: "umap_1".into(),
+            data_type: CollectionColumnType::Float,
+            role: CollectionColumnRole::EmbeddingCoordinate,
+            scope: newvolim_protocol::CollectionColumnScope::Observation,
+            display_name: Some("UMAP 1".into()),
+            unit: None,
+            nullable: false,
+            categories: Vec::new(),
+        };
+        let measurement = CollectionColumn {
+            role: CollectionColumnRole::Measurement,
+            name: "dapi_mean".into(),
+            display_name: Some("DAPI mean".into()),
+            ..coordinate.clone()
+        };
+        let coordinate = PropertyColumnDescriptor::from_collection_column(&coordinate);
+        assert!(!coordinate.gateable && !coordinate.colorable && !coordinate.plottable);
+        let measurement = PropertyColumnDescriptor::from_collection_column(&measurement);
+        assert!(measurement.gateable && measurement.colorable && measurement.plottable);
+        assert_eq!(measurement.label, "DAPI mean");
     }
 }

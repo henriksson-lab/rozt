@@ -262,6 +262,50 @@ class BenchmarkSummaryTests(unittest.TestCase):
                 {"schemaVersion": 1, "sceneClasses": {}},
             )
 
+    def test_sixty_camera_burst_keeps_active_and_latest_without_rendering_all(self) -> None:
+        report = [
+            {"type": "frame", "requestId": 1},
+            {"type": "frame", "requestId": 37},
+            {"type": "frame", "requestId": 60},
+        ]
+
+        self.assertEqual(benchmark.check_camera_burst(report, list(range(1, 61))), [])
+
+    def test_burst_rejects_latest_only_nonmonotonic_and_uncoalesced_results(self) -> None:
+        self.assertTrue(
+            any(
+                "discarded every" in problem
+                for problem in benchmark.check_camera_burst(
+                    [{"type": "frame", "requestId": 60}], list(range(1, 61))
+                )
+            )
+        )
+        self.assertTrue(
+            any(
+                "not strictly monotonic" in problem
+                for problem in benchmark.check_camera_burst(
+                    [
+                        {"type": "frame", "requestId": 2},
+                        {"type": "frame", "requestId": 1},
+                        {"type": "frame", "requestId": 3},
+                    ],
+                    [1, 2, 3],
+                )
+            )
+        )
+        self.assertTrue(
+            any(
+                "rendered every" in problem
+                for problem in benchmark.check_camera_burst(
+                    [
+                        {"type": "frame", "requestId": request_id}
+                        for request_id in range(1, 5)
+                    ],
+                    list(range(1, 5)),
+                )
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

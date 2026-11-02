@@ -265,6 +265,31 @@ def check_performance_budget(
     return problems
 
 
+def check_camera_burst(
+    report: list[dict[str, object]], request_ids: list[int]
+) -> list[str]:
+    """Verify active-plus-latest cadence without requiring every camera to render."""
+    presented = [
+        int(entry["requestId"])
+        for entry in report
+        if entry.get("type") == "frame" and int(entry.get("requestId", -1)) in request_ids
+    ]
+    problems = []
+    if not request_ids:
+        return ["camera burst declared no requests"]
+    if len(request_ids) >= 2 and len(presented) < 2:
+        problems.append("camera burst discarded every useful in-flight frame before the newest")
+    if any(left >= right for left, right in zip(presented, presented[1:])):
+        problems.append(f"camera burst presentations are not strictly monotonic: {presented}")
+    if not presented or presented[-1] != request_ids[-1]:
+        problems.append(
+            f"camera burst did not present newest request {request_ids[-1]}: {presented}"
+        )
+    if len(request_ids) >= 3 and len(presented) >= len(request_ids):
+        problems.append("camera burst rendered every intermediate request instead of coalescing")
+    return problems
+
+
 def decode_binary_volume(payload: bytes) -> tuple[dict[str, object], bytes]:
     if len(payload) < 16 or payload[:4] != b"ROZT":
         raise RuntimeError("invalid ROZT binary envelope")
@@ -519,6 +544,11 @@ def main() -> int:
         action="store_true",
         help="send all cameras without waiting, exercising bounded active-plus-latest admission",
     )
+    parser.add_argument(
+        "--require-burst-cadence",
+        action="store_true",
+        help="require useful monotonic active-plus-latest presentations and coalescing",
+    )
     parser.add_argument("--orbit-x", type=int, default=30)
     parser.add_argument("--orbit-y", type=int, default=-20)
     parser.add_argument("--zoom", type=float, default=1.0)
@@ -607,6 +637,8 @@ def main() -> int:
             parser.error(f"--{name.replace('_', '-')} must be a positive finite number")
     if (args.performance_budget or args.performance_artifact) and not args.scene_class:
         parser.error("--performance-budget/--performance-artifact require --scene-class")
+    if args.require_burst_cadence and (not args.burst_previews or args.preview_count < 2):
+        parser.error("--require-burst-cadence needs --burst-previews and at least 2 previews")
     view_scope = None if args.legacy_scene else (
         args.view_scope or bootstrap_view_scope(args.url, args.timeout_seconds)
     )
@@ -707,6 +739,11 @@ def main() -> int:
         )
     if not args.preview_only and visible[-1].get("progress") != "final":
         raise RuntimeError("final request did not converge to one final frame")
+    if args.require_burst_cadence:
+        burst_ids = [int(request["requestId"]) for request in preview_requests]
+        burst_problems = check_camera_burst(report, burst_ids)
+        if burst_problems:
+            raise RuntimeError("camera burst cadence failed: " + "; ".join(burst_problems))
     summary = summarize_frames(report)
     benchmark_identity = provenance.benchmark_provenance(
         configuration=benchmark_configuration(args, requests, sources),

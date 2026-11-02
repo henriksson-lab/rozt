@@ -13,13 +13,14 @@ use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
 use crate::app::view::metadata_components::metadata_property_text;
 use crate::app::view::raw_plane_surface::RawPlaneSurface;
 use crate::app::view::workspace_components::format_gate_axis_value;
+use crate::property_ui::PropertyColumnDescriptor;
 use crate::transport::collections::collection_object_crop_url;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{
     ChannelSummary, CollectionColorEncoding, CollectionColumnRole, CollectionColumnScope,
-    CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LabelSummary,
-    LayerChannelSummary, ObjectRef,
+    DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LabelSummary, LayerChannelSummary,
+    ObjectRef,
 };
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
@@ -141,20 +142,21 @@ fn AnalysisControls() -> impl IntoView {
         <div class="analysis-controls">
             {move || session.analysis.selected_collection.get().map(|collection| {
                 let numeric = collection.columns.iter().filter(|column| {
-                    matches!(column.role, CollectionColumnRole::Measurement | CollectionColumnRole::Classification | CollectionColumnRole::Population | CollectionColumnRole::Feature)
-                        && !matches!(column.data_type, CollectionColumnType::String | CollectionColumnType::Categorical)
+                    PropertyColumnDescriptor::from_collection_column(column).plottable
                 }).cloned().collect::<Vec<_>>();
                 let range_columns = numeric.clone();
                 let metadata = collection.columns.iter().filter(|column| {
                     column.scope == CollectionColumnScope::Dataset
-                        && matches!(column.data_type, CollectionColumnType::Categorical | CollectionColumnType::Boolean | CollectionColumnType::Float | CollectionColumnType::SignedInteger | CollectionColumnType::UnsignedInteger)
+                        && column.role == CollectionColumnRole::ImageMetadata
+                        && PropertyColumnDescriptor::from_collection_column(column).colorable
                 }).cloned().collect::<Vec<_>>();
                 view! {
                     <label>"Measure:"
                         <select on:change=move |event| { session.analysis_actions.load_analysis_histogram(event_target_value(&event)); session.analysis_actions.save_analysis_workspace(); }>
                             {range_columns.into_iter().map(|column| {
+                                let descriptor = PropertyColumnDescriptor::from_collection_column(&column);
                                 let selected = session.analysis.histogram_column.get_untracked().as_deref() == Some(&column.name);
-                                view! { <option value=column.name.clone() prop:selected=selected>{column.name.clone()}</option> }
+                                view! { <option value=column.name.clone() prop:selected=selected>{descriptor.label_with_unit()}</option> }
                             }).collect_view()}
                         </select>
                     </label>
@@ -169,16 +171,18 @@ fn AnalysisControls() -> impl IntoView {
                             <option value="" prop:selected=move || session.analysis.color_column.get().is_none()>"Single color"</option>
                             <optgroup label="Image metadata">
                                 {metadata.into_iter().map(|column| {
+                                    let descriptor = PropertyColumnDescriptor::from_collection_column(&column);
                                     let value = column.name.clone();
                                     let selected_value = value.clone();
-                                    view! { <option value=value prop:selected=move || session.analysis.color_column.get().as_deref() == Some(selected_value.as_str())>{column.display_name.unwrap_or(column.name)}</option> }
+                                    view! { <option value=value prop:selected=move || session.analysis.color_column.get().as_deref() == Some(selected_value.as_str())>{descriptor.label_with_unit()}</option> }
                                 }).collect_view()}
                             </optgroup>
                             <optgroup label="Object measurements">
                                 {numeric.into_iter().map(|column| {
+                                    let descriptor = PropertyColumnDescriptor::from_collection_column(&column);
                                     let value = column.name.clone();
                                     let selected_value = value.clone();
-                                    view! { <option value=value prop:selected=move || session.analysis.color_column.get().as_deref() == Some(selected_value.as_str())>{column.display_name.unwrap_or(column.name)}</option> }
+                                    view! { <option value=value prop:selected=move || session.analysis.color_column.get().as_deref() == Some(selected_value.as_str())>{descriptor.label_with_unit()}</option> }
                                 }).collect_view()}
                             </optgroup>
                         </select>
