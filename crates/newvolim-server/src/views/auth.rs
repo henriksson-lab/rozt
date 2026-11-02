@@ -2,7 +2,7 @@
 
 use crate::{
     access_policy,
-    app_state::AppState,
+    app_state::AuthRouteState,
     auth_store::{AuthStore, Identity},
     http::error::CanonicalApiError,
 };
@@ -78,7 +78,7 @@ pub(crate) async fn auth_gate(
 }
 
 pub(crate) async fn auth_policy(
-    State(state): State<AppState>,
+    State(state): State<AuthRouteState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<OperationPolicy>>, CanonicalApiError> {
     let readonly = state
@@ -102,7 +102,7 @@ pub(crate) async fn auth_policy(
 }
 
 pub(crate) async fn auth_guest_login(
-    State(state): State<AppState>,
+    State(state): State<AuthRouteState>,
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let (session, cookies) = state
         .auth
@@ -131,7 +131,7 @@ fn session_response(
 }
 
 pub(crate) async fn auth_session(
-    State(state): State<AppState>,
+    State(state): State<AuthRouteState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
@@ -143,7 +143,7 @@ pub(crate) async fn auth_session(
 }
 
 pub(crate) async fn auth_login(
-    State(state): State<AppState>,
+    State(state): State<AuthRouteState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Json(request): Json<LoginRequest>,
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
@@ -180,7 +180,7 @@ pub(crate) async fn auth_login(
 }
 
 pub(crate) async fn auth_logout(
-    State(state): State<AppState>,
+    State(state): State<AuthRouteState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {

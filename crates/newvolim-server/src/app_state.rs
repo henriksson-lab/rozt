@@ -53,6 +53,32 @@ pub(super) struct AppState {
     pub(super) next_session_id: Arc<AtomicU64>,
 }
 
+#[derive(Clone)]
+pub(super) struct AuthRouteState {
+    pub(super) auth: AuthStore,
+}
+
+impl axum::extract::FromRef<AppState> for AuthRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            auth: state.auth.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ModelRouteState {
+    pub(super) model_catalog: ModelCatalog,
+}
+
+impl axum::extract::FromRef<AppState> for ModelRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            model_catalog: state.model_catalog.clone(),
+        }
+    }
+}
+
 impl AppState {
     fn catalog_access(&self) -> CatalogAccess<'_> {
         CatalogAccess::new(

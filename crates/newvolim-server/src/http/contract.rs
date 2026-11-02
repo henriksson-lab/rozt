@@ -126,32 +126,32 @@ where
 {
 }
 
-impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, WebSocketUpgrade, State<S>)> for F
+impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, WebSocketUpgrade, State<A>)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_protocol::NoParameters,
         Query = newvolim_protocol::NoParameters,
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(WebSocketUpgrade, State<S>) -> Fut
+    F: FnOnce(WebSocketUpgrade, State<A>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, WebSocketUpgrade, State<S>), S>,
+        + Handler<(M, WebSocketUpgrade, State<A>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
+impl<R, S, A, F, Fut, Out, M>
     TypedContractHandler<
         R,
         S,
         (
             M,
-            State<S>,
+            State<A>,
             Extension<Identity>,
             AxumPath<R::HandlerPath>,
             Query<R::Query>,
@@ -162,7 +162,7 @@ where
     R: newvolim_api_contracts::RouteContract<Body = Vec<u8>>,
     S: Clone + Send + Sync + 'static,
     F: FnOnce(
-            State<S>,
+            State<A>,
             Extension<Identity>,
             AxumPath<R::HandlerPath>,
             Query<R::Query>,
@@ -175,7 +175,7 @@ where
         + Handler<
             (
                 M,
-                State<S>,
+                State<A>,
                 Extension<Identity>,
                 AxumPath<R::HandlerPath>,
                 Query<R::Query>,
@@ -189,33 +189,33 @@ where
 {
 }
 
-impl<R, S, F, Fut, Out, M>
-    TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>, Bytes)> for F
+impl<R, S, A, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<A>, AxumPath<R::HandlerPath>, Bytes)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Query = newvolim_protocol::NoParameters,
         Body = Vec<u8>,
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Bytes) -> Fut
+    F: FnOnce(State<A>, AxumPath<R::HandlerPath>, Bytes) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, AxumPath<R::HandlerPath>, Bytes), S>,
+        + Handler<(M, State<A>, AxumPath<R::HandlerPath>, Bytes), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
+impl<R, S, A, F, Fut, Out, M>
     TypedContractHandler<
         R,
         S,
         (
             M,
-            State<S>,
+            State<A>,
             Extension<Identity>,
             AxumPath<R::HandlerPath>,
             HeaderMap,
@@ -228,7 +228,7 @@ where
         Body = Vec<u8>,
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, Extension<Identity>, AxumPath<R::HandlerPath>, HeaderMap, Bytes) -> Fut
+    F: FnOnce(State<A>, Extension<Identity>, AxumPath<R::HandlerPath>, HeaderMap, Bytes) -> Fut
         + Clone
         + Send
         + Sync
@@ -236,7 +236,7 @@ where
         + Handler<
             (
                 M,
-                State<S>,
+                State<A>,
                 Extension<Identity>,
                 AxumPath<R::HandlerPath>,
                 HeaderMap,
@@ -264,7 +264,7 @@ where
 {
 }
 
-impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>)> for F
+impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<A>)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_protocol::NoParameters,
@@ -272,14 +272,14 @@ where
         Body = (),
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>) -> Fut + Clone + Send + Sync + 'static + Handler<(M, State<S>), S>,
+    F: FnOnce(State<A>) -> Fut + Clone + Send + Sync + 'static + Handler<(M, State<A>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, HeaderMap)> for F
+impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<A>, HeaderMap)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_protocol::NoParameters,
@@ -287,20 +287,20 @@ where
         Body = (),
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, HeaderMap) -> Fut
+    F: FnOnce(State<A>, HeaderMap) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, HeaderMap), S>,
+        + Handler<(M, State<A>, HeaderMap), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
-    TypedContractHandler<R, S, (M, State<S>, ConnectInfo<std::net::SocketAddr>, HeaderMap)> for F
+impl<R, S, A, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<A>, ConnectInfo<std::net::SocketAddr>, HeaderMap)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_protocol::NoParameters,
@@ -308,19 +308,19 @@ where
         Body = (),
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, ConnectInfo<std::net::SocketAddr>, HeaderMap) -> Fut
+    F: FnOnce(State<A>, ConnectInfo<std::net::SocketAddr>, HeaderMap) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, ConnectInfo<std::net::SocketAddr>, HeaderMap), S>,
+        + Handler<(M, State<A>, ConnectInfo<std::net::SocketAddr>, HeaderMap), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, Extension<Identity>)> for F
+impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<A>, Extension<Identity>)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_protocol::NoParameters,
@@ -328,62 +328,62 @@ where
         Body = (),
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, Extension<Identity>) -> Fut
+    F: FnOnce(State<A>, Extension<Identity>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, Extension<Identity>), S>,
+        + Handler<(M, State<A>, Extension<Identity>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
-    TypedContractHandler<R, S, (M, State<S>, Extension<Identity>, Json<R::Body>)> for F
+impl<R, S, A, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<A>, Extension<Identity>, Json<R::Body>)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_protocol::NoParameters,
         Query = newvolim_protocol::NoParameters,
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, Extension<Identity>, Json<R::Body>) -> Fut
+    F: FnOnce(State<A>, Extension<Identity>, Json<R::Body>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, Extension<Identity>, Json<R::Body>), S>,
+        + Handler<(M, State<A>, Extension<Identity>, Json<R::Body>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
-    TypedContractHandler<R, S, (M, State<S>, Extension<Identity>, AxumPath<R::HandlerPath>)> for F
+impl<R, S, A, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<A>, Extension<Identity>, AxumPath<R::HandlerPath>)> for F
 where
     R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters, Body = ()>,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, Extension<Identity>, AxumPath<R::HandlerPath>) -> Fut
+    F: FnOnce(State<A>, Extension<Identity>, AxumPath<R::HandlerPath>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, Extension<Identity>, AxumPath<R::HandlerPath>), S>,
+        + Handler<(M, State<A>, Extension<Identity>, AxumPath<R::HandlerPath>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
+impl<R, S, A, F, Fut, Out, M>
     TypedContractHandler<
         R,
         S,
         (
             M,
-            State<S>,
+            State<A>,
             Extension<Identity>,
             AxumPath<R::HandlerPath>,
             Json<R::Body>,
@@ -392,7 +392,7 @@ impl<R, S, F, Fut, Out, M>
 where
     R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters>,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, Extension<Identity>, AxumPath<R::HandlerPath>, Json<R::Body>) -> Fut
+    F: FnOnce(State<A>, Extension<Identity>, AxumPath<R::HandlerPath>, Json<R::Body>) -> Fut
         + Clone
         + Send
         + Sync
@@ -400,7 +400,7 @@ where
         + Handler<
             (
                 M,
-                State<S>,
+                State<A>,
                 Extension<Identity>,
                 AxumPath<R::HandlerPath>,
                 Json<R::Body>,
@@ -413,13 +413,13 @@ where
 {
 }
 
-impl<R, S, F, Fut, Out, M>
+impl<R, S, A, F, Fut, Out, M>
     TypedContractHandler<
         R,
         S,
         (
             M,
-            State<S>,
+            State<A>,
             Option<Extension<Identity>>,
             AxumPath<R::HandlerPath>,
             Json<R::Body>,
@@ -429,7 +429,7 @@ where
     R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters>,
     S: Clone + Send + Sync + 'static,
     F: FnOnce(
-            State<S>,
+            State<A>,
             Option<Extension<Identity>>,
             AxumPath<R::HandlerPath>,
             Json<R::Body>,
@@ -441,7 +441,7 @@ where
         + Handler<
             (
                 M,
-                State<S>,
+                State<A>,
                 Option<Extension<Identity>>,
                 AxumPath<R::HandlerPath>,
                 Json<R::Body>,
@@ -454,81 +454,82 @@ where
 {
 }
 
-impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>)> for F
+impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<A>, AxumPath<R::HandlerPath>)>
+    for F
 where
     R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters, Body = ()>,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, AxumPath<R::HandlerPath>) -> Fut
+    F: FnOnce(State<A>, AxumPath<R::HandlerPath>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, AxumPath<R::HandlerPath>), S>,
+        + Handler<(M, State<A>, AxumPath<R::HandlerPath>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, Query<R::Query>)> for F
+impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<A>, Query<R::Query>)> for F
 where
     R: newvolim_api_contracts::RouteContract<Path = newvolim_protocol::NoParameters, Body = ()>,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, Query<R::Query>) -> Fut
+    F: FnOnce(State<A>, Query<R::Query>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, Query<R::Query>), S>,
+        + Handler<(M, State<A>, Query<R::Query>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
-    TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>, Query<R::Query>)> for F
+impl<R, S, A, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<A>, AxumPath<R::HandlerPath>, Query<R::Query>)> for F
 where
     R: newvolim_api_contracts::RouteContract<Body = ()>,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Query<R::Query>) -> Fut
+    F: FnOnce(State<A>, AxumPath<R::HandlerPath>, Query<R::Query>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, AxumPath<R::HandlerPath>, Query<R::Query>), S>,
+        + Handler<(M, State<A>, AxumPath<R::HandlerPath>, Query<R::Query>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, Json<R::Body>)> for F
+impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<A>, Json<R::Body>)> for F
 where
     R: newvolim_api_contracts::RouteContract<
         Path = newvolim_protocol::NoParameters,
         Query = newvolim_protocol::NoParameters,
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, Json<R::Body>) -> Fut
+    F: FnOnce(State<A>, Json<R::Body>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, Json<R::Body>), S>,
+        + Handler<(M, State<A>, Json<R::Body>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
+impl<R, S, A, F, Fut, Out, M>
     TypedContractHandler<
         R,
         S,
         (
             M,
-            State<S>,
+            State<A>,
             ConnectInfo<std::net::SocketAddr>,
             Json<R::Body>,
         ),
@@ -539,7 +540,7 @@ where
         Query = newvolim_protocol::NoParameters,
     >,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, ConnectInfo<std::net::SocketAddr>, Json<R::Body>) -> Fut
+    F: FnOnce(State<A>, ConnectInfo<std::net::SocketAddr>, Json<R::Body>) -> Fut
         + Clone
         + Send
         + Sync
@@ -547,7 +548,7 @@ where
         + Handler<
             (
                 M,
-                State<S>,
+                State<A>,
                 ConnectInfo<std::net::SocketAddr>,
                 Json<R::Body>,
             ),
@@ -559,30 +560,30 @@ where
 {
 }
 
-impl<R, S, F, Fut, Out, M>
-    TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>, Json<R::Body>)> for F
+impl<R, S, A, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<A>, AxumPath<R::HandlerPath>, Json<R::Body>)> for F
 where
     R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters>,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Json<R::Body>) -> Fut
+    F: FnOnce(State<A>, AxumPath<R::HandlerPath>, Json<R::Body>) -> Fut
         + Clone
         + Send
         + Sync
         + 'static
-        + Handler<(M, State<S>, AxumPath<R::HandlerPath>, Json<R::Body>), S>,
+        + Handler<(M, State<A>, AxumPath<R::HandlerPath>, Json<R::Body>), S>,
     Fut: Future<Output = Out> + Send + 'static,
     Out: ContractOutput<R> + IntoResponse,
     M: 'static,
 {
 }
 
-impl<R, S, F, Fut, Out, M>
+impl<R, S, A, F, Fut, Out, M>
     TypedContractHandler<
         R,
         S,
         (
             M,
-            State<S>,
+            State<A>,
             AxumPath<R::HandlerPath>,
             Query<R::Query>,
             Json<R::Body>,
@@ -591,7 +592,7 @@ impl<R, S, F, Fut, Out, M>
 where
     R: newvolim_api_contracts::RouteContract,
     S: Clone + Send + Sync + 'static,
-    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Query<R::Query>, Json<R::Body>) -> Fut
+    F: FnOnce(State<A>, AxumPath<R::HandlerPath>, Query<R::Query>, Json<R::Body>) -> Fut
         + Clone
         + Send
         + Sync
@@ -599,7 +600,7 @@ where
         + Handler<
             (
                 M,
-                State<S>,
+                State<A>,
                 AxumPath<R::HandlerPath>,
                 Query<R::Query>,
                 Json<R::Body>,

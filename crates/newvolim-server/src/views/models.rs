@@ -1,7 +1,7 @@
 //! Segmentation model administration transport.
 
 use crate::{
-    app_state::AppState,
+    app_state::ModelRouteState,
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
 };
 use axum::{
@@ -13,7 +13,7 @@ use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{ModelAliasRequest, ModelArchiveRequest, SegmentationModelRevision};
 
 pub(crate) async fn list_models(
-    State(state): State<AppState>,
+    State(state): State<ModelRouteState>,
 ) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
     state
         .model_catalog
@@ -23,7 +23,7 @@ pub(crate) async fn list_models(
 }
 
 pub(crate) async fn set_model_alias(
-    State(state): State<AppState>,
+    State(state): State<ModelRouteState>,
     Json(request): Json<ModelAliasRequest>,
 ) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
     state
@@ -34,7 +34,7 @@ pub(crate) async fn set_model_alias(
 }
 
 pub(crate) async fn set_model_archived(
-    State(state): State<AppState>,
+    State(state): State<ModelRouteState>,
     AxumPath(path): AxumPath<endpoints::ModelRevisionPath>,
     Json(request): Json<ModelArchiveRequest>,
 ) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
@@ -46,7 +46,7 @@ pub(crate) async fn set_model_archived(
 }
 
 pub(crate) async fn get_model_preview_artifact(
-    State(state): State<AppState>,
+    State(state): State<ModelRouteState>,
     AxumPath(path): AxumPath<endpoints::ModelArtifactPath>,
 ) -> Result<BinaryRouteResponse<endpoints::ModelsPreviewArtifact>, CanonicalApiError> {
     if !matches!(
