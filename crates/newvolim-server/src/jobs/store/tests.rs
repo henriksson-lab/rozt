@@ -1,5 +1,6 @@
 // rust-refactor: test-only
 use super::artifact_identity::compiled_in_server_artifact;
+use super::dataset_lease_manager::DatasetLeaseManager;
 use super::legacy_result::{
     decode_legacy_execution_event, decode_legacy_result, LegacyDefinitionAuthority,
 };
@@ -10,10 +11,13 @@ use super::model::{
 use super::output_reservation::{
     create_durable_reservation, durable_reservation_path, DurableOutputReservation,
 };
-use super::store::repository_model::{BatchAdmissionState, PersistedJobBatch};
+use super::persistence::{now_ms, read_json, write_json_atomic};
 use super::store_policy::OUTPUT_OWNER_FILE;
 use super::upload_lease::acquire_upload_lease;
 use super::*;
+use fs2::FileExt;
+use newvolim_protocol::{DatasetVersion, JobArtifactKind, JobExecutionEvent, JobResultDocument};
+use std::fs;
 
 #[test]
 fn installed_registry_has_unique_identity_and_dispatch_parity() {
@@ -250,21 +254,21 @@ fn incomplete_batch_recovery_releases_its_durable_output_reservations() {
     fs::create_dir_all(&directory).unwrap();
     write_json_atomic(
         &directory.join(format!("{batch_id}.json")),
-        &PersistedJobBatch {
-            owner: "guest".into(),
-            definition_id: BuiltinJobDefinition::BeadLayerDistance.id().into(),
-            definition_version: 1,
-            admission: BatchAdmissionState::Preparing,
-            cancellation: None,
-            result: JobBatchSubmissionResult {
+        &serde_json::json!({
+            "owner": "guest",
+            "definitionId": BuiltinJobDefinition::BeadLayerDistance.id(),
+            "definitionVersion": 1,
+            "admission": "preparing",
+            "cancellation": null,
+            "result": JobBatchSubmissionResult {
                 batch_id: JobBatchId(batch_id.into()),
                 mode: JobBatchMode::MapEach,
                 jobs: vec![JobBatchChild {
                     job_id: JobId(job_id),
                     input_dataset_id: None,
                 }],
-            },
-        },
+            }
+        }),
     )
     .unwrap();
 
