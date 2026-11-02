@@ -4,3 +4,7 @@ pub(in crate::app) mod components;
 mod form_state;
 #[cfg(feature = "ui-page-jobs")]
 mod launch_coordinator;
+#[cfg(feature = "ui-page-jobs")]
+mod registration_coordinator;
+#[cfg(feature = "ui-page-jobs")]
+mod upload_coordinator;
