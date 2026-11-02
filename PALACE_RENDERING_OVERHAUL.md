@@ -559,6 +559,17 @@ the binary serving a remote URL. Full WebSocket reports retain their historical 
 append one `benchmarkProvenance` record, while summary and HTTP reports expose `provenance` as a
 top-level member.
 
+Instrumentation batch `3b86988` / Palace `107e5d1` makes the remaining gates measurable without
+adding fields to the production wire protocol. Installed scientific scenes retain both depth
+variants of the renderer plan and immutable native label descriptors. Palace now counts physical
+CPU-to-GPU copy commands and bytes at the transfer manager; the dedicated server worker attributes
+their deltas and source-graph opens to the complete volume/label/world content-revision tuple. The
+opt-in release allocation benchmark reads those counters around a warm camera. The socket owner now
+retains one active interactive render and exactly one newest pending pose, replacing intermediate
+pending poses rather than aborting every useful frame. Palace core/frame and server release checks
+pass; the hardware warm-counter gate and live 60-camera presentation gate remain unchecked until
+their release runs complete.
+
 ### Hot-path ownership/API target
 
 If measurement shows that the refactored API repeats work, replace it with an explicit persistent
