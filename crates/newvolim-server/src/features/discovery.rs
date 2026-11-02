@@ -13,9 +13,6 @@ use ngff_label_map::{
 };
 use serde::Deserialize;
 
-pub(super) use super::table_metadata::length_unit_meters;
-#[cfg(test)]
-pub(super) use super::table_metadata::physical_column_unit;
 use super::{
     label_metadata::discover_region_graph,
     measured_features,
@@ -24,7 +21,7 @@ use super::{
         read_atlas, read_csv_table_with_identity, read_measurement_csv, read_measurement_parquet,
         read_native_object_table, read_parquet_table_with_identity,
     },
-    table_metadata::measurement_binding,
+    table_metadata::{length_unit_meters, measurement_binding},
 };
 
 pub(super) fn discover(root: &Path) -> Result<DatasetFeatures, String> {

@@ -1,8 +1,6 @@
-use super::discovery::{
-    declares_overlay, hashed_color, hashed_domain_color, length_unit_meters, overlay_source,
-    physical_column_unit,
-};
+use super::discovery::{declares_overlay, hashed_color, hashed_domain_color, overlay_source};
 use super::operations::splitmix64;
+use super::table_metadata::{length_unit_meters, physical_column_unit};
 use super::*;
 use super::{object_io::trail_event_color, store::FeatureStore};
 use newvolim_protocol::{
