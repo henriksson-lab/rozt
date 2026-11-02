@@ -16,11 +16,13 @@ use newvolim_protocol::{
     ChannelSummary, ImageInstanceDisplayState, LayerChannelSummary, PinnedDatasetVersion,
 };
 use newvolim_render::{
-    annotation_overlay, AnnotationOverlay, LayerRenderLimits, LayerRenderPlan,
+    annotation_primitive_batch, AnnotationPrimitiveBatch, LayerRenderLimits, LayerRenderPlan,
     NativeLayerDescriptor, NativePortableSceneInput, NativePortableVolumeInput, OverlayPrimitive,
     OverlayStyle, PortableScalarType,
 };
-use newvolim_scene::qupath::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
+use newvolim_scene::qupath::{
+    Annotation as QuPathAnnotation, AnnotationContent, Geometry as QuPathGeometry,
+};
 use newvolim_scene::{
     Annotation, AnnotationGeometry, AnnotationId, ChannelState, ChannelWindow, LayerId,
     LayerTransform,
@@ -1636,7 +1638,7 @@ impl LocalSession {
         self.annotation_scene.scene.annotations()
     }
 
-    pub fn annotation_overlays(&self) -> &[AnnotationOverlay] {
+    pub fn annotation_primitives(&self) -> &AnnotationPrimitiveBatch {
         &self.annotation_scene.overlays
     }
 
@@ -1675,14 +1677,10 @@ impl LocalSession {
             point_radius: 0.5,
             line_radius: 0.25,
         };
-        self.annotation_scene.overlays = Arc::new(
-            self.annotation_scene
-                .scene
-                .annotations()
-                .iter()
-                .map(|annotation| annotation_overlay(annotation, STYLE))
-                .collect(),
-        );
+        self.annotation_scene.overlays = Arc::new(annotation_primitive_batch(
+            self.annotation_scene.scene.annotations(),
+            STYLE,
+        ));
         self.annotation_scene.native_world = self.build_world_graph_annotations();
         self.annotation_scene.portable_world = self.build_portable_world_annotations();
     }
@@ -1735,15 +1733,11 @@ impl LocalSession {
             ]
         };
         let mut words = Vec::new();
-        for (annotation, overlay) in self
-            .annotations()
-            .iter()
-            .zip(self.annotation_scene.overlays.iter())
-        {
-            let id = u32::try_from(annotation.id.0.checked_add(1)?).ok()?;
-            let show = self.graph_volume_mode(annotation.id) == Some(true)
-                || annotation.label.starts_with("\0rozt-object:");
-            for primitive in &overlay.primitives {
+        for span in self.annotation_scene.overlays.spans() {
+            let id = u32::try_from(span.annotation_id.0.checked_add(1)?).ok()?;
+            let show = self.graph_volume_mode(span.annotation_id) == Some(true)
+                || span.draw_through_volume;
+            for primitive in self.annotation_scene.overlays.primitives_for(*span) {
                 let (kind, color, radius, a, b, c) = match *primitive {
                     OverlayPrimitive::Point {
                         center,
@@ -1763,13 +1757,13 @@ impl LocalSession {
                 };
                 let flags = kind
                     | if show { SHOW_THROUGH_VOLUME } else { 0 }
-                    | if kind == 1 && self.is_landmark_annotation(annotation.id) {
+                    | if kind == 1 && self.is_landmark_annotation(span.annotation_id) {
                         LANDMARK_GLYPH
                     } else {
                         0
                     };
                 let color = u32::from_be_bytes([
-                    ((1. - annotation.opacity) * 255.).round() as u8,
+                    ((1. - span.opacity) * 255.).round() as u8,
                     color[0],
                     color[1],
                     color[2],
@@ -1800,21 +1794,17 @@ impl LocalSession {
         };
         let mut words = Vec::new();
         let mut count = 0_u32;
-        for (annotation, overlay) in self
-            .annotations()
-            .iter()
-            .zip(self.annotation_scene.overlays.iter())
-        {
-            let Some(show_through) = self.graph_volume_mode(annotation.id) else {
+        for span in self.annotation_scene.overlays.spans() {
+            let Some(show_through) = self.graph_volume_mode(span.annotation_id) else {
                 continue;
             };
-            let renderer_id = annotation
-                .id
+            let renderer_id = span
+                .annotation_id
                 .0
                 .checked_add(1)
                 .and_then(|id| u32::try_from(id).ok())?;
-            let transparency = ((1.0 - annotation.opacity) * 255.0).round() as u8;
-            for primitive in &overlay.primitives {
+            let transparency = ((1.0 - span.opacity) * 255.0).round() as u8;
+            for primitive in self.annotation_scene.overlays.primitives_for(*span) {
                 let (kind, color, radius, a, b) = match *primitive {
                     OverlayPrimitive::Point {
                         center, color_srgb, ..
@@ -1915,66 +1905,69 @@ impl LocalSession {
         self.annotation_scene.instance_owners = Arc::new(HashMap::new());
         let mut next_id = 0_u64;
         for item in items {
-            if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
-                let geometries = newvolim_scene::graph_annotation::physical_geometry(graph, |p| {
-                    self.voxel_point_physical_f64(p).map_err(|e| e.to_string())
-                })
-                .map_err(SessionError::Annotation)?;
-                for geometry in geometries {
-                    if next_id >= (1_u64 << 31) {
-                        return Err(SessionError::Annotation(
-                            "trace display ID namespace exhausted".into(),
-                        ));
+            match item.content() {
+                AnnotationContent::Graph(graph) => {
+                    let geometries =
+                        newvolim_scene::graph_annotation::physical_geometry(graph, |p| {
+                            self.voxel_point_physical_f64(p).map_err(|e| e.to_string())
+                        })
+                        .map_err(SessionError::Annotation)?;
+                    for geometry in geometries {
+                        if next_id >= (1_u64 << 31) {
+                            return Err(SessionError::Annotation(
+                                "trace display ID namespace exhausted".into(),
+                            ));
+                        }
+                        let id = AnnotationId(next_id);
+                        let converted = Annotation::new(
+                            id,
+                            item.display_name(),
+                            geometry,
+                            item.effective_color().unwrap_or([51, 230, 255]),
+                        )
+                        .map_err(|e| SessionError::Annotation(e.to_string()))?;
+                        next_annotations.push(converted);
+                        Arc::make_mut(&mut self.annotation_scene.source_ids).insert(id, item.id);
+                        Arc::make_mut(&mut self.annotation_scene.graph_volume_modes)
+                            .insert(id, graph.show_through_volume);
+                        next_id += 1;
                     }
-                    let id = AnnotationId(next_id);
-                    let converted = Annotation::new(
-                        id,
-                        item.display_name(),
-                        geometry,
-                        item.effective_color().unwrap_or([51, 230, 255]),
-                    )
-                    .map_err(|e| SessionError::Annotation(e.to_string()))?;
-                    next_annotations.push(converted);
-                    Arc::make_mut(&mut self.annotation_scene.source_ids).insert(id, item.id);
-                    Arc::make_mut(&mut self.annotation_scene.graph_volume_modes)
-                        .insert(id, graph.show_through_volume);
-                    next_id += 1;
-                }
-                continue;
-            }
-            if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) = &item.semantic
-            {
-                if !landmark.enabled {
                     continue;
                 }
-                let xyz = match landmark.position {
-                    newvolim_protocol::LandmarkPosition::D2 { coordinates } => {
-                        [coordinates[0], coordinates[1], 0.0]
+                AnnotationContent::Landmark(landmark) => {
+                    if !landmark.enabled {
+                        continue;
                     }
-                    newvolim_protocol::LandmarkPosition::D3 { coordinates } => coordinates,
-                };
-                let physical = match landmark.coordinate_system.space {
-                    newvolim_protocol::LandmarkCoordinateSpace::LevelZeroVoxelCenter => {
-                        self.voxel_point_physical_f64(xyz)?
-                    }
-                    newvolim_protocol::LandmarkCoordinateSpace::Physical => xyz,
-                };
-                let converted = Annotation::new(
-                    AnnotationId(next_id),
-                    item.display_name(),
-                    AnnotationGeometry::Point(physical),
-                    item.effective_color().unwrap_or([51, 230, 255]),
-                )
-                .map_err(|error| SessionError::Annotation(error.to_string()))?;
-                next_annotations.push(converted);
-                Arc::make_mut(&mut self.annotation_scene.source_ids)
-                    .insert(AnnotationId(next_id), item.id);
-                Arc::make_mut(&mut self.annotation_scene.landmark_ids)
-                    .insert(AnnotationId(next_id));
-                next_id = next_id
-                    .checked_add(1)
-                    .ok_or_else(|| SessionError::Annotation("annotation IDs exhausted".into()))?;
-                continue;
+                    let xyz = match landmark.position {
+                        newvolim_protocol::LandmarkPosition::D2 { coordinates } => {
+                            [coordinates[0], coordinates[1], 0.0]
+                        }
+                        newvolim_protocol::LandmarkPosition::D3 { coordinates } => coordinates,
+                    };
+                    let physical = match landmark.coordinate_system.space {
+                        newvolim_protocol::LandmarkCoordinateSpace::LevelZeroVoxelCenter => {
+                            self.voxel_point_physical_f64(xyz)?
+                        }
+                        newvolim_protocol::LandmarkCoordinateSpace::Physical => xyz,
+                    };
+                    let converted = Annotation::new(
+                        AnnotationId(next_id),
+                        item.display_name(),
+                        AnnotationGeometry::Point(physical),
+                        item.effective_color().unwrap_or([51, 230, 255]),
+                    )
+                    .map_err(|error| SessionError::Annotation(error.to_string()))?;
+                    next_annotations.push(converted);
+                    Arc::make_mut(&mut self.annotation_scene.source_ids)
+                        .insert(AnnotationId(next_id), item.id);
+                    Arc::make_mut(&mut self.annotation_scene.landmark_ids)
+                        .insert(AnnotationId(next_id));
+                    next_id = next_id.checked_add(1).ok_or_else(|| {
+                        SessionError::Annotation("annotation IDs exhausted".into())
+                    })?;
+                    continue;
+                }
+                AnnotationContent::Geometry(_) => {}
             }
             let frame = item.orthogonal_plane.frame();
             let cut_axis = frame.cut.index();

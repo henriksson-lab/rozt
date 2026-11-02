@@ -7,7 +7,7 @@ use super::projector::FittedAnnotationProjector;
 use super::rays::fitted_session_basis;
 use crate::session::LocalSession;
 use newvolim_render::{
-    annotation_overlay, pick_annotation_overlays, project_annotation_overlays, PhysicalExtent,
+    annotation_overlay, pick_annotation_overlays, project_annotation_primitive_span, PhysicalExtent,
 };
 use newvolim_scene::Annotation;
 use palace_frame::{camera_ray_for_local_zarr, CameraControls, FrameSize};
@@ -229,7 +229,7 @@ fn project_session_annotation_records_impl(
     graph_ribbons: bool,
     include_graphs: bool,
 ) -> Result<Vec<newvolim_render::PortableAnnotationPrimitive>, String> {
-    let overlays = session.annotation_overlays();
+    let batch = session.annotation_primitives();
     let (basis, spacing) = fitted_session_basis(session, controls)?;
     let projector = FittedAnnotationProjector {
         calibration: session
@@ -245,11 +245,11 @@ fn project_session_annotation_records_impl(
     };
     let extent = PhysicalExtent::new(size.width, size.height).map_err(|error| error.to_string())?;
     let mut records = Vec::new();
-    for (annotation, overlay) in session.annotations().iter().zip(overlays) {
-        if !include_graphs && session.graph_volume_mode(annotation.id).is_some() {
+    for span in batch.spans() {
+        if !include_graphs && session.graph_volume_mode(span.annotation_id).is_some() {
             continue;
         }
-        match project_annotation_overlays(std::slice::from_ref(overlay), extent, &projector) {
+        match project_annotation_primitive_span(batch, *span, extent, &projector) {
             Ok(mut projected) => {
                 // Annotation strokes are navigation glyphs. A source calibrated in micrometres
                 // otherwise reduces the default 0.25-world-unit line to a few hundredths of
@@ -267,7 +267,7 @@ fn project_session_annotation_records_impl(
                         _ => {}
                     }
                 }
-                if session.is_landmark_annotation(annotation.id) {
+                if session.is_landmark_annotation(span.annotation_id) {
                     for primitive in &mut projected {
                         if primitive.kind == newvolim_render::PortableAnnotationPrimitiveKind::Point
                         {
@@ -275,8 +275,8 @@ fn project_session_annotation_records_impl(
                         }
                     }
                 }
-                if session.graph_volume_mode(annotation.id) == Some(true)
-                    || annotation.label.starts_with("\0rozt-object:")
+                if session.graph_volume_mode(span.annotation_id) == Some(true)
+                    || span.draw_through_volume
                 {
                     for primitive in &mut projected {
                         for vertex in &mut primitive.vertices {
@@ -284,7 +284,7 @@ fn project_session_annotation_records_impl(
                         }
                     }
                 }
-                if graph_ribbons && session.graph_volume_mode(annotation.id) == Some(false) {
+                if graph_ribbons && session.graph_volume_mode(span.annotation_id) == Some(false) {
                     records.extend(embedded_graph_ribbons(&projected));
                 } else {
                     records.append(&mut projected);

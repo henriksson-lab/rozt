@@ -26,6 +26,36 @@ use newvolim_protocol::{AnnotationSemantic, LandmarkPosition, OrthogonalPlane};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Exhaustive semantic content presented to projection and rendering adapters.
+///
+/// Renderers match this type instead of inspecting [`Annotation::semantic`] directly. Adding a
+/// protocol semantic therefore makes this constructor fail to compile until the canonical
+/// projection boundary has deliberately classified it, rather than silently falling through as
+/// ordinary geometry in one renderer.
+#[derive(Clone, Copy, Debug)]
+pub enum AnnotationContent<'a> {
+    Geometry(&'a Geometry),
+    Landmark(&'a newvolim_protocol::LandmarkData),
+    Graph(&'a newvolim_protocol::TraceGraphData),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnnotationContentKind {
+    Geometry,
+    Landmark,
+    Graph,
+}
+
+impl AnnotationContent<'_> {
+    pub const fn kind(self) -> AnnotationContentKind {
+        match self {
+            Self::Geometry(_) => AnnotationContentKind::Geometry,
+            Self::Landmark(_) => AnnotationContentKind::Landmark,
+            Self::Graph(_) => AnnotationContentKind::Graph,
+        }
+    }
+}
+
 /// A world-pixel coordinate pair, `[x, y]`.
 ///
 /// x and y only: z and t are properties of the *plane* an annotation sits on,
@@ -586,6 +616,15 @@ impl Default for Annotation {
 }
 
 impl Annotation {
+    /// The one exhaustive boundary between persisted annotation semantics and display adapters.
+    pub fn content(&self) -> AnnotationContent<'_> {
+        match self.semantic.as_ref() {
+            None => AnnotationContent::Geometry(&self.geometry),
+            Some(AnnotationSemantic::Landmark(landmark)) => AnnotationContent::Landmark(landmark),
+            Some(AnnotationSemantic::Graph(graph)) => AnnotationContent::Graph(graph),
+        }
+    }
+
     /// A point at `(x, y)` on one plane.
     pub fn point(x: f64, y: f64, plane: Plane) -> Self {
         Annotation {
@@ -645,25 +684,28 @@ impl Annotation {
         t: i32,
         slab: f64,
     ) -> Option<Geometry> {
-        if let Some(AnnotationSemantic::Graph(graph)) = &self.semantic {
-            if t != self.plane.t {
-                return None;
-            }
-            return graph_slice_geometry(graph, target, cut, slab);
-        }
-        if let Some(AnnotationSemantic::Landmark(landmark)) = &self.semantic {
-            if !landmark.enabled || t != self.plane.t {
-                return None;
-            }
-            return match landmark.position {
-                LandmarkPosition::D2 { coordinates } => {
-                    (target == OrthogonalPlane::Xy).then_some(Geometry::Point(coordinates))
+        match self.content() {
+            AnnotationContent::Graph(graph) => {
+                if t != self.plane.t {
+                    return None;
                 }
-                LandmarkPosition::D3 { coordinates } => {
-                    let (uv, landmark_cut) = target.frame().xyz_to_plane(coordinates);
-                    ((landmark_cut - cut).abs() <= slab.max(0.0)).then_some(Geometry::Point(uv))
+                return graph_slice_geometry(graph, target, cut, slab);
+            }
+            AnnotationContent::Landmark(landmark) => {
+                if !landmark.enabled || t != self.plane.t {
+                    return None;
                 }
-            };
+                return match landmark.position {
+                    LandmarkPosition::D2 { coordinates } => {
+                        (target == OrthogonalPlane::Xy).then_some(Geometry::Point(coordinates))
+                    }
+                    LandmarkPosition::D3 { coordinates } => {
+                        let (uv, landmark_cut) = target.frame().xyz_to_plane(coordinates);
+                        ((landmark_cut - cut).abs() <= slab.max(0.0)).then_some(Geometry::Point(uv))
+                    }
+                };
+            }
+            AnnotationContent::Geometry(_) => {}
         }
         if t < self.plane.t || t > self.plane.t + self.t_extent as i32 {
             return None;

@@ -8,7 +8,7 @@ use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{LandmarkPosition, LayerChannelSummary};
-use newvolim_scene::qupath::{Annotation, Geometry};
+use newvolim_scene::qupath::{Annotation, AnnotationContentKind, Geometry};
 use std::collections::HashMap;
 pub(in crate::app) type AnnotationDatasetSource =
     newvolim_api_contracts::endpoints::AnnotationDatasetSource;
@@ -59,13 +59,11 @@ pub(in crate::app) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView
                 .filter(|l| session.annotation_visible_for(&image.instance_id, l.id, l.visible))
             {
                 for native in &layer.annotations {
-                    if native.semantic.is_none() {
+                    let content_kind = native.content().kind();
+                    if content_kind == AnnotationContentKind::Geometry {
                         continue;
                     }
-                    let is_graph = matches!(
-                        native.semantic,
-                        Some(newvolim_protocol::AnnotationSemantic::Graph(_))
-                    );
+                    let is_graph = content_kind == AnnotationContentKind::Graph;
                     let Some(mut display) = session.display_copy_for(native.clone(), image) else {
                         continue;
                     };
@@ -118,14 +116,12 @@ pub(in crate::app) fn landmark_plane_geometry(
     slab: f64,
 ) -> Option<Geometry> {
     let mut geometry = item.geometry_in_orthogonal_plane(plane, cut, time, slab)?;
-    if matches!(
-        item.semantic,
-        Some(newvolim_protocol::AnnotationSemantic::Graph(_))
-    ) {
+    let content_kind = item.content().kind();
+    if content_kind == AnnotationContentKind::Graph {
         geometry.translate(0.5, 0.5);
         return Some(geometry);
     }
-    if item.semantic.is_some() {
+    if content_kind == AnnotationContentKind::Landmark {
         match geometry {
             Geometry::Point(p) => Some(Geometry::Point(p.map(|x| x + 0.5))),
             other => Some(other),

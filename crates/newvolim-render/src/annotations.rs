@@ -1,6 +1,6 @@
 use crate::contracts::{PhysicalExtent, RayDistance};
 use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId, PhysicalVec3};
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// Backend-neutral geometric packet for annotation compositing. Positions remain in physical
 /// `[x, y, z]` coordinates; a Vulkan or wgpu backend is responsible for camera-facing expansion
@@ -34,6 +34,76 @@ pub struct AnnotationOverlay {
     pub primitives: Vec<OverlayPrimitive>,
 }
 
+/// One source annotation's range in an immutable flat primitive batch.
+///
+/// Source identity and style are recorded once per span instead of repeated for every graph
+/// segment. `start..end` indexes [`AnnotationPrimitiveBatch::primitives`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnnotationPrimitiveSpan {
+    pub annotation_id: AnnotationId,
+    pub start: u32,
+    pub end: u32,
+    pub opacity: f32,
+    pub draw_through_volume: bool,
+}
+
+/// Revision-derived renderer input with one allocation for all points, segments, and triangles.
+///
+/// The batch is immutable and cheap to share across frame/session clones. Dense label and mask
+/// volumes intentionally do not enter this representation; they remain texture/volume inputs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnnotationPrimitiveBatch {
+    primitives: Arc<[OverlayPrimitive]>,
+    spans: Arc<[AnnotationPrimitiveSpan]>,
+}
+
+impl AnnotationPrimitiveBatch {
+    pub fn primitives(&self) -> &[OverlayPrimitive] {
+        &self.primitives
+    }
+
+    pub fn spans(&self) -> &[AnnotationPrimitiveSpan] {
+        &self.spans
+    }
+
+    pub fn primitives_for(&self, span: AnnotationPrimitiveSpan) -> &[OverlayPrimitive] {
+        &self.primitives[span.start as usize..span.end as usize]
+    }
+}
+
+/// Expand a complete annotation revision into one cacheable flat batch.
+pub fn annotation_primitive_batch(
+    annotations: &[Annotation],
+    style: OverlayStyle,
+) -> AnnotationPrimitiveBatch {
+    let mut primitives = Vec::new();
+    let mut spans = Vec::with_capacity(annotations.len());
+    for annotation in annotations {
+        let start = primitives.len();
+        append_annotation_primitives(annotation, style, &mut primitives);
+        let end = primitives.len();
+        if end == start {
+            continue;
+        }
+        let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
+            // The renderer protocols use u32 primitive counts. A batch beyond that cannot be
+            // represented by any backend and is therefore rejected as an empty derived batch.
+            return AnnotationPrimitiveBatch::default();
+        };
+        spans.push(AnnotationPrimitiveSpan {
+            annotation_id: annotation.id,
+            start,
+            end,
+            opacity: annotation.opacity,
+            draw_through_volume: annotation.label.starts_with("\0rozt-object:"),
+        });
+    }
+    AnnotationPrimitiveBatch {
+        primitives: primitives.into(),
+        spans: spans.into(),
+    }
+}
+
 pub(crate) mod packet;
 pub use packet::PortableAnnotationPrimitive;
 pub use packet::PortableAnnotationPrimitiveKind;
@@ -61,78 +131,113 @@ pub fn project_annotation_overlays<P: AnnotationProjector>(
 ) -> Result<Vec<PortableAnnotationPrimitive>, AnnotationProjectionError> {
     let mut output = Vec::new();
     for overlay in overlays {
-        let annotation_id = overlay
-            .annotation_id
-            .0
-            .checked_add(1)
-            .and_then(|id| u32::try_from(id).ok())
-            .ok_or(AnnotationProjectionError::InvalidAnnotationId(
-                overlay.annotation_id,
-            ))?;
-        for primitive in &overlay.primitives {
-            let (kind, color_srgb, radius, radius_position, positions) = match *primitive {
-                OverlayPrimitive::Point {
-                    center,
-                    radius,
-                    color_srgb,
-                } => (
-                    PortableAnnotationPrimitiveKind::Point,
-                    color_srgb,
-                    radius,
-                    center,
-                    [center; 3],
-                ),
-                OverlayPrimitive::Segment {
-                    start,
-                    end,
-                    radius,
-                    color_srgb,
-                } => (
-                    PortableAnnotationPrimitiveKind::Segment,
-                    color_srgb,
-                    radius,
-                    scale(add(start, end), 0.5),
-                    [start, end, end],
-                ),
-                OverlayPrimitive::Triangle {
-                    vertices,
-                    color_srgb,
-                } => (
-                    PortableAnnotationPrimitiveKind::Triangle,
-                    color_srgb,
-                    0.0,
-                    vertices[0],
-                    vertices,
-                ),
-            };
-            if !radius.is_finite() || radius < 0.0 {
-                return Err(AnnotationProjectionError::InvalidRadius(radius));
-            }
-            let radius = if radius == 0.0 {
-                0.0
-            } else {
-                projector
-                    .project_radius(radius_position, radius)
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .ok_or(AnnotationProjectionError::InvalidRadius(radius))?
-            };
-            let vertices = positions.map(|position| {
-                let projected = projector
-                    .project(position)
-                    .ok_or(AnnotationProjectionError::ProjectionUnavailable(position))?;
-                validate_projected_vertex(projected, target)
-            });
-            let vertices = [vertices[0]?, vertices[1]?, vertices[2]?];
-            output.push(PortableAnnotationPrimitive {
-                kind,
-                annotation_id,
-                color_srgb,
-                radius,
-                vertices,
-            });
-        }
+        project_overlay_primitive_slice(
+            overlay.annotation_id,
+            &overlay.primitives,
+            target,
+            projector,
+            &mut output,
+        )?;
     }
     Ok(output)
+}
+
+/// Project one source span from an immutable annotation batch without reconstructing an
+/// `AnnotationOverlay` or allocating a per-source primitive vector.
+pub fn project_annotation_primitive_span<P: AnnotationProjector>(
+    batch: &AnnotationPrimitiveBatch,
+    span: AnnotationPrimitiveSpan,
+    target: PhysicalExtent,
+    projector: &P,
+) -> Result<Vec<PortableAnnotationPrimitive>, AnnotationProjectionError> {
+    let mut output = Vec::with_capacity((span.end - span.start) as usize);
+    project_overlay_primitive_slice(
+        span.annotation_id,
+        batch.primitives_for(span),
+        target,
+        projector,
+        &mut output,
+    )?;
+    Ok(output)
+}
+
+fn project_overlay_primitive_slice<P: AnnotationProjector>(
+    annotation_id: AnnotationId,
+    primitives: &[OverlayPrimitive],
+    target: PhysicalExtent,
+    projector: &P,
+    output: &mut Vec<PortableAnnotationPrimitive>,
+) -> Result<(), AnnotationProjectionError> {
+    let renderer_annotation_id = annotation_id
+        .0
+        .checked_add(1)
+        .and_then(|id| u32::try_from(id).ok())
+        .ok_or(AnnotationProjectionError::InvalidAnnotationId(
+            annotation_id,
+        ))?;
+    for primitive in primitives {
+        let (kind, color_srgb, radius, radius_position, positions) = match *primitive {
+            OverlayPrimitive::Point {
+                center,
+                radius,
+                color_srgb,
+            } => (
+                PortableAnnotationPrimitiveKind::Point,
+                color_srgb,
+                radius,
+                center,
+                [center; 3],
+            ),
+            OverlayPrimitive::Segment {
+                start,
+                end,
+                radius,
+                color_srgb,
+            } => (
+                PortableAnnotationPrimitiveKind::Segment,
+                color_srgb,
+                radius,
+                scale(add(start, end), 0.5),
+                [start, end, end],
+            ),
+            OverlayPrimitive::Triangle {
+                vertices,
+                color_srgb,
+            } => (
+                PortableAnnotationPrimitiveKind::Triangle,
+                color_srgb,
+                0.0,
+                vertices[0],
+                vertices,
+            ),
+        };
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(AnnotationProjectionError::InvalidRadius(radius));
+        }
+        let radius = if radius == 0.0 {
+            0.0
+        } else {
+            projector
+                .project_radius(radius_position, radius)
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or(AnnotationProjectionError::InvalidRadius(radius))?
+        };
+        let vertices = positions.map(|position| {
+            let projected = projector
+                .project(position)
+                .ok_or(AnnotationProjectionError::ProjectionUnavailable(position))?;
+            validate_projected_vertex(projected, target)
+        });
+        let vertices = [vertices[0]?, vertices[1]?, vertices[2]?];
+        output.push(PortableAnnotationPrimitive {
+            kind,
+            annotation_id: renderer_annotation_id,
+            color_srgb,
+            radius,
+            vertices,
+        });
+    }
+    Ok(())
 }
 
 fn validate_projected_vertex(
@@ -352,6 +457,18 @@ impl OverlayStyle {
 /// filled surface.
 pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> AnnotationOverlay {
     let mut primitives = Vec::new();
+    append_annotation_primitives(annotation, style, &mut primitives);
+    AnnotationOverlay {
+        annotation_id: annotation.id,
+        primitives,
+    }
+}
+
+fn append_annotation_primitives(
+    annotation: &Annotation,
+    style: OverlayStyle,
+    primitives: &mut Vec<OverlayPrimitive>,
+) {
     let color = annotation
         .color_override_srgb
         .unwrap_or(annotation.color_srgb);
@@ -363,10 +480,10 @@ pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> Annot
                 color_srgb: color,
             }),
             AnnotationGeometry::Polyline(points) => {
-                append_segments(&mut primitives, points, false, style.line_radius, color)
+                append_segments(primitives, points, false, style.line_radius, color)
             }
             AnnotationGeometry::Polygon(points) => {
-                append_filled_outline(&mut primitives, points, style.line_radius, color);
+                append_filled_outline(primitives, points, style.line_radius, color);
             }
             AnnotationGeometry::TriangleMesh {
                 vertices,
@@ -375,10 +492,7 @@ pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> Annot
             } => {
                 // Public scene values can be constructed directly; malformed geometry must not panic in rendering.
                 if annotation.geometry.validate().is_err() {
-                    return AnnotationOverlay {
-                        annotation_id: annotation.id,
-                        primitives,
-                    };
+                    return;
                 }
                 // No triangulation inference: topology is supplied by the mapped section.
                 let mut edges = std::collections::BTreeSet::new();
@@ -405,17 +519,13 @@ pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> Annot
             }
             AnnotationGeometry::Rectangle { center, half_axes } => {
                 let points = rectangle_points(*center, *half_axes);
-                append_filled_outline(&mut primitives, &points, style.line_radius, color);
+                append_filled_outline(primitives, &points, style.line_radius, color);
             }
             AnnotationGeometry::Ellipse { center, radii } => {
                 let points = ellipse_points(*center, *radii, 32);
-                append_filled_outline(&mut primitives, &points, style.line_radius, color);
+                append_filled_outline(primitives, &points, style.line_radius, color);
             }
         }
-    }
-    AnnotationOverlay {
-        annotation_id: annotation.id,
-        primitives,
     }
 }
 
@@ -629,6 +739,43 @@ fn append_segments(
                 color_srgb,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn immutable_batch_flattens_sources_and_preserves_source_spans() {
+        let annotations = [
+            Annotation::new(
+                AnnotationId(4),
+                "network-a",
+                AnnotationGeometry::Polyline(vec![[0., 0., 0.], [1., 0., 0.], [2., 1., 0.]]),
+                [1, 2, 3],
+            )
+            .unwrap(),
+            Annotation::new(
+                AnnotationId(9),
+                "point-b",
+                AnnotationGeometry::Point([4., 5., 6.]),
+                [7, 8, 9],
+            )
+            .unwrap(),
+        ];
+        let style = OverlayStyle::new(1.5, 0.5).unwrap();
+        let batch = annotation_primitive_batch(&annotations, style);
+        assert_eq!(batch.spans().len(), 2);
+        assert_eq!(batch.primitives().len(), 3);
+        assert_eq!(batch.spans()[0].annotation_id, AnnotationId(4));
+        assert_eq!(batch.primitives_for(batch.spans()[0]).len(), 2);
+        assert_eq!(batch.spans()[1].annotation_id, AnnotationId(9));
+        assert_eq!(batch.primitives_for(batch.spans()[1]).len(), 1);
+        assert_eq!(
+            batch.primitives_for(batch.spans()[0]),
+            annotation_overlay(&annotations[0], style).primitives
+        );
     }
 }
 

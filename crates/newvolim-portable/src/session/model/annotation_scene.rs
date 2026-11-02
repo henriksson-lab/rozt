@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use newvolim_render::AnnotationOverlay;
+use newvolim_render::AnnotationPrimitiveBatch;
 use newvolim_scene::{AnnotationId, Scene};
 
 /// Canonical annotation records and every revision-derived renderer/index projection.
@@ -20,7 +20,7 @@ pub(in crate::session) struct AnnotationSceneState {
     pub(in crate::session) source_ids: Arc<HashMap<AnnotationId, u64>>,
     pub(in crate::session) instance_owners:
         Arc<HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner>>,
-    pub(in crate::session) overlays: Arc<Vec<AnnotationOverlay>>,
+    pub(in crate::session) overlays: Arc<AnnotationPrimitiveBatch>,
     pub(in crate::session) native_world: Option<palace_frame::NativeWorldAnnotationPacket>,
     pub(in crate::session) portable_world:
         Option<palace_core::gpu::world_annotation::WorldAnnotationPacket>,
