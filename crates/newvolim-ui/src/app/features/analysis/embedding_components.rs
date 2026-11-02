@@ -340,7 +340,9 @@ pub(super) fn EmbeddingCanvas() -> impl IntoView {
         ];
         if let Some((distance, point)) = nearest_embedding_point(&sample, transform, target) {
             let _ = distance;
-            session.select_analysis_point(point, event.shift_key());
+            session
+                .analysis_actions
+                .select_analysis_point(point, event.shift_key());
         }
     };
     let pointer_position = move |event: &web_sys::PointerEvent| {
@@ -455,7 +457,7 @@ pub(super) fn EmbeddingCanvas() -> impl IntoView {
         };
         let first = transform.coordinate(start);
         let second = transform.coordinate(end);
-        session.set_analysis_embedding_rectangle(
+        session.analysis_actions.set_analysis_embedding_rectangle(
             x_column.clone(),
             y_column.clone(),
             [first[0], second[0]],

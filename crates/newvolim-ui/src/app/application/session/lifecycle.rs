@@ -16,7 +16,7 @@ use crate::lifecycle::ResourcePhase;
 use crate::navigation::VoxelFocus;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use crate::workspace_presentation::{PaneId, ViewMode};
-use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
+use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -315,9 +315,21 @@ impl Session {
             &window().location().search().unwrap_or_default(),
         ));
         Self {
-            capabilities: super::capabilities::SessionCapabilities::new(
-                route, origin, requests, plate, catalog, analysis, shell,
+            analysis_actions: super::capabilities::AnalysisActions::new(
+                route, analysis, origin, requests, shell,
             ),
+            plate_actions: super::capabilities::PlateActions::new(
+                route, plate, origin, requests, catalog,
+            ),
+            #[cfg(not(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam")))]
+            sam_capability: super::capabilities::SamCapability,
+            #[cfg(not(any(
+                feature = "ui-ribbon-tracking",
+                feature = "ui-pane-gating",
+                feature = "ui-pane-tracking",
+                feature = "ui-overlay-tracking"
+            )))]
+            tracking_capability: super::capabilities::TrackingCapability,
             analysis,
             origin,
             origin_entry: RwSignal::new(String::new()),
@@ -843,18 +855,18 @@ impl Session {
                 }
             }
             WorkspacePage::Plates => {
-                self.show_plates();
+                self.plate_actions.show_plates();
                 if let Some(plate) = route.plate {
-                    self.open_plate(plate);
+                    self.plate_actions.open_plate(plate);
                 } else {
                     self.plate
                         .apply(crate::app::services::plate_store::PlateCommand::Closed);
                 }
             }
             WorkspacePage::Analysis => {
-                self.show_analysis();
+                self.analysis_actions.show_analysis();
                 if let Some(collection) = route.collection {
-                    self.open_collection(collection);
+                    self.analysis_actions.open_collection(collection);
                 } else {
                     self.analysis.apply(
                         crate::app::services::analysis_store::AnalysisCommand::DisplayCollection(

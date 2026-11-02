@@ -1,9 +1,9 @@
 //! Catalog and login views.
-use super::metadata_components::{metadata_property_text, BulkMetadataEditor, ImageMetadataEditor};
+use super::metadata_components::{BulkMetadataEditor, ImageMetadataEditor, metadata_property_text};
+use crate::app::application::session::Session;
 use crate::app::application::session::catalog_controller::{
     CatalogRequestCommand, CatalogRequestController,
 };
-use crate::app::application::session::Session;
 use crate::app::core::catalog_persistence::{
     save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
 };
@@ -434,7 +434,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                         </button>
                                         <Show when=move || has_action>
                                             <button class="plate-folder-action" on:click=move |_| {
-                                                if let Some(id) = plate_id.get_value() { session.open_plate(id); } else { session.show_plates(); }
+                                                if let Some(id) = plate_id.get_value() { session.plate_actions.open_plate(id); } else { session.plate_actions.show_plates(); }
                                             }>{move || action_label.get_value()}</button>
                                         </Show>
                                     </div>

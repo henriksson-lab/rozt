@@ -1,7 +1,7 @@
+use crate::app::application::session::Session;
 use crate::app::application::session::analysis_inspector_controller::{
     AnalysisInspectorCommand, AnalysisInspectorController,
 };
-use crate::app::application::session::Session;
 use crate::app::core::job_support::format_job_timestamp;
 use crate::app::features::analysis::model::{
     AnalysisHistogramMode, Embedding3dTransform, EmbeddingCanvasTransform, EmbeddingProjector,
@@ -525,7 +525,7 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                 let object = point.object.clone();
                                 let label = format!("{} · {}", object.dataset_id.0, object.object_id);
                                 let url = collection_object_crop_url(&session.origin.get_untracked(), &gallery_collection_id.get_value(), collection_created_at_ms, &object, &point.source_revision, 256, [0.0, 1.0], false);
-                                view! { <button title=label on:click=move |_| session.select_analysis_point(point.clone(), false)><img src=url alt="Selected object crop"/></button> }
+                                view! { <button title=label on:click=move |_| session.analysis_actions.select_analysis_point(point.clone(), false)><img src=url alt="Selected object crop"/></button> }
                             }/></div>
                         </div>
                     </Show>

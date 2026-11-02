@@ -1,6 +1,6 @@
 //! Top-level Leptos composition view.
 
-use super::catalog_components::{auth_blocked, dataset_refused, FrontPage, LoginPage};
+use super::catalog_components::{FrontPage, LoginPage, auth_blocked, dataset_refused};
 use super::input_policy::keyboard_event_edits_field;
 use super::sidebar_components::{BuildPyramidAction, Sidebar};
 use super::workspace_components::ViewerShell;
@@ -17,10 +17,10 @@ use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
 use crate::ui_capabilities::{
-    capability, compiled_capabilities, ToolCapability as AnnotationTool, UiCapability,
-    UiCapabilityClass,
+    ToolCapability as AnnotationTool, UiCapability, UiCapabilityClass, capability,
+    compiled_capabilities,
 };
-use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
+use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
 use leptos::prelude::*;
 use newvolim_protocol::JobLifecycleState;
 
@@ -94,9 +94,11 @@ fn assert_workspace_page_adapter_parity() {
                 .any(|adapter| adapter.page == page)
         })
     );
-    assert!(WORKSPACE_PAGE_ADAPTERS
-        .iter()
-        .all(|adapter| capability(UiCapability::WorkspacePage(adapter.page)).compiled()));
+    assert!(
+        WORKSPACE_PAGE_ADAPTERS
+            .iter()
+            .all(|adapter| capability(UiCapability::WorkspacePage(adapter.page)).compiled())
+    );
 }
 
 fn mount_workspace_page(page: WorkspacePage) -> AnyView {
@@ -294,10 +296,10 @@ pub fn App() -> impl IntoView {
         {
             ev.prevent_default();
             match ev.key().as_str() {
-                "ArrowLeft" => session.move_plate_well(0, -1),
-                "ArrowRight" => session.move_plate_well(0, 1),
-                "ArrowUp" => session.move_plate_well(-1, 0),
-                "ArrowDown" => session.move_plate_well(1, 0),
+                "ArrowLeft" => session.plate_actions.move_plate_well(0, -1),
+                "ArrowRight" => session.plate_actions.move_plate_well(0, 1),
+                "ArrowUp" => session.plate_actions.move_plate_well(-1, 0),
+                "ArrowDown" => session.plate_actions.move_plate_well(1, 0),
                 _ => unreachable!(),
             }
         } else if ev.key() == " " {
@@ -442,12 +444,12 @@ pub fn App() -> impl IntoView {
                     update_workspace_url(WorkspacePage::Datasets, None, None);
                 }>"ROZT"</button>
                 <Show when=move || page_is_compiled(WorkspacePage::Plates)>
-                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Plates on:click=move |_| session.show_plates()>
+                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Plates on:click=move |_| session.plate_actions.show_plates()>
                         {move || format!("{} ({})", capability(UiCapability::WorkspacePage(WorkspacePage::Plates)).label, session.catalog.get().plates.len())}
                     </button>
                 </Show>
                 <Show when=move || page_is_compiled(WorkspacePage::Analysis)>
-                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Analysis on:click=move |_| session.show_analysis()>
+                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Analysis on:click=move |_| session.analysis_actions.show_analysis()>
                         {move || format!("{} ({})", capability(UiCapability::WorkspacePage(WorkspacePage::Analysis)).label, session.analysis.collections.get().len())}
                     </button>
                 </Show>

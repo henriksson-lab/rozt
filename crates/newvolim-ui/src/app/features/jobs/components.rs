@@ -11,11 +11,11 @@ use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
 use crate::transport::jobs::job_artifact_url;
 use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{
-    capability, compiled_capabilities, job_form_available, job_form_for_key, UiCapability,
-    UiCapabilityClass,
+    UiCapability, UiCapabilityClass, capability, compiled_capabilities, job_form_available,
+    job_form_for_key,
 };
 use crate::workspace_presentation::ViewMode;
-use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
+use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -1145,7 +1145,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <h3>"View results"</h3>
                                 <div class="row">{viewer_links.into_iter().map(|link| {
                                     if let Some(url)=link.shared_view_url { view!{<a class="accent-button" href=url>{link.label}</a>}.into_any() }
-                                    else if let Some(collection)=link.collection_id { view!{<button class="accent-button" on:click=move |_|session.open_collection(collection.clone())>{link.label}</button>}.into_any() }
+                                    else if let Some(collection)=link.collection_id { view!{<button class="accent-button" on:click=move |_|session.analysis_actions.open_collection(collection.clone())>{link.label}</button>}.into_any() }
                                     else { let dataset=link.dataset_id; view!{<button class="accent-button" on:click=move |_|session.open(dataset.clone())>{link.label}</button>}.into_any() }
                                 }).collect_view()}</div>
                             </section>

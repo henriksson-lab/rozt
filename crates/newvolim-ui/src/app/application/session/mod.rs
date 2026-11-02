@@ -64,8 +64,8 @@ mod vessel_tracing;
 use crate::app::core::camera::rotate_xyz;
 use crate::app::core::catalog_persistence::save_open_datasets;
 use crate::app::core::render_policy::{
-    fit_size_to_aspect, nearest_interaction_scale_bucket, scaled_preview_size,
-    INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+    INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM, fit_size_to_aspect, nearest_interaction_scale_bucket,
+    scaled_preview_size,
 };
 use crate::app::core::route_store::{RouteCommand, RouteStore};
 use crate::app::services::browser_geometry::{css_display_size, physical_size};
@@ -98,8 +98,8 @@ use crate::tracking_state::SeriesMode;
 use crate::transport::render::api_origin;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{Renderer, ViewMode};
-use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
-use capabilities::SessionCapabilities;
+use crate::workspace_route::{WorkspacePage, WorkspaceRoute, update_workspace_url};
+use capabilities::{AnalysisActions, PlateActions, SamCapability, TrackingCapability};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -114,7 +114,19 @@ use resources::SessionResources;
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct Session {
-    capabilities: SessionCapabilities,
+    /// Feature workflows with their own request authority are addressed explicitly rather than
+    /// reached through a Session `Deref` compatibility projection.
+    pub(in crate::app) analysis_actions: AnalysisActions,
+    pub(in crate::app) plate_actions: PlateActions,
+    #[cfg(not(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam")))]
+    sam_capability: SamCapability,
+    #[cfg(not(any(
+        feature = "ui-ribbon-tracking",
+        feature = "ui-pane-gating",
+        feature = "ui-pane-tracking",
+        feature = "ui-overlay-tracking"
+    )))]
+    tracking_capability: TrackingCapability,
     /// Active-tab scientific state is owned by domain stores. Components address these owners
     /// directly; the composition root does not mirror their projections as compatibility fields.
     pub(in crate::app) analysis: AnalysisDomainStore,
@@ -189,14 +201,6 @@ pub(in crate::app) struct Session {
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
     pub(in crate::app) panel_open: RwSignal<bool>,
     pub(in crate::app) busy: ReadSignal<bool>,
-}
-
-impl std::ops::Deref for Session {
-    type Target = SessionCapabilities;
-
-    fn deref(&self) -> &Self::Target {
-        &self.capabilities
-    }
 }
 
 /// Presentation-shell commands are the only write boundary exposed to Leptos views. Scientific

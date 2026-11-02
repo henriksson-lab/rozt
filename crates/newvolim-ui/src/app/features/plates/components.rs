@@ -1,11 +1,11 @@
 //! Plate feature views.
+use crate::app::application::session::Session;
 use crate::app::application::session::plate_statistics_controller::{
     PlateStatisticsCommand, PlateStatisticsController,
 };
-use crate::app::application::session::Session;
 use crate::plate_domain::PlateDisplayMode;
 use crate::transport::collections::dataset_thumbnail_url;
-use crate::workspace_route::{update_workspace_url, WorkspacePage};
+use crate::workspace_route::{WorkspacePage, update_workspace_url};
 use leptos::prelude::*;
 use newvolim_protocol::{GatePlotResponse, PlateDetail, PlateWell};
 use std::collections::HashMap;
@@ -74,7 +74,7 @@ pub(in crate::app) fn PlatesPage() -> impl IntoView {
             <Show when=move || session.plate.selected.get().is_some() fallback=move || view! {
                 <div class="plate-catalog-header">
                     <div><h1>"Plates"</h1><p>"Open a plate to inspect its layout. Image data is loaded only when miniature view is selected."</p></div>
-                    <button class="plain-button" on:click=move |_| session.show_plates()>"Refresh list"</button>
+                    <button class="plain-button" on:click=move |_| session.plate_actions.show_plates()>"Refresh list"</button>
                 </div>
                 <Show when=move || session.catalog.get().plates.is_empty()>
                     <div class="plates-empty">"No OME-Zarr plates were found under the configured roots."</div>
@@ -84,7 +84,7 @@ pub(in crate::app) fn PlatesPage() -> impl IntoView {
                         let id = plate.id.clone();
                         let fields = plate.maximum_field_count.map(|count| format!(" · up to {count} fields/well")).unwrap_or_default();
                         view! {
-                            <button class="plate-card" on:click=move |_| session.open_plate(id.clone())>
+                            <button class="plate-card" on:click=move |_| session.plate_actions.open_plate(id.clone())>
                                 <strong>{plate.name}</strong>
                                 <span>{plate.path.join("/")}</span>
                                 <span>{format!("{} × {} · {} populated wells{} · {} acquisition{}",

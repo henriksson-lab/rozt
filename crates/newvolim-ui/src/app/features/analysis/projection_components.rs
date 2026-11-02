@@ -44,8 +44,8 @@ pub(super) fn AnalysisProjectionControls() -> impl IntoView {
             view! {
                 <div class="analysis-projection-controls">
                     <div class="analysis-view-buttons">
-                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(false, None, None); }>"2D"</button>
-                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(true, None, None); }>"3D"</button>
+                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(false)); session.analysis_actions.set_analysis_projection(false, None, None); }>"2D"</button>
+                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(false)); session.analysis_actions.set_analysis_projection(true, None, None); }>"3D"</button>
                         <Show when=move || has_diagnostics>
                             <button class:active=move || session.analysis.scree_open.get() on:click=move |_|session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ShowScree(true))>"Scree"</button>
                         </Show>
@@ -56,7 +56,7 @@ pub(super) fn AnalysisProjectionControls() -> impl IntoView {
                     } key=|index|*index children={let columns=columns.clone(); move |index| {
                         let axis_name=match index {0=>"X:",1=>"Y:",_=>"Z:"};
                         let options=columns.clone();
-                        view! { <label>{axis_name}<select on:change=move |ev|session.set_analysis_projection(session.analysis.embedding_3d.get_untracked(),Some(index),Some(event_target_value(&ev)))>
+                        view! { <label>{axis_name}<select on:change=move |ev|session.analysis_actions.set_analysis_projection(session.analysis.embedding_3d.get_untracked(),Some(index),Some(event_target_value(&ev)))>
                             {options.into_iter().map(|column|{let selected_column=column.clone();let label=column.clone();view!{<option value=column prop:selected=move||session.analysis.embedding_axes.get().get(index)==Some(&selected_column)>{label}</option>}}).collect_view()}
                         </select></label> }
                     }}/>

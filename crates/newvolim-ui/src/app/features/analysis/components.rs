@@ -40,7 +40,7 @@ pub(in crate::app) fn AnalysisPage() -> impl IntoView {
                 <div class="analysis-catalog">
                     <header class="plates-header">
                         <div><h1>"Analysis"</h1><p>"Explore measurements and embeddings across image datasets."</p></div>
-                        <button class="plain-button" on:click=move |_| session.show_analysis()>"Refresh list"</button>
+                        <button class="plain-button" on:click=move |_| session.analysis_actions.show_analysis()>"Refresh list"</button>
                     </header>
                     <Show when=move || !session.analysis.collections.get().is_empty()>
                         <div class="analysis-table-wrap">
@@ -56,10 +56,10 @@ pub(in crate::app) fn AnalysisPage() -> impl IntoView {
                                     <For each=move || session.analysis.collections.get() key=|item| item.id.0.clone() children=move |item| {
                                         let id = item.id.0.clone();
                                         let keyboard_id = id.clone();
-                                        view! { <tr tabindex="0" role="link" on:click=move |_| session.open_collection(id.clone())
+                                        view! { <tr tabindex="0" role="link" on:click=move |_| session.analysis_actions.open_collection(id.clone())
                                             on:keydown=move |event| if matches!(event.key().as_str(), "Enter" | " ") {
                                                 event.prevent_default();
-                                                session.open_collection(keyboard_id.clone());
+                                                session.analysis_actions.open_collection(keyboard_id.clone());
                                             }>
                                             <td><strong>{item.display_name}</strong><small>{item.id.0}</small></td>
                                             <td class="numeric">{item.observation_count}</td>
@@ -84,11 +84,11 @@ pub(in crate::app) fn AnalysisPage() -> impl IntoView {
                     <section class="analysis-workspace">
                         <header class="analysis-workspace-header">
                             <button class="plain-button" on:click=move |_| {
-                                session.close_analysis_collection();
+                                session.analysis_actions.close_analysis_collection();
                             }>"All analyses"</button>
                             <div class="analysis-heading"><h2>{collection.display_name.clone()}</h2><span>{format!("{} observations · {} datasets", collection.observation_count, collection.sources.len())}</span></div>
-                            <button class="plain-button" on:click=move |_| session.refresh_analysis_metadata()>"Refresh image metadata"</button>
-                            <button class="plain-button" on:click=move |_| session.show_analysis()>"Refresh"</button>
+                            <button class="plain-button" on:click=move |_| session.analysis_actions.refresh_analysis_metadata()>"Refresh image metadata"</button>
+                            <button class="plain-button" on:click=move |_| session.analysis_actions.show_analysis()>"Refresh"</button>
                         </header>
                         <div class="analysis-split">
                             <section class="analysis-pane analysis-embedding-pane">
@@ -152,7 +152,7 @@ fn AnalysisControls() -> impl IntoView {
                 }).cloned().collect::<Vec<_>>();
                 view! {
                     <label>"Measure:"
-                        <select on:change=move |event| { session.load_analysis_histogram(event_target_value(&event)); session.save_analysis_workspace(); }>
+                        <select on:change=move |event| { session.analysis_actions.load_analysis_histogram(event_target_value(&event)); session.analysis_actions.save_analysis_workspace(); }>
                             {range_columns.into_iter().map(|column| {
                                 let selected = session.analysis.histogram_column.get_untracked().as_deref() == Some(&column.name);
                                 view! { <option value=column.name.clone() prop:selected=selected>{column.name.clone()}</option> }
@@ -163,9 +163,9 @@ fn AnalysisControls() -> impl IntoView {
                         <select on:change=move |event| {
                             let value = event_target_value(&event);
                             session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::ColorColumnChosen((!value.is_empty()).then_some(value)));
-                            session.refresh_analysis_split_histograms();
-                            session.refresh_analysis_query();
-                            session.save_analysis_workspace();
+                            session.analysis_actions.refresh_analysis_split_histograms();
+                            session.analysis_actions.refresh_analysis_query();
+                            session.analysis_actions.save_analysis_workspace();
                         }>
                             <option value="" prop:selected=move || session.analysis.color_column.get().is_none()>"Single color"</option>
                             <optgroup label="Image metadata">
@@ -187,7 +187,7 @@ fn AnalysisControls() -> impl IntoView {
                 }
             })}
             {move || {
-                let column = session.analysis_split_color_column();
+                let column = session.analysis_actions.analysis_split_color_column();
                 let available = column.is_some();
                 let title = match column {
                     Some(column) => format!("Group histograms by {} category", column.display_name.unwrap_or(column.name)),
@@ -197,7 +197,7 @@ fn AnalysisControls() -> impl IntoView {
                     <label title=title>"Histogram:"
                         <select on:change=move |ev| {
                             session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::HistogramModeChosen(AnalysisHistogramMode::from_id(&event_target_value(&ev))));
-                            session.refresh_analysis_split_histograms();
+                            session.analysis_actions.refresh_analysis_split_histograms();
                         }>
                             <option value="single" prop:selected=move || session.analysis.histogram_mode.get() == AnalysisHistogramMode::Single>"Single histogram"</option>
                             <option value="split-separate" disabled=!available prop:selected=move || session.analysis.histogram_mode.get() == AnalysisHistogramMode::SplitSeparate>"Split by color, separate"</option>
@@ -218,7 +218,7 @@ fn AnalysisControls() -> impl IntoView {
                 let apply_column = column.clone();
                 view! {
                     <div class="analysis-histogram">
-                        {move || match (session.analysis.histogram_mode.get(), session.analysis_split_color_column().is_some()) {
+                        {move || match (session.analysis.histogram_mode.get(), session.analysis_actions.analysis_split_color_column().is_some()) {
                             (AnalysisHistogramMode::SplitSeparate, true) => view! { <AnalysisGroupedHistograms overlap=false/> }.into_any(),
                             (AnalysisHistogramMode::SplitOverlap, true) => view! { <AnalysisGroupedHistograms overlap=true/> }.into_any(),
                             _ => view! { <svg viewBox="0 0 240 58" preserveAspectRatio="none">{bars.clone()}</svg> }.into_any(),
@@ -229,10 +229,10 @@ fn AnalysisControls() -> impl IntoView {
                             <input type="number" step="any" prop:value=move || maximum.get() on:input=move |event| maximum.set(event_target_value(&event))/>
                             <button on:click=move |_| {
                                 if let (Ok(low), Ok(high)) = (minimum.get_untracked().parse(), maximum.get_untracked().parse()) {
-                                    session.set_analysis_range(apply_column.clone(), Some([low, high]));
+                                    session.analysis_actions.set_analysis_range(apply_column.clone(), Some([low, high]));
                                 }
                             }>"Apply gate"</button>
-                            <button class="plain-button" on:click=move |_| session.set_analysis_range(column.clone(), None)>"Clear"</button>
+                            <button class="plain-button" on:click=move |_| session.analysis_actions.set_analysis_range(column.clone(), None)>"Clear"</button>
                         </div>
                         <small>{format!("{} matching · {} missing · {} total", histogram.matching_count, histogram.missing_count, histogram.total_count)}</small>
                     </div>
@@ -246,9 +246,9 @@ fn AnalysisControls() -> impl IntoView {
                     }/>
                     <button class="plain-button" on:click=move |_| {
                         session.analysis.apply(crate::app::services::analysis_store::AnalysisCommand::CommitGates(Vec::new()));
-                        session.refresh_analysis_query();
-                        if let Some(column) = session.analysis.histogram_column.get_untracked() { session.load_analysis_histogram(column); }
-                        session.save_analysis_workspace();
+                        session.analysis_actions.refresh_analysis_query();
+                        if let Some(column) = session.analysis.histogram_column.get_untracked() { session.analysis_actions.load_analysis_histogram(column); }
+                        session.analysis_actions.save_analysis_workspace();
                     }>"Clear all"</button>
                 </div>
             </Show>

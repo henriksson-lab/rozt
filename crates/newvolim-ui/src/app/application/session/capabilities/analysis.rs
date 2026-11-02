@@ -1,10 +1,10 @@
 //! Analysis feature operations.
-use super::SessionCapabilities;
+use super::AnalysisActions;
 use crate::app::core::route_store::RouteCommand;
 use crate::app::services::http_client::{get_route, post_route};
 use crate::lifecycle::RequestToken;
 use crate::request_store::{AnalysisConnectionAuthority, AnalysisQueryKey};
-use crate::workspace_route::{update_workspace_url, WorkspacePage};
+use crate::workspace_route::{WorkspacePage, update_workspace_url};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -56,7 +56,7 @@ fn load_analysis_workspace_cache(collection_id: &str) -> Option<AnalysisWorkspac
 }
 
 #[cfg(feature = "ui-page-analysis")]
-impl SessionCapabilities {
+impl AnalysisActions {
     fn analysis_connection_authority(self) -> AnalysisConnectionAuthority {
         AnalysisConnectionAuthority {
             origin: self.analysis.origin.get_untracked(),
@@ -942,7 +942,7 @@ impl SessionCapabilities {
 }
 
 #[cfg(not(feature = "ui-page-analysis"))]
-impl SessionCapabilities {
+impl AnalysisActions {
     pub(in crate::app) fn show_analysis(self) {
         self.analysis
             .route
