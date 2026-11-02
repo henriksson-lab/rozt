@@ -15,7 +15,7 @@ impl Session {
     fn proof_failed(self, name: &str, action: &str, message: String) {
         let text = conflict_message(action, &message);
         self.proofread.message(text.clone());
-        self.fail(text);
+        self.shell.fail(text);
         let _ = name;
         self.refresh_segment_maps(false);
     }
@@ -80,10 +80,10 @@ impl Session {
             }
         }
         if id == 0 {
-            self.set_ui_status("No label at this position");
+            self.shell.status("No label at this position");
             return;
         }
-        self.set_ui_status(if has_map {
+        self.shell.status(if has_map {
             format!("Selected {name} · segment {id}")
         } else {
             format!("Selected {name} · ID {id}")
@@ -91,10 +91,13 @@ impl Session {
         if !has_map {
             return;
         }
+        let Some(context) = self.workspace_requests.context() else {
+            return;
+        };
         let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentInfoRoute>(
-            &self.origin.get_untracked(),
+            context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelSegmentPath {
-                dataset: self.dataset.get_untracked().unwrap_or_default(),
+                dataset: context.dataset().to_owned(),
                 label: name.clone(),
                 segment: id,
             },
@@ -102,9 +105,6 @@ impl Session {
         ) {
             Ok(target) => target,
             Err(message) => return self.proofread.message(message),
-        };
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
         };
         let Some(layer_id) = self
             .resources
@@ -125,7 +125,7 @@ impl Session {
         spawn_local(async move {
             match get_route(&target).await {
                 Ok(info)
-                    if self.workspace_requests.accepts(&identity)
+                    if context.accepts()
                         && self
                             .resources
                             .features()
@@ -151,7 +151,7 @@ impl Session {
                         ))
                 }
                 Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => self
+                Err(message) if context.accepts() => self
                     .proofread
                     .message(format!("Fragment count unavailable: {message}")),
                 Err(_) => {}
@@ -182,7 +182,7 @@ impl Session {
                     has_map,
                 },
             ));
-        self.set_ui_status(match id {
+        self.shell.status(match id {
             None => "No label selected".into(),
             Some(id) if has_map => format!("Selected {name} · segment {id}"),
             Some(id) => format!("Selected {name} · ID {id}"),
@@ -333,13 +333,13 @@ impl Session {
     }
 
     pub(in crate::app) fn proof_merge(self, name: String, a: u64, b: u64) {
-        let Some(identity) = self.workspace_requests.identity() else {
+        let Some(context) = self.workspace_requests.context() else {
             return;
         };
         let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapMerge>(
-            &self.origin.get_untracked(),
+            context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: identity.route_name.clone(),
+                dataset: context.dataset().to_owned(),
                 label: name.clone(),
             },
             &newvolim_protocol::NoParameters {},
@@ -359,9 +359,9 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.workspace_requests.accepts(&identity) => {
+                Ok(response) if context.accepts() => {
                     let survivor = response.edit.segments.first().copied().unwrap_or(a);
-                    if !self.commit_segment_map_status(&identity, &name, response.status) {
+                    if !self.commit_segment_map_status(context.identity(), &name, response.status) {
                         return;
                     }
                     self.proofread
@@ -369,7 +369,7 @@ impl Session {
                     self.select_proof_segment(name, survivor);
                 }
                 Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
+                Err(message) if context.accepts() => {
                     self.proof_failed(&name, &format!("Merge {a} + {b}"), message.to_string());
                 }
                 Err(_) => {}
@@ -387,7 +387,7 @@ impl Session {
     }
 
     pub(in crate::app) fn apply_split(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
+        let Some(context) = self.workspace_requests.context() else {
             return;
         };
         let Some(layer) = self.proofread.layer() else {
@@ -411,9 +411,9 @@ impl Session {
             return;
         }
         let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapSplit>(
-            &self.origin.get_untracked(),
+            context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: identity.route_name.clone(),
+                dataset: context.dataset().to_owned(),
                 label: name.clone(),
             },
             &newvolim_protocol::NoParameters {},
@@ -441,8 +441,12 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.workspace_requests.accepts(&identity) => {
-                    if !self.commit_segment_map_status(&identity, &name, response.status.clone()) {
+                Ok(response) if context.accepts() => {
+                    if !self.commit_segment_map_status(
+                        context.identity(),
+                        &name,
+                        response.status.clone(),
+                    ) {
                         return;
                     }
                     self.resources
@@ -461,7 +465,7 @@ impl Session {
                     self.select_proof_segment(name, response.segment_a);
                 }
                 Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
+                Err(message) if context.accepts() => {
                     self.proof_failed(&name, "Split", message.to_string());
                 }
                 Err(_) => {}
@@ -470,13 +474,13 @@ impl Session {
     }
 
     pub(in crate::app) fn proof_detach(self, name: String, [x, y, z]: [u32; 3]) {
-        let Some(identity) = self.workspace_requests.identity() else {
+        let Some(context) = self.workspace_requests.context() else {
             return;
         };
         let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapDetach>(
-            &self.origin.get_untracked(),
+            context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: identity.route_name.clone(),
+                dataset: context.dataset().to_owned(),
                 label: name.clone(),
             },
             &newvolim_protocol::NoParameters {},
@@ -497,9 +501,9 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.workspace_requests.accepts(&identity) => {
+                Ok(response) if context.accepts() => {
                     let new_id = response.edit.segments.first().copied().unwrap_or(0);
-                    if !self.commit_segment_map_status(&identity, &name, response.status) {
+                    if !self.commit_segment_map_status(context.identity(), &name, response.status) {
                         return;
                     }
                     self.proofread
@@ -507,7 +511,7 @@ impl Session {
                     self.select_proof_segment(name, new_id);
                 }
                 Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
+                Err(message) if context.accepts() => {
                     self.proof_failed(&name, "Detach", message.to_string());
                 }
                 Err(_) => {}
@@ -524,7 +528,7 @@ impl Session {
         diameter_level_zero: f64,
         sample_xyz: [u32; 3],
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
+        let Some(context) = self.workspace_requests.context() else {
             return;
         };
         let Some(layer) = self.proofread.layer() else {
@@ -568,9 +572,9 @@ impl Session {
             points,
             conflict_policy: conflict,
         };
-        let dataset = identity.route_name.clone();
+        let dataset = context.dataset().to_owned();
         let target = match api::route_target::<newvolim_api_contracts::endpoints::LabelsPaint>(
-            &self.origin.get_untracked(),
+            context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: dataset.clone(),
                 label: name.clone(),
@@ -587,7 +591,7 @@ impl Session {
             ));
         spawn_local(async move {
             match post_route(&target, &request).await {
-                Ok(response) if self.workspace_requests.accepts(&identity) => {
+                Ok(response) if context.accepts() => {
                     let accepted_revision = self
                         .resources
                         .features()
@@ -614,7 +618,7 @@ impl Session {
                         }
                     ));
                     let inspect = api::route_target::<newvolim_api_contracts::endpoints::LabelsValue>(
-                        &self.origin.get_untracked(),
+                        context.origin(),
                         &newvolim_api_contracts::endpoints::DatasetLabelPath {
                             dataset: dataset.clone(),
                             label: name.clone(),
@@ -630,7 +634,7 @@ impl Session {
                         Ok(target) => get_route(&target).await,
                         Err(error) => Err(error.into()),
                     } {
-                        if self.workspace_requests.accepts(&identity) {
+                        if context.accepts() {
                             self.select_proof_segment(name.clone(), value.id);
                             self.dispatch_feature(FeatureCommand::SelectLabel {
                                 layer: LayerId::new(name.clone()),
@@ -639,7 +643,7 @@ impl Session {
                             });
                         }
                     }
-                    if !self.workspace_requests.accepts(&identity) {
+                    if !context.accepts() {
                         return;
                     }
                     self.refresh_segment_maps(false);
@@ -648,7 +652,7 @@ impl Session {
                     });
                 }
                 Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
+                Err(message) if context.accepts() => {
                     self.proof_failed(&name, "Paint", message.to_string());
                 }
                 Err(_) => {}
@@ -658,7 +662,7 @@ impl Session {
 
     /// Undo (`redo == false`) or redo the proofread layer's latest map edit.
     pub(in crate::app) fn proof_history(self, redo: bool) {
-        let Some(identity) = self.workspace_requests.identity() else {
+        let Some(context) = self.workspace_requests.context() else {
             return;
         };
         let Some(layer) = self.proofread.layer() else {
@@ -674,9 +678,9 @@ impl Session {
             .apply(crate::app::MeasurementCommand::Proofread(
                 crate::app::ProofreadTransition::OperationStarted(None),
             ));
-        let origin = self.origin.get_untracked();
+        let origin = context.origin().to_owned();
         let path = newvolim_api_contracts::endpoints::DatasetLabelPath {
-            dataset: identity.route_name.clone(),
+            dataset: context.dataset().to_owned(),
             label: name.clone(),
         };
         spawn_local(async move {
@@ -697,8 +701,8 @@ impl Session {
                 }
             };
             match response {
-                Ok(response) if self.workspace_requests.accepts(&identity) => {
-                    if !self.commit_segment_map_status(&identity, &name, response.status) {
+                Ok(response) if context.accepts() => {
+                    if !self.commit_segment_map_status(context.identity(), &name, response.status) {
                         return;
                     }
                     let op = format!("{:?}", response.edit.segments);
@@ -710,7 +714,7 @@ impl Session {
                     }
                 }
                 Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
+                Err(message) if context.accepts() => {
                     self.proof_failed(&name, action, message.to_string());
                 }
                 Err(_) => {}

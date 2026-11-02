@@ -23,6 +23,7 @@ mod resources;
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam;
 mod scene;
+mod shell_effects;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
     feature = "ui-pane-gating",
@@ -94,6 +95,7 @@ pub struct Session {
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
+    pub(in crate::app) shell: shell_effects::SessionShellEffects,
     pub(in crate::app) job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
     /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared

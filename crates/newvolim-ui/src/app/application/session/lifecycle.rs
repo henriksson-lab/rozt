@@ -233,6 +233,9 @@ impl Session {
         let plate = PlateDomainStore::new();
         let status = RwSignal::new("Not connected".into());
         let error = RwSignal::new(None);
+        let notice = RwSignal::new(None);
+        let busy = RwSignal::new(false);
+        let shell = super::shell_effects::SessionShellEffects::new(status, error);
         let route = RouteStore::new(WorkspaceRoute::parse(
             &window().location().search().unwrap_or_default(),
         ));
@@ -259,6 +262,7 @@ impl Session {
             render_lifecycle,
             annotations,
             proofread,
+            shell,
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
@@ -266,9 +270,9 @@ impl Session {
             layout_tick: RwSignal::new(0),
             status,
             error,
-            notice: RwSignal::new(None),
+            notice,
             panel_open: RwSignal::new(true),
-            busy: RwSignal::new(false),
+            busy,
         }
     }
 

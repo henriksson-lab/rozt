@@ -108,6 +108,13 @@ impl WorkspaceRequestController {
         })
     }
 
+    pub(in crate::app) fn context(self) -> Option<DatasetRequestContext> {
+        Some(DatasetRequestContext {
+            authority: self,
+            identity: self.identity()?,
+        })
+    }
+
     pub(in crate::app) fn accepts(self, identity: &WorkspaceRequestIdentity) -> bool {
         self.route_matches(identity)
             && self.resources.workspace().identity.get_untracked().as_ref()
@@ -149,6 +156,31 @@ impl WorkspaceRequestController {
                 .active()
                 .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
         })
+    }
+}
+
+/// Immutable addressing plus the narrow live authority used to reject stale completions.
+#[derive(Clone)]
+pub(in crate::app) struct DatasetRequestContext {
+    authority: WorkspaceRequestController,
+    identity: WorkspaceRequestIdentity,
+}
+
+impl DatasetRequestContext {
+    pub(in crate::app) fn origin(&self) -> &str {
+        &self.identity.origin
+    }
+
+    pub(in crate::app) fn dataset(&self) -> &str {
+        &self.identity.route_name
+    }
+
+    pub(in crate::app) fn identity(&self) -> &WorkspaceRequestIdentity {
+        &self.identity
+    }
+
+    pub(in crate::app) fn accepts(&self) -> bool {
+        self.authority.accepts(&self.identity)
     }
 }
 
