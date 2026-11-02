@@ -85,7 +85,16 @@ pub(in crate::app) fn LoginPage() -> impl IntoView {
 #[component]
 pub(in crate::app) fn FrontPage() -> impl IntoView {
     let session = expect_context::<Session>();
-    let request_controller = CatalogRequestController::new(session);
+    let request_controller = CatalogRequestController::new(
+        session.identity,
+        session.request_authority(),
+        session.catalog_view,
+        session.job_store,
+        session.route,
+        session.shell,
+        Callback::new(move |list| session.apply_dataset_list(list)),
+        Callback::new(move |_| session.refresh_jobs()),
+    );
     let active_source = session.catalog_view.active_source;
     let selected = session.catalog_view.selected;
     let search = session.catalog_view.search;

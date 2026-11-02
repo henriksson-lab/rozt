@@ -29,8 +29,8 @@ use wasm_bindgen::prelude::*;
 fn AnalysisChannelRow(
     layer_id: u64,
     channel: ChannelSummary,
-    layers: RwSignal<Vec<LayerChannelSummary>>,
-    windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
+    inspector: AnalysisInspectorController,
+    windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
 ) -> impl IntoView {
     let index = channel.source_index;
     let name = channel
@@ -56,22 +56,10 @@ fn AnalysisChannelRow(
     };
     let commit_state = move || {
         let next = state.get_untracked();
-        layers.update(|all| {
-            if let Some(channel) = all
-                .iter_mut()
-                .find(|layer| layer.layer_id == layer_id)
-                .and_then(|layer| {
-                    layer
-                        .channels
-                        .iter_mut()
-                        .find(|channel| channel.source_index == index)
-                })
-            {
-                channel.enabled = next.enabled;
-                channel.color_srgb = next.color_srgb;
-                channel.opacity = next.opacity;
-                channel.inverted = next.inverted;
-            }
+        inspector.dispatch(AnalysisInspectorCommand::ChannelState {
+            layer_id,
+            source_index: index,
+            state: next,
         });
     };
     view! {
@@ -84,7 +72,11 @@ fn AnalysisChannelRow(
             </div>
             <Show when=move || state.get().enabled>
                 <ContrastRange label="Contrast" window=window bound=bound commit=Callback::new(move |value| {
-                    windows.update(|all| { all.insert((layer_id, index), value); });
+                    inspector.dispatch(AnalysisInspectorCommand::ChannelWindow {
+                        layer_id,
+                        source_index: index,
+                        window: value,
+                    });
                 })/>
                 <label class="slider-row"><span>"Opacity"</span><input type="range" min="0" max="100"
                     prop:value=move || (state.get().opacity * 100.0).round().to_string()
@@ -197,7 +189,10 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
 }
 
 #[component]
-fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
+fn ImagePaneCore(
+    controller: PlanePaneController,
+    inspector: AnalysisInspectorController,
+) -> impl IntoView {
     let session = expect_context::<Session>();
     let pane_id = controller.pane_id();
     let image_controller = controller.clone();
@@ -266,15 +261,17 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
                 current.zoom,
             )
             .expect("the current viewport geometry is valid");
-            focus.set(
+            inspector.dispatch(AnalysisInspectorCommand::Focus(
                 start_viewport
                     .focus_after_pan([f64::from(ev.client_x() - x), f64::from(ev.client_y() - y)]),
-            );
+            ));
         }
         ev.prevent_default();
     };
     let on_wheel = move |ev: web_sys::WheelEvent| {
-        zoom.update(|value| *value = (*value * (-ev.delta_y() * 0.0015).exp()).max(0.05));
+        inspector.dispatch(AnalysisInspectorCommand::Zoom(
+            (zoom.get_untracked() * (-ev.delta_y() * 0.0015).exp()).max(0.05),
+        ));
         ev.prevent_default();
     };
     let scale_bar = move || {
@@ -305,7 +302,12 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
 
 pub(super) fn source_object_pane() -> impl IntoView {
     let session = expect_context::<Session>();
-    let inspector = AnalysisInspectorController::new(session);
+    let inspector = AnalysisInspectorController::new(
+        session.analysis,
+        session.identity,
+        session.request_authority(),
+        session.shell,
+    );
     let descriptor = inspector.descriptor();
     let layers = inspector.layers();
     let windows = inspector.windows();
@@ -388,11 +390,11 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                 inspector.dispatch(AnalysisInspectorCommand::AutomaticDisplay(enabled));
                             }>"Auto color"</button>
                         <Show when=move || descriptor.get().is_some_and(|image| image.voxel_shape_xyz[2] > 1)>
-                            <button class="plain-button" on:click=move |_| cut.update(|value| *value = value.saturating_sub(1))>"− Z"</button>
+                            <button class="plain-button" on:click=move |_| inspector.dispatch(AnalysisInspectorCommand::Cut(cut.get_untracked().saturating_sub(1)))>"− Z"</button>
                             <input type="range" aria-label="Z plane" min="0" max=move || descriptor.get().map(|image| image.voxel_shape_xyz[2].saturating_sub(1)).unwrap_or(0).to_string()
-                                prop:value=move || cut.get().to_string() on:input=move |ev| if let Ok(value) = event_target_value(&ev).parse() { cut.set(value); }/>
+                                prop:value=move || cut.get().to_string() on:input=move |ev| if let Ok(value) = event_target_value(&ev).parse() { inspector.dispatch(AnalysisInspectorCommand::Cut(value)); }/>
                             <button class="plain-button" on:click=move |_| if let Some(image) = descriptor.get_untracked() {
-                                cut.update(|value| *value = value.saturating_add(1).min(image.voxel_shape_xyz[2].saturating_sub(1)));
+                                inspector.dispatch(AnalysisInspectorCommand::Cut(cut.get_untracked().saturating_add(1).min(image.voxel_shape_xyz[2].saturating_sub(1))));
                             }>"Z +"</button>
                             <span>{move || format!("Z {}", cut.get())}</span>
                         </Show>
@@ -404,7 +406,7 @@ pub(super) fn source_object_pane() -> impl IntoView {
                                 on:input=move |ev| {
                                     let parsed: Result<u32, _> = event_target_value(&ev).parse();
                                     if let (Ok(value), Some(image)) = (parsed, descriptor.get_untracked()) {
-                                        timepoint.set(value.min(image.timepoint_count.saturating_sub(1)));
+                                        inspector.dispatch(AnalysisInspectorCommand::Timepoint(value.min(image.timepoint_count.saturating_sub(1))));
                                     }
                                 }/>
                             <span>{move || format!("{} / {}", timepoint.get(), descriptor.get().map(|image| image.timepoint_count.saturating_sub(1)).unwrap_or(0))}</span>
@@ -428,7 +430,7 @@ pub(super) fn source_object_pane() -> impl IntoView {
                         </div>
                     }>
                         {move || descriptor.get().map(|descriptor| view! {
-                            <ImagePaneCore controller={PlanePaneController::new(
+                            <ImagePaneCore inspector=inspector controller={PlanePaneController::new(
                                 pane_id,
                                 Plane::Xy,
                                 ImageViewState::new(
@@ -456,7 +458,7 @@ pub(super) fn source_object_pane() -> impl IntoView {
                             let id = layer.layer_id;
                             layer.channels.into_iter().map(move |channel| (epoch, id, channel))
                         }).collect::<Vec<_>>() } key=|(epoch, layer, channel)| (*epoch, *layer, channel.source_index)
-                            children=move |(_, layer, channel)| view! { <AnalysisChannelRow layer_id=layer channel=channel layers=layers windows=windows/> }/>
+                            children=move |(_, layer, channel)| view! { <AnalysisChannelRow layer_id=layer channel=channel inspector=inspector windows=windows/> }/>
                     </details>
                     <details class="analysis-labels">
                         <summary>{move || if labels_loading.get() {

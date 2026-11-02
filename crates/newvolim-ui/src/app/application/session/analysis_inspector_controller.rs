@@ -1,11 +1,15 @@
 //! Request authority and display state for the analysis source-object inspector.
 
-use crate::app::application::session::Session;
+use super::identity_store::SessionIdentityStore;
+use super::requests::SessionRequestAuthority;
+use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
 use crate::app::features::analysis::model::AnalysisLabelPreference;
 use crate::app::services::analysis_display_state::{default_windows, preserve_analysis_display};
-use crate::app::services::analysis_store::{AnalysisCommand, AnalysisImageRequestKey};
+use crate::app::services::analysis_store::{
+    AnalysisCommand, AnalysisDomainStore, AnalysisImageRequestKey,
+};
 use crate::app::services::http_client::get_route_abortable;
 use crate::catalog::CatalogStore;
 use leptos::prelude::*;
@@ -20,12 +24,29 @@ pub(in crate::app) enum AnalysisInspectorCommand {
     Retry,
     FitSelected,
     AutomaticDisplay(bool),
+    ChannelState {
+        layer_id: u64,
+        source_index: usize,
+        state: newvolim_protocol::ChannelStateInput,
+    },
+    ChannelWindow {
+        layer_id: u64,
+        source_index: usize,
+        window: [f64; 2],
+    },
+    Focus([f64; 3]),
+    Zoom(f64),
+    Cut(u32),
+    Timepoint(u32),
     Retire,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct AnalysisInspectorController {
-    session: Session,
+    analysis: AnalysisDomainStore,
+    identity: SessionIdentityStore,
+    session_requests: SessionRequestAuthority,
+    shell: SessionShellController,
     descriptor: RwSignal<Option<DatasetImageDescriptor>>,
     layers: RwSignal<Vec<LayerChannelSummary>>,
     windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
@@ -47,9 +68,17 @@ pub(in crate::app) struct AnalysisInspectorController {
 }
 
 impl AnalysisInspectorController {
-    pub(in crate::app) fn new(session: Session) -> Self {
+    pub(in crate::app) fn new(
+        analysis: AnalysisDomainStore,
+        identity: SessionIdentityStore,
+        session_requests: SessionRequestAuthority,
+        shell: SessionShellController,
+    ) -> Self {
         Self {
-            session,
+            analysis,
+            identity,
+            session_requests,
+            shell,
             descriptor: RwSignal::new(None),
             layers: RwSignal::new(Vec::new()),
             windows: RwSignal::new(HashMap::new()),
@@ -71,49 +100,49 @@ impl AnalysisInspectorController {
         }
     }
 
-    pub(in crate::app) fn descriptor(self) -> RwSignal<Option<DatasetImageDescriptor>> {
-        self.descriptor
+    pub(in crate::app) fn descriptor(self) -> ReadSignal<Option<DatasetImageDescriptor>> {
+        self.descriptor.read_only()
     }
-    pub(in crate::app) fn layers(self) -> RwSignal<Vec<LayerChannelSummary>> {
-        self.layers
+    pub(in crate::app) fn layers(self) -> ReadSignal<Vec<LayerChannelSummary>> {
+        self.layers.read_only()
     }
-    pub(in crate::app) fn windows(self) -> RwSignal<HashMap<(u64, usize), [f64; 2]>> {
-        self.windows
+    pub(in crate::app) fn windows(self) -> ReadSignal<HashMap<(u64, usize), [f64; 2]>> {
+        self.windows.read_only()
     }
-    pub(in crate::app) fn label_summaries(self) -> RwSignal<Vec<LabelSummary>> {
-        self.label_summaries
+    pub(in crate::app) fn label_summaries(self) -> ReadSignal<Vec<LabelSummary>> {
+        self.label_summaries.read_only()
     }
     pub(in crate::app) fn label_preferences(
         self,
-    ) -> RwSignal<HashMap<String, AnalysisLabelPreference>> {
-        self.label_preferences
+    ) -> ReadSignal<HashMap<String, AnalysisLabelPreference>> {
+        self.label_preferences.read_only()
     }
-    pub(in crate::app) fn labels_loading(self) -> RwSignal<bool> {
-        self.labels_loading
+    pub(in crate::app) fn labels_loading(self) -> ReadSignal<bool> {
+        self.labels_loading.read_only()
     }
-    pub(in crate::app) fn labels_error(self) -> RwSignal<Option<String>> {
-        self.labels_error
+    pub(in crate::app) fn labels_error(self) -> ReadSignal<Option<String>> {
+        self.labels_error.read_only()
     }
-    pub(in crate::app) fn automatic_display(self) -> RwSignal<bool> {
-        self.automatic_display
+    pub(in crate::app) fn automatic_display(self) -> ReadSignal<bool> {
+        self.automatic_display.read_only()
     }
-    pub(in crate::app) fn display_epoch(self) -> RwSignal<u64> {
-        self.display_epoch
+    pub(in crate::app) fn display_epoch(self) -> ReadSignal<u64> {
+        self.display_epoch.read_only()
     }
-    pub(in crate::app) fn focus(self) -> RwSignal<[f64; 3]> {
-        self.focus
+    pub(in crate::app) fn focus(self) -> ReadSignal<[f64; 3]> {
+        self.focus.read_only()
     }
-    pub(in crate::app) fn zoom(self) -> RwSignal<f64> {
-        self.zoom
+    pub(in crate::app) fn zoom(self) -> ReadSignal<f64> {
+        self.zoom.read_only()
     }
-    pub(in crate::app) fn cut(self) -> RwSignal<u32> {
-        self.cut
+    pub(in crate::app) fn cut(self) -> ReadSignal<u32> {
+        self.cut.read_only()
     }
-    pub(in crate::app) fn timepoint(self) -> RwSignal<u32> {
-        self.timepoint
+    pub(in crate::app) fn timepoint(self) -> ReadSignal<u32> {
+        self.timepoint.read_only()
     }
-    pub(in crate::app) fn descriptor_error(self) -> RwSignal<Option<String>> {
-        self.descriptor_error
+    pub(in crate::app) fn descriptor_error(self) -> ReadSignal<Option<String>> {
+        self.descriptor_error.read_only()
     }
 
     pub(in crate::app) fn requested_key(self) -> Option<AnalysisImageRequestKey> {
@@ -137,12 +166,48 @@ impl AnalysisInspectorController {
                     }
                 }
             }
+            AnalysisInspectorCommand::ChannelState {
+                layer_id,
+                source_index,
+                state,
+            } => {
+                self.layers.update(|all| {
+                    if let Some(channel) = all
+                        .iter_mut()
+                        .find(|layer| layer.layer_id == layer_id)
+                        .and_then(|layer| {
+                            layer
+                                .channels
+                                .iter_mut()
+                                .find(|channel| channel.source_index == source_index)
+                        })
+                    {
+                        channel.enabled = state.enabled;
+                        channel.color_srgb = state.color_srgb;
+                        channel.opacity = state.opacity;
+                        channel.inverted = state.inverted;
+                    }
+                });
+            }
+            AnalysisInspectorCommand::ChannelWindow {
+                layer_id,
+                source_index,
+                window,
+            } => {
+                self.windows.update(|all| {
+                    all.insert((layer_id, source_index), window);
+                });
+            }
+            AnalysisInspectorCommand::Focus(value) => self.focus.set(value),
+            AnalysisInspectorCommand::Zoom(value) => self.zoom.set(value.max(0.05)),
+            AnalysisInspectorCommand::Cut(value) => self.cut.set(value),
+            AnalysisInspectorCommand::Timepoint(value) => self.timepoint.set(value),
             AnalysisInspectorCommand::Retire => self.retire(),
         }
     }
 
     fn synchronize(self) {
-        let Some(point) = self.session.analysis.selected_object.get_untracked() else {
+        let Some(point) = self.analysis.selected_object.get_untracked() else {
             self.feature_request.retire();
             self.descriptor_request.retire();
             self.descriptor.set(None);
@@ -154,12 +219,12 @@ impl AnalysisInspectorController {
             self.fitted_object.set_value(None);
             return;
         };
-        let origin = self.session.identity.origin().get_untracked();
+        let origin = self.identity.origin().get_untracked();
         let request_key = match analysis_image_request_key(
             origin,
-            self.session.request_authority().connection_generation(),
+            self.session_requests.connection_generation(),
             &point.object,
-            &self.session.identity.catalog().get_untracked(),
+            &self.identity.catalog().get_untracked(),
         ) {
             Ok(key) => key,
             Err(message) => {
@@ -192,7 +257,7 @@ impl AnalysisInspectorController {
         self.labels_loading.set(true);
         self.labels_error.set(None);
         self.load_features(request_key.clone());
-        if let Some(cached) = self.session.analysis.cached_image_descriptor(&request_key) {
+        if let Some(cached) = self.analysis.cached_image_descriptor(&request_key) {
             self.set_descriptor_display(&cached, self.automatic_display.get_untracked());
             self.descriptor.set(Some(cached));
             self.fit_selected();
@@ -273,16 +338,14 @@ impl AnalysisInspectorController {
                         .dataset_authority()
                         .is_ok_and(|authority| authority.matches_descriptor(&image));
                     if !matches {
-                        self.session
+                        self.shell
                             .fail("Image descriptor authority did not match its request");
                         return;
                     }
-                    self.session
-                        .analysis
-                        .apply(AnalysisCommand::ImageDescriptorCached {
-                            key,
-                            descriptor: image.clone(),
-                        });
+                    self.analysis.apply(AnalysisCommand::ImageDescriptorCached {
+                        key,
+                        descriptor: image.clone(),
+                    });
                     self.set_descriptor_display(&image, self.automatic_display.get_untracked());
                     self.descriptor.set(Some(image));
                     self.fit_selected();
@@ -291,7 +354,7 @@ impl AnalysisInspectorController {
                 Err(message) if self.accepts_descriptor(&key, &ticket) => {
                     self.descriptor_request.finish(&ticket);
                     self.descriptor_error.set(Some(message.to_string()));
-                    self.session.fail(message.to_string());
+                    self.shell.fail(message.to_string());
                 }
                 Err(_) => {}
             }
@@ -303,8 +366,9 @@ impl AnalysisInspectorController {
         key: &AnalysisImageRequestKey,
         ticket: &RequestTicket<AnalysisImageRequestKey>,
     ) -> bool {
-        self.session
-            .accepts_connection(key.connection_generation, &key.origin)
+        self.session_requests
+            .accepts_connection(key.connection_generation)
+            && self.identity.origin().get_untracked() == key.origin
             && self.feature_request.accepts(ticket)
     }
 
@@ -313,13 +377,14 @@ impl AnalysisInspectorController {
         key: &AnalysisImageRequestKey,
         ticket: &RequestTicket<AnalysisImageRequestKey>,
     ) -> bool {
-        self.session
-            .accepts_connection(key.connection_generation, &key.origin)
+        self.session_requests
+            .accepts_connection(key.connection_generation)
+            && self.identity.origin().get_untracked() == key.origin
             && self.descriptor_request.accepts(ticket)
     }
 
     fn fit_selected(self) {
-        if let Some(point) = self.session.analysis.selected_object.get_untracked() {
+        if let Some(point) = self.analysis.selected_object.get_untracked() {
             self.fit_point(&point);
         }
     }

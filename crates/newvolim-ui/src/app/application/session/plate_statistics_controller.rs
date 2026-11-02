@@ -1,6 +1,7 @@
 //! Authority-bound controller for per-well measurement statistics.
 
-use crate::app::application::session::Session;
+use super::identity_store::SessionIdentityStore;
+use super::requests::SessionRequestAuthority;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
 use crate::app::services::http_client::{get_route_abortable, post_route_abortable};
@@ -35,7 +36,8 @@ pub(in crate::app) enum PlateStatisticsCommand {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct PlateStatisticsController {
-    session: Session,
+    identity: SessionIdentityStore,
+    session_requests: SessionRequestAuthority,
     plate_id: StoredValue<String>,
     sources: StoredValue<Vec<(String, String, String)>, LocalStorage>,
     well_count: usize,
@@ -51,7 +53,11 @@ pub(in crate::app) struct PlateStatisticsController {
 }
 
 impl PlateStatisticsController {
-    pub(in crate::app) fn new(session: Session, plate: &PlateDetail) -> Self {
+    pub(in crate::app) fn new(
+        identity: SessionIdentityStore,
+        session_requests: SessionRequestAuthority,
+        plate: &PlateDetail,
+    ) -> Self {
         let sources = plate
             .wells
             .iter()
@@ -73,7 +79,8 @@ impl PlateStatisticsController {
             .collect::<HashSet<_>>()
             .len();
         Self {
-            session,
+            identity,
+            session_requests,
             plate_id: StoredValue::new(plate.id.clone()),
             sources: StoredValue::new_local(sources),
             well_count,
@@ -89,28 +96,28 @@ impl PlateStatisticsController {
         }
     }
 
-    pub(in crate::app) fn columns(self) -> RwSignal<Vec<String>> {
-        self.columns
+    pub(in crate::app) fn columns(self) -> ReadSignal<Vec<String>> {
+        self.columns.read_only()
     }
 
-    pub(in crate::app) fn column(self) -> RwSignal<String> {
-        self.column
+    pub(in crate::app) fn column(self) -> ReadSignal<String> {
+        self.column.read_only()
     }
 
-    pub(in crate::app) fn plots(self) -> RwSignal<HashMap<String, GatePlotResponse>> {
-        self.plots
+    pub(in crate::app) fn plots(self) -> ReadSignal<HashMap<String, GatePlotResponse>> {
+        self.plots.read_only()
     }
 
-    pub(in crate::app) fn loading(self) -> RwSignal<bool> {
-        self.loading
+    pub(in crate::app) fn loading(self) -> ReadSignal<bool> {
+        self.loading.read_only()
     }
 
-    pub(in crate::app) fn catalog_loading(self) -> RwSignal<bool> {
-        self.catalog_loading
+    pub(in crate::app) fn catalog_loading(self) -> ReadSignal<bool> {
+        self.catalog_loading.read_only()
     }
 
-    pub(in crate::app) fn error(self) -> RwSignal<Option<String>> {
-        self.error
+    pub(in crate::app) fn error(self) -> ReadSignal<Option<String>> {
+        self.error.read_only()
     }
 
     pub(in crate::app) fn well_count(self) -> usize {
@@ -158,8 +165,8 @@ impl PlateStatisticsController {
         }
         self.catalog_loading.set(true);
         self.error.set(None);
-        let origin = self.session.identity.origin().get_untracked();
-        let connection_generation = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection_generation = self.session_requests.connection_generation();
         let key = PlateStatisticCatalogKey {
             origin: origin.clone(),
             connection_generation,
@@ -266,8 +273,8 @@ impl PlateStatisticsController {
         self.plots.set(HashMap::new());
         self.loading.set(true);
         self.error.set(None);
-        let origin = self.session.identity.origin().get_untracked();
-        let connection_generation = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection_generation = self.session_requests.connection_generation();
         let sources = self.sources.get_value();
         let catalog = PlateStatisticCatalogKey {
             origin: origin.clone(),
@@ -345,7 +352,8 @@ impl PlateStatisticsController {
         origin: &str,
         ticket: &RequestTicket<PlateStatisticCatalogKey>,
     ) -> bool {
-        self.session.accepts_connection(connection, origin)
+        self.session_requests.accepts_connection(connection)
+            && self.identity.origin().get_untracked() == origin
             && self.catalog_authority.accepts(ticket)
     }
 
@@ -355,7 +363,9 @@ impl PlateStatisticsController {
         origin: &str,
         ticket: &RequestTicket<PlateStatisticPlotKey>,
     ) -> bool {
-        self.session.accepts_connection(connection, origin) && self.plot_authority.accepts(ticket)
+        self.session_requests.accepts_connection(connection)
+            && self.identity.origin().get_untracked() == origin
+            && self.plot_authority.accepts(ticket)
     }
 
     fn suspend(self) {

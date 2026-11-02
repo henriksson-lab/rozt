@@ -1,13 +1,18 @@
 //! Authority-bound controller for front-page catalog requests.
 
-use crate::app::application::session::Session;
+use super::identity_store::SessionIdentityStore;
+use super::requests::SessionRequestAuthority;
+use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::catalog_persistence::save_catalog_expanded_paths;
 use crate::app::core::job_support::job_dataset_inputs;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::core::route_store::RouteCommand;
+use crate::app::core::route_store::RouteStore;
 use crate::app::services::catalog_view_store::CatalogViewCommand;
+use crate::app::services::catalog_view_store::CatalogViewStore;
 use crate::app::services::http_client::{get_route_abortable, post_route};
+use crate::app::services::job_store::JobStore;
 use crate::catalog_choices::{catalog_job_definition, job_kind_for_definition};
 use crate::session_shell::SessionShellCommand;
 use crate::workspace_route::{open_jobs_launch_url, WorkspacePage};
@@ -56,7 +61,14 @@ pub(in crate::app) enum CatalogRequestCommand {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct CatalogRequestController {
-    session: Session,
+    identity: SessionIdentityStore,
+    session_requests: SessionRequestAuthority,
+    catalog_view: CatalogViewStore,
+    job_store: JobStore,
+    route: RouteStore,
+    shell: SessionShellController,
+    apply_dataset_list: Callback<newvolim_protocol::DatasetList>,
+    refresh_jobs: Callback<()>,
     directory_request: RequestAuthority<String>,
     compatibility_request: RequestAuthority<Vec<String>>,
     launch_request: RequestAuthority<String>,
@@ -70,9 +82,26 @@ pub(in crate::app) struct CatalogRequestController {
 }
 
 impl CatalogRequestController {
-    pub(in crate::app) fn new(session: Session) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn new(
+        identity: SessionIdentityStore,
+        session_requests: SessionRequestAuthority,
+        catalog_view: CatalogViewStore,
+        job_store: JobStore,
+        route: RouteStore,
+        shell: SessionShellController,
+        apply_dataset_list: Callback<newvolim_protocol::DatasetList>,
+        refresh_jobs: Callback<()>,
+    ) -> Self {
         Self {
-            session,
+            identity,
+            session_requests,
+            catalog_view,
+            job_store,
+            route,
+            shell,
+            apply_dataset_list,
+            refresh_jobs,
             directory_request: RequestAuthority::new(),
             compatibility_request: RequestAuthority::new(),
             launch_request: RequestAuthority::new(),
@@ -86,28 +115,28 @@ impl CatalogRequestController {
         }
     }
 
-    pub(in crate::app) fn compatible_jobs(self) -> RwSignal<Vec<JobDefinitionContractSummary>> {
-        self.compatible_jobs
+    pub(in crate::app) fn compatible_jobs(self) -> ReadSignal<Vec<JobDefinitionContractSummary>> {
+        self.compatible_jobs.read_only()
     }
 
-    pub(in crate::app) fn compatible_jobs_loading(self) -> RwSignal<bool> {
-        self.compatible_jobs_loading
+    pub(in crate::app) fn compatible_jobs_loading(self) -> ReadSignal<bool> {
+        self.compatible_jobs_loading.read_only()
     }
 
-    pub(in crate::app) fn launch_status(self) -> RwSignal<Option<String>> {
-        self.launch_status
+    pub(in crate::app) fn launch_status(self) -> ReadSignal<Option<String>> {
+        self.launch_status.read_only()
     }
 
-    pub(in crate::app) fn organizing(self) -> RwSignal<bool> {
-        self.organizing
+    pub(in crate::app) fn organizing(self) -> ReadSignal<bool> {
+        self.organizing.read_only()
     }
 
-    pub(in crate::app) fn directory_created_revision(self) -> RwSignal<u64> {
-        self.directory_created_revision
+    pub(in crate::app) fn directory_created_revision(self) -> ReadSignal<u64> {
+        self.directory_created_revision.read_only()
     }
 
-    pub(in crate::app) fn datasets_moved_revision(self) -> RwSignal<u64> {
-        self.datasets_moved_revision
+    pub(in crate::app) fn datasets_moved_revision(self) -> ReadSignal<u64> {
+        self.datasets_moved_revision.read_only()
     }
 
     pub(in crate::app) fn dispatch(self, command: CatalogRequestCommand) {
@@ -135,19 +164,17 @@ impl CatalogRequestController {
     }
 
     fn load_directories(self, source: Option<String>) {
-        self.session
-            .catalog_view
+        self.catalog_view
             .apply(CatalogViewCommand::DirectoriesCleared);
         let Some(source) = source else {
             self.directory_request.retire();
-            self.session
-                .catalog_view
+            self.catalog_view
                 .apply(CatalogViewCommand::DirectoriesLoadingFinished);
             return;
         };
         let can_organize = self
-            .session
-            .catalog
+            .identity
+            .catalog()
             .get_untracked()
             .sources
             .into_iter()
@@ -155,23 +182,20 @@ impl CatalogRequestController {
             .is_some_and(|catalog| catalog.capabilities.organize);
         if !can_organize {
             self.directory_request.retire();
-            self.session
-                .catalog_view
+            self.catalog_view
                 .apply(CatalogViewCommand::DirectoriesLoadingFinished);
             return;
         }
-        self.session
-            .catalog_view
+        self.catalog_view
             .apply(CatalogViewCommand::DirectoriesLoading);
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let ticket = match self.directory_request.issue(source.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
-                self.session
-                    .catalog_view
+                self.catalog_view
                     .apply(CatalogViewCommand::DirectoriesLoadingFinished);
-                self.session.fail(js_error(error));
+                self.shell.fail(js_error(error));
                 return;
             }
         };
@@ -192,13 +216,11 @@ impl CatalogRequestController {
             }
             match result {
                 Ok(list) => self
-                    .session
                     .catalog_view
                     .apply(CatalogViewCommand::DirectoriesLoaded(list.directories)),
                 Err(error) => {
-                    self.session.fail(error.to_string());
-                    self.session
-                        .catalog_view
+                    self.shell.fail(error.to_string());
+                    self.catalog_view
                         .apply(CatalogViewCommand::DirectoriesLoadingFinished);
                 }
             }
@@ -209,13 +231,19 @@ impl CatalogRequestController {
     fn load_compatible_jobs(self, dataset_ids: Vec<String>) {
         self.compatible_jobs.set(Vec::new());
         self.launch_status.set(None);
-        if dataset_ids.is_empty() || self.session.readonly() {
+        if dataset_ids.is_empty()
+            || self
+                .identity
+                .auth_session()
+                .get_untracked()
+                .is_some_and(|auth| auth.readonly)
+        {
             self.clear_compatible_jobs();
             return;
         }
         self.compatible_jobs_loading.set(true);
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let ticket = match self.compatibility_request.issue(dataset_ids.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -271,8 +299,8 @@ impl CatalogRequestController {
 
     fn create_launch_draft(self, request: CreateJobLaunchDraftRequest) {
         self.launch_status.set(Some("Preparing job…".into()));
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let ticket = match self.launch_request.issue(request.definition_id.0.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -298,13 +326,12 @@ impl CatalogRequestController {
             match result {
                 Ok(draft) => {
                     if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
-                        self.session.job_store.presentation().select_form(kind);
-                        self.session.job_store.clear_selection();
+                        self.job_store.presentation().select_form(kind);
+                        self.job_store.clear_selection();
                         open_jobs_launch_url(&draft.id.0);
-                        self.session
-                            .route
+                        self.route
                             .apply(RouteCommand::PageOpened(WorkspacePage::Jobs));
-                        self.session.refresh_jobs();
+                        self.refresh_jobs.run(());
                     } else {
                         self.launch_status
                             .set(Some("This job does not have a Jobs-page form.".into()));
@@ -326,15 +353,14 @@ impl CatalogRequestController {
         let ticket = match self.organize_request.issue(key) {
             Ok(ticket) => ticket,
             Err(error) => {
-                self.session.fail(js_error(error));
+                self.shell.fail(js_error(error));
                 return;
             }
         };
         self.organizing.set(true);
-        self.session
-            .dispatch_ui(SessionShellCommand::ErrorChanged(None));
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        self.shell.dispatch(SessionShellCommand::ErrorChanged(None));
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let target = crate::transport::core::route_target::<
             newvolim_api_contracts::endpoints::CatalogCreateDirectory,
         >(
@@ -362,26 +388,22 @@ impl CatalogRequestController {
             }
             match result {
                 Ok(list) => {
-                    self.session
-                        .catalog_view
+                    self.catalog_view
                         .apply(CatalogViewCommand::DirectoriesLoaded(list.directories));
-                    self.session
-                        .catalog_view
+                    self.catalog_view
                         .apply(CatalogViewCommand::AncestorsExpanded {
                             source,
                             path: path.join("/"),
                         });
-                    save_catalog_expanded_paths(
-                        &self.session.catalog_view.expanded_paths.get_untracked(),
-                    );
-                    self.session
-                        .dispatch_ui(SessionShellCommand::StatusChanged(format!(
+                    save_catalog_expanded_paths(&self.catalog_view.expanded_paths.get_untracked());
+                    self.shell
+                        .dispatch(SessionShellCommand::StatusChanged(format!(
                             "Created folder {name}"
                         )));
                     self.directory_created_revision
                         .update(|revision| *revision = revision.wrapping_add(1).max(1));
                 }
-                Err(error) => self.session.fail(error.to_string()),
+                Err(error) => self.shell.fail(error.to_string()),
             }
             self.organizing.set(false);
             self.organize_request.finish(&ticket);
@@ -395,21 +417,20 @@ impl CatalogRequestController {
         }) {
             Ok(ticket) => ticket,
             Err(error) => {
-                self.session.fail(js_error(error));
+                self.shell.fail(js_error(error));
                 return;
             }
         };
         self.organizing.set(true);
-        self.session
-            .dispatch_ui(SessionShellCommand::ErrorChanged(None));
-        self.session
-            .dispatch_ui(SessionShellCommand::StatusChanged(format!(
+        self.shell.dispatch(SessionShellCommand::ErrorChanged(None));
+        self.shell
+            .dispatch(SessionShellCommand::StatusChanged(format!(
                 "Moving {} image{}…",
                 datasets.len(),
                 if datasets.len() == 1 { "" } else { "s" }
             )));
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let target =
             crate::transport::core::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(
                 &origin,
@@ -436,18 +457,17 @@ impl CatalogRequestController {
             }
             match result {
                 Ok(list) => {
-                    self.session.apply_dataset_list(list);
-                    self.session
-                        .catalog_view
+                    self.apply_dataset_list.run(list);
+                    self.catalog_view
                         .apply(CatalogViewCommand::SelectionCleared);
-                    self.session
-                        .dispatch_ui(SessionShellCommand::StatusChanged("Images moved".into()));
+                    self.shell
+                        .dispatch(SessionShellCommand::StatusChanged("Images moved".into()));
                     self.datasets_moved_revision
                         .update(|revision| *revision = revision.wrapping_add(1).max(1));
                     self.refresh_directories(&origin, connection, &source, &ticket)
                         .await;
                 }
-                Err(error) => self.session.fail(error.to_string()),
+                Err(error) => self.shell.fail(error.to_string()),
             }
             if self.accepts(connection, &origin) && self.organize_request.accepts(&ticket) {
                 self.organizing.set(false);
@@ -476,15 +496,15 @@ impl CatalogRequestController {
         };
         if let Ok(list) = get_route_abortable(&target, ticket.signal()).await {
             if self.accepts(connection, origin) && self.organize_request.accepts(ticket) {
-                self.session
-                    .catalog_view
+                self.catalog_view
                     .apply(CatalogViewCommand::DirectoriesLoaded(list.directories));
             }
         }
     }
 
     fn accepts(self, generation: u64, origin: &str) -> bool {
-        self.session.accepts_connection(generation, origin)
+        self.session_requests.accepts_connection(generation)
+            && self.identity.origin().get_untracked() == origin
     }
 
     fn retire(self) {

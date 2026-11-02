@@ -27,7 +27,7 @@ mod plates;
 pub(in crate::app) struct AnalysisController {
     route: RouteStore,
     store: AnalysisDomainStore,
-    origin: RwSignal<String>,
+    origin: ReadSignal<String>,
     requests: SessionRequestAuthority,
     shell: SessionShellController,
 }
@@ -36,9 +36,9 @@ pub(in crate::app) struct AnalysisController {
 pub(in crate::app) struct PlateController {
     route: RouteStore,
     store: PlateDomainStore,
-    origin: RwSignal<String>,
+    origin: ReadSignal<String>,
     requests: SessionRequestAuthority,
-    catalog: RwSignal<CatalogStore>,
+    catalog: ReadSignal<CatalogStore>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +50,7 @@ impl AnalysisActions {
     pub(in crate::app) fn new(
         route: RouteStore,
         store: AnalysisDomainStore,
-        origin: RwSignal<String>,
+        origin: ReadSignal<String>,
         requests: SessionRequestAuthority,
         shell: SessionShellController,
     ) -> Self {
@@ -75,9 +75,9 @@ impl PlateActions {
     pub(in crate::app) fn new(
         route: RouteStore,
         store: PlateDomainStore,
-        origin: RwSignal<String>,
+        origin: ReadSignal<String>,
         requests: SessionRequestAuthority,
-        catalog: RwSignal<CatalogStore>,
+        catalog: ReadSignal<CatalogStore>,
     ) -> Self {
         Self {
             plates: PlateController {

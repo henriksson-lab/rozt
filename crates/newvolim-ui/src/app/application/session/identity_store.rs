@@ -86,22 +86,25 @@ impl SessionIdentityStore {
         self.auth_checked.read_only()
     }
 
-    pub(super) fn origin_signal(self) -> RwSignal<String> {
-        self.origin
+    pub(super) fn origin_signal(self) -> ReadSignal<String> {
+        self.origin.read_only()
     }
 
-    pub(super) fn dataset_signal(self) -> RwSignal<Option<String>> {
-        self.dataset
+    pub(super) fn dataset_signal(self) -> ReadSignal<Option<String>> {
+        self.dataset.read_only()
     }
 
-    pub(super) fn catalog_signal(self) -> RwSignal<CatalogStore> {
-        self.catalog
+    pub(super) fn catalog_signal(self) -> ReadSignal<CatalogStore> {
+        self.catalog.read_only()
     }
 
     pub(super) fn dispatch(self, command: SessionIdentityCommand) {
         match command {
             SessionIdentityCommand::ConnectionChanged(origin) => self.origin.set(origin),
-            SessionIdentityCommand::AuthenticationStarted => self.auth_checked.set(false),
+            SessionIdentityCommand::AuthenticationStarted => {
+                self.auth_session.set(None);
+                self.auth_checked.set(false);
+            }
             SessionIdentityCommand::AuthenticationChecked => self.auth_checked.set(true),
             SessionIdentityCommand::AuthenticationResolved(auth) => {
                 self.auth_session.set(Some(auth));

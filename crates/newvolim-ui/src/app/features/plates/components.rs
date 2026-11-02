@@ -108,7 +108,8 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
     let session = expect_context::<Session>();
     let plate_for_grid = plate.clone();
     let plate_for_inspector = plate.clone();
-    let statistics = PlateStatisticsController::new(session, &plate);
+    let statistics =
+        PlateStatisticsController::new(session.identity, session.request_authority(), &plate);
     let statistic_columns = statistics.columns();
     let statistic_column = statistics.column();
     let statistic_plots = statistics.plots();

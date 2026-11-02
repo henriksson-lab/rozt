@@ -152,7 +152,11 @@ pub(in crate::app) fn metadata_property_text(property: &ImageMetadataProperty) -
 #[component]
 pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>) -> impl IntoView {
     let session = expect_context::<Session>();
-    let controller = MetadataController::new(session);
+    let controller = MetadataController::new(
+        session.identity,
+        session.request_authority(),
+        Callback::new(move |list| session.apply_dataset_list(list)),
+    );
     let snapshot = controller.snapshot();
     let rows = RwSignal::new(Vec::<MetadataDraftRow>::new());
     let error = controller.error();
@@ -247,7 +251,11 @@ pub(in crate::app) fn BulkMetadataEditor(
         unit: String::new(),
         description: String::new(),
     });
-    let controller = MetadataController::new(session);
+    let controller = MetadataController::new(
+        session.identity,
+        session.request_authority(),
+        Callback::new(move |list| session.apply_dataset_list(list)),
+    );
     let busy = controller.bulk_busy();
     let message = RwSignal::new(None::<String>);
     Effect::new(move |_| {

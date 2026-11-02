@@ -9,7 +9,11 @@ use newvolim_scene::AnnotationGeometry;
 #[component]
 pub(in crate::app) fn SurfaceControls() -> impl IntoView {
     let session = expect_context::<Session>();
-    let controller = SurfaceController::new(session);
+    let controller = SurfaceController::new(
+        session.workspace_requests,
+        session.shell,
+        Callback::new(move |_| session.request_volume()),
+    );
     let rows = controller.rows();
     let expanded = RwSignal::new(false);
     let selected = RwSignal::new(None::<u64>);

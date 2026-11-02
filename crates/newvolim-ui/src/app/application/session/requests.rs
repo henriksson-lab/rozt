@@ -3,7 +3,7 @@
 use super::resources::SessionResources;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::lifecycle::RequestToken;
-use leptos::prelude::{GetUntracked, GetValue, LocalStorage, RwSignal, SetValue, StoredValue};
+use leptos::prelude::{GetUntracked, GetValue, LocalStorage, ReadSignal, SetValue, StoredValue};
 
 /// Copyable handle to the request epochs owned by one browser session.
 ///
@@ -68,16 +68,16 @@ impl SessionRequestAuthority {
 /// Feature controllers can carry it without retaining or calling back into the whole `Session`.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct WorkspaceRequestController {
-    origin: RwSignal<String>,
-    dataset: RwSignal<Option<String>>,
+    origin: ReadSignal<String>,
+    dataset: ReadSignal<Option<String>>,
     requests: SessionRequestAuthority,
     resources: SessionResources,
 }
 
 impl WorkspaceRequestController {
     pub(in crate::app) fn new(
-        origin: RwSignal<String>,
-        dataset: RwSignal<Option<String>>,
+        origin: ReadSignal<String>,
+        dataset: ReadSignal<Option<String>>,
         requests: SessionRequestAuthority,
         resources: SessionResources,
     ) -> Self {

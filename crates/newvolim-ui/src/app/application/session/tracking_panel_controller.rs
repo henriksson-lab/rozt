@@ -107,40 +107,40 @@ impl TrackingPanelController {
         }
     }
 
-    pub(in crate::app) fn annotations(self) -> RwSignal<LineageAnnotationSnapshot> {
-        self.annotations
+    pub(in crate::app) fn annotations(self) -> ReadSignal<LineageAnnotationSnapshot> {
+        self.annotations.read_only()
     }
 
-    pub(in crate::app) fn annotation_loading(self) -> RwSignal<bool> {
-        self.annotation_loading
+    pub(in crate::app) fn annotation_loading(self) -> ReadSignal<bool> {
+        self.annotation_loading.read_only()
     }
 
-    pub(in crate::app) fn annotation_saving(self) -> RwSignal<bool> {
-        self.annotation_saving
+    pub(in crate::app) fn annotation_saving(self) -> ReadSignal<bool> {
+        self.annotation_saving.read_only()
     }
 
-    pub(in crate::app) fn annotation_error(self) -> RwSignal<Option<String>> {
-        self.annotation_error
+    pub(in crate::app) fn annotation_error(self) -> ReadSignal<Option<String>> {
+        self.annotation_error.read_only()
     }
 
-    pub(in crate::app) fn feature_data(self) -> RwSignal<Vec<FeatureSeries>> {
-        self.feature_data
+    pub(in crate::app) fn feature_data(self) -> ReadSignal<Vec<FeatureSeries>> {
+        self.feature_data.read_only()
     }
 
-    pub(in crate::app) fn feature_loading(self) -> RwSignal<bool> {
-        self.feature_loading
+    pub(in crate::app) fn feature_loading(self) -> ReadSignal<bool> {
+        self.feature_loading.read_only()
     }
 
-    pub(in crate::app) fn feature_error(self) -> RwSignal<Option<String>> {
-        self.feature_error
+    pub(in crate::app) fn feature_error(self) -> ReadSignal<Option<String>> {
+        self.feature_error.read_only()
     }
 
-    pub(in crate::app) fn overview_loading(self) -> RwSignal<bool> {
-        self.overview_loading
+    pub(in crate::app) fn overview_loading(self) -> ReadSignal<bool> {
+        self.overview_loading.read_only()
     }
 
-    pub(in crate::app) fn overview_error(self) -> RwSignal<Option<String>> {
-        self.overview_error
+    pub(in crate::app) fn overview_error(self) -> ReadSignal<Option<String>> {
+        self.overview_error.read_only()
     }
 
     pub(in crate::app) fn dispatch(self, command: TrackingPanelCommand) {

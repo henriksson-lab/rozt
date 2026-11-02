@@ -3,7 +3,8 @@
 //! Views emit typed commands and render these projections. Route construction, transport,
 //! cancellation, stale-response admission, and catalog refresh stay behind this boundary.
 
-use crate::app::application::session::Session;
+use super::identity_store::SessionIdentityStore;
+use super::requests::SessionRequestAuthority;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::http_client::{get_route_abortable, patch_route, put_route};
@@ -37,7 +38,9 @@ pub(in crate::app) enum MetadataCommand {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct MetadataController {
-    session: Session,
+    identity: SessionIdentityStore,
+    session_requests: SessionRequestAuthority,
+    apply_dataset_list: Callback<newvolim_protocol::DatasetList>,
     requests: RequestAuthority<MetadataRequestKey>,
     snapshot: RwSignal<Option<DatasetImageMetadata>>,
     error: RwSignal<Option<String>>,
@@ -47,9 +50,15 @@ pub(in crate::app) struct MetadataController {
 }
 
 impl MetadataController {
-    pub(in crate::app) fn new(session: Session) -> Self {
+    pub(in crate::app) fn new(
+        identity: SessionIdentityStore,
+        session_requests: SessionRequestAuthority,
+        apply_dataset_list: Callback<newvolim_protocol::DatasetList>,
+    ) -> Self {
         Self {
-            session,
+            identity,
+            session_requests,
+            apply_dataset_list,
             requests: RequestAuthority::new(),
             snapshot: RwSignal::new(None),
             error: RwSignal::new(None),
@@ -59,26 +68,26 @@ impl MetadataController {
         }
     }
 
-    pub(in crate::app) fn snapshot(self) -> RwSignal<Option<DatasetImageMetadata>> {
-        self.snapshot
+    pub(in crate::app) fn snapshot(self) -> ReadSignal<Option<DatasetImageMetadata>> {
+        self.snapshot.read_only()
     }
 
-    pub(in crate::app) fn error(self) -> RwSignal<Option<String>> {
-        self.error
+    pub(in crate::app) fn error(self) -> ReadSignal<Option<String>> {
+        self.error.read_only()
     }
 
-    pub(in crate::app) fn bulk_busy(self) -> RwSignal<bool> {
-        self.bulk_busy
+    pub(in crate::app) fn bulk_busy(self) -> ReadSignal<bool> {
+        self.bulk_busy.read_only()
     }
 
     pub(in crate::app) fn bulk_result(
         self,
-    ) -> RwSignal<Option<Result<BulkImageMetadataPatchResponse, String>>> {
-        self.bulk_result
+    ) -> ReadSignal<Option<Result<BulkImageMetadataPatchResponse, String>>> {
+        self.bulk_result.read_only()
     }
 
-    pub(in crate::app) fn saved_revision(self) -> RwSignal<u64> {
-        self.saved_revision
+    pub(in crate::app) fn saved_revision(self) -> ReadSignal<u64> {
+        self.saved_revision.read_only()
     }
 
     pub(in crate::app) fn dispatch(self, command: MetadataCommand) {
@@ -97,8 +106,8 @@ impl MetadataController {
         self.snapshot.set(None);
         self.error.set(None);
         self.saved_revision.set(0);
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let ticket = match self
             .requests
             .issue(MetadataRequestKey::Load(dataset.clone()))
@@ -134,8 +143,8 @@ impl MetadataController {
 
     fn replace(self, dataset: String, request: ReplaceImageMetadataRequest) {
         self.error.set(None);
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let ticket = match self
             .requests
             .issue(MetadataRequestKey::Replace(dataset.clone()))
@@ -181,8 +190,8 @@ impl MetadataController {
     fn bulk_patch(self, request: BulkImageMetadataPatchRequest) {
         self.bulk_busy.set(true);
         self.bulk_result.set(None);
-        let origin = self.session.identity.origin().get_untracked();
-        let connection = self.session.request_authority().connection_generation();
+        let origin = self.identity.origin().get_untracked();
+        let connection = self.session_requests.connection_generation();
         let ticket = match self.requests.issue(MetadataRequestKey::BulkPatch) {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -226,7 +235,9 @@ impl MetadataController {
         origin: &str,
         ticket: &crate::app::core::request_authority::RequestTicket<MetadataRequestKey>,
     ) -> bool {
-        self.session.accepts_connection(connection, origin) && self.requests.accepts(ticket)
+        self.session_requests.accepts_connection(connection)
+            && self.identity.origin().get_untracked() == origin
+            && self.requests.accepts(ticket)
     }
 
     async fn refresh_catalog(
@@ -246,7 +257,7 @@ impl MetadataController {
         };
         if let Ok(list) = get_route_abortable(&target, ticket.signal()).await {
             if self.accepts(connection, origin, ticket) {
-                self.session.apply_dataset_list(list);
+                self.apply_dataset_list.run(list);
             }
         }
     }

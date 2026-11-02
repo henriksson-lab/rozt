@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct AnnotationMutationController {
-    dataset: RwSignal<Option<String>>,
+    dataset: ReadSignal<Option<String>>,
     resources: SessionResources,
     requests: WorkspaceRequestController,
     annotations: AnnotationController,
@@ -33,7 +33,7 @@ pub(in crate::app) struct AnnotationMutationController {
 
 impl AnnotationMutationController {
     pub(in crate::app) fn new(
-        dataset: RwSignal<Option<String>>,
+        dataset: ReadSignal<Option<String>>,
         resources: SessionResources,
         requests: WorkspaceRequestController,
         annotations: AnnotationController,

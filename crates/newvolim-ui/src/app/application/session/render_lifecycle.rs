@@ -5,7 +5,7 @@ use crate::app::core::render_identity::{
     VolumeChannelProfileKey, VolumePresentationKey, VolumeProfileKey,
 };
 use crate::workspace_presentation::Renderer;
-use leptos::prelude::{GetUntracked, RwSignal};
+use leptos::prelude::{GetUntracked, ReadSignal};
 use newvolim_protocol::SceneSnapshot;
 
 /// Owns render request IDs and the keys that admit asynchronous presentations.
@@ -14,13 +14,13 @@ use newvolim_protocol::SceneSnapshot;
 /// derived solely from the active tab's durable render/resource state here.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct RenderLifecycleController {
-    dataset: RwSignal<Option<String>>,
+    dataset: ReadSignal<Option<String>>,
     resources: SessionResources,
 }
 
 impl RenderLifecycleController {
     pub(in crate::app) fn new(
-        dataset: RwSignal<Option<String>>,
+        dataset: ReadSignal<Option<String>>,
         resources: SessionResources,
     ) -> Self {
         Self { dataset, resources }

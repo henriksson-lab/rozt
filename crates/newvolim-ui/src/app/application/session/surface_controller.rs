@@ -3,7 +3,8 @@
 //! The sidebar emits typed commands and renders the rows projection. Route construction,
 //! transport, cancellation, stale-response admission, and volume refresh effects stay here.
 
-use crate::app::application::session::Session;
+use super::requests::WorkspaceRequestController;
+use super::shell_controller::SessionShellController;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
@@ -57,7 +58,9 @@ pub(in crate::app) enum SurfaceCommand {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SurfaceController {
-    session: Session,
+    workspace_requests: WorkspaceRequestController,
+    shell: SessionShellController,
+    request_volume: Callback<()>,
     load_requests: RequestAuthority<String>,
     mutation_requests: RequestAuthority<SurfaceRequestKey>,
     mutations: StoredValue<SurfaceMutationQueue, LocalStorage>,
@@ -66,9 +69,15 @@ pub(in crate::app) struct SurfaceController {
 }
 
 impl SurfaceController {
-    pub(in crate::app) fn new(session: Session) -> Self {
+    pub(in crate::app) fn new(
+        workspace_requests: WorkspaceRequestController,
+        shell: SessionShellController,
+        request_volume: Callback<()>,
+    ) -> Self {
         Self {
-            session,
+            workspace_requests,
+            shell,
+            request_volume,
             load_requests: RequestAuthority::new(),
             mutation_requests: RequestAuthority::new(),
             mutations: StoredValue::new_local(SurfaceMutationQueue::default()),
@@ -77,8 +86,8 @@ impl SurfaceController {
         }
     }
 
-    pub(in crate::app) fn rows(self) -> RwSignal<Vec<Annotation>> {
-        self.rows
+    pub(in crate::app) fn rows(self) -> ReadSignal<Vec<Annotation>> {
+        self.rows.read_only()
     }
 
     pub(in crate::app) fn dispatch(self, command: SurfaceCommand) {
@@ -99,7 +108,7 @@ impl SurfaceController {
 
     fn load(self) {
         self.rows.set(Vec::new());
-        let Some(identity) = self.session.workspace_requests.identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             self.load_requests.retire();
             self.retire_mutations();
             self.active_target.set_value(None);
@@ -128,9 +137,7 @@ impl SurfaceController {
                 Ok(target) => get_route_abortable(&target, ticket.signal()).await,
                 Err(error) => Err(error.into()),
             };
-            if !self.session.workspace_requests.accepts(&identity)
-                || !self.load_requests.accepts(&ticket)
-            {
+            if !self.workspace_requests.accepts(&identity) || !self.load_requests.accepts(&ticket) {
                 return;
             }
             match result {
@@ -158,7 +165,7 @@ impl SurfaceController {
         let Some(mutation) = mutation else {
             return;
         };
-        let Some(identity) = self.session.workspace_requests.identity() else {
+        let Some(identity) = self.workspace_requests.identity() else {
             self.retire_mutations();
             return;
         };
@@ -176,7 +183,7 @@ impl SurfaceController {
         let ticket = match self.mutation_requests.issue(key) {
             Ok(ticket) => ticket,
             Err(error) => {
-                self.session.fail(js_error(error));
+                self.shell.fail(js_error(error));
                 self.finish_mutation(false);
                 return;
             }
@@ -204,7 +211,7 @@ impl SurfaceController {
                     }
                 }
             };
-            if !self.session.workspace_requests.accepts(&identity)
+            if !self.workspace_requests.accepts(&identity)
                 || !self.mutation_requests.accepts(&ticket)
             {
                 return;
@@ -216,7 +223,7 @@ impl SurfaceController {
                     self.finish_mutation(false);
                 }
                 Err(error) => {
-                    self.session.fail(error.to_string());
+                    self.shell.fail(error.to_string());
                     self.finish_mutation(true);
                 }
             }
@@ -246,8 +253,7 @@ impl SurfaceController {
 
     fn apply(self, document: PhysicalObjectDocument) {
         self.rows.set(document.annotations);
-        self.session
-            .dispatch_ui(SessionShellCommand::ErrorChanged(None));
-        self.session.request_volume();
+        self.shell.dispatch(SessionShellCommand::ErrorChanged(None));
+        self.request_volume.run(());
     }
 }

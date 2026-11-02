@@ -46,8 +46,8 @@ pub(in crate::app) enum JobEffect {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct JobController {
-    origin: RwSignal<String>,
-    dataset: RwSignal<Option<String>>,
+    origin: ReadSignal<String>,
+    dataset: ReadSignal<Option<String>>,
     auth_session: RwSignal<Option<AuthSession>>,
     requests: SessionRequestAuthority,
     resources: SessionResources,
@@ -58,8 +58,8 @@ pub(in crate::app) struct JobController {
 
 impl JobController {
     pub(in crate::app) fn new(
-        origin: RwSignal<String>,
-        dataset: RwSignal<Option<String>>,
+        origin: ReadSignal<String>,
+        dataset: ReadSignal<Option<String>>,
         auth_session: RwSignal<Option<AuthSession>>,
         requests: SessionRequestAuthority,
         resources: SessionResources,

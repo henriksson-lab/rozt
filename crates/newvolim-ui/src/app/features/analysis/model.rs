@@ -124,14 +124,14 @@ impl EmbeddingProjector {
 pub(in crate::app) struct ImageViewState {
     descriptor: DatasetImageDescriptor,
     dataset_route: String,
-    layers: RwSignal<Vec<LayerChannelSummary>>,
-    windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
-    focus: RwSignal<[f64; 3]>,
-    zoom: RwSignal<f64>,
-    cut: RwSignal<u32>,
-    timepoint: RwSignal<u32>,
-    label_summaries: RwSignal<Vec<LabelSummary>>,
-    label_preferences: RwSignal<HashMap<String, AnalysisLabelPreference>>,
+    layers: ReadSignal<Vec<LayerChannelSummary>>,
+    windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
+    focus: ReadSignal<[f64; 3]>,
+    zoom: ReadSignal<f64>,
+    cut: ReadSignal<u32>,
+    timepoint: ReadSignal<u32>,
+    label_summaries: ReadSignal<Vec<LabelSummary>>,
+    label_preferences: ReadSignal<HashMap<String, AnalysisLabelPreference>>,
 }
 
 impl ImageViewState {
@@ -139,14 +139,14 @@ impl ImageViewState {
     pub(in crate::app) fn new(
         descriptor: DatasetImageDescriptor,
         dataset_route: String,
-        layers: RwSignal<Vec<LayerChannelSummary>>,
-        windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
-        focus: RwSignal<[f64; 3]>,
-        zoom: RwSignal<f64>,
-        cut: RwSignal<u32>,
-        timepoint: RwSignal<u32>,
-        label_summaries: RwSignal<Vec<LabelSummary>>,
-        label_preferences: RwSignal<HashMap<String, AnalysisLabelPreference>>,
+        layers: ReadSignal<Vec<LayerChannelSummary>>,
+        windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
+        focus: ReadSignal<[f64; 3]>,
+        zoom: ReadSignal<f64>,
+        cut: ReadSignal<u32>,
+        timepoint: ReadSignal<u32>,
+        label_summaries: ReadSignal<Vec<LabelSummary>>,
+        label_preferences: ReadSignal<HashMap<String, AnalysisLabelPreference>>,
     ) -> Self {
         Self {
             descriptor,
@@ -168,30 +168,30 @@ impl ImageViewState {
     pub(in crate::app) fn dataset_route(&self) -> String {
         self.dataset_route.clone()
     }
-    pub(in crate::app) fn layers(&self) -> RwSignal<Vec<LayerChannelSummary>> {
+    pub(in crate::app) fn layers(&self) -> ReadSignal<Vec<LayerChannelSummary>> {
         self.layers
     }
-    pub(in crate::app) fn windows(&self) -> RwSignal<HashMap<(u64, usize), [f64; 2]>> {
+    pub(in crate::app) fn windows(&self) -> ReadSignal<HashMap<(u64, usize), [f64; 2]>> {
         self.windows
     }
-    pub(in crate::app) fn focus(&self) -> RwSignal<[f64; 3]> {
+    pub(in crate::app) fn focus(&self) -> ReadSignal<[f64; 3]> {
         self.focus
     }
-    pub(in crate::app) fn zoom(&self) -> RwSignal<f64> {
+    pub(in crate::app) fn zoom(&self) -> ReadSignal<f64> {
         self.zoom
     }
-    pub(in crate::app) fn cut(&self) -> RwSignal<u32> {
+    pub(in crate::app) fn cut(&self) -> ReadSignal<u32> {
         self.cut
     }
-    pub(in crate::app) fn timepoint(&self) -> RwSignal<u32> {
+    pub(in crate::app) fn timepoint(&self) -> ReadSignal<u32> {
         self.timepoint
     }
-    pub(in crate::app) fn label_summaries(&self) -> RwSignal<Vec<LabelSummary>> {
+    pub(in crate::app) fn label_summaries(&self) -> ReadSignal<Vec<LabelSummary>> {
         self.label_summaries
     }
     pub(in crate::app) fn label_preferences(
         &self,
-    ) -> RwSignal<HashMap<String, AnalysisLabelPreference>> {
+    ) -> ReadSignal<HashMap<String, AnalysisLabelPreference>> {
         self.label_preferences
     }
 }

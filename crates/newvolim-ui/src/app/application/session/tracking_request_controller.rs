@@ -3,21 +3,25 @@
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
+use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::feature_store::FeatureDomainCommand;
-use crate::app::services::http_client::get_route;
+use crate::app::services::http_client::{get_route, get_route_abortable};
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_state::SeriesMode;
 use crate::transport::core::RouteTarget;
 use crate::transport::tracking::{self, PaneTrails};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use newvolim_protocol::{BandResponse, OrthogonalPlane as Plane, ReviewOperation, TrackSeries};
+use newvolim_protocol::{
+    BandResponse, DetectionPoint, OrthogonalPlane as Plane, ReviewOperation, TrackSeries,
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct TrackingRequestController {
     resources: SessionResources,
     requests: WorkspaceRequestController,
     shell: SessionShellController,
+    lineage_jump: RequestAuthority<(String, u64, bool)>,
 }
 
 impl TrackingRequestController {
@@ -30,7 +34,65 @@ impl TrackingRequestController {
             resources,
             requests,
             shell,
+            lineage_jump: RequestAuthority::new(),
         }
+    }
+
+    pub(in crate::app) fn jump_lineage(
+        self,
+        objects: String,
+        track: u64,
+        down: bool,
+        centre: Callback<DetectionPoint>,
+    ) {
+        let Some(context) = self.requests.context() else {
+            return;
+        };
+        let target = match tracking::tracking_track_target(
+            context.origin(),
+            context.dataset(),
+            &objects,
+            track,
+        ) {
+            Ok(target) => target,
+            Err(error) => return self.shell.fail(error.to_string()),
+        };
+        let key = (objects.clone(), track, down);
+        let ticket = match self.lineage_jump.issue(key) {
+            Ok(ticket) => ticket,
+            Err(error) => return self.shell.fail(error.to_string()),
+        };
+        let features = self.resources.features();
+        spawn_local(async move {
+            let result = get_route_abortable(&target, ticket.signal()).await;
+            if !context.accepts() || !self.lineage_jump.accepts(&ticket) {
+                return;
+            }
+            self.lineage_jump.finish(&ticket);
+            match result {
+                Ok(detail) => {
+                    let still_selected =
+                        features
+                            .selected_track()
+                            .get_untracked()
+                            .is_some_and(|selection| {
+                                selection.track_id == track && selection.objects == objects
+                            });
+                    if !still_selected {
+                        return;
+                    }
+                    let point = if down {
+                        detail.detections.first()
+                    } else {
+                        detail.detections.last()
+                    };
+                    if let Some(point) = point.cloned() {
+                        centre.run(point);
+                    }
+                }
+                Err(error) => self.shell.fail(format!("track {track}: {error}")),
+            }
+        });
     }
 
     pub(in crate::app) fn resolve_detection(

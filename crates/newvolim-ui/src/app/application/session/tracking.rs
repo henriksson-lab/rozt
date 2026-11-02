@@ -272,35 +272,15 @@ impl Session {
         let target = edge.track;
         let objects = selection.objects.clone();
         self.select_track(objects.clone(), target);
-        // Jump to where the new track begins (down) or ends (up).
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let request_target = match tracking::tracking_track_target(
-            &identity.origin,
-            &identity.route_name,
-            &objects,
+        self.tracking_requests.jump_lineage(
+            objects,
             target,
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            if let Ok(detail) = get_route(&request_target).await {
-                if !self.workspace_requests.accepts(&identity) {
-                    return;
-                }
-                let point = if down {
-                    detail.detections.first()
-                } else {
-                    detail.detections.last()
-                };
-                if let Some(point) = point.cloned() {
-                    self.set_timepoint(point.t);
-                    self.centre_on(&point);
-                }
-            }
-        });
+            down,
+            Callback::new(move |point: DetectionPoint| {
+                self.set_timepoint(point.t);
+                self.centre_on(&point);
+            }),
+        );
     }
 
     fn centre_on(self, point: &DetectionPoint) {
