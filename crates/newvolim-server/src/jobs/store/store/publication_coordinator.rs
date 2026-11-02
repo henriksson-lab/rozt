@@ -1,31 +1,54 @@
 use super::{
-    HashSet, JobEvent, JobOutputConflictPolicy, JobOutputTarget, JobProgress, JobStateMachine,
-    JobSubmission, Ordering, Path, PathBuf, Value, cleanup_separate_output,
-    commit_projection_transition, fs, publish_separate_output, stable_output_dataset_name,
-    validate_output_paths,
+    cleanup_separate_output, commit_projection_transition, fs, publish_separate_output,
+    stable_output_dataset_name, validate_output_paths, HashSet, JobEvent, JobOutputConflictPolicy,
+    JobOutputTarget, JobProgress, JobStateMachine, JobSubmission, Ordering, Path, PathBuf, Value,
 };
 use crate::jobs::store::definition_model::JobDefinitionDescriptor;
+use crate::jobs::store::definition_registry::DefinitionRegistry;
 use crate::jobs::store::model::{
     DatasetPublication, DatasetPublicationPhase, JobOutputRoot, ResolvedJobInput,
     ResolvedSeparateOutput,
 };
 use crate::jobs::store::output_reservation::{
-    DurableOutputReservation, ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
-    OutputReservationGuard, canonical_reservation_record, create_durable_reservation,
-    durable_reservation_path, quarantine_output_reservation,
+    canonical_reservation_record, create_durable_reservation, durable_reservation_path,
+    quarantine_output_reservation, DurableOutputReservation, OutputReservationGuard,
+    ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
 use crate::jobs::store::persistence::{now_ms, read_json, remove_file_durable, write_json_atomic};
-use crate::jobs::store::{definition_descriptor, DEFINITION_REGISTRY};
 use newvolim_protocol::{JobLifecycleState, JobManifest, JobSummary};
 use std::collections::HashMap;
 use std::path::Component;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 use crate::jobs::store::publication::{JobPublication, PublicationPort};
+
+/// Definition metadata needed to resolve and publish job outputs. Publication orchestration
+/// receives this capability explicitly rather than reaching into store composition.
+#[derive(Clone, Copy)]
+pub(super) struct PublicationDefinitionAuthority {
+    registry: &'static DefinitionRegistry,
+}
+
+impl PublicationDefinitionAuthority {
+    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+        Self { registry }
+    }
+
+    fn output_descriptor(self, definition_id: &str) -> Result<JobDefinitionDescriptor, String> {
+        self.registry.descriptor(definition_id)
+    }
+
+    fn persisted_job_mutates_input(self, manifest: &JobManifest) -> bool {
+        self.registry
+            .persisted_descriptor(&manifest.definition_id, manifest.definition_version)
+            .is_ok_and(|definition| definition.mutates_input(&manifest.output))
+    }
+}
 
 pub(super) trait OutputPublicationPort:
     PublicationPort + Clone + Send + Sync + 'static
 {
+    fn publication_definitions(&self) -> PublicationDefinitionAuthority;
     fn configured_output_root(&self, id: &str) -> Option<&JobOutputRoot>;
     fn output_reservations(&self) -> Arc<Mutex<HashMap<PathBuf, String>>>;
     fn output_reservation_root(&self) -> &Path;
@@ -188,7 +211,10 @@ impl<'a, P: OutputPublicationPort> JobOutputPublication<'a, P> {
     ) -> Result<(), String> {
         let mut planned = Vec::new();
         for (job_id, request, input_root) in children {
-            let descriptor = definition_descriptor(&request.definition_id)?;
+            let descriptor = self
+                .0
+                .publication_definitions()
+                .output_descriptor(&request.definition_id)?;
             if let Some(output) =
                 self.resolve_separate_output(descriptor, &request.output, job_id, input_root)?
             {
@@ -388,9 +414,10 @@ impl<'a, P: OutputPublicationPort> JobOutputPublication<'a, P> {
         };
         let changed_in_place = resolved.separate_output.is_none()
             && self.0.with_publication_job(id, |manifest, _, _| {
-                Ok(DEFINITION_REGISTRY
-                    .persisted_descriptor(&manifest.definition_id, manifest.definition_version)
-                    .is_ok_and(|definition| definition.mutates_input(&manifest.output)))
+                Ok(self
+                    .0
+                    .publication_definitions()
+                    .persisted_job_mutates_input(manifest))
             })?;
         let review_required = result
             .get("reviewRequired")

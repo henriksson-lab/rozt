@@ -96,7 +96,9 @@ use recovery_port::RecoveryPort;
 
 mod publication_coordinator;
 use super::publication::{JobPublication, PublicationPort};
-use publication_coordinator::{JobOutputPublication, OutputPublicationPort};
+use publication_coordinator::{
+    JobOutputPublication, OutputPublicationPort, PublicationDefinitionAuthority,
+};
 
 mod execution;
 use execution::{ExecutionJob, ExecutionPort, JobExecution};
@@ -537,6 +539,10 @@ impl PublicationPort for JobStore {
 }
 
 impl OutputPublicationPort for JobStore {
+    fn publication_definitions(&self) -> PublicationDefinitionAuthority {
+        PublicationDefinitionAuthority::new(self.definition_registry)
+    }
+
     fn configured_output_root(&self, id: &str) -> Option<&JobOutputRoot> {
         self.output_roots.get(id)
     }

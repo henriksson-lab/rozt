@@ -268,6 +268,18 @@ done < <(rg -n '^[[:space:]]*pub\(super\)[[:space:]]+(scene|next_annotation_id|l
 # Protocol contracts have canonical module owners. Child modules import those siblings directly;
 # the crate root is compatibility export surface only and must not become an internal dependency
 # facade again.
+if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(struct|enum|union|trait|type|const|static|fn|impl|macro_rules!)[[:space:]!]' \
+    crates/newvolim-protocol/src/lib.rs >/dev/null; then
+    echo 'protocol crate root must remain a declaration-free explicit export surface' >&2
+    status=1
+fi
+
+if rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]].*::\*;' \
+    crates/newvolim-protocol/src/lib.rs >/dev/null; then
+    echo 'protocol crate root must use explicit reviewed exports, not wildcard child facades' >&2
+    status=1
+fi
+
 while IFS=: read -r source line content; do
     printf '%s:%s: protocol child imports a moved contract through crate root: %s\n' \
         "$source" "$line" "$content" >&2
@@ -1160,6 +1172,12 @@ fi
 if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b' \
     crates/newvolim-server/src/jobs/store/store/repository_owner.rs >/dev/null; then
     echo 'job repository projections must use injected definition authority, not store composition' >&2
+    status=1
+fi
+
+if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor)\b|use[[:space:]]+crate::jobs::store::\{' \
+    crates/newvolim-server/src/jobs/store/store/publication_coordinator.rs >/dev/null; then
+    echo 'output publication must use injected definition authority, not store composition' >&2
     status=1
 fi
 
