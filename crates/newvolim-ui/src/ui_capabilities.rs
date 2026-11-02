@@ -687,7 +687,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         700,
         "Upload and convert image",
         UiCapability::JobForm(JobFormCapability::Convert),
-        &["image.convert-omezarr"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Convert),
         false
     ),
     capability!(
@@ -695,7 +695,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         710,
         "Whole-image SAM",
         UiCapability::JobForm(JobFormCapability::Sam),
-        &["sam.whole-image"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Sam),
         false
     ),
     capability!(
@@ -703,7 +703,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         720,
         "Cellpose",
         UiCapability::JobForm(JobFormCapability::Cellpose),
-        &["cellpose.segment"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Cellpose),
         false
     ),
     capability!(
@@ -711,7 +711,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         730,
         "StarDist",
         UiCapability::JobForm(JobFormCapability::Stardist),
-        &["stardist.segment"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Stardist),
         false
     ),
     capability!(
@@ -719,7 +719,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         740,
         "Bead to epithelium distance",
         UiCapability::JobForm(JobFormCapability::Beads),
-        &["analysis.bead-layer-distance"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Beads),
         true
     ),
     capability!(
@@ -727,7 +727,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         750,
         "Measure label objects",
         UiCapability::JobForm(JobFormCapability::Measure),
-        &["labels.measure"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Measure),
         true
     ),
     capability!(
@@ -735,7 +735,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         760,
         "Register and merge rounds",
         UiCapability::JobForm(JobFormCapability::Register),
-        &["dataset.register-merge"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Register),
         true
     ),
     capability!(
@@ -743,7 +743,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         770,
         "Build cross-dataset analysis",
         UiCapability::JobForm(JobFormCapability::Collection),
-        &["analysis.build-collection"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Collection),
         false
     ),
     capability!(
@@ -751,7 +751,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         780,
         "Train SAM decoder",
         UiCapability::JobForm(JobFormCapability::Train),
-        &["model.train-sam-decoder", "model.train-sam2-decoder"],
+        crate::job_form_adapters::definition_ids(JobFormCapability::Train),
         false
     ),
     capability!(
@@ -788,22 +788,13 @@ pub fn compiled_capabilities(
 }
 
 pub fn job_form_for_definition(definition_id: &str) -> Option<JobFormCapability> {
-    compiled_capabilities(UiCapabilityClass::JobForm).find_map(|entry| {
-        entry
-            .job_definitions
-            .contains(&definition_id)
-            .then_some(match entry.capability {
-                UiCapability::JobForm(form) => form,
-                _ => unreachable!(),
-            })
-    })
+    crate::job_form_adapters::job_form_adapter_for_definition(definition_id)
+        .filter(|adapter| capability(UiCapability::JobForm(adapter.capability)).compiled())
+        .map(|adapter| adapter.capability)
 }
 
 pub fn job_form_for_key(key: &str) -> Option<JobFormCapability> {
-    capabilities(UiCapabilityClass::JobForm).find_map(|entry| match entry.capability {
-        UiCapability::JobForm(form) if form.key() == key => Some(form),
-        _ => None,
-    })
+    crate::job_form_adapters::job_form_adapter_for_key(key).map(|adapter| adapter.capability)
 }
 
 pub fn job_form_available<'a>(
@@ -811,11 +802,12 @@ pub fn job_form_available<'a>(
     installed_job_definitions: impl IntoIterator<Item = &'a str>,
 ) -> bool {
     let entry = capability(UiCapability::JobForm(form));
+    let adapter = crate::job_form_adapters::job_form_adapter(form);
     entry.compiled()
-        && (entry.job_definitions.is_empty()
+        && (adapter.definition_ids.is_empty()
             || installed_job_definitions
                 .into_iter()
-                .any(|id| entry.job_definitions.contains(&id)))
+                .any(|id| adapter.definition_ids.contains(&id)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

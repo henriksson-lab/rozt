@@ -8,6 +8,7 @@ use crate::app::core::job_support::{
 };
 use crate::app::features::jobs::form_state::{CollectionSourceDraft, JobFormDraftState};
 use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
+use crate::job_form_adapters::{job_form_adapter, JobFormFieldGroup};
 use crate::transport::jobs::job_artifact_url;
 use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{
@@ -306,7 +307,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
             if let Some(first) = dataset_ids.first() {
                 session.refresh_annotation_snapshots(first.clone());
             }
-            if draft.definition_id.0 == "dataset.register-merge" {
+            if job_kind_for_definition(&draft.definition_id.0) == Some(JobFormCapability::Register) {
                 registration_moving.set(dataset_ids.iter().skip(1).cloned().collect());
                 registration_discovery.refresh(origin, dataset_ids);
             }
@@ -314,10 +315,10 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
     }
     let selected_job_form = move || new_job_kind.get();
     Effect::new(move |_| {
-        if matches!(
-            selected_job_form(),
-            Some(JobFormCapability::Convert | JobFormCapability::Beads)
-        ) && output_root.get().is_empty()
+        if selected_job_form().is_some_and(|form| {
+            let adapter = job_form_adapter(form);
+            adapter.requires_output_root() || adapter.default_output_name.is_some()
+        }) && output_root.get().is_empty()
         {
             form.output
                 .ensure_root(&session.job_store.domain().output_roots().get());
@@ -453,14 +454,14 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                         job_form_available(form, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))
                     })>
                         <div class="job-new-detail">
-                    <Show when=move || matches!(selected_job_form(), Some(JobFormCapability::Sam | JobFormCapability::Cellpose | JobFormCapability::Stardist | JobFormCapability::Measure | JobFormCapability::Train | JobFormCapability::Register | JobFormCapability::Collection | JobFormCapability::Beads))>
+                    <Show when=move || selected_job_form().is_some_and(|form| job_form_adapter(form).has_field(JobFormFieldGroup::Input))>
                         <fieldset class="job-form-section">
                             <legend>"Input"</legend>
                             <p>"Choose the image this job reads. Registration uses this as the fixed reference round."</p>
-                            <label class="job-wide-field">{move || if matches!(selected_job_form(), Some(JobFormCapability::Beads | JobFormCapability::Measure)) { "Add image" } else { "Dataset" }}
+                            <label class="job-wide-field">{move || if selected_job_form().is_some_and(|form| job_form_adapter(form).accepts_multiple_datasets()) { "Add image" } else { "Dataset" }}
                                 <select on:change=move |ev| {
                                     let dataset = event_target_value(&ev);
-                                    form.input.select(dataset.clone(), matches!(new_job_kind.get_untracked(), Some(JobFormCapability::Beads | JobFormCapability::Measure)));
+                                    form.input.select(dataset.clone(), new_job_kind.get_untracked().is_some_and(|form| job_form_adapter(form).accepts_multiple_datasets()));
                                     if new_job_kind.get_untracked() == Some(JobFormCapability::Collection) {
                                         collection_sources.update(|sources| {
                                             if let Some(first) = sources.first_mut() { first.dataset = dataset.clone(); }
@@ -480,7 +481,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                     }/>
                                 </select>
                             </label>
-                            <Show when=move || matches!(selected_job_form(), Some(JobFormCapability::Beads | JobFormCapability::Measure))>
+                            <Show when=move || selected_job_form().is_some_and(|form| matches!(job_form_adapter(form).datasets, crate::job_form_adapters::DatasetCardinality::OneOrMoreIndependent))>
                                 <div class="job-input-list">
                                     <For each=move || selected_inputs.get() key=|dataset| dataset.clone() children=move |dataset| {
                                         let dataset_id = StoredValue::new(dataset.clone());
@@ -505,22 +506,22 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                         </fieldset>
                     </Show>
                     <Show when=move || !session.job_store.domain().output_roots().get().is_empty()
-                        && matches!(selected_job_form(), Some(JobFormCapability::Sam | JobFormCapability::Cellpose | JobFormCapability::Stardist | JobFormCapability::Register | JobFormCapability::Collection | JobFormCapability::Convert))>
+                        && selected_job_form().is_some_and(|form| job_form_adapter(form).has_field(JobFormFieldGroup::Output))>
                         <fieldset class="job-form-section">
                             <legend>"Output"</legend>
-                            <p>{move || match selected_job_form() { Some(JobFormCapability::Register) => "A merged image is always written as a new dataset.", Some(JobFormCapability::Collection) => "The analysis is published as a separate portable collection.", Some(JobFormCapability::Convert) => "The converted image is atomically published as a new OME-Zarr dataset.", _ => "Store the result with the input image, or create a separate dataset copy." }}</p>
+                            <p>{move || selected_job_form().and_then(|form| job_form_adapter(form).output_presentation).map(|output| output.description).unwrap_or_default()}</p>
                         <div class="job-output-target">
                             <label>"Output"
                                 <select prop:value=move || output_root.get() on:change=move |ev| output_root.set(event_target_value(&ev))>
-                                    <option value="" disabled=move || matches!(selected_job_form(), Some(JobFormCapability::Register | JobFormCapability::Collection | JobFormCapability::Convert))>{move || if matches!(selected_job_form(), Some(JobFormCapability::Register | JobFormCapability::Collection | JobFormCapability::Convert)) { "Select output location…" } else { "Input dataset" }}</option>
+                                    <option value="" disabled=move || selected_job_form().is_some_and(|form| job_form_adapter(form).requires_output_root())>{move || if selected_job_form().is_some_and(|form| job_form_adapter(form).requires_output_root()) { "Select output location…" } else { "Input dataset" }}</option>
                                     <For each=move || session.job_store.domain().output_roots().get() key=|root| root.id.clone() children=move |root| view! {
                                         <option value=root.id.clone()>{root.display_name}</option>
                                     }/>
                                 </select>
                             </label>
                             <Show when=move || !output_root.get().is_empty()>
-                                <label>{move || match selected_job_form() { Some(JobFormCapability::Collection) => "Collection directory", Some(JobFormCapability::Convert) => "Directory beneath output", _ => "Dataset name" }}
-                                    <input placeholder=move || match selected_job_form() { Some(JobFormCapability::Collection) => "analysis.rozt-analysis", Some(JobFormCapability::Convert) => "optional, e.g. incoming/nedal", _ => "result.ome.zarr" } prop:value=move || output_name.get()
+                                <label>{move || selected_job_form().and_then(|form| job_form_adapter(form).output_presentation).map(|output| output.name_label).unwrap_or("Dataset name")}
+                                    <input placeholder=move || selected_job_form().and_then(|form| job_form_adapter(form).output_presentation).map(|output| output.placeholder).unwrap_or("result.ome.zarr") prop:value=move || output_name.get()
                                         on:input=move |ev| output_name.set(event_target_value(&ev))/>
                                 </label>
                                 <label><input type="checkbox" prop:checked=move || output_replace.get()
@@ -529,7 +530,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                         </div>
                         </fieldset>
                     </Show>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "image.convert-omezarr")>
+                    <Show when=move || job_form_available(JobFormCapability::Convert, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Convert)><h2>"Upload and convert image"</h2>
                             <p class="job-form-intro">"Select one or more microscopy images. Each image is uploaded and queued as a separate OME-Zarr conversion job."</p>
                             <fieldset class="job-form-section">
@@ -604,7 +605,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             <Show when=move || !conversion_progress.get().is_empty()><div class="job-upload-progress">{move || conversion_progress.get()}</div></Show>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "analysis.build-collection")>
+                    <Show when=move || job_form_available(JobFormCapability::Collection, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Collection)><h2>"Build cross-dataset analysis"</h2>
                             <p class="job-form-intro">"Materialize compatible object tables from several images into one analysis collection. Compute PCA or UMAP from shared numeric features, or import existing coordinates."</p>
                             <fieldset class="job-form-section">
@@ -750,7 +751,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             }/>
                         </div>
                     </div>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "dataset.register-merge")>
+                    <Show when=move || job_form_available(JobFormCapability::Register, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Register)><h2>"Register and merge rounds"</h2>
                             <p class="job-form-intro">"Align each round to the preceding round from their shared stain, chain the transforms back to the reference, and combine all channels into one OME-Zarr. This is the workflow used for 2079_merged_registered."</p>
                             <fieldset class="job-form-section">
@@ -866,7 +867,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             </div>
                         </Show>
                     </div>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>
+                    <Show when=move || job_form_available(JobFormCapability::Train, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Train)><h2>"Train SAM decoder"</h2>
                             <p class="job-form-intro">"Create a new model revision from an immutable set of corrected labels. The parent supplies the encoder and starting decoder weights."</p>
                             <div class="job-submit-grid">
@@ -920,7 +921,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 }>"Train model"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "sam.whole-image")>
+                    <Show when=move || job_form_available(JobFormCapability::Sam, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Sam)><h2>"Whole-image SAM"</h2>
                             <p class="job-form-intro">"Segment a channel across a Z range with overlapping windows. Review keeps the result private until it is accepted."</p>
                             <div class="job-submit-grid">
@@ -953,7 +954,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 }>"Run whole-image SAM"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "cellpose.segment")>
+                    <Show when=move || job_form_available(JobFormCapability::Cellpose, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Cellpose)><h2>"Cellpose"</h2>
                             <p class="job-form-intro">"Run the server-configured Cellpose model and save its instance labels and object table."</p>
                             <div class="job-submit-grid">
@@ -972,7 +973,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 }>"Run Cellpose"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "stardist.segment")>
+                    <Show when=move || job_form_available(JobFormCapability::Stardist, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Stardist)><h2>"StarDist"</h2>
                             <p class="job-form-intro">"Run the server-configured StarDist model and save its instance labels and object table."</p>
                             <div class="job-submit-grid">
@@ -991,7 +992,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 }>"Run StarDist"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>
+                    <Show when=move || job_form_available(JobFormCapability::Beads, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Beads)>
                             <h2>"Bead to epithelium distance"</h2>
                             <p class="job-form-intro">"Fit the mucus top and epithelium, detect fluorescent beads, and measure vertical and closest 3D distances. Use an image with C-Blue beads in channel 0, AF488 epithelium in channel 1, and AF594 mucus in channel 2. The first timepoint is analyzed."</p>
@@ -1006,16 +1007,15 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             <button class="accent-button" disabled=move || { session.readonly() || session.job_store.domain().pending_submission().get().is_some() || selected_inputs.get().is_empty()
                                 || !bead_distance_cap.get().is_finite() || bead_distance_cap.get() <= 0.0 || bead_distance_cap.get() > 100000.0 }
                                 on:click=move |_| {
-                                    session.submit_job_batch(
-                                        "analysis.bead-layer-distance",
-                                        selected_inputs.get_untracked(),
-                                        serde_json::json!({"distanceCapUm":bead_distance_cap.get_untracked(), "stainedEpithelium":bead_stained.get_untracked()}),
-                                        launch.draft.get_untracked(),
-                                    );
+                                    let payload = serde_json::json!({"distanceCapUm":bead_distance_cap.get_untracked(), "stainedEpithelium":bead_stained.get_untracked()});
+                                    match job_form_adapter(JobFormCapability::Beads).prepare_submission(selected_inputs.get_untracked(), &payload) {
+                                        Ok(submission) => session.submit_job_batch(submission.definition_id, submission.datasets, submission.payload, launch.draft.get_untracked()),
+                                        Err(error) => session.fail(error),
+                                    }
                                 }>{move || format!("Analyze {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.domain().definitions().get().iter().any(|definition| definition.id == "labels.measure")>
+                    <Show when=move || job_form_available(JobFormCapability::Measure, session.job_store.domain().definitions().get().iter().map(|definition| definition.id.as_str()))>
                         <div class="job-submit-panel selected" class:hidden=move || selected_job_form() != Some(JobFormCapability::Measure)><h2>"Measure label objects"</h2>
                             <p class="job-form-intro">"Read an existing label image and create a spatial object table with per-object measurements from the chosen intensity channel."</p>
                             <div class="job-submit-grid">
@@ -1034,14 +1034,9 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 || measure_label.get().trim().is_empty() || measure_result.get().trim().is_empty()
                                 on:click=move |_| {
                                     let payload = form.measurement.payload();
-                                    match serde_json::to_value(payload) {
-                                        Ok(payload) => session.submit_job_batch(
-                                            "labels.measure",
-                                            selected_inputs.get_untracked(),
-                                            payload,
-                                            launch.draft.get_untracked(),
-                                        ),
-                                        Err(error) => session.fail(format!("Could not serialize measurement job: {error}")),
+                                    match job_form_adapter(JobFormCapability::Measure).prepare_submission(selected_inputs.get_untracked(), &payload) {
+                                        Ok(submission) => session.submit_job_batch(submission.definition_id, submission.datasets, submission.payload, launch.draft.get_untracked()),
+                                        Err(error) => session.fail(error),
                                     }
                                 }>{move || format!("Measure labels in {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
                         </div>

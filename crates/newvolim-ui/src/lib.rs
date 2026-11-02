@@ -17,6 +17,7 @@ pub mod channel_groups;
 pub mod cube;
 pub mod dataset_workspace;
 pub mod job_projection;
+pub mod job_form_adapters;
 pub mod label_presentation;
 #[cfg(target_arch = "wasm32")]
 mod label_map_compat {

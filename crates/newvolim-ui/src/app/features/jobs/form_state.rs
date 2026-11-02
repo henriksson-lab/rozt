@@ -1,5 +1,6 @@
 //! Typed ownership for the cross-form job draft state.
 
+use crate::job_form_adapters::{job_form_adapter, JobOutputPolicy};
 use crate::ui_capabilities::JobFormCapability;
 use leptos::prelude::*;
 use newvolim_protocol::{
@@ -534,26 +535,21 @@ impl JobFormDraftState {
         roots: &[JobOutputRootSummary],
         collection_id: &str,
     ) {
-        if matches!(
-            form,
-            JobFormCapability::Beads
-                | JobFormCapability::Register
-                | JobFormCapability::Collection
-                | JobFormCapability::Convert
-        ) {
+        let adapter = job_form_adapter(form);
+        if adapter.requires_output_root() || adapter.default_output_name.is_some() {
             self.output.ensure_root(roots);
         }
-        match form {
-            JobFormCapability::Beads => self.output.name.set("bead-analysis.ome.zarr".into()),
-            JobFormCapability::Register if self.output.name.get_untracked().is_empty() => {
-                self.output.name.set("merged_registered.ome.zarr".into())
-            }
-            JobFormCapability::Collection => self
-                .output
+        if form == JobFormCapability::Collection {
+            self.output
                 .name
-                .set(format!("{collection_id}.rozt-analysis")),
-            JobFormCapability::Convert => self.output.name.set(String::new()),
-            _ => {}
+                .set(format!("{collection_id}.rozt-analysis"));
+        } else if let Some(default) = adapter.default_output_name {
+            if matches!(adapter.output, JobOutputPolicy::RequiredSeparateDataset)
+                && !self.output.name.get_untracked().is_empty()
+            {
+                return;
+            }
+            self.output.name.set(default.to_owned());
         }
     }
 }
