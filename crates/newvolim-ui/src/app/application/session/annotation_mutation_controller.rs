@@ -19,7 +19,7 @@ use newvolim_protocol::{
     AnnotationLayerCreateRequest, AnnotationLayerKind, Axis3, LandmarkCoordinateSpace,
     LandmarkCoordinateSystem,
 };
-use newvolim_scene::qupath::{Annotation, Geometry};
+use newvolim_scene::authoring::{Annotation, Geometry};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]

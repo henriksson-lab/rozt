@@ -9,7 +9,7 @@ use crate::workspace_presentation::PaneId;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::SourceChunkValues;
-use newvolim_scene::qupath::Annotation;
+use newvolim_scene::authoring::Annotation;
 use wasm_bindgen::prelude::*;
 
 pub(in crate::app) use super::raw_plane_annotations::{

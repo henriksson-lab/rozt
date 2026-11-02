@@ -5,7 +5,7 @@ use crate::app::services::annotation_store::AnnotationCommand;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use newvolim_protocol::{LandmarkPosition, LayerChannelSummary, OrthogonalPlane as Plane};
-use newvolim_scene::qupath::{Annotation, Geometry};
+use newvolim_scene::authoring::{Annotation, Geometry};
 use std::collections::HashMap;
 impl Session {
     pub(in crate::app) fn annotation_visible_for(

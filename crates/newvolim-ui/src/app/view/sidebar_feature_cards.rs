@@ -29,8 +29,8 @@ use newvolim_protocol::{
     AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
     MovieOutputFormat, MovieTrack, ReviewOperation,
 };
-use newvolim_scene::qupath;
-use newvolim_scene::qupath::ObjectType;
+use newvolim_scene::authoring;
+use newvolim_scene::authoring::AnnotationRole;
 use wasm_bindgen::prelude::*;
 
 #[component]

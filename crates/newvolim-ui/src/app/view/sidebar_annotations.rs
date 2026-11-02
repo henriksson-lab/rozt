@@ -31,8 +31,8 @@ use newvolim_protocol::{
     AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
     MovieOutputFormat, MovieTrack, ReviewOperation,
 };
-use newvolim_scene::qupath;
-use newvolim_scene::qupath::ObjectType;
+use newvolim_scene::authoring;
+use newvolim_scene::authoring::AnnotationRole;
 use wasm_bindgen::prelude::*;
 
 #[component]
@@ -117,7 +117,7 @@ pub(super) fn AnnotationControls() -> impl IntoView {
                     on:input=move |ev| session.resources.annotations().select_class(event_target_value(&ev)) /></label>
             </div>
             <div class="row">
-                <label>"Type" <select aria-label="Object type for new annotations" on:change=move |ev| session.resources.annotations().select_object_type(ObjectType::parse(&event_target_value(&ev)))>
+                <label>"Type" <select aria-label="Object type for new annotations" on:change=move |ev| session.resources.annotations().select_object_type(AnnotationRole::parse(&event_target_value(&ev)))>
                     <option value="annotation">"annotation"</option><option value="detection">"detection"</option>
                     <option value="cell">"cell"</option><option value="tile">"tile"</option><option value="tmaCore">"TMA core"</option>
                 </select></label>
@@ -180,7 +180,7 @@ pub(super) fn AnnotationControls() -> impl IntoView {
                 </select></label>
             </div>
             <div class="annotation-list">
-                {move || active().map(|layer| qupath::in_tree_order(&layer.annotations).into_iter().take(200).map(|(item, depth)| {
+                {move || active().map(|layer| authoring::in_tree_order(&layer.annotations).into_iter().take(200).map(|(item, depth)| {
                     let id = item.id;
                     let children = layer.annotations.iter().filter(|candidate| candidate.parent == Some(id)).count();
                     let label = format!("#{} {}{}{}{}", id, item.display_name(),
@@ -219,7 +219,7 @@ pub(super) fn AnnotationControls() -> impl IntoView {
                     <label><input type="checkbox" prop:checked=move || selected().is_some_and(|item| item.locked)
                         on:change=move |ev| { let locked = event_target_checked(&ev); session.edit_selected_annotation(|item| item.locked = locked); } />" Locked"</label>
                     <label>"Object type" <select aria-label="Selected object type" prop:value=move || selected().map(|item| item.object_type.as_str()).unwrap_or("annotation")
-                        on:change=move |ev| { let kind = ObjectType::parse(&event_target_value(&ev)); session.edit_selected_annotation(|item| item.object_type = kind); }>
+                        on:change=move |ev| { let kind = AnnotationRole::parse(&event_target_value(&ev)); session.edit_selected_annotation(|item| item.object_type = kind); }>
                         <option value="annotation">"annotation"</option><option value="detection">"detection"</option>
                         <option value="cell">"cell"</option><option value="tile">"tile"</option><option value="tmaCore">"TMA core"</option>
                     </select></label>

@@ -5,7 +5,7 @@ use crate::app::services::annotation_store::{
     AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
 };
 use leptos::prelude::{Get, GetUntracked};
-use newvolim_scene::qupath::Annotation;
+use newvolim_scene::authoring::Annotation;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct AnnotationController {

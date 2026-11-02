@@ -14,7 +14,7 @@ use newvolim_protocol::{
     AnnotationLayerKind, LandmarkData, LandmarkPosition, LandmarkSurfacePickRequest,
     LandmarkSurfaceTarget,
 };
-use newvolim_scene::qupath::{Annotation, Geometry, Plane as AnnotationPlane};
+use newvolim_scene::authoring::{Annotation, Geometry, Plane as AnnotationPlane};
 
 impl Session {
     pub(in crate::app) fn refresh_annotations(self) {

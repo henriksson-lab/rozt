@@ -35,8 +35,8 @@ use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{
     AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke, SamPointPrompt,
 };
-use newvolim_scene::qupath;
-use newvolim_scene::qupath::{Annotation, Geometry, Plane as AnnotationPlane};
+use newvolim_scene::authoring;
+use newvolim_scene::authoring::{Annotation, Geometry, Plane as AnnotationPlane};
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 
@@ -606,7 +606,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             item.contains(at[0], at[1], input_viewport.isotropic_pixel_radius(8.0))
                         })
                         .or_else(|| {
-                            qupath::pick_annotation(
+                            authoring::pick_annotation(
                                 &visible,
                                 at[0],
                                 at[1],
@@ -1609,7 +1609,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                                 && (is_spatial
                                     || (owning_plane
                                         && item.at_orthogonal_plane(plane, cut, timepoint)));
-                            let color = item.effective_color().unwrap_or_else(|| if style.color_by_class && !item.label.is_empty() { qupath::class_color(&item.label) } else { style.class_color });
+                            let color = item.effective_color().unwrap_or_else(|| if style.color_by_class && !item.label.is_empty() { authoring::class_color(&item.label) } else { style.class_color });
                             let stroke = format!("rgb({},{},{})", color[0], color[1], color[2]);
                             let stroke_width = item.stroke_width.map(|world| (world * scale).max(0.5)).unwrap_or(2.0);
                             let fill_color = if style.filled && matches!(item.geometry, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) { stroke.clone() } else { "none".into() };

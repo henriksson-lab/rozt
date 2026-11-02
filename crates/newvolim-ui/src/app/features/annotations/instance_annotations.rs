@@ -8,7 +8,7 @@ use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{LandmarkPosition, LayerChannelSummary};
-use newvolim_scene::qupath::{Annotation, AnnotationContentKind, Geometry};
+use newvolim_scene::authoring::{Annotation, AnnotationContentKind, Geometry};
 use std::collections::HashMap;
 pub(in crate::app) type AnnotationDatasetSource =
     newvolim_api_contracts::endpoints::AnnotationDatasetSource;

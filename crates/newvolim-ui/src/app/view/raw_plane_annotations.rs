@@ -1,7 +1,7 @@
 use super::raw_plane_components::{AnnotationDrag, AnnotationHandle};
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use newvolim_protocol::OrthogonalPlane as Plane;
-use newvolim_scene::qupath::{Annotation, Geometry};
+use newvolim_scene::authoring::{Annotation, Geometry};
 
 pub(in crate::app) fn annotation_z_fade(item: &Annotation, z: i32, slab: f64) -> f64 {
     let end = item.plane.z as i64 + item.z_extent as i64;

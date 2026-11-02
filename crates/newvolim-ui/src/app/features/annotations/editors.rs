@@ -7,7 +7,7 @@ use crate::transport::annotations::AnnotationLayer;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use newvolim_protocol::AnnotationLayerKind;
-use newvolim_scene::qupath::Annotation;
+use newvolim_scene::authoring::Annotation;
 use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub(in crate::app) struct EditorTarget {

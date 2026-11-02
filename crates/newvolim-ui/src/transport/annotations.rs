@@ -6,7 +6,7 @@ use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{
     GateDefinition, ObjectOverlayRequest, ObjectsQuery, OrthogonalPlane, SelectedLabel3dRequest,
 };
-use newvolim_scene::qupath::Annotation;
+use newvolim_scene::authoring::Annotation;
 
 pub(crate) fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
     dataset_label_route_path::<endpoints::LabelsPaint>(origin, dataset, label)

@@ -1,7 +1,7 @@
 //! Pure annotation geometry construction and SVG projection.
 
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
-use newvolim_scene::qupath::Geometry;
+use newvolim_scene::authoring::Geometry;
 
 pub(in crate::app) fn annotation_geometry(
     tool: AnnotationTool,

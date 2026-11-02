@@ -9,7 +9,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{AnnotationLayerKind, OrthogonalPlane as Plane};
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
-use newvolim_scene::qupath::Annotation;
+use newvolim_scene::authoring::Annotation;
 impl Session {
     pub(in crate::app) fn trace_invalidate(self) {
         self.resources

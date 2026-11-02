@@ -8,14 +8,14 @@ use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::RoiTableSummary;
-use newvolim_scene::qupath::{Annotation, ObjectType};
+use newvolim_scene::authoring::{Annotation, AnnotationRole};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub(in crate::app) struct AnnotationViewStyle {
     pub(in crate::app) class: String,
     pub(in crate::app) class_color: [u8; 3],
-    pub(in crate::app) object_type: ObjectType,
+    pub(in crate::app) object_type: AnnotationRole,
     pub(in crate::app) stroke_width: Option<f64>,
     pub(in crate::app) dense_region: bool,
     pub(in crate::app) filter: Option<String>,
@@ -34,7 +34,7 @@ impl Default for AnnotationViewStyle {
         Self {
             class: String::new(),
             class_color: [51, 230, 255],
-            object_type: ObjectType::Annotation,
+            object_type: AnnotationRole::Annotation,
             stroke_width: None,
             dense_region: false,
             filter: None,
@@ -65,7 +65,7 @@ pub(in crate::app) enum AnnotationCommand {
     TemporaryPanChanged(bool),
     ClassSelected(String),
     ClassColorChanged([u8; 3]),
-    ObjectTypeSelected(ObjectType),
+    ObjectTypeSelected(AnnotationRole),
     StrokeWidthChanged(Option<f64>),
     DenseRegionChanged(bool),
     FilterChanged(Option<String>),
@@ -182,8 +182,8 @@ pub(in crate::app) struct AnnotationDomainStore {
     write_class: WriteSignal<String>,
     pub class_color: ReadSignal<[u8; 3]>,
     write_class_color: WriteSignal<[u8; 3]>,
-    pub object_type: ReadSignal<ObjectType>,
-    write_object_type: WriteSignal<ObjectType>,
+    pub object_type: ReadSignal<AnnotationRole>,
+    write_object_type: WriteSignal<AnnotationRole>,
     pub stroke_width: ReadSignal<Option<f64>>,
     write_stroke_width: WriteSignal<Option<f64>>,
     pub dense_region: ReadSignal<bool>,
@@ -256,7 +256,7 @@ impl AnnotationDomainStore {
         let (temporary_pan, write_temporary_pan) = signal(false);
         let (class, write_class) = signal(String::new());
         let (class_color, write_class_color) = signal([51, 230, 255]);
-        let (object_type, write_object_type) = signal(ObjectType::Annotation);
+        let (object_type, write_object_type) = signal(AnnotationRole::Annotation);
         let (stroke_width, write_stroke_width) = signal(None);
         let (dense_region, write_dense_region) = signal(false);
         let (filter, write_filter) = signal(None);
@@ -646,7 +646,7 @@ impl AnnotationDomainStore {
     pub fn change_class_color(self, value: [u8; 3]) {
         self.dispatch(AnnotationCommand::ClassColorChanged(value));
     }
-    pub fn select_object_type(self, value: ObjectType) {
+    pub fn select_object_type(self, value: AnnotationRole) {
         self.dispatch(AnnotationCommand::ObjectTypeSelected(value));
     }
     pub fn change_stroke_width(self, value: Option<f64>) {

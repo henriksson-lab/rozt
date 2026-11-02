@@ -9,7 +9,7 @@ use leptos::prelude::*;
 use newvolim_protocol::AnnotationLayerKind;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
-use newvolim_scene::qupath::Annotation;
+use newvolim_scene::authoring::Annotation;
 #[component]
 pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
     let s = expect_context::<Session>();
