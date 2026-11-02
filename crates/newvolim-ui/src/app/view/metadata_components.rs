@@ -1,5 +1,5 @@
 //! Metadata editor views.
-use crate::api::{
+use newvolim_protocol::{
     BulkImageMetadataPatchRequest, ImageMetadataDocument, ImageMetadataPatchOperation,
     ImageMetadataPatchStatus, ImageMetadataProperty, ReplaceImageMetadataRequest,
 };

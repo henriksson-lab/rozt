@@ -1,5 +1,6 @@
 //! Channel controls view.
-use crate::api::{color_hex, parse_color_hex, ChannelStateInput, ChannelSummary};
+use crate::overlay_colors::{color_hex, parse_color_hex};
+use newvolim_protocol::{ChannelStateInput, ChannelSummary};
 use crate::app::application::session::Session;
 use crate::app::services::dataset_workspace::VolumeChannelMode;
 use leptos::prelude::*;

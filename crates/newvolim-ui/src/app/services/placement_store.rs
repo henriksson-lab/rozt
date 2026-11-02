@@ -1,5 +1,5 @@
 //! Multi-image placement and instance-overlay service ownership.
-use crate::api::{ImageInstanceOverlays, RigidPlacement};
+use newvolim_protocol::{ImageInstanceOverlays, RigidPlacement};
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

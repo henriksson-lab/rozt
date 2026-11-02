@@ -1,6 +1,6 @@
 //! Interactive segmentation/model workspace service.
 
-use crate::api::{
+use newvolim_protocol::{
     AnnotationClassSchema, AnnotationSnapshotSummary, SamAcceptMode, SamMaskSessionState,
     SamMaskStroke, SamMaskTilePlanes, SamPreviewResponse, SamPromptSet, SamPropagationDirection,
     SamPropagationStatus, SamRleMask, SamWorkArea, SegmentationModelRevision,
@@ -17,7 +17,7 @@ fn default_sam_label_schema() -> AnnotationClassSchema {
         schema_id: "rozt-annotation-types".into(),
         revision_id: "initial".into(),
         name: "Annotation types".into(),
-        classes: vec![crate::api::AnnotationClassDefinition {
+        classes: vec![newvolim_protocol::AnnotationClassDefinition {
             class_id: 1,
             name: "Object".into(),
             color_rgba: [55, 196, 255, 255],
@@ -94,7 +94,7 @@ pub(in crate::app) enum SegmentationCommand {
     PromptUndo,
     PromptRedo,
     PromptHistoryCleared,
-    PromptMaskSessionChanged(Option<crate::api::SamMaskSessionRef>),
+    PromptMaskSessionChanged(Option<newvolim_protocol::SamMaskSessionRef>),
     CorrectionsLoaded(Vec<SamMaskStroke>),
     CorrectionRedoLoaded(Vec<SamMaskStroke>),
     CorrectionAdded(SamMaskStroke),

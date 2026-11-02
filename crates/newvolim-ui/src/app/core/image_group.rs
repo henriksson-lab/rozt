@@ -1,6 +1,6 @@
 //! Same-field image groups are presented as ordinary channels with independent source bindings.
 //! This is a shared core view model.
-use crate::api::{GroupImage, ImageInstanceAddRequest, LayerChannelSummary};
+use newvolim_protocol::{GroupImage, ImageInstanceAddRequest, LayerChannelSummary};
 use crate::app::application::session::Session;
 use crate::app::services::http_client::get_route;
 use crate::app::view::channel_components::ChannelRow;

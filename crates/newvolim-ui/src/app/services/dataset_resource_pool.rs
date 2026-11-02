@@ -1,5 +1,5 @@
 //! Authority-keyed shared decoded resource service.
-use crate::api::DatasetImageDescriptor;
+use newvolim_protocol::DatasetImageDescriptor;
 use crate::dataset_workspace::DatasetAuthority;
 use crate::plane_loading::LABEL_TILE_CACHE_BYTES;
 use crate::plane_loading::{

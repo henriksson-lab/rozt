@@ -1,7 +1,8 @@
 //! Canvas overlay views.
 use super::workspace_components::measurement_color;
-use crate::api::{
-    hashed_color, SamMaskMode, SamMaskShape, SamMaskStroke, SamMaskTilePlanes, SamPromptSet,
+use crate::overlay_colors::hashed_color;
+use newvolim_protocol::{
+    SamMaskMode, SamMaskShape, SamMaskStroke, SamMaskTilePlanes, SamPromptSet,
     SamRleMask, SAM_MASK_TILE_SIDE,
 };
 use crate::app::core::sam_mask_raster::rasterize_label_brush;

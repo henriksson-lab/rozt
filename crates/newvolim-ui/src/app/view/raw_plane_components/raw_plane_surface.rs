@@ -1,7 +1,7 @@
 //! Canvas adapter for the shared progressive raw-plane controller.
 
 use super::{present_raw_plane_tiles, texture_resident};
-use crate::api::OrthogonalPlane as Plane;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::app::application::session::raw_plane_controller::{
     RawPlaneCommand, RawPlaneController, RawPlanePresentationPort,
 };

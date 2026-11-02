@@ -2,9 +2,11 @@
 use super::channel_components::ChannelRow;
 use super::metadata_components::ImageMetadataEditor;
 use super::surface_controls::SurfaceControls;
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::{
-    annotation_layer_url, color_hex, movie_keyframe_thumbnail_url, parse_color_hex,
+use crate::api::annotation_layer_url;
+use crate::api::movie_keyframe_thumbnail_url;
+use crate::overlay_colors::{color_hex, parse_color_hex};
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
     AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
     MovieOutputFormat, MovieTrack, ReviewOperation,
 };

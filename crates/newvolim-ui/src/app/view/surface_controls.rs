@@ -1,5 +1,5 @@
 //! Physical mapped surface controls view.
-use crate::api::{color_hex, parse_color_hex};
+use crate::overlay_colors::{color_hex, parse_color_hex};
 use crate::app::application::session::{
     surface_controller::{SurfaceCommand, SurfaceController},
     Session,

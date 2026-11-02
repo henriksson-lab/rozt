@@ -1,8 +1,8 @@
 //! Measurement, gating and object-review domain service.
 
-use crate::api::{
+use newvolim_protocol::{
     FrameGate, GateClause, GateDefinition, GatePlotKind, GatePlotResponse,
-    LabelPaintConflictPolicy, LineProfileResponse, ObjectOverlayRequest, PerPlane, PolygonGate,
+    LabelPaintConflictPolicy, LineProfile as LineProfileResponse, ObjectOverlayRequest, PerPlane, PolygonGate,
     RangeGate, SavedGateClause, SavedGateDefinition, SelectedLabel3dRequest, TrackGate, TrackStat,
 };
 use crate::app::features::labels::proofread::{ProofTool, ProofreadState, SeedSide};
@@ -83,10 +83,10 @@ pub(in crate::app) fn decode_gate(gate: SavedGateDefinition) -> GateDefinition {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct LineProfileView {
-    pub(in crate::app) plane: crate::api::OrthogonalPlane,
+    pub(in crate::app) plane: newvolim_protocol::OrthogonalPlane,
     pub(in crate::app) line: [[f64; 2]; 2],
     pub(in crate::app) level: u32,
-    pub(in crate::app) response: Option<crate::api::LineProfileResponse>,
+    pub(in crate::app) response: Option<newvolim_protocol::LineProfile>,
     pub(in crate::app) loading: bool,
     pub(in crate::app) error: Option<String>,
 }

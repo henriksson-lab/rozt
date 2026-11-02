@@ -19,7 +19,7 @@ use crate::ui_capabilities::JobFormCapability;
 pub(in crate::app) struct PyramidJobView {
     pub(in crate::app) id: String,
     pub(in crate::app) dataset: String,
-    pub(in crate::app) state: crate::api::JobLifecycleState,
+    pub(in crate::app) state: newvolim_protocol::JobLifecycleState,
     pub(in crate::app) percent: Option<f64>,
     pub(in crate::app) message: String,
 }

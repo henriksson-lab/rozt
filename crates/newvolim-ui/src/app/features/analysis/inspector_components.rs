@@ -1,9 +1,11 @@
-use crate::api::{
-    collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
+use crate::api::collection_object_crop_url;
+use crate::api::render;
+use newvolim_protocol::{
+    ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
     CollectionColumnScope, CollectionColumnType, EmbeddingPoint, EmbeddingSample,
     LayerChannelSummary,
 };
-use crate::api::{render, OrthogonalPlane as Plane};
+use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::app::application::session::analysis_inspector_controller::{
     AnalysisInspectorCommand, AnalysisInspectorController,
 };

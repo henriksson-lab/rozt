@@ -1,5 +1,5 @@
 //! Orthogonal pane views and input plumbing.
-use crate::api::{
+use newvolim_protocol::{
     AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke, SamPointPrompt,
 };
 use crate::app::application::session::Session;

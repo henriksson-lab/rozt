@@ -1,5 +1,5 @@
 //! Cross-dataset analysis workspace service owner.
-use crate::api::{
+use newvolim_protocol::{
     CollectionHistogram, CollectionManifest, CollectionRangePredicate, CollectionSummary,
     DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LocatedObject, ObjectRef,
 };

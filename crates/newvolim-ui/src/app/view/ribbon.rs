@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use crate::api::{
+use newvolim_protocol::{
     AnnotationLayerKind, OrthogonalPlane, SamAcceptMode, SamPropagationDirection,
     SamPropagationState,
 };

@@ -1,5 +1,5 @@
 //! Measurement view state.
-use crate::api::MeasurementSummary;
+use newvolim_protocol::MeasurementSummary;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeasurementUiState {

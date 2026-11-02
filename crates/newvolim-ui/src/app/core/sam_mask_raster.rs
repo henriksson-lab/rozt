@@ -1,6 +1,6 @@
 //! Pure SAM prompt rasterization shared by application requests and canvas presentation.
 
-use crate::api::{
+use newvolim_protocol::{
     SamMaskMode, SamMaskShape, SamMaskStroke, SamMaskTilePlanes, SamPromptSet, SAM_MASK_TILE_SIDE,
 };
 use std::collections::{HashMap, HashSet};

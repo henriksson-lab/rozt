@@ -1,8 +1,8 @@
 //! Native annotations remain attached to their source; display copies are view-local.
 //! Annotation capability operations and views.
 use super::placement::effective_placement;
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::{LandmarkPosition, LayerChannelSummary};
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{LandmarkPosition, LayerChannelSummary};
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::services::annotation_store::AnnotationCommand;

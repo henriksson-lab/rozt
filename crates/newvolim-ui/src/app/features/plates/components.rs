@@ -1,5 +1,6 @@
 //! Plate feature views.
-use crate::api::{dataset_thumbnail_url, GatePlotResponse, PlateDetail, PlateWell};
+use crate::api::dataset_thumbnail_url;
+use newvolim_protocol::{GatePlotResponse, PlateDetail, PlateWell};
 use crate::app::application::session::plate_statistics_controller::{
     PlateStatisticsCommand, PlateStatisticsController,
 };

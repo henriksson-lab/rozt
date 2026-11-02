@@ -1,7 +1,8 @@
 //! Analysis workspace views.
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::{
-    collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
+use newvolim_protocol::OrthogonalPlane as Plane;
+use crate::api::collection_object_crop_url;
+use newvolim_protocol::{
+    ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
     CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
     EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
 };

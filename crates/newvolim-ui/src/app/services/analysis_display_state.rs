@@ -1,6 +1,6 @@
 //! Pure analysis-image display reconciliation, independent of Leptos presentation.
 
-use crate::api::{ChannelSummary, LayerChannelSummary};
+use newvolim_protocol::{ChannelSummary, LayerChannelSummary};
 use std::collections::HashMap;
 
 fn channel_key(channel: &ChannelSummary) -> Option<String> {

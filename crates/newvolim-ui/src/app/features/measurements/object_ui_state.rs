@@ -1,5 +1,5 @@
 //! Measured-object view state.
-use crate::api::{Axis3, ObjectPoint, ObjectSummary, OrthogonalPlane, PerPlane, ReviewSummary};
+use newvolim_protocol::{Axis3, ObjectPoint, ObjectSummary, OrthogonalPlane, PerPlane, ReviewSummary};
 use crate::app::features::labels::proofread::ProofContext;
 use crate::app::services::feature_store::LayerId;
 use crate::measurement_gate::ObjectDisplayMode;

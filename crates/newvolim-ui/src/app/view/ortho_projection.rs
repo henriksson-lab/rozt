@@ -1,6 +1,6 @@
 //! Immutable projection snapshots for one orthogonal pane.
 
-use crate::api::plane_tile_level;
+use crate::plane_mapping::plane_tile_level;
 use crate::app::services::plane_viewport::PlaneViewport;
 use newvolim_protocol::OrthogonalPlane as Plane;
 

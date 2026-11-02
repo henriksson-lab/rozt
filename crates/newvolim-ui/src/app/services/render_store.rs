@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use crate::api::{PerPlane, SceneSettings};
+use newvolim_protocol::{PerPlane, SceneSettings};
 use crate::lifecycle::{CancellationToken, RequestToken, ResourceLifecycle};
 use crate::plane_loading::{
     PlaneLoadCommand, PlaneLoadCoordinator, PlaneLoadEffect, PlaneSubscriberId,

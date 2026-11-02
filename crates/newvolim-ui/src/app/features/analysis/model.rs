@@ -1,6 +1,6 @@
 //! Analysis workspace view models and embedding projection math.
 
-use crate::api::{DatasetImageDescriptor, LabelSummary, LayerChannelSummary, OrthogonalPlane};
+use newvolim_protocol::{DatasetImageDescriptor, LabelSummary, LayerChannelSummary, OrthogonalPlane};
 use crate::workspace_presentation::PaneId;
 use leptos::prelude::*;
 use std::collections::HashMap;

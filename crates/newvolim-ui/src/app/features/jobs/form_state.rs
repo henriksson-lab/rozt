@@ -1,6 +1,6 @@
 //! Typed ownership for the cross-form job draft state.
 
-use crate::api::{
+use newvolim_protocol::{
     BuildCollectionJobPayload, CellposeJobPayload, CollectionEmbeddingComputation, CollectionId,
     CollectionJobEmbedding, CollectionJobSource, EmbeddingId, JobOutputConflictPolicy,
     JobOutputRootSummary, JobOutputTarget, LocatorCoordinateSpace, MeasureLabelsJobPayload,
@@ -285,7 +285,7 @@ impl CollectionJobDraft {
         let sources = drafts
             .into_iter()
             .map(|source| CollectionJobSource {
-                dataset_id: crate::api::DatasetId(source.dataset),
+                dataset_id: newvolim_protocol::DatasetId(source.dataset),
                 table_id: newvolim_protocol::ObjectTableId(source.table),
                 identity_domain: newvolim_protocol::IdentityDomain(source.identity_domain),
                 identity_column: "label_id".into(),

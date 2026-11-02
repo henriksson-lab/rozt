@@ -1,6 +1,6 @@
 //! One immutable geometry service for an orthogonal image pane.
 
-use crate::api::scale_bar_spec;
+use crate::plane_mapping::scale_bar_spec;
 use leptos::prelude::window;
 use newvolim_protocol::OrthogonalPlane as Plane;
 

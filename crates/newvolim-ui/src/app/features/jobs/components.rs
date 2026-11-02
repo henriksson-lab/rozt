@@ -1,6 +1,7 @@
 //! Background-job views.
-use crate::api::{
-    job_artifact_url, JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSummary,
+use crate::api::job_artifact_url;
+use newvolim_protocol::{
+    JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSummary,
     ModelTrainingScope, OrthogonalPlane, SamWorkArea,
 };
 use crate::app::application::jobs::launch_coordinator::JobLaunchCoordinator;

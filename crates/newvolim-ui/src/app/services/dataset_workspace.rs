@@ -1,7 +1,7 @@
 //! Reactive service owner for the active dataset tab.
 
-use crate::api::LayerChannelSummary;
-use crate::api::PerPlane;
+use newvolim_protocol::LayerChannelSummary;
+use newvolim_protocol::PerPlane;
 use crate::dataset_workspace::{
     DatasetCommand, DatasetCommandBus, DatasetWorkspaceIdentity, WorkspaceCommand,
 };
@@ -215,7 +215,7 @@ impl DatasetWorkspace {
         self,
         layer_id: u64,
         channel: usize,
-        state: crate::api::ChannelStateInput,
+        state: newvolim_protocol::ChannelStateInput,
     ) -> bool {
         let mut layers = self.layers.get_untracked();
         let Some(slot) = layers

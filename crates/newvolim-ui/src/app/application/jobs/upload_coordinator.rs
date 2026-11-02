@@ -1,6 +1,6 @@
 //! Chunked upload and conversion submission, independent of presentation state.
 
-use crate::api::{
+use newvolim_protocol::{
     JobDefinitionSummary, JobInputSelection, JobOutputTarget, RequestedJobResources,
     RequestedOutputPlacement, UploadCreateRequest, UploadFileSpec, UploadSessionSummary,
 };

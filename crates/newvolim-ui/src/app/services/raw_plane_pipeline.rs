@@ -1,8 +1,10 @@
 //! Shared raw-plane planning, cache, and transport pipeline.
-use crate::api::source_chunks_from_le_bytes;
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::{
-    plane_tile_level, raw_plane_channel_enabled, LabelSummary, LayerChannelSummary,
+use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use crate::api::render::raw_plane_channel_enabled;
+use crate::plane_mapping::plane_tile_level;
+use newvolim_protocol::{
+    LabelSummary, LayerChannelSummary,
     SourceChunkValues, SourcePlaneChunksRequest, TileDisplayRecipe,
 };
 use crate::app::core::plane_support::label_supports_plane;

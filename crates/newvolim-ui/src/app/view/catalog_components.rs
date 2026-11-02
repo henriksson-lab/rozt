@@ -1,6 +1,6 @@
 //! Catalog and login views.
 use super::metadata_components::{metadata_property_text, BulkMetadataEditor, ImageMetadataEditor};
-use crate::api::{CatalogSourceKind, CreateJobLaunchDraftRequest, JobLaunchSource};
+use newvolim_protocol::{CatalogSourceKind, CreateJobLaunchDraftRequest, JobLaunchSource};
 use crate::app::application::session::catalog_controller::{
     CatalogRequestCommand, CatalogRequestController,
 };

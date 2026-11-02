@@ -1,8 +1,10 @@
 //! Workspace composition views.
 
 use super::ortho_components::OrthoPaneLeaf;
-use crate::api::{
-    color_hex, normalize_profile_channels, LineProfileResponse, ProfileSample, ReviewOperation,
+use crate::overlay_colors::color_hex;
+use crate::plane_mapping::normalize_profile_channels;
+use newvolim_protocol::{
+    LineProfile as LineProfileResponse, ProfileSample, ReviewOperation,
 };
 use crate::app::application::session::Session;
 #[cfg(feature = "ui-pane-gating")]

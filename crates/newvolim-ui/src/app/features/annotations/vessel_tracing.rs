@@ -1,7 +1,7 @@
 //! Source-space tracing annotation workspace; previews never enter annotation layers.
 use super::instance_annotations;
-use crate::api::AnnotationLayerKind;
-use crate::api::OrthogonalPlane as Plane;
+use newvolim_protocol::AnnotationLayerKind;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::services::feature_store::FeatureDomainCommand;

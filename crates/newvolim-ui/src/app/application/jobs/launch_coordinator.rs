@@ -1,6 +1,6 @@
 //! Loading lifecycle for a catalog-created job launch draft.
 
-use crate::api::JobLaunchDraft;
+use newvolim_protocol::JobLaunchDraft;
 use crate::app::services::http_client::get_route;
 use leptos::prelude::*;
 use leptos::task::spawn_local;

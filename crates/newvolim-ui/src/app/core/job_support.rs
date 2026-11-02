@@ -1,6 +1,6 @@
 //! Headless job identity, lifecycle formatting, and diagnostics projection helpers.
 
-use crate::api::{DatasetId, DatasetInputRef, InputRole, JobInputSelection, JobLifecycleState};
+use newvolim_protocol::{DatasetId, DatasetInputRef, InputRole, JobInputSelection, JobLifecycleState};
 use leptos::prelude::document;
 use wasm_bindgen::JsValue;
 

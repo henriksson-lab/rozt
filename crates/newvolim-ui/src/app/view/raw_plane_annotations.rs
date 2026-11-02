@@ -1,5 +1,5 @@
 use super::raw_plane_components::{AnnotationDrag, AnnotationHandle};
-use crate::api::OrthogonalPlane as Plane;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use newvolim_scene::qupath::{Annotation, Geometry};
 

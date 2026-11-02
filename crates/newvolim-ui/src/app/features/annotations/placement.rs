@@ -1,5 +1,5 @@
 //! Rigid annotation/landmark scene placement.
-use crate::api::{
+use newvolim_protocol::{
     ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
 };
 use crate::app::application::session::Session;

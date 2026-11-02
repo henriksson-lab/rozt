@@ -1,6 +1,6 @@
 //! GUI-independent ordering state machine for mutations of one dataset scene.
 
-use crate::api::{
+use newvolim_protocol::{
     ChannelEdit, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
     ImageInstancePlacementEdit, RigidPlacement,
 };

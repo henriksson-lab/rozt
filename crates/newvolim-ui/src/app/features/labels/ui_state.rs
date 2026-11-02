@@ -1,5 +1,5 @@
 //! Label feature view state.
-use crate::api::{LabelInspection, LabelSummary, ReviewSummary, SegmentMapStatus};
+use newvolim_protocol::{LabelInspection, LabelSummary, ReviewSummary, SegmentMapStatus};
 use crate::app::services::feature_store::LayerId;
 use crate::label_presentation::{Label3dMode, MergePick};
 

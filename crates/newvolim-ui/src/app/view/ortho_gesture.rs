@@ -21,7 +21,7 @@ pub(in crate::app) struct OrthoGestureController {
     panning: StoredValue<bool>,
     pending_click: StoredValue<Option<ClickPanGesture>>,
     annotation_drag: StoredValue<Option<AnnotationDrag>>,
-    sam_pick_mode: StoredValue<Option<crate::api::SamMaskMode>>,
+    sam_pick_mode: StoredValue<Option<newvolim_protocol::SamMaskMode>>,
     pub(in crate::app) sam_brush_cursor: RwSignal<Option<[f64; 2]>>,
     pub(in crate::app) proof_paint_cursor: RwSignal<Option<[f64; 2]>>,
 }
@@ -88,11 +88,11 @@ impl OrthoGestureController {
         self.annotation_drag.get_value()
     }
 
-    pub(in crate::app) fn set_sam_pick_mode(self, mode: Option<crate::api::SamMaskMode>) {
+    pub(in crate::app) fn set_sam_pick_mode(self, mode: Option<newvolim_protocol::SamMaskMode>) {
         self.sam_pick_mode.set_value(mode);
     }
 
-    pub(in crate::app) fn sam_pick_mode(self) -> Option<crate::api::SamMaskMode> {
+    pub(in crate::app) fn sam_pick_mode(self) -> Option<newvolim_protocol::SamMaskMode> {
         self.sam_pick_mode.get_value()
     }
 

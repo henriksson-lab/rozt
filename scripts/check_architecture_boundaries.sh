@@ -548,6 +548,15 @@ if rg -n '^use[[:space:]]+crate::api;|use[[:space:]]+crate::api::\{[^}]*self[[:s
     status=1
 fi
 
+# Outside the still-migrating Session and tracking slices, protocol DTOs name their protocol owner
+# directly. Lowercase route helpers may remain compatibility calls until api.rs is retired.
+if rg -n 'use[[:space:]]+crate::api::\{|crate::api::[A-Z][A-Za-z0-9_]*' \
+    crates/newvolim-ui/src -g '*.rs' -g '!api.rs' \
+    -g '!**/app/application/session/**' -g '!**/*tracking*.rs' >/dev/null; then
+    echo 'non-Session UI implementation imports DTOs through the public api facade' >&2
+    status=1
+fi
+
 if rg -n 'pub\(in crate::app\)[[:space:]]+use[[:space:]]+crate::tracking_state[[:space:]]+as[[:space:]]+state' \
     crates/newvolim-ui/src/app -g '*.rs' >/dev/null; then
     echo 'tracking state must be imported from its canonical crate owner' >&2

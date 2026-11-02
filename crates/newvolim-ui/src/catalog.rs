@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::api::{
+use newvolim_protocol::{
     CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, DatasetList, DatasetListEntry,
     ImageMetadataKeySummary, ImageMetadataProperty, PlateListEntry,
 };

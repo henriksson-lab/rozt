@@ -1,6 +1,7 @@
 //! Measurement gating and volume views.
-use crate::api::{
-    depth_scale_from_slider, slider_from_depth_scale, GateClause, GatePlotKind, GatePlotResponse,
+use crate::plane_mapping::{depth_scale_from_slider, slider_from_depth_scale};
+use newvolim_protocol::{
+    GateClause, GatePlotKind, GatePlotResponse,
     GateReviewOperation, ObjectPoint, TimeSelectionPolicy, TrackStat, TrackingSummary,
 };
 use crate::app::application::session::Session;

@@ -1,6 +1,6 @@
 //! Bookmark, shared-view and movie presentation service ownership.
 
-use crate::api::{
+use newvolim_protocol::{
     Bookmark, BookmarkSummary, MovieProject, MovieProjectSummary, SceneSnapshot, SharedView,
     SharedViewSummary,
 };

@@ -1,6 +1,6 @@
 //! Plate workspace state and request identity service.
 
-use crate::api::PlateDetail;
+use newvolim_protocol::PlateDetail;
 use crate::plate_domain::PlateDisplayMode;
 use crate::request_store::PlateStore as PlateRequestStore;
 use leptos::prelude::*;

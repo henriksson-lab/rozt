@@ -1,5 +1,5 @@
 //! Presentation groups retain each channel's original (layer ID, source index) binding.
-use crate::api::LayerChannelSummary;
+use newvolim_protocol::LayerChannelSummary;
 use std::collections::HashSet;
 
 pub fn display_groups(
@@ -47,7 +47,7 @@ mod tests {
             visible: true,
             transform: newvolim_protocol::LayerTransformValue::IDENTITY,
             source_transform: newvolim_protocol::LayerTransformValue::IDENTITY,
-            channels: vec![crate::api::ChannelSummary {
+            channels: vec![newvolim_protocol::ChannelSummary {
                 source_index: 0,
                 label: Some(name.into()),
                 enabled: true,

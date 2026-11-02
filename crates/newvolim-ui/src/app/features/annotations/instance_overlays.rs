@@ -1,8 +1,8 @@
 //! Basic source-owned label/object inspection for a placed image; no resampled store.
 //! Annotation capability overlay.
 use super::placement::effective_placement;
-use crate::api::LayerChannelSummary;
-use crate::api::OrthogonalPlane as Plane;
+use newvolim_protocol::LayerChannelSummary;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::app::application::session::instance_overlays::{
     InstanceManifestCommand, InstanceManifestController,
 };

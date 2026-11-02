@@ -1,7 +1,7 @@
 //! Shared raw-plane canvas adapter.
 
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::SourceChunkValues;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::SourceChunkValues;
 use crate::app::application::session::Session;
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::services::raw_plane_pipeline::{

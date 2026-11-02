@@ -1,6 +1,7 @@
 //! Shared browser transport for demand-driven volume chunks.
 
-use crate::api::{chunks_from_le_bytes, SceneChunksRequest};
+use crate::api::render::chunks_from_le_bytes;
+use newvolim_protocol::SceneChunksRequest;
 use crate::app::services::http_client::post_route_bytes;
 use crate::plane_loading::PlaneRetryState;
 use futures::StreamExt;
