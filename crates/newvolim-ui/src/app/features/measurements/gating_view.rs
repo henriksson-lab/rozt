@@ -116,30 +116,36 @@ fn GateScatterCanvas(
         let draw_width = (width - pad_x * 2.0).max(1.0);
         let draw_height = (height - pad_y * 2.0).max(1.0);
         if let Some([columns, rows]) = response.density_size {
-            let maximum = response.density.iter().copied().max().unwrap_or(1).max(1) as f64;
-            for (index, count) in response
-                .density
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|(_, count)| *count > 0)
-            {
-                let x = index % columns;
-                let y = index / columns;
-                let opacity = (1.0 + count as f64).ln() / (1.0 + maximum).ln();
-                let density_alpha = if response.color_range.is_some() {
-                    0.16
-                } else {
-                    0.72
-                };
-                context
-                    .set_fill_style_str(&format!("rgba(54,156,255,{})", opacity * density_alpha));
-                context.fill_rect(
-                    pad_x + x as f64 * draw_width / columns as f64,
-                    pad_y + (rows - 1 - y) as f64 * draw_height / rows as f64,
-                    draw_width / columns as f64 + 0.5,
-                    draw_height / rows as f64 + 0.5,
-                );
+            if let (Ok(columns), Ok(rows)) = (usize::try_from(columns), usize::try_from(rows)) {
+                if columns != 0 && rows != 0 {
+                    let maximum = response.density.iter().copied().max().unwrap_or(1).max(1) as f64;
+                    for (index, count) in response
+                        .density
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, count)| *count > 0)
+                    {
+                        let x = index % columns;
+                        let y = index / columns;
+                        let opacity = (1.0 + count as f64).ln() / (1.0 + maximum).ln();
+                        let density_alpha = if response.color_range.is_some() {
+                            0.16
+                        } else {
+                            0.72
+                        };
+                        context.set_fill_style_str(&format!(
+                            "rgba(54,156,255,{})",
+                            opacity * density_alpha
+                        ));
+                        context.fill_rect(
+                            pad_x + x as f64 * draw_width / columns as f64,
+                            pad_y + (rows - 1 - y) as f64 * draw_height / rows as f64,
+                            draw_width / columns as f64 + 0.5,
+                            draw_height / rows as f64 + 0.5,
+                        );
+                    }
+                }
             }
         }
         for point in &response.points {

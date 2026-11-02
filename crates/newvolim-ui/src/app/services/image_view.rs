@@ -14,5 +14,5 @@ pub(in crate::app) struct PendingImageView {
     pub(in crate::app) cut: u32,
     pub(in crate::app) timepoint: u32,
     pub(in crate::app) layers: Vec<LayerChannelSummary>,
-    pub(in crate::app) windows: HashMap<(u64, usize), [f64; 2]>,
+    pub(in crate::app) windows: HashMap<(u64, u32), [f64; 2]>,
 }

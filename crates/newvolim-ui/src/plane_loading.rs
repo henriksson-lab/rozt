@@ -8,7 +8,9 @@ use crate::resource_cache::{FetchClaim, ResourceCache};
 use newvolim_cache::FetchOutcome;
 #[cfg(target_arch = "wasm32")]
 use newvolim_protocol::OrthogonalPlane;
-use newvolim_protocol::{BinaryLabelTile, PinnedDatasetVersion};
+use newvolim_protocol::BinaryLabelTile;
+#[cfg(any(target_arch = "wasm32", test))]
+use newvolim_protocol::PinnedDatasetVersion;
 #[cfg(target_arch = "wasm32")]
 use newvolim_protocol::{LayerChannelSummary, SourceChunkValues};
 use std::cell::RefCell;
@@ -125,7 +127,7 @@ pub(crate) struct SourcePlanLayerKey {
     source_revision: String,
     rotation_xyzw: [u64; 4],
     translation_xyz: [u64; 3],
-    channels: Vec<usize>,
+    channels: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

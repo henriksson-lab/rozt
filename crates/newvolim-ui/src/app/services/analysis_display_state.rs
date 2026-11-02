@@ -14,7 +14,7 @@ fn channel_key(channel: &ChannelSummary) -> Option<String> {
 
 pub(in crate::app) fn default_windows(
     layers: &[LayerChannelSummary],
-) -> HashMap<(u64, usize), [f64; 2]> {
+) -> HashMap<(u64, u32), [f64; 2]> {
     layers
         .iter()
         .flat_map(|layer| {
@@ -33,9 +33,9 @@ pub(in crate::app) fn default_windows(
 /// to corresponding layers where at least one side is unnamed.
 pub(in crate::app) fn preserve_analysis_display(
     previous: &[LayerChannelSummary],
-    previous_windows: &HashMap<(u64, usize), [f64; 2]>,
+    previous_windows: &HashMap<(u64, u32), [f64; 2]>,
     mut next: Vec<LayerChannelSummary>,
-) -> (Vec<LayerChannelSummary>, HashMap<(u64, usize), [f64; 2]>) {
+) -> (Vec<LayerChannelSummary>, HashMap<(u64, u32), [f64; 2]>) {
     let mut next_windows = default_windows(&next);
     let next_layer_count = next.len();
     for (next_layer_index, next_layer) in next.iter_mut().enumerate() {

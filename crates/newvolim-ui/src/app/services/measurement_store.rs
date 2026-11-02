@@ -97,7 +97,7 @@ pub(in crate::app) struct ObjectMarkerCacheKey {
     pub tab: DatasetTabId,
     pub overlays: Vec<ObjectOverlayRequest>,
     pub selected_labels: Vec<SelectedLabel3dRequest>,
-    pub budget: usize,
+    pub budget: u32,
     pub presentation_revision: u64,
 }
 

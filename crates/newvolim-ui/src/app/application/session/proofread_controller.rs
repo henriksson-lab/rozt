@@ -174,7 +174,7 @@ impl ProofreadController {
                             crate::app::services::measurement_store::ProofreadTransition::FragmentCountResolved {
                                 layer,
                                 id: info.segment,
-                                count: info.fragment_count,
+                                count: usize::try_from(info.fragment_count).unwrap_or(usize::MAX),
                             },
                         ),
                     );

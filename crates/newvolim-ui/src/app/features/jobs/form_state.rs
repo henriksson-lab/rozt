@@ -208,7 +208,7 @@ pub(super) struct RegistrationJobDraft {
     pub(super) channels: RwSignal<Vec<String>>,
     pub(super) channel: RwSignal<String>,
     pub(super) channel_revision: RwSignal<u64>,
-    pub(super) level: RwSignal<usize>,
+    pub(super) level: RwSignal<u32>,
 }
 
 impl RegistrationJobDraft {
@@ -248,9 +248,9 @@ pub(super) struct CollectionJobDraft {
     pub(super) embedding_features: RwSignal<String>,
     pub(super) embedding_x: RwSignal<String>,
     pub(super) embedding_y: RwSignal<String>,
-    pub(super) umap_neighbors: RwSignal<usize>,
+    pub(super) umap_neighbors: RwSignal<u32>,
     pub(super) umap_min_dist: RwSignal<f32>,
-    pub(super) umap_pca_dimensions: RwSignal<usize>,
+    pub(super) umap_pca_dimensions: RwSignal<u32>,
     pub(super) embedding_dimensions: RwSignal<usize>,
     pub(super) pca_components: RwSignal<usize>,
 }

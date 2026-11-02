@@ -38,7 +38,7 @@ struct FeatureRequestKey {
 struct OverviewRequestKey {
     dataset: String,
     objects: String,
-    min_branches: usize,
+    min_branches: u32,
     bubbles: bool,
     bubble_frames: u32,
 }

@@ -33,8 +33,8 @@ pub(super) struct BrowserFrameExecution {
     pub(super) tab: DatasetTabId,
     pub(super) layers: Vec<LayerChannelSummary>,
     pub(super) timepoint: u32,
-    pub(super) excluded_channels: Vec<(u64, usize)>,
-    pub(super) isosurfaces: Vec<(u64, usize, f32)>,
+    pub(super) excluded_channels: Vec<(u64, u32)>,
+    pub(super) isosurfaces: Vec<(u64, u32, f32)>,
     pub(super) scene_layers: Vec<MovieLayerState>,
     pub(super) object_overlays: Vec<ObjectOverlayRequest>,
     pub(super) selected_labels: Vec<SelectedLabel3dRequest>,
@@ -235,8 +235,14 @@ impl BrowserFrameExecution {
                 }
                 StepOutcome::ExceedsPortableBound { required_pages } => {
                     let plan = client.plan();
+                    let level_counts = plan
+                        .level_counts
+                        .iter()
+                        .copied()
+                        .map(|count| usize::try_from(count).map_err(|_| "scene level count exceeds this browser target"))
+                        .collect::<Result<Vec<_>, _>>()?;
                     let coarser =
-                        newvolim_residency::coarser_levels(&plan.levels, &plan.level_counts)
+                        newvolim_residency::coarser_levels(&plan.levels, &level_counts)
                             .ok_or_else(|| {
                                 format!(
                                     "the coarsest levels {:?} still need {required_pages} pages",

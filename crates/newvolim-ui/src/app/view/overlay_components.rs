@@ -625,7 +625,7 @@ pub(in crate::app) fn draw_object_overlay(
                 context.set_line_width(2.5);
                 context.stroke();
             }
-            let selected = selected_row == Some(point.row)
+            let selected = selected_row.and_then(|row| u64::try_from(row).ok()) == Some(point.row)
                 || selected_id.is_some_and(|id| point.id == Some(id));
             context.set_global_alpha(alpha);
             context.begin_path();

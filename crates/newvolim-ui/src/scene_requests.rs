@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SceneMutationKey {
-    Channel { layer: u64, channel: usize },
+    Channel { layer: u64, channel: u32 },
     Visibility { layer: u64 },
     Placement { layer: u64 },
     Structural,

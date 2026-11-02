@@ -30,7 +30,7 @@ fn AnalysisChannelRow(
     layer_id: u64,
     channel: ChannelSummary,
     inspector: AnalysisInspectorController,
-    windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
+    windows: ReadSignal<HashMap<(u64, u32), [f64; 2]>>,
 ) -> impl IntoView {
     let index = channel.source_index;
     let name = channel

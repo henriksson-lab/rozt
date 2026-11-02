@@ -123,10 +123,10 @@ pub(crate) enum DatasetCommand {
         plane: OrthogonalPlane,
         zoom: f64,
     },
-    SliceWindowsRestored(HashMap<(u64, usize), [f64; 2]>),
+    SliceWindowsRestored(HashMap<(u64, u32), [f64; 2]>),
     VolumeRenderingChanged {
-        exclusions: HashSet<(u64, usize)>,
-        isosurfaces: HashMap<(u64, usize), f32>,
+        exclusions: HashSet<(u64, u32)>,
+        isosurfaces: HashMap<(u64, u32), f32>,
     },
 }
 

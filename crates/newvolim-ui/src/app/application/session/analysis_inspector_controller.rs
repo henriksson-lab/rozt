@@ -26,12 +26,12 @@ pub(in crate::app) enum AnalysisInspectorCommand {
     AutomaticDisplay(bool),
     ChannelState {
         layer_id: u64,
-        source_index: usize,
+        source_index: u32,
         state: newvolim_protocol::ChannelStateInput,
     },
     ChannelWindow {
         layer_id: u64,
-        source_index: usize,
+        source_index: u32,
         window: [f64; 2],
     },
     Focus([f64; 3]),
@@ -61,7 +61,7 @@ pub(in crate::app) struct AnalysisInspectorController {
     shell: SessionShellController,
     descriptor: RwSignal<Option<DatasetImageDescriptor>>,
     layers: RwSignal<Vec<LayerChannelSummary>>,
-    windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
+    windows: RwSignal<HashMap<(u64, u32), [f64; 2]>>,
     label_summaries: RwSignal<Vec<LabelSummary>>,
     label_preferences: RwSignal<HashMap<String, AnalysisLabelPreference>>,
     labels_loading: RwSignal<bool>,
@@ -118,7 +118,7 @@ impl AnalysisInspectorController {
     pub(in crate::app) fn layers(self) -> ReadSignal<Vec<LayerChannelSummary>> {
         self.layers.read_only()
     }
-    pub(in crate::app) fn windows(self) -> ReadSignal<HashMap<(u64, usize), [f64; 2]>> {
+    pub(in crate::app) fn windows(self) -> ReadSignal<HashMap<(u64, u32), [f64; 2]>> {
         self.windows.read_only()
     }
     pub(in crate::app) fn label_summaries(self) -> ReadSignal<Vec<LabelSummary>> {

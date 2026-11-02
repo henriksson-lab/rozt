@@ -200,7 +200,7 @@ fn property_value_text(value: &LineagePropertyValue) -> String {
 pub fn LineagePanel() -> impl IntoView {
     let session = expect_context::<Session>();
     let controller = session.tracking_panel_controller();
-    let min_branches = RwSignal::new(1usize);
+    let min_branches = RwSignal::new(1u32);
     let bubbles_only = RwSignal::new(false);
     let bubble_frames = RwSignal::new(3u32);
     let loading = controller.overview_loading();
@@ -363,7 +363,7 @@ pub fn LineagePanel() -> impl IntoView {
         <section class="pane lineage-pane">
             <header class="pane-header lineage-header">
                 <h3>"Lineages"</h3>
-                <label class="compact-control">"Min branches"<input type="number" min="1" max="99" prop:value=move || min_branches.get().to_string() on:change=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<usize>() { min_branches.set(v.clamp(1,99)) } }/></label>
+                <label class="compact-control">"Min branches"<input type="number" min="1" max="99" prop:value=move || min_branches.get().to_string() on:change=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<u32>() { min_branches.set(v.clamp(1,99)) } }/></label>
                 <label title="Lineages with a split that rejoins within a few frames"><input type="checkbox" prop:checked=move || bubbles_only.get() on:change=move |ev| bubbles_only.set(event_target_checked(&ev))/>" Split–merge only"</label>
                 <Show when=move || bubbles_only.get()>
                     <label class="compact-control">"within"<input type="number" min="1" max="50" prop:value=move || bubble_frames.get().to_string() on:change=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<u32>() { bubble_frames.set(v.clamp(1,50)) } }/>" frames"</label>

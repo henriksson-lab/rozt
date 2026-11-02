@@ -56,12 +56,12 @@ pub(in crate::app) struct DatasetWorkspace {
     write_zoom_2d: WriteSignal<PerPlane<f64>>,
     pub pyramid_shapes_xyz: ReadSignal<Vec<[u32; 3]>>,
     write_pyramid_shapes_xyz: WriteSignal<Vec<[u32; 3]>>,
-    pub slice_windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
-    write_slice_windows: WriteSignal<HashMap<(u64, usize), [f64; 2]>>,
-    pub volume_channel_exclusions: ReadSignal<HashSet<(u64, usize)>>,
-    write_volume_channel_exclusions: WriteSignal<HashSet<(u64, usize)>>,
-    pub volume_channel_isosurfaces: ReadSignal<HashMap<(u64, usize), f32>>,
-    write_volume_channel_isosurfaces: WriteSignal<HashMap<(u64, usize), f32>>,
+    pub slice_windows: ReadSignal<HashMap<(u64, u32), [f64; 2]>>,
+    write_slice_windows: WriteSignal<HashMap<(u64, u32), [f64; 2]>>,
+    pub volume_channel_exclusions: ReadSignal<HashSet<(u64, u32)>>,
+    write_volume_channel_exclusions: WriteSignal<HashSet<(u64, u32)>>,
+    pub volume_channel_isosurfaces: ReadSignal<HashMap<(u64, u32), f32>>,
+    write_volume_channel_isosurfaces: WriteSignal<HashMap<(u64, u32), f32>>,
 }
 
 /// Authority-bound command capability. Async work must capture this value before it starts;
@@ -214,14 +214,19 @@ impl DatasetWorkspace {
     pub fn channel_changed(
         self,
         layer_id: u64,
-        channel: usize,
+        channel: u32,
         state: newvolim_protocol::ChannelStateInput,
     ) -> bool {
         let mut layers = self.layers.get_untracked();
         let Some(slot) = layers
             .iter_mut()
             .find(|layer| layer.layer_id == layer_id)
-            .and_then(|layer| layer.channels.get_mut(channel))
+            .and_then(|layer| {
+                layer
+                    .channels
+                    .iter_mut()
+                    .find(|candidate| candidate.source_index == channel)
+            })
         else {
             return false;
         };
@@ -278,12 +283,12 @@ impl DatasetWorkspace {
         }
     }
 
-    pub fn slice_windows_restored(self, windows: HashMap<(u64, usize), [f64; 2]>) {
+    pub fn slice_windows_restored(self, windows: HashMap<(u64, u32), [f64; 2]>) {
         self.commands()
             .dispatch(DatasetCommand::SliceWindowsRestored(windows));
     }
 
-    pub fn slice_window_changed(self, key: (u64, usize), window: [f64; 2]) {
+    pub fn slice_window_changed(self, key: (u64, u32), window: [f64; 2]) {
         let mut value = self.slice_windows.get_untracked();
         value.insert(key, window);
         self.commands()
@@ -292,7 +297,7 @@ impl DatasetWorkspace {
 
     pub fn slice_windows_extended(
         self,
-        values: impl IntoIterator<Item = ((u64, usize), [f64; 2])>,
+        values: impl IntoIterator<Item = ((u64, u32), [f64; 2])>,
     ) {
         let mut windows = self.slice_windows.get_untracked();
         windows.extend(values);
@@ -300,7 +305,7 @@ impl DatasetWorkspace {
             .dispatch(DatasetCommand::SliceWindowsRestored(windows));
     }
 
-    pub fn slice_windows_retained(self, held: &HashSet<(u64, usize)>) {
+    pub fn slice_windows_retained(self, held: &HashSet<(u64, u32)>) {
         let mut windows = self.slice_windows.get_untracked();
         windows.retain(|key, _| held.contains(key));
         self.commands()
@@ -309,8 +314,8 @@ impl DatasetWorkspace {
 
     pub fn volume_rendering_restored(
         self,
-        exclusions: HashSet<(u64, usize)>,
-        isosurfaces: HashMap<(u64, usize), f32>,
+        exclusions: HashSet<(u64, u32)>,
+        isosurfaces: HashMap<(u64, u32), f32>,
     ) {
         self.commands()
             .dispatch(DatasetCommand::VolumeRenderingChanged {
@@ -321,7 +326,7 @@ impl DatasetWorkspace {
 
     pub fn volume_channel_mode_changed(
         self,
-        key: (u64, usize),
+        key: (u64, u32),
         mode: VolumeChannelMode,
         default_isovalue: f32,
     ) {
@@ -344,7 +349,7 @@ impl DatasetWorkspace {
             });
     }
 
-    pub fn volume_isosurface_changed(self, key: (u64, usize), value: f32) {
+    pub fn volume_isosurface_changed(self, key: (u64, u32), value: f32) {
         let mut isosurfaces = self.volume_channel_isosurfaces.get_untracked();
         isosurfaces.insert(key, value);
         self.commands()

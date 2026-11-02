@@ -125,7 +125,7 @@ pub(in crate::app) struct ImageViewState {
     descriptor: DatasetImageDescriptor,
     dataset_route: String,
     layers: ReadSignal<Vec<LayerChannelSummary>>,
-    windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
+    windows: ReadSignal<HashMap<(u64, u32), [f64; 2]>>,
     focus: ReadSignal<[f64; 3]>,
     zoom: ReadSignal<f64>,
     cut: ReadSignal<u32>,
@@ -140,7 +140,7 @@ impl ImageViewState {
         descriptor: DatasetImageDescriptor,
         dataset_route: String,
         layers: ReadSignal<Vec<LayerChannelSummary>>,
-        windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
+        windows: ReadSignal<HashMap<(u64, u32), [f64; 2]>>,
         focus: ReadSignal<[f64; 3]>,
         zoom: ReadSignal<f64>,
         cut: ReadSignal<u32>,
@@ -171,7 +171,7 @@ impl ImageViewState {
     pub(in crate::app) fn layers(&self) -> ReadSignal<Vec<LayerChannelSummary>> {
         self.layers
     }
-    pub(in crate::app) fn windows(&self) -> ReadSignal<HashMap<(u64, usize), [f64; 2]>> {
+    pub(in crate::app) fn windows(&self) -> ReadSignal<HashMap<(u64, u32), [f64; 2]>> {
         self.windows
     }
     pub(in crate::app) fn focus(&self) -> ReadSignal<[f64; 3]> {

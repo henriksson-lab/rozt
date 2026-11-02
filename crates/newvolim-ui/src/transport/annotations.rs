@@ -137,7 +137,7 @@ pub(crate) fn object_markers_url(
     dataset: &str,
     overlays: &[ObjectOverlayRequest],
     labels: &[SelectedLabel3dRequest],
-    budget: usize,
+    budget: u32,
     generation: u64,
 ) -> String {
     let query = serde_urlencoded::to_string(newvolim_protocol::ObjectMarkersQuery {

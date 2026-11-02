@@ -113,13 +113,13 @@ impl ObjectQueryController {
                         });
                     }
                     if features.trail_settings().get_untracked().selected_only {
-                        result.total = result.points.len();
+                        result.total = u64::try_from(result.points.len()).unwrap_or(u64::MAX);
                     }
                     dispatch.run(FeatureCommand::SetObjectPlaneData {
                         layer: LayerId::new(name),
                         plane,
                         points: result.points,
-                        total: result.total,
+                        total: usize::try_from(result.total).unwrap_or(usize::MAX),
                         too_dense: result.too_dense,
                         decimated: result.decimated,
                     });

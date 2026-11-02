@@ -1438,7 +1438,7 @@ impl Session {
     }
 
     /// One channel edit: shown at once, sent latest-only, then both frames follow.
-    pub fn set_channel(self, layer_id: u64, channel: usize, state: ChannelStateInput) {
+    pub fn set_channel(self, layer_id: u64, channel: u32, state: ChannelStateInput) {
         if self
             .resources
             .workspace()
@@ -1471,7 +1471,7 @@ impl Session {
         });
     }
 
-    pub fn set_slice_window(self, layer_id: u64, channel: usize, window: [f64; 2]) {
+    pub fn set_slice_window(self, layer_id: u64, channel: u32, window: [f64; 2]) {
         if !window.iter().all(|value| value.is_finite()) || window[0] >= window[1] {
             return;
         }
@@ -1508,7 +1508,7 @@ impl Session {
     pub(in crate::app) fn set_volume_channel_mode(
         self,
         layer_id: u64,
-        channel: usize,
+        channel: u32,
         mode: VolumeChannelMode,
         default_isovalue: f32,
     ) {
@@ -1520,7 +1520,7 @@ impl Session {
         self.request_volume();
     }
 
-    pub fn set_volume_channel_isovalue(self, layer_id: u64, channel: usize, value: f32) {
+    pub fn set_volume_channel_isovalue(self, layer_id: u64, channel: u32, value: f32) {
         if value.is_finite() {
             self.resources
                 .workspace()

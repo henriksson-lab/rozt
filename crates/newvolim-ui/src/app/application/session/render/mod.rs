@@ -230,7 +230,7 @@ impl Session {
                     color: layer.color,
                     opacity: layer.opacity.clamp(0.0, 1.0) as f32,
                     bounds: extent,
-                    size_by: layer.size_by,
+                    size_by: layer.size_by.and_then(|index| u32::try_from(index).ok()),
                     radius_pixels: Some(layer.size as f32 * 0.5 * pixel_ratio),
                     toggled_only: layer.display_mode == ObjectDisplayMode::Toggled,
                     selected_id,
@@ -245,7 +245,7 @@ impl Session {
                             })
                         })
                         .flatten(),
-                    color_by: layer.color_by,
+                    color_by: layer.color_by.and_then(|index| u32::try_from(index).ok()),
                     color_range: layer.color_by.and_then(|column| {
                         layer
                             .summary

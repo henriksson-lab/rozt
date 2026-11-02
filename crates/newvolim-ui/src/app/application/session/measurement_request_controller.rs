@@ -30,7 +30,7 @@ impl MeasurementRequestController {
         line: [[f64; 2]; 2],
         level: u32,
         cut: f64,
-        channels: Vec<usize>,
+        channels: Vec<u32>,
     ) {
         let measurements = self.resources.measurements();
         if channels.is_empty() {
@@ -82,7 +82,7 @@ impl MeasurementRequestController {
             cut,
             channels: channels
                 .iter()
-                .map(usize::to_string)
+                .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(","),
         };

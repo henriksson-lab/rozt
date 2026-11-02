@@ -515,8 +515,8 @@ impl Session {
             {
                 presentation.color = overlay.color;
                 presentation.opacity = f64::from(overlay.opacity);
-                presentation.size_by = overlay.size_by;
-                presentation.color_by = overlay.color_by;
+                presentation.size_by = overlay.size_by.and_then(|index| usize::try_from(index).ok());
+                presentation.color_by = overlay.color_by.and_then(|index| usize::try_from(index).ok());
                 presentation.categorical = overlay.categorical;
                 presentation.display_mode = if overlay.toggled_only {
                     ObjectDisplayMode::Toggled

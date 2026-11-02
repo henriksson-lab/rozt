@@ -548,7 +548,9 @@ impl Session {
                 if distance <= layer.size * world_per_screen
                     && nearest.as_ref().is_none_or(|v| distance < v.0)
                 {
-                    nearest = Some((distance, layer.summary.name.clone(), point.row));
+                    if let Ok(row) = usize::try_from(point.row) {
+                        nearest = Some((distance, layer.summary.name.clone(), row));
+                    }
                 }
             }
         }

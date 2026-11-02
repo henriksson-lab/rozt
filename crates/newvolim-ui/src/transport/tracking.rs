@@ -123,7 +123,7 @@ pub(crate) fn tracking_overview_url(
     origin: &str,
     dataset: &str,
     objects: &str,
-    min_branches: usize,
+    min_branches: u32,
     bubbles: bool,
     bubble_frames: u32,
 ) -> String {
@@ -207,7 +207,7 @@ pub(crate) fn tracking_trails_url(
         z0: Some(bounds[4]),
         z1: Some(bounds[5]),
         drift,
-        max: max as usize,
+        max,
         tracks: tracks.map(|ids| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")),
         any_time,
     })
@@ -246,7 +246,7 @@ pub(crate) fn tracking_trails_target(
             z0: Some(bounds[4]),
             z1: Some(bounds[5]),
             drift,
-            max: max as usize,
+            max,
             tracks: tracks.map(|ids| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")),
             any_time,
         },

@@ -59,7 +59,7 @@ impl VolumeRenderingMode {
 pub(in crate::app) struct VolumeChannelProfileKey {
     pub dataset_id: CanonicalDatasetId,
     pub layer: VolumeLayerProfileId,
-    pub source_index: usize,
+    pub source_index: u32,
     pub rendering_mode: VolumeRenderingMode,
     pub isosurface: Option<u32>,
     pub opacity: u32,
