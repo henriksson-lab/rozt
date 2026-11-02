@@ -25,6 +25,7 @@ use crate::{
 use super::{
     document::{protocol_metadata_document, resolved_image_group},
     error::{DatasetMetadataError, DatasetMetadataErrorKind},
+    storage::{self, MetadataStorageError},
 };
 use crate::dataset::metadata_values::blockflow_metadata_document;
 
@@ -152,8 +153,12 @@ impl DatasetMetadataService {
     pub(super) fn read(&self, dataset: &str) -> Result<DatasetImageMetadata, DatasetMetadataError> {
         let root = Self::catalog_result(self.query.resolve_dataset(dataset))?;
         let image_group = resolved_image_group(&root).map_err(DatasetMetadataError::invalid)?;
-        let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
-            .map_err(|error| DatasetMetadataError::invalid(error.to_string()))?;
+        let snapshot = storage::read(&image_group).map_err(|error| match error {
+            MetadataStorageError::Conflict(conflict) => {
+                DatasetMetadataError::new(DatasetMetadataErrorKind::Conflict, conflict.to_string())
+            }
+            MetadataStorageError::Storage(message) => DatasetMetadataError::invalid(message),
+        })?;
         let writable = std::fs::metadata(if image_group.join("zarr.json").is_file() {
             image_group.join("zarr.json")
         } else {
@@ -181,20 +186,17 @@ impl DatasetMetadataService {
         let image_group = resolved_image_group(&root).map_err(DatasetMetadataError::invalid)?;
         let replacement =
             blockflow_metadata_document(request.document).map_err(DatasetMetadataError::invalid)?;
-        let snapshot = blockflow::image_metadata::replace_image_metadata(
-            &image_group,
-            Some(&request.expected_revision),
-            &replacement,
-        )
-        .map_err(|error| {
-            let message = error.to_string();
-            let kind = if message.contains("revision conflict") {
-                DatasetMetadataErrorKind::Conflict
-            } else {
-                DatasetMetadataErrorKind::Invalid
-            };
-            DatasetMetadataError::new(kind, message)
-        })?;
+        let snapshot = storage::replace(&image_group, &request.expected_revision, &replacement)
+            .map_err(|error| match error {
+                MetadataStorageError::Conflict(conflict) => DatasetMetadataError::new(
+                    DatasetMetadataErrorKind::Conflict,
+                    conflict.to_string(),
+                ),
+                MetadataStorageError::Storage(message) => {
+                    DatasetMetadataError::new(DatasetMetadataErrorKind::Invalid, message)
+                }
+            })?
+            .into_document();
         let response = DatasetImageMetadata {
             dataset_id: dataset.to_owned(),
             revision: snapshot.revision,
@@ -277,17 +279,11 @@ impl DatasetMetadataService {
             Ok(root) => root,
             Err(message) => return fail(ImageMetadataPatchStatus::Error, message),
         };
-        let current = match blockflow::image_metadata::read_image_metadata(&image_group) {
+        let current = match storage::read(&image_group) {
             Ok(snapshot) => snapshot,
-            Err(error) => return fail(ImageMetadataPatchStatus::Error, error.to_string()),
+            Err(error) => return fail(ImageMetadataPatchStatus::Error, error.message()),
         };
-        if &current.revision != expected {
-            return fail(
-                ImageMetadataPatchStatus::Conflict,
-                format!("revision conflict: current {}", current.revision),
-            );
-        }
-        let mut document = protocol_metadata_document(current.document);
+        let mut document = protocol_metadata_document(current.document.clone());
         match operation {
             ImageMetadataPatchOperation::Set { key, property } => {
                 document.properties.insert(key.clone(), property.clone());
@@ -300,29 +296,27 @@ impl DatasetMetadataService {
             Ok(document) => document,
             Err(message) => return fail(ImageMetadataPatchStatus::Error, message),
         };
-        let next = match blockflow::image_metadata::replace_image_metadata(
-            &image_group,
-            Some(expected),
-            &replacement,
-        ) {
+        let next = match storage::replace_observed(&image_group, current, expected, &replacement) {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                let message = error.to_string();
-                let status = if message.contains("revision conflict") {
-                    ImageMetadataPatchStatus::Conflict
-                } else if message.contains("Permission denied") || message.contains("read-only") {
-                    ImageMetadataPatchStatus::ReadOnly
-                } else {
-                    ImageMetadataPatchStatus::Error
-                };
+            Err(MetadataStorageError::Conflict(conflict)) => {
+                return fail(ImageMetadataPatchStatus::Conflict, conflict.to_string());
+            }
+            Err(MetadataStorageError::Storage(message)) => {
+                let status =
+                    if message.contains("Permission denied") || message.contains("read-only") {
+                        ImageMetadataPatchStatus::ReadOnly
+                    } else {
+                        ImageMetadataPatchStatus::Error
+                    };
                 return fail(status, message);
             }
         };
-        let status = if next.revision == current.revision {
-            ImageMetadataPatchStatus::Unchanged
-        } else {
+        let status = if next.changed() {
             ImageMetadataPatchStatus::Updated
+        } else {
+            ImageMetadataPatchStatus::Unchanged
         };
+        let next = next.into_document();
         let protocol = protocol_metadata_document(next.document);
         ImageMetadataPatchResult {
             dataset_id,

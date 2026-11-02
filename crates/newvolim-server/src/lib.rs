@@ -43,6 +43,7 @@ mod scene_projection;
 mod server_services;
 mod session_store;
 mod upload_store;
+mod versioned_document;
 mod vessel_tracing;
 mod views;
 

@@ -24,6 +24,7 @@ use crate::features::{
     operations::{decimation_key, decimation_threshold, logical_review_flags, splitmix64},
     review::ReviewFeatures,
 };
+use crate::versioned_document::VersionedDocument;
 
 pub(super) mod state;
 
@@ -609,14 +610,15 @@ impl TrackingFeatures {
             };
             cache.insert(key.clone(), snapshot);
         }
-        let current = cache.get(&key).expect("inserted annotation snapshot");
-        if current.revision != mutation.expected_revision {
-            return Err(format!(
-                "revision conflict: expected {}, current {}",
-                mutation.expected_revision, current.revision
-            ));
-        }
-        let mut next = current.clone();
+        let current = cache
+            .get(&key)
+            .expect("inserted annotation snapshot")
+            .clone();
+        let current = VersionedDocument::new(current.revision, current);
+        let witness = current
+            .verify_expected(&mutation.expected_revision)
+            .map_err(|conflict| conflict.to_string())?;
+        let mut next = current.document;
         let subjects = TrackingPropertySubjects {
             tracking: &tracking,
         };
@@ -807,6 +809,9 @@ impl TrackingFeatures {
             }
         }
         next.revision = next.revision.wrapping_add(1);
+        let committed = witness.commit(VersionedDocument::new(next.revision, next));
+        debug_assert!(committed.changed());
+        let next = committed.into_document().document;
         self.write_lineage_annotations(root, name, &next)?;
         cache.insert(key, next.clone());
         Ok(next)

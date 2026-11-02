@@ -4,3 +4,4 @@ pub(crate) mod document;
 mod error;
 pub(crate) mod routes;
 mod service;
+mod storage;
