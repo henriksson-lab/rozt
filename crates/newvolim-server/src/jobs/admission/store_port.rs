@@ -11,7 +11,7 @@ use crate::{
         definitions::{model::JobDefinitionDescriptor, registry::DefinitionRegistry},
         execution::service::JobExecution,
         repository::{domain::ResolvedJobInput, owner::JobRepository},
-        store::JobStore,
+        store::owner::JobStore,
     },
 };
 

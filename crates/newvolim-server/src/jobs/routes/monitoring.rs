@@ -9,7 +9,7 @@ use newvolim_protocol::{JobOutputRootSummary, JobSummary};
 
 use crate::app_state::AppState;
 use crate::http::error::{canonical_internal, CanonicalApiError};
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use newvolim_api_contracts::endpoints;
 
 pub(crate) async fn job_output_roots(

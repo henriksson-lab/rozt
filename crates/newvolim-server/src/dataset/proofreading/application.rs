@@ -1,7 +1,7 @@
 //! Typed proofreading use cases. HTTP extraction and status mapping live in `routes`.
 
 use crate::{
-    features::store::FeatureStore, jobs::store::JobStore, server_services::scoped_blocking,
+    features::store::FeatureStore, jobs::store::owner::JobStore, server_services::scoped_blocking,
 };
 use newvolim_protocol as features;
 use std::path::PathBuf;

@@ -1,5 +1,5 @@
 use crate::jobs::coordinator::{CoordinatorPort, CoordinatorSubmission};
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use newvolim_protocol::{JobDetail, JobSubmission, JobSummary, PinnedDatasetInput};
 use std::path::PathBuf;
 

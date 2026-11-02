@@ -13,7 +13,7 @@ use crate::app_state::AppState;
 use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
 use crate::http::error::CanonicalApiError;
 use crate::jobs::application::compatibility::compatibility_for;
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 use crate::view_routes::object_table_revision;
 

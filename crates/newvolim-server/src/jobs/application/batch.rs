@@ -4,7 +4,7 @@ use super::compatibility::{
     CompatibilityErrorKind,
 };
 use super::resolution::resolve_compatibility;
-use crate::jobs::admission::{submit_job_impl, JobAdmissionErrorKind};
+use crate::jobs::admission::service::{submit_job_impl, JobAdmissionErrorKind};
 use newvolim_protocol::{
     DatasetInputRef, JobBatchMode, JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary,
     JobCompatibilityRequest, JobInputSelection, JobOutputTarget, JobSubmission,
@@ -12,7 +12,7 @@ use newvolim_protocol::{
 };
 
 use crate::app_state::AppState;
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

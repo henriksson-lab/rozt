@@ -1,5 +1,5 @@
 use crate::batch_backend::{BatchBackend, JobExecutionBackend};
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use crate::jobs::{
     admission::leases::DatasetLeaseGuard,
     cleanup::service::JobCleanup,

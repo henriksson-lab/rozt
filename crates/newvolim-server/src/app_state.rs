@@ -20,7 +20,7 @@ use crate::{
     collection_store::CollectionCatalog,
     features::store::FeatureStore,
     http::error::CanonicalApiError,
-    jobs::store::JobStore,
+    jobs::store::owner::JobStore,
     model_catalog::ModelCatalog,
     movie_store::MovieStore,
     render::dispatcher::model::RenderDispatchCommand,

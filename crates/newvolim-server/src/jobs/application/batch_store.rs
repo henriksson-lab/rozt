@@ -1,5 +1,5 @@
 use crate::jobs::repository::owner::JobRepository;
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use newvolim_protocol::{
     CreateJobLaunchDraftRequest, JobBatchId, JobBatchMode, JobBatchSubmissionResult,
     JobBatchSummary, JobCompatibilityResult, JobLaunchDraft, PatchJobLaunchDraftRequest,

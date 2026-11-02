@@ -9,7 +9,7 @@ use crate::jobs::repository::{
     records::StoredJob,
     upload_lease::{acquire_upload_lease, release_upload_lease},
 };
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use newvolim_protocol::{
     BuiltinJobDefinition, JobDefinitionVersion, JobEvent, JobLifecycleState, JobManifest,
     JobProgress, JobStateMachine, JobSubmission, JobSummary, PinnedDatasetInput,

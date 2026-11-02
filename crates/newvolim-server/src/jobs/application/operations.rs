@@ -4,7 +4,7 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 
 use crate::app_state::AppState;
 use crate::dataset::imaging::XY_TILE_EDGE;
-use crate::jobs::admission::resolve_submission;
+use crate::jobs::admission::service::resolve_submission;
 use crate::server_services::{bounded_storage, scoped_blocking};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

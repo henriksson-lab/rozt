@@ -1,4 +1,4 @@
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use crate::jobs::{
     cleanup::store_port::CleanupApplicationPort,
     coordinator::JobCoordinator,

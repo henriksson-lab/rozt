@@ -34,7 +34,7 @@ use std::{
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 
 #[derive(Clone)]
-pub struct JobStore {
+pub(crate) struct JobStore {
     pub(in crate::jobs) repository: JobRepository,
     pub(in crate::jobs) definitions: JobDefinitionResources,
     pub(in crate::jobs) execution: JobExecutionResources,

@@ -43,12 +43,12 @@ use crate::jobs::definitions::{validate_definition_registry, DEFINITION_REGISTRY
 #[cfg(test)]
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
+pub(crate) mod owner;
 mod resources;
-mod store;
 mod store_policy;
 
 use crate::jobs::repository::domain::{JobOutputRoot, ModelJobConfig};
-pub use store::JobStore;
+use owner::JobStore;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_job_store(

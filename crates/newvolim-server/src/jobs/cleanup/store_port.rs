@@ -1,5 +1,5 @@
 use crate::batch_backend::{BackendHandle, BatchBackend, JobExecutionBackend};
-use crate::jobs::store::JobStore;
+use crate::jobs::store::owner::JobStore;
 use crate::jobs::{
     cleanup::{
         port::{CleanupDefinitionAuthority, CleanupPort},
