@@ -112,6 +112,35 @@ Round two must rerun independent audits after these items are fixed; it is not a
 this list. Every actionable finding is fixed or explicitly justified before the main reorganization
 plan can be marked complete.
 
+## Server post-root audit
+
+Removing the crate-root dependency prelude and reaching a zero-SCC module graph exposed remaining
+physical ownership defects. These are completion blockers even while the boundary guards pass:
+
+- [ ] Move socket generation/cancellation, retained-scene caching, refinement state, and scheduling
+      out of `render/routes.rs` into one canonical render socket/refinement application owner.
+- [ ] Move catalogue generation mutation, persistence, and metadata commands out of
+      `catalog/routes.rs`, `collection_routes.rs`, and `dataset/metadata.rs`; route modules should
+      adapt typed commands and errors only.
+- [ ] Split `AppState` and `config.rs` so startup configuration, live catalogue state, persisted
+      catalogue models, and checkpoint-digest records have canonical owners rather than one service
+      locator/model bag.
+- [ ] Finish decomposing `FeatureStore`: object query, review/gate, trash, export, labels, and
+      tracking must be explicit collaborators with narrow render/SAM read projections.
+- [ ] Finish the physical `JobStore` split into definitions, repository, scheduling/execution,
+      publication, and leases; remove the unused `JobCoordinator` and `DatasetLeaseGuard` proxy
+      exports.
+- [ ] Split mixed `dataset/{annotations,image_group,scene,proofreading,metadata}.rs` and
+      `vessel_tracing.rs` route/application files into typed services and transport adapters.
+- [ ] Resolve ambiguous parallel namespaces (`image_group`, `tracking`, collections, views,
+      vessel tracing, feature store, and job store) so each internal type has one discoverable
+      physical owner.
+- [ ] Split the remaining `render/model.rs` dispatcher/socket/frame/encoding type bag into the
+      owners that implement those lifecycles.
+
+Intentional surfaces are not findings: `pub use bootstrap::run`, the public jobs plug-in/runner
+surface, job-definition macros, and test-only fixture exports remain reviewed stable APIs.
+
 ## Rendering/data-path correctness follow-up
 
 The parallel data-path audit found additional ownership defects that must be fixed before round two:
