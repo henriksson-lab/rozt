@@ -322,7 +322,7 @@ mod tests {
             let claim = cache.claim_fetch(&request).expect("first owner");
             let waiting = cache.wait_fetch(&request);
             claim.complete(vec![1]);
-            assert!(waiting.await);
+            assert_eq!(waiting.await, newvolim_cache::FetchOutcome::Ready);
 
             let mut oversized = request.clone();
             oversized.chunk_index = 1;
@@ -330,7 +330,13 @@ mod tests {
             let claim = bounded.claim_fetch(&oversized).expect("first owner");
             let waiting = bounded.wait_fetch(&oversized);
             claim.complete(vec![1, 2]);
-            assert!(!waiting.await, "self-evicted completion is not resident");
+            assert!(matches!(
+                waiting.await,
+                newvolim_cache::FetchOutcome::Failed(newvolim_cache::FetchFailure {
+                    kind: newvolim_cache::FetchFailureKind::NotAdmitted,
+                    ..
+                })
+            ));
             assert!(!bounded.contains(&oversized));
 
             let mut abandoned = request.clone();
@@ -338,7 +344,44 @@ mod tests {
             let claim = cache.claim_fetch(&abandoned).expect("first owner");
             let waiting = cache.wait_fetch(&abandoned);
             drop(claim);
-            assert!(!waiting.await);
+            assert!(matches!(
+                waiting.await,
+                newvolim_cache::FetchOutcome::Failed(newvolim_cache::FetchFailure {
+                    kind: newvolim_cache::FetchFailureKind::Cancelled,
+                    ..
+                })
+            ));
+        });
+    }
+
+    #[test]
+    fn retryable_chunk_failure_allows_exactly_one_replacement_claim() {
+        futures::executor::block_on(async {
+            let cache = ChunkCache::new(16);
+            let request = ChunkRequest {
+                layer_id: 1,
+                source: source("fixture", "rev1", 0),
+                level: 0,
+                source_index: 0,
+                scalar_encoding: 0,
+                ordinal: 0,
+                chunk_index: 7,
+                chunk_xyz: Xyz::from([0; 3]),
+            };
+            let owner = cache.claim_fetch(&request).unwrap();
+            let first = cache.wait_fetch(&request);
+            let second = cache.wait_fetch(&request);
+            let failure = newvolim_cache::FetchFailure::retryable("temporary route failure");
+            owner.fail(failure.clone());
+            assert_eq!(
+                first.await,
+                newvolim_cache::FetchOutcome::Failed(failure.clone())
+            );
+            assert_eq!(second.await, newvolim_cache::FetchOutcome::Failed(failure));
+            let replacement = cache.claim_fetch(&request).expect("replacement owner");
+            assert!(cache.claim_fetch(&request).is_none());
+            replacement.complete(vec![9]);
+            assert_eq!(cache.get(&request).as_deref(), Some([9].as_slice()));
         });
     }
 

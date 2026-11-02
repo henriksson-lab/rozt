@@ -1,14 +1,92 @@
 //! Shared browser transport for demand-driven volume chunks.
 
 use crate::app::services::http_client::post_route_bytes;
-use crate::plane_loading::PlaneRetryState;
 use crate::transport::render::chunks_from_le_bytes;
+use crate::transport::retry::TransportRetryState;
 use futures::StreamExt;
+use newvolim_cache::{FetchFailure, FetchFailureKind, FetchOutcome};
 use newvolim_protocol::SceneChunksRequest;
+use newvolim_residency::{ChunkFetchClaim, ChunkRequest};
 use std::collections::HashMap;
 
 pub(in crate::app) const CHUNKS_PER_REQUEST: usize = 256;
 const CONCURRENT_SOURCE_GROUPS: usize = 4;
+
+type ChunkRoute = newvolim_api_contracts::endpoints::PortableChunks;
+
+async fn fetch_claimed_chunks(
+    target: &crate::transport::core::RouteTarget<ChunkRoute>,
+    claimed: Vec<(ChunkRequest, ChunkFetchClaim)>,
+    batch_generation: u64,
+    render_client: newvolim_protocol::RenderClientId,
+    render_stream: newvolim_protocol::RenderStreamId,
+) -> Result<(), String> {
+    let first = claimed
+        .first()
+        .map(|(request, _)| request)
+        .ok_or("claimed chunk batch is empty")?;
+    let body = SceneChunksRequest {
+        render_client,
+        batch_generation,
+        render_stream,
+        source: first.source.clone(),
+        layer_id: first.layer_id,
+        level: first.level,
+        source_index: first.source_index,
+        chunks: claimed
+            .iter()
+            .map(|(request, _)| request.chunk_xyz)
+            .collect(),
+    };
+    let seed = (batch_generation as u32)
+        ^ first.chunk_index
+        ^ first.level.rotate_left(7)
+        ^ first.source_index.rotate_left(13);
+    let mut retry = TransportRetryState::with_jitter_seed(seed);
+    let bytes = loop {
+        match post_route_bytes(target, &body).await {
+            Ok(bytes) => break bytes,
+            Err(error) => {
+                let failure = error.fetch_failure();
+                if let Some(delay) = retry.retry_delay(failure.kind) {
+                    gloo_timers::future::TimeoutFuture::new(delay).await;
+                    continue;
+                }
+                // A retryable transport error becomes terminal only after this owner exhausted its
+                // bounded budget.  Publishing Permanent prevents N waiters from multiplying that
+                // budget; cancellation/drop remains eligible for waiter takeover.
+                let failure = if failure.kind == FetchFailureKind::Retryable {
+                    FetchFailure::permanent(format!(
+                        "{} after {} bounded attempts",
+                        failure.message,
+                        retry.attempts() + 1
+                    ))
+                } else {
+                    failure
+                };
+                let message = failure.message.clone();
+                for (_, claim) in claimed {
+                    claim.fail(failure.clone());
+                }
+                return Err(message);
+            }
+        }
+    };
+    let chunks = match chunks_from_le_bytes(&bytes, claimed.len()) {
+        Ok(chunks) => chunks,
+        Err(message) => {
+            let failure = FetchFailure::permanent(message.clone());
+            for (_, claim) in claimed {
+                claim.fail(failure.clone());
+            }
+            return Err(message);
+        }
+    };
+    for ((_, claim), words) in claimed.into_iter().zip(chunks) {
+        claim.complete(words);
+    }
+    Ok(())
+}
 
 /// Join existing in-flight claims and fetch only chunks not already owned by another pane.
 pub(in crate::app) async fn fetch_chunks(
@@ -66,32 +144,18 @@ pub(in crate::app) async fn fetch_chunks(
                         Vec::new()
                     };
                     let batch = std::mem::replace(&mut pending, rest);
-                    let body = SceneChunksRequest {
-                        render_client,
+                    debug_assert!(batch.iter().all(|(request, _)| request.layer_id == layer_id
+                        && request.level == level
+                        && request.source_index == source_index
+                        && request.source == source));
+                    fetch_claimed_chunks(
+                        &target,
+                        batch,
                         batch_generation,
+                        render_client,
                         render_stream,
-                        source: source.clone(),
-                        layer_id,
-                        level,
-                        source_index,
-                        chunks: batch.iter().map(|(request, _)| request.chunk_xyz).collect(),
-                    };
-                    let mut retry = PlaneRetryState::default();
-                    let bytes = loop {
-                        match post_route_bytes(&target, &body).await {
-                            Ok(bytes) => break bytes,
-                            Err(error) => match retry.retry_delay(error.status_code()) {
-                                Some(delay) => {
-                                    gloo_timers::future::TimeoutFuture::new(delay).await;
-                                }
-                                None => return Err(error.to_string()),
-                            },
-                        }
-                    };
-                    let chunks = chunks_from_le_bytes(&bytes, batch.len())?;
-                    for ((_, claim), words) in batch.into_iter().zip(chunks) {
-                        claim.complete(words);
-                    }
+                    )
+                    .await?;
                 }
                 Ok::<(), String>(())
             }
@@ -104,11 +168,36 @@ pub(in crate::app) async fn fetch_chunks(
         return Err(error.to_string());
     }
     for request in waiters {
-        if !cache.wait_fetch(&request).await || cache.get(&request).is_none() {
-            return Err(format!(
-                "shared chunk fetch ended without inserting chunk {}",
-                request.chunk_index
-            ));
+        loop {
+            if cache.get(&request).is_some() {
+                break;
+            }
+            match cache.wait_fetch(&request).await {
+                FetchOutcome::Ready if cache.get(&request).is_some() => break,
+                FetchOutcome::Ready => {
+                    return Err("shared chunk reported ready without a resident value".into());
+                }
+                FetchOutcome::Failed(failure)
+                    if matches!(
+                        failure.kind,
+                        FetchFailureKind::Retryable | FetchFailureKind::Cancelled
+                    ) =>
+                {
+                    if let Some(claim) = cache.claim_fetch(&request) {
+                        fetch_claimed_chunks(
+                            &target,
+                            vec![(request.clone(), claim)],
+                            batch_generation,
+                            render_client,
+                            render_stream,
+                        )
+                        .await?;
+                    }
+                    // Another waiter may have won the atomic claim.  Loop and subscribe to its
+                    // exact outcome rather than returning a secondary missing-chunk error.
+                }
+                FetchOutcome::Failed(failure) => return Err(failure.message),
+            }
         }
     }
     Ok(())

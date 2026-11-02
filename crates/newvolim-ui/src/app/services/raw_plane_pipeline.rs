@@ -5,14 +5,14 @@ use crate::app::services::http_client::{get_route_bytes, post_route, post_route_
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::dataset_workspace::DatasetTabId;
 use crate::lifecycle::CancellationToken;
-use crate::plane_loading::{
-    PlaneRetryState, RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey,
-};
+use crate::plane_loading::{RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey};
 use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
 use crate::plane_mapping::plane_tile_level;
 use crate::plane_mapping::PlaneLayerMapping;
 use crate::transport::render::raw_plane_channel_enabled;
+use crate::transport::retry::TransportRetryState;
 use futures::StreamExt;
+use newvolim_cache::{FetchFailure, FetchFailureKind, FetchOutcome};
 use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{
@@ -368,9 +368,34 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     excluded_channels: None,
                     isosurfaces: None,
                 })?;
-            let fetched: newvolim_residency::SourcePlan = post_route(&target, &body)
-                .await
-                .map_err(|error| error.to_string())?;
+            let mut retry = TransportRetryState::with_jitter_seed(
+                state.timepoint ^ (width.rotate_left(7)) ^ height.rotate_left(13),
+            );
+            let fetched: newvolim_residency::SourcePlan = loop {
+                match post_route(&target, &body).await {
+                    Ok(fetched) => break fetched,
+                    Err(error) => {
+                        let failure = error.fetch_failure();
+                        if let Some(delay) = retry.retry_delay(failure.kind) {
+                            gloo_timers::future::TimeoutFuture::new(delay).await;
+                            cancellation.check()?;
+                            continue;
+                        }
+                        let failure = if failure.kind == FetchFailureKind::Retryable {
+                            FetchFailure::permanent(format!(
+                                "{} after {} bounded attempts",
+                                failure.message,
+                                retry.attempts() + 1
+                            ))
+                        } else {
+                            failure
+                        };
+                        let message = failure.message.clone();
+                        claim.fail(failure);
+                        return Err(message);
+                    }
+                }
+            };
             let returned = fetched
                 .layers
                 .iter()
@@ -380,15 +405,26 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                 })
                 .collect::<Vec<_>>();
             if returned != authorities {
-                return Err("source plan authority differs from the requested layer set".into());
+                let message = "source plan authority differs from the requested layer set";
+                claim.fail(FetchFailure::permanent(message));
+                return Err(message.into());
             }
             cancellation.check()?;
             let fetched = Arc::new(fetched);
             claim.complete(fetched.clone());
             break fetched;
         }
-        if !state.source_plan_cache.wait(plan_key.clone()).await {
-            cancellation.check()?;
+        match state.source_plan_cache.wait(plan_key.clone()).await {
+            FetchOutcome::Ready => {}
+            FetchOutcome::Failed(failure)
+                if matches!(
+                    failure.kind,
+                    FetchFailureKind::Retryable | FetchFailureKind::Cancelled
+                ) =>
+            {
+                cancellation.check()?;
+            }
+            FetchOutcome::Failed(failure) => return Err(failure.message),
         }
     };
     let (h_axis, v_axis, cut_axis) = plane.axes();
@@ -828,33 +864,66 @@ async fn build_raw_label_tiles(
             let cache = state.label_cache.clone();
             let cancellation = cancellation.clone();
             async move {
-                if cache.get(&tile.key).is_some() {
-                    return Ok(());
-                }
-                let claim = cache.claim_fetch(&tile.key);
-                if let Some(claim) = claim {
-                    let bytes = get_route_bytes(&tile.target)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    cancellation.check()?;
-                    let decoded = newvolim_protocol::BinaryLabelTile::decode(&bytes)?;
-                    claim.complete(Arc::new(decoded));
-                } else {
-                    if !cache.wait_for_fetch(&tile.key).await {
-                        return Err(format!(
-                            "shared label tile fetch ended without inserting {}",
-                            tile.target
-                        ));
+                loop {
+                    if cache.get(&tile.key).is_some() {
+                        return Ok(());
                     }
-                    cancellation.check()?;
-                    if cache.get(&tile.key).is_none() {
-                        return Err(format!(
-                            "shared label tile notification omitted {}",
-                            tile.target
-                        ));
+                    if let Some(claim) = cache.claim_fetch(&tile.key) {
+                        let mut retry = TransportRetryState::with_jitter_seed(
+                            tile.key.tile_u ^ tile.key.tile_v.rotate_left(11) ^ tile.key.cut,
+                        );
+                        let bytes = loop {
+                            match get_route_bytes(&tile.target).await {
+                                Ok(bytes) => break bytes,
+                                Err(error) => {
+                                    let failure = error.fetch_failure();
+                                    if let Some(delay) = retry.retry_delay(failure.kind) {
+                                        gloo_timers::future::TimeoutFuture::new(delay).await;
+                                        cancellation.check()?;
+                                        continue;
+                                    }
+                                    let failure = if failure.kind == FetchFailureKind::Retryable {
+                                        FetchFailure::permanent(format!(
+                                            "{} after {} bounded attempts",
+                                            failure.message,
+                                            retry.attempts() + 1
+                                        ))
+                                    } else {
+                                        failure
+                                    };
+                                    let message = failure.message.clone();
+                                    claim.fail(failure);
+                                    return Err(message);
+                                }
+                            }
+                        };
+                        cancellation.check()?;
+                        let decoded = match newvolim_protocol::BinaryLabelTile::decode(&bytes) {
+                            Ok(decoded) => decoded,
+                            Err(message) => {
+                                claim.fail(FetchFailure::permanent(message.clone()));
+                                return Err(message);
+                            }
+                        };
+                        claim.complete(Arc::new(decoded));
+                        return Ok(());
+                    }
+                    match cache.wait_for_fetch(&tile.key).await {
+                        FetchOutcome::Ready if cache.get(&tile.key).is_some() => return Ok(()),
+                        FetchOutcome::Ready => {
+                            return Err("shared label tile reported ready without a value".into());
+                        }
+                        FetchOutcome::Failed(failure)
+                            if matches!(
+                                failure.kind,
+                                FetchFailureKind::Retryable | FetchFailureKind::Cancelled
+                            ) =>
+                        {
+                            cancellation.check()?;
+                        }
+                        FetchOutcome::Failed(failure) => return Err(failure.message),
                     }
                 }
-                Ok::<(), String>(())
             }
         });
         let outcomes = futures::stream::iter(fetches)
@@ -1025,21 +1094,62 @@ async fn fetch_source_chunk_requests(
                             .map(|request| request.source.chunk_xyz)
                             .collect(),
                     };
-                    let mut retry = PlaneRetryState::default();
+                    let seed = (batch_generation as u32)
+                        ^ layer_id as u32
+                        ^ level.rotate_left(5)
+                        ^ source_index.rotate_left(11)
+                        ^ batch[0].source.chunk_index;
+                    let mut retry = TransportRetryState::with_jitter_seed(seed);
                     let bytes = loop {
                         match post_route_bytes(&target, &body).await {
                             Ok(bytes) => break bytes,
-                            Err(error) => match retry.retry_delay(error.status_code()) {
-                                Some(delay) => {
-                                    gloo_timers::future::TimeoutFuture::new(delay).await;
-                                    cancellation.check()?;
+                            Err(error) => {
+                                let failure = error.fetch_failure();
+                                match retry.retry_delay(failure.kind) {
+                                    Some(delay) => {
+                                        gloo_timers::future::TimeoutFuture::new(delay).await;
+                                        cancellation.check()?;
+                                    }
+                                    None => {
+                                        let failure = if failure.kind == FetchFailureKind::Retryable
+                                        {
+                                            FetchFailure::permanent(format!(
+                                                "{} after {} bounded attempts",
+                                                failure.message,
+                                                retry.attempts() + 1
+                                            ))
+                                        } else {
+                                            failure
+                                        };
+                                        let message = failure.message.clone();
+                                        for request in batch {
+                                            let key = cache.key(request);
+                                            if let Some(claim) =
+                                                owner_claims.borrow_mut().remove(&key)
+                                            {
+                                                claim.fail(failure.clone());
+                                            }
+                                        }
+                                        return Err(message);
+                                    }
                                 }
-                                None => return Err(error.to_string()),
-                            },
+                            }
                         }
                     };
                     cancellation.check()?;
-                    let chunks = source_chunks_from_le_bytes(&bytes, batch.len())?;
+                    let chunks = match source_chunks_from_le_bytes(&bytes, batch.len()) {
+                        Ok(chunks) => chunks,
+                        Err(message) => {
+                            let failure = FetchFailure::permanent(message.clone());
+                            for request in batch {
+                                let key = cache.key(request);
+                                if let Some(claim) = owner_claims.borrow_mut().remove(&key) {
+                                    claim.fail(failure.clone());
+                                }
+                            }
+                            return Err(message);
+                        }
+                    };
                     for (request, values) in batch.iter().zip(chunks) {
                         cancellation.check()?;
                         let key = cache.key(request);
@@ -1063,12 +1173,38 @@ async fn fetch_source_chunk_requests(
     }
     drop(owner_claims);
     for request in waiters {
-        cancellation.check()?;
-        if !cache.wait_for_fetch(&request).await || cache.get(&request).is_none() {
-            return Err(format!(
-                "shared source chunk fetch ended without inserting chunk {}",
-                request.source.chunk_index
-            ));
+        loop {
+            cancellation.check()?;
+            if cache.get(&request).is_some() {
+                break;
+            }
+            match cache.wait_for_fetch(&request).await {
+                FetchOutcome::Ready if cache.get(&request).is_some() => break,
+                FetchOutcome::Ready => {
+                    return Err("shared source chunk reported ready without a value".into());
+                }
+                FetchOutcome::Failed(failure)
+                    if matches!(
+                        failure.kind,
+                        FetchFailureKind::Retryable | FetchFailureKind::Cancelled
+                    ) =>
+                {
+                    // The policy claim is atomic.  One active waiter becomes the new owner; all
+                    // others subscribe to that owner's exact typed outcome.
+                    Box::pin(fetch_source_chunk_requests(
+                        origin,
+                        dataset,
+                        cache,
+                        std::slice::from_ref(&request),
+                        batch_generation,
+                        render_client,
+                        render_stream,
+                        cancellation,
+                    ))
+                    .await?;
+                }
+                FetchOutcome::Failed(failure) => return Err(failure.message),
+            }
         }
     }
     Ok(())

@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures::channel::oneshot;
-use newvolim_cache::{BoundedCachePolicy, ClaimGuard, PolicyClaim};
+use newvolim_cache::{BoundedCachePolicy, ClaimGuard, FetchFailure, FetchOutcome, PolicyClaim};
 use newvolim_protocol::SourceIdentity;
 
 use super::ChunkRequest;
@@ -35,7 +35,8 @@ pub struct ChunkCacheTelemetry {
 struct ChunkCacheInner {
     words: HashMap<ChunkKey, Arc<[u32]>>,
     policy: BoundedCachePolicy<ChunkKey>,
-    waiters: HashMap<ChunkKey, Vec<oneshot::Sender<bool>>>,
+    waiters: HashMap<ChunkKey, Vec<oneshot::Sender<FetchOutcome>>>,
+    terminal_outcomes: HashMap<ChunkKey, FetchOutcome>,
     hits: u64,
     misses: u64,
 }
@@ -46,6 +47,7 @@ impl Default for ChunkCacheInner {
             words: HashMap::new(),
             policy: BoundedCachePolicy::new(0),
             waiters: HashMap::new(),
+            terminal_outcomes: HashMap::new(),
             hits: 0,
             misses: 0,
         }
@@ -69,6 +71,11 @@ impl ChunkFetchClaim {
     pub fn complete(self, words: Vec<u32>) {
         let key = self.guard.finish();
         self.cache.complete_claimed(self.policy_claim, key, words);
+    }
+
+    pub fn fail(self, failure: FetchFailure) {
+        let key = self.guard.finish();
+        self.cache.fail_claimed(self.policy_claim, key, failure);
     }
 }
 
@@ -124,6 +131,7 @@ impl ChunkCache {
     pub fn preload(&self, request: &ChunkRequest, words: Vec<u32>) {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        inner.terminal_outcomes.remove(&key);
         let words: Arc<[u32]> = words.into();
         let evicted = inner.policy.preload(key.clone(), words.len());
         inner.words.insert(key, words);
@@ -149,7 +157,26 @@ impl ChunkCache {
         for evicted in evicted {
             inner.words.remove(&evicted);
         }
-        notify_chunk_waiters(&mut inner, &key, admitted);
+        let outcome = if admitted {
+            FetchOutcome::Ready
+        } else {
+            FetchOutcome::Failed(FetchFailure::not_admitted(
+                "fetched chunk exceeds the shared cache admission budget",
+            ))
+        };
+        notify_chunk_waiters(&mut inner, &key, outcome);
+    }
+
+    fn fail_claimed(
+        &self,
+        policy_claim: PolicyClaim<ChunkKey>,
+        key: ChunkKey,
+        failure: FetchFailure,
+    ) {
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        debug_assert_eq!(policy_claim.key(), &key);
+        inner.policy.abandon(&key);
+        notify_chunk_waiters(&mut inner, &key, FetchOutcome::Failed(failure));
     }
 
     /// Atomically claim responsibility for fetching a missing key. Exactly one concurrent pane
@@ -159,6 +186,7 @@ impl ChunkCache {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
         let policy_claim = inner.policy.claim(key.clone())?;
+        inner.terminal_outcomes.remove(&key);
         drop(inner);
         let abandoned_cache = self.clone();
         Some(ChunkFetchClaim {
@@ -172,7 +200,13 @@ impl ChunkCache {
                         .lock()
                         .expect("chunk cache lock poisoned");
                     inner.policy.abandon(&key);
-                    notify_chunk_waiters(&mut inner, &key, false);
+                    notify_chunk_waiters(
+                        &mut inner,
+                        &key,
+                        FetchOutcome::Failed(FetchFailure::cancelled(
+                            "shared chunk fetch owner was cancelled",
+                        )),
+                    );
                 }),
             ),
         })
@@ -187,24 +221,36 @@ impl ChunkCache {
     }
 
     /// Wait for the owner of this exact immutable chunk fetch. This is notification-driven so
-    /// hidden panes do not wake the browser every 10 ms while another pane owns the request.
-    /// `true` means the value is resident; `false` means the fetch was abandoned or completed
-    /// without cache admission, and the caller may retry, use its own transient value, or stop.
-    pub async fn wait_fetch(&self, request: &ChunkRequest) -> bool {
+    /// hidden panes do not wake the browser every 10 ms while another pane owns the request. The
+    /// typed outcome preserves whether a missing value is retryable, permanent, cancelled, or was
+    /// rejected by admission policy.
+    pub async fn wait_fetch(&self, request: &ChunkRequest) -> FetchOutcome {
         let key = Self::key(request);
         let receiver = {
             let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
             if inner.words.contains_key(&key) {
-                return true;
+                return FetchOutcome::Ready;
             }
             if !inner.policy.is_in_flight(&key) {
-                return false;
+                return inner
+                    .terminal_outcomes
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        FetchOutcome::Failed(FetchFailure::cancelled(
+                            "shared chunk fetch has no active owner",
+                        ))
+                    });
             }
             let (sender, receiver) = oneshot::channel();
             inner.waiters.entry(key).or_default().push(sender);
             receiver
         };
-        receiver.await.unwrap_or(false)
+        receiver.await.unwrap_or_else(|_| {
+            FetchOutcome::Failed(FetchFailure::cancelled(
+                "shared chunk fetch owner disappeared before publishing an outcome",
+            ))
+        })
     }
 
     pub fn pin(&self, request: &ChunkRequest) {
@@ -262,10 +308,23 @@ impl ChunkCache {
     }
 }
 
-fn notify_chunk_waiters(inner: &mut ChunkCacheInner, key: &ChunkKey, inserted: bool) {
+fn notify_chunk_waiters(inner: &mut ChunkCacheInner, key: &ChunkKey, outcome: FetchOutcome) {
+    match &outcome {
+        FetchOutcome::Ready => {
+            inner.terminal_outcomes.remove(key);
+        }
+        FetchOutcome::Failed(_) => {
+            if inner.terminal_outcomes.len() >= 4096 {
+                if let Some(candidate) = inner.terminal_outcomes.keys().next().cloned() {
+                    inner.terminal_outcomes.remove(&candidate);
+                }
+            }
+            inner.terminal_outcomes.insert(key.clone(), outcome.clone());
+        }
+    }
     if let Some(waiters) = inner.waiters.remove(key) {
         for waiter in waiters {
-            let _ = waiter.send(inserted);
+            let _ = waiter.send(outcome.clone());
         }
     }
 }

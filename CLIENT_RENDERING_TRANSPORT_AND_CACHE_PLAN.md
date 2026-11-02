@@ -261,14 +261,14 @@ Required correction:
 - [ ] Reproduce and record which initial/shared requests fail, starting with
       `2079_merged_registered`; retain route, typed error class, source/chunk identity, request
       generation and elapsed phase in diagnostics without placing noisy details in the ordinary UI.
-- [ ] Replace `retry_delay(Option<u16>)` with a typed retry classification owned by transport:
+- [x] Replace `retry_delay(Option<u16>)` with a typed retry classification owned by transport:
       retry browser/network transport failures and explicitly transient HTTP statuses such as 408,
       425, 429, 502, 503 and 504; do not retry contract, decode, authorization, not-found or
       deterministic validation failures.
-- [ ] Make the shared cache's single-flight state publish a typed terminal outcome (`Ready`,
+- [x] Make the shared cache's single-flight state publish a typed terminal outcome (`Ready`,
       `RetryableFailure`, `PermanentFailure`, or cancellation/supersession) rather than a Boolean.
       All waiters receive the original failure class without parsing an error string.
-- [ ] Define ownership recovery: after a retryable owner failure, exactly one admitted waiter may
+- [x] Define ownership recovery: after a retryable owner failure, exactly one admitted waiter may
       atomically claim the missing chunk and retry while the others keep waiting. A failed or
       cancelled claim must never remain permanently in flight or produce a false cache hit.
 - [ ] Use bounded exponential backoff with jitter and cancellation. A superseded dataset/tab/pane

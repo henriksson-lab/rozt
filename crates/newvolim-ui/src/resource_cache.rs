@@ -4,7 +4,7 @@
 //! exact keys, LRU ordering, byte budgets, in-flight fetch claims, and presentation pins.
 
 use futures::channel::oneshot;
-use newvolim_cache::{BoundedCachePolicy, ClaimGuard, PolicyClaim};
+use newvolim_cache::{BoundedCachePolicy, ClaimGuard, FetchFailure, FetchOutcome, PolicyClaim};
 use std::hash::Hash;
 use std::{
     cell::RefCell,
@@ -23,7 +23,8 @@ pub struct ResourceCacheMetrics {
 pub struct ResourceCache<K, V> {
     entries: HashMap<K, V>,
     policy: BoundedCachePolicy<K>,
-    waiters: HashMap<K, Vec<oneshot::Sender<bool>>>,
+    waiters: HashMap<K, Vec<oneshot::Sender<FetchOutcome>>>,
+    terminal_outcomes: HashMap<K, FetchOutcome>,
     size_of: fn(&V) -> usize,
 }
 
@@ -51,6 +52,17 @@ where
             cache
                 .borrow_mut()
                 .complete_claimed(self.policy_claim, key, value);
+        }
+    }
+
+    /// Finish this exact ownership claim without a value and publish the original typed failure to
+    /// all waiters.  Consuming the claim makes a later drop unable to overwrite that outcome.
+    pub fn fail(self, failure: FetchFailure) {
+        let key = self.guard.finish();
+        if let Some(cache) = self.cache.upgrade() {
+            cache
+                .borrow_mut()
+                .fail_claimed(self.policy_claim, key, failure);
         }
     }
 }
@@ -85,6 +97,7 @@ where
             entries: HashMap::new(),
             policy: BoundedCachePolicy::new(budget),
             waiters: HashMap::new(),
+            terminal_outcomes: HashMap::new(),
             size_of,
         }
     }
@@ -104,7 +117,9 @@ where
 
     /// Atomically claim responsibility for fetching an absent key.
     fn claim_fetch(&mut self, key: K) -> Option<PolicyClaim<K>> {
-        self.policy.claim(key)
+        let claim = self.policy.claim(key.clone())?;
+        self.terminal_outcomes.remove(&key);
+        Some(claim)
     }
 
     pub fn claim_shared(cache: &Rc<RefCell<Self>>, key: K) -> Option<FetchClaim<K, V>>
@@ -121,16 +136,19 @@ where
                 key,
                 Box::new(move |key| {
                     if let Some(cache) = weak.upgrade() {
-                        cache.borrow_mut().release_fetch(&key);
+                        cache.borrow_mut().release_fetch(
+                            &key,
+                            FetchFailure::cancelled("shared fetch owner was cancelled"),
+                        );
                     }
                 }),
             ),
         })
     }
 
-    fn release_fetch(&mut self, key: &K) {
+    fn release_fetch(&mut self, key: &K, failure: FetchFailure) {
         self.policy.abandon(key);
-        self.notify_waiters(key, false);
+        self.notify_waiters(key, FetchOutcome::Failed(failure));
     }
 
     pub fn is_in_flight(&self, key: &K) -> bool {
@@ -147,11 +165,25 @@ where
         for evicted in evicted {
             self.entries.remove(&evicted);
         }
-        self.notify_waiters(&key, admitted);
+        let outcome = if admitted {
+            FetchOutcome::Ready
+        } else {
+            FetchOutcome::Failed(FetchFailure::not_admitted(
+                "fetched value exceeds the shared cache admission budget",
+            ))
+        };
+        self.notify_waiters(&key, outcome);
+    }
+
+    fn fail_claimed(&mut self, policy_claim: PolicyClaim<K>, key: K, failure: FetchFailure) {
+        debug_assert!(policy_claim.key() == &key);
+        self.policy.abandon(&key);
+        self.notify_waiters(&key, FetchOutcome::Failed(failure));
     }
 
     /// Deliberate non-fetch insertion, used for already-local/precomputed resources.
     pub fn preload(&mut self, key: K, value: V) {
+        self.terminal_outcomes.remove(&key);
         let evicted = self.policy.preload(key.clone(), (self.size_of)(&value));
         self.entries.insert(key, value);
         for key in evicted {
@@ -187,28 +219,74 @@ where
         }
     }
 
-    fn notify_waiters(&mut self, key: &K, inserted: bool) {
+    fn notify_waiters(&mut self, key: &K, outcome: FetchOutcome) {
+        match &outcome {
+            FetchOutcome::Ready => {
+                self.terminal_outcomes.remove(key);
+            }
+            FetchOutcome::Failed(_) => {
+                if self.terminal_outcomes.len() >= 4096 {
+                    if let Some(candidate) = self.terminal_outcomes.keys().next().cloned() {
+                        self.terminal_outcomes.remove(&candidate);
+                    }
+                }
+                self.terminal_outcomes.insert(key.clone(), outcome.clone());
+            }
+        }
         if let Some(waiters) = self.waiters.remove(key) {
             for waiter in waiters {
-                let _ = waiter.send(inserted);
+                let _ = waiter.send(outcome.clone());
             }
         }
     }
 
-    /// Wait without polling for the owner of an immutable fetch to finish. `true` means the value
-    /// is resident; `false` means the owner was dropped, the cache was disposed, or the hard
-    /// budget declined admission, and the caller may retry, use its own transient value, or stop.
-    pub async fn wait_shared(cache: &Rc<RefCell<Self>>, key: K) -> bool {
-        let receiver = { cache.borrow_mut().subscribe_fetch(key.clone()) };
-        let Some(receiver) = receiver else {
-            return cache.borrow().entries.contains_key(&key);
+    /// Wait without polling for the owner of an immutable fetch to finish. The typed outcome keeps
+    /// the owner's original failure class available to every waiter and to a late subscriber.
+    pub async fn wait_shared(cache: &Rc<RefCell<Self>>, key: K) -> FetchOutcome {
+        let receiver = {
+            let mut cache = cache.borrow_mut();
+            if cache.entries.contains_key(&key) {
+                return FetchOutcome::Ready;
+            }
+            if !cache.policy.is_in_flight(&key) {
+                return cache
+                    .terminal_outcomes
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        FetchOutcome::Failed(FetchFailure::cancelled(
+                            "shared fetch has no active owner",
+                        ))
+                    });
+            }
+            cache.subscribe_fetch(key.clone())
         };
-        receiver.await.unwrap_or(false)
+        let Some(receiver) = receiver else {
+            return if cache.borrow().entries.contains_key(&key) {
+                FetchOutcome::Ready
+            } else {
+                cache
+                    .borrow()
+                    .terminal_outcomes
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        FetchOutcome::Failed(FetchFailure::cancelled(
+                            "shared fetch has no active owner",
+                        ))
+                    })
+            };
+        };
+        receiver.await.unwrap_or_else(|_| {
+            FetchOutcome::Failed(FetchFailure::cancelled(
+                "shared fetch owner disappeared before publishing an outcome",
+            ))
+        })
     }
 
     /// Subscribe while holding an outer cache wrapper's borrow. `None` means there is no owner to
     /// wait for (the value is already present or the fetch was abandoned).
-    fn subscribe_fetch(&mut self, key: K) -> Option<oneshot::Receiver<bool>> {
+    fn subscribe_fetch(&mut self, key: K) -> Option<oneshot::Receiver<FetchOutcome>> {
         if self.entries.contains_key(&key) || !self.policy.is_in_flight(&key) {
             return None;
         }
@@ -269,12 +347,15 @@ mod tests {
             let claim = ResourceCache::claim_shared(&cache, "a").unwrap();
             let waiting = ResourceCache::wait_shared(&cache, "a");
             drop(claim);
-            assert!(!waiting.await);
+            assert_eq!(
+                waiting.await,
+                FetchOutcome::Failed(FetchFailure::cancelled("shared fetch owner was cancelled"))
+            );
 
             let claim = ResourceCache::claim_shared(&cache, "a").unwrap();
             let waiting = ResourceCache::wait_shared(&cache, "a");
             claim.complete(vec![1]);
-            assert!(waiting.await);
+            assert_eq!(waiting.await, FetchOutcome::Ready);
 
             let bounded = Rc::new(RefCell::new(ResourceCache::new(1, |value: &Vec<u8>| {
                 value.len()
@@ -282,8 +363,55 @@ mod tests {
             let claim = ResourceCache::claim_shared(&bounded, "oversized").unwrap();
             let waiting = ResourceCache::wait_shared(&bounded, "oversized");
             claim.complete(vec![1, 2]);
-            assert!(!waiting.await, "self-evicted completion is not resident");
+            assert!(matches!(
+                waiting.await,
+                FetchOutcome::Failed(FetchFailure {
+                    kind: newvolim_cache::FetchFailureKind::NotAdmitted,
+                    ..
+                })
+            ));
             assert!(!bounded.borrow().contains(&"oversized"));
+        });
+    }
+
+    #[test]
+    fn retryable_owner_failure_wakes_all_waiters_and_one_new_owner_wins() {
+        futures::executor::block_on(async {
+            let cache = Rc::new(RefCell::new(ResourceCache::new(8, |value: &Vec<u8>| {
+                value.len()
+            })));
+            let owner = ResourceCache::claim_shared(&cache, "a").unwrap();
+            let first = ResourceCache::wait_shared(&cache, "a");
+            let second = ResourceCache::wait_shared(&cache, "a");
+            let failure = FetchFailure::retryable("temporary transport failure");
+            owner.fail(failure.clone());
+            assert_eq!(first.await, FetchOutcome::Failed(failure.clone()));
+            assert_eq!(second.await, FetchOutcome::Failed(failure));
+
+            let replacement = ResourceCache::claim_shared(&cache, "a").expect("one new owner");
+            assert!(ResourceCache::claim_shared(&cache, "a").is_none());
+            replacement.complete(vec![7]);
+            assert_eq!(cache.borrow_mut().get_cloned(&"a"), Some(vec![7]));
+        });
+    }
+
+    #[test]
+    fn permanent_owner_failure_preserves_the_original_terminal_error() {
+        futures::executor::block_on(async {
+            let cache = Rc::new(RefCell::new(ResourceCache::new(8, |value: &Vec<u8>| {
+                value.len()
+            })));
+            let owner = ResourceCache::claim_shared(&cache, "a").unwrap();
+            let waiting = ResourceCache::wait_shared(&cache, "a");
+            let failure = FetchFailure::permanent("server rejected the source authority");
+            owner.fail(failure.clone());
+
+            assert_eq!(waiting.await, FetchOutcome::Failed(failure.clone()));
+            assert_eq!(
+                ResourceCache::wait_shared(&cache, "a").await,
+                FetchOutcome::Failed(failure)
+            );
+            assert!(!cache.borrow().is_in_flight(&"a"));
         });
     }
 }

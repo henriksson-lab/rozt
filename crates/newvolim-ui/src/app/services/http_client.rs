@@ -6,7 +6,9 @@
 
 use crate::app::core::browser_error::js_error;
 use crate::transport::render::view_scope;
+use crate::transport::retry::TransportFailureClass;
 use leptos::prelude::window;
+use newvolim_cache::{FetchFailure, FetchFailureKind};
 use wasm_bindgen::JsCast;
 
 #[derive(Clone, Debug)]
@@ -38,11 +40,19 @@ impl<E> From<String> for RouteClientError<E> {
 }
 
 impl<E> RouteClientError<E> {
-    pub(in crate::app) const fn status_code(&self) -> Option<u16> {
-        match self {
-            Self::Decode { status, .. } | Self::Status { status, .. } => Some(*status),
-            Self::Contract(_) | Self::Transport { .. } => None,
-        }
+    /// Classify transport retry without flattening typed route failures into strings.  Contract,
+    /// decode and ordinary 4xx failures are deterministic for this request and must surface
+    /// immediately; network failures and explicitly transient HTTP statuses may be retried.
+    pub(in crate::app) const fn fetch_failure_kind(&self) -> FetchFailureKind {
+        let class = match self {
+            Self::Transport { .. } => TransportFailureClass::Network,
+            Self::Status { status, .. } => TransportFailureClass::HttpStatus(*status),
+            Self::Contract(_) => TransportFailureClass::Contract,
+            // A malformed successful response is permanent, while an explicitly transient HTTP
+            // status remains retryable even when its problem body could not be decoded.
+            Self::Decode { status, .. } => TransportFailureClass::response_decode(*status),
+        };
+        class.fetch_failure_kind()
     }
 }
 
@@ -74,6 +84,12 @@ impl<E: std::fmt::Debug> std::fmt::Display for RouteClientError<E> {
                 write!(formatter, "{method} {url}: HTTP {status}: {problem:?}")
             }
         }
+    }
+}
+
+impl<E: std::fmt::Debug> RouteClientError<E> {
+    pub(in crate::app) fn fetch_failure(&self) -> FetchFailure {
+        FetchFailure::new(self.fetch_failure_kind(), self.to_string())
     }
 }
 

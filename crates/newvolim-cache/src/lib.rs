@@ -7,6 +7,54 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, Weak};
 
+/// Why a shared immutable fetch ended without installing its value.  Cache adapters propagate
+/// this typed class to every waiter so transport policy never has to parse a secondary error
+/// string such as "fetch ended without inserting".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FetchFailureKind {
+    Retryable,
+    Permanent,
+    Cancelled,
+    NotAdmitted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FetchFailure {
+    pub kind: FetchFailureKind,
+    pub message: String,
+}
+
+impl FetchFailure {
+    pub fn new(kind: FetchFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn retryable(message: impl Into<String>) -> Self {
+        Self::new(FetchFailureKind::Retryable, message)
+    }
+
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self::new(FetchFailureKind::Permanent, message)
+    }
+
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::new(FetchFailureKind::Cancelled, message)
+    }
+
+    pub fn not_admitted(message: impl Into<String>) -> Self {
+        Self::new(FetchFailureKind::NotAdmitted, message)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FetchOutcome {
+    Ready,
+    Failed(FetchFailure),
+}
+
 /// Unforgeable ownership proof returned by [`BoundedCachePolicy::claim`].
 ///
 /// Payload adapters may clone the key for waiter/drop bookkeeping, but installing a fetched

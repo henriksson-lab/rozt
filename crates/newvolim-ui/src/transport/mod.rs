@@ -9,6 +9,7 @@ pub(crate) mod collections;
 pub(crate) mod core;
 pub(crate) mod jobs;
 pub(crate) mod render;
+pub(crate) mod retry;
 pub(crate) mod tracking;
 pub(crate) mod views;
 

@@ -5,6 +5,7 @@ use crate::lifecycle::{CancellationSource, CancellationToken, RequestToken, Reso
 #[cfg(target_arch = "wasm32")]
 use crate::resource_cache::PinGuard;
 use crate::resource_cache::{FetchClaim, ResourceCache};
+use newvolim_cache::FetchOutcome;
 #[cfg(target_arch = "wasm32")]
 use newvolim_protocol::OrthogonalPlane;
 use newvolim_protocol::{BinaryLabelTile, PinnedDatasetVersion};
@@ -102,7 +103,7 @@ impl RawChunkCache {
         ResourceCache::claim_shared(&self.0, self.key(request))
     }
 
-    pub(crate) async fn wait_for_fetch(&self, request: &RawChunkRequest) -> bool {
+    pub(crate) async fn wait_for_fetch(&self, request: &RawChunkRequest) -> FetchOutcome {
         ResourceCache::wait_shared(&self.0, self.key(request)).await
     }
 
@@ -205,7 +206,7 @@ impl RawSourcePlanCache {
         ResourceCache::claim_shared(&self.0, key)
     }
 
-    pub(crate) async fn wait(&self, key: SourcePlanKey) -> bool {
+    pub(crate) async fn wait(&self, key: SourcePlanKey) -> FetchOutcome {
         ResourceCache::wait_shared(&self.0, key).await
     }
 }
@@ -252,7 +253,7 @@ impl RawLabelTileCache {
         ResourceCache::claim_shared(&self.0, key.clone())
     }
 
-    pub(crate) async fn wait_for_fetch(&self, key: &RawLabelTileKey) -> bool {
+    pub(crate) async fn wait_for_fetch(&self, key: &RawLabelTileKey) -> FetchOutcome {
         ResourceCache::wait_shared(&self.0, key.clone()).await
     }
 }
@@ -327,39 +328,6 @@ pub(crate) struct PlaneSubscriberSnapshot<K> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlaneLoadSnapshot<K> {
     pub(crate) subscribers: Vec<PlaneSubscriberSnapshot<K>>,
-}
-
-/// Pure retry budget used by HTTP adapters. Delays are returned as data so the native state
-/// machine never owns a browser timer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlaneRetryState {
-    attempts: u32,
-    maximum_attempts: u32,
-    base_delay_ms: u32,
-}
-
-impl Default for PlaneRetryState {
-    fn default() -> Self {
-        Self {
-            attempts: 0,
-            maximum_attempts: 3,
-            base_delay_ms: 25,
-        }
-    }
-}
-
-impl PlaneRetryState {
-    pub(crate) fn retry_delay(&mut self, status_code: Option<u16>) -> Option<u32> {
-        if status_code != Some(429) || self.attempts >= self.maximum_attempts {
-            return None;
-        }
-        self.attempts += 1;
-        Some(self.base_delay_ms.saturating_mul(self.attempts))
-    }
-
-    pub(crate) fn attempts(self) -> u32 {
-        self.attempts
-    }
 }
 
 pub(crate) struct PlaneLoadCoordinator<K> {
@@ -568,16 +536,5 @@ mod tests {
         };
         assert!(!coordinator.accepts(pane, first, &"old"));
         assert!(coordinator.accepts(pane, current, &"new"));
-    }
-
-    #[test]
-    fn retry_policy_is_bounded_and_only_retries_rate_limits() {
-        let mut retry = PlaneRetryState::default();
-        assert_eq!(retry.retry_delay(Some(429)), Some(25));
-        assert_eq!(retry.retry_delay(Some(429)), Some(50));
-        assert_eq!(retry.retry_delay(Some(429)), Some(75));
-        assert_eq!(retry.retry_delay(Some(429)), None);
-        assert_eq!(retry.attempts(), 3);
-        assert_eq!(PlaneRetryState::default().retry_delay(Some(500)), None);
     }
 }
