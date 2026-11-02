@@ -126,7 +126,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
 
 - [x] Make protocol DTO identity feature-independent. Protocol owns one canonical API; optional
       implementation crates use adapters instead of substituting public Rust types by feature.
-- [ ] Remove serialized `usize/isize`; use validated fixed-width indices/counts and add a guard
+- [x] Remove serialized `usize/isize`; use validated fixed-width indices/counts and add a guard
       forbidding pointer-width wire fields.
 - [ ] Replace string-parsed render/admission/storage/progress failures with typed errors and enums;
       stringify only at API/UI boundaries.
