@@ -62,7 +62,7 @@ pub(crate) struct VolumeRenderFrame {
 #[cfg(feature = "renderer-native")]
 use newvolim_portable::session::LocalSession;
 #[cfg(feature = "renderer-native")]
-use newvolim_residency::points::MarkerSet;
+use newvolim_render::overlay::MarkerSet;
 #[cfg(feature = "renderer-native")]
 use palace_frame::{
     FrameSize, NativeMaskVolume, NativeProjectedMarker, ScalarPlacement, ScalarRenderMode,
@@ -256,7 +256,7 @@ pub(crate) fn palace_native_masks(markers: &MarkerSet) -> Option<Vec<NativeMaskV
 #[cfg(feature = "renderer-native")]
 pub(crate) fn palace_native_markers(
     markers: &MarkerSet,
-    camera: &newvolim_residency::points::ProjectionCamera,
+    camera: &newvolim_render::overlay::ProjectionCamera,
     size: FrameSize,
 ) -> Option<Vec<NativeProjectedMarker>> {
     if !markers.segments.is_empty() || markers.points.len() > 1_000_000 {
@@ -272,8 +272,8 @@ pub(crate) fn palace_native_markers(
                 let radius = (point.radius_world.max(0.0) * scale)
                     .max(point.radius_pixels)
                     .clamp(
-                        newvolim_residency::points::MIN_MARKER_RADIUS_PIXELS,
-                        newvolim_residency::points::MAX_MARKER_RADIUS_PIXELS,
+                        newvolim_render::overlay::MIN_MARKER_RADIUS_PIXELS,
+                        newvolim_render::overlay::MAX_MARKER_RADIUS_PIXELS,
                     );
                 (radius.is_finite() && scale.is_finite() && scale > 0.0).then_some(
                     NativeProjectedMarker {

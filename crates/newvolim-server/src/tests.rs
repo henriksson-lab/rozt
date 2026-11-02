@@ -99,7 +99,7 @@ use newvolim_protocol::{
     AnnotationLayerCreateRequest, CatalogScanStatus, DatasetList, DatasetListEntry, FrameRequest,
     FrameSocketRequest as SocketRequest, OperationPolicy, RenderView, VolumeRenderIntent,
 };
-use newvolim_residency::points::MarkerSet;
+use newvolim_render::overlay::MarkerSet;
 use newvolim_scene::authoring::Annotation as QuPathAnnotation;
 use palace_frame::render_local_zarr_with_camera_attachments;
 use palace_frame::{CameraControls, FrameSize};
@@ -1567,7 +1567,7 @@ fn server_volume_frame_is_the_portable_route_frame() {
 #[test]
 #[ignore = "requires local Vulkan"]
 fn native_palace_route_keeps_annotations_and_object_markers() {
-    use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MaskVolume};
+    use newvolim_render::overlay::{MarkerLayerStats, MarkerPoint, MaskVolume};
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("native-overlays.zarr");

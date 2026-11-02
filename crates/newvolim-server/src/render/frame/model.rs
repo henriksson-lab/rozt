@@ -4,7 +4,7 @@ use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
     ObjectOverlayRequest, RenderView, SelectedLabel3dRequest, VolumeRenderIntent,
 };
-use newvolim_residency::points::MarkerSet;
+use newvolim_render::overlay::MarkerSet;
 use palace_frame::{CameraControls, FrameSize};
 
 use crate::render::encoding::RenderedFrame;

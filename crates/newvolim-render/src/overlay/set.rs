@@ -1,3 +1,5 @@
+//! Revision-stable overlay packet shared by CPU and GPU render adapters.
+
 use super::marker_model::{MarkerLayerStats, MarkerPoint, MarkerSegment};
 use super::mask_model::{occupied_bounds, MaskVolume};
 

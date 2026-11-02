@@ -1,6 +1,6 @@
 //! Compare resident-image overlay resolve with the existing CPU geometry/composite oracle.
 use crate::session::LocalSession;
-use newvolim_residency::points::*;
+use newvolim_render::overlay::*;
 use palace_core::gpu::PortableFrameAttachments;
 use palace_wgpu::scene_overlays::SceneOverlayRenderer;
 
@@ -94,7 +94,8 @@ fn gpu_scene_overlay_matches_cpu_for_masks_markers_trails_and_transparency() {
         },
     ];
     for (case, set) in cases.iter().enumerate() {
-        let packet = prepare_scene_overlay_fragments(64, 48, &camera, set).unwrap();
+        let packet =
+            crate::render::palace::prepare_palace_scene_overlay(64, 48, &camera, set).unwrap();
         for alpha in [0u8, 120, 255] {
             for distance in [9., 10.0001, 13., 17., f32::INFINITY] {
                 let mut rgba = Vec::new();

@@ -5424,6 +5424,7 @@ dependencies = [
 name = "newvolim-render"
 version = "0.1.0"
 dependencies = [
+ "newvolim-protocol",
  "newvolim-scene",
  "serde",
 ]
@@ -5435,6 +5436,7 @@ dependencies = [
  "futures",
  "newvolim-cache",
  "newvolim-protocol",
+ "newvolim-render",
  "palace-core",
  "serde",
  "serde_json",

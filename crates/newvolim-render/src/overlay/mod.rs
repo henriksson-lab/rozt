@@ -1,4 +1,4 @@
-//! Detection markers in the 3D view.
+//! Detection markers and mask overlays in rendered 3D frames.
 //!
 //! Object tables (cFos-scale cell lists: 10^5–10^6 rows) are drawn as sphere-shaded screen-space
 //! discs splatted on the CPU into a finished volume frame. Scene compositors use
@@ -9,7 +9,7 @@
 //!
 //! Positions are Palace-local physical coordinates in ZYX order: the level-zero voxel position
 //! times the level-zero spacing, without the NGFF translation — exactly what the fitted camera
-//! basis (`palace_frame::CameraRayBasis`, the plan's [`crate::RayCamera`]) projects. The ray
+//! basis (`palace_frame::CameraRayBasis`, the plan's [`newvolim_protocol::RayCamera`]) projects. The ray
 //! distance of a projection supplies the private marker depth buffer used to order overlapping
 //! objects and track segments.
 
@@ -19,7 +19,8 @@ pub use camera::{MarkerProjection, ProjectionCamera};
 mod composite;
 pub use composite::{
     empty_frame, overlay_marker_set, overlay_marker_set_with_volume_depth,
-    prepare_scene_overlay_fragments, splat_marker_set, EMPTY_FRAME_RGBA,
+    prepare_scene_overlay_fragments, splat_marker_set, SceneOverlayFragments, SceneOverlayPass,
+    SceneOverlayPassKind, EMPTY_FRAME_RGBA,
 };
 
 mod math;

@@ -3,10 +3,10 @@
 //! Catalogue overlay datasets are discovered by the catalogue service. This module handles the
 //! different concern of loading scientific render payloads from an already selected dataset.
 
+use newvolim_render::overlay::{MarkerPoint, MarkerSegment, MarkerSet, MaskVolume};
 use newvolim_render::{
     planner::RenderIntent, OverlayLoadContext, OverlayLoadFailure, RenderExtensions,
 };
-use newvolim_residency::points::{MarkerPoint, MarkerSegment, MarkerSet, MaskVolume};
 
 enum ScientificOverlayPayload {
     Points(Vec<MarkerPoint>),

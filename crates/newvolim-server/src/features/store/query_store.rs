@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use newvolim_residency::points::MarkerSet;
+use newvolim_render::overlay::MarkerSet;
 
 use super::cache::BoundedLru;
 /// Owns the derived marker cache used by scene composition.

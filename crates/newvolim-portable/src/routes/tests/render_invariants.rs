@@ -397,7 +397,7 @@ fn fixture_palace_attachment_reaches_the_native_depth_aware_payload() {
 /// at the fitted camera's projection, and the 2D reply keeps the dataset geometry.
 #[test]
 fn hidden_image_layers_give_empty_frames_plans_and_slices_with_markers_on_top() {
-    use newvolim_residency::points::{MarkerPoint, ProjectionCamera, EMPTY_FRAME_RGBA};
+    use newvolim_render::overlay::{MarkerPoint, ProjectionCamera, EMPTY_FRAME_RGBA};
     let dir = tempfile::tempdir().unwrap();
     let root = chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
     let mut session = LocalSession::default();
@@ -449,7 +449,7 @@ fn hidden_image_layers_give_empty_frames_plans_and_slices_with_markers_on_top() 
         &session,
         request,
         empty_scene_frame(request).unwrap(),
-        &newvolim_residency::points::MarkerSet {
+        &newvolim_render::overlay::MarkerSet {
             points: vec![marker],
             ..Default::default()
         },

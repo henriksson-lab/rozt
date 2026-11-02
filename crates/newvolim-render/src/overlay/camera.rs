@@ -1,4 +1,4 @@
-use crate::RayCamera;
+use newvolim_protocol::RayCamera;
 
 use super::math::{dot, normalize};
 

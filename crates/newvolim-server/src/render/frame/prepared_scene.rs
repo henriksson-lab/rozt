@@ -6,7 +6,7 @@ use std::{
 
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{ObjectOverlayRequest, SelectedLabel3dRequest};
-use newvolim_residency::points::MarkerSet;
+use newvolim_render::overlay::MarkerSet;
 
 use crate::{
     annotation_store::owner::AnnotationStore,

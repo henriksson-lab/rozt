@@ -4,6 +4,7 @@
 //! attachment are explicit, so a streamed palace Vulkan frame and a direct WebGPU frame cannot
 //! silently disagree.
 
+pub mod overlay;
 pub mod planner;
 pub mod registry;
 

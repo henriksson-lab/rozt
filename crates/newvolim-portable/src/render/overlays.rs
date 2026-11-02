@@ -169,9 +169,9 @@ pub fn palace_annotation_primitives_for_route_into(
 pub fn session_marker_camera(
     session: &LocalSession,
     controls: CameraControls,
-) -> Result<newvolim_residency::points::ProjectionCamera, String> {
+) -> Result<newvolim_render::overlay::ProjectionCamera, String> {
     let (basis, _) = fitted_session_basis(session, controls)?;
-    Ok(newvolim_residency::points::ProjectionCamera {
+    Ok(newvolim_render::overlay::ProjectionCamera {
         origin: basis.origin,
         forward: basis.forward,
         right: basis.right,
@@ -186,7 +186,7 @@ pub fn empty_scene_frame(
     request: NativePortableDrawRequest,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
     let size = desktop_frame_size(request.width, request.height, 1)?;
-    let (rgba, depth) = newvolim_residency::points::empty_frame(size.width, size.height);
+    let (rgba, depth) = newvolim_render::overlay::empty_frame(size.width, size.height);
     palace_core::gpu::PortableFrameAttachments::new(size.width, size.height, rgba, depth)
         .ok_or_else(|| "empty frame attachments are invalid".to_owned())
 }

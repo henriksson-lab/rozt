@@ -127,7 +127,7 @@ pub fn pick_native_portable_scene_annotation_for_session(
     // The frame the scene render command displays for this request, in its own order of
     // preference — the demand-driven frame over the whole level when it is available, which a
     // region-bounded static packet is not the same surface as.
-    let markers = newvolim_residency::points::MarkerSet::default();
+    let markers = newvolim_render::overlay::MarkerSet::default();
     let (plan, mut receipt) =
         planned_scene_route_frame(session, request.draw, &markers, true, false)?;
     let composition = plan.composition_for(&receipt.backend_composition);

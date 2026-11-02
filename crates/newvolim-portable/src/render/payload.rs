@@ -8,7 +8,7 @@ use super::overlays::{
     depth_aware_annotation_batch_pick, palace_annotation_primitives,
     palace_annotation_primitives_for_route, session_marker_camera,
 };
-use super::palace::palace_annotated_scene_on_adapter;
+use super::palace::{palace_annotated_scene_on_adapter, prepare_palace_scene_overlay};
 use super::projection::{
     native_portable_scene_camera_draw_for_session, palace_scalar_encoding,
     render_palace_portable_camera_draw,
@@ -16,6 +16,7 @@ use super::projection::{
 use super::rays::portable_world_camera;
 use super::transfer::portable_opacity_reference;
 use crate::session::LocalSession;
+use newvolim_render::overlay as render_overlay;
 use palace_frame::{CameraControls, FrameSize};
 
 type DirectRouteExecutor = fn(
@@ -328,7 +329,7 @@ pub fn scene_route_frame_for_display(
 pub fn scene_route_frame_for_display_with_markers(
     session: &LocalSession,
     request: NativePortableDrawRequest,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
 ) -> Result<(palace_core::gpu::PortableFrameAttachments, RouteRenderer), String> {
     let frame = scene_route_frame_for_display_with_markers_report(session, request, markers)?;
     Ok((frame.attachments, frame.renderer))
@@ -338,7 +339,7 @@ pub fn scene_route_frame_for_display_with_markers(
 pub fn scene_route_frame_for_display_with_markers_report(
     session: &LocalSession,
     request: NativePortableDrawRequest,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
 ) -> Result<ExecutedRenderReceipt, String> {
     if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
         let frame = scene_route_frame_inner(session, request, false)?;
@@ -358,12 +359,7 @@ pub fn scene_route_frame_for_display_with_markers_report(
     let frame = if session.portable_recorder().is_some() {
         let controls = overlay_camera_controls(request)?;
         let camera = session_marker_camera(session, controls)?;
-        let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
-            request.width,
-            request.height,
-            &camera,
-            markers,
-        )?;
+        let packet = prepare_palace_scene_overlay(request.width, request.height, &camera, markers)?;
         scene_route_frame_inner(&session.with_prepared_scene_overlay(packet), request, false)?
     } else {
         scene_route_frame_inner(
@@ -392,7 +388,7 @@ pub fn scene_route_frame_for_display_with_markers_report(
 pub fn execute_scene_route_frame_for_display_with_markers(
     session: &LocalSession,
     request: NativePortableDrawRequest,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
     plan: &newvolim_render::planner::PlannedRender,
 ) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
     let registry = newvolim_render::RenderExtensions::builtin().renderers();
@@ -416,13 +412,8 @@ pub fn execute_scene_route_frame_for_display_with_markers(
             .map_err(|message| RouteBackendFailure { renderer, message })?;
         let camera = session_marker_camera(session, controls)
             .map_err(|message| RouteBackendFailure { renderer, message })?;
-        let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
-            request.width,
-            request.height,
-            &camera,
-            markers,
-        )
-        .map_err(|message| RouteBackendFailure { renderer, message })?;
+        let packet = prepare_palace_scene_overlay(request.width, request.height, &camera, markers)
+            .map_err(|message| RouteBackendFailure { renderer, message })?;
         session.with_prepared_scene_overlay(packet)
     } else {
         session.with_deferred_portable_annotations()
@@ -449,7 +440,7 @@ pub fn execute_scene_route_frame_for_display_with_markers(
 #[cfg(test)]
 fn receipt_for_renderer(
     session: &LocalSession,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
     renderer: RouteRenderer,
     composition: &newvolim_render::ExecutedComposition,
 ) -> Result<newvolim_render::planner::ExecutedRenderReceipt, String> {
@@ -486,7 +477,7 @@ impl newvolim_render::planner::RenderScene for LocalSession {
 /// executors. This is the only translation from session/overlay state into renderer semantics.
 pub fn scene_render_plan(
     session: &LocalSession,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
     wants_depth: bool,
     include_session_overlays: bool,
     palace_native_available: bool,
@@ -515,7 +506,7 @@ pub fn scene_render_plan(
 pub fn execute_portable_render_plan(
     session: &LocalSession,
     request: NativePortableDrawRequest,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
     render_plan: &newvolim_render::planner::RenderPlan,
 ) -> Result<
     (
@@ -556,7 +547,7 @@ pub fn execute_portable_render_plan(
 pub fn planned_scene_route_frame(
     session: &LocalSession,
     request: NativePortableDrawRequest,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
     wants_depth: bool,
     include_session_overlays: bool,
 ) -> Result<
@@ -578,7 +569,7 @@ pub fn planned_scene_route_frame(
 
 fn backend_composition(
     session: &LocalSession,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
     attachments: &palace_core::gpu::PortableFrameAttachments,
 ) -> newvolim_render::ExecutedComposition {
     use newvolim_render::{CompositionOwner, CompositionSemantic};
@@ -641,7 +632,7 @@ fn scene_route_frame_inner(
     let mut failures = Vec::new();
     let render_plan = scene_render_plan(
         session,
-        &newvolim_residency::points::MarkerSet::default(),
+        &render_overlay::MarkerSet::default(),
         true,
         true,
         false,
@@ -952,7 +943,7 @@ pub fn render_native_portable_scene_camera_draw_for_session(
     // One frame decision for display and pick alike (`scene_route_frame`): renderer-driven
     // demand first — the scene pass decides which chunks it needs, so the webview-supplied chunk
     // region is not consulted — then the region-based Palace scene, then the native recorder.
-    let markers = newvolim_residency::points::MarkerSet::default();
+    let markers = render_overlay::MarkerSet::default();
     let (plan, mut receipt) = planned_scene_route_frame(session, request, &markers, false, true)?;
     let attachments = composite_scene_overlays(
         session,
@@ -1059,7 +1050,7 @@ pub fn composite_scene_overlays(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     mut frame: palace_core::gpu::PortableFrameAttachments,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
     annotations: bool,
     physical_surfaces_are_integrated: bool,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
@@ -1092,12 +1083,8 @@ pub fn composite_scene_overlays(
     #[cfg(feature = "gpu-runtime")]
     if let Some(recorder) = session.portable_recorder() {
         if frame.annotation_revision.is_none() {
-            let overlay = newvolim_residency::points::prepare_scene_overlay_fragments(
-                request.width,
-                request.height,
-                &camera,
-                markers,
-            )?;
+            let overlay =
+                prepare_palace_scene_overlay(request.width, request.height, &camera, markers)?;
             let vectors = if annotations {
                 session
                     .portable_world_annotations()
@@ -1129,7 +1116,7 @@ pub fn composite_scene_overlays(
     if frame.annotation_revision.is_some() {
         return Err("detection overlays must precede vector annotations".into());
     }
-    newvolim_residency::points::overlay_marker_set_with_volume_depth(
+    render_overlay::overlay_marker_set_with_volume_depth(
         &mut frame.rgba,
         &frame.first_opacity_distance,
         frame.width,
@@ -1154,7 +1141,7 @@ pub fn composite_scene_overlays(
 pub fn scene_overlays_need_depth(
     session: &LocalSession,
     request: NativePortableDrawRequest,
-    markers: &newvolim_residency::points::MarkerSet,
+    markers: &render_overlay::MarkerSet,
 ) -> Result<bool, String> {
     if !(markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty()) {
         return Ok(true);

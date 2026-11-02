@@ -2288,7 +2288,7 @@ fn portable_fallback_composites_world_graphs_without_changing_depth() {
 #[test]
 #[ignore = "requires a local WGPU adapter"]
 fn fused_detection_overlays_precede_complete_graphs_with_one_final_frame() {
-    use newvolim_residency::points::{
+    use newvolim_render::overlay::{
         overlay_marker_set_with_volume_depth, MarkerPoint, MarkerSet, MaskVolume,
     };
     let dir = tempfile::tempdir().unwrap();

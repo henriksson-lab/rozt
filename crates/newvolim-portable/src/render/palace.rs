@@ -1,6 +1,38 @@
 use super::model::NativePortableDrawRequest;
 use super::rays::portable_world_camera;
 use crate::session::LocalSession;
+
+/// Backend adapter from renderer-owned CPU fragments to Palace's GPU packet. Renderer models and
+/// compositors remain Palace-independent; only this boundary knows Palace packet identities.
+pub(crate) fn prepare_palace_scene_overlay(
+    width: u32,
+    height: u32,
+    camera: &newvolim_render::overlay::ProjectionCamera,
+    set: &newvolim_render::overlay::MarkerSet,
+) -> Result<palace_core::gpu::scene_overlay::SceneOverlayPacket, String> {
+    use newvolim_render::overlay::SceneOverlayPassKind as RenderKind;
+    use palace_core::gpu::scene_overlay::{SceneOverlayKind, SceneOverlayPacket, SceneOverlayPass};
+
+    let fragments =
+        newvolim_render::overlay::prepare_scene_overlay_fragments(width, height, camera, set)?;
+    let pixels = fragments
+        .width
+        .checked_mul(fragments.height)
+        .ok_or("scene-overlay dimensions overflow")?;
+    let passes = fragments
+        .passes
+        .iter()
+        .map(|pass| {
+            let kind = match pass.kind {
+                RenderKind::MaskSamples => SceneOverlayKind::MaskSamples,
+                RenderKind::OrderedLayers => SceneOverlayKind::OrderedLayers,
+            };
+            SceneOverlayPass::new(kind, pass.words.clone(), pixels)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    SceneOverlayPacket::new(fragments.id, fragments.width, fragments.height, passes)
+}
+
 pub(super) fn palace_annotated_scene_on_adapter(
     session: &LocalSession,
     request: NativePortableDrawRequest,

@@ -10,10 +10,10 @@ use newvolim_portable::{
     session::LocalSession,
 };
 use newvolim_protocol::VolumeRenderIntent;
+use newvolim_render::overlay::MarkerSet;
 use newvolim_render::planner::{
     finish_composition, CompositionSemantic, ExecutedComposition, OverlayOwner, RenderBackend,
 };
-use newvolim_residency::points::MarkerSet;
 #[cfg(feature = "renderer-native")]
 use palace_frame::{render_local_zarr_with_camera_attachments, ProgressiveFramePolicy};
 use palace_frame::{CameraControls, FrameSize};

@@ -26,3 +26,4 @@ overlay-masks = []
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 newvolim-scene = { path = "../newvolim-scene" }
+newvolim-protocol = { path = "../newvolim-protocol", default-features = false }

@@ -1,4 +1,4 @@
-//! Composition of masks, track segments, and markers with volume frames.
+//! Render-owned composition of masks, track segments, and markers with volume frames.
 
 use super::camera::{camera_ray, ProjectionCamera};
 use super::marker::splat_markers;
@@ -8,9 +8,40 @@ use super::mask::{
 };
 use super::segment::splat_segments;
 use super::set::MarkerSet;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 /// The colour of a frame pixel whose ray met nothing.
 pub const EMPTY_FRAME_RGBA: [u8; 4] = [0, 0, 0, 0];
+
+/// Backend-neutral CPU overlay record kind. Backend adapters convert this exhaustive render
+/// contract into Palace/WGPU-specific packets; renderer-core never owns a backend packet type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SceneOverlayPassKind {
+    MaskSamples,
+    OrderedLayers,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneOverlayPass {
+    pub kind: SceneOverlayPassKind,
+    pub words: Arc<[u32]>,
+}
+
+/// Camera-dependent CPU overlay fragments, reusable without a volume-frame readback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneOverlayFragments {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub passes: Arc<[SceneOverlayPass]>,
+}
+
+impl SceneOverlayFragments {
+    pub const MAX_BYTES: usize = 256 * 1024 * 1024;
+}
 
 /// An empty frame of the right size: transparent background and no first-opacity hit.
 pub fn empty_frame(width: u32, height: u32) -> (Vec<u8>, Vec<f32>) {
@@ -63,12 +94,7 @@ pub fn prepare_scene_overlay_fragments(
     height: u32,
     camera: &ProjectionCamera,
     set: &MarkerSet,
-) -> Result<palace_core::gpu::scene_overlay::SceneOverlayPacket, String> {
-    use palace_core::gpu::scene_overlay::{SceneOverlayKind, SceneOverlayPacket, SceneOverlayPass};
-    use std::sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    };
+) -> Result<SceneOverlayFragments, String> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let pixels = width
         .checked_mul(height)
@@ -103,18 +129,19 @@ pub fn prepare_scene_overlay_fragments(
                         u32::from_le_bytes(mask.color_at(voxel)),
                         shade.to_bits(),
                     ]);
-                    if total_bytes.saturating_add(words.len() * 4) > SceneOverlayPacket::MAX_BYTES {
+                    if total_bytes.saturating_add(words.len() * 4)
+                        > SceneOverlayFragments::MAX_BYTES
+                    {
                         return Err("scene-overlay fragment budget exceeded".into());
                     }
                 }
             }
             total_bytes += words.len() * 4;
             if !words.is_empty() {
-                passes.push(SceneOverlayPass::new(
-                    SceneOverlayKind::MaskSamples,
-                    words.into(),
-                    pixels,
-                )?);
+                passes.push(SceneOverlayPass {
+                    kind: SceneOverlayPassKind::MaskSamples,
+                    words: words.into(),
+                });
             }
         }
     } else {
@@ -156,22 +183,21 @@ pub fn prepare_scene_overlay_fragments(
                 object_depth[i].to_bits(),
                 u32::from_le_bytes(objects[i * 4..i * 4 + 4].try_into().unwrap()),
             ]);
-            if words.len() * 4 > SceneOverlayPacket::MAX_BYTES {
+            if words.len() * 4 > SceneOverlayFragments::MAX_BYTES {
                 return Err("scene-overlay fragment budget exceeded".into());
             }
         }
-        passes.push(SceneOverlayPass::new(
-            SceneOverlayKind::OrderedLayers,
-            Arc::from(words),
-            pixels,
-        )?);
+        passes.push(SceneOverlayPass {
+            kind: SceneOverlayPassKind::OrderedLayers,
+            words: Arc::from(words),
+        });
     }
-    SceneOverlayPacket::new(
-        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+    Ok(SceneOverlayFragments {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         width,
         height,
-        passes,
-    )
+        passes: passes.into(),
+    })
 }
 
 /// Composite masks, points and trails with the image volume in ray-distance order.

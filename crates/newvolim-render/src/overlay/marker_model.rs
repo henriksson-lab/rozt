@@ -1,4 +1,4 @@
-//! Marker and trail-segment data models.
+//! Marker and trail-segment data models owned by the renderer.
 
 /// One marker: where, how big and what colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
