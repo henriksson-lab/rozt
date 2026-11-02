@@ -34,7 +34,7 @@ impl RenderLifecycleController {
         self,
         message: newvolim_protocol::FrameSocketBinaryCommand,
     ) -> Result<(), String> {
-        let bytes = crate::api::encode_websocket_binary::<
+        let bytes = crate::api::core::encode_websocket_binary::<
             newvolim_api_contracts::endpoints::FrameSocket,
         >(&message)?;
         let Some(socket) = self.resources.render().transport().socket() else {

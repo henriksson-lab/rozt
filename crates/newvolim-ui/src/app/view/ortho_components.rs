@@ -900,12 +900,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                                 .dispatch(AnnotationCommand::SelectObject(pending.annotation));
                         }
                         AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
-                            session.edit_sam_prompts(crate::app::SamPromptEdit::AddPoint(
-                                SamPointPrompt {
+                            session.edit_sam_prompts(
+                                crate::segmentation_state::PromptEdit::AddPoint(SamPointPrompt {
                                     xy: pending.at,
                                     positive: pending.tool == AnnotationTool::SamPositive,
-                                },
-                            ));
+                                }),
+                            );
                         }
                         AnnotationTool::Select => {
                             session
@@ -1054,10 +1054,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         points[0][0].max(points[1][0]),
                         points[0][1].max(points[1][1]),
                     ];
-                    session.edit_sam_prompts(crate::app::SamPromptEdit::AddBox(SamBoxPrompt {
-                        min_xy,
-                        max_xy,
-                    }));
+                    session.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddBox(
+                        SamBoxPrompt { min_xy, max_xy },
+                    ));
                 }
                 session
                     .resources
@@ -1105,7 +1104,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .segmentation()
                             .apply(crate::app::SegmentationCommand::CorrectionAdded(stroke));
                     } else {
-                        session.edit_sam_prompts(crate::app::SamPromptEdit::AddMaskStroke(stroke));
+                        session.edit_sam_prompts(
+                            crate::segmentation_state::PromptEdit::AddMaskStroke(stroke),
+                        );
                     }
                 }
                 session

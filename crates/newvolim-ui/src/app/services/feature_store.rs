@@ -5,14 +5,13 @@ use crate::api::{
     PaneTrails, PerPlane, RegionCount, ReviewSummary, SegmentMapStatus, SegmentationSummary,
     TrackDetail, TrackSeries, TrackingSummary, TrashEntry,
 };
-use crate::app::tracking_state::{self, SeriesMode, TrackScope};
 use crate::app::{
     Arc, FeatureManifestSnapshot, LabelUiState, LayerPresentation, LayerRuntime, ObjectDisplayMode,
     ObjectPresentation, Plane, SeriesState, TrackSelection, TrailSettings,
 };
 use crate::label_identity::transition_payload;
-pub(in crate::app) use crate::label_presentation::Label3dMode;
-use crate::label_presentation::MergePick;
+use crate::label_presentation::{Label3dMode, MergePick};
+use crate::tracking_state::{self, SeriesMode, TrackScope};
 use leptos::prelude::*;
 use newvolim_protocol::TraceGraphData;
 use std::collections::HashMap;

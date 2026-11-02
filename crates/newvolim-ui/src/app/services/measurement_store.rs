@@ -1,8 +1,8 @@
 //! Measurement, gating and object-review domain service.
 
 use crate::api::{ObjectOverlayRequest, PerPlane, SelectedLabel3dRequest};
-use crate::app::feature_store::{FeatureEffects, LayerId};
 use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
+use crate::app::services::feature_store::{FeatureEffects, LayerId};
 use crate::app::{
     Arc, DatasetTabId, FeatureCommand, FrameGate, GateClause, GateEditorState, GatePlotKind,
     GatePlotResponse, GatePlotSpec, HashMap, LabelPaintConflictPolicy, LineProfileResponse,

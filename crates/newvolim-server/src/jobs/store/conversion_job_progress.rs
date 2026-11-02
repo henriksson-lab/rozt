@@ -1,4 +1,6 @@
-use super::{now_ms, Arc, AtomicBool, AtomicU64, JobStore, Ordering};
+use super::persistence::now_ms;
+use super::{Arc, JobStore};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub(super) struct ConversionJobProgress {

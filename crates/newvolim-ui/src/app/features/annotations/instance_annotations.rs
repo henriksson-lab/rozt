@@ -1,12 +1,12 @@
 //! Native annotations remain attached to their source; display copies are view-local.
 //! Annotation capability operations and views.
 use super::placement::effective_placement;
-use crate::api::{self as api, OrthogonalPlane as Plane};
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{LandmarkPosition, LayerChannelSummary};
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
-use crate::app::http_client::get_route;
 use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::http_client::get_route;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use leptos::task::spawn_local;

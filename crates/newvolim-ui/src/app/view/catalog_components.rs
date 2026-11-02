@@ -1,6 +1,5 @@
 //! Catalog and login views.
 use super::metadata_components::{metadata_property_text, BulkMetadataEditor, ImageMetadataEditor};
-use crate::api;
 use crate::api::{
     CatalogCreateDirectoryRequest, CatalogMoveDatasetsRequest, CatalogSourceKind,
     CompatibleJobDefinitionsRequest, CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
@@ -11,7 +10,7 @@ use crate::app::core::catalog_persistence::{
     save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
 };
 use crate::app::core::job_support::job_dataset_inputs;
-use crate::app::http_client::{get_route, post_route};
+use crate::app::services::http_client::{get_route, post_route};
 use crate::catalog::{
     CatalogProjection, CatalogQuery, CatalogRowKind, CatalogTreeState, MetadataOperator,
     MetadataPredicate,
@@ -223,7 +222,9 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
         let connection = session.request_authority().connection_generation();
         let generation = directories_generation.get_value().wrapping_add(1).max(1);
         directories_generation.set_value(generation);
-        let target = api::route_target::<newvolim_api_contracts::endpoints::CatalogDirectories>(
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::CatalogDirectories,
+        >(
             &origin,
             &newvolim_api_contracts::endpoints::CatalogSourcePath {
                 source: source.clone(),
@@ -314,7 +315,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
             let request = CompatibleJobDefinitionsRequest {
                 inputs: job_dataset_inputs("", &dataset_ids),
             };
-            let target = api::route_target::<
+            let target = crate::api::core::route_target::<
                 newvolim_api_contracts::endpoints::CompatibleJobDefinitionsRoute,
             >(
                 &origin,
@@ -458,7 +459,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                                 output: None,
                             };
                             spawn_local(async move {
-                                let target = api::route_target::<newvolim_api_contracts::endpoints::CreateJobLaunchDraft>(&origin, &newvolim_protocol::NoParameters {}, &newvolim_protocol::NoParameters {});
+                                let target = crate::api::core::route_target::<newvolim_api_contracts::endpoints::CreateJobLaunchDraft>(&origin, &newvolim_protocol::NoParameters {}, &newvolim_protocol::NoParameters {});
                                 match match target { Ok(target) => post_route(&target, &request).await, Err(error) => Err(error.into()) } {
                                     Ok(draft) if session.accepts_connection(connection, &origin) && launch_generation.get_value() == generation => {
                                         if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
@@ -646,7 +647,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             organizing.set(true);
                             session.dispatch_ui(crate::app::SessionUiCommand::ErrorChanged(None));
                             spawn_local(async move {
-                                let target=api::route_target::<newvolim_api_contracts::endpoints::CatalogCreateDirectory>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
+                                let target=crate::api::core::route_target::<newvolim_api_contracts::endpoints::CatalogCreateDirectory>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
                                 let result=match target { Ok(target) => post_route(&target,&CatalogCreateDirectoryRequest{source_id:source_id.clone(),parent,name:name.clone()}).await, Err(error) => Err(error.into()) };
                                 match result {
                                     Ok(list) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_request_is_current(request_generation)=>{
@@ -691,14 +692,14 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             session.dispatch_ui(crate::app::SessionUiCommand::ErrorChanged(None));
                             session.dispatch_ui(crate::app::SessionUiCommand::StatusChanged(format!("Moving {} image{}…",datasets.len(),if datasets.len()==1{""}else{"s"})));
                             spawn_local(async move {
-                                let target=api::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
+                                let target=crate::api::core::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
                                 match match target { Ok(target) => post_route(&target,&CatalogMoveDatasetsRequest{source_id:source_id.clone(),datasets,destination}).await, Err(error) => Err(error.into()) } {
                                     Ok(list) if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation=>{
                                         session.apply_dataset_list(list);
                                         session.catalog_view.apply(crate::app::CatalogViewCommand::SelectionCleared);
                                         move_open.set(false);
                                         session.dispatch_ui(crate::app::SessionUiCommand::StatusChanged("Images moved".into()));
-                                        if let Ok(target)=api::route_target::<newvolim_api_contracts::endpoints::CatalogDirectories>(&origin,&newvolim_api_contracts::endpoints::CatalogSourcePath{source:source_id.clone()},&newvolim_protocol::NoParameters {}) { if let Ok(list)=get_route(&target).await { if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation {session.catalog_view.apply(crate::app::CatalogViewCommand::DirectoriesLoaded(list.directories));} } }
+                                        if let Ok(target)=crate::api::core::route_target::<newvolim_api_contracts::endpoints::CatalogDirectories>(&origin,&newvolim_api_contracts::endpoints::CatalogSourcePath{source:source_id.clone()},&newvolim_protocol::NoParameters {}) { if let Ok(list)=get_route(&target).await { if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation {session.catalog_view.apply(crate::app::CatalogViewCommand::DirectoriesLoaded(list.directories));} } }
                                     }
                                     Ok(_)=>{}
                                     Err(message) if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation=>session.fail(message.to_string()),

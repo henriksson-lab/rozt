@@ -42,7 +42,10 @@ mod upload_store;
 mod vessel_tracing;
 mod view_store;
 use crate::catalog::index::CatalogIndex;
-use crate::jobs::store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
+use crate::jobs::store::{
+    model::{DatasetPublication, JobOutputRoot, ModelJobConfig},
+    JobStore,
+};
 use annotation_snapshot_store::AnnotationSnapshotStore;
 use annotation_store::{AnnotationLayer, AnnotationStore};
 use auth_store::{AuthStore, Identity};

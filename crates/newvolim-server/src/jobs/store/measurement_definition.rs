@@ -1,3 +1,4 @@
+use super::model::{OwnedArtifact, OwnedArtifactInventory};
 use newvolim_protocol::{
     BuiltinJobDefinition, JobDefinition as TypedJobDefinition, JobManifest, JobResultDocument,
     MeasureLabelsJob, MeasureLabelsJobPayload, PublicationMode,
@@ -8,8 +9,8 @@ use super::{
     decode_job_payload, descriptor, legacy_dataset, legacy_string, legacy_u64, push_owned,
     ArtifactCallback, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
     JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
-    OwnedArtifact, OwnedArtifactInventory, PayloadBindingHints, PayloadBindingsCallback,
-    ResultDecoderCallback, SeparateOutputStaging, ServerJobDefinition, ValidationCallback,
+    PayloadBindingHints, PayloadBindingsCallback, ResultDecoderCallback, SeparateOutputStaging,
+    ServerJobDefinition, ValidationCallback,
 };
 
 fn measure_payload_bindings(payload: &Value) -> Result<PayloadBindingHints, String> {

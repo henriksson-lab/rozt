@@ -5,7 +5,6 @@ use crate::api::{
 };
 use crate::app::application::session::Session;
 use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
-use crate::app::features::tracking::state::is_identity_column;
 #[cfg(feature = "ui-pane-gating")]
 use crate::app::features::tracking::view::GateScopeControls;
 use crate::app::view::browser_geometry::{
@@ -18,6 +17,7 @@ use crate::app::view::workspace_components::{
 };
 use crate::cube::CubeView;
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
+use crate::tracking_state::is_identity_column;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use crate::workspace_presentation::Renderer;
 use leptos::prelude::*;

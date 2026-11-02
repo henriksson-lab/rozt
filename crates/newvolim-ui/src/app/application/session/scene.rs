@@ -1,19 +1,22 @@
 //! Scene state and request authority orchestration for the active session.
+use super::Session;
 use crate::api::{
     AnalysisView, GateClause, LabelInspection, MovieCamera, MovieChannelState, MovieLabelState,
     MovieLayerKind, MovieLayerState, MovieOverlayState, MovieProjection, MovieSelectedLabel3dMode,
     PerPlane, SavedChannelWindow, SavedGatePlot, SavedImageInstance, SceneSnapshot, ViewerSnapshot,
     WorkspaceView, VIEWER_SNAPSHOT_VERSION,
 };
-use crate::app::feature_store::Label3dMode;
-use crate::app::http_client::{get_route, post_route};
-use crate::app::{
-    api, apply_saved_pane, effective_placement, instance_overlays, load_gate, save_gate,
-    save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
-    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, Session, WorkspaceRequestIdentity,
-};
+use crate::app::core::{camera::Camera, workspace_request::WorkspaceRequestIdentity};
+use crate::app::features::annotations::{instance_overlays, placement::effective_placement};
+use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::http_client::{get_route, post_route};
+use crate::app::{apply_saved_pane, load_gate, save_gate, save_pane_preset, spawn_local};
+use crate::dataset_workspace::DatasetCommand;
+use crate::label_presentation::Label3dMode;
+use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
 use crate::workspace_presentation::Renderer;
 use leptos::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 fn movie_label_mode(value: Label3dMode) -> MovieSelectedLabel3dMode {
     match value {
@@ -61,7 +64,7 @@ impl Session {
         let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let result = async {
-                let target = api::route_target::<
+                let target = crate::api::core::route_target::<
                     newvolim_api_contracts::endpoints::AnnotationSnapshotsList,
                 >(
                     &identity.origin,
@@ -634,7 +637,9 @@ impl Session {
         let presentation = self.resources.presentation();
         spawn_local(async move {
             let result = async {
-                let target = api::route_target::<newvolim_api_contracts::endpoints::MoviesList>(
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::MoviesList,
+                >(
                     &identity.origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {
                         dataset: identity.route_name.clone(),
@@ -1073,7 +1078,7 @@ impl Session {
             .set("Validating comparison sources and restoring placement…".into());
         spawn_local(async move {
             let result = async {
-                let target = api::route_target::<
+                let target = crate::api::core::route_target::<
                     newvolim_api_contracts::endpoints::DisplayComparisonRestore,
                 >(
                     &identity.origin,

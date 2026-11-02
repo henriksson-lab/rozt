@@ -34,9 +34,9 @@ impl UploadSubmissionCoordinator {
                 size: file.size() as u64,
             }],
         };
-        let create = api::route_target::<newvolim_api_contracts::endpoints::UploadsCreate>(
-            &origin, &empty, &empty,
-        )?;
+        let create = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::UploadsCreate,
+        >(&origin, &empty, &empty)?;
         let upload: UploadSessionSummary = post_route(&create, &request)
             .await
             .map_err(|error| error.to_string())?;
@@ -50,14 +50,15 @@ impl UploadSubmissionCoordinator {
             let buffer = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
                 .await
                 .map_err(js_error)?;
-            let target = api::route_target::<newvolim_api_contracts::endpoints::UploadsAppend>(
-                &origin,
-                &newvolim_api_contracts::endpoints::UploadChunkPath {
-                    id: upload.id.clone(),
-                    index: 0,
-                },
-                &newvolim_api_contracts::endpoints::UploadOffsetQuery { offset },
-            )?;
+            let target =
+                crate::api::core::route_target::<newvolim_api_contracts::endpoints::UploadsAppend>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::UploadChunkPath {
+                        id: upload.id.clone(),
+                        index: 0,
+                    },
+                    &newvolim_api_contracts::endpoints::UploadOffsetQuery { offset },
+                )?;
             let _: UploadSessionSummary =
                 put_route_binary(&target, js_sys::Uint8Array::new(&buffer).to_vec())
                     .await
@@ -69,13 +70,14 @@ impl UploadSubmissionCoordinator {
                 100.0 * offset as f64 / total_bytes as f64
             ));
         }
-        let complete = api::route_target::<newvolim_api_contracts::endpoints::UploadsComplete>(
-            &origin,
-            &newvolim_api_contracts::endpoints::UploadPath {
-                id: upload.id.clone(),
-            },
-            &empty,
-        )?;
+        let complete =
+            crate::api::core::route_target::<newvolim_api_contracts::endpoints::UploadsComplete>(
+                &origin,
+                &newvolim_api_contracts::endpoints::UploadPath {
+                    id: upload.id.clone(),
+                },
+                &empty,
+            )?;
         let _: UploadSessionSummary = post_route(&complete, &())
             .await
             .map_err(|error| error.to_string())?;
@@ -131,9 +133,9 @@ impl UploadSubmissionCoordinator {
                 maximum_memory_per_node: Some(definition.profile.maximum_memory_per_node),
             },
         };
-        let submit = api::route_target::<newvolim_api_contracts::endpoints::SubmitJobBatch>(
-            &origin, &empty, &empty,
-        )?;
+        let submit = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SubmitJobBatch,
+        >(&origin, &empty, &empty)?;
         let submitted: newvolim_protocol::JobBatchSubmissionResult = post_route(&submit, &request)
             .await
             .map_err(|error| error.to_string())?;

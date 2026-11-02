@@ -21,7 +21,7 @@ use crate::{
     config::{CatalogSourceConfig, RegistryConfig},
     dataset::metadata::catalog_metadata,
     dataset_identity, image_group,
-    jobs::store::JobOutputRoot,
+    jobs::store::model::JobOutputRoot,
     plates::model::{PlateCatalog, PlateRecord},
 };
 

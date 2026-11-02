@@ -11,22 +11,29 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::JsCast;
 
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::{self, *};
-use crate::app::application::session::Session;
-use crate::app::services::feature_store::{
-    FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId,
+use crate::api::{
+    core::route_target,
+    tracking::{self, link_kind_name, track_reason_name},
 };
+use crate::app::application::session::Session;
+use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{download_bytes, get_route, patch_route, post_route};
+use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
+use crate::overlay_colors::hashed_color;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
 use crate::ui_capabilities::PaneCapability as PanePreset;
-use newvolim_protocol::TrailOverlay;
+use newvolim_protocol::{
+    BandBin, DaughterOutcome, DivisionOutcome, FeatureSeries, GateClause,
+    LineageAnnotationOperation, LineageAnnotationSnapshot, LineagePropertyTarget,
+    LineagePropertyValue, LineageResponse, LineageTrack, NoParameters, OrthogonalPlane as Plane,
+    SeriesPoint, TrackEdge, TrackingOverviewQuery, TrackingSeriesBatchRequest, TrailOverlay,
+};
 
 /// Which part of the lineage around the selected track the trails and series cover.
-pub use super::state::{
+use crate::tracking_state::{
     is_identity_column, SeriesMode, SeriesState, TrackScope, TrackSelection, TrackingLabelStyles,
     TrailSettings, TrailSpan,
 };
@@ -199,7 +206,7 @@ fn save_lineage_annotation(
     let request_generation = generation.get_value().wrapping_add(1).max(1);
     generation.set_value(request_generation);
     let origin = identity.origin.clone();
-    let target = match api::tracking_annotations_target(&origin, &dataset, &objects) {
+    let target = match tracking::tracking_annotations_target(&origin, &dataset, &objects) {
         Ok(target) => target,
         Err(message) => {
             error.set(Some(message.to_string()));
@@ -217,7 +224,7 @@ fn save_lineage_annotation(
     error.set(None);
     spawn_local(async move {
         let result = patch_route::<newvolim_api_contracts::endpoints::TrackingAnnotationsMutate>(
-            &api::route_target::<newvolim_api_contracts::endpoints::TrackingAnnotationsMutate>(
+            &route_target::<newvolim_api_contracts::endpoints::TrackingAnnotationsMutate>(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetTrackingPath {
                     dataset: dataset.clone(),
@@ -366,7 +373,7 @@ pub fn LineagePanel() -> impl IntoView {
             return;
         };
         annotation_loading.set(true);
-        let target = match api::tracking_annotations_target(&origin, &dataset, &objects) {
+        let target = match tracking::tracking_annotations_target(&origin, &dataset, &objects) {
             Ok(target) => target,
             Err(message) => {
                 annotation_error.set(Some(message.to_string()));
@@ -449,7 +456,7 @@ pub fn LineagePanel() -> impl IntoView {
         let tracks: Vec<_> = lineage.tracks.iter().map(|track| track.track_id).collect();
         feature_loading.set(true);
         let empty = newvolim_protocol::NoParameters {};
-        let target = api::route_target::<newvolim_api_contracts::endpoints::TrackingSeriesBatch>(
+        let target = route_target::<newvolim_api_contracts::endpoints::TrackingSeriesBatch>(
             &origin,
             &newvolim_api_contracts::endpoints::DatasetTrackingPath { dataset, objects },
             &empty,
@@ -509,7 +516,7 @@ pub fn LineagePanel() -> impl IntoView {
             return;
         };
         loading.set(true);
-        let target = api::route_target::<newvolim_api_contracts::endpoints::TrackingOverview>(
+        let target = route_target::<newvolim_api_contracts::endpoints::TrackingOverview>(
             &origin,
             &newvolim_api_contracts::endpoints::DatasetTrackingPath { dataset, objects },
             &newvolim_protocol::TrackingOverviewQuery {

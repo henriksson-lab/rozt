@@ -5,7 +5,7 @@ use super::{
 };
 use crate::api::OrthogonalPlane as Plane;
 use crate::api::SourceChunkValues;
-use crate::app::http_client::retire_source_stream;
+use crate::app::services::http_client::retire_source_stream;
 use crate::app::services::render_store::PaneRenderSession;
 use crate::app::view::browser_geometry::physical_size;
 use crate::dataset_workspace::DatasetTabId;

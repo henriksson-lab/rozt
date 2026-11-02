@@ -89,12 +89,12 @@ pub use newvolim_protocol::{
     ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount, RoiSaveReport,
     RoiTableSummary, SegmentationSummary, TrashEntry,
 };
-mod annotations;
+pub(crate) mod annotations;
 mod auth_catalog;
 mod collections;
-mod core;
+pub(crate) mod core;
 mod jobs;
-mod render;
+pub(crate) mod render;
 mod views;
 
 pub use annotations::{
@@ -111,10 +111,6 @@ pub use annotations::{
     sam_work_area_prompts_url, sam_work_area_url, sam_work_areas_url, segment_map_url,
     segmentation_restore_url, segmentation_trash_url, segmentation_url, AnnotationLayer,
 };
-pub(crate) use annotations::{
-    features_target, label_review_target, label_value_target, object_item_target,
-    object_review_target, object_row_target, objects_target, segment_map_target,
-};
 pub use auth_catalog::{
     auth_guest_url, auth_login_url, auth_logout_url, auth_session_url,
     catalog_create_directory_url, catalog_directories_url, catalog_move_url, channels_url,
@@ -125,11 +121,6 @@ pub use collections::{
     collection_embedding_query_url, collection_embedding_url, collection_histogram_query_url,
     collection_object_crop_url, collection_object_lookup_url, collection_refresh_metadata_url,
     collection_url, collections_url, dataset_thumbnail_url, plate_url, plates_url,
-};
-pub(crate) use core::{
-    decode_websocket_binary, decode_websocket_text, encode_websocket_binary, route_path,
-    route_target, websocket_target, JsonRoute, RouteTarget, WebSocketBinaryDecode,
-    WebSocketBinaryEncode,
 };
 pub use jobs::{
     compatible_job_definitions_url, completed_jobs_url, job_action_url, job_artifact_url,
@@ -667,22 +658,15 @@ mod tests {
     }
 }
 
-mod tracking;
-pub(crate) use tracking::tracking_annotations_target;
+pub(crate) mod tracking;
 pub use tracking::tracking_annotations_url;
-pub(crate) use tracking::tracking_band_target;
 pub use tracking::tracking_band_url;
 pub use tracking::tracking_base;
-pub(crate) use tracking::tracking_lineage_target;
 pub use tracking::tracking_lineage_url;
 pub use tracking::tracking_overview_url;
-pub(crate) use tracking::tracking_resolve_target;
 pub use tracking::tracking_resolve_url;
-pub(crate) use tracking::tracking_series_target;
 pub use tracking::tracking_series_url;
-pub(crate) use tracking::tracking_track_target;
 pub use tracking::tracking_track_url;
-pub(crate) use tracking::tracking_trails_target;
 pub use tracking::tracking_trails_url;
 pub use tracking::{link_kind_name, track_reason_name, PaneTrails};
 
@@ -725,19 +709,19 @@ mod tracking_tests {
     fn tracking_targets_and_legacy_url_facade_share_the_route_contract() {
         let origin = "https://viewer.example";
         assert_eq!(
-            tracking_track_target(origin, "dataset", "cells", 17)
+            tracking::tracking_track_target(origin, "dataset", "cells", 17)
                 .unwrap()
                 .to_string(),
             tracking_track_url(origin, "dataset", "cells", 17)
         );
         assert_eq!(
-            tracking_annotations_target(origin, "dataset", "cells")
+            tracking::tracking_annotations_target(origin, "dataset", "cells")
                 .unwrap()
                 .to_string(),
             tracking_annotations_url(origin, "dataset", "cells")
         );
         assert_eq!(
-            tracking_resolve_target(origin, "dataset", "cells", 42)
+            tracking::tracking_resolve_target(origin, "dataset", "cells", 42)
                 .unwrap()
                 .to_string(),
             tracking_resolve_url(origin, "dataset", "cells", 42)

@@ -6,7 +6,7 @@ use crate::api::{
     SamPropagationStatus, SamRleMask, SamWorkArea, SegmentationModelRevision,
 };
 use crate::app::default_sam_label_schema;
-pub(in crate::app) use crate::segmentation_state::PromptEdit as SamPromptEdit;
+use crate::segmentation_state::PromptEdit as SamPromptEdit;
 use crate::segmentation_state::{
     record_propagation_mask, upsert_work_area, CorrectionHistory, PromptCommand, PromptHistory,
 };

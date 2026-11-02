@@ -1,6 +1,5 @@
 //! Shared raw-plane view surface.
 use super::browser_geometry::physical_size;
-use crate::api;
 use crate::api::source_chunks_from_le_bytes;
 use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
@@ -9,16 +8,15 @@ use crate::api::{
     TileDisplayRecipe,
 };
 use crate::app::application::session::Session;
-use crate::app::http_client::{get_route_bytes, post_route, post_route_bytes};
 use crate::app::services::http_client::js_error;
-use crate::app::services::plane_cache::RawLabelTileKey;
-use crate::app::services::plane_cache::{RawLabelTileCache, RawSourcePlanCache};
+use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::dataset_workspace::DatasetTabId;
 use crate::lifecycle::CancellationToken;
 use crate::plane_loading::{
     PlaneRetryState, RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey,
 };
+use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
 use crate::plane_mapping::PlaneLayerMapping;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use crate::workspace_presentation::PaneId;
@@ -540,7 +538,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
             ) as u32
         })
         .collect::<Vec<_>>();
-    let authorities = api::layer_source_authorities(&layers, state.timepoint)?;
+    let authorities = crate::api::render::layer_source_authorities(&layers, state.timepoint)?;
     let plan_key = SourcePlanKey::new(
         &state.origin,
         &dataset,
@@ -558,7 +556,9 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         }
         if let Some(claim) = state.source_plan_cache.claim(plan_key.clone()) {
             let recipe = TileDisplayRecipe::from_layers(&layers, &state.windows);
-            let target = api::route_target::<newvolim_api_contracts::endpoints::PortableSourcePlan>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::PortableSourcePlan,
+            >(
                 &state.origin,
                 &newvolim_api_contracts::endpoints::DatasetPath {
                     dataset: dataset.clone(),
@@ -899,7 +899,8 @@ async fn build_raw_label_tiles(
         level_shape: [u32; 3],
         tile_u: u32,
         tile_v: u32,
-        target: api::RouteTarget<newvolim_api_contracts::endpoints::LabelsRawPlaneTile>,
+        target:
+            crate::api::core::RouteTarget<newvolim_api_contracts::endpoints::LabelsRawPlaneTile>,
         key: RawLabelTileKey,
         priority: f64,
     }
@@ -960,52 +961,53 @@ async fn build_raw_label_tiles(
                     content_revision: layer.summary.content_revision.clone(),
                     label_revision: state.label_content_revision,
                 };
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::LabelsRawPlaneTile>(
-                        &state.origin,
-                        &newvolim_api_contracts::endpoints::DatasetLabelTilePath {
-                            dataset: state.dataset.clone(),
-                            label: layer.summary.name.clone(),
-                            plane: plane.route_token().into(),
-                            level,
-                            cut,
-                            tile_u,
-                            tile_v,
-                        },
-                        &newvolim_protocol::LabelTileQuery {
-                            content_authority: Some(newvolim_protocol::QueryValueV1(
-                                newvolim_protocol::LabelContentAuthority {
-                                    dataset_id: state.canonical_dataset_id.clone(),
-                                    publication: state.publication,
-                                    source_revision: state.source_revision.clone(),
-                                    label: layer.summary.name.clone(),
-                                    content_revision: layer.summary.content_revision.clone(),
-                                },
-                            )),
-                            v: 0,
-                            t: state.timepoint,
-                            source_revision: Some(state.source_revision.clone()),
-                            label_revision: Some(state.label_content_revision),
-                            outline: false,
-                            selected: None,
-                            selected_entity: None,
-                            opacity: 1.0,
-                            z: 0,
-                            table: None,
-                            column: None,
-                            min: None,
-                            max: None,
-                            objects: None,
-                            toggled_only: false,
-                            review_revision: None,
-                            segment_map_revision: None,
-                            color_domain: None,
-                            identity_generation: None,
-                            fragments: false,
-                            gate: None,
-                            highlight_gate: None,
-                        },
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::LabelsRawPlaneTile,
+                >(
+                    &state.origin,
+                    &newvolim_api_contracts::endpoints::DatasetLabelTilePath {
+                        dataset: state.dataset.clone(),
+                        label: layer.summary.name.clone(),
+                        plane: plane.route_token().into(),
+                        level,
+                        cut,
+                        tile_u,
+                        tile_v,
+                    },
+                    &newvolim_protocol::LabelTileQuery {
+                        content_authority: Some(newvolim_protocol::QueryValueV1(
+                            newvolim_protocol::LabelContentAuthority {
+                                dataset_id: state.canonical_dataset_id.clone(),
+                                publication: state.publication,
+                                source_revision: state.source_revision.clone(),
+                                label: layer.summary.name.clone(),
+                                content_revision: layer.summary.content_revision.clone(),
+                            },
+                        )),
+                        v: 0,
+                        t: state.timepoint,
+                        source_revision: Some(state.source_revision.clone()),
+                        label_revision: Some(state.label_content_revision),
+                        outline: false,
+                        selected: None,
+                        selected_entity: None,
+                        opacity: 1.0,
+                        z: 0,
+                        table: None,
+                        column: None,
+                        min: None,
+                        max: None,
+                        objects: None,
+                        toggled_only: false,
+                        review_revision: None,
+                        segment_map_revision: None,
+                        color_domain: None,
+                        identity_generation: None,
+                        fragments: false,
+                        gate: None,
+                        highlight_gate: None,
+                    },
+                )?;
                 let center_u = (f64::from(tile_u) + 0.5) * f64::from(EDGE);
                 let center_v = (f64::from(tile_v) + 0.5) * f64::from(EDGE);
                 let focus_u = focus[h_axis] * f64::from(level_shape[h_axis])
@@ -1203,13 +1205,14 @@ async fn fetch_source_chunk_requests(
             .or_default()
             .push(request.clone());
     }
-    let target = api::route_target::<newvolim_api_contracts::endpoints::PortableSourceChunks>(
-        origin,
-        &newvolim_api_contracts::endpoints::DatasetPath {
-            dataset: dataset.to_owned(),
-        },
-        &newvolim_protocol::NoParameters {},
-    )?;
+    let target =
+        crate::api::core::route_target::<newvolim_api_contracts::endpoints::PortableSourceChunks>(
+            origin,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: dataset.to_owned(),
+            },
+            &newvolim_protocol::NoParameters {},
+        )?;
     let fetches = groups.into_iter().map(
         |((layer_id, level, source_index, source, plane, cut), requests)| {
             let target = target.clone();
@@ -1315,7 +1318,7 @@ pub(in crate::app) async fn fetch_chunk_requests(
             .or_default()
             .push((request, claim));
     }
-    let target = api::route_target::<newvolim_api_contracts::endpoints::PortableChunks>(
+    let target = crate::api::core::route_target::<newvolim_api_contracts::endpoints::PortableChunks>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.to_owned(),

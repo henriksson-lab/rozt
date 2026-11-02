@@ -1,9 +1,9 @@
-use crate::api::{self as api, OrthogonalPlane as Plane};
 use crate::api::{
     collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
     CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
     EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
 };
+use crate::api::{render, OrthogonalPlane as Plane};
 use crate::app::application::session::Session;
 use crate::app::core::job_support::format_job_timestamp;
 use crate::app::core::request_authority::RequestAuthority;
@@ -249,7 +249,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                 .ok()?,
                 publication: descriptor.publication,
                 source_revision: descriptor.source_revision,
-                render_client: api::render_client()?,
+                render_client: render::render_client()?,
                 label_content_revision: 0,
                 label_presentation_revision: 0,
                 shape_xyz: descriptor.voxel_shape_xyz,
@@ -486,14 +486,15 @@ pub(super) fn source_object_pane() -> impl IntoView {
             label_summaries.set(Vec::new());
             labels_loading.set(true);
             labels_error.set(None);
-            let feature_target =
-                api::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
-                    &request_key.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset_route.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                );
+            let feature_target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::DatasetFeatures,
+            >(
+                &request_key.origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset_route.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
             let Ok(feature_ticket) = feature_request.issue(request_key.clone()) else {
                 return;
             };
@@ -535,14 +536,15 @@ pub(super) fn source_object_pane() -> impl IntoView {
                 );
                 descriptor.set(Some(cached));
             } else {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::DatasetImageDescriptor>(
-                        &analysis_origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: dataset_route.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    );
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DatasetImageDescriptor,
+                >(
+                    &analysis_origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset_route.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                );
                 let Ok(descriptor_ticket) = descriptor_request.issue(request_key) else {
                     return;
                 };

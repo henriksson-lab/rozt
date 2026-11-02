@@ -1,5 +1,6 @@
 use std::path::{Component, Path};
 
+use super::model::ResolvedJobInput;
 use newvolim_protocol::{
     BuiltinJobDefinition, ConvertOmeZarrJob, CountRange, JobBatchMode,
     JobDefinition as TypedJobDefinition, JobInputContract, JobOutputContract, JobResultDocument,
@@ -11,8 +12,8 @@ use super::{
     contract_result, decode_job_payload, descriptor, legacy_string, ContractCallback,
     EmbeddedExecution, EmbeddedExecutionFuture, JobAvailability, JobDefinitionDescriptor,
     JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy,
-    JobRetryPolicy, JobStore, MutationContract, ResolvedJobInput, ResultDecoderCallback,
-    SeparateOutputStaging, ServerJobDefinition, SubmissionPolicy, ValidationCallback,
+    JobRetryPolicy, JobStore, MutationContract, ResultDecoderCallback, SeparateOutputStaging,
+    ServerJobDefinition, SubmissionPolicy, ValidationCallback,
 };
 
 fn execute_conversion<'a>(

@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 
+use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use newvolim_protocol::{
     BuildCollectionJob, BuildCollectionJobPayload, BuildPyramidJob, BuiltinJobDefinition,
     CountRange, DatasetCardinality, JobBatchMode, JobDefinition as TypedJobDefinition,
@@ -13,9 +14,8 @@ use super::{
     legacy_u64, legacy_viewer_links, push_owned, ArtifactCallback, ContractCallback,
     EmbeddedExecution, EmbeddedExecutionFuture, EnvironmentCallback, JobAvailability,
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
-    JobResourcePolicy, JobRetryPolicy, JobStore, MutationContract, OwnedArtifact,
-    OwnedArtifactInventory, ResolvedJobInput, ResultDecoderCallback, SeparateOutputStaging,
-    ServerJobDefinition, SubmissionPolicy, ValidationCallback,
+    JobResourcePolicy, JobRetryPolicy, JobStore, MutationContract, ResultDecoderCallback,
+    SeparateOutputStaging, ServerJobDefinition, SubmissionPolicy, ValidationCallback,
 };
 
 #[cfg(feature = "job-collection")]

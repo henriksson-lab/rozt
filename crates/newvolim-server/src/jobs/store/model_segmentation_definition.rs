@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 
+use super::model::{ModelJobConfig, OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use newvolim_protocol::{
     BuiltinJobDefinition, CellposeJob, CellposeJobPayload, JobArtifact,
     JobDefinition as TypedJobDefinition, JobManifest, PublicationMode, StardistJob,
@@ -11,9 +12,8 @@ use super::{
     decode_job_payload, decode_labels, descriptor, model_artifact, push_owned,
     validate_model_payload, ArtifactCallback, EnvironmentCallback, JobAvailability,
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
-    JobResourcePolicy, JobRetryPolicy, JobStore, ModelArtifactCallback, ModelJobConfig,
-    MutationContract, OwnedArtifact, OwnedArtifactInventory, PayloadBindingHints,
-    PayloadBindingsCallback, ResolvedJobInput, ResultDecoderCallback, SeparateOutputStaging,
+    JobResourcePolicy, JobRetryPolicy, JobStore, ModelArtifactCallback, MutationContract,
+    PayloadBindingHints, PayloadBindingsCallback, ResultDecoderCallback, SeparateOutputStaging,
     ServerJobDefinition, ValidationCallback,
 };
 

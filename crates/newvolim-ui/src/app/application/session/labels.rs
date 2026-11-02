@@ -1,7 +1,7 @@
 //! Label-selection operations shared by the viewer and analysis adapters.
 
 use super::Session;
-use crate::app::feature_store::FeatureCommand;
+use crate::app::services::feature_store::FeatureCommand;
 
 impl Session {
     pub(in crate::app) fn clear_label_selection(self) {

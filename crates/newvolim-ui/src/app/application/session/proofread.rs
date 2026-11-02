@@ -1,13 +1,13 @@
 use super::Session;
 use crate::api::{
-    self as api, LabelInspection, LabelPaintRequest, LabelPaintTarget, OrthogonalPlane as Plane,
+    LabelInspection, LabelPaintRequest, LabelPaintTarget, OrthogonalPlane as Plane,
     SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
 };
 use crate::app::features::labels::proofread::{
     conflict_message, typed_display_entity, ProofContext, ProofTool, ProofreadState, SeedSide,
 };
-use crate::app::http_client::{get_route, post_route};
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
+use crate::app::services::http_client::{get_route, post_route};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -94,7 +94,9 @@ impl Session {
         let Some(context) = self.workspace_requests.context() else {
             return;
         };
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentInfoRoute>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentInfoRoute,
+        >(
             context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelSegmentPath {
                 dataset: context.dataset().to_owned(),
@@ -336,7 +338,9 @@ impl Session {
         let Some(context) = self.workspace_requests.context() else {
             return;
         };
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapMerge>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentMapMerge,
+        >(
             context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: context.dataset().to_owned(),
@@ -410,7 +414,9 @@ impl Session {
                 .message("A split needs at least one A seed and one B seed");
             return;
         }
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapSplit>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentMapSplit,
+        >(
             context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: context.dataset().to_owned(),
@@ -477,7 +483,9 @@ impl Session {
         let Some(context) = self.workspace_requests.context() else {
             return;
         };
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapDetach>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentMapDetach,
+        >(
             context.origin(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: context.dataset().to_owned(),
@@ -573,17 +581,18 @@ impl Session {
             conflict_policy: conflict,
         };
         let dataset = context.dataset().to_owned();
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::LabelsPaint>(
-            context.origin(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: dataset.clone(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.proofread.message(message),
-        };
+        let target =
+            match crate::api::core::route_target::<newvolim_api_contracts::endpoints::LabelsPaint>(
+                context.origin(),
+                &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                    dataset: dataset.clone(),
+                    label: name.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            ) {
+                Ok(target) => target,
+                Err(message) => return self.proofread.message(message),
+            };
         self.resources
             .measurements()
             .apply(crate::app::MeasurementCommand::Proofread(
@@ -617,7 +626,9 @@ impl Session {
                             format!("ID {}", response.target_id)
                         }
                     ));
-                    let inspect = api::route_target::<newvolim_api_contracts::endpoints::LabelsValue>(
+                    let inspect = crate::api::core::route_target::<
+                        newvolim_api_contracts::endpoints::LabelsValue,
+                    >(
                         context.origin(),
                         &newvolim_api_contracts::endpoints::DatasetLabelPath {
                             dataset: dataset.clone(),
@@ -686,16 +697,18 @@ impl Session {
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let response = if redo {
-                match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapRedo>(
-                    &origin, &path, &empty,
-                ) {
+                match crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::SegmentMapRedo,
+                >(&origin, &path, &empty)
+                {
                     Ok(target) => post_route(&target, &request).await,
                     Err(error) => Err(error.into()),
                 }
             } else {
-                match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapUndo>(
-                    &origin, &path, &empty,
-                ) {
+                match crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::SegmentMapUndo,
+                >(&origin, &path, &empty)
+                {
                     Ok(target) => post_route(&target, &request).await,
                     Err(error) => Err(error.into()),
                 }

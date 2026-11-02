@@ -2,7 +2,7 @@
 //! This is a shared core view model.
 use crate::api::{GroupImage, ImageInstanceAddRequest, LayerChannelSummary};
 use crate::app::services::http_client::get_route;
-use crate::app::{api, spawn_local, ChannelRow, HashSet, LayerCard, SceneMutation, Session};
+use crate::app::{spawn_local, ChannelRow, HashSet, LayerCard, SceneMutation, Session};
 use leptos::prelude::*;
 
 #[component]
@@ -27,14 +27,15 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
         let Some(dataset) = dataset else { return };
         spawn_local(async move {
             let result = async {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::DatasetImageGroup>(
-                        &origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: dataset.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DatasetImageGroup,
+                >(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
                 get_route(&target).await
             }
             .await;

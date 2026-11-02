@@ -1,6 +1,6 @@
 //! Measurement and gating feature operations.
 use super::Session;
-use crate::api::{self as api, OrthogonalPlane as Plane};
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
     default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateEvaluateRequest,
     GateReviewMutation, GateReviewOperation, LabelInspection, PaneTrails, PerPlane, ReviewMutation,
@@ -14,13 +14,11 @@ use crate::app::features::measurements::gating_state::gateable_columns;
 use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
 use crate::app::features::measurements::object_ui_state::{typed_object_record, ObjectContextMenu};
 use crate::app::features::measurements::ui_state::MeasurementUiState;
-use crate::app::services::feature_store::{
-    FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId,
-};
+use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{
     delete_route, download_bytes, get_route, patch_route, post_route, post_route_bytes,
 };
-use crate::label_presentation::MergePick;
+use crate::label_presentation::{Label3dMode, MergePick};
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
 use crate::overlay_colors::assign_distinct_colors;
 use crate::ui_capabilities::PaneCapability as PanePreset;
@@ -58,11 +56,13 @@ impl Session {
         let Some(resource_token) = self.resources.begin_request("features") else {
             return;
         };
-        let target =
-            match api::features_target(&request_identity.origin, &request_identity.route_name) {
-                Ok(target) => target,
-                Err(message) => return self.fail(message.to_string()),
-            };
+        let target = match crate::api::annotations::features_target(
+            &request_identity.origin,
+            &request_identity.route_name,
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.fail(message.to_string()),
+        };
         self.resources
             .measurements()
             .apply(crate::app::MeasurementCommand::FeatureLoadStarted);
@@ -351,13 +351,14 @@ impl Session {
                     .object_content_revision()
                     .get_untracked(),
             };
-            let target = match api::object_review_target(&origin, &dataset, &name) {
-                Ok(target) => target,
-                Err(message) => {
-                    self.fail(message.to_string());
-                    continue;
-                }
-            };
+            let target =
+                match crate::api::annotations::object_review_target(&origin, &dataset, &name) {
+                    Ok(target) => target,
+                    Err(message) => {
+                        self.fail(message.to_string());
+                        continue;
+                    }
+                };
             let identity = identity.clone();
             spawn_local(async move {
                 match get_route(&target).await {
@@ -435,13 +436,14 @@ impl Session {
                     .get_untracked()
                     .value(),
             };
-            let target = match api::label_review_target(&origin, &dataset, &name) {
-                Ok(target) => target,
-                Err(message) => {
-                    self.fail(message.to_string());
-                    continue;
-                }
-            };
+            let target =
+                match crate::api::annotations::label_review_target(&origin, &dataset, &name) {
+                    Ok(target) => target,
+                    Err(message) => {
+                        self.fail(message.to_string());
+                        continue;
+                    }
+                };
             let identity = identity.clone();
             spawn_local(async move {
                 if let Ok(review) = get_route(&target).await {
@@ -509,7 +511,8 @@ impl Session {
             .map(|layer| layer.summary.name)
             .collect::<Vec<_>>();
         for name in names {
-            let target = match api::segment_map_target(&origin, &dataset, &name) {
+            let target = match crate::api::annotations::segment_map_target(&origin, &dataset, &name)
+            {
                 Ok(target) => target,
                 Err(message) => {
                     self.fail(message.to_string());
@@ -607,7 +610,9 @@ impl Session {
             .find(|layer| layer.summary.name == name)
             .and_then(|layer| layer.segment_map.as_ref().map(|m| m.revision))
             .unwrap_or(0);
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapMerge>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentMapMerge,
+        >(
             &self.origin.get_untracked(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: dataset.clone(),
@@ -652,7 +657,9 @@ impl Session {
             return;
         };
         let dataset = identity.route_name.clone();
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapUndo>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentMapUndo,
+        >(
             &self.origin.get_untracked(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: dataset.clone(),
@@ -726,7 +733,9 @@ impl Session {
                 )
             })
             .unwrap_or_default();
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::LabelsReviewEdit>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::LabelsReviewEdit,
+        >(
             &self.origin.get_untracked(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: dataset.clone(),
@@ -805,7 +814,9 @@ impl Session {
         let deleted_id = (operation == ReviewOperation::Delete)
             .then(|| ids.first().copied())
             .flatten();
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::ObjectsReviewEdit>(
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::ObjectsReviewEdit,
+        >(
             &self.origin.get_untracked(),
             &newvolim_api_contracts::endpoints::DatasetObjectsPath {
                 dataset: dataset.clone(),
@@ -896,7 +907,9 @@ impl Session {
         };
         let store = self.resources.measurements();
         let empty = newvolim_protocol::NoParameters {};
-        let target = api::route_target::<newvolim_api_contracts::endpoints::SegmentationsTrash>(
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentationsTrash,
+        >(
             &identity.origin,
             &newvolim_api_contracts::endpoints::DatasetSegmentationPath {
                 dataset: identity.route_name.clone(),
@@ -934,17 +947,18 @@ impl Session {
             return;
         };
         let features = self.resources.features();
-        let target =
-            match api::route_target::<newvolim_api_contracts::endpoints::SegmentationsTrashList>(
-                &identity.origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: identity.route_name.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            ) {
-                Ok(target) => target,
-                Err(message) => return self.fail(message.to_string()),
-            };
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentationsTrashList,
+        >(
+            &identity.origin,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: identity.route_name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.fail(message.to_string()),
+        };
         spawn_local(async move {
             let result = get_route(&target).await;
             if !self.workspace_requests.accepts(&identity) {
@@ -963,18 +977,19 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let target =
-            match api::route_target::<newvolim_api_contracts::endpoints::SegmentationsRestore>(
-                &identity.origin,
-                &newvolim_api_contracts::endpoints::DatasetItemPath {
-                    dataset: identity.route_name.clone(),
-                    id: id.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            ) {
-                Ok(target) => target,
-                Err(message) => return self.fail(message.to_string()),
-            };
+        let target = match crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::SegmentationsRestore,
+        >(
+            &identity.origin,
+            &newvolim_api_contracts::endpoints::DatasetItemPath {
+                dataset: identity.route_name.clone(),
+                id: id.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.fail(message.to_string()),
+        };
         spawn_local(async move {
             let result = post_route(&target, &()).await;
             if !self.workspace_requests.accepts(&identity) {
@@ -1127,14 +1142,14 @@ impl Session {
             objects: name.clone(),
         };
         let empty = newvolim_protocol::NoParameters {};
-        let evaluate_target = match api::route_target::<
+        let evaluate_target = match crate::api::core::route_target::<
             newvolim_api_contracts::endpoints::ObjectGateEvaluate,
         >(&self.origin.get_untracked(), &path, &empty)
         {
             Ok(target) => target,
             Err(message) => return self.fail(message.to_string()),
         };
-        let review_target = match api::route_target::<
+        let review_target = match crate::api::core::route_target::<
             newvolim_api_contracts::endpoints::ObjectReviewFromGate,
         >(&self.origin.get_untracked(), &path, &empty)
         {
@@ -1219,14 +1234,15 @@ impl Session {
             return;
         }
         let empty = newvolim_protocol::NoParameters {};
-        let target = api::route_target::<newvolim_api_contracts::endpoints::ObjectExport>(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                dataset: identity.route_name.clone(),
-                objects: name.clone(),
-            },
-            &empty,
-        );
+        let target =
+            crate::api::core::route_target::<newvolim_api_contracts::endpoints::ObjectExport>(
+                &identity.origin,
+                &newvolim_api_contracts::endpoints::DatasetObjectsPath {
+                    dataset: identity.route_name.clone(),
+                    objects: name.clone(),
+                },
+                &empty,
+            );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => post_route_bytes(&target, &ExportRequest { population, gate }).await,
@@ -1276,11 +1292,15 @@ impl Session {
             .measurements()
             .object_content_revision()
             .get_untracked();
-        let target =
-            match api::object_item_target(&identity.origin, &identity.route_name, &name, id) {
-                Ok(target) => target,
-                Err(message) => return self.fail(message.to_string()),
-            };
+        let target = match crate::api::annotations::object_item_target(
+            &identity.origin,
+            &identity.route_name,
+            &name,
+            id,
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.fail(message.to_string()),
+        };
         spawn_local(async move {
             match get_route(&target).await {
                 Ok(item)
@@ -1474,7 +1494,7 @@ impl Session {
             .flatten()
             .filter(|editor| editor.object_name == name)
             .map(|editor| editor.gate);
-        let target = match api::objects_target(
+        let target = match crate::api::annotations::objects_target(
             &identity.origin,
             &identity.route_name,
             &name,
@@ -1564,7 +1584,7 @@ impl Session {
             .filter(|v| v.visible && label_supports_plane(v.summary.shape_xyz, plane))
         {
             let name = layer.summary.name.clone();
-            let target = match api::label_value_target(
+            let target = match crate::api::annotations::label_value_target(
                 &origin,
                 &dataset,
                 &name,
@@ -1673,10 +1693,11 @@ impl Session {
             }
         }
         if let Some((_, name, row)) = nearest {
-            let target = match api::object_row_target(&origin, &dataset, &name, row) {
-                Ok(target) => target,
-                Err(message) => return self.fail(message.to_string()),
-            };
+            let target =
+                match crate::api::annotations::object_row_target(&origin, &dataset, &name, row) {
+                    Ok(target) => target,
+                    Err(message) => return self.fail(message.to_string()),
+                };
             let Some(identity) = self.workspace_requests.identity() else {
                 return;
             };
@@ -1755,7 +1776,7 @@ impl Session {
                 xyz,
             });
             for name in names {
-                let target = match api::label_value_target(
+                let target = match crate::api::annotations::label_value_target(
                     &origin,
                     &dataset,
                     &name,
@@ -1827,7 +1848,7 @@ impl Session {
                 None => continue,
             };
             let label_name = label.summary.name.clone();
-            let value_target = match api::label_value_target(
+            let value_target = match crate::api::annotations::label_value_target(
                 &origin,
                 &dataset,
                 &label.summary.name,
@@ -1858,16 +1879,17 @@ impl Session {
                     xyz: [x, y, z],
                 });
                 let Some(objects) = objects else {
-                    let status_target =
-                        api::route_target::<newvolim_api_contracts::endpoints::LabelsReviewItem>(
-                            &item_origin,
-                            &newvolim_api_contracts::endpoints::DatasetLabelItemPath {
-                                dataset: item_dataset.clone(),
-                                label: label_name.clone(),
-                                id: label.id,
-                            },
-                            &newvolim_protocol::NoParameters {},
-                        );
+                    let status_target = crate::api::core::route_target::<
+                        newvolim_api_contracts::endpoints::LabelsReviewItem,
+                    >(
+                        &item_origin,
+                        &newvolim_api_contracts::endpoints::DatasetLabelItemPath {
+                            dataset: item_dataset.clone(),
+                            label: label_name.clone(),
+                            id: label.id,
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    );
                     let toggled = match status_target {
                         Ok(target) => get_route(&target).await.ok(),
                         Err(_) => None,
@@ -1890,7 +1912,7 @@ impl Session {
                     ));
                     return;
                 };
-                let target = match api::object_item_target(
+                let target = match crate::api::annotations::object_item_target(
                     &item_origin,
                     &item_dataset,
                     &objects,
@@ -1957,11 +1979,12 @@ impl Session {
             return;
         };
         let features = self.resources.features();
-        let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetRegions>(
-            &origin,
-            &newvolim_api_contracts::endpoints::DatasetPath { dataset },
-            &newvolim_api_contracts::endpoints::RegionQuery { label, objects },
-        );
+        let target =
+            crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetRegions>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                &newvolim_api_contracts::endpoints::RegionQuery { label, objects },
+            );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => get_route(&target).await,

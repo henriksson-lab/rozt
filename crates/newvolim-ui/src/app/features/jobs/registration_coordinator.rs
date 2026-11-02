@@ -1,7 +1,6 @@
 //! Common-channel discovery for registration drafts.
 
 use super::form_state::RegistrationJobDraft;
-use crate::api;
 use crate::app::services::http_client::get_route;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -28,12 +27,13 @@ impl RegistrationChannelCoordinator {
             let mut common: Option<Vec<String>> = None;
             for dataset in datasets {
                 let result = async {
-                    let target =
-                        api::route_target::<newvolim_api_contracts::endpoints::DisplayChannels>(
-                            &origin,
-                            &newvolim_api_contracts::endpoints::DatasetPath { dataset },
-                            &newvolim_protocol::NoParameters {},
-                        )?;
+                    let target = crate::api::core::route_target::<
+                        newvolim_api_contracts::endpoints::DisplayChannels,
+                    >(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
                     get_route(&target).await
                 }
                 .await;

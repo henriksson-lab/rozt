@@ -1,44 +1,47 @@
+use super::model::{
+    DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
+    ResolvedJobInput, ResolvedSeparateOutput,
+};
+use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
+pub(super) mod repository_model;
 use super::{
-    acquire_upload_lease, add_job_scratch_artifacts, append_lifecycle_transition, append_text,
-    broadcast, capability_child_path, cleanup_model_segmentation_attempt,
-    cleanup_model_training_attempt, cleanup_sam_label_attempt, cleanup_sam_object_table_attempt,
-    cleanup_separate_output, clone_dataset_for_output, commit_projection_transition,
-    compiled_in_server_artifact, create_durable_reservation, decode_legacy_result,
-    definition_descriptor, durable_reservation_path, executable_artifact, json,
-    lost_summary_from_manifest, mark_summary_lost, marker_owned_by_job, memory_permits, now_ms,
-    payload_schema, prepare_bead_overlay, publish_sam_review, publish_separate_output,
-    quarantine_corrupt_record, read_backend_handle, read_json, read_log_slice, rebase_sam_review,
-    recover_projection_transition, recovery_manifest_from_summary, release_upload_lease,
-    remove_file_durable, remove_owned_tree, stable_output_dataset_name, sync_directory,
-    validate_output_paths, validate_store_id, verify_attempt_owner, viewer_links,
-    write_json_atomic, Arc, AtomicBool, AtomicU64, BackendCancellationIntent, BackendHandle,
-    BackendLaunch, BackendState, BatchAdmissionState, BatchBackend, BatchCancellationIntent,
-    BuiltinJobDefinition, ComputeBackendId, ComputeBackendRegistry, CreateJobLaunchDraftRequest,
-    DatasetChangeHook, DatasetId, DatasetLeaseManager, DatasetPublication, DatasetPublicationPhase,
-    DatasetVersionValidator, DurableClearIntent, DurableClearPhase, DurableOutputReservation,
-    FailureCleanupIntent, File, HashMap, HashSet, InspectDatasetJobPayload, JobArtifact,
-    JobAvailability, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
-    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
-    JobCoordinator, JobDefinitionDescriptor, JobDefinitionId, JobDefinitionSummary,
-    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionBackend,
-    JobExecutionClass, JobId, JobImplementationPolicy, JobLaunchDraft, JobLaunchDraftId,
-    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
-    JobOutputRoot, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobPreviewPolicy,
-    JobProgress, JobProgressTile, JobProjectionEvent, JobResourcePolicy, JobResources,
-    JobRetryPolicy, JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState,
-    LocalProcessBackend, ModelJobConfig, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
-    Ordering, OsString, OutputReservationGuard, OwnedArtifact, OwnedArtifactInventory,
-    OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PersistedJobBatch,
-    PersistedLaunchDraft, PinnedDatasetInput, PinnedDatasetLocator, ResolvedJobInput,
-    ResolvedSeparateOutput, SamJobReview, SamWholeImageJobPayload, Semaphore,
-    SeparateOutputStaging, SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, StoredJob,
+    acquire_upload_lease, add_job_scratch_artifacts, append_lifecycle_transition, broadcast,
+    capability_child_path, cleanup_model_segmentation_attempt, cleanup_model_training_attempt,
+    cleanup_sam_label_attempt, cleanup_sam_object_table_attempt, cleanup_separate_output,
+    clone_dataset_for_output, commit_projection_transition, compiled_in_server_artifact,
+    create_durable_reservation, decode_legacy_result, definition_descriptor,
+    durable_reservation_path, executable_artifact, json, lost_summary_from_manifest,
+    mark_summary_lost, marker_owned_by_job, memory_permits, payload_schema, prepare_bead_overlay,
+    publish_sam_review, publish_separate_output, quarantine_corrupt_record, read_backend_handle,
+    rebase_sam_review, recover_projection_transition, recovery_manifest_from_summary,
+    release_upload_lease, remove_owned_tree, stable_output_dataset_name, validate_output_paths,
+    verify_attempt_owner, viewer_links, Arc, BackendHandle, BackendLaunch, BackendState,
+    BatchBackend, BuiltinJobDefinition, ComputeBackendId, ComputeBackendRegistry,
+    CreateJobLaunchDraftRequest, DatasetId, DatasetLeaseManager, DurableOutputReservation, HashMap,
+    HashSet, InspectDatasetJobPayload, JobArtifact, JobAvailability, JobBatchChild, JobBatchId,
+    JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
+    JobCompatibilityResult, JobCoordinator, JobDefinitionDescriptor, JobDefinitionId,
+    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
+    JobExecutionBackend, JobExecutionClass, JobId, JobImplementationPolicy, JobLaunchDraft,
+    JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest, JobMonitor,
+    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
+    JobPreviewPolicy, JobProgress, JobProgressTile, JobProjectionEvent, JobResourcePolicy,
+    JobResources, JobRetryPolicy, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
+    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
+    OsString, OutputReservationGuard, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path,
+    PathBuf, PinnedDatasetInput, PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload,
+    Semaphore, SeparateOutputStaging, SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig,
     TypedJobDefinition, Uuid, Value, DEFINITION_REGISTRY, LAUNCH_DRAFT_LIFETIME_MS,
     MANIFEST_SCHEMA_VERSION, OUTPUT_OWNER_FILE, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
     SAM_REVIEW_SCHEMA_VERSION,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
-use std::fs;
+use repository_model::StoredJob;
+use std::{
+    fs::{self, File},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 fn canonical_reservation_record(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1416,10 +1419,6 @@ impl JobStore {
     ) -> Result<JobBatchSubmissionResult, String> {
         self.repository.commit_batch_admission(owner, batch_id)
     }
-    #[cfg(test)]
-    pub fn batch(&self, owner: &str, id: &str) -> Result<JobBatchSubmissionResult, String> {
-        self.repository.batch(owner, id)
-    }
     pub(in super::super) fn prepare_batch_cancellation(
         &self,
         owner: &str,
@@ -1439,12 +1438,12 @@ impl JobStore {
         self.repository.discard_batch(owner, id)
     }
     #[cfg(test)]
-    pub fn batch_record(
-        &self,
-        owner: &str,
-        id: &str,
-    ) -> Result<(String, u32, JobBatchSubmissionResult), String> {
-        self.repository.batch_record(owner, id)
+    pub fn batch_cancellation_remaining(&self, id: &str) -> Result<Option<Vec<String>>, String> {
+        Ok(self
+            .repository
+            .read_batch(id)?
+            .cancellation
+            .map(|state| state.remaining_job_ids))
     }
     pub fn batch_summary(&self, owner: &str, id: &str) -> Result<JobBatchSummary, String> {
         self.repository.batch_summary(owner, id)

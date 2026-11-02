@@ -1,6 +1,5 @@
 use super::browser_geometry::physical_size;
 use super::raw_plane_components::{AnnotationDrag, AnnotationHandle};
-use crate::api;
 use crate::api::source_chunks_from_le_bytes;
 use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
@@ -9,16 +8,15 @@ use crate::api::{
     TileDisplayRecipe,
 };
 use crate::app::application::session::Session;
-use crate::app::http_client::{get_route_bytes, post_route, post_route_bytes};
 use crate::app::services::http_client::js_error;
-use crate::app::services::plane_cache::RawLabelTileKey;
-use crate::app::services::plane_cache::{RawLabelTileCache, RawSourcePlanCache};
+use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::dataset_workspace::DatasetTabId;
 use crate::lifecycle::CancellationToken;
 use crate::plane_loading::{
     PlaneRetryState, RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey,
 };
+use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
 use crate::plane_mapping::PlaneLayerMapping;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use crate::workspace_presentation::PaneId;

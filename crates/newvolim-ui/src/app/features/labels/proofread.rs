@@ -4,7 +4,6 @@
 //! menu's proofreading commands. Every edit is sent with the map revision this client last
 //! saw; a 409 (another edit got there first) refreshes the status and says so.
 
-use crate::api;
 use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
     LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintTarget, LabelSummary,

@@ -1,6 +1,6 @@
 //! Loading lifecycle for a catalog-created job launch draft.
 
-use crate::api::{self, JobLaunchDraft};
+use crate::api::JobLaunchDraft;
 use crate::app::services::http_client::get_route;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -35,7 +35,9 @@ impl JobLaunchCoordinator {
         self.error.set(None);
         spawn_local(async move {
             let result = async {
-                let target = api::route_target::<newvolim_api_contracts::endpoints::JobsDraftsGet>(
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::JobsDraftsGet,
+                >(
                     &origin,
                     &newvolim_api_contracts::endpoints::JobPath { id: launch_id },
                     &newvolim_protocol::NoParameters {},

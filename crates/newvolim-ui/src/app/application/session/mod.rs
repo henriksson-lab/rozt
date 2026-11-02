@@ -34,29 +34,51 @@ mod tracking;
 #[cfg(feature = "ui-ribbon-vessel")]
 mod vessel_tracing;
 
-use crate::app::dataset_tab_session;
+use crate::api::render::api_origin;
+use crate::app::core::route_store::{RouteCommand, RouteStore};
+use crate::app::services::dataset_tab_session;
+use crate::app::services::dataset_tab_session::DatasetRuntimeCommand;
 use crate::app::services::http_client::*;
 use crate::app::services::image_view::PendingImageView;
-use crate::app::services::JobStore;
-use crate::app::{
-    api, api_origin, css_display_size, drag_orientation, fit_size_to_aspect,
-    nearest_interaction_scale_bucket, normalized_focus_xyz, physical_size, roll_orientation,
-    rotate_xyz, save_open_datasets, scaled_preview_size, spawn_local, update_workspace_url,
-    AnalysisDomainStore, AnnotationDomainStore, AuthSession, BinaryRenderVolume,
-    BinaryRetireVolumeScene, BinarySetVolumeScene, BuildPyramidJob, CatalogStore, CatalogViewStore,
-    ChannelEdit, ChannelStateInput, DatasetCommand, DatasetResourcePool, DatasetRuntimeCommand,
-    DatasetWorkspace, FeatureCommand, FeatureDomainCommand, FeatureDomainStore, FeatureEffects,
-    FrameSocketBinaryCommand, ImageInstanceAddRequest, ImageInstanceOrderEdit, JobLifecycleState,
-    JobOutputTarget, MeasurementCommand, MeasurementDomainStore, PanePreset, PlacementDomainStore,
-    PlateDomainStore, PresentationCommand, PresentationDomainStore, PyramidJobView, RenderCommand,
-    RenderStore, Renderer, RouteCommand, RouteStore, SceneMutation, SegmentationCommand,
-    SegmentationDomainStore, SeriesMode, TimeSelectionPolicy, ViewMode, VolumeChannelMode,
-    VolumeInteractionProfile, VolumeRequestStart, VolumeScene, VoxelFocus, VoxelIndex,
-    WorkspacePage, WorkspaceRoute, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+use crate::app::services::job_store::JobStore;
+use crate::app::services::{
+    analysis_store::AnalysisDomainStore,
+    annotation_store::AnnotationDomainStore,
+    catalog_view_store::CatalogViewStore,
+    dataset_resource_pool::DatasetResourcePool,
+    dataset_workspace::{DatasetWorkspace, VolumeChannelMode},
+    feature_store::{FeatureCommand, FeatureDomainCommand, FeatureDomainStore, FeatureEffects},
+    job_store::PyramidJobView,
+    measurement_store::{MeasurementCommand, MeasurementDomainStore},
+    placement_store::PlacementDomainStore,
+    plate_store::PlateDomainStore,
+    presentation_store::{PresentationCommand, PresentationDomainStore},
+    render_store::{RenderCommand, RenderStore},
+    segmentation_store::{SegmentationCommand, SegmentationDomainStore},
 };
+use crate::app::{
+    css_display_size, drag_orientation, fit_size_to_aspect, nearest_interaction_scale_bucket,
+    normalized_focus_xyz, physical_size, roll_orientation, rotate_xyz, save_open_datasets,
+    scaled_preview_size, spawn_local, update_workspace_url, VolumeInteractionProfile,
+    VolumeRequestStart, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+};
+use crate::catalog::CatalogStore;
+use crate::dataset_workspace::DatasetCommand;
+use crate::navigation::{VoxelFocus, VoxelIndex};
+use crate::scene_requests::SceneMutation;
 use crate::session_shell::SessionShellState;
+use crate::tracking_state::SeriesMode;
+use crate::ui_capabilities::PaneCapability as PanePreset;
+use crate::workspace_presentation::{Renderer, ViewMode};
+use crate::workspace_route::{WorkspacePage, WorkspaceRoute};
 use capabilities::SessionCapabilities;
 use leptos::prelude::*;
+use newvolim_protocol::{
+    AuthSession, BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene,
+    BuildPyramidJob, ChannelEdit, ChannelStateInput, FrameSocketBinaryCommand,
+    ImageInstanceAddRequest, ImageInstanceOrderEdit, JobLifecycleState, JobOutputTarget,
+    TimeSelectionPolicy, VolumeScene,
+};
 use requests::{SessionRequestAuthority, WorkspaceRequestController};
 use resources::SessionResources;
 
@@ -248,7 +270,7 @@ impl Session {
         self.status.set(format!("Connecting to {origin}…"));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let auth_target = api::route_target::<
+            let auth_target = crate::api::core::route_target::<
                 newvolim_api_contracts::endpoints::AuthSessionRoute,
             >(&origin, &empty, &empty);
             let auth_result = match auth_target {
@@ -264,8 +286,8 @@ impl Session {
                 }
                 Err(_) => return,
             };
-            api::install_view_scope(&auth.view_session);
-            api::install_render_client(auth.render_client);
+            crate::api::render::install_view_scope(&auth.view_session);
+            crate::api::render::install_render_client(auth.render_client);
             self.resources
                 .with_tabs(|owners| owners.install_render_client(auth.render_client));
             self.auth_session.set(Some(auth.clone()));
@@ -276,9 +298,9 @@ impl Session {
             }
             self.open_jobs_socket();
             let models_result = async {
-                let target = api::route_target::<newvolim_api_contracts::endpoints::ModelsList>(
-                    &origin, &empty, &empty,
-                )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::ModelsList,
+                >(&origin, &empty, &empty)?;
                 get_route(&target).await
             }
             .await;
@@ -324,9 +346,10 @@ impl Session {
                 Err(_) => return,
             }
             self.status.set(format!("Listing datasets at {origin}…"));
-            let datasets = match api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(
-                &origin, &empty, &empty,
-            ) {
+            let datasets = match crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::ListDatasets,
+            >(&origin, &empty, &empty)
+            {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
@@ -340,7 +363,7 @@ impl Session {
                     self.apply_dataset_list(list);
                     if let Some(token) = wanted_route.shared_view.clone() {
                         self.status.set("Opening shared view…".into());
-                        let shared = match api::route_target::<
+                        let shared = match crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::SharedViewsGet,
                         >(
                             &origin,
@@ -411,7 +434,9 @@ impl Session {
         });
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let rescan = api::route_target::<newvolim_api_contracts::endpoints::DatasetsRescan>(
+            let rescan = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::DatasetsRescan,
+            >(
                 &origin,
                 &empty,
                 &newvolim_api_contracts::endpoints::CatalogRescanQuery { full },
@@ -430,7 +455,7 @@ impl Session {
                         }
                         self.status.set(format!("Catalog: {}…", scan.phase));
                         gloo_timers::future::TimeoutFuture::new(250).await;
-                        let status = api::route_target::<
+                        let status = crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::DatasetsScanStatus,
                         >(&origin, &empty, &empty);
                         match match status {
@@ -458,7 +483,7 @@ impl Session {
                     if let Some(message) = scan.error {
                         return self.fail(message.to_string());
                     }
-                    let datasets = api::route_target::<
+                    let datasets = crate::api::core::route_target::<
                         newvolim_api_contracts::endpoints::ListDatasets,
                     >(&origin, &empty, &empty);
                     match match datasets {
@@ -1073,7 +1098,7 @@ impl Session {
             scene.camera.focus_xyz = [0.0; 3];
             scene.camera.zoom = 1.0;
         }
-        let sources = api::layer_source_authorities(
+        let sources = crate::api::render::layer_source_authorities(
             &self.resources.workspace().layers.get_untracked(),
             self.resources.workspace().timepoint.get_untracked(),
         )

@@ -8,13 +8,14 @@ use newvolim_protocol::{
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use super::persistence::read_json;
 use super::{
     decode_job_payload, decode_labels, descriptor, legacy_string, legacy_u64, model_artifact,
-    push_owned, read_json, validate_training_payload, ArtifactCallback, EnvironmentCallback,
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, JobStore, LaunchValidationCallback,
-    ModelArtifactCallback, MutationContract, OwnedArtifact, OwnedArtifactInventory,
-    PayloadBindingHints, PayloadBindingsCallback, ResolvedJobInput, ResultDecoderCallback,
+    push_owned, validate_training_payload, ArtifactCallback, EnvironmentCallback, JobAvailability,
+    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
+    JobResourcePolicy, JobRetryPolicy, JobStore, LaunchValidationCallback, ModelArtifactCallback,
+    MutationContract, PayloadBindingHints, PayloadBindingsCallback, ResultDecoderCallback,
     SeparateOutputStaging, ServerJobDefinition, SubmissionPolicy, ValidationCallback,
     TRAIN_SAM_DECODER_DEFINITION,
 };

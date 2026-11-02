@@ -4,7 +4,7 @@ use crate::api::{
 };
 use crate::app::application::session::Session;
 use crate::app::services::http_client::js_error;
-use crate::app::services::scene_mutation::SceneMutation;
+use crate::scene_requests::SceneMutation;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;

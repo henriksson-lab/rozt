@@ -1,18 +1,23 @@
+use super::repository_model::{BatchAdmissionState, PersistedJobBatch, StoredJob};
 use super::{
-    append_text, canonical_reservation_record, cleanup_separate_output,
-    commit_projection_transition, create_durable_reservation, fs, lost_summary_from_manifest,
-    mark_summary_lost, now_ms, publish_separate_output, quarantine_corrupt_record,
-    quarantine_output_reservation, read_backend_handle, read_json, recover_projection_transition,
-    recovery_manifest_from_summary, release_upload_lease, remove_file_durable, sync_directory,
-    validate_store_id, write_json_atomic, Arc, AtomicBool, BackendCancellationIntent,
-    BackendHandle, BackendState, BatchAdmissionState, DatasetChangeHook, DatasetId,
-    DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, DurableClearIntent,
-    DurableClearPhase, DurableOutputReservation, HashSet, JobEvent, JobLifecycleState, JobManifest,
-    JobMonitor, JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, PersistedJobBatch,
-    ResolvedJobInput, StoredJob, TerminalProjection, Value, MANIFEST_SCHEMA_VERSION,
-    OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    canonical_reservation_record, cleanup_separate_output, commit_projection_transition,
+    create_durable_reservation, fs, lost_summary_from_manifest, mark_summary_lost,
+    publish_separate_output, quarantine_corrupt_record, quarantine_output_reservation,
+    read_backend_handle, recover_projection_transition, recovery_manifest_from_summary,
+    release_upload_lease, Arc, AtomicBool, BackendHandle, BackendState, DatasetId,
+    DurableOutputReservation, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
+    JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, TerminalProjection, Value,
+    MANIFEST_SCHEMA_VERSION, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
 use crate::batch_backend::JobExecutionBackend;
+use crate::jobs::store::model::{
+    BackendCancellationIntent, DatasetChangeHook, DatasetPublication, DatasetPublicationPhase,
+    DatasetVersionValidator, DurableClearIntent, DurableClearPhase, ResolvedJobInput,
+};
+use crate::jobs::store::persistence::{
+    append_text, now_ms, read_json, remove_file_durable, sync_directory, validate_store_id,
+    write_json_atomic,
+};
 
 pub(super) struct JobRecovery;
 

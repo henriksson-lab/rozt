@@ -18,10 +18,9 @@ use crate::app::features::measurements::object_ui_state::selected_object_id;
 #[cfg(feature = "ui-overlay-tracking")]
 use crate::app::features::tracking::view::TrackingControls;
 use crate::app::services::annotation_store::AnnotationCommand;
-use crate::app::services::feature_store::{
-    label3d_mode_control, FeatureCommand, Label3dMode, LayerId,
-};
+use crate::app::services::feature_store::{label3d_mode_control, FeatureCommand, LayerId};
 use crate::app::services::http_client::js_error;
+use crate::label_presentation::Label3dMode;
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_state::is_identity_column;

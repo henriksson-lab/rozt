@@ -1,4 +1,9 @@
 // rust-refactor: test-only
+use super::model::{
+    DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, JobOutputRoot,
+    ResolvedJobInput, ResolvedSeparateOutput,
+};
+use super::store::repository_model::{BatchAdmissionState, PersistedJobBatch};
 use super::*;
 
 #[test]
@@ -667,20 +672,17 @@ fn batch_cancellation_checkpoints_each_dispatched_child() {
         .unwrap();
     assert_eq!(
         store
-            .read_batch(&batch.batch_id.0)
+            .batch_cancellation_remaining(&batch.batch_id.0)
             .unwrap()
-            .cancellation
-            .unwrap()
-            .remaining_job_ids,
+            .unwrap(),
         vec!["child-b".to_owned()]
     );
     store
         .record_batch_cancellation_dispatched(&batch.batch_id.0, "child-b")
         .unwrap();
     assert!(store
-        .read_batch(&batch.batch_id.0)
+        .batch_cancellation_remaining(&batch.batch_id.0)
         .unwrap()
-        .cancellation
         .is_none());
 }
 

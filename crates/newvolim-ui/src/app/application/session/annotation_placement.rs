@@ -2,7 +2,7 @@
 use super::Session;
 use crate::api::{ImageInstancePlacementEdit, RigidPlacement};
 use crate::app::features::annotations::placement::{effective_placement, Candidate};
-use crate::app::services::scene_mutation::SceneMutation;
+use crate::scene_requests::SceneMutation;
 use leptos::prelude::*;
 
 impl Session {

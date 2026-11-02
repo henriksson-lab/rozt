@@ -10,11 +10,11 @@ use crate::api::{
 };
 use crate::app::core::sam_mask_raster::{rasterize_sam_mask_tiles, sam_prompts_can_preview};
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
-use crate::app::http_client::{
-    delete_route, get_route, get_route_bytes, patch_route_binary, post_route, post_route_bytes,
-};
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::http_client::{
+    delete_route, get_route, get_route_bytes, patch_route_binary, post_route, post_route_bytes,
+};
 use crate::app::services::segmentation_store::SegmentationDomainStore;
 use crate::dataset_workspace::DatasetCommand;
 use crate::overlay_colors::assign_distinct_colors;
@@ -23,7 +23,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::collections::{HashMap, HashSet};
 
-use crate::api::{self as api, OrthogonalPlane as Plane};
+use crate::api::OrthogonalPlane as Plane;
 
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam_adapter;
@@ -51,15 +51,16 @@ impl Session {
             }
             if let Some(session) = segmentation.mask_session().get_untracked() {
                 let empty = newvolim_protocol::NoParameters {};
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::SamMaskSessionDelete>(
-                        origin,
-                        &newvolim_api_contracts::endpoints::DatasetItemPath {
-                            dataset: dataset.into(),
-                            id: session.id,
-                        },
-                        &empty,
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::SamMaskSessionDelete,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetItemPath {
+                        dataset: dataset.into(),
+                        id: session.id,
+                    },
+                    &empty,
+                )?;
                 delete_route(&target)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -93,16 +94,16 @@ impl Session {
         if state.as_ref().is_some_and(|session| session.z != prompts.z) {
             if let Some(old) = state.take() {
                 let empty = newvolim_protocol::NoParameters {};
-                if let Ok(target) =
-                    api::route_target::<newvolim_api_contracts::endpoints::SamMaskSessionDelete>(
-                        origin,
-                        &newvolim_api_contracts::endpoints::DatasetItemPath {
-                            dataset: dataset.into(),
-                            id: old.id,
-                        },
-                        &empty,
-                    )
-                {
+                if let Ok(target) = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::SamMaskSessionDelete,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetItemPath {
+                        dataset: dataset.into(),
+                        id: old.id,
+                    },
+                    &empty,
+                ) {
                     let _ = delete_route(&target).await;
                 }
             }
@@ -116,14 +117,15 @@ impl Session {
         }
         if state.is_none() {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::SamMaskSessionCreate>(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.into(),
-                    },
-                    &empty,
-                )?;
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamMaskSessionCreate,
+            >(
+                origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.into(),
+                },
+                &empty,
+            )?;
             state = Some(
                 post_route(&target, &SamMaskSessionCreate { z: prompts.z })
                     .await
@@ -188,7 +190,9 @@ impl Session {
                 planes,
             })?;
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamMaskSessionEdit>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamMaskSessionEdit,
+            >(
                 origin,
                 &newvolim_api_contracts::endpoints::DatasetItemPath {
                     dataset: dataset.into(),
@@ -201,7 +205,7 @@ impl Session {
                 Ok(_) => return Err("SAM workspace changed while preparing prompts".into()),
                 Err(message) => {
                     if segmentation.work_area().get_untracked().is_none() {
-                        if let Ok(target) = api::route_target::<
+                        if let Ok(target) = crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::SamMaskSessionDelete,
                         >(
                             origin,

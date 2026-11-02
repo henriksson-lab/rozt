@@ -1,3 +1,4 @@
+use super::model::ResolvedJobInput;
 use newvolim_protocol::{
     BuiltinJobDefinition, InspectDatasetJob, InspectDatasetProcessJob, JobResultDocument,
     PublicationMode,
@@ -8,8 +9,7 @@ use super::{
     canonical_payload, descriptor, legacy_u64, EmbeddedExecution, EmbeddedExecutionFuture,
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, JobStore, MutationContract,
-    ResolvedJobInput, ResultDecoderCallback, SeparateOutputStaging, ServerJobDefinition,
-    ValidationCallback,
+    ResultDecoderCallback, SeparateOutputStaging, ServerJobDefinition, ValidationCallback,
 };
 
 fn execute_inspection<'a>(

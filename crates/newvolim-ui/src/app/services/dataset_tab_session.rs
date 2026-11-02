@@ -4,7 +4,7 @@
 //! switching tabs moves an `Rc<DatasetTabOwner>` handle, and dropping the final handle cancels all
 //! work for that activation. Global catalog/auth/job state does not belong here.
 
-use crate::app::http_client::retire_source_stream;
+use crate::app::services::http_client::retire_source_stream;
 use crate::app::{
     spawn_local, AnnotationDomainStore, CancellationToken, DatasetTabId, DatasetTabKey,
     DatasetWorkspace, DomainCommandIdentity, FeatureDomainStore, MeasurementDomainStore,
@@ -370,7 +370,7 @@ impl DatasetTabOwner {
         );
         Self {
             id,
-            render_client: StoredValue::new(crate::api::render_client()),
+            render_client: StoredValue::new(crate::api::render::render_client()),
             workspace,
             annotations: AnnotationDomainStore::new(DomainCommandIdentity {
                 workspace: workspace_identity,

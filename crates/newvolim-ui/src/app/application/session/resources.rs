@@ -4,13 +4,15 @@ use crate::api::DatasetImageDescriptor;
 use crate::app::services::dataset_resource_pool::DatasetResourcePool;
 use crate::app::services::dataset_tab_session::DatasetRuntimeStore;
 use crate::app::services::dataset_tab_session::DatasetTabRegistry;
-use crate::app::{
-    AnnotationDomainStore, DatasetWorkspace, FeatureDomainStore, MeasurementDomainStore,
-    PlacementDomainStore, PresentationDomainStore, RenderStore, SegmentationDomainStore,
+use crate::app::services::{
+    annotation_store::AnnotationDomainStore, dataset_workspace::DatasetWorkspace,
+    feature_store::FeatureDomainStore, measurement_store::MeasurementDomainStore,
+    placement_store::PlacementDomainStore, presentation_store::PresentationDomainStore,
+    render_store::RenderStore, segmentation_store::SegmentationDomainStore,
 };
-use crate::app::{RawChunkCache, RawLabelTileCache, RawSourcePlanCache};
 use crate::dataset_workspace::DatasetAuthority;
 use crate::lifecycle::RequestToken;
+use crate::plane_loading::{RawChunkCache, RawLabelTileCache, RawSourcePlanCache};
 use leptos::prelude::{LocalStorage, StoredValue, UpdateValue, WithValue};
 
 /// The independently lived resource bundle composed by a browser session.

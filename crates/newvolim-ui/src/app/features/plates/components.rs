@@ -1,12 +1,11 @@
 //! Plate feature views.
-use crate::api;
 use crate::api::{
     dataset_thumbnail_url, GateDefinition, GatePlotKind, GatePlotRequest, GatePlotResponse,
     PlateDetail, PlateWell,
 };
 use crate::app::application::session::Session;
-use crate::app::http_client::{get_route_abortable, post_route_abortable};
-use crate::app::request_authority::RequestAuthority;
+use crate::app::core::request_authority::RequestAuthority;
+use crate::app::services::http_client::{get_route_abortable, post_route_abortable};
 use crate::app::services::plate_store::PlateDisplayMode;
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
@@ -196,7 +195,9 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
             let mut common: Option<HashMap<String, [f64; 2]>> = None;
             let mut failures = 0usize;
             for (_, dataset, objects) in sources.iter() {
-                let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DatasetFeatures,
+                >(
                     &origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {
                         dataset: dataset.clone(),
@@ -309,7 +310,9 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                     bins: 48,
                     gate: GateDefinition::default(),
                 };
-                let target = api::route_target::<newvolim_api_contracts::endpoints::ObjectGatePlot>(
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::ObjectGatePlot,
+                >(
                     &origin,
                     &newvolim_api_contracts::endpoints::DatasetObjectsPath {
                         dataset: dataset.clone(),

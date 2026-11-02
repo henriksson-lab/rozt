@@ -1,12 +1,11 @@
 //! Metadata editor views.
-use crate::api;
 use crate::api::{
     BulkImageMetadataPatchRequest, DatasetImageMetadata, ImageMetadataDocument,
     ImageMetadataPatchOperation, ImageMetadataPatchStatus, ImageMetadataProperty,
     ReplaceImageMetadataRequest,
 };
 use crate::app::application::session::Session;
-use crate::app::http_client::{get_route, patch_route, put_route};
+use crate::app::services::http_client::{get_route, patch_route, put_route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::collections::HashSet;
@@ -170,7 +169,9 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
         request_generation.set_value(generation);
         let origin = session.origin.get_untracked();
         let connection = session.request_authority().connection_generation();
-        let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetMetadataGet>(
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::DatasetMetadataGet,
+        >(
             &origin,
             &newvolim_api_contracts::endpoints::DatasetPath {
                 dataset: dataset.get_value(),
@@ -248,7 +249,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                                     let connection = session.request_authority().connection_generation();
                                     let generation = request_generation.get_value().wrapping_add(1).max(1);
                                     request_generation.set_value(generation);
-                                    let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetMetadataReplace>(
+                                    let target = crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetMetadataReplace>(
                                         &origin,
                                         &newvolim_api_contracts::endpoints::DatasetPath { dataset: dataset.get_value() },
                                         &newvolim_protocol::NoParameters {},
@@ -257,7 +258,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                                         match match target { Ok(target) => put_route(&target, &request).await, Err(error) => Err(error.into()) } {
                                             Ok(value) if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation => {
                                                 snapshot.set(Some(value)); error.set(None); open.set(false);
-                                                if let Ok(list_target)=api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {}) {
+                                                if let Ok(list_target)=crate::api::core::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {}) {
                                                     if let Ok(list)=get_route(&list_target).await {
                                                         if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation { session.apply_dataset_list(list); }
                                                     }
@@ -349,7 +350,7 @@ pub(in crate::app) fn BulkMetadataEditor(
                             let connection = session.request_authority().connection_generation();
                             let generation = request_generation.get_value().wrapping_add(1).max(1);
                             request_generation.set_value(generation);
-                            let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetsMetadataPatch>(
+                            let target = crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetsMetadataPatch>(
                                 &origin,
                                 &newvolim_protocol::NoParameters {},
                                 &newvolim_protocol::NoParameters {},
@@ -363,7 +364,7 @@ pub(in crate::app) fn BulkMetadataEditor(
                                         let unchanged = response.results.iter().filter(|result| matches!(result.status, ImageMetadataPatchStatus::Unchanged)).count();
                                         let failures = response.results.iter().filter(|result| !matches!(result.status, ImageMetadataPatchStatus::Updated | ImageMetadataPatchStatus::Unchanged)).map(|result| format!("{}: {}", result.dataset_id, result.message.clone().unwrap_or_else(|| "failed".into()))).collect::<Vec<_>>();
                                         message.set(Some(if failures.is_empty() { format!("Updated {changed}; {unchanged} already matched.") } else { format!("Updated {changed}; {unchanged} unchanged. {}", failures.join(" · ")) }));
-                                        if let Ok(list_target) = api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(&origin, &newvolim_protocol::NoParameters {}, &newvolim_protocol::NoParameters {}) { if let Ok(list) = get_route(&list_target).await { if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation { session.apply_dataset_list(list); } } }
+                                        if let Ok(list_target) = crate::api::core::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(&origin, &newvolim_protocol::NoParameters {}, &newvolim_protocol::NoParameters {}) { if let Ok(list) = get_route(&list_target).await { if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation { session.apply_dataset_list(list); } } }
                                     }
                                     Ok(_) => {}
                                     Err(error) if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation => message.set(Some(error.to_string())),

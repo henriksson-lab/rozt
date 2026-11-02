@@ -1,8 +1,9 @@
 //! Canonical durable job repository and projection-notification state.
 
+use super::repository_model::StoredJob;
 use super::{
     broadcast, definition_descriptor, write_json_atomic, Arc, AtomicU64, HashMap, JobId,
-    JobProjectionEvent, JobSummary, Mutex, Ordering, Path, PathBuf, StoredJob,
+    JobProjectionEvent, JobSummary, Mutex, Ordering, Path, PathBuf,
 };
 
 #[derive(Clone)]

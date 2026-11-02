@@ -13,11 +13,11 @@ use crate::scene_requests::{
 use leptos::prelude::*;
 
 use crate::app::{
-    scene_mutation::{SceneMutation, SceneMutationTicket},
     CachedVolumeFrame, Socket, VolumeInteractionProfile, VolumeInteractionTelemetry,
     VolumePresentationKey, VolumeProfileKey, VolumeRequestStart, CHUNK_CACHE_WORDS,
     INTERACTION_SCALE_RANGE,
 };
+use crate::scene_requests::{SceneMutation, SceneMutationTicket};
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct VolumeTransportState {

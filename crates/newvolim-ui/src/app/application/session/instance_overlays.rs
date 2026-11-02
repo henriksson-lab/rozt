@@ -1,11 +1,11 @@
 use super::Session;
 use crate::api::{ImageInstanceOverlays, ObjectOverlayRequest, SelectedLabel3dRequest};
+use crate::app::core::request_authority::RequestAuthority;
 use crate::app::features::annotations::instance_overlays::{
     InstanceManifestKey, InstanceOverlayKey,
 };
 use crate::app::features::annotations::placement::effective_placement;
-use crate::app::http_client::{get_route_abortable, post_route_bytes};
-use crate::app::request_authority::RequestAuthority;
+use crate::app::services::http_client::{get_route_abortable, post_route_bytes};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::sync::Arc;
@@ -112,14 +112,15 @@ impl Session {
         self.resources
             .placement()
             .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
-        let target =
-            crate::api::route_target::<newvolim_api_contracts::endpoints::DisplayInstanceOverlays>(
-                &self.origin.get_untracked(),
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: identity.route_name.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::DisplayInstanceOverlays,
+        >(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: identity.route_name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => post_route_bytes(&target, &requests).await,

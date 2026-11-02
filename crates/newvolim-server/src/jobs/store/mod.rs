@@ -1,16 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     future::Future,
-    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use fs2::FileExt;
@@ -18,10 +13,10 @@ use newvolim_protocol::{
     BuiltinJobDefinition, ChannelRequirement, CleanupContract, ConvertOmeZarrJobPayload,
     CountRange, CreateJobLaunchDraftRequest, DatasetAccess, DatasetCardinality,
     DatasetCompatibility, DatasetId, DatasetKind, DatasetRequirements, DatasetRoleContract,
-    DatasetVersion, InputRole, InspectDatasetJobPayload, JobArtifact, JobArtifactKind,
-    JobBatchChild, JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult,
-    JobBatchSummary, JobCleanupStatus, JobCompatibilityResult, JobDefinition as TypedJobDefinition,
-    JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
+    InputRole, InspectDatasetJobPayload, JobArtifact, JobArtifactKind, JobBatchChild, JobBatchId,
+    JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
+    JobCompatibilityResult, JobDefinition as TypedJobDefinition, JobDefinitionId,
+    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
     JobExecutionEvent, JobId, JobInputContract, JobLaunchDraft, JobLaunchDraftId,
     JobLifecycleEvent, JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy,
     JobOutputContract, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
@@ -47,12 +42,16 @@ use crate::batch_backend::{
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
 mod lifecycle;
+pub(crate) mod model;
+mod persistence;
 mod publication;
 use lifecycle::{
     append_lifecycle_transition, commit_projection_transition, lost_summary_from_manifest,
     mark_summary_lost, quarantine_corrupt_record, recover_projection_transition,
     recovery_manifest_from_summary,
 };
+use model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use persistence::{now_ms, read_json, remove_file_durable, sync_directory, write_json_atomic};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 2;
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
@@ -539,44 +538,6 @@ fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
     DEFINITION_REGISTRY.descriptor(id)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PersistedLaunchDraft {
-    owner: String,
-    draft: JobLaunchDraft,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PersistedJobBatch {
-    owner: String,
-    definition_id: String,
-    definition_version: u32,
-    #[serde(default = "committed_batch_admission")]
-    admission: BatchAdmissionState,
-    #[serde(default)]
-    cancellation: Option<BatchCancellationIntent>,
-    result: JobBatchSubmissionResult,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BatchCancellationIntent {
-    remaining_job_ids: Vec<String>,
-    requested_at_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum BatchAdmissionState {
-    Preparing,
-    Committed,
-}
-
-const fn committed_batch_admission() -> BatchAdmissionState {
-    BatchAdmissionState::Committed
-}
-
 fn viewer_links(summary: &JobSummary, result: Option<&JobResultDocument>) -> Vec<JobViewerLink> {
     let emitted = result
         .map(JobResultDocument::viewer_links)
@@ -640,29 +601,6 @@ fn legacy_viewer_links(value: &Value) -> Result<Vec<JobViewerLink>, String> {
         .map(|item| serde_json::from_value(item.clone()).map_err(|error| error.to_string()))
         .collect()
 }
-
-#[derive(Clone)]
-pub struct ModelJobConfig {
-    pub executable: PathBuf,
-    pub model: PathBuf,
-    pub weights: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug)]
-pub struct JobOutputRoot {
-    pub id: String,
-    pub path: PathBuf,
-    pub allow_symlinks: bool,
-}
-
-/// Called with a dataset's registry name and root after a job changed that dataset's image in
-/// place, before the job is reported as succeeded, so cached sessions never outlive the change.
-pub type DatasetChangeHook =
-    Arc<dyn Fn(&newvolim_protocol::DatasetId, &Path) -> Result<(), String> + Send + Sync>;
-
-/// Revalidates a durable input publication identity immediately before a queued job executes.
-pub type DatasetVersionValidator =
-    Arc<dyn Fn(&newvolim_protocol::DatasetId, DatasetVersion) -> Result<(), String> + Send + Sync>;
 
 mod dataset_lease_manager;
 use dataset_lease_manager::DatasetLeaseManager;
@@ -847,60 +785,10 @@ pub(crate) enum DatasetLeaseGuard {
 mod store;
 pub use store::JobStore;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DatasetPublication {
-    pub publication_id: String,
-    pub job_id: String,
-    pub dataset_name: String,
-    pub root: PathBuf,
-    #[serde(default)]
-    pub conflict_policy: JobOutputConflictPolicy,
-    #[serde(default)]
-    pub phase: DatasetPublicationPhase,
-}
-
-/// Publication is a durable three-phase transaction. `Installed` means disk installation has
-/// happened but result/projection commit is still recoverable work; only `Ready` may cross the
-/// catalog boundary.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DatasetPublicationPhase {
-    Prepared,
-    Installed,
-    Ready,
-}
-
-impl Default for DatasetPublicationPhase {
-    // V1 publication records were written only after installation.
-    fn default() -> Self {
-        Self::Installed
-    }
-}
-
-/// Durable acknowledgement that the catalogue has installed a publication.  This record is
-/// deliberately separate from `publication.json`: recovery must be able to distinguish an output
-/// which still needs catalogue work from one whose remaining work is only idempotent local
-/// finalization.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PublicationFinalization {
-    publication: DatasetPublication,
-    acknowledged_at_ms: u64,
-}
-
 #[cfg(feature = "job-convert")]
 mod conversion_job_progress;
 #[cfg(feature = "job-convert")]
 use conversion_job_progress::ConversionJobProgress;
-
-#[derive(Clone)]
-struct StoredJob {
-    manifest: JobManifest,
-    summary: JobSummary,
-    cancel: Arc<AtomicBool>,
-    monitor: Arc<Mutex<JobMonitor>>,
-}
 
 mod job_monitor;
 use job_monitor::JobMonitor;
@@ -953,110 +841,6 @@ fn decode_legacy_execution_event(
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ResolvedJobInput {
-    input_root: PathBuf,
-    /// Dataset root containing labels, object tables and annotations for the primary image.
-    #[serde(default)]
-    feature_root: PathBuf,
-    #[serde(default)]
-    additional_input_roots: Vec<PathBuf>,
-    /// Typed, immutable annotation snapshot used by a movie render.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    separate_output: Option<ResolvedSeparateOutput>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ResolvedSeparateOutput {
-    configured_root_id: String,
-    staging_root: PathBuf,
-    destination_root: PathBuf,
-    backup_root: PathBuf,
-    dataset_name: String,
-    conflict_policy: JobOutputConflictPolicy,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct OwnedArtifactInventory {
-    schema_version: u32,
-    job_id: String,
-    artifacts: Vec<OwnedArtifact>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FailureCleanupIntent {
-    message: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BackendCancellationIntent {
-    attempts: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_error: Option<String>,
-    updated_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DurableClearIntent {
-    id: String,
-    job_ids: Vec<String>,
-    created_at_ms: u64,
-    #[serde(default)]
-    phase: DurableClearPhase,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum DurableClearPhase {
-    Prepared,
-    #[default]
-    Tombstoned,
-    Retired,
-    Purged,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum OwnedArtifact {
-    JobFile { relative_path: String },
-    JobDirectory { relative_path: String },
-    SeparateDatasetAttempt { configured_root_id: String },
-    SamLabelAttempt { result_name: String },
-    SamObjectTableAttempt { result_name: String },
-    ObjectTableAttempt { result_name: String },
-    ModelSegmentationAttempt { result_name: String },
-    ModelTrainingAttempt { model_id: String },
-    PyramidLevelsAttempt,
-}
-
-impl OwnedArtifact {
-    fn display_name(&self) -> String {
-        match self {
-            Self::JobFile { relative_path } => format!("job:{relative_path}"),
-            Self::JobDirectory { relative_path } => format!("job-directory:{relative_path}"),
-            Self::SeparateDatasetAttempt { configured_root_id } => {
-                format!("separate-dataset:{configured_root_id}")
-            }
-            Self::SamLabelAttempt { result_name } => format!("label:{result_name}"),
-            Self::SamObjectTableAttempt { result_name } => format!("table:{result_name}"),
-            Self::ObjectTableAttempt { result_name } => format!("table:{result_name}"),
-            Self::ModelSegmentationAttempt { result_name } => {
-                format!("model-segmentation:{result_name}")
-            }
-            Self::ModelTrainingAttempt { model_id } => format!("trained-model:{model_id}"),
-            Self::PyramidLevelsAttempt => "pyramid-levels".into(),
-        }
-    }
-}
-
 mod artifact_ownership;
 use artifact_ownership::add_job_scratch_artifacts;
 use artifact_ownership::capability_child_path;
@@ -1092,23 +876,6 @@ fn make_owner_writable(path: &Path) -> Result<(), String> {
     permissions.set_readonly(false);
     fs::set_permissions(path, permissions)
         .map_err(|error| format!("make copied metadata writable {}: {error}", path.display()))
-}
-
-fn lifecycle_state_name(state: JobLifecycleState) -> &'static str {
-    match state {
-        JobLifecycleState::Accepted => "accepted",
-        JobLifecycleState::Starting => "starting",
-        JobLifecycleState::Running => "running",
-        JobLifecycleState::Paused => "paused",
-        JobLifecycleState::AwaitingReview => "awaiting review",
-        JobLifecycleState::Cancelling => "cancelling",
-        JobLifecycleState::Cleaning => "cleaning",
-        JobLifecycleState::CleanupFailed => "cleanup failed",
-        JobLifecycleState::Cancelled => "cancelled",
-        JobLifecycleState::Succeeded => "succeeded",
-        JobLifecycleState::Failed => "failed",
-        JobLifecycleState::Lost => "lost",
-    }
 }
 
 fn memory_permits(bytes: u64) -> Result<u32, String> {
@@ -1269,144 +1036,6 @@ fn compiled_in_server_artifact() -> JobArtifact {
         identity,
         sha256: format!("{:x}", digest.finalize()),
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
-fn persist_summary(root: &Path, summary: &JobSummary) -> Result<(), String> {
-    write_json_atomic(&root.join(&summary.id).join("status.json"), summary)
-}
-
-fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
-    let lock_path = path.with_extension(format!(
-        "{}lock",
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map_or(String::new(), |extension| format!("{extension}."))
-    ));
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
-    lock.lock_exclusive()
-        .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
-    static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
-    let leaf = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("job-state");
-    let temporary = parent.join(format!(
-        ".{leaf}.{}.{}.tmp",
-        std::process::id(),
-        TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    let mut output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
-    if let Err(error) = output.write_all(&bytes).and_then(|()| output.sync_all()) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("write and sync {}: {error}", temporary.display()));
-    }
-    drop(output);
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("publish {}: {error}", path.display()));
-    }
-    sync_directory(parent)
-}
-
-fn sync_directory(path: &Path) -> Result<(), String> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("sync {}: {error}", path.display()))
-}
-
-fn remove_file_durable(path: &Path) -> Result<(), std::io::Error> {
-    fs::remove_file(path)?;
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-fn validate_store_id(id: &str) -> Result<(), String> {
-    if !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        Ok(())
-    } else {
-        Err("invalid durable store id".into())
-    }
-}
-
-fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
-    bytes.push(b'\n');
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| format!("open {}: {error}", path.display()))?;
-    file.lock_exclusive()
-        .map_err(|error| format!("lock {}: {error}", path.display()))?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_data())
-        .map_err(|error| format!("append and sync {}: {error}", path.display()))
-}
-
-fn append_text(path: &Path, text: &str) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| format!("open {}: {error}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .map_err(|error| format!("append {}: {error}", path.display()))
-}
-
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
-    let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display()))
-}
-
-fn read_log_slice(path: &Path, offset: u64, maximum: usize) -> Result<JobLogSlice, String> {
-    let mut file =
-        fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    let length = file.metadata().map_err(|error| error.to_string())?.len();
-    let offset = offset.min(length);
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|error| format!("seek {}: {error}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(maximum as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
-    let next_offset = offset.saturating_add(bytes.len() as u64);
-    Ok(JobLogSlice {
-        offset,
-        next_offset,
-        end: next_offset >= length,
-        text: String::from_utf8_lossy(&bytes).into_owned(),
-    })
 }
 
 #[cfg(test)]

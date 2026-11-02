@@ -94,7 +94,7 @@ impl OrthoPaneProjection {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{OrthoPaneProjection, Plane, PlaneViewport};
 
     fn projection(plane: Plane) -> OrthoPaneProjection {
         OrthoPaneProjection::new(

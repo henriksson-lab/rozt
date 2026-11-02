@@ -1,7 +1,7 @@
 use super::{
-    api, assign_distinct_colors, decode_sam_preview_binary, delete_route, get_route,
-    get_route_bytes, patch_route_binary, post_route, post_route_bytes, sam_prompts_can_preview,
-    spawn_local, AnnotationCommand, Axis3, HashMap, PanePreset, PerPlane, Plane, SamAcceptMode,
+    assign_distinct_colors, decode_sam_preview_binary, delete_route, get_route, get_route_bytes,
+    patch_route_binary, post_route, post_route_bytes, sam_prompts_can_preview, spawn_local,
+    AnnotationCommand, Axis3, HashMap, PanePreset, PerPlane, Plane, SamAcceptMode,
     SamAcceptRequest, SamMaskMode, SamMaskShape, SamMaskStroke, SamPreviewRequest,
     SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
     SamWorkAreaChannel, SamWorkAreaImageRecipe, Session,
@@ -11,7 +11,7 @@ use crate::dataset_workspace::DatasetCommand;
 use leptos::prelude::*;
 
 impl Session {
-    pub(in crate::app) fn edit_sam_prompts(self, edit: crate::app::SamPromptEdit) {
+    pub(in crate::app) fn edit_sam_prompts(self, edit: crate::segmentation_state::PromptEdit) {
         self.clear_ui_error();
         // `SamPromptSet::z` is the index along the work area's cut axis. The name is retained
         // for wire compatibility, but XZ cuts on Y and YZ cuts on X. Using XYZ axis 2 here made
@@ -78,7 +78,9 @@ impl Session {
             let annotations = self.resources.annotations();
             spawn_local(async move {
                 let empty = newvolim_protocol::NoParameters {};
-                let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaClear>(
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::SamWorkAreaClear,
+                >(
                     &origin,
                     &newvolim_api_contracts::endpoints::DatasetItemPath {
                         dataset: dataset.clone(),
@@ -123,7 +125,7 @@ impl Session {
             return;
         }
         self.discard_sam_mask_session();
-        self.edit_sam_prompts(crate::app::SamPromptEdit::Clear);
+        self.edit_sam_prompts(crate::segmentation_state::PromptEdit::Clear);
         self.resources
             .annotations()
             .dispatch(AnnotationCommand::ClearDraft);
@@ -141,7 +143,7 @@ impl Session {
         {
             return;
         }
-        self.edit_sam_prompts(crate::app::SamPromptEdit::DeletePoint(index));
+        self.edit_sam_prompts(crate::segmentation_state::PromptEdit::DeletePoint(index));
         self.set_ui_status("SAM point deleted; press Preview");
     }
 
@@ -161,16 +163,16 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            if let Ok(target) =
-                api::route_target::<newvolim_api_contracts::endpoints::SamMaskSessionDelete>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetItemPath {
-                        dataset,
-                        id: session.id,
-                    },
-                    &empty,
-                )
-            {
+            if let Ok(target) = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamMaskSessionDelete,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetItemPath {
+                    dataset,
+                    id: session.id,
+                },
+                &empty,
+            ) {
                 let _ = delete_route(&target).await;
             }
         });
@@ -184,12 +186,14 @@ impl Session {
         if points.len() < 3 {
             return;
         }
-        self.edit_sam_prompts(crate::app::SamPromptEdit::AddMaskStroke(SamMaskStroke {
-            mode: SamMaskMode::Add,
-            shape: SamMaskShape::Polygon,
-            radius_level_zero: 0.0,
-            points,
-        }));
+        self.edit_sam_prompts(crate::segmentation_state::PromptEdit::AddMaskStroke(
+            SamMaskStroke {
+                mode: SamMaskMode::Add,
+                shape: SamMaskShape::Polygon,
+                radius_level_zero: 0.0,
+                points,
+            },
+        ));
     }
 
     pub(in crate::app) fn request_sam_preview(self) {
@@ -274,13 +278,14 @@ impl Session {
                 work_area_id,
             };
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamPreview>(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset.clone(),
-                },
-                &empty,
-            );
+            let target =
+                crate::api::core::route_target::<newvolim_api_contracts::endpoints::SamPreview>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
             let preview = match target {
                 Ok(target) => post_route_bytes(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -358,14 +363,15 @@ impl Session {
         self.set_ui_status("Preparing SAM z propagation…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let start_target =
-                api::route_target::<newvolim_api_contracts::endpoints::SamPropagationStart>(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: identity.route_name.clone(),
-                    },
-                    &empty,
-                );
+            let start_target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamPropagationStart,
+            >(
+                &identity.origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: identity.route_name.clone(),
+                },
+                &empty,
+            );
             let started = match start_target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -414,7 +420,7 @@ impl Session {
                         })
                     });
                 if let Some(z) = next_z {
-                    let slice_target = api::route_target::<
+                    let slice_target = crate::api::core::route_target::<
                         newvolim_api_contracts::endpoints::SamPropagationSlice,
                     >(
                         &identity.origin,
@@ -496,15 +502,16 @@ impl Session {
                     250
                 })
                 .await;
-                let status_target =
-                    api::route_target::<newvolim_api_contracts::endpoints::SamPropagationStatus>(
-                        &identity.origin,
-                        &newvolim_api_contracts::endpoints::DatasetItemPath {
-                            dataset: identity.route_name.clone(),
-                            id: id.clone(),
-                        },
-                        &empty,
-                    );
+                let status_target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::SamPropagationStatus,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetItemPath {
+                        dataset: identity.route_name.clone(),
+                        id: id.clone(),
+                    },
+                    &empty,
+                );
                 match match status_target {
                     Ok(target) => get_route(&target).await,
                     Err(error) => Err(error.into()),
@@ -554,15 +561,16 @@ impl Session {
         );
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::SamPropagationCorrect>(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetItemPath {
-                        dataset: identity.route_name.clone(),
-                        id: current.id.clone(),
-                    },
-                    &empty,
-                );
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamPropagationCorrect,
+            >(
+                &identity.origin,
+                &newvolim_api_contracts::endpoints::DatasetItemPath {
+                    dataset: identity.route_name.clone(),
+                    id: current.id.clone(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => post_route(&target, &correction).await,
                 Err(error) => Err(error.into()),
@@ -582,7 +590,7 @@ impl Session {
                         {
                             return;
                         }
-                        let slice_target = api::route_target::<
+                        let slice_target = crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::SamPropagationSlice,
                         >(
                             &identity.origin,
@@ -658,7 +666,9 @@ impl Session {
         segmentation.apply(crate::app::SegmentationCommand::PropagationGenerationAdvanced);
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamPropagationCancel>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamPropagationCancel,
+            >(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetItemPath {
                     dataset: dataset.clone(),
@@ -712,7 +722,9 @@ impl Session {
         self.set_ui_status("Publishing propagated SAM volume…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamPropagationCommit>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamPropagationCommit,
+            >(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetItemPath {
                     dataset: dataset.clone(),
@@ -825,13 +837,14 @@ impl Session {
                 label_id,
             };
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamAccept>(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset.clone(),
-                },
-                &empty,
-            );
+            let target =
+                crate::api::core::route_target::<newvolim_api_contracts::endpoints::SamAccept>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
             match match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -917,7 +930,9 @@ impl Session {
         ));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaList>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamWorkAreaList,
+            >(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetPath {
                     dataset: dataset.clone(),

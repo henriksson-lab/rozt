@@ -1,9 +1,9 @@
 use super::Session;
 use crate::api::{AnnotationLayerKind, OrthogonalPlane as Plane};
 use crate::app::core::annotation_geometry::annotation_svg_path;
-use crate::app::feature_store::FeatureDomainCommand;
 use crate::app::features::annotations::instance_annotations;
-use crate::app::http_client::post_route;
+use crate::app::services::feature_store::FeatureDomainCommand;
+use crate::app::services::http_client::post_route;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
@@ -72,14 +72,15 @@ impl Session {
         self.resources
             .features()
             .dispatch_domain(FeatureDomainCommand::BeginVesselPreview(generation));
-        let target =
-            crate::api::route_target::<newvolim_api_contracts::endpoints::VesselTracingPreview>(
-                &self.origin.get_untracked(),
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: state.dataset.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::VesselTracingPreview,
+        >(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: state.dataset.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let existing = state
             .edit
             .as_ref()

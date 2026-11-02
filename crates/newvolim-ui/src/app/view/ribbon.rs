@@ -11,9 +11,9 @@ use crate::api::{
 use crate::app::application::session::Session;
 use crate::app::core::sam_mask_raster::sam_prompts_can_preview;
 use crate::app::core::Camera;
-use crate::app::feature_store::LayerId;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::feature_store::LayerId;
 use crate::app::tool_icon::annotation_tool_icon;
 use crate::tracking_state::TrackScope;
 use crate::ui_capabilities::{
@@ -76,7 +76,7 @@ fn mount_tracking_tab(_: Signal<bool>) -> AnyView {
 }
 #[cfg(feature = "ui-ribbon-labels")]
 fn mount_proofread_tab(_: Signal<bool>) -> AnyView {
-    view! { <crate::app::proofread::ProofreadTab/> }.into_any()
+    view! { <crate::app::features::labels::proofread::ProofreadTab/> }.into_any()
 }
 
 static RIBBON_ADAPTERS: &[RibbonAdapter] = &[
@@ -195,7 +195,7 @@ pub fn Ribbon() -> impl IntoView {
                     collapsed.set(false);
                     if which==RibbonTab::Landmarks {session.activate_annotation_editor(true);} else if which==RibbonTab::Annotate || which==RibbonTab::VesselTrace {session.activate_annotation_editor(false);}
                     if which == RibbonTab::Proofread {
-                        session.proofread.set_tool(Some(crate::app::proofread::ProofTool::Select));
+                        session.proofread.set_tool(Some(crate::app::features::labels::proofread::ProofTool::Select));
                         if let Some(layer) = session.proofread.layer() {
                             let name = layer.summary.name;
                             session.resources.measurements().apply(crate::app::MeasurementCommand::Proofread(

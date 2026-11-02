@@ -4,8 +4,7 @@
 //! [`RouteTarget`], so path, query, body, and response types all come from one shared route
 //! declaration.
 
-use crate::api::view_scope;
-use crate::app::api;
+use crate::api::render::view_scope;
 use leptos::prelude::window;
 use wasm_bindgen::JsCast;
 
@@ -243,10 +242,10 @@ where
 }
 
 pub(in crate::app) async fn get_route<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
-    R: api::JsonRoute + newvolim_api_contracts::GetRouteContract,
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::GetRouteContract,
     R::Path: serde::Serialize,
     R::Query: serde::Serialize,
     R::Body: serde::Serialize,
@@ -266,11 +265,11 @@ where
 }
 
 pub(in crate::app) async fn get_route_abortable<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     signal: &web_sys::AbortSignal,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
-    R: api::JsonRoute + newvolim_api_contracts::GetRouteContract,
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::GetRouteContract,
     R::Path: serde::Serialize,
     R::Query: serde::Serialize,
     R::Body: serde::Serialize,
@@ -290,11 +289,11 @@ where
 }
 
 pub(in crate::app) async fn post_route<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: &R::Body,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
-    R: api::JsonRoute + newvolim_api_contracts::PostRouteContract,
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::PostRouteContract,
     R::Path: serde::Serialize,
     R::Query: serde::Serialize,
     R::Body: serde::Serialize,
@@ -309,11 +308,11 @@ where
 }
 
 pub(in crate::app) async fn put_route<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: &R::Body,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
-    R: api::JsonRoute + newvolim_api_contracts::PutRouteContract,
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::PutRouteContract,
     R::Path: serde::Serialize,
     R::Query: serde::Serialize,
     R::Body: serde::Serialize,
@@ -328,11 +327,11 @@ where
 }
 
 pub(in crate::app) async fn patch_route<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: &R::Body,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
-    R: api::JsonRoute + newvolim_api_contracts::PatchRouteContract,
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::PatchRouteContract,
     R::Path: serde::Serialize,
     R::Query: serde::Serialize,
     R::Body: serde::Serialize,
@@ -347,10 +346,10 @@ where
 }
 
 pub(in crate::app) async fn delete_route<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
-    R: api::JsonRoute + newvolim_api_contracts::DeleteRouteContract,
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::DeleteRouteContract,
     R::Path: serde::Serialize,
     R::Query: serde::Serialize,
     R::Body: serde::Serialize,
@@ -421,7 +420,7 @@ where
 }
 
 pub(in crate::app) async fn get_route_bytes<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
 ) -> Result<Vec<u8>, RouteClientError<R::Error>>
 where
     R: newvolim_api_contracts::RouteContract<Body = (), Response = Vec<u8>>
@@ -437,7 +436,7 @@ where
 }
 
 pub(in crate::app) async fn post_route_bytes<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: &R::Body,
 ) -> Result<Vec<u8>, RouteClientError<R::Error>>
 where
@@ -455,12 +454,12 @@ where
 }
 
 pub(in crate::app) async fn post_route_abortable<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: &R::Body,
     signal: &web_sys::AbortSignal,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
-    R: api::JsonRoute + newvolim_api_contracts::PostRouteContract,
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::PostRouteContract,
     R::Path: serde::Serialize,
     R::Query: serde::Serialize,
     R::Body: serde::Serialize,
@@ -478,7 +477,7 @@ where
 async fn send_binary_json<R>(
     method: &'static str,
     request: gloo_net::http::RequestBuilder,
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: Vec<u8>,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
@@ -503,7 +502,7 @@ where
 }
 
 pub(in crate::app) async fn put_route_binary<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: Vec<u8>,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
@@ -522,7 +521,7 @@ where
 }
 
 pub(in crate::app) async fn patch_route_binary<R>(
-    target: &api::RouteTarget<R>,
+    target: &crate::api::core::RouteTarget<R>,
     body: Vec<u8>,
 ) -> Result<R::Response, RouteClientError<R::Error>>
 where
@@ -548,7 +547,9 @@ pub(in crate::app) async fn retire_source_stream(
     render_stream: newvolim_protocol::RenderStreamId,
     through_generation: Option<u64>,
 ) -> Result<(), String> {
-    let target = api::route_target::<newvolim_api_contracts::endpoints::PortableSourceStreamRetire>(
+    let target = crate::api::core::route_target::<
+        newvolim_api_contracts::endpoints::PortableSourceStreamRetire,
+    >(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.into(),

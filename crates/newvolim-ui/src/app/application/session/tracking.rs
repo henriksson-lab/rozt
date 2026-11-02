@@ -6,17 +6,24 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use super::Session;
-use crate::api::OrthogonalPlane as Plane;
-use crate::api::{self, *};
-use crate::app::feature_store::{FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId};
+use crate::api::{
+    core::RouteTarget,
+    tracking::{self, PaneTrails},
+};
+use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{get_route, patch_route};
+use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
-use newvolim_protocol::TrailOverlay;
+use newvolim_protocol::{
+    BandResponse, DetectionPoint, GateClause, LabelInspection, ObjectColumn, ObjectOverlayRequest,
+    OrthogonalPlane as Plane, PerPlane, RangeGate, ReviewOperation, TrackSeries, TrackStat,
+    TrackingSummary, TrailOverlay,
+};
 
-use crate::app::features::tracking::state::{
+use crate::tracking_state::{
     SeriesMode, TrackScope, TrackSelection, TrackingLabelStyles, TrailSpan,
 };
 
@@ -64,7 +71,7 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let target = match api::tracking_resolve_target(
+        let target = match tracking::tracking_resolve_target(
             &identity.origin,
             &identity.route_name,
             &objects,
@@ -107,7 +114,7 @@ impl Session {
             return;
         };
         let features = self.resources.features();
-        let detail_target = match api::tracking_track_target(
+        let detail_target = match tracking::tracking_track_target(
             &identity.origin,
             &identity.route_name,
             &objects,
@@ -116,7 +123,7 @@ impl Session {
             Ok(target) => target,
             Err(message) => return self.fail(message.to_string()),
         };
-        let lineage_target = match api::tracking_lineage_target(
+        let lineage_target = match tracking::tracking_lineage_target(
             &identity.origin,
             &identity.route_name,
             &objects,
@@ -337,7 +344,7 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let request_target = match api::tracking_track_target(
+        let request_target = match tracking::tracking_track_target(
             &identity.origin,
             &identity.route_name,
             &objects,
@@ -533,7 +540,7 @@ impl Session {
             })
             .map(|set| {
                 let (back, forward) = settings.window();
-                api::tracking_trails_target(
+                tracking::tracking_trails_target(
                     &origin,
                     &dataset,
                     &set.detections,
@@ -612,8 +619,8 @@ impl Session {
             return;
         };
         enum SeriesRequest {
-            Tracks(api::RouteTarget<newvolim_api_contracts::endpoints::TrackingSeries>),
-            Band(api::RouteTarget<newvolim_api_contracts::endpoints::TrackingBand>),
+            Tracks(RouteTarget<newvolim_api_contracts::endpoints::TrackingSeries>),
+            Band(RouteTarget<newvolim_api_contracts::endpoints::TrackingBand>),
         }
         let request = match state.mode {
             SeriesMode::Track | SeriesMode::Lineage => {
@@ -642,7 +649,9 @@ impl Session {
                         .dispatch_domain(FeatureDomainCommand::SeriesCleared);
                     return;
                 }
-                match api::tracking_series_target(&origin, &dataset, &objects, &tracks, &column) {
+                match tracking::tracking_series_target(
+                    &origin, &dataset, &objects, &tracks, &column,
+                ) {
                     Ok(target) => SeriesRequest::Tracks(target),
                     Err(message) => return self.fail(message.to_string()),
                 }
@@ -652,7 +661,7 @@ impl Session {
                     .resources
                     .measurements()
                     .last_plane_object_bounds()
-                    .get(OrthogonalPlane::Xy)
+                    .get(Plane::Xy)
                 else {
                     return;
                 };
@@ -669,7 +678,7 @@ impl Session {
                     .and(self.resources.measurements().gate_editor().get_untracked())
                     .filter(|editor| editor.object_name == objects)
                     .map(|editor| editor.gate);
-                match api::tracking_band_target(
+                match tracking::tracking_band_target(
                     &origin,
                     &dataset,
                     &objects,
@@ -719,7 +728,7 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let resolve = match api::tracking_resolve_target(
+        let resolve = match tracking::tracking_resolve_target(
             &identity.origin,
             &identity.route_name,
             &objects,
@@ -738,7 +747,7 @@ impl Session {
             if !self.workspace_requests.accepts(&identity) {
                 return;
             }
-            let target = match api::tracking_track_target(
+            let target = match tracking::tracking_track_target(
                 &identity.origin,
                 &identity.route_name,
                 &objects,
@@ -779,9 +788,7 @@ impl Session {
     }
 
     pub(in crate::app) fn add_track_gate(self, column: String, stat: String, min: f64, max: f64) {
-        let Ok(stat) =
-            serde_json::from_value::<crate::api::TrackStat>(serde_json::Value::String(stat))
-        else {
+        let Ok(stat) = serde_json::from_value::<TrackStat>(serde_json::Value::String(stat)) else {
             return;
         };
         self.resources

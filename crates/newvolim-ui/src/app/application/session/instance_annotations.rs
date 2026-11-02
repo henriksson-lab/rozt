@@ -1,9 +1,9 @@
 use super::Session;
-use crate::api::{self as api, LandmarkPosition, LayerChannelSummary, OrthogonalPlane as Plane};
+use crate::api::{LandmarkPosition, LayerChannelSummary, OrthogonalPlane as Plane};
 use crate::app::features::annotations::instance_annotations::AnnotationDatasetSource;
 use crate::app::features::annotations::placement::effective_placement;
-use crate::app::http_client::get_route;
 use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::http_client::get_route;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -49,14 +49,15 @@ impl Session {
         let shell = self.shell;
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::AnnotationsInstanceSources>(
-                    context.origin(),
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: context.dataset().to_owned(),
-                    },
-                    &empty,
-                );
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsInstanceSources,
+            >(
+                context.origin(),
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: context.dataset().to_owned(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),

@@ -1,7 +1,7 @@
 use super::Session;
-use crate::api::{self as api, PerPlane};
-use crate::app::http_client::get_route;
+use crate::api::PerPlane;
 use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::http_client::get_route;
 use crate::dataset_workspace::DatasetCommand;
 use crate::overlay_colors::assign_distinct_colors;
 use crate::ui_capabilities::PaneCapability as PanePreset;
@@ -19,14 +19,15 @@ impl Session {
         let origin = self.origin.get();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::DatasetImageDescriptor>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &empty,
-                );
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::DatasetImageDescriptor,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),

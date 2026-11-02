@@ -1,9 +1,8 @@
 //! Physical mapped surface controls view.
-use crate::api;
 use crate::api::{color_hex, parse_color_hex};
 use crate::app::application::session::Session;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
-use crate::app::http_client::{delete_route, get_route, patch_route};
+use crate::app::services::http_client::{delete_route, get_route, patch_route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_scene::{Annotation, AnnotationGeometry};
@@ -53,7 +52,9 @@ fn refresh(session: Session, rows: RwSignal<Vec<Annotation>>) {
     };
     spawn_local(async move {
         let result = async {
-            let route = api::route_target::<newvolim_api_contracts::endpoints::PhysicalObjectsList>(
+            let route = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::PhysicalObjectsList,
+            >(
                 &target.origin,
                 &newvolim_api_contracts::endpoints::DatasetPath {
                     dataset: target.dataset.clone(),
@@ -88,15 +89,16 @@ fn edit(
     };
     spawn_local(async move {
         let result = async {
-            let route =
-                api::route_target::<newvolim_api_contracts::endpoints::PhysicalObjectsDisplay>(
-                    &target.origin,
-                    &newvolim_api_contracts::endpoints::DatasetObjectIdPath {
-                        dataset: target.dataset.clone(),
-                        id,
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
+            let route = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::PhysicalObjectsDisplay,
+            >(
+                &target.origin,
+                &newvolim_api_contracts::endpoints::DatasetObjectIdPath {
+                    dataset: target.dataset.clone(),
+                    id,
+                },
+                &newvolim_protocol::NoParameters {},
+            )?;
             patch_route(&route, &body).await
         }
         .await;
@@ -117,15 +119,16 @@ fn remove(session: Session, rows: RwSignal<Vec<Annotation>>, id: u64) {
     };
     spawn_local(async move {
         let result = async {
-            let route =
-                api::route_target::<newvolim_api_contracts::endpoints::PhysicalObjectsDelete>(
-                    &target.origin,
-                    &newvolim_api_contracts::endpoints::DatasetObjectIdPath {
-                        dataset: target.dataset.clone(),
-                        id,
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
+            let route = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::PhysicalObjectsDelete,
+            >(
+                &target.origin,
+                &newvolim_api_contracts::endpoints::DatasetObjectIdPath {
+                    dataset: target.dataset.clone(),
+                    id,
+                },
+                &newvolim_protocol::NoParameters {},
+            )?;
             delete_route(&route).await
         }
         .await;

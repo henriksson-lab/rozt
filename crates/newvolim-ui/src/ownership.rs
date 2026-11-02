@@ -580,7 +580,9 @@ mod tests {
         assert!(segmentation.contains("record_propagation_mask"));
 
         let tracking = include_str!("app/features/tracking/mod.rs");
-        assert!(tracking.contains("pub(in crate::app) use crate::tracking_state as state;"));
+        assert!(!tracking.contains("tracking_state as state"));
+        assert!(include_str!("app/application/session/tracking.rs")
+            .contains("use crate::tracking_state::"));
         assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/app/features/tracking/state.rs")
             .exists());

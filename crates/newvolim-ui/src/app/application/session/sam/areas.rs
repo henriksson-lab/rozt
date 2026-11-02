@@ -1,7 +1,7 @@
 //! SAM work-area operations.
 use super::super::Session;
 use crate::api::{
-    self as api, decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
+    decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
     AnnotationSnapshotCreate, AnnotationSnapshotSelection, OrthogonalPlane as Plane, SamPromptSet,
     SamWorkAreaCreate, SamWorkAreaUpdate,
 };
@@ -83,14 +83,15 @@ impl Session {
         self.set_ui_status("Creating immutable training set…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::AnnotationSnapshotsCreate>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &empty,
-                );
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationSnapshotsCreate,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -192,15 +193,16 @@ impl Session {
                 let id = area.id;
                 spawn_local(async move {
                     let empty = newvolim_protocol::NoParameters {};
-                    let target =
-                        api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaPreview>(
-                            &identity.origin,
-                            &newvolim_api_contracts::endpoints::DatasetItemPath {
-                                dataset: identity.route_name.clone(),
-                                id: id.clone(),
-                            },
-                            &empty,
-                        );
+                    let target = crate::api::core::route_target::<
+                        newvolim_api_contracts::endpoints::SamWorkAreaPreview,
+                    >(
+                        &identity.origin,
+                        &newvolim_api_contracts::endpoints::DatasetItemPath {
+                            dataset: identity.route_name.clone(),
+                            id: id.clone(),
+                        },
+                        &empty,
+                    );
                     if let Ok(bytes) = match target {
                         Ok(target) => get_route_bytes(&target).await,
                         Err(error) => Err(error.into()),
@@ -321,7 +323,9 @@ impl Session {
         let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaCreate>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamWorkAreaCreate,
+            >(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetPath {
                     dataset: dataset.clone(),
@@ -409,7 +413,9 @@ impl Session {
         let segmentation = self.resources.segmentation();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaDelete>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamWorkAreaDelete,
+            >(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetItemPath {
                     dataset: dataset.clone(),
@@ -665,7 +671,9 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaEdit>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::SamWorkAreaEdit,
+            >(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetItemPath {
                     dataset: dataset.clone(),

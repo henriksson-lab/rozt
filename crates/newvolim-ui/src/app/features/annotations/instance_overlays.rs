@@ -1,14 +1,14 @@
 //! Basic source-owned label/object inspection for a placed image; no resampled store.
 //! Annotation capability overlay.
 use super::placement::effective_placement;
-use crate::api::{self as api, OrthogonalPlane as Plane};
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
     FeatureManifest, ImageInstanceOverlays, LayerChannelSummary, ObjectOverlayRequest,
     SelectedLabel3dRequest,
 };
 use crate::app::application::session::Session;
-use crate::app::http_client::{get_route_abortable, post_route_bytes};
-use crate::app::request_authority::RequestAuthority;
+use crate::app::core::request_authority::RequestAuthority;
+use crate::app::services::http_client::{get_route_abortable, post_route_bytes};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::sync::Arc;
@@ -80,13 +80,14 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
             return;
         };
         let request_authority = authority;
-        let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
-            &key.origin,
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: key.dataset.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
+                &key.origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: key.dataset.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => get_route_abortable(&target, ticket.signal()).await,

@@ -27,9 +27,8 @@ use newvolim_scene::qupath::{Annotation, Geometry, ObjectType, Plane as Annotati
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::api;
 use crate::api::{
-    api_origin, color_hex, drag_orientation, normalize_profile_channels, normalized_focus_xyz,
+    color_hex, drag_orientation, normalize_profile_channels, normalized_focus_xyz,
     roll_orientation, AnnotationClassDefinition, AnnotationClassSchema, AuthSession, Axis3,
     ChannelEdit, ChannelStateInput, CollectionRangePredicate, DatasetImageDescriptor, FrameGate,
     GateClause, GateDefinition, GatePlotKind, GatePlotResponse, ImageInstanceAddRequest,
@@ -67,6 +66,7 @@ mod features;
 mod services;
 mod view;
 
+use crate::tracking_state;
 use crate::ui_capabilities::{project_persisted, CapabilityProjection};
 use core::workspace_request::WorkspaceRequestIdentity;
 use core::{catalog_persistence, image_group, job_support, request_authority, route_store};
@@ -76,7 +76,6 @@ use features::annotations::{
     editors as annotation_editors, instance_annotations, instance_overlays, placement,
 };
 use features::labels::proofread;
-use features::tracking::state as tracking_state;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
     feature = "ui-pane-gating",
@@ -87,13 +86,17 @@ use features::tracking::view as tracking_view;
 use features::{capability, compiled_capabilities, UiCapability, UiCapabilityClass};
 use services::{
     analysis_store, annotation_store, catalog_view_store, dataset_workspace, feature_store,
-    http_client, measurement_store, placement_store, plane_cache, plane_viewport, plate_store,
-    presentation_store, render_store, scene_mutation, segmentation_store,
+    http_client, measurement_store, placement_store, plane_viewport, plate_store,
+    presentation_store, render_store, segmentation_store,
 };
 use view::{ribbon, surface_controls};
 
 use crate::overlay_colors::assign_distinct_colors;
+use crate::plane_loading::{
+    RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache, SharedPlaneCaches, SourcePlanKey,
+};
 use crate::plane_mapping::PlaneLayerMapping;
+use crate::scene_requests::{SceneMutation, SceneMutationTicket};
 use analysis_store::{AnalysisCommand, AnalysisDomainStore, AnalysisImageRequestKey};
 use annotation_store::{AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle};
 use catalog_view_store::{CatalogViewCommand, CatalogViewStore};
@@ -111,9 +114,6 @@ use measurement_store::{
 use newvolim_protocol::LabelPaintConflictPolicy;
 use placement::{effective_placement, PlacementControls};
 use placement_store::{PlacementCommand, PlacementDomainStore};
-use plane_cache::{
-    RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache, SharedPlaneCaches, SourcePlanKey,
-};
 use plane_viewport::PlaneViewport;
 #[cfg(feature = "ui-page-plates")]
 use plate_store::PlateDisplayMode;
@@ -122,11 +122,10 @@ use presentation_store::{PresentationCommand, PresentationDomainStore};
 use proofread::{ProofContext, ProofTool, ProofreadState, SeedSide};
 use render_store::{PaneRenderSession, RenderCommand, RenderStore};
 use route_store::{RouteCommand, RouteStore};
-use scene_mutation::{SceneMutation, SceneMutationTicket};
-use segmentation_store::{SamPromptEdit, SegmentationCommand, SegmentationDomainStore};
+use segmentation_store::{SegmentationCommand, SegmentationDomainStore};
+use services::job_store::PendingJobSubmission;
 use services::job_store::PyramidJobView;
 use services::socket::Socket;
-use services::PendingJobSubmission;
 use surface_controls::SurfaceControls;
 use tracking_state::{
     is_identity_column, SeriesMode, SeriesState, TrackScope, TrackSelection, TrailSettings,

@@ -1,4 +1,10 @@
 //! Render request and presentation orchestration for the active session.
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use super::Session;
 use crate::api::{
     frames_socket_url, normalized_focus_xyz, ChannelEdit, GateClause, GateDefinition,
     ImageChannelDisplayState, ImageInstanceDisplayState, ImageInstanceDisplayStateRequest,
@@ -6,27 +12,38 @@ use crate::api::{
     SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest, SocketReply,
     TileDisplayRecipe,
 };
-use crate::app::http_client::{delete_route, get_route, get_route_bytes, post_route, put_route};
-use crate::app::measurement_store::ObjectMarkerCacheKey;
+use crate::app::core::camera::Camera;
+use crate::app::core::workspace_request::WorkspaceRequestIdentity;
+use crate::app::features::annotations::placement::effective_placement;
+use crate::app::features::measurements::object_ui_state::selected_object_id;
 use crate::app::render_identity::{
     VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
     VolumeRenderingMode,
 };
-use crate::app::{
-    api, dispatch_on_gpu, effective_placement, fetch_chunks, install_shader,
-    interaction_settle_delay_ms, is_unrenderable_message, js_error, physical_size,
-    projected_annotations_from_words, read_view_position_text, scaled_preview_size,
-    scene_webgpu_present, selected_object_id, should_present_server_volume_frame, spawn_local,
-    unrenderable_text, write_browser_clipboard, write_legacy_browser_clipboard, Arc,
-    BinaryVolumeFrame, CachedVolumeFrame, Camera, ClipboardViewPosition, DatasetCommand, HashMap,
-    HashSet, ObjectDisplayMode, Plane, Rc, RefCell, RequestToken, SceneMutation,
-    SceneMutationTicket, Session, Socket, VolumeFramePresentation, VolumeInteractionProfile,
-    VolumeInteractionTelemetry, VolumeRequestStart, WorkspaceRequestIdentity, CHUNK_CACHE_WORDS,
-    INTERACTION_SCALE_RANGE, INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
+use crate::app::services::http_client::{
+    delete_route, get_route, get_route_bytes, js_error, post_route, put_route,
 };
+use crate::app::services::measurement_store::ObjectMarkerCacheKey;
+use crate::app::services::socket::Socket;
+use crate::app::view::browser_geometry::physical_size;
+use crate::app::{
+    dispatch_on_gpu, fetch_chunks, install_shader, interaction_settle_delay_ms,
+    projected_annotations_from_words, read_view_position_text, scaled_preview_size,
+    scene_webgpu_present, should_present_server_volume_frame, unrenderable_text,
+    write_browser_clipboard, write_legacy_browser_clipboard, CachedVolumeFrame,
+    ClipboardViewPosition, VolumeFramePresentation, VolumeInteractionProfile,
+    VolumeInteractionTelemetry, VolumeRequestStart, CHUNK_CACHE_WORDS, INTERACTION_SCALE_RANGE,
+    INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
+};
+use crate::dataset_workspace::DatasetCommand;
+use crate::lifecycle::{is_unrenderable_message, RequestToken};
+use crate::measurement_gate::ObjectDisplayMode;
+use crate::scene_requests::{SceneMutation, SceneMutationTicket};
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{PaneContent, PaneId, PaneLayout, Renderer, ViewMode};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use newvolim_protocol::{BinaryVolumeFrame, OrthogonalPlane as Plane};
 use wasm_bindgen::prelude::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -46,12 +63,12 @@ fn scene_plan_target(
     timepoint: u32,
 ) -> Result<
     (
-        api::RouteTarget<newvolim_api_contracts::endpoints::PortablePlan>,
+        crate::api::core::RouteTarget<newvolim_api_contracts::endpoints::PortablePlan>,
         newvolim_protocol::ScenePlanRequest,
     ),
     String,
 > {
-    let target = api::route_target::<newvolim_api_contracts::endpoints::PortablePlan>(
+    let target = crate::api::core::route_target::<newvolim_api_contracts::endpoints::PortablePlan>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.to_owned(),
@@ -87,8 +104,11 @@ fn annotation_projection_target(
     focus_xyz: Option<[f32; 3]>,
     recipe: &TileDisplayRecipe,
     layers: &[MovieLayerState],
-) -> Result<api::RouteTarget<newvolim_api_contracts::endpoints::AnnotationsProjection>, String> {
-    api::route_target::<newvolim_api_contracts::endpoints::AnnotationsProjection>(
+) -> Result<
+    crate::api::core::RouteTarget<newvolim_api_contracts::endpoints::AnnotationsProjection>,
+    String,
+> {
+    crate::api::core::route_target::<newvolim_api_contracts::endpoints::AnnotationsProjection>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.to_owned(),
@@ -116,14 +136,15 @@ impl Session {
         let runtime = self.resources.runtime();
         spawn_local(async move {
             let result = async {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::GetSceneSettings>(
-                        &identity.origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: identity.route_name.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::GetSceneSettings,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: identity.route_name.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
                 get_route(&target).await
             }
             .await;
@@ -217,7 +238,7 @@ impl Session {
         self,
         identity: crate::app::WorkspaceRequestIdentity,
         workspace: crate::app::DatasetWorkspace,
-        runtime: crate::app::dataset_tab_session::DatasetRuntimeStore,
+        runtime: crate::app::services::dataset_tab_session::DatasetRuntimeStore,
         render: crate::app::RenderStore,
         wanted: SceneSettings,
     ) {
@@ -225,14 +246,15 @@ impl Session {
         self.update_busy();
         spawn_local(async move {
             let result = async {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::SetSceneSettings>(
-                        &identity.origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: identity.route_name.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::SetSceneSettings,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: identity.route_name.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
                 post_route(&target, &wanted).await
             }
             .await;
@@ -333,17 +355,19 @@ impl Session {
             };
             let data = event.data();
             if let Some(text) = data.as_string() {
-                match api::decode_websocket_text::<newvolim_api_contracts::endpoints::FrameSocket>(
-                    &text,
-                ) {
+                match crate::api::core::decode_websocket_text::<
+                    newvolim_api_contracts::endpoints::FrameSocket,
+                >(&text)
+                {
                     Ok(reply) => self.handle_reply(reply),
                     Err(error) => self.fail(format!("frame socket sent invalid JSON: {error}")),
                 }
             } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
                 let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                match api::decode_websocket_binary::<newvolim_api_contracts::endpoints::FrameSocket>(
-                    &bytes,
-                ) {
+                match crate::api::core::decode_websocket_binary::<
+                    newvolim_api_contracts::endpoints::FrameSocket,
+                >(&bytes)
+                {
                     Ok(frame) => self.handle_binary_volume_frame(frame),
                     Err(error) => {
                         self.fail(format!("frame socket sent invalid binary data: {error}"))
@@ -771,7 +795,7 @@ impl Session {
             .resources
             .with_tabs(|owners| owners.current().render_client())
             .ok_or("dataset tab has no render client identity")?;
-        let authorities = api::layer_source_authorities(&layers, timepoint)?;
+        let authorities = crate::api::render::layer_source_authorities(&layers, timepoint)?;
         let image_recipe = TileDisplayRecipe::from_layers(&layers, &HashMap::new());
         install_shader()?;
         let excluded_channels = self
@@ -1056,21 +1080,22 @@ impl Session {
                 budget: newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
                 presentation_revision,
             };
-            let marker_target =
-                api::route_target::<newvolim_api_contracts::endpoints::ObjectsMarkers3d>(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.to_owned(),
-                    },
-                    &newvolim_protocol::ObjectMarkersQuery {
-                        render: Some("markers-v6".into()),
-                        overlays: newvolim_protocol::QueryValueV1(overlays.clone()),
-                        labels: (!selected_labels.is_empty())
-                            .then(|| newvolim_protocol::QueryValueV1(selected_labels.clone())),
-                        budget: Some(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET),
-                        v: Some(presentation_revision),
-                    },
-                )?;
+            let marker_target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::ObjectsMarkers3d,
+            >(
+                origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.to_owned(),
+                },
+                &newvolim_protocol::ObjectMarkersQuery {
+                    render: Some("markers-v6".into()),
+                    overlays: newvolim_protocol::QueryValueV1(overlays.clone()),
+                    labels: (!selected_labels.is_empty())
+                        .then(|| newvolim_protocol::QueryValueV1(selected_labels.clone())),
+                    budget: Some(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET),
+                    v: Some(presentation_revision),
+                },
+            )?;
             let cached = self
                 .resources
                 .measurements()
@@ -2069,7 +2094,7 @@ impl Session {
         identity: crate::app::WorkspaceRequestIdentity,
         render: crate::app::RenderStore,
         workspace: crate::app::DatasetWorkspace,
-        runtime: crate::app::dataset_tab_session::DatasetRuntimeStore,
+        runtime: crate::app::services::dataset_tab_session::DatasetRuntimeStore,
         placement_store: crate::app::PlacementDomainStore,
         ticket: SceneMutationTicket,
     ) {
@@ -2171,7 +2196,7 @@ impl Session {
         };
         match mutation {
             SceneMutation::Channel(edit) => {
-                let target = api::route_target::<
+                let target = crate::api::core::route_target::<
                     newvolim_api_contracts::endpoints::DisplayChannelEdit,
                 >(origin, &dataset_path, &empty)?;
                 post_route(&target, edit)
@@ -2179,25 +2204,24 @@ impl Session {
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Visibility { layer, visible } => {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerVisibility>(
-                        origin,
-                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                            dataset: dataset.to_owned(),
-                            layer: *layer,
-                        },
-                        &empty,
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DisplayLayerVisibility,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
                 put_route(&target, &LayerVisibility { visible: *visible })
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Add(request) | SceneMutation::AddCompanion { request, .. } => {
-                let target = api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerAdd>(
-                    origin,
-                    &dataset_path,
-                    &empty,
-                )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DisplayLayerAdd,
+                >(origin, &dataset_path, &empty)?;
                 let mut layers = post_route(&target, request)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -2226,7 +2250,7 @@ impl Session {
                             channel: channel.source_index,
                             state,
                         };
-                        let target = api::route_target::<
+                        let target = crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::DisplayChannelEdit,
                         >(origin, &dataset_path, &empty)?;
                         layers = post_route(&target, &edit)
@@ -2237,49 +2261,52 @@ impl Session {
                 Ok(layers)
             }
             SceneMutation::Remove { layer } => {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerRemove>(
-                        origin,
-                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                            dataset: dataset.to_owned(),
-                            layer: *layer,
-                        },
-                        &empty,
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DisplayLayerRemove,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
                 delete_route(&target)
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Order { layer, edit } => {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerOrder>(
-                        origin,
-                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                            dataset: dataset.to_owned(),
-                            layer: *layer,
-                        },
-                        &empty,
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DisplayLayerOrder,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
                 put_route(&target, edit)
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Placement { layer, edit, .. } => {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerPlacement>(
-                        origin,
-                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                            dataset: dataset.to_owned(),
-                            layer: *layer,
-                        },
-                        &empty,
-                    )?;
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::DisplayLayerPlacement,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
                 put_route(&target, edit)
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::CompleteState(request) => {
-                let target = api::route_target::<
+                let target = crate::api::core::route_target::<
                     newvolim_api_contracts::endpoints::DisplayLayersState,
                 >(origin, &dataset_path, &empty)?;
                 put_route(&target, request)

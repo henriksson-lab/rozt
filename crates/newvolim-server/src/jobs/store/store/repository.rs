@@ -1,15 +1,20 @@
+use super::repository_model::{
+    BatchAdmissionState, BatchCancellationIntent, PersistedJobBatch, PersistedLaunchDraft,
+    StoredJob,
+};
 use super::repository_owner::JobRepository;
 use super::{
-    commit_projection_transition, decode_legacy_result, fs, now_ms, read_json, read_log_slice,
-    remove_file_durable, validate_store_id, viewer_links, write_json_atomic, BatchAdmissionState,
-    BatchCancellationIntent, CreateJobLaunchDraftRequest, DatasetId, File, HashSet, JobBatchChild,
-    JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary,
-    JobCompatibilityResult, JobDefinitionId, JobDefinitionVersion, JobDetail, JobEvent,
-    JobEventPage, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
-    JobPhaseProgress, JobProgress, JobProgressTile, JobRunProgress, JobStateMachine, JobSummary,
-    JobTileState, OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path, PathBuf,
-    PersistedJobBatch, PersistedLaunchDraft, SequencedJobExecutionEvent, StoredJob, Uuid,
-    LAUNCH_DRAFT_LIFETIME_MS,
+    commit_projection_transition, decode_legacy_result, fs, viewer_links,
+    CreateJobLaunchDraftRequest, DatasetId, File, HashSet, JobBatchChild, JobBatchId, JobBatchMode,
+    JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityResult,
+    JobDefinitionId, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobId,
+    JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobPhaseProgress,
+    JobProgress, JobProgressTile, JobRunProgress, JobStateMachine, JobSummary, JobTileState,
+    OpenOptions, Ordering, PatchJobLaunchDraftRequest, Path, PathBuf, SequencedJobExecutionEvent,
+    Uuid, LAUNCH_DRAFT_LIFETIME_MS,
+};
+use crate::jobs::store::persistence::{
+    now_ms, read_json, read_log_slice, remove_file_durable, validate_store_id, write_json_atomic,
 };
 use fs2::FileExt;
 use std::path::Component;
@@ -257,11 +262,6 @@ impl JobRepository {
         Ok(persisted.result)
     }
 
-    #[cfg(test)]
-    pub fn batch(&self, owner: &str, id: &str) -> Result<JobBatchSubmissionResult, String> {
-        self.batch_record(owner, id).map(|(_, _, result)| result)
-    }
-
     pub(in super::super) fn prepare_batch_cancellation(
         &self,
         owner: &str,
@@ -346,26 +346,6 @@ impl JobRepository {
                 .join(format!("{id}.json")),
         )
         .map_err(|error| format!("discard job batch: {error}"))
-    }
-
-    #[cfg(test)]
-    pub fn batch_record(
-        &self,
-        owner: &str,
-        id: &str,
-    ) -> Result<(String, u32, JobBatchSubmissionResult), String> {
-        let stored = self.read_batch(id)?;
-        if stored.owner != owner {
-            return Err("job batch does not exist".into());
-        }
-        if stored.admission != BatchAdmissionState::Committed {
-            return Err("job batch admission is incomplete".into());
-        }
-        Ok((
-            stored.definition_id,
-            stored.definition_version,
-            stored.result,
-        ))
     }
 
     /// Fold a batch from the in-memory job projection. This never opens child manifests, logs or

@@ -1,4 +1,4 @@
-use crate::api::{self as api, OrthogonalPlane as Plane};
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
     collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
     CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,

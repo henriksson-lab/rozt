@@ -1,9 +1,9 @@
+use super::model::{OwnedArtifactInventory, ResolvedJobInput};
 use super::{
     BuiltinJobDefinition, DatasetCompatibility, EmbeddedExecution, ExternalExecution, JobArtifact,
     JobBatchMode, JobDefinitionDescriptor, JobDefinitionSummary, JobDefinitionVersion,
     JobExecutionClass, JobInputContract, JobManifest, JobOutputContract, JobResultDocument,
-    JobStore, OwnedArtifactInventory, PayloadBindingHints, RegisteredDefinition, ResolvedJobInput,
-    SubmissionPolicy, Value,
+    JobStore, PayloadBindingHints, RegisteredDefinition, SubmissionPolicy, Value,
 };
 use std::{collections::HashSet, ffi::OsString};
 

@@ -2,9 +2,10 @@
 
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
-use crate::api::{self, GatePlotKind, GatePlotRequest};
+use crate::api::{GatePlotKind, GatePlotRequest};
 use crate::app::services::http_client::post_route_abortable;
-use crate::app::{GatePlotSpec, GateTransition, MeasurementCommand};
+use crate::app::services::measurement_store::{GateTransition, MeasurementCommand};
+use crate::measurement_gate::GatePlotSpec;
 use crate::measurement_gate::MeasurementLut;
 use leptos::prelude::GetUntracked;
 use leptos::task::spawn_local;
@@ -47,14 +48,15 @@ impl GateController {
             generation,
             abort: Some(controller.clone()),
         }));
-        let target = api::route_target::<newvolim_api_contracts::endpoints::ObjectGatePlot>(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                dataset: identity.route_name.clone(),
-                objects: editor.object_name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            crate::api::core::route_target::<newvolim_api_contracts::endpoints::ObjectGatePlot>(
+                &identity.origin,
+                &newvolim_api_contracts::endpoints::DatasetObjectsPath {
+                    dataset: identity.route_name.clone(),
+                    objects: editor.object_name.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         let (kind, x, y, color) = match editor.plot {
             GatePlotSpec::Histogram { x } => (GatePlotKind::Histogram, x, None, None),
             GatePlotSpec::Scatter { x, y, color } => (GatePlotKind::Scatter, x, Some(y), color),

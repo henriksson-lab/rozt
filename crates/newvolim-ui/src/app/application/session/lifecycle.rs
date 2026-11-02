@@ -1,17 +1,28 @@
 //! Dataset/session lifecycle service operations.
+use super::Session;
 use crate::api::{DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability};
-use crate::app::http_client::{delete_route, post_route};
-use crate::app::services::image_view::PendingImageView;
-use crate::app::services::JobStore;
-use crate::app::{
-    api, dataset_tab_session, save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
-    spawn_local, update_workspace_url, AnalysisDomainStore, AnnotationTool, CatalogStore,
-    CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, DatasetResourcePool,
-    HashSet, PaneId, PanePreset, Plane, PlateDomainStore, ResourcePhase, RouteStore, Session,
-    ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
+use crate::app::core::catalog_persistence::{
+    save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
 };
-use crate::dataset_workspace::DatasetAuthority;
+use crate::app::core::route_store::RouteStore;
+use crate::app::services::analysis_store::AnalysisDomainStore;
+use crate::app::services::catalog_view_store::{CatalogViewCommand, CatalogViewStore};
+use crate::app::services::dataset_resource_pool::DatasetResourcePool;
+use crate::app::services::http_client::{delete_route, post_route};
+use crate::app::services::image_view::PendingImageView;
+use crate::app::services::job_store::JobStore;
+use crate::app::services::plate_store::PlateDomainStore;
+use crate::app::{spawn_local, DatasetResourceKey};
+use crate::catalog::CatalogStore;
+use crate::dataset_workspace::{DatasetAuthority, DatasetCommand};
+use crate::lifecycle::ResourcePhase;
+use crate::navigation::VoxelFocus;
+use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
+use crate::workspace_presentation::{PaneId, ViewMode};
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 
 impl Session {
@@ -337,11 +348,12 @@ impl Session {
         self.status.set("Signing in…".into());
         spawn_local(async move {
             let request = LoginRequest { username, password };
-            let target = api::route_target::<newvolim_api_contracts::endpoints::AuthLogin>(
-                &origin,
-                &newvolim_protocol::NoParameters {},
-                &newvolim_protocol::NoParameters {},
-            );
+            let target =
+                crate::api::core::route_target::<newvolim_api_contracts::endpoints::AuthLogin>(
+                    &origin,
+                    &newvolim_protocol::NoParameters {},
+                    &newvolim_protocol::NoParameters {},
+                );
             match match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -366,11 +378,12 @@ impl Session {
         self.error.set(None);
         self.status.set("Signing in as guest…".into());
         spawn_local(async move {
-            let target = api::route_target::<newvolim_api_contracts::endpoints::AuthGuest>(
-                &origin,
-                &newvolim_protocol::NoParameters {},
-                &newvolim_protocol::NoParameters {},
-            );
+            let target =
+                crate::api::core::route_target::<newvolim_api_contracts::endpoints::AuthGuest>(
+                    &origin,
+                    &newvolim_protocol::NoParameters {},
+                    &newvolim_protocol::NoParameters {},
+                );
             match match target {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
@@ -403,11 +416,12 @@ impl Session {
         }
         let (origin, connection, request_generation) = self.begin_auth_request();
         spawn_local(async move {
-            let target = api::route_target::<newvolim_api_contracts::endpoints::AuthLogout>(
-                &origin,
-                &newvolim_protocol::NoParameters {},
-                &newvolim_protocol::NoParameters {},
-            );
+            let target =
+                crate::api::core::route_target::<newvolim_api_contracts::endpoints::AuthLogout>(
+                    &origin,
+                    &newvolim_protocol::NoParameters {},
+                    &newvolim_protocol::NoParameters {},
+                );
             match match target {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
@@ -574,12 +588,13 @@ impl Session {
         let request_generation = self.begin_catalog_refresh_request();
         self.status.set("Refreshing image metadata…".into());
         spawn_local(async move {
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::DatasetsMetadataRefresh>(
-                    &origin,
-                    &newvolim_protocol::NoParameters {},
-                    &newvolim_protocol::NoParameters {},
-                );
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::DatasetsMetadataRefresh,
+            >(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
             match match target {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
@@ -657,7 +672,7 @@ impl Session {
             if let (Some(session), Some(dataset)) = (mask_session, mask_dataset) {
                 spawn_local(async move {
                     let empty = newvolim_protocol::NoParameters {};
-                    if let Ok(target) = api::route_target::<
+                    if let Ok(target) = crate::api::core::route_target::<
                         newvolim_api_contracts::endpoints::SamMaskSessionDelete,
                     >(
                         &mask_origin,

@@ -1,6 +1,5 @@
 //! Analysis feature operations.
 use super::SessionCapabilities;
-use crate::api;
 use crate::api::{
     CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
     CollectionHistogramRequest, CollectionId, CollectionRangePredicate, EmbeddingId,
@@ -77,7 +76,9 @@ impl SessionCapabilities {
         let origin = self.analysis.origin.get_untracked();
         let connection_generation = self.analysis.requests.connection_generation();
         spawn_local(async move {
-            let target = api::route_target::<newvolim_api_contracts::endpoints::CollectionsList>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::CollectionsList,
+            >(
                 &origin,
                 &newvolim_protocol::NoParameters {},
                 &newvolim_protocol::NoParameters {},
@@ -252,7 +253,9 @@ impl SessionCapabilities {
         );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
-            let target = api::route_target::<newvolim_api_contracts::endpoints::CollectionsGet>(
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::CollectionsGet,
+            >(
                 &origin,
                 &newvolim_api_contracts::endpoints::CollectionPath { id: id.clone() },
                 &newvolim_protocol::NoParameters {},
@@ -331,7 +334,7 @@ impl SessionCapabilities {
                             &request,
                         );
                         let embedding_token = self.begin_analysis_request(embedding_key.clone());
-                        let target = api::route_target::<
+                        let target = crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::CollectionsQueryEmbedding,
                         >(
                             &origin,
@@ -428,14 +431,15 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target =
-            api::route_target::<newvolim_api_contracts::endpoints::CollectionsQueryEmbedding>(
-                &origin,
-                &newvolim_api_contracts::endpoints::CollectionPath {
-                    id: collection.id.0.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::CollectionsQueryEmbedding,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath {
+                id: collection.id.0.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         self.analysis
             .store
@@ -558,12 +562,13 @@ impl SessionCapabilities {
         let id = collection.id.0.clone();
         let request_key =
             AnalysisQueryKey::metadata(self.analysis_connection_authority(), collection.id);
-        let target =
-            api::route_target::<newvolim_api_contracts::endpoints::CollectionsRefreshMetadata>(
-                &origin,
-                &newvolim_api_contracts::endpoints::CollectionPath { id },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::CollectionsRefreshMetadata,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath { id },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         self.analysis.set_status("Refreshing image metadata…");
         spawn_local(async move {
@@ -619,14 +624,15 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target =
-            api::route_target::<newvolim_api_contracts::endpoints::CollectionsQueryHistogram>(
-                &origin,
-                &newvolim_api_contracts::endpoints::CollectionPath {
-                    id: collection.id.0.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::CollectionsQueryHistogram,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath {
+                id: collection.id.0.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
             match match target {
@@ -712,14 +718,15 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target =
-            api::route_target::<newvolim_api_contracts::endpoints::CollectionsQueryHistogram>(
-                &origin,
-                &newvolim_api_contracts::endpoints::CollectionPath {
-                    id: collection.id.0.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::CollectionsQueryHistogram,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath {
+                id: collection.id.0.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         self.analysis
             .store
@@ -860,7 +867,9 @@ impl SessionCapabilities {
             collection.id.clone(),
             &request,
         );
-        let target = api::route_target::<newvolim_api_contracts::endpoints::CollectionsLookupObjects>(
+        let target = crate::api::core::route_target::<
+            newvolim_api_contracts::endpoints::CollectionsLookupObjects,
+        >(
             &origin,
             &newvolim_api_contracts::endpoints::CollectionPath {
                 id: collection.id.0.clone(),

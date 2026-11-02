@@ -1,7 +1,8 @@
+use super::model::{JobOutputRoot, OwnedArtifact, OwnedArtifactInventory, ResolvedSeparateOutput};
+use super::persistence::{read_json, write_json_atomic};
 use super::{
-    json, make_owner_writable, read_json, write_json_atomic, JobManifest, JobOutputConflictPolicy,
-    JobOutputRoot, JobOutputTarget, OwnedArtifact, OwnedArtifactInventory, ResolvedSeparateOutput,
-    SamJobReview, SamWholeImageJobPayload, Value, BEAD_LAYER_DEFINITION, OUTPUT_OWNER_FILE,
+    json, make_owner_writable, JobManifest, JobOutputConflictPolicy, JobOutputTarget, SamJobReview,
+    SamWholeImageJobPayload, Value, BEAD_LAYER_DEFINITION, OUTPUT_OWNER_FILE,
     SAM_REVIEW_SCHEMA_VERSION,
 };
 use std::{

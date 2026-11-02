@@ -1,14 +1,17 @@
 use super::{
-    append_text, capability_child_path, clone_dataset_for_output, definition_descriptor, fs, json,
-    prepare_bead_overlay, remove_owned_tree, validate_output_paths, verify_attempt_owner,
-    write_json_atomic, Arc, AtomicU64, BackendLaunch, InspectDatasetJobPayload, JobEvent,
-    JobExecutionBackend, JobOutputConflictPolicy, JobStore, MovieRenderJobPayload, Ordering,
-    OsString, Path, PathBuf, PinnedDatasetLocator, ResolvedJobInput, SeparateOutputStaging,
-    DEFINITION_REGISTRY, OUTPUT_OWNER_FILE,
+    capability_child_path, clone_dataset_for_output, definition_descriptor, fs, json,
+    prepare_bead_overlay, remove_owned_tree, validate_output_paths, verify_attempt_owner, Arc,
+    AtomicU64, BackendLaunch, InspectDatasetJobPayload, JobEvent, JobExecutionBackend,
+    JobOutputConflictPolicy, JobStore, MovieRenderJobPayload, Ordering, OsString, Path, PathBuf,
+    PinnedDatasetLocator, SeparateOutputStaging, DEFINITION_REGISTRY, OUTPUT_OWNER_FILE,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
-use crate::jobs::store::{now_ms, ComputeBackendId};
+use crate::jobs::store::{
+    model::ResolvedJobInput,
+    persistence::{append_text, now_ms, write_json_atomic},
+    ComputeBackendId,
+};
 use newvolim_protocol::{DatasetAccess, PinnedDatasetInput};
 
 pub(super) struct JobExecution;
