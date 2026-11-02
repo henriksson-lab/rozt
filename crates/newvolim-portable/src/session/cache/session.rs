@@ -45,13 +45,7 @@ impl LocalSession {
 
     /// The chunk cache's `(hits, misses, chunks, words)`.
     pub fn chunk_cache_stats(&self) -> (u64, u64, usize, usize) {
-        let stats = self.pixels.cache.stats();
-        (
-            stats.hits(),
-            stats.misses,
-            stats.resident_chunks as usize,
-            (stats.resident_bytes / 4) as usize,
-        )
+        self.chunk_runtime.chunk_cache_stats()
     }
 
     pub fn packed_pages_for_plan(
@@ -64,10 +58,7 @@ impl LocalSession {
         let Some(key) = self.packed_page_key(layer_id, level, channel)? else {
             return Ok(None);
         };
-        self.packed_pages
-            .lock()
-            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
-            .map(|mut cache| cache.get(&key, plan))
+        self.chunk_runtime.packed_pages_for_plan(&key, plan)
     }
 
     pub fn most_recent_packed_plan(
@@ -79,10 +70,7 @@ impl LocalSession {
         let Some(key) = self.packed_page_key(layer_id, level, channel)? else {
             return Ok(None);
         };
-        self.packed_pages
-            .lock()
-            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
-            .map(|cache| cache.most_recent_plan(&key))
+        self.chunk_runtime.most_recent_packed_plan(&key)
     }
 
     pub fn packed_plan_scalar_ranges(
@@ -115,10 +103,8 @@ impl LocalSession {
                 scalar_type,
             );
         };
-        self.packed_pages
-            .lock()
-            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?
-            .scalar_ranges_for_plan(&key, plan, pages, scalar_type)
+        self.chunk_runtime
+            .packed_plan_scalar_ranges(&key, plan, pages, scalar_type)
     }
 
     pub fn remember_packed_pages(
@@ -132,21 +118,10 @@ impl LocalSession {
         let Some(key) = self.packed_page_key(layer_id, level, channel)? else {
             return Ok(());
         };
-        let mut cache = self
-            .packed_pages
-            .lock()
-            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?;
-        let bytes = pages.iter().map(|page| page.words().len() as u64 * 4).sum();
-        if let Some(lease) = self.pixels.cache_lease(bytes) {
-            cache.insert(key, plan, pages, lease);
-        }
-        Ok(())
+        self.chunk_runtime.remember_packed_pages(key, plan, pages)
     }
 
     pub fn page_cache_stats(&self) -> (u64, u64, usize, usize) {
-        self.packed_pages
-            .lock()
-            .map(|cache| cache.stats())
-            .unwrap_or((0, 0, 0, 0))
+        self.chunk_runtime.page_cache_stats()
     }
 }

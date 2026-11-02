@@ -1,7 +1,6 @@
 use super::{
-    AnnotationId, AnnotationOverlay, DatasetMetadata, DatasetPixels, DepthScale, HashMap, HashSet,
-    LayerDataset, LayerId, LocalOmeZarrSource, Mutex, PortableRendererContext, Scene,
-    SessionPageCache, TimeSelectionPolicy,
+    AnnotationId, AnnotationOverlay, DatasetMetadata, DepthScale, HashMap, HashSet, LayerDataset,
+    LayerId, LocalOmeZarrSource, Scene, TimeSelectionPolicy,
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -46,17 +45,16 @@ pub struct LocalSession {
     pub(super) defer_portable_annotation_fusion: bool,
     pub(super) prepared_scene_overlay:
         Option<Arc<palace_core::gpu::scene_overlay::SceneOverlayPacket>>,
-    pub(super) portable_renderer: PortableRendererContext,
     pub(super) depth_scale: DepthScale,
     /// Native decoded source chunks shared process-wide with Blockflow consumers. Portable words
     /// are derived only at the renderer boundary; source precision and channel identity remain
     /// available to model jobs.
-    pub(super) pixels: DatasetPixels,
-    /// Finished page packing for a channel's exact chunk plan. Pages are immutable and their
-    /// scalar storage is shared across frames, while each frame keeps its own camera and LUT.
-    pub(super) packed_pages: Arc<Mutex<SessionPageCache>>,
+    pub(super) chunk_runtime: ChunkRuntime,
 }
 
+mod chunk_runtime;
 mod layers_timeline;
 mod ray_context;
 mod renderer_context;
+
+pub(in crate::session) use chunk_runtime::ChunkRuntime;

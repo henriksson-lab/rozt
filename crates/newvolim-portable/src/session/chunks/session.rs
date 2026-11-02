@@ -120,11 +120,13 @@ impl LocalSession {
             source.chunk_shape,
             source.dtype
         );
-        let fetcher = self
-            .pixels
-            .local_fetcher(&identity, &root, &source.array_path);
+        let fetcher =
+            self.chunk_runtime
+                .pixels()
+                .local_fetcher(&identity, &root, &source.array_path);
         let array = self
-            .pixels
+            .chunk_runtime
+            .pixels()
             .cache
             .register_shared(
                 &identity,
@@ -170,7 +172,8 @@ impl LocalSession {
                     .collect::<Vec<_>>();
                 let region = Region::new(&start, &shape);
                 let bytes = self
-                    .pixels
+                    .chunk_runtime
+                    .pixels()
                     .cache
                     .read_region_bytes(array, &region)
                     .map_err(|error| SessionError::LayerSource(error.to_string()))?;

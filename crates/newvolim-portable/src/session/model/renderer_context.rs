@@ -1,9 +1,10 @@
 use super::super::{DatasetPixels, LayerId, LocalSession, PortableRendererContext, SessionError};
+use super::ChunkRuntime;
 
 impl LocalSession {
     pub fn with_dataset_pixels(pixels: DatasetPixels) -> Self {
         Self {
-            pixels,
+            chunk_runtime: ChunkRuntime::new(pixels, PortableRendererContext::default()),
             ..Self::default()
         }
     }
@@ -13,14 +14,13 @@ impl LocalSession {
         portable_renderer: PortableRendererContext,
     ) -> Self {
         Self {
-            pixels,
-            portable_renderer,
+            chunk_runtime: ChunkRuntime::new(pixels, portable_renderer),
             ..Self::default()
         }
     }
 
     pub fn dataset_pixels(&self) -> DatasetPixels {
-        self.pixels.clone()
+        self.chunk_runtime.cloned_pixels()
     }
 
     /// Complete immutable source identity for cache and chunk-request boundaries.  Layer IDs are
@@ -64,12 +64,12 @@ impl LocalSession {
     /// cheap.
     #[cfg(feature = "gpu-runtime")]
     pub fn portable_device(&self) -> Option<&(wgpu::Device, wgpu::Queue)> {
-        self.portable_renderer.device()
+        self.chunk_runtime.renderer().device()
     }
 
     #[cfg(feature = "gpu-runtime")]
     pub fn portable_recorder(&self) -> Option<&palace_wgpu::WgpuRuntimeRecorder> {
-        self.portable_renderer.recorder()
+        self.chunk_runtime.renderer().recorder()
     }
 
     #[cfg(feature = "gpu-runtime")]

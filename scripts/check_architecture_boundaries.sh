@@ -138,4 +138,38 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*use[[:space:]]+super::super(::|[;{])' \
     crates/newvolim-portable/src/routes/render/*.rs 2>/dev/null || true)
 
+# LocalSession is an application coordinator, not an open extension point. Its remaining
+# inherent implementation owners are explicit while domain behavior migrates onto owned state;
+# this allowlist may contract, but a new scattered impl must not appear unnoticed.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-portable/src/session/cache/session.rs|\
+        crates/newvolim-portable/src/session/chunks/plans.rs|\
+        crates/newvolim-portable/src/session/chunks/session.rs|\
+        crates/newvolim-portable/src/session/annotations/io.rs|\
+        crates/newvolim-portable/src/session/annotations/scene.rs|\
+        crates/newvolim-portable/src/session/model/layers_timeline.rs|\
+        crates/newvolim-portable/src/session/model/ray_context.rs|\
+        crates/newvolim-portable/src/session/model/renderer_context.rs|\
+        crates/newvolim-portable/src/session/open/session.rs) continue ;;
+    esac
+    printf '%s:%s: impl LocalSession is outside its explicit orchestration owners: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*impl[[:space:]]+LocalSession([[:space:]]|\{)' \
+    crates/newvolim-portable/src/session -g '*.rs' || true)
+
+# ChunkRuntime is the single owner of decoded pixels, renderer pages, and the renderer context.
+# Reintroducing any of these as sibling LocalSession fields would silently split invalidation and
+# cache lifetimes again.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-portable/src/session/model/chunk_runtime.rs) continue ;;
+    esac
+    printf '%s:%s: chunk runtime field must be owned by model/chunk_runtime.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+(pixels|packed_pages|portable_renderer):' \
+    crates/newvolim-portable/src/session -g '*.rs' || true)
+
 exit "$status"

@@ -3,8 +3,8 @@ use super::super::{
     portable_axis_aligned_transform, read_array_info, read_dataset_metadata,
     scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Arc,
     CachePublicationProof, DatasetMetadata, DepthScale, LayerDataset, LayerId, LocalOmeZarrSource,
-    LocalSession, MetadataError, Mutex, Path, PathBuf, PinnedDatasetVersion, Scene, SessionError,
-    SessionPageCache, SessionSummary, TimeSelectionPolicy,
+    LocalSession, MetadataError, Path, PathBuf, PinnedDatasetVersion, Scene, SessionError,
+    SessionSummary, TimeSelectionPolicy,
 };
 
 impl LocalSession {
@@ -106,10 +106,6 @@ impl LocalSession {
                 layer_id.0
             )));
         }
-        let mut page_cache = self
-            .packed_pages
-            .lock()
-            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?;
         let source = self.layer_datasets.get_mut(&layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
         })?;
@@ -117,7 +113,7 @@ impl LocalSession {
         source.publication = publication;
         source.source_revision = source_revision;
         source.cache_publication = CachePublicationProof::PinnedPublication;
-        page_cache.invalidate_layer(layer_id.0);
+        self.chunk_runtime.invalidate_layer(layer_id.0)?;
         Ok(())
     }
 
@@ -348,7 +344,7 @@ impl LocalSession {
             });
         // The process cache uses canonical store and array identities, so reopening another
         // dataset cannot alias old source chunks. Renderer-specific packed pages still reset.
-        self.packed_pages = Arc::new(Mutex::new(SessionPageCache::default()));
+        self.chunk_runtime.reset_packed_pages();
         self.layer_sources.clear();
         self.layer_datasets.clear();
         self.dataset_root = Some(root);
