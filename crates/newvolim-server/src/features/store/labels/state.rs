@@ -5,7 +5,7 @@ use std::{
 
 use super::super::cache::BoundedLru;
 use super::identity_segment_maps::SegmentMapCache;
-use super::segment_map;
+use super::region_graph::RegionGraphCache;
 use crate::features::dense_label_edits;
 use newvolim_io::{ArrayInfo, LocalArrayReader};
 
@@ -20,7 +20,7 @@ pub(in crate::features::store) struct LabelFeatureStore {
     pub(in crate::features::store) arrays:
         Arc<Mutex<BoundedLru<(PathBuf, String), Arc<CachedLabelArray>>>>,
     pub(in crate::features::store) segment_maps: SegmentMapCache,
-    pub(in crate::features::store) region_graphs: segment_map::RegionGraphCache,
+    pub(in crate::features::store) region_graphs: RegionGraphCache,
     pub(in crate::features::store) dense_edits: dense_label_edits::DenseLabelEdits,
 }
 

@@ -31,6 +31,7 @@ use state::CachedLabelArray;
 pub(super) mod identity;
 pub(super) mod identity_segment_maps;
 pub(super) mod proofreading_context;
+pub(super) mod region_graph;
 pub(in crate::features) mod segment_map;
 pub(super) mod state;
 

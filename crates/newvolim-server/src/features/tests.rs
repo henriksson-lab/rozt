@@ -63,6 +63,7 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let feature_store = include_str!("store.rs");
     let table_metadata = include_str!("table_metadata.rs");
     let label_metadata = include_str!("label_metadata.rs");
+    let region_graph = include_str!("store/labels/region_graph.rs");
     let object_io = include_str!("object_io.rs");
     let measurements = include_str!("measured_features.rs");
     let segmentation_summary = include_str!("segmentation_summary.rs");
@@ -112,6 +113,9 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(label_metadata.contains("fn discover_region_graph"));
     assert!(!include_str!("discovery.rs").contains("segment_map::discover_region_graph"));
     assert!(!segment_map_service.contains("fn discover_region_graph"));
+    assert!(region_graph.contains("struct RegionGraphCache"));
+    assert!(!include_str!("store/labels/state.rs").contains("segment_map::RegionGraphCache"));
+    assert!(!segment_map_service.contains("struct RegionGraphCache"));
     assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
     assert!(!segmentation_summary.contains("use super::*"));
     assert!(!root.contains("LabelIdentityResolver"));
