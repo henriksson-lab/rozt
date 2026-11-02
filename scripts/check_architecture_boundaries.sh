@@ -575,6 +575,11 @@ if rg -n '^(const (MIN_VOLUME_ZOOM|INTERACTION_SETTLE_MS|INTERACTION_TARGET_MS|I
     status=1
 fi
 
+if rg -n '^impl AnnotationTool\b' crates/newvolim-ui/src/app.rs >/dev/null; then
+    echo 'tool capability behavior belongs to ui_capabilities, not app.rs' >&2
+    status=1
+fi
+
 # Catalog summaries and process-wide session publication each have one lower-level owner. Keeping
 # these below AppState/routes prevents the former app-state/metadata and service/session cycles.
 while IFS=: read -r source line content; do
@@ -699,5 +704,23 @@ if rg -n '^(const[[:space:]]+(MANIFEST_SCHEMA_VERSION|LAUNCH_DRAFT_LIFETIME_MS|O
     echo 'durable store constants and dataset lease guards must not return to store/mod.rs' >&2
     status=1
 fi
+
+# Cleanup is a coordinator over narrow durable/backend/publication capabilities. Depending on the
+# concrete store here recreates the store <-> cleanup cycle and exposes unrelated job authorities.
+if rg -n '\bJobStore\b' \
+    crates/newvolim-server/src/jobs/store/store/cleanup_coordinator.rs >/dev/null; then
+    echo 'job cleanup coordination must depend on CleanupPort, not the concrete JobStore' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/jobs/store/store/cleanup_port.rs) continue ;;
+    esac
+    printf '%s:%s: CleanupPort escaped its canonical lower owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?trait[[:space:]]+CleanupPort\b' \
+    crates/newvolim-server/src/jobs/store -g '*.rs' || true)
 
 exit "$status"

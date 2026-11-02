@@ -4,39 +4,39 @@ use super::definition_model::{
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobResourcePolicy,
 };
-use super::definition_registry::{definition_descriptor, DEFINITION_REGISTRY};
+use super::definition_registry::{DEFINITION_REGISTRY, definition_descriptor};
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
     ResolvedJobInput, ResolvedSeparateOutput,
 };
 use super::output_reservation::OutputReservationGuard;
 use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
-use super::store_policy::{memory_permits, MANIFEST_SCHEMA_VERSION};
+use super::store_policy::{MANIFEST_SCHEMA_VERSION, memory_permits};
 use super::upload_lease::{acquire_upload_lease, release_upload_lease};
 pub(super) mod repository_model;
 use super::{
-    add_job_scratch_artifacts, append_lifecycle_transition, broadcast, capability_child_path,
+    Arc, BackendHandle, BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition,
+    ComputeBackendId, ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap,
+    HashSet, InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode,
+    JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
+    JobCompatibilityResult, JobCoordinator, JobDefinitionId, JobDefinitionSummary,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionBackend, JobId,
+    JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest, JobMonitor,
+    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
+    JobProgressTile, JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine,
+    JobSubmission, JobSummary, JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex,
+    OnceLock, OpenOptions, OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path,
+    PathBuf, PinnedDatasetInput, PinnedDatasetLocator, SAM_REVIEW_SCHEMA_VERSION, SamJobReview,
+    SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
+    SlurmBackendConfig, TypedJobDefinition, Uuid, Value, add_job_scratch_artifacts,
+    append_lifecycle_transition, broadcast, capability_child_path,
     cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
     cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
     commit_projection_transition, executable_artifact, json, lost_summary_from_manifest,
     mark_summary_lost, marker_owned_by_job, prepare_bead_overlay, publish_sam_review,
     publish_separate_output, quarantine_corrupt_record, read_backend_handle, rebase_sam_review,
     recover_projection_transition, recovery_manifest_from_summary, remove_owned_tree,
-    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, Arc, BackendHandle,
-    BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition, ComputeBackendId,
-    ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet,
-    InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
-    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
-    JobCoordinator, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail,
-    JobEvent, JobEventPage, JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId,
-    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
-    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
-    JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
-    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
-    OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput,
-    PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload, Semaphore,
-    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, TypedJobDefinition, Uuid, Value,
-    SAM_REVIEW_SCHEMA_VERSION,
+    stable_output_dataset_name, validate_output_paths, verify_attempt_owner,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
@@ -117,6 +117,8 @@ use recovery::JobRecovery;
 
 mod cleanup_coordinator;
 use cleanup_coordinator::JobCleanup;
+mod cleanup_port;
+use cleanup_port::CleanupPort;
 
 mod publication_coordinator;
 use super::publication::{JobPublication, JobPublicationCoordinator};
@@ -128,6 +130,116 @@ use execution::JobExecution;
 mod repository;
 mod repository_owner;
 use repository_owner::JobRepository;
+
+impl CleanupPort for JobStore {
+    fn root(&self) -> &Path {
+        self.repository.root()
+    }
+
+    fn lock_jobs(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, StoredJob>>, String> {
+        self.repository.lock()
+    }
+
+    fn commit_summary_change<R>(
+        &self,
+        id: &str,
+        phase: Option<&str>,
+        message: Option<&str>,
+        actor: Option<&str>,
+        mutate: impl FnOnce(&StoredJob, &mut JobSummary) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.repository
+            .commit_summary_change(id, phase, message, actor, mutate)
+    }
+
+    fn update(
+        &self,
+        id: &str,
+        event: JobEvent,
+        phase: &str,
+        completed: u64,
+        total: u64,
+        message: &str,
+    ) -> Result<(), String> {
+        self.repository
+            .update(id, event, phase, completed, total, message)
+    }
+
+    fn detail(&self, id: &str) -> Result<JobDetail, String> {
+        self.repository.detail(id)
+    }
+
+    fn notify(&self) {
+        self.repository.notify()
+    }
+
+    fn backend_for_handle(&self, handle: &BackendHandle) -> Result<Arc<dyn BatchBackend>, String> {
+        self.backends.for_handle(handle)
+    }
+
+    fn backend_supports_pause(&self, manifest: &JobManifest) -> Result<bool, String> {
+        Ok(!matches!(
+            self.backends
+                .resolve_execution(&manifest.backend, manifest.backend_version)?,
+            JobExecutionBackend::Embedded(_)
+        ))
+    }
+
+    fn notify_dataset_changed(&self, dataset: &DatasetId, root: &Path) -> Result<(), String> {
+        let hooks = self.dataset_change_hooks.get().cloned().unwrap_or_default();
+        for hook in hooks {
+            hook(dataset, root)?;
+        }
+        Ok(())
+    }
+
+    fn schedule_cancellation(&self, id: String, handle: BackendHandle) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            JobRecovery::supervise_cancellation(&store, id, handle).await;
+        });
+    }
+
+    fn persist_publication_intent(
+        &self,
+        id: &str,
+        output: &ResolvedSeparateOutput,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).persist_publication_intent(id, output)
+    }
+
+    fn mark_publication_installed(
+        &self,
+        id: &str,
+        publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).mark_publication_installed(id, publication)
+    }
+
+    fn mark_publication_ready(
+        &self,
+        id: &str,
+        publication: DatasetPublication,
+    ) -> Result<DatasetPublication, String> {
+        JobPublication::new(self).mark_publication_ready(id, publication)
+    }
+
+    fn notify_publication(&self, publication: DatasetPublication) {
+        JobPublication::new(self).notify_publication(publication)
+    }
+
+    fn output_root_for(&self, output: &ResolvedSeparateOutput) -> Result<&JobOutputRoot, String> {
+        JobOutputPublication::new(self).output_root_for(output)
+    }
+
+    fn release_output_reservation(&self, id: &str) -> Result<(), String> {
+        JobOutputPublication::new(self).release_output_reservation(id)
+    }
+
+    fn model_registry_root(&self) -> PathBuf {
+        self.model_registry_root.as_ref().clone()
+    }
+}
 
 impl JobStore {
     const MAX_ACTIVE_JOBS_PER_SUBMITTER: usize = 64;
@@ -1202,24 +1314,8 @@ impl JobStore {
         JobCleanup::finish_clear(self, clear_id, retired)
     }
 
-    pub(in super::super) fn finish_cancelled(&self, id: &str) -> Result<(), String> {
-        JobCleanup::finish_cancelled(self, id)
-    }
-
     pub(in super::super) fn complete_cancellation(&self, id: &str) -> Result<(), String> {
         JobCleanup::complete_cancellation(self, id)
-    }
-
-    pub(in super::super) fn finish_cleanup_failed(
-        &self,
-        id: &str,
-        message: &str,
-    ) -> Result<(), String> {
-        JobCleanup::finish_cleanup_failed(self, id, message)
-    }
-
-    pub(in super::super) fn cleanup_cancelled_outputs(&self, id: &str) -> Result<(), String> {
-        JobCleanup::cleanup_cancelled_outputs(self, id)
     }
 
     pub(in super::super) fn complete_failed_attempt(
@@ -1228,10 +1324,6 @@ impl JobStore {
         message: String,
     ) -> Result<(), String> {
         JobCleanup::complete_failed_attempt(self, id, message)
-    }
-
-    pub(in super::super) fn finish_failed(&self, id: &str, message: String) -> Result<(), String> {
-        JobCleanup::finish_failed(self, id, message)
     }
 
     pub fn publication_coordinator(&self) -> JobPublicationCoordinator {

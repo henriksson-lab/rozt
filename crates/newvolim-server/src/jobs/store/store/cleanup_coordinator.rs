@@ -1,15 +1,17 @@
+use super::cleanup_port::CleanupPort;
 use super::{
+    JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress, JobStateMachine,
+    JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput,
+    SAM_REVIEW_SCHEMA_VERSION, SamJobReview, SamWholeImageJobPayload, Uuid, Value,
     add_job_scratch_artifacts, append_lifecycle_transition, cleanup_model_segmentation_attempt,
     cleanup_model_training_attempt, cleanup_sam_label_attempt, cleanup_sam_object_table_attempt,
     cleanup_separate_output, commit_projection_transition, fs, marker_owned_by_job,
     publish_sam_review, publish_separate_output, read_backend_handle, rebase_sam_review,
-    JobCleanupStatus, JobDetail, JobEvent, JobLifecycleState, JobProgress, JobStateMachine,
-    JobStore, JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput,
-    SamJobReview, SamWholeImageJobPayload, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
 };
 use crate::jobs::store::definition_model::{JobPreviewPolicy, JobRetryPolicy};
 use crate::jobs::store::definition_registry::DEFINITION_REGISTRY;
 use crate::jobs::store::legacy_result::decode_legacy_result;
+use crate::jobs::store::model::lifecycle_state_name;
 use crate::jobs::store::model::{
     BackendCancellationIntent, DurableClearIntent, DurableClearPhase, FailureCleanupIntent,
     OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput,
@@ -20,14 +22,16 @@ use crate::jobs::store::persistence::{
 };
 use crate::jobs::store::store_policy::OUTPUT_OWNER_FILE;
 use crate::jobs::store::upload_lease::release_upload_lease;
-use crate::{batch_backend::JobExecutionBackend, jobs::store::model::lifecycle_state_name};
 use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 
 pub(super) struct JobCleanup;
 
 impl JobCleanup {
-    pub(in super::super) fn cancel(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+    pub(in super::super) fn cancel(
+        store: &impl CleanupPort,
+        id: &str,
+    ) -> Result<JobSummary, String> {
         let (summary, prepared_review) = store.commit_summary_change(
             id,
             Some("cancelling"),
@@ -60,7 +64,7 @@ impl JobCleanup {
                 Ok((next.clone(), prepared_review))
             },
         )?;
-        if let Some(job) = store.lock()?.get(id) {
+        if let Some(job) = store.lock_jobs()?.get(id) {
             job.cancel.store(true, Ordering::Release);
         }
         if !prepared_review {
@@ -86,17 +90,13 @@ impl JobCleanup {
                         updated_at_ms: now_ms(),
                     },
                 )?;
-                let store = store.clone();
-                let job_id = id.to_owned();
-                tokio::spawn(async move {
-                    store.supervise_cancellation(job_id, handle).await;
-                });
+                store.schedule_cancellation(id.to_owned(), handle);
             }
         }
         if prepared_review {
-            store.complete_cancellation(id)?;
+            Self::complete_cancellation(store, id)?;
             store
-                .lock()?
+                .lock_jobs()?
                 .get(id)
                 .map(|job| job.summary.clone())
                 .ok_or_else(|| "job disappeared".into())
@@ -105,21 +105,16 @@ impl JobCleanup {
         }
     }
 
-    pub fn pause(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+    pub fn pause(store: &impl CleanupPort, id: &str) -> Result<JobSummary, String> {
         {
-            let jobs = store.lock()?;
+            let jobs = store.lock_jobs()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
             if job.summary.state != JobLifecycleState::Running {
                 return Err("only a running job can be paused".into());
             }
-            if matches!(
-                store
-                    .backends
-                    .resolve_execution(&job.manifest.backend, job.manifest.backend_version,),
-                Ok(JobExecutionBackend::Embedded(_))
-            ) {
+            if !store.backend_supports_pause(&job.manifest)? {
                 return Err("this job definition does not support pause".into());
             }
         }
@@ -146,9 +141,9 @@ impl JobCleanup {
         Ok(summary)
     }
 
-    pub fn resume(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+    pub fn resume(store: &impl CleanupPort, id: &str) -> Result<JobSummary, String> {
         {
-            let jobs = store.lock()?;
+            let jobs = store.lock_jobs()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
@@ -182,7 +177,7 @@ impl JobCleanup {
         Ok(summary)
     }
 
-    pub fn approve_review(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+    pub fn approve_review(store: &impl CleanupPort, id: &str) -> Result<JobSummary, String> {
         let directory = store.root().join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let mut review: SamJobReview = read_json(&directory.join("review/artifacts.json"))?;
@@ -201,7 +196,7 @@ impl JobCleanup {
         } else {
             resolved.input_root.clone()
         };
-        let mut jobs = store.lock()?;
+        let mut jobs = store.lock_jobs()?;
         let job = jobs
             .get_mut(id)
             .ok_or_else(|| "job does not exist".to_owned())?;
@@ -235,14 +230,7 @@ impl JobCleanup {
             // The publication gate is shared with ordinary completion: invalidate the old
             // dataset epoch before a terminal success can be observed.
             let dataset = job.summary.input_dataset.clone();
-            let hooks = store
-                .dataset_change_hooks
-                .get()
-                .cloned()
-                .unwrap_or_default();
-            for hook in hooks {
-                hook(&dataset, &resolved.input_root)?;
-            }
+            store.notify_dataset_changed(&dataset, &resolved.input_root)?;
         }
         let awaiting_publication = resolved.separate_output.is_some();
         let mut next = job.summary.clone();
@@ -303,9 +291,12 @@ impl JobCleanup {
     }
 
     /// Resolve a running or review-pending job's hidden label without exposing its filesystem path.
-    pub fn review_label_staging(store: &JobStore, id: &str) -> Result<(PathBuf, String), String> {
+    pub fn review_label_staging(
+        store: &impl CleanupPort,
+        id: &str,
+    ) -> Result<(PathBuf, String), String> {
         let (input_dataset, state, result_name) = {
-            let jobs = store.lock()?;
+            let jobs = store.lock_jobs()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
@@ -388,9 +379,9 @@ impl JobCleanup {
         Ok((staging, input_dataset.0))
     }
 
-    pub fn reject_review(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+    pub fn reject_review(store: &impl CleanupPort, id: &str) -> Result<JobSummary, String> {
         if store
-            .lock()?
+            .lock_jobs()?
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?
             .summary
@@ -399,14 +390,14 @@ impl JobCleanup {
         {
             return Err("only a result awaiting review can be rejected".into());
         }
-        store.cancel(id)
+        Self::cancel(store, id)
     }
 
-    pub fn retry_cleanup(store: &JobStore, id: &str) -> Result<JobSummary, String> {
+    pub fn retry_cleanup(store: &impl CleanupPort, id: &str) -> Result<JobSummary, String> {
         read_json::<ResolvedJobInput>(&store.root().join(id).join("launch/input.json"))
             .map_err(|error| format!("cancelled job input is unavailable: {error}"))?;
         {
-            let jobs = store.lock()?;
+            let jobs = store.lock_jobs()?;
             let job = jobs
                 .get(id)
                 .ok_or_else(|| "job does not exist".to_owned())?;
@@ -416,12 +407,12 @@ impl JobCleanup {
         }
         let failure_marker = store.root().join(id).join("cleanup/failure.json");
         if failure_marker.is_file() {
-            store.resume_failed_cleanup(id)?;
+            Self::resume_failed_cleanup(store, id)?;
         } else {
-            store.complete_cancellation(id)?;
+            Self::complete_cancellation(store, id)?;
         }
         store
-            .lock()?
+            .lock_jobs()?
             .get(id)
             .map(|job| job.summary.clone())
             .ok_or_else(|| "job disappeared".into())
@@ -431,13 +422,13 @@ impl JobCleanup {
     /// cleanup was already in progress. The durable failure marker disambiguates this path from
     /// cancellation cleanup; recovery must not require a transient CleanupFailed transition.
     pub(in super::super) fn resume_failed_cleanup(
-        store: &JobStore,
+        store: &impl CleanupPort,
         id: &str,
     ) -> Result<(), String> {
         let failure_marker = store.root().join(id).join("cleanup/failure.json");
         let failure: FailureCleanupIntent = read_json(&failure_marker)?;
         let state = store
-            .lock()?
+            .lock_jobs()?
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?
             .summary
@@ -454,22 +445,22 @@ impl JobCleanup {
             JobLifecycleState::Cleaning => {}
             _ => return Err("failed-attempt cleanup is not pending".into()),
         }
-        match store.cleanup_cancelled_outputs(id) {
+        match Self::cleanup_cancelled_outputs(store, id) {
             Ok(()) => {
                 let _ = fs::remove_file(failure_marker);
-                store.finish_failed(id, failure.message)?;
+                Self::finish_failed(store, id, failure.message)?;
                 store.release_output_reservation(id)?;
             }
-            Err(error) => store.finish_cleanup_failed(id, &error)?,
+            Err(error) => Self::finish_cleanup_failed(store, id, &error)?,
         }
         Ok(())
     }
 
     pub fn retry_request(
-        store: &JobStore,
+        store: &impl CleanupPort,
         id: &str,
     ) -> Result<(JobSubmission, String, Vec<PinnedDatasetInput>), String> {
-        let jobs = store.lock()?;
+        let jobs = store.lock_jobs()?;
         let job = jobs
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?;
@@ -511,10 +502,10 @@ impl JobCleanup {
     /// reading logs and lifecycle history here made bulk clearing proportional to all retained
     /// diagnostic output.
     pub(in crate::jobs::store) fn completed_details_for_clear(
-        store: &JobStore,
+        store: &impl CleanupPort,
     ) -> Result<Vec<JobDetail>, String> {
         let candidates = store
-            .lock()?
+            .lock_jobs()?
             .values()
             .filter(|job| job.summary.state.terminal())
             .cloned()
@@ -548,14 +539,14 @@ impl JobCleanup {
     /// may now commit tombstones bearing this ID, after which `commit_prepared_clear` makes the
     /// jobs invisible. Recovery compares both durable stores by the same ID.
     pub(in crate::jobs::store) fn prepare_clear(
-        store: &JobStore,
+        store: &impl CleanupPort,
         expected: &[JobDetail],
     ) -> Result<String, String> {
         if expected.is_empty() {
             return Ok(String::new());
         }
         {
-            let jobs = store.lock()?;
+            let jobs = store.lock_jobs()?;
             for detail in expected {
                 let current = jobs
                     .get(&detail.summary.id)
@@ -588,7 +579,7 @@ impl JobCleanup {
     }
 
     pub(in crate::jobs::store) fn abort_prepared_clear(
-        store: &JobStore,
+        store: &impl CleanupPort,
         clear_id: &str,
     ) -> Result<(), String> {
         validate_store_id(clear_id)?;
@@ -604,7 +595,7 @@ impl JobCleanup {
     }
 
     pub(in crate::jobs::store) fn commit_prepared_clear(
-        store: &JobStore,
+        store: &impl CleanupPort,
         clear_id: &str,
         expected: &[JobDetail],
     ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
@@ -625,7 +616,7 @@ impl JobCleanup {
             return Err("prepared clear does not match the requested jobs".into());
         }
         {
-            let jobs = store.lock()?;
+            let jobs = store.lock_jobs()?;
             for detail in expected {
                 let current = jobs
                     .get(&detail.summary.id)
@@ -650,7 +641,7 @@ impl JobCleanup {
         // Keep the authoritative live projection locked across retirement. Once Retired is
         // durable there must be no fallible lock acquisition that could tempt a filesystem
         // rollback into disagreement with the journal.
-        let mut jobs = store.lock()?;
+        let mut jobs = store.lock_jobs()?;
         for detail in expected {
             let current = jobs.get(&detail.summary.id).ok_or_else(|| {
                 format!("job {} disappeared before retirement", detail.summary.id)
@@ -709,7 +700,7 @@ impl JobCleanup {
     }
 
     pub(in crate::jobs::store) fn prepared_clear_intents(
-        store: &JobStore,
+        store: &impl CleanupPort,
     ) -> Result<Vec<(String, Vec<String>)>, String> {
         let directory = store.root().join("clear-intents");
         let Ok(entries) = fs::read_dir(directory) else {
@@ -729,7 +720,7 @@ impl JobCleanup {
 
     #[cfg(test)]
     pub(crate) fn install_prepared_clear_fixture(
-        store: &JobStore,
+        store: &impl CleanupPort,
         clear_id: &str,
         job_ids: Vec<String>,
     ) -> Result<(), String> {
@@ -750,7 +741,7 @@ impl JobCleanup {
     }
 
     pub(in crate::jobs::store) fn resume_prepared_clear(
-        store: &JobStore,
+        store: &impl CleanupPort,
         clear_id: &str,
     ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
         let intent_path = store
@@ -773,14 +764,14 @@ impl JobCleanup {
         for id in &intent.job_ids {
             expected.push(store.detail(id)?);
         }
-        store.commit_prepared_clear(clear_id, &expected)
+        Self::commit_prepared_clear(store, clear_id, &expected)
     }
 
     /// Complete the asynchronous purge half of a clear transaction. Retired directories are
     /// already invisible; failures deliberately leave the Retired intent for live/restart
     /// reconciliation instead of turning an acknowledged clear back into a visible job.
     pub(in crate::jobs::store) fn finish_clear(
-        store: &JobStore,
+        store: &impl CleanupPort,
         clear_id: &str,
         retired: &[PathBuf],
     ) -> Result<(), String> {
@@ -809,7 +800,10 @@ impl JobCleanup {
             .map_err(|error| format!("remove completed clear intent: {error}"))
     }
 
-    pub(in super::super) fn finish_cancelled(store: &JobStore, id: &str) -> Result<(), String> {
+    pub(in super::super) fn finish_cancelled(
+        store: &impl CleanupPort,
+        id: &str,
+    ) -> Result<(), String> {
         store.update(id, JobEvent::Cancelled, "cancelled", 0, 1, "Cancelled")?;
         store.release_output_reservation(id)?;
         if let Ok(input) =
@@ -825,7 +819,7 @@ impl JobCleanup {
     }
 
     pub(in super::super) fn complete_cancellation(
-        store: &JobStore,
+        store: &impl CleanupPort,
         id: &str,
     ) -> Result<(), String> {
         let cleanup_lock = OpenOptions::new()
@@ -839,7 +833,7 @@ impl JobCleanup {
             .lock_exclusive()
             .map_err(|error| format!("lock cancellation cleanup: {error}"))?;
         let state = store
-            .lock()?
+            .lock_jobs()?
             .get(id)
             .ok_or_else(|| "job does not exist".to_owned())?
             .summary
@@ -862,17 +856,17 @@ impl JobCleanup {
                 "Removing output created by this job attempt",
             )?;
         }
-        match store.cleanup_cancelled_outputs(id) {
-            Ok(()) => store.finish_cancelled(id),
+        match Self::cleanup_cancelled_outputs(store, id) {
+            Ok(()) => Self::finish_cancelled(store, id),
             Err(error) => {
-                store.finish_cleanup_failed(id, &error)?;
+                Self::finish_cleanup_failed(store, id, &error)?;
                 Ok(())
             }
         }
     }
 
     pub(in super::super) fn finish_cleanup_failed(
-        store: &JobStore,
+        store: &impl CleanupPort,
         id: &str,
         message: &str,
     ) -> Result<(), String> {
@@ -920,11 +914,11 @@ impl JobCleanup {
     }
 
     pub(in super::super) fn cleanup_cancelled_outputs(
-        store: &JobStore,
+        store: &impl CleanupPort,
         id: &str,
     ) -> Result<(), String> {
         let manifest = store
-            .lock()?
+            .lock_jobs()?
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared")?;
@@ -1034,7 +1028,7 @@ impl JobCleanup {
                     cleanup_model_segmentation_attempt(cleanup_root, result_name, id)
                 }
                 OwnedArtifact::ModelTrainingAttempt { model_id } => {
-                    cleanup_model_training_attempt(&store.model_registry_root, model_id, id)
+                    cleanup_model_training_attempt(&store.model_registry_root(), model_id, id)
                 }
                 // Unlisted level directories and the lock of an in-place pyramid build, as
                 // recorded in the job's own `launch/pyramid-attempt.json`.
@@ -1078,7 +1072,7 @@ impl JobCleanup {
     }
 
     pub(in super::super) fn complete_failed_attempt(
-        store: &JobStore,
+        store: &impl CleanupPort,
         id: &str,
         message: String,
     ) -> Result<(), String> {
@@ -1097,14 +1091,15 @@ impl JobCleanup {
             1,
             "Removing output from the failed attempt",
         )?;
-        match store.cleanup_cancelled_outputs(id) {
+        match Self::cleanup_cancelled_outputs(store, id) {
             Ok(()) => {
                 let _ = fs::remove_file(marker);
-                store.finish_failed(id, message)?;
+                Self::finish_failed(store, id, message)?;
                 store.release_output_reservation(id)?;
             }
             Err(cleanup) => {
-                store.finish_cleanup_failed(
+                Self::finish_cleanup_failed(
+                    store,
                     id,
                     &format!("job failed: {message}; cleanup failed: {cleanup}"),
                 )?;
@@ -1114,7 +1109,7 @@ impl JobCleanup {
     }
 
     pub(in super::super) fn finish_failed(
-        store: &JobStore,
+        store: &impl CleanupPort,
         id: &str,
         message: String,
     ) -> Result<(), String> {
