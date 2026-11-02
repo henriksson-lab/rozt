@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
-    let jobs = include_str!("job_routes.rs");
+    let jobs = include_str!("jobs/routes/mod.rs");
     for forbidden in [
         ".prepare_clear(",
         ".commit_prepared_clear(",
@@ -27,7 +27,7 @@ fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
 
 #[test]
 fn application_services_do_not_accept_transport_extractors_or_transport_errors() {
-    let jobs = include_str!("job_routes.rs");
+    let jobs = include_str!("jobs/routes/mod.rs");
     let job_service = jobs
         .split("impl JobAdmissionService")
         .nth(1)
@@ -2292,12 +2292,12 @@ fn catalog_move_journal_recovers_a_prepared_partial_move() {
     let target = root.path().join("nested/source.ome.zarr");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-    let (journal_path, _journal) = crate::catalog::routes::prepare_catalog_move(
+    let (journal_path, _journal) = crate::catalog::storage::prepare_catalog_move(
         root.path(),
         &[(source.clone(), target.clone())],
     )
     .unwrap();
-    crate::catalog::routes::recover_catalog_moves(root.path()).unwrap();
+    crate::catalog::storage::recover_catalog_moves(root.path()).unwrap();
     assert!(!source.exists());
     assert!(target.is_dir());
     let journal: serde_json::Value =
@@ -2316,7 +2316,7 @@ fn catalog_move_journal_directory_cannot_be_redirected_by_symlink() {
     let source = root.path().join("source.ome.zarr");
     let target = root.path().join("target.ome.zarr");
     std::fs::create_dir(&source).unwrap();
-    let error = crate::catalog::routes::prepare_catalog_move(root.path(), &[(source, target)])
+    let error = crate::catalog::storage::prepare_catalog_move(root.path(), &[(source, target)])
         .expect_err("journal capability must reject a symlinked journal directory");
     assert!(
         error.contains("symbolic links are forbidden") || error.contains("not a real directory")
@@ -2370,7 +2370,7 @@ fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_ab
 
 #[test]
 fn every_backend_exit_path_transfers_terminalization_to_the_live_retry_owner() {
-    let source = include_str!("job_store/store/recovery.rs");
+    let source = include_str!("jobs/store/store/recovery.rs");
     let reconcile = &source[source.find("async fn reconcile_backend").unwrap()..];
     let supervise = &reconcile[reconcile.find("async fn supervise_cancellation").unwrap()..];
     assert!(
@@ -2621,7 +2621,7 @@ fn auth_store_test_headers(cookies: &[String]) -> HeaderMap {
 
 #[tokio::test]
 async fn segment_map_routes_split_redo_detach_and_list_fragments() {
-    let dataset = feature_store::segment_map_split_fixture();
+    let dataset = features::segment_map_split_fixture();
     let (render_queue, _receiver) = mpsc::channel(1);
     let (jobs, auth) = test_services();
     let state = AppState {
@@ -2762,7 +2762,7 @@ async fn segment_map_routes_split_redo_detach_and_list_fragments() {
 
 #[tokio::test]
 async fn segment_map_routes_merge_refuse_stale_revisions_and_undo() {
-    let dataset = feature_store::segment_map_fixture(true);
+    let dataset = features::segment_map_fixture(true);
     let (render_queue, _receiver) = mpsc::channel(1);
     let (jobs, auth) = test_services();
     let state = AppState {

@@ -23,13 +23,10 @@ mod batch_backend;
 mod collection_store;
 mod dataset_identity;
 mod dataset_version_store;
-mod feature_store;
+mod features;
 mod image_group;
 mod inspect_job;
-pub mod job_definition_catalog;
-mod job_review;
-pub mod job_runner;
-pub mod job_store;
+pub mod jobs;
 mod model_catalog;
 mod movie_job;
 mod movie_store;
@@ -43,6 +40,7 @@ mod upload_store;
 mod vessel_tracing;
 mod view_store;
 use crate::catalog::index::CatalogIndex;
+use crate::jobs::store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
 use annotation_snapshot_store::AnnotationSnapshotStore;
 use annotation_store::{
     AnnotationLayer, AnnotationSaveReport, AnnotationStore, RoiSaveReport, RoiTableSummary,
@@ -51,8 +49,7 @@ use auth_store::{AuthStore, Identity};
 use batch_backend::SlurmBackendConfig;
 use collection_store::CollectionCatalog;
 use dataset_version_store::DatasetVersionStore;
-use feature_store::FeatureStore;
-use job_store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
+use features::FeatureStore;
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
 use newvolim_render::planner::{
@@ -133,11 +130,10 @@ use newvolim_protocol::{
     ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, MovieProject, MovieProjectCreate,
     MovieProjectSummary, MovieProjectUpdate, MovieRenderJobPayload, ObjectOverlayRequest,
     ObjectsQuery, OperationPolicy, OrthogonalPlane, PatchJobLaunchDraftRequest, PlateDetail,
-    PlateField, PlateListEntry, PlateTrackingResult, PlateWell, RenderView,
-    RequestedOutputPlacement, ResolvedDatasetBindings, SamAcceptMode, SamAcceptRequest,
-    SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState,
-    SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
-    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
+    PlateListEntry, RenderView, RequestedOutputPlacement, ResolvedDatasetBindings, SamAcceptMode,
+    SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate,
+    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse,
+    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
     SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
     SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, ScenePlanParameters,
     ScenePlanRequest, SceneSettings, SegmentationModelRevision, SegmentationPromptCapability,
@@ -215,9 +211,7 @@ use render::model::{
     VolumeRenderFrame, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
 };
 #[cfg(feature = "renderer-native")]
-use render::model::{
-    PALACE_INTERACTIVE_BUDGET, PALACE_REFINEMENT_BUDGET, PALACE_SETTLED_BUDGET,
-};
+use render::model::{PALACE_INTERACTIVE_BUDGET, PALACE_REFINEMENT_BUDGET, PALACE_SETTLED_BUDGET};
 
 #[cfg(feature = "renderer-native")]
 use crate::render::encoding::encode_palace_volume_transport;
@@ -696,72 +690,9 @@ fn render_palace_native(
     }
 }
 
-struct RenderedRefinement {
-    render_ms: f64,
-    renderer: &'static str,
-    progress: &'static str,
-    native_timings: palace_frame::PersistentRenderTimings,
-    queue_ms: f64,
-}
-
-// Orthogonal movie/export work still uses the serialized render worker even though interactive
-// panes use raw source chunks. Keep this internal result distinct from the removed legacy HTTP
-// slice contract.
 #[cfg(test)]
-struct RenderedOrthogonal {
-    png: [Vec<u8>; 3],
-    render_ms: f64,
-    voxel_shape_xyz: [u32; 3],
-    crosshair_xyz: [u32; 3],
-    viewport: bool,
-}
-
-enum RenderOutput {
-    Volume(RenderedFrame),
-    #[cfg(test)]
-    Orthogonal(RenderedOrthogonal),
-    Refinement(RenderedRefinement),
-}
-
-type RenderResult = Result<RenderOutput, String>;
-
-struct RenderCompletion {
-    dispatch_id: u64,
-    response: oneshot::Sender<RenderResult>,
-    result: RenderResult,
-}
-
-/// Signals that one job has finished all serialized GPU/Palace work. Its CPU overlay/encoding
-/// tail may still be running, so the dispatcher can overlap that tail with the next GPU frame.
-struct RenderStageRelease {
-    dispatch_id: u64,
-    sender: mpsc::UnboundedSender<u64>,
-    released: bool,
-}
-
-impl RenderStageRelease {
-    fn detached() -> Self {
-        let (sender, _receiver) = mpsc::unbounded_channel();
-        Self {
-            dispatch_id: 0,
-            sender,
-            released: false,
-        }
-    }
-
-    fn release(&mut self) {
-        if !self.released {
-            self.released = true;
-            let _ = self.sender.send(self.dispatch_id);
-        }
-    }
-}
-
-impl Drop for RenderStageRelease {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
+use render::completion::RenderedOrthogonal;
+use render::completion::{RenderCompletion, RenderOutput, RenderStageRelease, RenderedRefinement};
 
 /// Maximum accepted control message. Frame bytes travel server-to-client and are separately
 /// bounded by [`MAX_FRAME_PIXELS`]; this limits untrusted JSON before deserialization.
@@ -774,74 +705,74 @@ const MAX_ZARR_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 use http::error::{canonical_internal, CanonicalApiError};
 
-mod dataset_api;
-use dataset_api::add_annotation;
-use dataset_api::add_dataset_layer;
+mod dataset;
+use dataset::application::add_annotation;
+use dataset::application::add_dataset_layer;
 #[cfg(test)]
-use dataset_api::annotation_dataset;
-use dataset_api::annotation_layer;
-use dataset_api::annotation_layers;
-use dataset_api::annotation_projection;
-use dataset_api::annotation_roi_tables;
-use dataset_api::apply_channel_edit;
-use dataset_api::apply_layer_visibility;
-use dataset_api::bind_instance_annotations;
-use dataset_api::browser_scene_chunks;
-use dataset_api::browser_scene_plan;
-use dataset_api::browser_source_chunks;
-use dataset_api::browser_source_plan;
-use dataset_api::clear_physical_objects;
-use dataset_api::create_annotation_layer;
-use dataset_api::dataset_channels;
-use dataset_api::dataset_image_descriptor;
-use dataset_api::dataset_image_group;
-use dataset_api::dataset_image_metadata;
-use dataset_api::dataset_instance_overlays;
-use dataset_api::dataset_object_markers;
-use dataset_api::dataset_settings;
-use dataset_api::delete_annotation;
-use dataset_api::delete_annotation_layer;
-use dataset_api::detach_annotation;
-use dataset_api::edit_physical_object;
-use dataset_api::export_annotation_geojson;
-use dataset_api::health;
-use dataset_api::import_annotation_geojson;
-use dataset_api::import_annotation_roi;
-use dataset_api::import_physical_objects;
-use dataset_api::instance_annotation_layers;
-use dataset_api::instance_annotation_owners;
-use dataset_api::landmark_surface_pick;
-use dataset_api::metadata_key_summaries;
-use dataset_api::move_dataset_layer;
+use dataset::application::annotation_dataset;
+use dataset::application::annotation_layer;
+use dataset::application::annotation_layers;
+use dataset::application::annotation_projection;
+use dataset::application::annotation_roi_tables;
+use dataset::application::apply_channel_edit;
+use dataset::application::apply_layer_visibility;
+use dataset::application::bind_instance_annotations;
+use dataset::application::browser_scene_chunks;
+use dataset::application::browser_scene_plan;
+use dataset::application::browser_source_chunks;
+use dataset::application::browser_source_plan;
+use dataset::application::clear_physical_objects;
+use dataset::application::create_annotation_layer;
+use dataset::application::dataset_channels;
+use dataset::application::dataset_image_descriptor;
+use dataset::application::dataset_image_group;
+use dataset::application::dataset_image_metadata;
+use dataset::application::dataset_instance_overlays;
+use dataset::application::dataset_object_markers;
+use dataset::application::dataset_settings;
+use dataset::application::delete_annotation;
+use dataset::application::delete_annotation_layer;
+use dataset::application::detach_annotation;
+use dataset::application::edit_physical_object;
+use dataset::application::export_annotation_geojson;
+use dataset::application::health;
+use dataset::application::import_annotation_geojson;
+use dataset::application::import_annotation_roi;
+use dataset::application::import_physical_objects;
+use dataset::application::instance_annotation_layers;
+use dataset::application::instance_annotation_owners;
+use dataset::application::landmark_surface_pick;
+use dataset::application::metadata_key_summaries;
+use dataset::application::move_dataset_layer;
 #[cfg(test)]
-use dataset_api::parse_focus_query;
+use dataset::application::parse_focus_query;
 #[cfg(test)]
-use dataset_api::parse_orientation_query;
-use dataset_api::patch_dataset_metadata;
-use dataset_api::physical_objects;
-use dataset_api::placed_instance_overlays;
-use dataset_api::protocol_metadata_document;
-use dataset_api::remove_dataset_layer;
-use dataset_api::remove_physical_object;
-use dataset_api::renest_annotation_layer;
-use dataset_api::replace_annotation_state;
-use dataset_api::replace_dataset_image_metadata;
-use dataset_api::resolved_image_group;
-use dataset_api::restore_image_comparison;
-use dataset_api::retire_source_stream;
-use dataset_api::save_annotation_layer;
-use dataset_api::save_annotation_roi;
-use dataset_api::save_annotation_to;
-use dataset_api::scene_settings;
-use dataset_api::set_annotation_visibility;
-use dataset_api::set_dataset_channel;
-use dataset_api::set_dataset_image_display_state;
-use dataset_api::set_dataset_layer_placement;
-use dataset_api::set_dataset_layer_transform;
-use dataset_api::set_dataset_layer_visibility;
-use dataset_api::set_dataset_settings;
-use dataset_api::update_annotation;
-use dataset_api::validated_image_placement;
+use dataset::application::parse_orientation_query;
+use dataset::application::patch_dataset_metadata;
+use dataset::application::physical_objects;
+use dataset::application::placed_instance_overlays;
+use dataset::application::protocol_metadata_document;
+use dataset::application::remove_dataset_layer;
+use dataset::application::remove_physical_object;
+use dataset::application::renest_annotation_layer;
+use dataset::application::replace_annotation_state;
+use dataset::application::replace_dataset_image_metadata;
+use dataset::application::resolved_image_group;
+use dataset::application::restore_image_comparison;
+use dataset::application::retire_source_stream;
+use dataset::application::save_annotation_layer;
+use dataset::application::save_annotation_roi;
+use dataset::application::save_annotation_to;
+use dataset::application::scene_settings;
+use dataset::application::set_annotation_visibility;
+use dataset::application::set_dataset_channel;
+use dataset::application::set_dataset_image_display_state;
+use dataset::application::set_dataset_layer_placement;
+use dataset::application::set_dataset_layer_transform;
+use dataset::application::set_dataset_layer_visibility;
+use dataset::application::set_dataset_settings;
+use dataset::application::update_annotation;
+use dataset::application::validated_image_placement;
 
 mod view_routes;
 use view_routes::auth_gate;
@@ -876,45 +807,44 @@ use view_routes::update_bookmark;
 use view_routes::update_movie;
 use view_routes::zarr_metadata_revision;
 
-mod job_routes;
-use job_routes::append_upload;
-use job_routes::approve_job_review;
-use job_routes::cancel_job;
-use job_routes::cancel_job_batch;
-use job_routes::clear_completed_jobs;
-use job_routes::clear_job;
-use job_routes::compatible_job_definitions;
-use job_routes::complete_upload;
-use job_routes::create_job_launch_draft;
-use job_routes::create_upload;
-use job_routes::delete_job_launch_draft;
-use job_routes::delete_upload;
-use job_routes::get_job_launch_draft;
-use job_routes::get_upload;
-use job_routes::job_artifact;
-use job_routes::job_batch_summary;
-use job_routes::job_definition_compatibility;
-use job_routes::job_definitions;
-use job_routes::job_detail;
-use job_routes::job_events;
-use job_routes::job_label_preview;
-use job_routes::job_label_preview_plane_tile;
-use job_routes::job_label_preview_tile;
-use job_routes::job_output_roots;
-use job_routes::job_progress;
-use job_routes::job_projection;
-use job_routes::job_projection_notifications;
-use job_routes::job_stderr;
-use job_routes::job_stdout;
-use job_routes::list_jobs;
-use job_routes::patch_job_launch_draft;
-use job_routes::pause_job;
-use job_routes::reject_job_review;
-use job_routes::resume_job;
-use job_routes::retry_job;
-use job_routes::retry_job_cleanup;
-use job_routes::submit_job;
-use job_routes::submit_job_batch;
+use crate::jobs::routes::append_upload;
+use crate::jobs::routes::approve_job_review;
+use crate::jobs::routes::cancel_job;
+use crate::jobs::routes::cancel_job_batch;
+use crate::jobs::routes::clear_completed_jobs;
+use crate::jobs::routes::clear_job;
+use crate::jobs::routes::compatible_job_definitions;
+use crate::jobs::routes::complete_upload;
+use crate::jobs::routes::create_job_launch_draft;
+use crate::jobs::routes::create_upload;
+use crate::jobs::routes::delete_job_launch_draft;
+use crate::jobs::routes::delete_upload;
+use crate::jobs::routes::get_job_launch_draft;
+use crate::jobs::routes::get_upload;
+use crate::jobs::routes::job_artifact;
+use crate::jobs::routes::job_batch_summary;
+use crate::jobs::routes::job_definition_compatibility;
+use crate::jobs::routes::job_definitions;
+use crate::jobs::routes::job_detail;
+use crate::jobs::routes::job_events;
+use crate::jobs::routes::job_label_preview;
+use crate::jobs::routes::job_label_preview_plane_tile;
+use crate::jobs::routes::job_label_preview_tile;
+use crate::jobs::routes::job_output_roots;
+use crate::jobs::routes::job_progress;
+use crate::jobs::routes::job_projection;
+use crate::jobs::routes::job_projection_notifications;
+use crate::jobs::routes::job_stderr;
+use crate::jobs::routes::job_stdout;
+use crate::jobs::routes::list_jobs;
+use crate::jobs::routes::patch_job_launch_draft;
+use crate::jobs::routes::pause_job;
+use crate::jobs::routes::reject_job_review;
+use crate::jobs::routes::resume_job;
+use crate::jobs::routes::retry_job;
+use crate::jobs::routes::retry_job_cleanup;
+use crate::jobs::routes::submit_job;
+use crate::jobs::routes::submit_job_batch;
 
 #[cfg(test)]
 use crate::catalog::routes::catalog_directories;
@@ -932,15 +862,15 @@ use crate::catalog::routes::list_datasets;
 use crate::catalog::routes::list_plates;
 use crate::catalog::routes::mark_catalog_scan_failed;
 use crate::catalog::routes::move_catalog_datasets;
-#[cfg(test)]
-use crate::catalog::routes::move_catalog_paths;
-#[cfg(test)]
-use crate::catalog::routes::plate_detail;
 use crate::catalog::routes::refresh_dataset_metadata_catalog;
 use crate::catalog::routes::rescan_datasets;
 use crate::catalog::routes::restore_persisted_catalog;
 #[cfg(test)]
 use crate::catalog::routes::validate_catalog_components;
+#[cfg(test)]
+use crate::catalog::storage::move_catalog_paths;
+#[cfg(test)]
+use crate::plates::detail::plate_detail;
 
 use crate::sam::routes::apply_sam_image_recipe;
 use crate::sam::routes::clear_sam_work_area;
@@ -963,7 +893,7 @@ use crate::sam::routes::sam_start_propagation;
 use crate::sam::routes::update_sam_work_area;
 
 mod plates;
-use plates::model::{PlateCatalog, PlateRecord};
+use plates::model::PlateCatalog;
 
 mod collection_routes;
 use collection_routes::get_collection;
@@ -976,52 +906,51 @@ use collection_routes::query_collection_histogram;
 use collection_routes::refresh_collection_metadata;
 use collection_routes::rescan_collections;
 
-mod dataset_routes;
-use dataset_routes::apply_tile_recipe;
-use dataset_routes::dataset_features;
-use dataset_routes::dataset_label_plane_ids;
-use dataset_routes::dataset_label_review;
-use dataset_routes::dataset_label_review_item;
-use dataset_routes::dataset_label_value;
-use dataset_routes::dataset_lineage_annotations;
-use dataset_routes::dataset_object_export;
-use dataset_routes::dataset_object_gate_evaluate;
-use dataset_routes::dataset_object_gate_plot;
-use dataset_routes::dataset_object_item;
-use dataset_routes::dataset_object_review;
-use dataset_routes::dataset_object_row;
-use dataset_routes::dataset_objects;
-use dataset_routes::dataset_plane_profile;
-use dataset_routes::dataset_region_counts;
-use dataset_routes::dataset_segment_info;
-use dataset_routes::dataset_segment_map;
-use dataset_routes::dataset_segmentation_trash;
-use dataset_routes::dataset_thumbnail;
-use dataset_routes::dataset_tracking_band;
-use dataset_routes::dataset_tracking_lineage;
-use dataset_routes::dataset_tracking_overview;
-use dataset_routes::dataset_tracking_resolve;
-use dataset_routes::dataset_tracking_series;
-use dataset_routes::dataset_tracking_series_batch;
-use dataset_routes::dataset_tracking_track;
-use dataset_routes::dataset_tracking_trails;
-use dataset_routes::detach_dataset_fragment;
-use dataset_routes::merge_dataset_segments;
-use dataset_routes::mutate_dataset_label_review;
-use dataset_routes::mutate_dataset_lineage_annotations;
-use dataset_routes::mutate_dataset_object_review;
-use dataset_routes::mutate_dataset_object_review_from_gate;
-use dataset_routes::mutate_dataset_tracking;
-use dataset_routes::paint_dataset_label;
+use dataset::routes::apply_tile_recipe;
+use dataset::routes::dataset_features;
+use dataset::routes::dataset_label_plane_ids;
+use dataset::routes::dataset_label_review;
+use dataset::routes::dataset_label_review_item;
+use dataset::routes::dataset_label_value;
+use dataset::routes::dataset_lineage_annotations;
+use dataset::routes::dataset_object_export;
+use dataset::routes::dataset_object_gate_evaluate;
+use dataset::routes::dataset_object_gate_plot;
+use dataset::routes::dataset_object_item;
+use dataset::routes::dataset_object_review;
+use dataset::routes::dataset_object_row;
+use dataset::routes::dataset_objects;
+use dataset::routes::dataset_plane_profile;
+use dataset::routes::dataset_region_counts;
+use dataset::routes::dataset_segment_info;
+use dataset::routes::dataset_segment_map;
+use dataset::routes::dataset_segmentation_trash;
+use dataset::routes::dataset_thumbnail;
+use dataset::routes::dataset_tracking_band;
+use dataset::routes::dataset_tracking_lineage;
+use dataset::routes::dataset_tracking_overview;
+use dataset::routes::dataset_tracking_resolve;
+use dataset::routes::dataset_tracking_series;
+use dataset::routes::dataset_tracking_series_batch;
+use dataset::routes::dataset_tracking_track;
+use dataset::routes::dataset_tracking_trails;
+use dataset::routes::detach_dataset_fragment;
+use dataset::routes::merge_dataset_segments;
+use dataset::routes::mutate_dataset_label_review;
+use dataset::routes::mutate_dataset_lineage_annotations;
+use dataset::routes::mutate_dataset_object_review;
+use dataset::routes::mutate_dataset_object_review_from_gate;
+use dataset::routes::mutate_dataset_tracking;
+use dataset::routes::paint_dataset_label;
 #[cfg(test)]
-use dataset_routes::parse_profile_channels;
-use dataset_routes::read_zarr_asset;
-use dataset_routes::redo_dataset_segment_map;
-use dataset_routes::restore_dataset_segmentation;
-use dataset_routes::split_dataset_segment;
-use dataset_routes::trash_dataset_segmentation;
-use dataset_routes::undo_dataset_segment_map;
-use dataset_routes::XY_TILE_EDGE;
+use dataset::routes::parse_profile_channels;
+use dataset::routes::read_zarr_asset;
+use dataset::routes::redo_dataset_segment_map;
+use dataset::routes::restore_dataset_segmentation;
+use dataset::routes::split_dataset_segment;
+use dataset::routes::trash_dataset_segmentation;
+use dataset::routes::undo_dataset_segment_map;
+use dataset::routes::XY_TILE_EDGE;
 
 type LabelValueQuery = endpoints::LabelValueQuery;
 type RegionQuery = endpoints::RegionQuery;
@@ -1046,8 +975,6 @@ use catalog::discovery::zarr_asset_path;
 #[cfg(test)]
 use crate::render::routes::close_render_session;
 #[cfg(test)]
-use crate::render::routes::dataset_xyz_extent;
-#[cfg(test)]
 use crate::render::routes::enqueue_render;
 use crate::render::routes::frame_socket;
 use crate::render::routes::render_dispatcher;
@@ -1058,31 +985,12 @@ use crate::render::routes::request_crosshair;
 use crate::render::routes::resolve_frame_dataset;
 use crate::render::routes::session_object_markers;
 #[cfg(test)]
-use crate::render::routes::validate_frame_extent;
-use crate::render::routes::validate_render_extent;
+use crate::render::validation::dataset_xyz_extent;
+#[cfg(test)]
+use crate::render::validation::validate_frame_extent;
+use crate::render::validation::validate_render_extent;
 
-struct SocketRenderCompletion {
-    generation: u64,
-    request: FrameRequest,
-    preview_sent: bool,
-    refinement_passes: u16,
-    refinement: RefinementTelemetry,
-    work: VolumeRenderWork,
-    prepared_scene: Arc<std::sync::OnceLock<PreparedScientificScene>>,
-    source_authorities: Vec<newvolim_protocol::LayerSourceAuthority>,
-    result: Result<RenderOutput, CanonicalApiError>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct RefinementTelemetry {
-    passes: u16,
-    render_ms: f64,
-    gpu_ms: f64,
-    queue_ms: f64,
-    /// Work since the last image sent to the browser. Long convergence publishes a checkpoint
-    /// when this reaches the bounded interval; short convergence still emits only preview/final.
-    since_present_ms: f64,
-}
+use render::socket_state::{RefinementTelemetry, SocketRenderCompletion};
 
 use crate::render::native::service::PalaceNativeConfig;
 use crate::render::native::service::PalaceNativeService;

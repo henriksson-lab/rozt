@@ -529,7 +529,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|source| source.writable)
         .filter_map(|source| source.root.as_deref())
     {
-        crate::catalog::routes::recover_catalog_moves(root)?;
+        crate::catalog::storage::recover_catalog_moves(root)?;
     }
     let evicting_sessions = state.sessions.clone();
     let invalidating_features = state.features.clone();
@@ -600,7 +600,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|source| source.writable)
                 .filter_map(|source| source.root.as_deref())
             {
-                if let Err(error) = crate::catalog::routes::retire_reconciled_catalog_moves(root) {
+                if let Err(error) = crate::catalog::storage::retire_reconciled_catalog_moves(root) {
                     eprintln!("catalog move journal reconciliation failed: {error}");
                 }
             }

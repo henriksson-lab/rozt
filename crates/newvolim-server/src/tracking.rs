@@ -9,7 +9,7 @@
 //! `tracking/<layer>/tracking-summary.json` next to them — never by guessing from column names.
 //!
 //! The index is built once per dataset discovery. Everything here is pure data: no file IO, no
-//! locks; [`crate::feature_store`] owns loading and caching.
+//! locks; [`crate::features`] owns loading and caching.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

@@ -14,8 +14,8 @@ use palace_frame::{CameraControls, FrameSize};
 use tokio::sync::oneshot;
 
 use crate::{
-    annotation_store::AnnotationStore, feature_store::FeatureStore, job_store,
-    session_store::SessionStore, RenderResult,
+    annotation_store::AnnotationStore, features::FeatureStore, render::completion::RenderResult,
+    session_store::SessionStore,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -39,7 +39,7 @@ pub(crate) struct FrameJob {
     pub(crate) captured_session: Option<LocalSession>,
     /// Owned read authority shared with batch writers; lives until the renderer has completed and
     /// packaged this frame, even if the initiating socket task is cancelled.
-    pub(crate) _dataset_read_leases: Vec<job_store::DatasetLeaseGuard>,
+    pub(crate) _dataset_read_leases: Vec<crate::jobs::store::DatasetLeaseGuard>,
     /// Socket scene state is prepared once per immutable scene revision. Camera-only requests
     /// share this cell, so annotation binding, marker extraction and instance placement never
     /// run in the high-frequency camera path.

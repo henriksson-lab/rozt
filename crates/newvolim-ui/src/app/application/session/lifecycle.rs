@@ -193,30 +193,40 @@ impl Session {
 
     pub(in crate::app) fn new() -> Self {
         let analysis = AnalysisDomainStore::new();
+        let origin = RwSignal::new(String::new());
+        let catalog = RwSignal::new(CatalogStore::default());
+        let requests = super::requests::SessionRequestAuthority::new();
+        let plate = PlateDomainStore::new();
+        let status = RwSignal::new("Not connected".into());
+        let error = RwSignal::new(None);
+        let route = RouteStore::new(WorkspaceRoute::parse(
+            &window().location().search().unwrap_or_default(),
+        ));
         Self {
+            capabilities: super::capabilities::SessionCapabilities::new(
+                route, origin, requests, plate, catalog, analysis, status, error,
+            ),
             analysis,
-            origin: RwSignal::new(String::new()),
+            origin,
             origin_entry: RwSignal::new(String::new()),
             dataset_locators: RwSignal::new(Vec::new()),
-            catalog: RwSignal::new(CatalogStore::default()),
+            catalog,
             catalog_view: CatalogViewStore::new(),
             dataset: RwSignal::new(None),
             dataset_key: RwSignal::new(None),
             open_datasets: RwSignal::new(saved_open_datasets()),
             resources: super::resources::SessionResources::new(),
-            route: RouteStore::new(WorkspaceRoute::parse(
-                &window().location().search().unwrap_or_default(),
-            )),
+            route,
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
-            requests: super::requests::SessionRequestAuthority::new(),
+            requests,
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
-            plate: PlateDomainStore::new(),
+            plate,
             layout_tick: RwSignal::new(0),
-            status: RwSignal::new("Not connected".into()),
-            error: RwSignal::new(None),
+            status,
+            error,
             notice: RwSignal::new(None),
             panel_open: RwSignal::new(true),
             busy: RwSignal::new(false),

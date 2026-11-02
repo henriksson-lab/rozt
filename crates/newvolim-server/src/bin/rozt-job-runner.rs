@@ -1,3 +1,3 @@
 fn main() {
-    newvolim_server::job_runner::main();
+    newvolim_server::jobs::runner::main();
 }

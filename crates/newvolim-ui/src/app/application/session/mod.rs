@@ -1,12 +1,9 @@
 //! Composition owner for one browser user session.
 
-#[cfg(feature = "ui-page-analysis")]
-mod analysis;
-#[cfg(not(feature = "ui-page-analysis"))]
-mod analysis_unavailable;
 mod annotation_editors;
 mod annotation_placement;
 mod annotations;
+mod capabilities;
 mod instance_annotations;
 mod instance_overlays;
 mod jobs;
@@ -15,18 +12,12 @@ mod layer_loader;
 mod lifecycle;
 mod measurements;
 mod movies;
-#[cfg(feature = "ui-page-plates")]
-mod plates;
-#[cfg(not(feature = "ui-page-plates"))]
-mod plates_unavailable;
 mod proofread;
 mod render;
 mod requests;
 mod resources;
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam;
-#[cfg(not(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam")))]
-mod sam_unavailable;
 mod scene;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
@@ -35,13 +26,6 @@ mod scene;
     feature = "ui-overlay-tracking"
 ))]
 mod tracking;
-#[cfg(not(any(
-    feature = "ui-ribbon-tracking",
-    feature = "ui-pane-gating",
-    feature = "ui-pane-tracking",
-    feature = "ui-overlay-tracking"
-)))]
-mod tracking_unavailable;
 #[cfg(feature = "ui-ribbon-vessel")]
 mod vessel_tracing;
 
@@ -66,6 +50,7 @@ use crate::app::{
     WorkspacePage, WorkspaceRoute, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
 };
 use crate::session_shell::SessionShellState;
+use capabilities::SessionCapabilities;
 use leptos::prelude::*;
 use requests::SessionRequestAuthority;
 use resources::SessionResources;
@@ -73,6 +58,7 @@ use resources::SessionResources;
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
 #[derive(Clone, Copy)]
 pub struct Session {
+    capabilities: SessionCapabilities,
     /// Active-tab scientific state is owned by domain stores. Components address these owners
     /// directly; the composition root does not mirror their projections as compatibility fields.
     pub(in crate::app) analysis: AnalysisDomainStore,
@@ -123,6 +109,14 @@ pub struct Session {
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
     pub(in crate::app) panel_open: RwSignal<bool>,
     pub(in crate::app) busy: RwSignal<bool>,
+}
+
+impl std::ops::Deref for Session {
+    type Target = SessionCapabilities;
+
+    fn deref(&self) -> &Self::Target {
+        &self.capabilities
+    }
 }
 
 /// Presentation-shell commands are the only write boundary exposed to Leptos views. Scientific

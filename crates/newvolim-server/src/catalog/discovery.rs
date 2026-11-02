@@ -19,9 +19,9 @@ use crate::{
         },
     },
     config::{CatalogSourceConfig, RegistryConfig},
-    dataset_api::catalog_metadata,
+    dataset::application::catalog_metadata,
     dataset_identity, image_group,
-    job_store::JobOutputRoot,
+    jobs::store::JobOutputRoot,
     plates::model::{PlateCatalog, PlateRecord},
 };
 
