@@ -1,6 +1,7 @@
 #[derive(Debug)]
 pub(super) enum AnnotationError {
     BadRequest(String),
+    Conflict(String),
     NotFound(String),
     Unprocessable(String),
     Internal(String),
@@ -15,9 +16,14 @@ impl AnnotationError {
         Self::NotFound(message.into())
     }
 
+    pub(super) fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+
     pub(super) fn message(&self) -> &str {
         match self {
             Self::BadRequest(message)
+            | Self::Conflict(message)
             | Self::NotFound(message)
             | Self::Unprocessable(message)
             | Self::Internal(message) => message,

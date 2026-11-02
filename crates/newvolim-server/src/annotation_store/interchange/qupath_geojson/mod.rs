@@ -4,14 +4,16 @@ mod read;
 mod schema;
 mod write;
 
+#[cfg(test)]
 pub(crate) use read::parse;
-pub(crate) use write::write;
+pub(crate) use read::parse_document;
+pub(crate) use write::{write, write_document};
 
 #[cfg(test)]
 mod tests {
     use newvolim_protocol::{
         AnnotationSemantic, Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData,
-        LandmarkPosition, OrthogonalPlane,
+        LandmarkPosition, OrthogonalPlane, PropertyValue,
     };
     use newvolim_scene::authoring::{Annotation, Geometry, Plane};
 
@@ -102,5 +104,82 @@ mod tests {
             decoded[0].geometry_in_orthogonal_plane(OrthogonalPlane::Xz, 9.0, 0, 0.01),
             None
         );
+    }
+
+    #[test]
+    fn unknown_qupath_members_and_native_typed_properties_round_trip_losslessly() {
+        let source = serde_json::json!({
+            "type": "FeatureCollection",
+            "qupathVersion": "0.6-foreign",
+            "vendorRoot": {"nested": [1, true, "x"]},
+            "features": [{
+                "type": "Feature",
+                "id": "foreign-uuid",
+                "vendorFeature": {"token": 17},
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [2.5, 4.5],
+                    "vendorGeometry": ["preserve", 9]
+                },
+                "nucleusGeometry": {
+                    "type": "Point",
+                    "coordinates": [2.0, 4.0],
+                    "vendorNucleus": {"quality": "raw"}
+                },
+                "properties": {
+                    "objectType": "annotation",
+                    "classification": {
+                        "name": "cell",
+                        "vendorClass": {"ontology": "x:1"}
+                    },
+                    "measurements": {"Area µm²": 12.25},
+                    "metadata": {"Reviewer Name": "Ada"},
+                    "vendorProperty": {"opaque": [3, 2, 1]},
+                    "roztProperties": {
+                        "user:phenotype": {
+                            "value": {"kind": "category", "value": "mitotic"}
+                        }
+                    }
+                }
+            }]
+        });
+        let document = super::parse_document(&serde_json::to_vec(&source).unwrap()).unwrap();
+        assert_eq!(document.annotations[0].measurements["Area µm²"], 12.25);
+        assert_eq!(document.annotations[0].metadata["Reviewer Name"], "Ada");
+        let phenotype = newvolim_protocol::PropertyKey::new("user:phenotype").unwrap();
+        assert_eq!(
+            document.annotations[0]
+                .properties
+                .get(&phenotype)
+                .unwrap()
+                .value,
+            PropertyValue::Category("mitotic".into())
+        );
+
+        let output =
+            super::write_document(&document.annotations, &document.foreign_collection).unwrap();
+        let round_trip: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        for pointer in [
+            "/qupathVersion",
+            "/vendorRoot",
+            "/features/0/vendorFeature",
+            "/features/0/geometry/vendorGeometry",
+            "/features/0/nucleusGeometry/vendorNucleus",
+            "/features/0/properties/vendorProperty",
+            "/features/0/properties/classification/vendorClass",
+            "/features/0/properties/measurements",
+            "/features/0/properties/metadata",
+            "/features/0/properties/roztProperties",
+        ] {
+            assert_eq!(
+                round_trip.pointer(pointer),
+                source.pointer(pointer),
+                "{pointer}"
+            );
+        }
+
+        let reparsed = super::parse_document(&output).unwrap();
+        assert_eq!(reparsed.foreign_collection, document.foreign_collection);
+        assert_eq!(reparsed.annotations, document.annotations);
     }
 }

@@ -318,9 +318,10 @@ fn load_annotation_layer(
         return Err(format!("{} exceeds 128 MiB", file.display()));
     }
     let bytes = fs::read(&file).map_err(|error| error.to_string())?;
-    let rows =
-        qupath_geojson::parse(&bytes).map_err(|error| format!("{}: {error}", file.display()))?;
-    let mut layer = AnnotationLayer::new(0, name.to_owned(), rows);
+    let document = qupath_geojson::parse_document(&bytes)
+        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let mut layer = AnnotationLayer::new(0, name.to_owned(), document.annotations);
+    layer.qupath_foreign = document.foreign_collection;
     let descriptor_file = directory.join("rozt-layer.json");
     if descriptor_file.is_file() {
         if !descriptor_file

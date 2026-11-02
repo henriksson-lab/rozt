@@ -1,3 +1,4 @@
+use super::model::{MAX_PROPERTY_OPERATIONS, MAX_PROPERTY_TEXT_BYTES};
 use super::*;
 
 fn key(value: &str) -> PropertyKey {
@@ -28,6 +29,53 @@ fn finite_numbers_reject_nonfinite_messagepack_values() {
     assert!(FinitePropertyNumber::new(f64::INFINITY).is_err());
     let bytes = rmp_serde::to_vec(&f64::NAN).unwrap();
     assert!(rmp_serde::from_slice::<FinitePropertyNumber>(&bytes).is_err());
+}
+
+#[test]
+fn property_bags_have_one_authoritative_key_and_validate_during_decode() {
+    let mut bag = PropertyBag::default();
+    bag.insert(
+        key("user:phenotype"),
+        PropertyBagEntry {
+            value: PropertyValue::Category("mitotic".into()),
+            provenance: None,
+        },
+    )
+    .unwrap();
+    let encoded = serde_json::to_value(&bag).unwrap();
+    assert_eq!(
+        encoded,
+        serde_json::json!({"user:phenotype":{"value":{"kind":"category","value":"mitotic"}}})
+    );
+    assert_eq!(serde_json::from_value::<PropertyBag>(encoded).unwrap(), bag);
+
+    let oversized = serde_json::Value::Object(
+        (0..=MAX_PROPERTY_OPERATIONS)
+            .map(|index| {
+                (
+                    format!("user:k{index}"),
+                    serde_json::json!({"value":{"kind":"boolean","value":true}}),
+                )
+            })
+            .collect(),
+    );
+    assert!(serde_json::from_value::<PropertyBag>(oversized).is_err());
+
+    let invalid_provenance = serde_json::json!({
+        "user:phenotype": {
+            "value": {"kind":"category", "value":"mitotic"},
+            "provenance": {
+                "source": {"kind":"user", "actor":"curator"},
+                "confidence": 1.5
+            }
+        }
+    });
+    assert!(serde_json::from_value::<PropertyBag>(invalid_provenance).is_err());
+
+    let invalid_value = serde_json::json!({
+        "user:note": {"value":{"kind":"text", "value":"x".repeat(MAX_PROPERTY_TEXT_BYTES + 1)}}
+    });
+    assert!(serde_json::from_value::<PropertyBag>(invalid_value).is_err());
 }
 
 #[test]
@@ -140,21 +188,27 @@ fn patches_reject_duplicate_keys_invalid_confidence_and_invalid_subjects() {
 
 #[test]
 fn predicates_reject_empty_reversed_and_unbounded_forms() {
-    assert!(PropertyPredicate::All { predicates: vec![] }
+    assert!(
+        PropertyPredicate::All { predicates: vec![] }
+            .validate()
+            .is_err()
+    );
+    assert!(
+        PropertyPredicate::NumberRange {
+            key: key("measure:area"),
+            minimum: None,
+            maximum: None,
+        }
         .validate()
-        .is_err());
-    assert!(PropertyPredicate::NumberRange {
-        key: key("measure:area"),
-        minimum: None,
-        maximum: None,
-    }
-    .validate()
-    .is_err());
-    assert!(PropertyPredicate::NumberRange {
-        key: key("measure:area"),
-        minimum: Some(FinitePropertyNumber::new(9.0).unwrap()),
-        maximum: Some(FinitePropertyNumber::new(2.0).unwrap()),
-    }
-    .validate()
-    .is_err());
+        .is_err()
+    );
+    assert!(
+        PropertyPredicate::NumberRange {
+            key: key("measure:area"),
+            minimum: Some(FinitePropertyNumber::new(9.0).unwrap()),
+            maximum: Some(FinitePropertyNumber::new(2.0).unwrap()),
+        }
+        .validate()
+        .is_err()
+    );
 }

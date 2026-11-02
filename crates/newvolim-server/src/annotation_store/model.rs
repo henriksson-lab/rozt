@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
-use newvolim_scene::{authoring::Annotation, Annotation as SceneAnnotation};
+use newvolim_scene::{Annotation as SceneAnnotation, authoring::Annotation};
 use serde::{Deserialize, Serialize};
 
 use crate::session_store::SessionStore;
@@ -77,6 +77,7 @@ pub(super) fn validate_annotation(item: &Annotation) -> Result<(), String> {
     if item.measurements.values().any(|value| !value.is_finite()) {
         return Err("measurements must be finite".into());
     }
+    item.properties.validate().map_err(str::to_owned)?;
     Ok(())
 }
 

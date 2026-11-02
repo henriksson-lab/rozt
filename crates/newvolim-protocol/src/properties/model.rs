@@ -9,8 +9,8 @@ use crate::sources::version::PinnedDatasetVersion;
 
 const MAX_PROPERTY_KEY_BYTES: usize = 128;
 const MAX_PROPERTY_SOURCE_ID_BYTES: usize = 256;
-const MAX_PROPERTY_TEXT_BYTES: usize = 16 * 1024;
-const MAX_PROPERTY_OPERATIONS: usize = 256;
+pub(super) const MAX_PROPERTY_TEXT_BYTES: usize = 16 * 1024;
+pub(super) const MAX_PROPERTY_OPERATIONS: usize = 256;
 const MAX_PROPERTY_PREDICATE_DEPTH: usize = 32;
 
 /// A canonical namespaced property key such as `user:phenotype` or `rozt:trace-method`.
@@ -440,6 +440,107 @@ pub struct PropertyAssignment {
     pub value: PropertyValue,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<PropertyProvenance>,
+}
+
+/// One value in a small inline property bag. The key lives only in the surrounding map, so a
+/// persisted bag cannot encode contradictory map/assignment identities.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PropertyBagEntry {
+    pub value: PropertyValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<PropertyProvenance>,
+}
+
+impl PropertyBagEntry {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.value.validate()?;
+        if let Some(provenance) = &self.provenance {
+            provenance.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl From<PropertyAssignment> for (PropertyKey, PropertyBagEntry) {
+    fn from(assignment: PropertyAssignment) -> Self {
+        (
+            assignment.key,
+            PropertyBagEntry {
+                value: assignment.value,
+                provenance: assignment.provenance,
+            },
+        )
+    }
+}
+
+/// Validated, concrete helper for low-cardinality authored properties. High-cardinality measured
+/// data remains columnar and must not be materialized into this representation.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(
+    try_from = "BTreeMap<PropertyKey, PropertyBagEntry>",
+    into = "BTreeMap<PropertyKey, PropertyBagEntry>"
+)]
+pub struct PropertyBag(BTreeMap<PropertyKey, PropertyBagEntry>);
+
+impl TryFrom<BTreeMap<PropertyKey, PropertyBagEntry>> for PropertyBag {
+    type Error = &'static str;
+
+    fn try_from(entries: BTreeMap<PropertyKey, PropertyBagEntry>) -> Result<Self, Self::Error> {
+        let bag = Self(entries);
+        bag.validate()?;
+        Ok(bag)
+    }
+}
+
+impl From<PropertyBag> for BTreeMap<PropertyKey, PropertyBagEntry> {
+    fn from(bag: PropertyBag) -> Self {
+        bag.0
+    }
+}
+
+impl PropertyBag {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&PropertyKey, &PropertyBagEntry)> {
+        self.0.iter()
+    }
+
+    pub fn get(&self, key: &PropertyKey) -> Option<&PropertyBagEntry> {
+        self.0.get(key)
+    }
+
+    pub fn insert(
+        &mut self,
+        key: PropertyKey,
+        entry: PropertyBagEntry,
+    ) -> Result<Option<PropertyBagEntry>, &'static str> {
+        entry.validate()?;
+        if self.0.len() >= MAX_PROPERTY_OPERATIONS && !self.0.contains_key(&key) {
+            return Err("property bag exceeds the entry limit");
+        }
+        Ok(self.0.insert(key, entry))
+    }
+
+    pub fn remove(&mut self, key: &PropertyKey) -> Option<PropertyBagEntry> {
+        self.0.remove(key)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.0.len() > MAX_PROPERTY_OPERATIONS {
+            return Err("property bag exceeds the entry limit");
+        }
+        for entry in self.0.values() {
+            entry.validate()?;
+        }
+        Ok(())
+    }
 }
 
 impl PropertyAssignment {

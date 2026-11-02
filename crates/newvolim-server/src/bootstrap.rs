@@ -45,9 +45,10 @@ use crate::{
             delete_annotation, delete_annotation_layer, detach_annotation, edit_physical_object,
             export_annotation_geojson, import_annotation_geojson, import_annotation_roi,
             import_physical_objects, instance_annotation_layers, instance_annotation_owners,
-            landmark_surface_pick, physical_objects, remove_physical_object,
-            renest_annotation_layer, replace_annotation_state, save_annotation_layer,
-            save_annotation_roi, save_annotation_to, set_annotation_visibility, update_annotation,
+            landmark_surface_pick, patch_annotation_properties, physical_objects,
+            remove_physical_object, renest_annotation_layer, replace_annotation_state,
+            save_annotation_layer, save_annotation_roi, save_annotation_to,
+            set_annotation_visibility, update_annotation,
         },
         gating::{
             dataset_object_export, dataset_object_gate_evaluate, dataset_object_gate_plot,
@@ -1164,6 +1165,9 @@ pub(super) fn app_router(
         .bound_transport_layered_route::<endpoints::AnnotationsStateReplace, _, _, _>(
             replace_annotation_state,
             DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
+        )
+        .bound_json_route::<endpoints::AnnotationsPropertiesPatch, _, _>(
+            patch_annotation_properties,
         )
         .bound_json_route::<endpoints::DisplayAnnotationVisibility, _, _>(set_annotation_visibility)
         .bound_json_route::<endpoints::AnnotationsSave, _, _>(save_annotation_layer)

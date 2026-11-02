@@ -1,12 +1,16 @@
 use std::{collections::HashSet, sync::Arc};
 
-use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
-use newvolim_scene::authoring::{containing_parent, Annotation};
+use newvolim_protocol::{
+    AnnotationLayerKind, LandmarkCoordinateSystem, PropertyMutationReceipt, PropertyPatch,
+    PropertyScope, PropertySourceId, properties::ports::PropertySubjectResolver,
+};
+use newvolim_scene::authoring::{Annotation, AnnotationPropertySet, containing_parent};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::model::{
-    annotation_layer_schema_version, is_descendant, validate_annotation, validate_landmark,
-    AnnotationLayerDescriptor,
+    AnnotationLayerDescriptor, annotation_layer_schema_version, is_descendant, validate_annotation,
+    validate_landmark,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,6 +32,12 @@ pub struct AnnotationLayer {
     pub dataset_id: String,
     #[serde(default)]
     pub source_revision: String,
+    #[serde(default)]
+    pub property_revision: u64,
+    /// Opaque FeatureCollection members from QuPath. Per-feature foreign members live on each
+    /// annotation; neither representation participates in render preparation.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub qupath_foreign: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_system: Option<LandmarkCoordinateSystem>,
     #[serde(skip)]
@@ -47,6 +57,7 @@ impl AnnotationLayer {
             schema_version: self.schema_version,
             dataset_id: self.dataset_id.clone(),
             source_revision: self.source_revision.clone(),
+            property_revision: self.property_revision,
             coordinate_system: self.coordinate_system.clone(),
         }
     }
@@ -112,6 +123,8 @@ impl AnnotationLayer {
             schema_version: annotation_layer_schema_version(),
             dataset_id: String::new(),
             source_revision: String::new(),
+            property_revision: 0,
+            qupath_foreign: Map::new(),
             coordinate_system: None,
             next_id,
         }
@@ -146,6 +159,7 @@ impl AnnotationLayer {
             .checked_add(1)
             .ok_or("annotation IDs exhausted")?;
         Arc::make_mut(&mut self.annotations).push(item.clone());
+        self.advance_property_revision()?;
         self.dirty = true;
         Ok(item)
     }
@@ -159,6 +173,7 @@ impl AnnotationLayer {
         item.id = id;
         item.parent = slot.parent;
         *slot = item.clone();
+        self.advance_property_revision()?;
         self.dirty = true;
         Ok(item)
     }
@@ -177,6 +192,7 @@ impl AnnotationLayer {
                 item.parent = parent;
             }
         }
+        self.advance_property_revision()?;
         self.dirty = true;
         Ok(())
     }
@@ -228,7 +244,65 @@ impl AnnotationLayer {
             .checked_add(1)
             .ok_or("annotation IDs exhausted")?;
         self.annotations = Arc::new(items);
+        self.advance_property_revision()?;
         self.dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn property_scope(&self) -> Result<PropertyScope, String> {
+        Ok(PropertyScope {
+            dataset_id: newvolim_protocol::DatasetId(self.dataset_id.clone()),
+            publication: None,
+            source_id: PropertySourceId::new(format!("annotation-layer:{}", self.id))
+                .map_err(str::to_owned)?,
+            source_revision: self.source_revision.clone(),
+        })
+    }
+
+    pub(super) fn patch_properties(
+        &mut self,
+        expected_revision: u64,
+        patch: PropertyPatch,
+    ) -> Result<PropertyMutationReceipt<u64>, String> {
+        if expected_revision != self.property_revision {
+            return Err(format!(
+                "annotation property revision conflict: expected {expected_revision}, current {}",
+                self.property_revision
+            ));
+        }
+        if patch.scope != self.property_scope()? {
+            return Err("property patch scope does not identify this annotation layer".into());
+        }
+        AnnotationPropertySet::new(&self.annotations)
+            .validate_property_subject(&patch.scope, &patch.subject)?;
+        let annotation_id = match &patch.subject {
+            newvolim_protocol::PropertySubject::Annotation { annotation_id } => annotation_id
+                .parse::<u64>()
+                .map_err(|_| "annotation property subject ID is not numeric")?,
+            _ => return Err("annotation property patch requires an annotation subject".into()),
+        };
+        let mut annotations = self.annotations.as_ref().clone();
+        let annotation = annotations
+            .iter_mut()
+            .find(|annotation| annotation.id == annotation_id)
+            .ok_or("annotation property subject does not exist")?;
+        let changed = annotation.apply_property_patch(&patch)?;
+        if changed {
+            self.advance_property_revision()?;
+            self.annotations = Arc::new(annotations);
+            self.dirty = true;
+        }
+        Ok(PropertyMutationReceipt {
+            revision: self.property_revision,
+            changed,
+        })
+    }
+
+    fn advance_property_revision(&mut self) -> Result<(), String> {
+        self.property_revision = self
+            .property_revision
+            .checked_add(1)
+            .ok_or("annotation property revision exhausted")?;
         Ok(())
     }
 

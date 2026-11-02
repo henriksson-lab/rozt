@@ -24,6 +24,12 @@ pub use document::AnnotationContent;
 pub use document::AnnotationContentKind;
 pub use document::AnnotationRole;
 
+mod properties;
+pub use properties::{
+    annotation_property_definitions, AnnotationPropertySet, ANNOTATION_MEASUREMENT_NAMESPACE,
+    ANNOTATION_METADATA_NAMESPACE,
+};
+
 impl AnnotationContent<'_> {
     pub const fn kind(self) -> AnnotationContentKind {
         match self {

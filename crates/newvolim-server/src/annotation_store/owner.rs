@@ -7,8 +7,9 @@ use std::{
 
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
-    AnnotationLayerKind, AnnotationSaveReport, LandmarkCoordinateSystem, RoiSaveReport,
-    RoiTableSummary,
+    AnnotationLayerKind, AnnotationSaveReport, LandmarkCoordinateSystem, PropertyPatch,
+    RoiSaveReport, RoiTableSummary,
+    properties::ports::{PropertyMutationPort, PropertyMutationReceipt},
 };
 
 use crate::session_store::SessionStore;
@@ -19,16 +20,16 @@ use super::{
     interchange::qupath_geojson,
     layer::AnnotationLayer,
     model::{
-        validate_annotation, validate_landmark_coordinate_system, AnnotationDatasetKey,
-        AnnotationDisplayItem, MAX_ANNOTATION_BYTES,
+        AnnotationDatasetKey, AnnotationDisplayItem, MAX_ANNOTATION_BYTES, validate_annotation,
+        validate_landmark_coordinate_system,
     },
     persistence::{
         atomic_write_file, load_dataset, safe_name, with_retained_annotation_group,
         write_group_metadata_locked, write_roi_group_metadata_locked,
     },
     roi::{
-        is_axis_aligned_roi, roi_backend, roi_row_to_annotation, roi_rows_from_csv,
-        roi_rows_from_json, roi_rows_from_parquet, table_attributes, RoiScale,
+        RoiScale, is_axis_aligned_roi, roi_backend, roi_row_to_annotation, roi_rows_from_csv,
+        roi_rows_from_json, roi_rows_from_parquet, table_attributes,
     },
     state::AnnotationDataset,
 };
@@ -225,6 +226,80 @@ impl AnnotationStore {
         })
     }
 
+    /// Atomic typed-property mutation. The expected revision is checked while the dataset lock is
+    /// held; stale patches cannot cross annotation replacement/removal, which advance the same
+    /// layer token. No-op patches preserve both revisions and render caches.
+    pub(crate) fn patch_annotation_properties(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        expected_revision: u64,
+        patch: PropertyPatch,
+    ) -> Result<PropertyMutationReceipt<u64>, String> {
+        // Resolve immutable source identity outside the annotation lock. Legacy descriptors may
+        // predate these fields, but adoption is committed only together with a fully validated
+        // patch below.
+        let needs_source_revision = self.with_dataset(dataset, root, |state| {
+            state
+                .layers
+                .iter()
+                .find(|layer| layer.id == layer_id)
+                .map(|layer| layer.source_revision.is_empty())
+                .ok_or_else(|| "annotation layer not found".to_owned())
+        })?;
+        let canonical_source_revision = if needs_source_revision {
+            Some(self.authority.revision_for(dataset, root)?)
+        } else {
+            None
+        };
+        let receipt = self.with_dataset(dataset, root, |state| {
+            let index = state
+                .layers
+                .iter()
+                .position(|layer| layer.id == layer_id)
+                .ok_or("annotation layer not found")?;
+            let mut next = state.layers[index].clone();
+            if next.dataset_id.is_empty() {
+                next.dataset_id = dataset.to_owned();
+            }
+            if next.source_revision.is_empty() {
+                next.source_revision = canonical_source_revision
+                    .clone()
+                    .ok_or("annotation source revision is unavailable")?;
+            }
+            let receipt = next.patch_properties(expected_revision, patch)?;
+            if receipt.changed {
+                state.layers[index] = next;
+                state.revision = state.revision.wrapping_add(1);
+            }
+            Ok(receipt)
+        })?;
+        if receipt.changed {
+            if let Ok(mut bindings) = self.bindings.lock() {
+                bindings.clear();
+            }
+            if let Ok(mut bindings) = self.prepared_bindings.lock() {
+                bindings.clear();
+            }
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn annotation_property_mutation<'a>(
+        &'a self,
+        dataset: &'a str,
+        root: &'a Path,
+        layer_id: u64,
+    ) -> AnnotationPropertyMutation<'a> {
+        AnnotationPropertyMutation {
+            store: self,
+            dataset,
+            root,
+            layer_id,
+        }
+    }
+
     pub fn save(&self, dataset: &str, root: &Path, id: u64) -> Result<String, String> {
         let name = self.edit(dataset, root, id, |layer| Ok(layer.name.clone()))?;
         self.save_named(dataset, root, id, &name)
@@ -242,7 +317,8 @@ impl AnnotationStore {
             with_retained_annotation_group(root, "annotations", &name, |path, parent| {
                 let target = path.join("annotations.geojson");
                 let bytes =
-                    qupath_geojson::write(&layer.annotations).map_err(|error| error.to_string())?;
+                    qupath_geojson::write_document(&layer.annotations, &layer.qupath_foreign)
+                        .map_err(|error| error.to_string())?;
                 atomic_write_file(&target, &bytes)?;
                 let descriptor = serde_json::to_vec_pretty(&layer.descriptor())
                     .map_err(|error| error.to_string())?;
@@ -402,12 +478,16 @@ impl AnnotationStore {
         if bytes.len() > MAX_ANNOTATION_BYTES {
             return Err("GeoJSON exceeds 128 MiB".into());
         }
-        let parsed = qupath_geojson::parse(bytes).map_err(|error| error.to_string())?;
-        for item in &parsed {
+        let parsed = qupath_geojson::parse_document(bytes).map_err(|error| error.to_string())?;
+        for item in &parsed.annotations {
             validate_annotation(item)?;
         }
         self.edit(dataset, root, id, |layer| {
-            let mut next = AnnotationLayer::new(id, layer.name.clone(), parsed);
+            let replacement_revision = layer
+                .property_revision
+                .checked_add(1)
+                .ok_or("annotation property revision exhausted")?;
+            let mut next = AnnotationLayer::new(id, layer.name.clone(), parsed.annotations);
             next.dirty = true;
             next.visible = layer.visible;
             next.save_target = layer.save_target.clone();
@@ -415,6 +495,8 @@ impl AnnotationStore {
             next.schema_version = layer.schema_version;
             next.dataset_id = layer.dataset_id.clone();
             next.source_revision = layer.source_revision.clone();
+            next.property_revision = replacement_revision;
+            next.qupath_foreign = parsed.foreign_collection;
             next.coordinate_system = layer.coordinate_system.clone();
             for item in next.annotations.iter() {
                 next.validate_item(item)?;
@@ -530,5 +612,33 @@ impl AnnotationStore {
             state.layers.push(layer.clone());
             Ok(layer)
         })
+    }
+}
+
+/// Narrow property mutation port over annotation persistence. This is intentionally not a
+/// repository-wide generic store and is not consulted by any renderer.
+pub(crate) struct AnnotationPropertyMutation<'a> {
+    store: &'a AnnotationStore,
+    dataset: &'a str,
+    root: &'a Path,
+    layer_id: u64,
+}
+
+impl PropertyMutationPort for AnnotationPropertyMutation<'_> {
+    type Error = String;
+    type Revision = u64;
+
+    fn patch_properties(
+        &self,
+        expected: Self::Revision,
+        patch: PropertyPatch,
+    ) -> Result<PropertyMutationReceipt<Self::Revision>, Self::Error> {
+        self.store.patch_annotation_properties(
+            self.dataset,
+            self.root,
+            self.layer_id,
+            expected,
+            patch,
+        )
     }
 }

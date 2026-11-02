@@ -12,7 +12,10 @@ use newvolim_api_contracts::endpoints::{
     self, AnnotationVisibility, InstanceAnnotationQuery, InstanceAnnotationSources,
 };
 use newvolim_api_contracts::endpoints::{PhysicalObjectDisplayEdit, PhysicalObjectDocument};
-use newvolim_protocol::{AnnotationLayerCreateRequest, AnnotationSaveTarget, AnnotationSceneQuery};
+use newvolim_protocol::{
+    AnnotationLayerCreateRequest, AnnotationPropertyPatchRequest, AnnotationPropertyPatchResponse,
+    AnnotationSaveTarget, AnnotationSceneQuery,
+};
 use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
 use newvolim_scene::authoring::Annotation as AuthoredAnnotation;
 use std::{collections::HashMap, path::PathBuf};
@@ -31,11 +34,24 @@ fn annotation_application(state: &DatasetAnnotationRouteState) -> AnnotationAppl
 fn annotation_error(error: AnnotationError) -> CanonicalApiError {
     let status = match error {
         AnnotationError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        AnnotationError::Conflict(_) => StatusCode::CONFLICT,
         AnnotationError::NotFound(_) => StatusCode::NOT_FOUND,
         AnnotationError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
         AnnotationError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     CanonicalApiError::new(status, error.message().to_owned())
+}
+
+pub(crate) async fn patch_annotation_properties(
+    State(state): State<DatasetAnnotationRouteState>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+    Json(body): Json<AnnotationPropertyPatchRequest>,
+) -> Result<Json<AnnotationPropertyPatchResponse>, CanonicalApiError> {
+    let root = annotation_dataset(&state, &dataset)?;
+    annotation_application(&state)
+        .patch_properties(&dataset, &root, layer, body)
+        .map(Json)
+        .map_err(annotation_error)
 }
 
 pub(crate) async fn annotation_layers(

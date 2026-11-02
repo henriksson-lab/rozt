@@ -28,7 +28,10 @@ pub use common::annotation::{
     AnnotationSaveReport, AnnotationSaveTarget, AnnotationSceneQuery, RoiSaveReport,
     RoiTableSummary,
 };
-pub use common::annotation_layer::{AnnotationLayerCreateRequest, AnnotationLayerKind};
+pub use common::annotation_layer::{
+    AnnotationLayerCreateRequest, AnnotationLayerKind, AnnotationPropertyPatchRequest,
+    AnnotationPropertyPatchResponse,
+};
 pub use common::auth::{AccessClass, AuthSession, LoginRequest, OperationPolicy, ViewSessionId};
 pub use common::problem::{ApiProblem, NoParameters, QueryValueV1};
 pub use common::view::{
@@ -108,10 +111,11 @@ pub use objects::query::{
     SelectedLabel3dSelection, TrailOverlay, DEFAULT_3D_OBJECT_BUDGET, DEFAULT_OBJECT_LIMIT,
 };
 pub use properties::{
-    FinitePropertyNumber, PropertyAssignment, PropertyDefinition, PropertyKey, PropertyPatch,
-    PropertyPatchOperation, PropertyPredicate, PropertyProvenance, PropertyProvenanceSource,
-    PropertyQueryRequest, PropertyReadRequest, PropertyRow, PropertyScope, PropertySelection,
-    PropertySourceId, PropertySubject, PropertySubjectKind, PropertyValue, PropertyValueKind,
+    FinitePropertyNumber, PropertyAssignment, PropertyBag, PropertyBagEntry, PropertyDefinition,
+    PropertyKey, PropertyMutationReceipt, PropertyPatch, PropertyPatchOperation, PropertyPredicate,
+    PropertyProvenance, PropertyProvenanceSource, PropertyQueryRequest, PropertyReadRequest,
+    PropertyRow, PropertyScope, PropertySelection, PropertySourceId, PropertySubject,
+    PropertySubjectKind, PropertyValue, PropertyValueKind,
 };
 pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, SceneChunksRequest,

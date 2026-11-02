@@ -7,14 +7,22 @@
 
 use anyhow::{Context, Result};
 use newvolim_scene::authoring::Annotation;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::schema::{
-    DENSE_REGION, ORTHOGONAL_PLANE, ROZT_SCHEMA, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT,
+    DENSE_REGION, ORTHOGONAL_PLANE, PROPERTIES, ROZT_SCHEMA, SEMANTIC, STROKE_WIDTH, T_EXTENT,
+    Z_EXTENT,
 };
 
 /// Serialise as a `FeatureCollection`, nesting children under their parents.
 pub fn write(annotations: &[Annotation]) -> Result<Vec<u8>> {
+    write_document(annotations, &Map::new())
+}
+
+pub(crate) fn write_document(
+    annotations: &[Annotation],
+    foreign_collection: &Map<String, Value>,
+) -> Result<Vec<u8>> {
     // Roots first, then each child under the parent it names. A parent that is
     // not in the set at all leaves its children at the top level rather than
     // dropping them: losing an annotation because its parent was deleted would
@@ -26,12 +34,11 @@ pub fn write(annotations: &[Annotation]) -> Result<Vec<u8>> {
         .map(|a| write_feature(a, annotations))
         .collect::<Result<_>>()?;
 
-    let collection = json!({
-        "type": "FeatureCollection",
-        (ROZT_SCHEMA): 2,
-        "features": features,
-    });
-    serde_json::to_vec_pretty(&collection).context("serialising the annotations")
+    let mut collection = foreign_collection.clone();
+    collection.insert("type".into(), json!("FeatureCollection"));
+    collection.insert(ROZT_SCHEMA.into(), json!(2));
+    collection.insert("features".into(), Value::Array(features));
+    serde_json::to_vec_pretty(&Value::Object(collection)).context("serialising the annotations")
 }
 
 // ---------------------------------------------------------------------------
@@ -39,9 +46,11 @@ pub fn write(annotations: &[Annotation]) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 fn write_feature(annotation: &Annotation, all: &[Annotation]) -> Result<Value> {
+    let qupath = annotation.foreign.get("qupath").and_then(Value::as_object);
     let mut geometry =
         serde_json::to_value(&annotation.geometry).context("serialising a geometry")?;
     if let Some(object) = geometry.as_object_mut() {
+        merge_foreign(object, foreign_section(qupath, "geometry"));
         // Foreign members, in QuPath's spelling. `plane` is omitted when it is
         // the default, exactly as QuPath omits it.
         if !annotation.plane.is_default() {
@@ -59,7 +68,9 @@ fn write_feature(annotation: &Annotation, all: &[Annotation]) -> Result<Value> {
         }
     }
 
-    let mut properties = Map::new();
+    let mut properties = foreign_section(qupath, "properties")
+        .cloned()
+        .unwrap_or_default();
     properties.insert("objectType".into(), json!(annotation.object_type.as_str()));
     if let Some(name) = &annotation.name {
         properties.insert("name".into(), json!(name));
@@ -74,7 +85,9 @@ fn write_feature(annotation: &Annotation, all: &[Annotation]) -> Result<Value> {
         properties.insert(DENSE_REGION.into(), json!(true));
     }
     if !annotation.label.is_empty() {
-        let mut classification = Map::new();
+        let mut classification = foreign_section(qupath, "classification")
+            .cloned()
+            .unwrap_or_default();
         // A derived class round-trips as QuPath writes it: `names` when the
         // label has parts, `name` when it is one.
         let parts: Vec<&str> = annotation.label.split(": ").collect();
@@ -119,6 +132,13 @@ fn write_feature(annotation: &Annotation, all: &[Annotation]) -> Result<Value> {
             ),
         );
     }
+    if !annotation.properties.is_empty() {
+        properties.insert(
+            PROPERTIES.into(),
+            serde_json::to_value(&annotation.properties)
+                .context("serialising typed annotation properties")?,
+        );
+    }
     // Ours. Written only when set, so a file of ordinary one-plane shapes is
     // byte-for-byte what QuPath would have written.
     if annotation.z_extent > 0 {
@@ -146,7 +166,9 @@ fn write_feature(annotation: &Annotation, all: &[Annotation]) -> Result<Value> {
         properties.insert("childObjects".into(), Value::Array(children));
     }
 
-    let mut feature = Map::new();
+    let mut feature = foreign_section(qupath, "feature")
+        .cloned()
+        .unwrap_or_default();
     feature.insert("type".into(), json!("Feature"));
     // QuPath's own UUID when the annotation came from there, so a round trip
     // does not renumber somebody else's objects.
@@ -155,11 +177,27 @@ fn write_feature(annotation: &Annotation, all: &[Annotation]) -> Result<Value> {
     }
     feature.insert("geometry".into(), geometry);
     if let Some(nucleus) = &annotation.nucleus {
-        feature.insert(
-            "nucleusGeometry".into(),
-            serde_json::to_value(nucleus).context("serialising a nucleus")?,
-        );
+        let mut nucleus = serde_json::to_value(nucleus).context("serialising a nucleus")?;
+        if let Some(object) = nucleus.as_object_mut() {
+            merge_foreign(object, foreign_section(qupath, "nucleusGeometry"));
+        }
+        feature.insert("nucleusGeometry".into(), nucleus);
     }
     feature.insert("properties".into(), Value::Object(properties));
     Ok(Value::Object(feature))
+}
+
+fn foreign_section<'a>(
+    qupath: Option<&'a Map<String, Value>>,
+    name: &str,
+) -> Option<&'a Map<String, Value>> {
+    qupath?.get(name)?.as_object()
+}
+
+fn merge_foreign(target: &mut Map<String, Value>, foreign: Option<&Map<String, Value>>) {
+    if let Some(foreign) = foreign {
+        for (key, value) in foreign {
+            target.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
 }

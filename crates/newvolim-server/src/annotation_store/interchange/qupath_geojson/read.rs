@@ -6,19 +6,40 @@
 //! live beside the module rather than here: they are a claim about read *and*
 //! write together, and this half cannot make it alone.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use newvolim_scene::authoring::{Annotation, AnnotationRole, Geometry, Plane};
 use serde_json::{Map, Value};
 
-use super::schema::{DENSE_REGION, ORTHOGONAL_PLANE, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT};
+use super::schema::{
+    DENSE_REGION, ORTHOGONAL_PLANE, PROPERTIES, ROZT_SCHEMA, SEMANTIC, STROKE_WIDTH, T_EXTENT,
+    Z_EXTENT,
+};
+
+pub(crate) struct QuPathDocument {
+    pub(crate) annotations: Vec<Annotation>,
+    pub(crate) foreign_collection: Map<String, Value>,
+}
 
 /// Parse a `FeatureCollection` — or a bare feature, or an array of them.
 ///
 /// All three are in the wild: QuPath writes a collection by default but can
 /// write an array, and hand-made files are often a single feature. Accepting
 /// each costs one match and saves the user finding out by error message.
+#[cfg(test)]
 pub fn parse(bytes: &[u8]) -> Result<Vec<Annotation>> {
+    Ok(parse_document(bytes)?.annotations)
+}
+
+pub(crate) fn parse_document(bytes: &[u8]) -> Result<QuPathDocument> {
     let value: Value = serde_json::from_slice(bytes).context("parsing the annotations as JSON")?;
+    let foreign_collection = match &value {
+        Value::Object(map)
+            if map.get("type").and_then(Value::as_str) == Some("FeatureCollection") =>
+        {
+            unknown_members(map, &["type", "features", ROZT_SCHEMA])
+        }
+        _ => Map::new(),
+    };
     let features = match &value {
         Value::Object(map) => match map.get("type").and_then(Value::as_str) {
             Some("FeatureCollection") => map
@@ -37,7 +58,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Annotation>> {
     for feature in &features {
         read_feature(feature, None, &mut out)?;
     }
-    Ok(out)
+    Ok(QuPathDocument {
+        annotations: out,
+        foreign_collection,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -70,7 +94,38 @@ fn read_feature(feature: &Value, parent: Option<u64>, out: &mut Vec<Annotation>)
             annotation.parent = parent;
             annotation.uuid = object.get("id").and_then(Value::as_str).map(str::to_string);
             if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-                read_properties(properties, &mut annotation);
+                read_properties(properties, &mut annotation)?;
+            }
+            let feature_foreign = unknown_members(
+                object,
+                &["type", "id", "geometry", "nucleusGeometry", "properties"],
+            );
+            let geometry_foreign = geometry_value
+                .as_object()
+                .map(|map| {
+                    unknown_members(
+                        map,
+                        &["type", "coordinates", "geometries", "plane", "isEllipse"],
+                    )
+                })
+                .unwrap_or_default();
+            let nucleus_foreign = object
+                .get("nucleusGeometry")
+                .and_then(Value::as_object)
+                .map(|map| unknown_members(map, &["type", "coordinates", "geometries"]))
+                .unwrap_or_default();
+            let mut qupath = annotation
+                .foreign
+                .remove("qupath")
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            insert_foreign(&mut qupath, "feature", feature_foreign);
+            insert_foreign(&mut qupath, "geometry", geometry_foreign);
+            insert_foreign(&mut qupath, "nucleusGeometry", nucleus_foreign);
+            if !qupath.is_empty() {
+                annotation
+                    .foreign
+                    .insert("qupath".into(), Value::Object(qupath));
             }
             // The index within this batch stands in for an id until the set
             // assigns real ones; `AnnotationSet::from_rows` rewrites both this
@@ -125,7 +180,7 @@ fn read_geometry(value: &Value) -> Result<Annotation> {
     })
 }
 
-fn read_properties(properties: &Map<String, Value>, into: &mut Annotation) {
+fn read_properties(properties: &Map<String, Value>, into: &mut Annotation) -> Result<()> {
     into.semantic = properties
         .get(SEMANTIC)
         .cloned()
@@ -189,6 +244,10 @@ fn read_properties(properties: &Map<String, Value>, into: &mut Annotation) {
             })
             .collect();
     }
+    if let Some(properties) = properties.get(PROPERTIES).cloned() {
+        into.properties = serde_json::from_value(properties)
+            .context("decoding the typed annotation property bag")?;
+    }
     into.z_extent = properties
         .get(Z_EXTENT)
         .and_then(Value::as_u64)
@@ -208,6 +267,69 @@ fn read_properties(properties: &Map<String, Value>, into: &mut Annotation) {
         .get(STROKE_WIDTH)
         .and_then(Value::as_f64)
         .filter(|w| w.is_finite() && *w > 0.0);
+
+    let mut qupath = into
+        .foreign
+        .remove("qupath")
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let mut property_foreign = unknown_members(
+        properties,
+        &[
+            "objectType",
+            "name",
+            "color",
+            "classification",
+            "isLocked",
+            "isMissing",
+            "measurements",
+            "metadata",
+            "childObjects",
+            Z_EXTENT,
+            T_EXTENT,
+            STROKE_WIDTH,
+            DENSE_REGION,
+            ORTHOGONAL_PLANE,
+            SEMANTIC,
+            PROPERTIES,
+        ],
+    );
+    // Presence of an explicitly empty legacy map is observable to old QuPath tooling. Retain it
+    // in the foreign projection; non-empty maps remain authoritative typed fields above.
+    for key in ["measurements", "metadata"] {
+        if properties
+            .get(key)
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
+            property_foreign.insert(key.into(), Value::Object(Map::new()));
+        }
+    }
+    insert_foreign(&mut qupath, "properties", property_foreign);
+    if let Some(classification) = properties.get("classification").and_then(Value::as_object) {
+        insert_foreign(
+            &mut qupath,
+            "classification",
+            unknown_members(classification, &["name", "names", "color"]),
+        );
+    }
+    if !qupath.is_empty() {
+        into.foreign.insert("qupath".into(), Value::Object(qupath));
+    }
+    Ok(())
+}
+
+fn unknown_members(map: &Map<String, Value>, known: &[&str]) -> Map<String, Value> {
+    map.iter()
+        .filter(|(key, _)| !known.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn insert_foreign(target: &mut Map<String, Value>, name: &str, value: Map<String, Value>) {
+    if !value.is_empty() {
+        target.insert(name.into(), Value::Object(value));
+    }
 }
 
 /// `[r, g, b]` or `[r, g, b, a]`; the alpha is dropped, since nothing here

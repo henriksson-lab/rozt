@@ -1,9 +1,10 @@
 //! Typed landmark coordinates and isosurface picking contracts.
 
 use crate::coordinates::axis::Axis3;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LandmarkCoordinateSystem {
     pub id: String,
@@ -14,7 +15,7 @@ pub struct LandmarkCoordinateSystem {
     pub space: LandmarkCoordinateSpace,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LandmarkCoordinateSpace {
     LevelZeroVoxelCenter,

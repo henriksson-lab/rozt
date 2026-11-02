@@ -1,5 +1,5 @@
 use super::{geometry::Geometry, plane::Plane};
-use newvolim_protocol::{AnnotationSemantic, OrthogonalPlane};
+use newvolim_protocol::{AnnotationSemantic, OrthogonalPlane, PropertyBag};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -94,6 +94,16 @@ pub struct Annotation {
     pub measurements: BTreeMap<String, f64>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    /// Native typed properties. Legacy QuPath measurements and metadata remain in their exact
+    /// maps above; this bag is reserved for new typed writes which cannot be represented there
+    /// without losing value kind or provenance.
+    #[serde(default, skip_serializing_if = "PropertyBag::is_empty")]
+    pub properties: PropertyBag,
+    /// Namespaced interchange payload which ROZT does not interpret. Importers place their
+    /// lossless foreign members below a format key (currently `qupath`) so native property and
+    /// geometry code never mistakes foreign operational data for editable assertions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub foreign: BTreeMap<String, serde_json::Value>,
     /// The annotation this is a child of, when the file had a hierarchy.
     #[serde(default)]
     pub parent: Option<u64>,
@@ -225,6 +235,8 @@ impl Default for Annotation {
             missing: false,
             measurements: BTreeMap::new(),
             metadata: BTreeMap::new(),
+            properties: PropertyBag::default(),
+            foreign: BTreeMap::new(),
             parent: None,
             uuid: None,
             stroke_width: None,

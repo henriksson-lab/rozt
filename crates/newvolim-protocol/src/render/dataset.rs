@@ -250,6 +250,10 @@ pub struct AnnotationLayerWire<Annotations> {
     pub dataset_id: String,
     #[serde(default)]
     pub source_revision: String,
+    /// CAS token for authored property mutations. Any mutation that may replace annotation
+    /// identities or property state advances it, invalidating stale editor patches.
+    #[serde(default)]
+    pub property_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_system: Option<LandmarkCoordinateSystem>,
 }

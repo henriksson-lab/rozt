@@ -13,7 +13,8 @@ use newvolim_api_contracts::endpoints::{
 };
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{
-    AnnotationLayerCreateRequest, AnnotationSaveReport, RoiSaveReport, RoiTableSummary,
+    AnnotationLayerCreateRequest, AnnotationPropertyPatchRequest, AnnotationPropertyPatchResponse,
+    AnnotationSaveReport, RoiSaveReport, RoiTableSummary, properties::ports::PropertyMutationPort,
 };
 use newvolim_scene::authoring::Annotation as AuthoredAnnotation;
 use std::{
@@ -96,15 +97,34 @@ impl AnnotationApplication {
         dataset: &str,
         root: &Path,
     ) -> Result<Vec<AnnotationLayerResponse>, AnnotationError> {
-        self.annotations
+        let mut layers = self
+            .annotations
             .layers(dataset, root)
-            .map(|layers| {
-                layers
-                    .iter()
-                    .map(crate::annotation_store::layer::AnnotationLayer::wire)
-                    .collect()
+            .map_err(AnnotationError::bad_request)?;
+        let effective_revision = if layers.iter().any(|layer| layer.source_revision.is_empty()) {
+            Some(
+                self.sessions
+                    .revision_for(dataset, root)
+                    .map_err(AnnotationError::bad_request)?,
+            )
+        } else {
+            None
+        };
+        Ok(layers
+            .iter_mut()
+            .map(|layer| {
+                if layer.dataset_id.is_empty() {
+                    layer.dataset_id = dataset.to_owned();
+                }
+                if layer.source_revision.is_empty() {
+                    layer.source_revision = effective_revision
+                        .as_ref()
+                        .expect("revision was resolved for a legacy layer")
+                        .clone();
+                }
+                layer.wire()
             })
-            .map_err(AnnotationError::bad_request)
+            .collect())
     }
 
     pub(super) fn create_layer(
@@ -133,10 +153,10 @@ impl AnnotationApplication {
         root: &Path,
         layer: u64,
     ) -> Result<AnnotationLayerResponse, AnnotationError> {
-        self.annotations
-            .edit(dataset, root, layer, |item| Ok(item.clone()))
-            .map(|layer| layer.wire())
-            .map_err(AnnotationError::not_found)
+        self.layers(dataset, root)?
+            .into_iter()
+            .find(|item| item.id == layer)
+            .ok_or_else(|| AnnotationError::not_found("annotation layer not found"))
     }
 
     pub(super) fn delete_layer(
@@ -148,6 +168,29 @@ impl AnnotationApplication {
         self.annotations
             .remove_layer(dataset, root, layer)
             .map_err(AnnotationError::not_found)
+    }
+
+    pub(super) fn patch_properties(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer: u64,
+        body: AnnotationPropertyPatchRequest,
+    ) -> Result<AnnotationPropertyPatchResponse, AnnotationError> {
+        self.annotations
+            .annotation_property_mutation(dataset, root, layer)
+            .patch_properties(body.expected_revision, body.patch)
+            .map(|receipt| AnnotationPropertyPatchResponse {
+                property_revision: receipt.revision,
+                changed: receipt.changed,
+            })
+            .map_err(|message| {
+                if message.contains("revision conflict") {
+                    AnnotationError::conflict(message)
+                } else {
+                    AnnotationError::bad_request(message)
+                }
+            })
     }
 
     pub(super) fn set_visibility(

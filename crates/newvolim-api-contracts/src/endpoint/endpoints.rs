@@ -2213,6 +2213,17 @@ declare_transport_route!(AnnotationsGeojsonExport, Get, "/v1/datasets/{dataset}/
 declare_transport_route!(AnnotationsGeojsonImport, Put, "/v1/datasets/{dataset}/annotations/{layer}/geojson", path_params = DatasetLayerPath, query = NoParameters, body = Vec<u8>, response = AnnotationLayerResponse, access = AccessClass::Write, request_content = WireContentType::Binary("application/geo+json"), response_content = WireContentType::Json);
 declare_route!(ANNOTATIONS_STATE_REPLACE, AnnotationsStateReplace, Put, "/v1/datasets/{dataset}/annotations/{layer}/state", path_params = DatasetLayerPath, query = NoParameters, body = Vec<AuthoredAnnotation>, response = AnnotationLayerResponse, access = AccessClass::Write);
 declare_route!(
+    ANNOTATIONS_PROPERTIES_PATCH,
+    AnnotationsPropertiesPatch,
+    Patch,
+    "/v1/datasets/{dataset}/annotations/{layer}/properties",
+    path_params = DatasetLayerPath,
+    query = NoParameters,
+    body = AnnotationPropertyPatchRequest,
+    response = AnnotationPropertyPatchResponse,
+    access = AccessClass::Write
+);
+declare_route!(
     DISPLAY_ANNOTATION_VISIBILITY,
     DisplayAnnotationVisibility,
     Put,
