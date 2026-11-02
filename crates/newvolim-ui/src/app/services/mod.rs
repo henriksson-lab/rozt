@@ -21,6 +21,7 @@ pub(in crate::app) mod placement_store;
 pub(in crate::app) mod plane_viewport;
 pub(in crate::app) mod plate_store;
 pub(in crate::app) mod presentation_store;
+pub(in crate::app) mod raw_plane_pipeline;
 pub(in crate::app) mod render_store;
 pub(in crate::app) mod segmentation_store;
 pub(in crate::app) mod socket;

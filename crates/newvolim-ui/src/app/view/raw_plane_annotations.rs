@@ -1,31 +1,7 @@
-use super::browser_geometry::physical_size;
 use super::raw_plane_components::{AnnotationDrag, AnnotationHandle};
-use crate::api::source_chunks_from_le_bytes;
 use crate::api::OrthogonalPlane as Plane;
-use crate::api::{
-    chunks_from_le_bytes, plane_tile_level, raw_plane_channel_enabled, LabelSummary,
-    LayerChannelSummary, SceneChunksRequest, SourceChunkValues, SourcePlaneChunksRequest,
-    TileDisplayRecipe,
-};
-use crate::app::application::session::Session;
-use crate::app::services::http_client::js_error;
-use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
-use crate::app::services::plane_viewport::PlaneViewport;
-use crate::dataset_workspace::DatasetTabId;
-use crate::lifecycle::CancellationToken;
-use crate::plane_loading::{
-    PlaneRetryState, RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey,
-};
-use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
-use crate::plane_mapping::PlaneLayerMapping;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
-use crate::workspace_presentation::PaneId;
-use futures::StreamExt;
-use leptos::prelude::*;
 use newvolim_scene::qupath::{Annotation, Geometry};
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 pub(in crate::app) fn annotation_z_fade(item: &Annotation, z: i32, slab: f64) -> f64 {
     let end = item.plane.z as i64 + item.z_extent as i64;

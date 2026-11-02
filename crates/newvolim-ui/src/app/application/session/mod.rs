@@ -18,6 +18,7 @@ pub(in crate::app) mod metadata_controller;
 mod movies;
 mod proofread;
 mod proofread_controller;
+pub(in crate::app) mod raw_plane_controller;
 mod render;
 mod render_lifecycle;
 mod requests;
