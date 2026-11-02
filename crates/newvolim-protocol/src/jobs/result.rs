@@ -3,7 +3,35 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DatasetId, JobLifecycleState, JobViewerLink};
+use crate::objects::collection::DatasetId;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobLifecycleState {
+    Accepted,
+    Starting,
+    Running,
+    Paused,
+    AwaitingReview,
+    Cancelling,
+    Cleaning,
+    CleanupFailed,
+    Cancelled,
+    Succeeded,
+    Failed,
+    Lost,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobViewerLink {
+    pub label: String,
+    pub dataset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_view_url: Option<String>,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

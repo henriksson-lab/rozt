@@ -1,7 +1,7 @@
 //! Immutable source-publication identities used by render and feature requests.
 
-use crate::jobs::launch::PinnedDatasetVersion;
 use crate::objects::collection::CanonicalDatasetId;
+use crate::sources::version::PinnedDatasetVersion;
 use serde::{Deserialize, Serialize};
 
 /// Immutable identity of source pixels. Every chunk request must carry this complete value;

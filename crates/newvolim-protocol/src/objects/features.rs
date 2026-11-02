@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::label_map::{DomainId, EntityKey, Generation, IdentityGraphMetadata};
+use crate::labels::label_map::{DomainId, EntityKey, Generation, IdentityGraphMetadata};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

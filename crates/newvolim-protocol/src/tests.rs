@@ -3,6 +3,13 @@ use super::*;
 
 #[test]
 fn job_state_machine_rejects_racing_terminal_and_cancellation_events() {
+    let canonical_state: crate::jobs::result::JobLifecycleState = JobLifecycleState::Accepted;
+    let root_state: JobLifecycleState = canonical_state;
+    assert_eq!(root_state, JobLifecycleState::Accepted);
+    let canonical_version = crate::sources::version::DatasetVersion(9);
+    let root_version: DatasetVersion = canonical_version;
+    assert_eq!(root_version.0, 9);
+
     assert_eq!(
         JobStateMachine::apply(JobLifecycleState::Accepted, JobEvent::Start),
         Ok(JobLifecycleState::Starting)
@@ -181,6 +188,10 @@ fn landmark_contract_is_typed_strict_and_camel_case() {
 
 #[test]
 fn object_query_has_one_strict_camel_case_wire_contract() {
+    let canonical_gate = crate::objects::gating::GateDefinition::default();
+    let root_gate: GateDefinition = canonical_gate;
+    assert!(root_gate.all.is_empty());
+
     let canonical: crate::objects::query::ObjectsQuery = ObjectsQuery {
         x0: 0.0,
         x1: 1.0,

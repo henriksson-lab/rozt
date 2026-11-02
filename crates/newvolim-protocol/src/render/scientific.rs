@@ -9,18 +9,22 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::common::annotation::AnnotationLayerKind;
+use crate::common::annotation_layer::AnnotationLayerKind;
 use crate::common::problem::QueryValueV1;
 use crate::coordinates::placement::{ImageInstanceOverlays, RigidPlacement};
 use crate::coordinates::plane::OrthogonalPlane;
-use crate::jobs::launch::PinnedDatasetVersion;
+use crate::labels::label_map;
 use crate::objects::features::{
     LabelSummary, MeasurementSummary, ObjectSummary, SegmentationSummary,
 };
+use crate::objects::gating::GateDefinition;
+#[cfg(test)]
+use crate::objects::gating::{GateClause, TrackGate, TrackStat};
 use crate::objects::query::{ObjectOverlayRequest, SelectedLabel3dRequest};
 use crate::render::movie::SceneSnapshot;
 use crate::render::stream::{RenderClientId, RenderStreamId, VolumeRenderIntent};
 use crate::sources::authority::{LayerSourceAuthority, SourceIdentity};
+use crate::sources::version::PinnedDatasetVersion;
 use crate::tracking::landmarks::LandmarkCoordinateSystem;
 use crate::tracking::lineage::LineagePropertyValue;
 
@@ -692,106 +696,6 @@ pub struct FrameRequest {
     pub instance_overlays: Vec<ImageInstanceOverlays>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrackStat {
-    Mean,
-    Min,
-    Max,
-    First,
-    Last,
-    Delta,
-    Length,
-}
-
-impl TrackStat {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mean => "mean",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::First => "first",
-            Self::Last => "last",
-            Self::Delta => "delta",
-            Self::Length => "length",
-        }
-    }
-}
-
-impl std::fmt::Display for TrackStat {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for TrackStat {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "mean" => Ok(Self::Mean),
-            "min" => Ok(Self::Min),
-            "max" => Ok(Self::Max),
-            "first" => Ok(Self::First),
-            "last" => Ok(Self::Last),
-            "delta" => Ok(Self::Delta),
-            "length" => Ok(Self::Length),
-            _ => Err(format!("unknown track statistic {value:?}")),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct GateDefinition {
-    #[serde(
-        default,
-        deserialize_with = "crate::render::wire::deserialize_gate_clauses"
-    )]
-    pub all: Vec<GateClause>,
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum GateClause {
-    Range { range: RangeGate },
-    Polygon { polygon: PolygonGate },
-    Frame { frame: FrameGate },
-    Track { track: TrackGate },
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrackGate {
-    #[serde(default)]
-    pub column: String,
-    pub stat: TrackStat,
-    pub min: f64,
-    pub max: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FrameGate {
-    pub t: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RangeGate {
-    pub column: String,
-    pub min: f64,
-    pub max: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolygonGate {
-    pub x: String,
-    pub y: String,
-    #[serde(deserialize_with = "crate::render::wire::deserialize_gate_vertices")]
-    pub vertices: Vec<[f64; 2]>,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GateReviewOperation {
@@ -831,8 +735,8 @@ pub struct GateEvaluateResponse {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TypedPopulation {
-    pub domain: crate::label_map::DomainId,
-    pub generation: crate::label_map::Generation,
+    pub domain: label_map::DomainId,
+    pub generation: label_map::Generation,
     pub count: usize,
     pub token: String,
 }
@@ -935,7 +839,7 @@ pub struct ReviewSummary {
     #[serde(default = "default_true")]
     pub total_known: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<crate::label_map::DomainId>,
+    pub domain: Option<label_map::DomainId>,
 }
 
 fn default_true() -> bool {
@@ -953,7 +857,7 @@ pub enum SegmentSeedRef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SegmentMapEdit {
     pub revision: u64,
-    pub op: crate::label_map::EditOp,
+    pub op: label_map::EditOp,
     pub segments: Vec<u64>,
     pub moved_fragments: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

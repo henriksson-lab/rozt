@@ -1,7 +1,11 @@
-use crate::{
-    AnnotationSnapshot, CanonicalDatasetId, DatasetId, DatasetVersion, JobId, JobLifecycleEvent,
-    JobResultDocument, PinnedDatasetVersion, SequencedJobExecutionEvent,
+use crate::jobs::launch::{JobId, JobOutputConflictPolicy};
+use crate::jobs::result::{
+    JobLifecycleEvent, JobLifecycleState, JobResultDocument, JobViewerLink,
+    SequencedJobExecutionEvent,
 };
+use crate::objects::collection::{CanonicalDatasetId, DatasetId};
+use crate::sources::version::{DatasetVersion, PinnedDatasetVersion};
+use crate::AnnotationSnapshot;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -388,36 +392,11 @@ impl Default for JobOutputTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum JobOutputConflictPolicy {
-    #[default]
-    Fail,
-    Replace,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobOutputRootSummary {
     pub id: String,
     pub display_name: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum JobLifecycleState {
-    Accepted,
-    Starting,
-    Running,
-    Paused,
-    AwaitingReview,
-    Cancelling,
-    Cleaning,
-    CleanupFailed,
-    Cancelled,
-    Succeeded,
-    Failed,
-    Lost,
 }
 
 /// An input's scheduler-visible access. Writers are exclusive with every reader and writer of the
@@ -801,18 +780,6 @@ pub struct JobDetail {
     /// opaque to Blockflow; ROZT owns and resolves shared-view snapshots.
     #[serde(default)]
     pub viewer_links: Vec<JobViewerLink>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct JobViewerLink {
-    pub label: String,
-    pub dataset_id: String,
-    /// Cross-dataset analysis workspace opened by this link. Dataset links leave this absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collection_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_view_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::{ImageMetadataProperty, PinnedDatasetVersion};
+use crate::sources::metadata::ImageMetadataProperty;
+use crate::sources::version::PinnedDatasetVersion;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

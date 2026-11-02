@@ -1,8 +1,8 @@
 //! Object-table query and 3D overlay contracts.
 
 use crate::common::problem::QueryValueV1;
-use crate::label_map;
-use crate::render::scientific::GateDefinition;
+use crate::labels::label_map;
+use crate::objects::gating::GateDefinition;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

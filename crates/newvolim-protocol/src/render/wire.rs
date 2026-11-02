@@ -8,14 +8,15 @@ use std::marker::PhantomData;
 use serde::de::{SeqAccess, Visitor};
 
 use crate::coordinates::placement::ImageInstanceOverlays;
-#[cfg(test)]
-use crate::jobs::launch::{DatasetVersion, PinnedDatasetVersion};
+use crate::objects::gating::{GateClause, GateDefinition};
 use crate::objects::query::{ObjectOverlayRequest, SelectedLabel3dRequest};
 use crate::render::movie::SceneSnapshot;
 use crate::render::stream::VolumeRenderIntent;
 use crate::sources::authority::LayerSourceAuthority;
 #[cfg(test)]
 use crate::sources::authority::SourceIdentity;
+#[cfg(test)]
+use crate::sources::version::{DatasetVersion, PinnedDatasetVersion};
 
 const MAGIC: [u8; 4] = *b"ROZT";
 pub const RENDER_WIRE_VERSION: u16 = 4;
@@ -731,14 +732,14 @@ fn validate_object_overlays(overlays: &[ObjectOverlayRequest]) -> Result<(), Str
     Ok(())
 }
 
-fn validate_gate(gate: &crate::GateDefinition) -> Result<(), String> {
+fn validate_gate(gate: &GateDefinition) -> Result<(), String> {
     bounded(
         "gate clauses",
         gate.all.len(),
         MAX_VOLUME_SCENE_GATE_CLAUSES,
     )?;
     for clause in &gate.all {
-        if let crate::GateClause::Polygon { polygon } = clause {
+        if let GateClause::Polygon { polygon } = clause {
             bounded(
                 "gate polygon vertices",
                 polygon.vertices.len(),

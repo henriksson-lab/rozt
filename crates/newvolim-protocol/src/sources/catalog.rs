@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    CanonicalDatasetId, DatasetCatalogMetadata, DatasetKind, ImageMetadataKeySummary,
-    PinnedDatasetVersion,
-};
+use crate::jobs::launch::DatasetKind;
+use crate::objects::collection::CanonicalDatasetId;
+use crate::sources::metadata::{DatasetCatalogMetadata, ImageMetadataKeySummary};
+use crate::sources::version::PinnedDatasetVersion;
 
 pub fn default_catalog_source_id() -> String {
     "datasets".to_owned()

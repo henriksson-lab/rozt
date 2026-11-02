@@ -17,24 +17,10 @@ mod sam;
 mod sources;
 mod tracking;
 
-#[cfg(feature = "label-map-types")]
-pub mod label_map {
-    pub use ngff_label_map_impl::{
-        DomainId, EditOp, EntityKey, Generation, IdScope, IdentityDomain, IdentityGraph,
-        IdentityGraphMetadata, RelationDescriptor, RelationGeneration, RelationKind, ScopedId,
-        TrackingEdit, TrackingEditOperation, UnmappedBehavior,
-    };
-}
-#[cfg(not(feature = "label-map-types"))]
-pub mod label_map {
-    pub use crate::labels::map_wire::{
-        DomainId, EditOp, EntityKey, Generation, IdScope, IdentityDomain, IdentityGraphMetadata,
-        RelationDescriptor, RelationGeneration, RelationKind, ScopedId, TrackingEdit,
-        TrackingEditOperation, UnmappedBehavior,
-    };
-}
+pub use labels::label_map;
 
 pub use common::annotation::*;
+pub use common::annotation_layer::{AnnotationLayerCreateRequest, AnnotationLayerKind};
 pub use common::auth::*;
 pub use common::problem::{ApiProblem, NoParameters, QueryValueV1};
 pub use common::view::*;
@@ -47,6 +33,9 @@ pub use jobs::result::*;
 pub use jobs::runtime::*;
 pub use objects::collection::*;
 pub use objects::features::*;
+pub use objects::gating::{
+    FrameGate, GateClause, GateDefinition, PolygonGate, RangeGate, TrackGate, TrackStat,
+};
 pub use objects::query::{
     ObjectMarkersQuery, ObjectOverlayRequest, ObjectsQuery, SelectedLabel3dRequest,
     SelectedLabel3dSelection, TrailOverlay, DEFAULT_3D_OBJECT_BUDGET, DEFAULT_OBJECT_LIMIT,
@@ -61,6 +50,7 @@ pub use sam::contracts::*;
 pub use sources::authority::{LabelContentAuthority, LayerSourceAuthority, SourceIdentity};
 pub use sources::catalog::*;
 pub use sources::metadata::*;
+pub use sources::version::{DatasetVersion, PinnedDatasetVersion};
 pub use tracking::landmarks::{
     LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
