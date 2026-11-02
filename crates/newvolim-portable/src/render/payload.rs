@@ -5,7 +5,7 @@ use super::model::{
     NativePortableDrawRequest, RouteBackendFailure, RouteFrame, RouteRenderer,
 };
 use super::overlays::{
-    depth_aware_annotation_pick, palace_annotation_primitives,
+    depth_aware_annotation_batch_pick, palace_annotation_primitives,
     palace_annotation_primitives_for_route, session_marker_camera,
 };
 use super::palace::palace_annotated_scene_on_adapter;
@@ -16,7 +16,6 @@ use super::projection::{
 use super::rays::portable_world_camera;
 use super::transfer::portable_opacity_reference;
 use crate::session::LocalSession;
-use newvolim_scene::Annotation;
 use palace_frame::{CameraControls, FrameSize};
 
 type DirectRouteExecutor = fn(
@@ -129,7 +128,7 @@ fn has_portable_recorder(_session: &LocalSession) -> bool {
 pub fn pick_in_route_frame(
     frame: &RouteFrame,
     index: usize,
-    annotations: &[Annotation],
+    annotations: &newvolim_render::AnnotationPrimitiveBatch,
 ) -> Result<Option<AnnotationPickPayload>, String> {
     let distance = *frame
         .attachments
@@ -140,7 +139,7 @@ pub fn pick_in_route_frame(
         .rays
         .get(index)
         .ok_or_else(|| "the route frame omitted the requested pixel ray".to_owned())?;
-    depth_aware_annotation_pick(annotations, ray, f64::from(distance))
+    depth_aware_annotation_batch_pick(annotations, ray, f64::from(distance))
 }
 
 /// The direct route's rays in the physical annotation frame, with the factor that takes the

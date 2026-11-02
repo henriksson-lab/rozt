@@ -13,7 +13,9 @@ type.
    visibility, opacity, and source-specific styling without reconstructing domain objects.
 4. A camera/backend projection appends directly into renderer-owned reusable storage and returns
    the appended range. Projection is transactional: an invalid source leaves no partial packet.
-5. Vulkan, WGPU, and 2D presentation consume backend packets or the common physical primitives;
+5. CPU picking walks the same immutable batch and source spans directly; it does not rebuild an
+   expanded annotation list for each interaction.
+6. Vulkan, WGPU, and 2D presentation consume backend packets or the common physical primitives;
    they do not inspect annotation semantic variants.
 
 The immutable physical batch is the cache unit. It changes when annotation geometry or its derived

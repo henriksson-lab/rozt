@@ -254,12 +254,20 @@ fn pick_in_route_frame_uses_the_pixels_own_ray_and_depth() {
     let behind = point(2, [7.0, 0.0, 0.0]);
     let other_row = point(3, [7.0, 10.0, 0.0]);
     let all = [near.clone(), behind.clone(), other_row.clone()];
-    let hit = pick_in_route_frame(&frame, 0, &all).unwrap().unwrap();
+    let batch = newvolim_render::annotation_primitive_batch(
+        &all,
+        newvolim_render::OverlayStyle::new(0.5, 0.25).unwrap(),
+    );
+    let behind_batch = newvolim_render::annotation_primitive_batch(
+        &[behind],
+        newvolim_render::OverlayStyle::new(0.5, 0.25).unwrap(),
+    );
+    let hit = pick_in_route_frame(&frame, 0, &batch).unwrap().unwrap();
     assert_eq!((hit.annotation_id, hit.distance), (1, 3.0));
-    assert_eq!(pick_in_route_frame(&frame, 0, &[behind]).unwrap(), None);
-    let hit = pick_in_route_frame(&frame, 1, &all).unwrap().unwrap();
+    assert_eq!(pick_in_route_frame(&frame, 0, &behind_batch).unwrap(), None);
+    let hit = pick_in_route_frame(&frame, 1, &batch).unwrap().unwrap();
     assert_eq!((hit.annotation_id, hit.distance), (3, 7.0));
-    assert!(pick_in_route_frame(&frame, 2, &all).is_err());
+    assert!(pick_in_route_frame(&frame, 2, &batch).is_err());
 }
 
 pub(super) mod support;

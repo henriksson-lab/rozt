@@ -108,7 +108,7 @@ pub fn pick_native_portable_annotation_for_session(
     // physical distances, same rays — so selection is occluded by exactly what is on screen.
     let physical_rays = direct_route_physical_rays(session, &packet)?;
     let (frame, _receipt) = direct_route_frame_with_receipt(session, &packet, &physical_rays)?;
-    pick_in_route_frame(&frame, index, session.annotations())
+    pick_in_route_frame(&frame, index, session.annotation_primitives())
 }
 
 pub fn pick_native_portable_scene_annotation_for_session(
@@ -138,7 +138,7 @@ pub fn pick_native_portable_scene_annotation_for_session(
         rays: receipt.rays,
         renderer: receipt.renderer,
     };
-    pick_in_route_frame(&frame, index, session.annotations())
+    pick_in_route_frame(&frame, index, session.annotation_primitives())
 }
 
 /// Read the occluding physical distance for one scene pixel from the renderer that owns depth.

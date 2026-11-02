@@ -417,6 +417,49 @@ pub fn pick_annotation_overlays(
     Ok(nearest)
 }
 
+/// Pick directly from the immutable revision batch used by renderers.
+///
+/// This performs no geometry construction or heap allocation on the interaction path. Picking
+/// and drawing therefore share the same revision and source spans.
+pub fn pick_annotation_primitive_batch(
+    batch: &AnnotationPrimitiveBatch,
+    ray: PickRay,
+    max_ray_distance: f64,
+) -> Result<Option<AnnotationPick>, PickError> {
+    if max_ray_distance.is_nan() || max_ray_distance < 0.0 {
+        return Err(PickError::InvalidMaxRayDistance(max_ray_distance));
+    }
+    let mut nearest = None;
+    for span in batch.spans() {
+        for primitive in batch.primitives_for(*span) {
+            let distance = match *primitive {
+                OverlayPrimitive::Point { center, radius, .. } => {
+                    pick_point(ray, center, f64::from(radius))
+                }
+                OverlayPrimitive::Segment {
+                    start, end, radius, ..
+                } => pick_segment(ray, start, end, f64::from(radius)),
+                OverlayPrimitive::Triangle { vertices, .. } => pick_triangle(ray, vertices),
+            };
+            let Some(distance) = distance.filter(|distance| *distance <= max_ray_distance) else {
+                continue;
+            };
+            let candidate = AnnotationPick {
+                annotation_id: span.annotation_id,
+                distance,
+            };
+            if nearest.is_none_or(|current: AnnotationPick| {
+                candidate.distance < current.distance
+                    || (candidate.distance == current.distance
+                        && candidate.annotation_id < current.annotation_id)
+            }) {
+                nearest = Some(candidate);
+            }
+        }
+    }
+    Ok(nearest)
+}
+
 /// As [`pick_annotation_overlays`], but accepts a validated renderer depth sample directly.
 /// This is the preferred call site for a CPU fallback reading the S8 ray-distance attachment.
 pub fn pick_annotation_overlays_at_depth(

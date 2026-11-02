@@ -7,8 +7,8 @@ use super::projector::FittedAnnotationProjector;
 use super::rays::fitted_session_basis;
 use crate::session::LocalSession;
 use newvolim_render::{
-    annotation_overlay, pick_annotation_overlays, project_annotation_primitive_span_into,
-    PhysicalExtent,
+    annotation_overlay, pick_annotation_overlays, pick_annotation_primitive_batch,
+    project_annotation_primitive_span_into, PhysicalExtent,
 };
 use newvolim_scene::Annotation;
 use palace_frame::{camera_ray_for_local_zarr, CameraControls, FrameSize};
@@ -398,6 +398,21 @@ pub fn depth_aware_annotation_pick(
         .map_err(|error| error.to_string())
 }
 
+pub fn depth_aware_annotation_batch_pick(
+    batch: &newvolim_render::AnnotationPrimitiveBatch,
+    ray: newvolim_render::PickRay,
+    maximum_physical_distance: f64,
+) -> Result<Option<AnnotationPickPayload>, String> {
+    pick_annotation_primitive_batch(batch, ray, maximum_physical_distance)
+        .map(|hit| {
+            hit.map(|hit| AnnotationPickPayload {
+                annotation_id: hit.annotation_id.0,
+                distance: hit.distance,
+            })
+        })
+        .map_err(|error| error.to_string())
+}
+
 pub fn pick_local_dataset_annotation(
     session: &LocalSession,
     root: &Path,
@@ -428,8 +443,8 @@ pub fn pick_local_dataset_annotation(
         .distances()
         .get(index)
         .ok_or_else(|| "annotation-pick pixel is outside the paired depth attachment".to_owned())?;
-    depth_aware_annotation_pick(
-        session.annotations(),
+    depth_aware_annotation_batch_pick(
+        session.annotation_primitives(),
         physical_ray.ray,
         f64::from(palace_distance) * physical_ray.physical_distance_per_palace_unit,
     )

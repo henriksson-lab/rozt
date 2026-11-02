@@ -2482,7 +2482,7 @@ fn fused_annotation_outside_reference_image_remains_pickable() {
         &[255, 216, 72, 255]
     );
     assert_eq!(
-        pick_in_route_frame(&frame, index, session.annotations())
+        pick_in_route_frame(&frame, index, session.annotation_primitives())
             .unwrap()
             .unwrap()
             .annotation_id,
