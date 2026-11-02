@@ -28,6 +28,7 @@ mod render;
 mod render_lifecycle;
 mod requests;
 mod resources;
+mod review_controller;
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam;
 mod scene;
@@ -128,6 +129,7 @@ pub(in crate::app) struct Session {
     requests: SessionRequestAuthority,
     pub(in crate::app) workspace_requests: WorkspaceRequestController,
     pub(in crate::app) gates: gating::GateController,
+    reviews: review_controller::ReviewController,
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
     annotation_mutations: annotation_mutation_controller::AnnotationMutationController,

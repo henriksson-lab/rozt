@@ -240,6 +240,12 @@ impl Session {
         let proofread = super::proofread_controller::ProofreadController::new(resources);
         let plate = PlateDomainStore::new();
         let shell = super::shell_controller::SessionShellController::new();
+        let reviews = super::review_controller::ReviewController::new(
+            resources,
+            workspace_requests,
+            gates,
+            shell,
+        );
         let annotation_mutations =
             super::annotation_mutation_controller::AnnotationMutationController::new(
                 dataset,
@@ -280,6 +286,7 @@ impl Session {
             requests,
             workspace_requests,
             gates,
+            reviews,
             render_lifecycle,
             annotations,
             annotation_mutations,

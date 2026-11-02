@@ -2,9 +2,8 @@
 use super::Session;
 use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
-    default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateEvaluateRequest,
-    GateReviewMutation, GateReviewOperation, LabelInspection, PaneTrails, PerPlane, ReviewMutation,
-    ReviewOperation, SegmentMapStatus,
+    default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateReviewOperation,
+    LabelInspection, PaneTrails, PerPlane, ReviewOperation, SegmentMapStatus,
 };
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
@@ -16,7 +15,7 @@ use crate::app::features::measurements::object_ui_state::{typed_object_record, O
 use crate::app::features::measurements::ui_state::MeasurementUiState;
 use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{
-    delete_route, download_bytes, get_route, patch_route, post_route, post_route_bytes,
+    delete_route, download_bytes, get_route, post_route, post_route_bytes,
 };
 use crate::label_presentation::{Label3dMode, MergePick};
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
@@ -26,12 +25,6 @@ use crate::workspace_presentation::ViewMode;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::collections::HashMap;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ReviewSync {
-    layer: LayerId,
-    content_revision: u64,
-}
 
 impl Session {
     pub(in crate::app) fn refresh_features(self) {
@@ -330,166 +323,15 @@ impl Session {
     }
 
     pub(in crate::app) fn refresh_object_reviews(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let origin = identity.origin.clone();
-        for name in self
-            .resources
-            .measurements()
-            .object_layers()
-            .get_untracked()
-            .into_iter()
-            .map(|layer| layer.summary.name)
-        {
-            let sync = ReviewSync {
-                layer: LayerId::new(name.clone()),
-                content_revision: self
-                    .resources
-                    .measurements()
-                    .object_content_revision()
-                    .get_untracked(),
-            };
-            let target =
-                match crate::api::annotations::object_review_target(&origin, &dataset, &name) {
-                    Ok(target) => target,
-                    Err(message) => {
-                        self.fail(message.to_string());
-                        continue;
-                    }
-                };
-            let identity = identity.clone();
-            spawn_local(async move {
-                match get_route(&target).await {
-                    Ok(review) if self.workspace_requests.accepts(&identity) => {
-                        if self
-                            .resources
-                            .measurements()
-                            .object_content_revision()
-                            .get_untracked()
-                            != sync.content_revision
-                            || !self
-                                .resources
-                                .measurements()
-                                .object_layers()
-                                .get_untracked()
-                                .iter()
-                                .any(|layer| layer.id() == &sync.layer)
-                        {
-                            return;
-                        }
-                        let changed = self
-                            .resources
-                            .measurements()
-                            .object_layers()
-                            .get_untracked()
-                            .iter()
-                            .find(|layer| layer.summary.name == name)
-                            .is_some_and(|layer| {
-                                layer
-                                    .review
-                                    .as_ref()
-                                    .is_none_or(|old| old.revision < review.revision)
-                            });
-                        if !changed {
-                            return;
-                        }
-                        self.dispatch_feature(FeatureCommand::SetObjectReview {
-                            layer: LayerId::new(name.clone()),
-                            value: Some(review),
-                        });
-                        self.reload_object_layer(name.clone());
-                    }
-                    Ok(_) => {}
-                    Err(message) if self.workspace_requests.accepts(&identity) => {
-                        self.fail(format!("object review: {message}"));
-                    }
-                    Err(_) => {}
-                }
-            });
-        }
+        self.reviews.refresh_objects(
+            Callback::new(move |command| self.dispatch_feature(command)),
+            Callback::new(move |name| self.reload_object_layer(name)),
+        );
     }
 
     pub(in crate::app) fn refresh_label_reviews(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let origin = identity.origin.clone();
-        let labels = self
-            .resources
-            .features()
-            .segmentations()
-            .get_untracked()
-            .into_iter()
-            .filter(|result| result.objects.is_none())
-            .filter_map(|result| result.label)
-            .collect::<Vec<_>>();
-        for name in labels {
-            let sync = ReviewSync {
-                layer: LayerId::new(name.clone()),
-                content_revision: self
-                    .resources
-                    .features()
-                    .label_content_revision()
-                    .get_untracked()
-                    .value(),
-            };
-            let target =
-                match crate::api::annotations::label_review_target(&origin, &dataset, &name) {
-                    Ok(target) => target,
-                    Err(message) => {
-                        self.fail(message.to_string());
-                        continue;
-                    }
-                };
-            let identity = identity.clone();
-            spawn_local(async move {
-                if let Ok(review) = get_route(&target).await {
-                    if !self.workspace_requests.accepts(&identity) {
-                        return;
-                    }
-                    if self
-                        .resources
-                        .features()
-                        .label_content_revision()
-                        .get_untracked()
-                        .value()
-                        != sync.content_revision
-                        || !self
-                            .resources
-                            .features()
-                            .label_layers()
-                            .get_untracked()
-                            .iter()
-                            .any(|layer| layer.id() == &sync.layer)
-                    {
-                        return;
-                    }
-                    let changed = self
-                        .resources
-                        .features()
-                        .label_layers()
-                        .get_untracked()
-                        .iter()
-                        .find(|layer| layer.summary.name == name)
-                        .is_some_and(|layer| {
-                            layer
-                                .review
-                                .as_ref()
-                                .is_none_or(|old| old.revision < review.revision)
-                        });
-                    if !changed {
-                        return;
-                    }
-                    self.dispatch_feature(FeatureCommand::SetLabelReview {
-                        layer: LayerId::new(name.clone()),
-                        value: Some(review),
-                    });
-                }
-            });
-        }
+        self.reviews
+            .refresh_labels(Callback::new(move |command| self.dispatch_feature(command)));
     }
 
     /// Fetch every label's segment map status (`visible_only`: just the visible labels that
@@ -569,88 +411,12 @@ impl Session {
         ids: Vec<u64>,
         operation: ReviewOperation,
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let Some(layer) = self
-            .resources
-            .features()
-            .label_layers()
-            .get_untracked()
-            .into_iter()
-            .find(|layer| layer.summary.name == name)
-        else {
-            return;
-        };
-        let Some(review) = layer.review.clone() else {
-            return;
-        };
-        let timepoint = self.resources.workspace().timepoint.get_untracked();
-        let entities = layer
-            .summary
-            .identity_graph
-            .as_ref()
-            .and_then(|graph| {
-                let domain = graph.default_display_domain.clone();
-                let scope = graph.domains.get(&domain)?.scope;
-                Some(
-                    ids.iter()
-                        .copied()
-                        .map(|local_id| ngff_label_map::EntityKey {
-                            domain: domain.clone(),
-                            id: match scope {
-                                ngff_label_map::IdScope::Dataset => {
-                                    ngff_label_map::ScopedId::dataset(local_id)
-                                }
-                                ngff_label_map::IdScope::Timepoint => {
-                                    ngff_label_map::ScopedId::at_time(timepoint, local_id)
-                                }
-                            },
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .unwrap_or_default();
-        let target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::LabelsReviewEdit,
-        >(
-            &self.origin.get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                dataset: dataset.clone(),
-                label: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            match patch_route(
-                &target,
-                &ReviewMutation {
-                    expected_revision: review.revision,
-                    ids,
-                    entities,
-                    operation,
-                },
-            )
-            .await
-            {
-                Ok(updated) if self.workspace_requests.accepts(&identity) => {
-                    self.dispatch_feature(FeatureCommand::SetLabelReview {
-                        layer: LayerId::new(name.clone()),
-                        value: Some(updated),
-                    });
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string());
-                    self.refresh_label_reviews();
-                }
-                Err(_) => {}
-            }
-        });
+        self.reviews.mutate_label(
+            name,
+            ids,
+            operation,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
     }
 
     pub(in crate::app) fn mutate_object_review(
@@ -659,97 +425,13 @@ impl Session {
         ids: Vec<u64>,
         operation: ReviewOperation,
     ) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let Some(layer) = self
-            .resources
-            .measurements()
-            .object_layers()
-            .get_untracked()
-            .into_iter()
-            .find(|layer| layer.summary.name == name)
-        else {
-            return;
-        };
-        let Some(review) = layer.review.clone() else {
-            return;
-        };
-        let entities = layer
-            .summary
-            .identity_domain
-            .as_ref()
-            .map(|domain| {
-                ids.iter()
-                    .copied()
-                    .map(|local_id| ngff_label_map::EntityKey {
-                        domain: domain.clone(),
-                        id: ngff_label_map::ScopedId::dataset(local_id),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let deleted_id = (operation == ReviewOperation::Delete)
-            .then(|| ids.first().copied())
-            .flatten();
-        let target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::ObjectsReviewEdit,
-        >(
-            &self.origin.get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                dataset: dataset.clone(),
-                objects: name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            match patch_route(
-                &target,
-                &ReviewMutation {
-                    expected_revision: review.revision,
-                    ids,
-                    entities,
-                    operation,
-                },
-            )
-            .await
-            {
-                Ok(updated) if self.workspace_requests.accepts(&identity) => {
-                    self.dispatch_feature(FeatureCommand::SetObjectReview {
-                        layer: LayerId::new(name.clone()),
-                        value: Some(updated),
-                    });
-                    self.dispatch_feature(FeatureCommand::SetObjectSelection {
-                        layer: LayerId::new(name.clone()),
-                        value: None,
-                    });
-                    self.reload_object_layer(name.clone());
-                    if let Some(id) = deleted_id {
-                        self.resources.measurements().apply(
-                            crate::app::services::measurement_store::MeasurementCommand::ReviewUndoOffered {
-                                layer: name.clone(),
-                                object_id: id,
-                            },
-                        );
-                    } else if operation == ReviewOperation::Restore {
-                        self.resources
-                            .measurements()
-                            .apply(crate::app::services::measurement_store::MeasurementCommand::ReviewUndoDismissed);
-                    }
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string());
-                    self.refresh_object_reviews();
-                    self.reload_object_layer(name);
-                }
-                Err(_) => {}
-            }
-        });
+        self.reviews.mutate_object(
+            name,
+            ids,
+            operation,
+            Callback::new(move |command| self.dispatch_feature(command)),
+            Callback::new(move |name| self.reload_object_layer(name)),
+        );
     }
 
     pub(in crate::app) fn trash_segmentation(self, name: String) {
@@ -1001,106 +683,11 @@ impl Session {
     }
 
     pub(in crate::app) fn apply_gate_to_review(self, operation: GateReviewOperation) {
-        let (Some(identity), Some(editor)) = (
-            self.workspace_requests.identity(),
-            self.resources.measurements().gate_editor().get_untracked(),
-        ) else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let Some(review) = self
-            .resources
-            .measurements()
-            .object_layers()
-            .get_untracked()
-            .iter()
-            .find(|layer| layer.summary.name == editor.object_name)
-            .and_then(|layer| layer.review.clone())
-        else {
-            return;
-        };
-        let name = editor.object_name;
-        let path = newvolim_api_contracts::endpoints::DatasetObjectsPath {
-            dataset: dataset.clone(),
-            objects: name.clone(),
-        };
-        let empty = newvolim_protocol::NoParameters {};
-        let evaluate_target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::ObjectGateEvaluate,
-        >(&self.origin.get_untracked(), &path, &empty)
-        {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        let review_target = match crate::api::core::route_target::<
-            newvolim_api_contracts::endpoints::ObjectReviewFromGate,
-        >(&self.origin.get_untracked(), &path, &empty)
-        {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
-        spawn_local(async move {
-            let evaluated = match post_route(
-                &evaluate_target,
-                &GateEvaluateRequest {
-                    gate: editor.gate.clone(),
-                },
-            )
-            .await
-            {
-                Ok(evaluated) if self.workspace_requests.accepts(&identity) => evaluated,
-                Ok(_) => return,
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string());
-                    return;
-                }
-                Err(_) => return,
-            };
-            if evaluated.review_revision != review.revision {
-                self.fail("Review state changed while evaluating the gate; try again.");
-                self.refresh_object_reviews();
-                return;
-            }
-            let changed = evaluated.changed_if_replaced;
-            if operation == GateReviewOperation::Replace
-                && changed >= 1_000
-                && !window()
-                    .confirm_with_message(&format!(
-                        "Replace the toggled population with {} gated objects? This changes at least {changed} objects.",
-                        evaluated.matching
-                    ))
-                    .unwrap_or(false)
-            {
-                return;
-            }
-            match post_route(
-                &review_target,
-                &GateReviewMutation {
-                    expected_revision: review.revision,
-                    gate: None,
-                    gate_token: Some(evaluated.gate_token),
-                    operation,
-                },
-            )
-            .await
-            {
-                Ok(updated) if self.workspace_requests.accepts(&identity) => {
-                    self.dispatch_feature(FeatureCommand::SetObjectReview {
-                        layer: LayerId::new(name.clone()),
-                        value: Some(updated),
-                    });
-                    self.reload_object_layer(name.clone());
-                    self.gates.request_plot();
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string());
-                    self.refresh_object_reviews();
-                    self.reload_object_layer(name);
-                }
-                Err(_) => {}
-            }
-        });
+        self.reviews.apply_gate(
+            operation,
+            Callback::new(move |command| self.dispatch_feature(command)),
+            Callback::new(move |name| self.reload_object_layer(name)),
+        );
     }
 
     pub(in crate::app) fn export_objects(self, name: String, population: ExportPopulation) {
