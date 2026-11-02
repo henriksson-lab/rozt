@@ -1127,4 +1127,10 @@ if rg -n '\b(ServerJobDefinition|execute_external)\b' \
     status=1
 fi
 
+if rg -n '\bDEFINITION_REGISTRY\b|^use[[:space:]]+super::(\{|\*)' \
+    crates/newvolim-server/src/jobs/store/job_monitor.rs >/dev/null; then
+    echo 'job monitor must receive a typed registration projection, not import store composition' >&2
+    status=1
+fi
+
 exit "$status"

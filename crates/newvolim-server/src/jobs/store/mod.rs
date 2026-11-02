@@ -13,7 +13,7 @@ use newvolim_protocol::{
     InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
     JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
     JobDefinition as TypedJobDefinition, JobDefinitionId, JobDefinitionSummary,
-    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionEvent, JobId,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobId,
     JobInputContract, JobLaunchDraft, JobLaunchDraftId, JobLifecycleEvent, JobLifecycleState,
     JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputContract, JobOutputRootSummary,
     JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent,

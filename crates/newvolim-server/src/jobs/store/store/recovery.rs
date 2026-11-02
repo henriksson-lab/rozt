@@ -453,6 +453,7 @@ impl JobRecovery {
                     monitor: Arc::new(Mutex::new(JobMonitor::new(
                         directory.join("progress/blockflow.jsonl"),
                         &monitor_definition,
+                        store.definition_is_registered(&monitor_definition),
                     ))),
                 },
             );

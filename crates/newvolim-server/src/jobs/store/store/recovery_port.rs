@@ -30,6 +30,7 @@ pub(super) trait RecoveryPort: Clone + Send + Sync + 'static {
 
     fn backend_for_handle(&self, handle: &BackendHandle) -> Result<Arc<dyn BatchBackend>, String>;
     fn backend_is_embedded(&self, manifest: &JobManifest) -> bool;
+    fn definition_is_registered(&self, id: &str) -> bool;
     fn schedule_job_restart(&self, id: String, input: ResolvedJobInput);
 
     fn output_reservation_root(&self) -> &Path;

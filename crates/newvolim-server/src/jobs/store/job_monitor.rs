@@ -1,6 +1,6 @@
 use super::legacy_result::decode_legacy_execution_event;
-use super::DEFINITION_REGISTRY;
-use super::{JobExecutionEvent, Value};
+use newvolim_protocol::JobExecutionEvent;
+use serde_json::Value;
 use std::{collections::VecDeque, path::PathBuf};
 
 pub(super) struct JobMonitor {
@@ -12,16 +12,13 @@ pub(super) struct JobMonitor {
 }
 
 impl JobMonitor {
-    pub(super) fn new(path: PathBuf, definition_id: &str) -> Self {
+    pub(super) fn new(path: PathBuf, definition_id: &str, definition_registered: bool) -> Self {
         Self {
             tail: blockflow_progress::Tail::new(path),
             fold: Default::default(),
             events: Default::default(),
             last_heartbeat_at_ms: None,
-            external_definition: DEFINITION_REGISTRY
-                .descriptor(definition_id)
-                .is_err()
-                .then(|| definition_id.to_owned()),
+            external_definition: (!definition_registered).then(|| definition_id.to_owned()),
         }
     }
 

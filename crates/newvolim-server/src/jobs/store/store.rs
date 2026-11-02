@@ -736,6 +736,10 @@ impl RecoveryPort for JobStore {
         )
     }
 
+    fn definition_is_registered(&self, id: &str) -> bool {
+        self.definition_registry.descriptor(id).is_ok()
+    }
+
     fn schedule_job_restart(&self, id: String, input: ResolvedJobInput) {
         let store = self.clone();
         tokio::spawn(async move { store.run_job(id, input).await });
@@ -1578,6 +1582,7 @@ impl JobStore {
                 monitor: Arc::new(Mutex::new(JobMonitor::new(
                     directory.join("progress/blockflow.jsonl"),
                     &monitor_definition,
+                    true,
                 ))),
             },
         );
