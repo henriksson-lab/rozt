@@ -1,14 +1,29 @@
 use super::model::{JobOutputRoot, OwnedArtifact, OwnedArtifactInventory, ResolvedSeparateOutput};
 use super::persistence::{read_json, write_json_atomic};
+use super::store_policy::OUTPUT_OWNER_FILE;
 use super::{
-    json, make_owner_writable, JobManifest, JobOutputConflictPolicy, JobOutputTarget, SamJobReview,
-    SamWholeImageJobPayload, Value, BEAD_LAYER_DEFINITION, OUTPUT_OWNER_FILE,
-    SAM_REVIEW_SCHEMA_VERSION,
+    json, JobManifest, JobOutputConflictPolicy, JobOutputTarget, SamJobReview,
+    SamWholeImageJobPayload, Value, BEAD_LAYER_DEFINITION, SAM_REVIEW_SCHEMA_VERSION,
 };
 use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
+
+fn make_owner_writable(path: &Path) -> Result<(), String> {
+    let mut permissions = fs::metadata(path)
+        .map_err(|error| format!("inspect copied metadata {}: {error}", path.display()))?
+        .permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+        .map_err(|error| format!("make copied metadata writable {}: {error}", path.display()))
+}
 
 pub(super) fn common_owned_artifacts(
     manifest: &JobManifest,

@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 
+use super::artifact_identity::model_artifact;
 use super::definition_model::{
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
@@ -14,8 +15,8 @@ use newvolim_protocol::{
 use serde_json::Value;
 
 use super::{
-    decode_job_payload, decode_labels, descriptor, model_artifact, push_owned,
-    validate_model_payload, ArtifactCallback, EnvironmentCallback, JobStore, ModelArtifactCallback,
+    decode_job_payload, decode_labels, descriptor, push_owned, validate_model_payload,
+    ArtifactCallback, EnvironmentCallback, JobStore, ModelArtifactCallback,
     PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 

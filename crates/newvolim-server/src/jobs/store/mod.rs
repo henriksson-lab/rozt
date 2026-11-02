@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    fs::{self, OpenOptions},
+    fs::OpenOptions,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -12,24 +12,20 @@ use newvolim_protocol::{
     BuiltinJobDefinition, ChannelRequirement, ConvertOmeZarrJobPayload, CountRange,
     CreateJobLaunchDraftRequest, DatasetAccess, DatasetCardinality, DatasetCompatibility,
     DatasetId, DatasetKind, DatasetRequirements, DatasetRoleContract, InputRole,
-    InspectDatasetJobPayload, JobArtifact, JobArtifactKind, JobBatchChild, JobBatchId,
-    JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
-    JobCompatibilityResult, JobDefinition as TypedJobDefinition, JobDefinitionId,
-    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
-    JobExecutionEvent, JobId, JobInputContract, JobLaunchDraft, JobLaunchDraftId,
-    JobLifecycleEvent, JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy,
-    JobOutputContract, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
-    JobProgressTile, JobProjectionEvent, JobResources, JobResultDocument, JobRunProgress,
-    JobStateMachine, JobSubmission, JobSummary, JobTileState, JobViewerLink, MovieRenderJobPayload,
-    OutputTopology, PatchJobLaunchDraftRequest, PinnedDatasetInput, PinnedDatasetLocator,
-    PublicationMode, RoleSpec, SamWholeImageJobPayload, SequencedJobExecutionEvent,
-    TrainSamDecoderJobPayload,
+    InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
+    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
+    JobDefinition as TypedJobDefinition, JobDefinitionId, JobDefinitionSummary,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionEvent, JobId,
+    JobInputContract, JobLaunchDraft, JobLaunchDraftId, JobLifecycleEvent, JobLifecycleState,
+    JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputContract, JobOutputRootSummary,
+    JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent,
+    JobResources, JobResultDocument, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
+    JobTileState, MovieRenderJobPayload, OutputTopology, PatchJobLaunchDraftRequest,
+    PinnedDatasetInput, PinnedDatasetLocator, PublicationMode, RoleSpec, SamWholeImageJobPayload,
+    SequencedJobExecutionEvent, TrainSamDecoderJobPayload,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use tokio::sync::{
-    broadcast, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore,
-};
+use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::batch_backend::{
@@ -39,12 +35,15 @@ use crate::batch_backend::{
 };
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
+mod artifact_identity;
 pub(crate) mod definition_model;
+mod legacy_result;
 mod lifecycle;
 pub(crate) mod model;
 mod output_reservation;
 mod persistence;
 mod publication;
+mod store_policy;
 mod upload_lease;
 use definition_model::{
     JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints, SubmissionPolicy,
@@ -56,13 +55,10 @@ use lifecycle::{
 };
 use model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 
-const MANIFEST_SCHEMA_VERSION: u32 = 2;
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
 #[cfg(test)]
 pub const CONVERT_OMEZARR_DEFINITION: &str = BuiltinJobDefinition::ConvertOmeZarr.id();
 pub const BEAD_LAYER_DEFINITION: &str = BuiltinJobDefinition::BeadLayerDistance.id();
-const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
-const LAUNCH_DRAFT_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
 
 impl JobDefinitionDescriptor {
     #[cfg(test)]
@@ -391,79 +387,8 @@ use definition_registry::DEFINITION_REGISTRY;
 mod coordinator;
 pub use coordinator::JobCoordinator;
 
-use definition_registry::definition_descriptor;
-
-fn viewer_links(summary: &JobSummary, result: Option<&JobResultDocument>) -> Vec<JobViewerLink> {
-    let emitted = result
-        .map(JobResultDocument::viewer_links)
-        .unwrap_or_default();
-    if !emitted.is_empty() {
-        return emitted.to_vec();
-    }
-    if summary.state != JobLifecycleState::Succeeded
-        || definition_descriptor(&summary.definition_id)
-            .is_ok_and(|descriptor| !descriptor.publishes_viewer_output)
-    {
-        return Vec::new();
-    }
-    let dataset_id = result
-        .and_then(JobResultDocument::output_dataset)
-        .map(DatasetId::as_str)
-        .unwrap_or(summary.input_dataset.as_str())
-        .to_owned();
-    vec![JobViewerLink {
-        label: "Open output in ROZT".into(),
-        dataset_id,
-        collection_id: None,
-        shared_view_url: None,
-    }]
-}
-
-fn legacy_string(value: &Value, field: &str) -> Option<String> {
-    value.get(field).and_then(Value::as_str).map(str::to_owned)
-}
-
-fn legacy_u64(value: &Value, field: &str) -> Option<u64> {
-    value.get(field).and_then(Value::as_u64)
-}
-
-fn legacy_dataset(value: &Value, field: &str) -> Option<DatasetId> {
-    legacy_string(value, field).map(DatasetId)
-}
-
-/// Explicit V1 persistence adapter. Built-in result files may contain historical provenance and
-/// runtime diagnostics, but only their typed scientific result crosses the API boundary.
-fn decode_legacy_result(definition_id: &str, value: Value) -> Result<JobResultDocument, String> {
-    if DEFINITION_REGISTRY.descriptor(definition_id).is_ok() {
-        return DEFINITION_REGISTRY.decode_result(definition_id, value);
-    }
-    Ok(JobResultDocument::ExternalPlugin {
-        definition_id: definition_id.to_owned(),
-        opaque: newvolim_protocol::OpaquePluginPayload {
-            schema: legacy_string(&value, "schema")
-                .unwrap_or_else(|| "legacy.external-result/v1".into()),
-            payload: value,
-        },
-    })
-}
-
-fn legacy_viewer_links(value: &Value) -> Result<Vec<JobViewerLink>, String> {
-    value
-        .get("viewerLinks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|item| serde_json::from_value(item.clone()).map_err(|error| error.to_string()))
-        .collect()
-}
-
 mod dataset_lease_manager;
-use dataset_lease_manager::DatasetLeaseManager;
-
-pub(crate) enum DatasetLeaseGuard {
-    Read { _guard: OwnedRwLockReadGuard<()> },
-    Write { _guard: OwnedRwLockWriteGuard<()> },
-}
+pub(crate) use dataset_lease_manager::DatasetLeaseGuard;
 
 mod store;
 pub use store::JobStore;
@@ -475,54 +400,6 @@ use conversion_job_progress::ConversionJobProgress;
 
 mod job_monitor;
 use job_monitor::JobMonitor;
-
-fn legacy_event_index(value: &Value) -> Option<[u64; 3]> {
-    let values = value.get("index")?.as_array()?;
-    (values.len() == 3)
-        .then(|| std::array::from_fn(|axis| values[axis].as_u64().unwrap_or_default()))
-}
-
-fn decode_legacy_execution_event(
-    value: Value,
-    external_definition: Option<&str>,
-) -> JobExecutionEvent {
-    if let Some(definition_id) = external_definition {
-        let schema = value
-            .get("schema")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("legacy.{definition_id}.event/v1"));
-        return JobExecutionEvent::ExternalPlugin {
-            opaque: newvolim_protocol::OpaquePluginPayload {
-                schema,
-                payload: value,
-            },
-        };
-    }
-    let event_type = value
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
-    let phase = value.get("phase").and_then(Value::as_u64);
-    let index = legacy_event_index(&value);
-    match (event_type.as_str(), phase, index) {
-        ("task_admitted", Some(phase), Some(index)) => {
-            JobExecutionEvent::TaskAdmitted { phase, index }
-        }
-        ("task_completed", Some(phase), Some(index)) => {
-            JobExecutionEvent::TaskCompleted { phase, index }
-        }
-        ("block_written", Some(phase), Some(index)) => {
-            JobExecutionEvent::BlockWritten { phase, index }
-        }
-        _ => JobExecutionEvent::BuiltinEvent {
-            event_type,
-            phase,
-            index,
-        },
-    }
-}
 
 mod artifact_ownership;
 use artifact_ownership::add_job_scratch_artifacts;
@@ -543,31 +420,6 @@ use artifact_ownership::remove_owned_tree;
 use artifact_ownership::stable_output_dataset_name;
 use artifact_ownership::validate_output_paths;
 use artifact_ownership::verify_attempt_owner;
-
-const OUTPUT_OWNER_FILE: &str = ".rozt-job-owner.json";
-
-fn make_owner_writable(path: &Path) -> Result<(), String> {
-    let mut permissions = fs::metadata(path)
-        .map_err(|error| format!("inspect copied metadata {}: {error}", path.display()))?
-        .permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(permissions.mode() | 0o200);
-    }
-    #[cfg(not(unix))]
-    permissions.set_readonly(false);
-    fs::set_permissions(path, permissions)
-        .map_err(|error| format!("make copied metadata writable {}: {error}", path.display()))
-}
-
-fn memory_permits(bytes: u64) -> Result<u32, String> {
-    bytes
-        .max(1)
-        .div_ceil(MEMORY_ADMISSION_UNIT)
-        .try_into()
-        .map_err(|_| "local memory admission exceeds the semaphore capacity".into())
-}
 
 fn canonical_payload<D: TypedJobDefinition>(value: Value) -> Result<Value, String> {
     let payload = decode_job_payload::<D>(D::KIND.id(), value)?;
@@ -656,69 +508,6 @@ fn validate_model_payload(
         ));
     }
     Ok(())
-}
-
-fn payload_schema<T: schemars::JsonSchema>() -> Value {
-    serde_json::to_value(schemars::schema_for!(T)).unwrap_or_else(|error| {
-        json!({
-            "type":"object",
-            "schemaGenerationError":error.to_string()
-        })
-    })
-}
-
-fn model_artifact(path: &Path) -> Result<JobArtifact, String> {
-    fn entries(root: &Path, at: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
-        for entry in fs::read_dir(at).map_err(|error| format!("read {}: {error}", at.display()))? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let path = entry.path();
-            if entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_dir()
-            {
-                entries(root, &path, output)?;
-            } else if path.is_file() {
-                output.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
-            }
-        }
-        Ok(())
-    }
-    let mut digest = Sha256::new();
-    if path.is_file() {
-        digest.update(fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?);
-    } else if path.is_dir() {
-        let mut files = Vec::new();
-        entries(path, path, &mut files)?;
-        files.sort();
-        for relative in files {
-            digest.update(relative.to_string_lossy().as_bytes());
-            digest.update([0]);
-            digest
-                .update(fs::read(path.join(&relative)).map_err(|error| {
-                    format!("read {}: {error}", path.join(&relative).display())
-                })?);
-        }
-    } else {
-        return Err(format!("model artifact is missing: {}", path.display()));
-    }
-    Ok(JobArtifact {
-        kind: JobArtifactKind::Model,
-        identity: path.display().to_string(),
-        sha256: format!("{:x}", digest.finalize()),
-    })
-}
-
-fn compiled_in_server_artifact() -> JobArtifact {
-    let build_id = option_env!("ROZT_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"));
-    let identity = format!("newvolim-server@{build_id}");
-    let mut digest = Sha256::new();
-    digest.update(identity.as_bytes());
-    JobArtifact {
-        kind: JobArtifactKind::CompiledIn,
-        identity,
-        sha256: format!("{:x}", digest.finalize()),
-    }
 }
 
 #[cfg(test)]

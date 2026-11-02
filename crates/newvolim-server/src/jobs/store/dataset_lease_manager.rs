@@ -1,9 +1,14 @@
-use super::{DatasetAccess, DatasetId, DatasetLeaseGuard, PinnedDatasetInput};
+use super::{DatasetAccess, DatasetId, PinnedDatasetInput};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+pub(crate) enum DatasetLeaseGuard {
+    Read { _guard: OwnedRwLockReadGuard<()> },
+    Write { _guard: OwnedRwLockWriteGuard<()> },
+}
 
 #[derive(Clone, Default)]
 pub(super) struct DatasetLeaseManager {

@@ -1,5 +1,6 @@
 use super::definition_registry::DEFINITION_REGISTRY;
-use super::{decode_legacy_execution_event, JobExecutionEvent, Value};
+use super::legacy_result::decode_legacy_execution_event;
+use super::{JobExecutionEvent, Value};
 use std::{collections::VecDeque, path::PathBuf};
 
 pub(super) struct JobMonitor {

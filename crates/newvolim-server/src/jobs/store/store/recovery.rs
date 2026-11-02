@@ -6,7 +6,6 @@ use super::{
     recover_projection_transition, recovery_manifest_from_summary, Arc, AtomicBool, BackendHandle,
     BackendState, DatasetId, HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor,
     JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, TerminalProjection, Value,
-    MANIFEST_SCHEMA_VERSION,
 };
 use crate::batch_backend::JobExecutionBackend;
 use crate::jobs::store::model::{
@@ -21,6 +20,7 @@ use crate::jobs::store::persistence::{
     append_text, now_ms, read_json, remove_file_durable, sync_directory, validate_store_id,
     write_json_atomic,
 };
+use crate::jobs::store::store_policy::MANIFEST_SCHEMA_VERSION;
 use crate::jobs::store::upload_lease::release_upload_lease;
 
 pub(super) struct JobRecovery;

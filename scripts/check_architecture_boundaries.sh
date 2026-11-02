@@ -569,6 +569,12 @@ if rg -n '^fn (save_pane_preset|save_gate|load_gate)\b' crates/newvolim-ui/src/a
     status=1
 fi
 
+if rg -n '^(const (MIN_VOLUME_ZOOM|INTERACTION_SETTLE_MS|INTERACTION_TARGET_MS|INTERACTION_SCALE_RANGE|INTERACTION_SCALE_BUCKETS)|fn (rotate_xyz|saved_analysis_split_ratio|saved_grid_split_ratio|default_sam_label_schema|scaled_preview_size|nearest_interaction_scale_bucket|interaction_settle_delay_ms|fit_size_to_aspect))\b' \
+    crates/newvolim-ui/src/app.rs >/dev/null; then
+    echo 'camera, presentation, segmentation, and render policy must not return to app.rs' >&2
+    status=1
+fi
+
 # Catalog summaries and process-wide session publication each have one lower-level owner. Keeping
 # these below AppState/routes prevents the former app-state/metadata and service/session cycles.
 while IFS=: read -r source line content; do
@@ -679,6 +685,18 @@ fi
 if rg -n 'crate::jobs::store::(DEFINITION_REGISTRY|SubmissionPolicy)' \
     crates/newvolim-server/src/jobs -g '*.rs' >/dev/null; then
     echo 'job consumers must import definition authority from its canonical child module' >&2
+    status=1
+fi
+
+if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn[[:space:]]+(viewer_links|legacy_string|legacy_u64|legacy_dataset|decode_legacy_result|legacy_viewer_links|decode_legacy_execution_event|payload_schema|model_artifact|compiled_in_server_artifact|memory_permits)\b' \
+    crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
+    echo 'legacy, artifact identity, and store policy helpers must remain in canonical owners' >&2
+    status=1
+fi
+
+if rg -n '^(const[[:space:]]+(MANIFEST_SCHEMA_VERSION|LAUNCH_DRAFT_LIFETIME_MS|OUTPUT_OWNER_FILE)|pub\(crate\)[[:space:]]+enum[[:space:]]+DatasetLeaseGuard)\b' \
+    crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
+    echo 'durable store constants and dataset lease guards must not return to store/mod.rs' >&2
     status=1
 fi
 

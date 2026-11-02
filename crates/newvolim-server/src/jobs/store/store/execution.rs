@@ -3,7 +3,6 @@ use super::{
     remove_owned_tree, validate_output_paths, verify_attempt_owner, Arc, AtomicU64, BackendLaunch,
     InspectDatasetJobPayload, JobEvent, JobExecutionBackend, JobOutputConflictPolicy, JobStore,
     MovieRenderJobPayload, Ordering, OsString, Path, PathBuf, PinnedDatasetLocator,
-    OUTPUT_OWNER_FILE,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
@@ -12,6 +11,7 @@ use crate::jobs::store::{
     definition_registry::{definition_descriptor, DEFINITION_REGISTRY},
     model::ResolvedJobInput,
     persistence::{append_text, now_ms, write_json_atomic},
+    store_policy::OUTPUT_OWNER_FILE,
     ComputeBackendId,
 };
 use newvolim_protocol::{DatasetAccess, PinnedDatasetInput};

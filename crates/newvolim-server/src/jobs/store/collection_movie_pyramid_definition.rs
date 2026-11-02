@@ -5,6 +5,7 @@ use super::definition_model::{
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
     SubmissionPolicy,
 };
+use super::legacy_result::{legacy_string, legacy_u64, legacy_viewer_links};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use newvolim_protocol::{
     BuildCollectionJob, BuildCollectionJobPayload, BuildPyramidJob, BuiltinJobDefinition,
@@ -15,10 +16,9 @@ use newvolim_protocol::{
 use serde_json::{json, Value};
 
 use super::{
-    contract_result, dataset_input_contract, decode_job_payload, descriptor, legacy_string,
-    legacy_u64, legacy_viewer_links, push_owned, ArtifactCallback, ContractCallback,
-    EmbeddedExecution, EmbeddedExecutionFuture, EnvironmentCallback, JobStore,
-    ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
+    contract_result, dataset_input_contract, decode_job_payload, descriptor, push_owned,
+    ArtifactCallback, ContractCallback, EmbeddedExecution, EmbeddedExecutionFuture,
+    EnvironmentCallback, JobStore, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 #[cfg(feature = "job-collection")]

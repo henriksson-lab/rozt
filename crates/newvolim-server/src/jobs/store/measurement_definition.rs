@@ -3,6 +3,7 @@ use super::definition_model::{
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
     SeparateOutputStaging,
 };
+use super::legacy_result::{legacy_dataset, legacy_string, legacy_u64};
 use super::model::{OwnedArtifact, OwnedArtifactInventory};
 use newvolim_protocol::{
     BuiltinJobDefinition, JobDefinition as TypedJobDefinition, JobManifest, JobResultDocument,
@@ -11,9 +12,8 @@ use newvolim_protocol::{
 use serde_json::Value;
 
 use super::{
-    decode_job_payload, descriptor, legacy_dataset, legacy_string, legacy_u64, push_owned,
-    ArtifactCallback, PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition,
-    ValidationCallback,
+    decode_job_payload, descriptor, push_owned, ArtifactCallback, PayloadBindingsCallback,
+    ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 fn measure_payload_bindings(payload: &Value) -> Result<PayloadBindingHints, String> {

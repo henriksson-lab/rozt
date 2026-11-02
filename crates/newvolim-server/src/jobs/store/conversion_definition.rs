@@ -5,6 +5,7 @@ use super::definition_model::{
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
     SubmissionPolicy,
 };
+use super::legacy_result::legacy_string;
 use super::model::ResolvedJobInput;
 use newvolim_protocol::{
     BuiltinJobDefinition, ConvertOmeZarrJob, CountRange, JobBatchMode,
@@ -14,9 +15,9 @@ use newvolim_protocol::{
 use serde_json::Value;
 
 use super::{
-    contract_result, decode_job_payload, descriptor, legacy_string, ContractCallback,
-    EmbeddedExecution, EmbeddedExecutionFuture, JobStore, ResultDecoderCallback,
-    ServerJobDefinition, ValidationCallback,
+    contract_result, decode_job_payload, descriptor, ContractCallback, EmbeddedExecution,
+    EmbeddedExecutionFuture, JobStore, ResultDecoderCallback, ServerJobDefinition,
+    ValidationCallback,
 };
 
 fn execute_conversion<'a>(

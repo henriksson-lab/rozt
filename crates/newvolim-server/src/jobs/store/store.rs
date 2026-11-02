@@ -1,3 +1,5 @@
+use super::artifact_identity::{compiled_in_server_artifact, payload_schema};
+use super::dataset_lease_manager::{DatasetLeaseGuard, DatasetLeaseManager};
 use super::definition_model::{
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobResourcePolicy,
@@ -9,33 +11,32 @@ use super::model::{
 };
 use super::output_reservation::OutputReservationGuard;
 use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
+use super::store_policy::{memory_permits, MANIFEST_SCHEMA_VERSION};
 use super::upload_lease::{acquire_upload_lease, release_upload_lease};
 pub(super) mod repository_model;
 use super::{
     add_job_scratch_artifacts, append_lifecycle_transition, broadcast, capability_child_path,
     cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
     cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
-    commit_projection_transition, compiled_in_server_artifact, decode_legacy_result,
-    executable_artifact, json, lost_summary_from_manifest, mark_summary_lost, marker_owned_by_job,
-    memory_permits, payload_schema, prepare_bead_overlay, publish_sam_review,
+    commit_projection_transition, executable_artifact, json, lost_summary_from_manifest,
+    mark_summary_lost, marker_owned_by_job, prepare_bead_overlay, publish_sam_review,
     publish_separate_output, quarantine_corrupt_record, read_backend_handle, rebase_sam_review,
     recover_projection_transition, recovery_manifest_from_summary, remove_owned_tree,
-    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, viewer_links, Arc,
-    BackendHandle, BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition,
-    ComputeBackendId, ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId,
-    DatasetLeaseManager, HashMap, HashSet, InspectDatasetJobPayload, JobArtifact, JobBatchChild,
-    JobBatchId, JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary,
-    JobCleanupStatus, JobCompatibilityResult, JobCoordinator, JobDefinitionId,
-    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
-    JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
-    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
-    JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent, JobResources,
-    JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend,
-    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, OsString, OwnedSemaphorePermit,
-    PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput, PinnedDatasetLocator,
-    SamJobReview, SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
-    SlurmBackendConfig, TypedJobDefinition, Uuid, Value, LAUNCH_DRAFT_LIFETIME_MS,
-    MANIFEST_SCHEMA_VERSION, OUTPUT_OWNER_FILE, SAM_REVIEW_SCHEMA_VERSION,
+    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, Arc, BackendHandle,
+    BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition, ComputeBackendId,
+    ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet,
+    InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
+    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
+    JobCoordinator, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail,
+    JobEvent, JobEventPage, JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId,
+    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
+    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
+    JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
+    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
+    OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput,
+    PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload, Semaphore,
+    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, TypedJobDefinition, Uuid, Value,
+    SAM_REVIEW_SCHEMA_VERSION,
 };
 #[cfg(feature = "job-convert")]
 use super::{ConversionJobProgress, ConvertOmeZarrJobPayload};
@@ -215,7 +216,7 @@ impl JobStore {
     pub(crate) async fn acquire_dataset_reads(
         &self,
         datasets: impl IntoIterator<Item = DatasetId>,
-    ) -> Result<Vec<super::DatasetLeaseGuard>, String> {
+    ) -> Result<Vec<DatasetLeaseGuard>, String> {
         self.dataset_leases.acquire_reads(datasets).await
     }
     pub const MAX_BATCH_JOBS: usize = 64;

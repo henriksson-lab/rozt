@@ -8,18 +8,20 @@ use newvolim_protocol::{
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::artifact_identity::model_artifact;
 use super::definition_model::{
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
     SeparateOutputStaging, SubmissionPolicy,
 };
+use super::legacy_result::{legacy_string, legacy_u64};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use super::persistence::read_json;
 use super::{
-    decode_job_payload, decode_labels, descriptor, legacy_string, legacy_u64, model_artifact,
-    push_owned, validate_training_payload, ArtifactCallback, EnvironmentCallback, JobStore,
-    LaunchValidationCallback, ModelArtifactCallback, PayloadBindingsCallback,
-    ResultDecoderCallback, ServerJobDefinition, ValidationCallback, TRAIN_SAM_DECODER_DEFINITION,
+    decode_job_payload, decode_labels, descriptor, push_owned, validate_training_payload,
+    ArtifactCallback, EnvironmentCallback, JobStore, LaunchValidationCallback,
+    ModelArtifactCallback, PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition,
+    ValidationCallback, TRAIN_SAM_DECODER_DEFINITION,
 };
 
 #[cfg(feature = "job-sam")]

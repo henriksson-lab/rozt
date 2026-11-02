@@ -1,4 +1,5 @@
 // rust-refactor: test-only
+use super::artifact_identity::compiled_in_server_artifact;
 use super::model::{
     DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, JobOutputRoot,
     ResolvedJobInput, ResolvedSeparateOutput,
@@ -7,6 +8,7 @@ use super::output_reservation::{
     create_durable_reservation, durable_reservation_path, DurableOutputReservation,
 };
 use super::store::repository_model::{BatchAdmissionState, PersistedJobBatch};
+use super::store_policy::OUTPUT_OWNER_FILE;
 use super::upload_lease::acquire_upload_lease;
 use super::*;
 
