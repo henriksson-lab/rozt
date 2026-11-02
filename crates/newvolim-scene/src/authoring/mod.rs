@@ -42,10 +42,6 @@ pub use geometry::Geometry;
 pub use geometry::Point;
 pub use geometry::Ring;
 
-fn is_xy_plane(plane: &OrthogonalPlane) -> bool {
-    *plane == OrthogonalPlane::Xy
-}
-
 /// Stable class colour from the source viewer. Class order never changes its colour.
 pub fn class_color(class: &str) -> [u8; 3] {
     let mut hash: u32 = 2_166_136_261;

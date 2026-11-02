@@ -1,7 +1,11 @@
-use super::{geometry::Geometry, is_xy_plane, plane::Plane};
+use super::{geometry::Geometry, plane::Plane};
 use newvolim_protocol::{AnnotationSemantic, OrthogonalPlane};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+fn is_xy_plane(plane: &OrthogonalPlane) -> bool {
+    *plane == OrthogonalPlane::Xy
+}
 
 /// Exhaustive semantic content presented to projection and rendering adapters.
 ///
