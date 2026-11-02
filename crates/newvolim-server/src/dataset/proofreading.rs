@@ -1,7 +1,8 @@
 use crate::{
-    endpoints, features, scoped_blocking, AppState, AxumPath, CanonicalApiError, Extension,
-    Identity, Json, State, StatusCode,
+    endpoints, scoped_blocking, AppState, AxumPath, CanonicalApiError, Extension, Identity, Json,
+    State, StatusCode,
 };
+use newvolim_protocol as features;
 
 pub(crate) async fn dataset_object_row(
     State(state): State<AppState>,

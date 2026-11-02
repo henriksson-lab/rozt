@@ -108,9 +108,9 @@ impl FeatureStore {
         table: &ObjectTable,
         set: &crate::tracking::TrackingSet,
         row: usize,
-    ) -> crate::tracking::DetectionPoint {
+    ) -> newvolim_protocol::DetectionPoint {
         let [z, y, x] = table.positions[row];
-        crate::tracking::DetectionPoint {
+        newvolim_protocol::DetectionPoint {
             row,
             id: table.ids.as_ref().and_then(|ids| ids.get(row)).copied(),
             t: set.time_of_row[row],
@@ -126,11 +126,11 @@ impl FeatureStore {
         root: &Path,
         name: &str,
         track: u64,
-    ) -> Result<crate::tracking::TrackDetail, String> {
+    ) -> Result<newvolim_protocol::TrackDetail, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
         let node = set.tracks.get(&track).ok_or("unknown track")?;
-        Ok(crate::tracking::TrackDetail {
+        Ok(newvolim_protocol::TrackDetail {
             track_id: track,
             t_start: node.t_start,
             t_end: node.t_end,
@@ -154,7 +154,7 @@ impl FeatureStore {
         track: u64,
         up: Option<u32>,
         down: Option<u32>,
-    ) -> Result<crate::tracking::LineageResponse, String> {
+    ) -> Result<newvolim_protocol::LineageResponse, String> {
         let (_, _, set) = self.tracked(root, name)?;
         if !set.tracks.contains_key(&track) {
             return Err("unknown track".into());
@@ -471,7 +471,7 @@ impl FeatureStore {
         bubbles_only: bool,
         bubble_frames: u32,
         limit: usize,
-    ) -> Result<Vec<crate::tracking::LineageComponent>, String> {
+    ) -> Result<Vec<newvolim_protocol::LineageComponent>, String> {
         let (_, _, set) = self.tracked(root, name)?;
         let annotations = self.read_lineage_annotations(root, name)?;
         let mut overview = set.overview(min_branch_events, bubbles_only, bubble_frames, limit);
@@ -507,13 +507,13 @@ impl FeatureStore {
         root: &Path,
         name: &str,
         id: u64,
-    ) -> Result<crate::tracking::Resolved, String> {
+    ) -> Result<newvolim_protocol::ResolvedTrackingObject, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let row = *data.objects[index]
             .rows_by_id
             .get(&id)
             .ok_or("detection id is not in the table")?;
-        Ok(crate::tracking::Resolved {
+        Ok(newvolim_protocol::ResolvedTrackingObject {
             id,
             row,
             track_id: set.track_of(row).ok_or("row has no track")?,
@@ -539,7 +539,7 @@ impl FeatureStore {
         max_tracks: usize,
         only: Option<&[u64]>,
         any_time: bool,
-    ) -> Result<crate::tracking::TrailsResponse, String> {
+    ) -> Result<newvolim_protocol::TrailsResponse, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
         let lo = t.saturating_sub(back);
@@ -604,12 +604,12 @@ impl FeatureStore {
                 if index > 0 {
                     let previous = rows[index - 1];
                     if set.time_of_row[row] > set.time_of_row[previous] + 1 {
-                        segments.push(crate::tracking::TrailSegment {
+                        segments.push(newvolim_protocol::TrailSegment {
                             track: *track,
                             kind: None,
                             points: std::mem::take(&mut piece),
                         });
-                        segments.push(crate::tracking::TrailSegment {
+                        segments.push(newvolim_protocol::TrailSegment {
                             track: *track,
                             kind: Some(3),
                             points: vec![place(previous), place(row)],
@@ -619,7 +619,7 @@ impl FeatureStore {
                 piece.push(place(row));
             }
             if !piece.is_empty() {
-                segments.push(crate::tracking::TrailSegment {
+                segments.push(newvolim_protocol::TrailSegment {
                     track: *track,
                     kind: None,
                     points: piece,
@@ -630,7 +630,7 @@ impl FeatureStore {
             for edge in &node.parents {
                 let parent_last = *set.tracks[&edge.track].rows.last().expect("non-empty");
                 if in_window(first) && in_window(parent_last) {
-                    segments.push(crate::tracking::TrailSegment {
+                    segments.push(newvolim_protocol::TrailSegment {
                         track: *track,
                         kind: Some(edge.kind),
                         points: vec![place(parent_last), place(first)],
@@ -653,13 +653,13 @@ impl FeatureStore {
         let events = events
             .into_iter()
             .filter(|&(_, row, _)| in_window(row))
-            .map(|(kind, row, track)| crate::tracking::TrailEvent {
+            .map(|(kind, row, track)| newvolim_protocol::TrailEvent {
                 track,
                 kind,
                 at: place(row),
             })
             .collect();
-        Ok(crate::tracking::TrailsResponse {
+        Ok(newvolim_protocol::TrailsResponse {
             t,
             total_tracks: total,
             drift_applied: drift.is_some(),
@@ -675,7 +675,7 @@ impl FeatureStore {
         name: &str,
         tracks: &[u64],
         column: &str,
-    ) -> Result<Vec<crate::tracking::TrackSeries>, String> {
+    ) -> Result<Vec<newvolim_protocol::TrackSeries>, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
         let values = Self::numeric_column(table, column)?;
@@ -690,12 +690,12 @@ impl FeatureStore {
                     .tracks
                     .get(track)
                     .ok_or_else(|| format!("unknown track {track}"))?;
-                Ok(crate::tracking::TrackSeries {
+                Ok(newvolim_protocol::TrackSeries {
                     track_id: *track,
                     points: node
                         .rows
                         .iter()
-                        .map(|&row| crate::tracking::SeriesPoint {
+                        .map(|&row| newvolim_protocol::SeriesPoint {
                             t: set.time_of_row[row],
                             elapsed: elapsed.map(|e| e[row]).filter(|v| v.is_finite()),
                             value: values[row].is_finite().then_some(values[row]),
@@ -720,7 +720,7 @@ impl FeatureStore {
         bounds: [f64; 6],
         gate: Option<&GateDefinition>,
         max_lines: usize,
-    ) -> Result<crate::tracking::BandResponse, String> {
+    ) -> Result<newvolim_protocol::BandResponse, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
         let values = Self::numeric_column(table, column)?;
@@ -745,7 +745,7 @@ impl FeatureStore {
             .map(|(t, mut v)| {
                 v.sort_by(f64::total_cmp);
                 let q = |p: f64| v[((p * (v.len() - 1) as f64).round() as usize).min(v.len() - 1)];
-                crate::tracking::BandBin {
+                newvolim_protocol::BandBin {
                     t,
                     count: v.len(),
                     p10: q(0.1),
@@ -758,7 +758,7 @@ impl FeatureStore {
         sample.sort_by_key(|id| (splitmix64(*id), *id));
         sample.truncate(max_lines);
         sample.sort_unstable();
-        Ok(crate::tracking::BandResponse {
+        Ok(newvolim_protocol::BandResponse {
             tracks: tracks.len(),
             bins,
             lines: self.tracking_series(root, name, &sample, column)?,

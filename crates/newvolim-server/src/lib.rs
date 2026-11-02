@@ -42,16 +42,15 @@ mod view_store;
 use crate::catalog::index::CatalogIndex;
 use crate::jobs::store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
 use annotation_snapshot_store::AnnotationSnapshotStore;
-use annotation_store::{
-    AnnotationLayer, AnnotationSaveReport, AnnotationStore, RoiSaveReport, RoiTableSummary,
-};
+use annotation_store::{AnnotationLayer, AnnotationStore};
 use auth_store::{AuthStore, Identity};
 use batch_backend::SlurmBackendConfig;
 use collection_store::CollectionCatalog;
 use dataset_version_store::DatasetVersionStore;
-use features::FeatureStore;
+use features::store::FeatureStore;
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
+use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
 use upload_store::{UploadStore, UPLOAD_CHUNK_SIZE};

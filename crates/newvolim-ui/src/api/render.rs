@@ -1,6 +1,6 @@
 use super::core::{dataset_route_path, route_path, websocket_target};
-use super::{LayerChannelSummary, OrthogonalPlane};
 use newvolim_api_contracts::endpoints;
+use newvolim_protocol::{LayerChannelSummary, OrthogonalPlane};
 
 pub fn api_origin(
     location_protocol: &str,

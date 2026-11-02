@@ -1,6 +1,6 @@
 //! Typed tracking endpoint construction.
 
-use super::{route_path, route_target, RouteTarget};
+use super::core::{route_path, route_target, RouteTarget};
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{
     GateDefinition, TrackingBandQuery, TrackingLineageQuery, TrackingOverviewQuery,

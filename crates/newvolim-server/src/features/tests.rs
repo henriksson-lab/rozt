@@ -608,7 +608,7 @@ fn trails_dash_gaps_inside_a_track_and_mark_merges() {
                 false,
             )
             .unwrap();
-        assert!(merge.events.contains(&crate::tracking::TrailEvent {
+        assert!(merge.events.contains(&newvolim_protocol::TrailEvent {
             track: 20,
             kind: 2,
             at: [3.0, 0.0, 10.0, 14.0]
@@ -693,7 +693,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     // The division shows once, at track 1's last detection (t 1, x 12), in amber.
     assert_eq!(
         trails.events,
-        [crate::tracking::TrailEvent {
+        [newvolim_protocol::TrailEvent {
             track: 1,
             kind: 1,
             at: [1.0, 0.0, 10.0, 12.0]
@@ -752,7 +752,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
         all: vec![GateClause::Track {
             track: TrackGate {
                 column: "signal".into(),
-                stat: crate::tracking::TrackStat::Delta,
+                stat: newvolim_protocol::TrackStat::Delta,
                 min: 1.0,
                 max: 100.0,
             },

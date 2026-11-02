@@ -1,12 +1,12 @@
 use super::core::{
     dataset_label_route_path, dataset_layer_route_path, dataset_objects_route_path,
-    dataset_route_path, route_path, route_target, RouteTarget,
-};
-use super::{
-    encode_path, Annotation, GateDefinition, ObjectOverlayRequest, ObjectsQuery, OrthogonalPlane,
-    SelectedLabel3dRequest,
+    dataset_route_path, encode_path, route_path, route_target, RouteTarget,
 };
 use newvolim_api_contracts::endpoints;
+use newvolim_protocol::{
+    GateDefinition, ObjectOverlayRequest, ObjectsQuery, OrthogonalPlane, SelectedLabel3dRequest,
+};
+use newvolim_scene::qupath::Annotation;
 
 pub fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
     dataset_label_route_path::<endpoints::LabelsPaint>(origin, dataset, label)

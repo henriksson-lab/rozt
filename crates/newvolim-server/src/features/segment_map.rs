@@ -30,7 +30,7 @@ use newvolim_protocol::{
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
     OrthogonalPlane,
 };
-pub use newvolim_protocol::{
+use newvolim_protocol::{
     SegmentDetachRequest, SegmentInfo, SegmentMapEdit, SegmentMapEditResponse, SegmentMapStatus,
     SegmentMergeRequest, SegmentSeedRef as SeedRef, SegmentSplitRequest, SegmentSplitResponse,
     SegmentUndoRequest,

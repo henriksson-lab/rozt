@@ -394,6 +394,23 @@ if rg -n '^pub const (PAGE_TABLE_CAPACITY|PAGE_TABLE_PROBES|MAX_ITERATIONS)\b' \
     status=1
 fi
 
+# API route families depend inward on the canonical core helpers and protocol/domain crates.
+# Importing contracts or helpers back through `api.rs` recreates a root/child SCC and makes the
+# compatibility export surface an accidental internal prelude.
+while IFS=: read -r source line content; do
+    printf '%s:%s: UI API child imports through the parent compatibility facade: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'use super::\{|use super::[A-Z]|use crate::api::\{|use crate::api::[A-Z]' \
+    crates/newvolim-ui/src/api -g '*.rs' || true)
+
+while IFS=: read -r source line content; do
+    printf '%s:%s: API path encoding must remain owned by api/core.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn encode_path\b' \
+    crates/newvolim-ui/src/api.rs crates/newvolim-ui/src/api -g '*.rs' -g '!core.rs' || true)
+
 # JobStore is a composition root. All inherent methods live in its canonical owner file; durable
 # repository and state-machine behavior belongs to collaborators.
 while IFS=: read -r source line content; do
@@ -402,5 +419,20 @@ while IFS=: read -r source line content; do
     status=1
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
     crates/newvolim-server/src/jobs/store -g '*.rs' -g '!store.rs' || true)
+
+# Server domain/service modules consume protocol contracts from their canonical crate; they must
+# not become secondary protocol facades.
+while IFS=: read -r source line content; do
+    printf '%s:%s: server module proxy-reexports newvolim_protocol: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]]+newvolim_protocol' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
+if rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+use[[:space:]]+(store::FeatureStore|object_io::trail_event_color)' \
+    crates/newvolim-server/src/features/mod.rs >/dev/null; then
+    echo 'feature consumers must import canonical child service owners directly' >&2
+    status=1
+fi
 
 exit "$status"

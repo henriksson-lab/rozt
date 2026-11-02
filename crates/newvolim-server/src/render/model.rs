@@ -14,8 +14,8 @@ use palace_frame::{CameraControls, FrameSize};
 use tokio::sync::oneshot;
 
 use crate::{
-    annotation_store::AnnotationStore, features::FeatureStore, render::completion::RenderResult,
-    session_store::SessionStore,
+    annotation_store::AnnotationStore, features::store::FeatureStore,
+    render::completion::RenderResult, session_store::SessionStore,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

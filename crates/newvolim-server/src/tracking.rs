@@ -13,10 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-pub use newvolim_protocol::{
-    BandBin, BandResponse, DetectionPoint, LineageComponent, LineageResponse, LineageTrack,
-    ResolvedTrackingObject as Resolved, SeriesPoint, TrackDetail, TrackEdge, TrackSeries,
-    TrackStat, TrackingSummary, TrailEvent, TrailSegment, TrailsResponse,
+use newvolim_protocol::{
+    LineageComponent, LineageResponse, LineageTrack, TrackEdge, TrackStat, TrackingSummary,
 };
 use ngff_label_map::TrackingIdentityState;
 use serde::Deserialize;

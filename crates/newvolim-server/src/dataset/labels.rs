@@ -1,8 +1,9 @@
 use crate::{
-    endpoints, features, header, scoped_blocking, AppState, AxumPath, BinaryRouteResponse,
-    CanonicalApiError, HeaderName, HeaderValue, Instant, Json, LabelTileQuery, LabelValueQuery,
-    ObjectsQuery, OrthogonalPlane, Query, State, StatusCode,
+    endpoints, header, scoped_blocking, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError,
+    HeaderName, HeaderValue, Instant, Json, LabelTileQuery, LabelValueQuery, ObjectsQuery,
+    OrthogonalPlane, Query, State, StatusCode,
 };
+use newvolim_protocol as features;
 
 pub(crate) const XY_TILE_EDGE: u32 = 512;
 

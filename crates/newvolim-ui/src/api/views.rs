@@ -1,5 +1,4 @@
-use super::core::dataset_route_path;
-use super::{encode_path, route_path};
+use super::core::{dataset_route_path, encode_path, route_path};
 use newvolim_api_contracts::endpoints;
 
 pub fn movies_url(origin: &str, dataset: &str) -> String {

@@ -1,7 +1,9 @@
 use crate::{
-    endpoints, features, scoped_blocking, tracking, AppState, AxumPath, CanonicalApiError,
-    FeatureStore, Json, Path, Query, State, StatusCode,
+    endpoints, scoped_blocking, AppState, AxumPath, CanonicalApiError, FeatureStore, Json, Path,
+    Query, State, StatusCode,
 };
+use newvolim_protocol as tracking;
+use newvolim_protocol as features;
 
 /// Run a feature-store call for a dataset's feature root on the blocking pool, answering its
 /// error as `400 Bad Request` (or `404` when `not_found`).
@@ -147,7 +149,7 @@ pub(crate) async fn dataset_tracking_resolve(
         objects,
         id,
     }): AxumPath<endpoints::DatasetTrackingObjectPath>,
-) -> Result<Json<tracking::Resolved>, CanonicalApiError> {
+) -> Result<Json<tracking::ResolvedTrackingObject>, CanonicalApiError> {
     tracking_call(state, dataset, true, move |features, root| {
         features.tracking_resolve(root, &objects, id)
     })

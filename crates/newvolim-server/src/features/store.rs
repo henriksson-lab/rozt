@@ -1909,7 +1909,7 @@ impl FeatureStore {
                         .tracking
                         .as_ref()
                         .ok_or("a track gate needs a detections table with tracking")?;
-                    let values = if track.stat == crate::tracking::TrackStat::Length {
+                    let values = if track.stat == newvolim_protocol::TrackStat::Length {
                         vec![0.0; table.positions.len()]
                     } else {
                         Self::numeric_column(table, &track.column)?.to_vec()

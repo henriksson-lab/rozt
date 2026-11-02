@@ -10,9 +10,7 @@ pub use crate::plane_mapping::{
     normalize_profile_channels, normalized_focus_xyz, plane_tile_level, roll_orientation,
     scale_bar_spec, slider_from_depth_scale, xy_tile_level,
 };
-use newvolim_api_contracts::endpoints;
 pub use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
-use newvolim_protocol::ObjectsQuery;
 pub use newvolim_protocol::{
     decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
     AnnotationClassSchema, AnnotationDataSplit, AnnotationLayerCreateRequest, AnnotationLayerKind,
@@ -91,7 +89,6 @@ pub use newvolim_protocol::{
     ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount, RoiSaveReport,
     RoiTableSummary, SegmentationSummary, TrashEntry,
 };
-use newvolim_scene::qupath::Annotation;
 mod annotations;
 mod auth_catalog;
 mod collections;
@@ -129,10 +126,6 @@ pub use collections::{
     collection_object_crop_url, collection_object_lookup_url, collection_refresh_metadata_url,
     collection_url, collections_url, dataset_thumbnail_url, plate_url, plates_url,
 };
-use core::{
-    dataset_label_route_path, dataset_layer_route_path, dataset_objects_route_path,
-    dataset_route_path, empty_route_path,
-};
 pub(crate) use core::{
     decode_websocket_binary, decode_websocket_text, encode_websocket_binary, route_path,
     route_target, websocket_target, JsonRoute, RouteTarget, WebSocketBinaryDecode,
@@ -158,20 +151,6 @@ pub use views::{
     bookmark_share_url, bookmark_url, bookmarks_url, movie_keyframe_thumbnail_url, movie_url,
     movies_url, shared_view_url, shared_views_url,
 };
-/// Dataset path segments are escaped so a stray character cannot change the route.
-fn encode_path(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +160,15 @@ mod tests {
         assert_eq!(
             segment_map_url("http://h", "em", "frag"),
             "http://h/v1/datasets/em/labels/frag/segment-map"
+        );
+    }
+
+    #[test]
+    fn route_families_share_the_canonical_segment_encoding() {
+        assert_eq!(core::encode_path("a/b c"), "a%2Fb%20c");
+        assert_eq!(
+            collection_url("http://h", "a/b c"),
+            "http://h/v1/collections/a%2Fb%20c"
         );
     }
 

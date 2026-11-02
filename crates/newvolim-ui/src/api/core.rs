@@ -2,6 +2,20 @@ use newvolim_api_contracts::endpoints;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{fmt, marker::PhantomData};
 
+/// Percent-encode one path segment without allowing it to introduce route separators.
+pub(super) fn encode_path(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 /// A URL whose path and query were constructed from one shared route contract.
 ///
 /// Keeping the marker in the type lets the HTTP adapter bind the request body and

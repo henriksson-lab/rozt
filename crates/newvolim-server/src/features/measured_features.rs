@@ -9,8 +9,6 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
 
-pub use newvolim_protocol::FeatureSeries;
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Binding {
@@ -216,7 +214,7 @@ pub(super) fn attach(root: &Path, data: &mut DatasetFeatures) -> Result<(), Stri
 mod tests {
     use super::super::tests::tracking_fixture;
     use super::*;
-    use crate::features::FeatureStore;
+    use crate::features::store::FeatureStore;
 
     fn publish(root: &Path, csv: &str) -> PathBuf {
         let array = root.join("labels/cells/0");

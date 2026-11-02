@@ -12,7 +12,7 @@ use crate::{
 pub(crate) async fn dataset_image_group(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
-) -> Result<Json<Vec<image_group::GroupImage>>, CanonicalApiError> {
+) -> Result<Json<Vec<newvolim_protocol::GroupImage>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let registered = {
         let snapshot = state.catalog_snapshot()?;

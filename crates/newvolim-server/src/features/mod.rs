@@ -18,12 +18,12 @@ use std::{
 use fs2::FileExt;
 use newvolim_io::{read_array_info, ArrayInfo, LocalArrayReader};
 use newvolim_protocol::{
-    DaughterOutcome, DivisionAnnotation, DivisionOutcome, LineageAnnotationMutation,
-    LineageAnnotationOperation, LineageAnnotationSnapshot, LineagePropertyTarget,
-    ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
-    TrackingEditRequest, TrackingEditResponse,
+    DaughterOutcome, DivisionAnnotation, DivisionOutcome, FeatureMetadata,
+    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
+    LineagePropertyTarget, ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation,
+    SelectedLabel3dRequest, TrackingEditRequest, TrackingEditResponse,
 };
-pub use newvolim_protocol::{
+use newvolim_protocol::{
     ExportPopulation, ExportRequest, FeatureManifest, GateClause, GateDefinition,
     GateEvaluateRequest, GateEvaluateResponse, GatePlotRequest, GatePlotResponse,
     GateReviewMutation, GateReviewOperation, HistogramBin, LabelInspection, LabelSummary,
@@ -45,8 +45,6 @@ use serde::{Deserialize, Serialize};
 
 mod dense_label_edits;
 mod measured_features;
-pub use measured_features::FeatureSeries;
-pub use newvolim_protocol::FeatureMetadata;
 mod overlay_loader;
 mod segment_map;
 
@@ -57,10 +55,6 @@ static NEXT_MASK_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) use segment_map::fixture as segment_map_fixture;
 #[cfg(test)]
 pub(crate) use segment_map::split_fixture as segment_map_split_fixture;
-pub use segment_map::{
-    SegmentDetachRequest, SegmentInfo, SegmentMapEditResponse, SegmentMapStatus,
-    SegmentMergeRequest, SegmentSplitRequest, SegmentSplitResponse, SegmentUndoRequest,
-};
 
 #[derive(Clone, Debug)]
 struct LabelLayer {
@@ -706,8 +700,8 @@ impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
     }
 }
 
-mod store;
-pub use store::FeatureStore;
+pub(crate) mod store;
+use store::FeatureStore;
 
 #[allow(clippy::too_many_arguments)]
 fn render_staged_label_plane_tile(
@@ -1102,7 +1096,7 @@ use object_io::read_csv_table_with_identity;
 #[cfg(test)]
 use object_io::read_object_cache;
 use object_io::table_region;
-pub use object_io::trail_event_color;
+use object_io::trail_event_color;
 
 #[cfg(test)]
 fn read_csv_table(path: &Path, name: String) -> Result<ObjectTable, String> {

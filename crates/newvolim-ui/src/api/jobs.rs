@@ -1,6 +1,6 @@
-use super::core::{empty_route_path, job_route_path, route_path, websocket_target};
-use super::{encode_path, OrthogonalPlane};
+use super::core::{empty_route_path, encode_path, job_route_path, route_path, websocket_target};
 use newvolim_api_contracts::endpoints;
+use newvolim_protocol::OrthogonalPlane;
 
 pub fn jobs_url(origin: &str) -> String {
     empty_route_path::<endpoints::ListJobs>(origin)

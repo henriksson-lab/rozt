@@ -1,6 +1,6 @@
-use super::core::{dataset_route_path, empty_route_path};
-use super::{encode_path, ObjectRef};
+use super::core::{dataset_route_path, empty_route_path, encode_path};
 use newvolim_api_contracts::endpoints;
+use newvolim_protocol::ObjectRef;
 
 pub fn collections_url(origin: &str) -> String {
     empty_route_path::<endpoints::CollectionsList>(origin)

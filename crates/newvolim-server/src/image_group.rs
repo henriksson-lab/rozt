@@ -1,7 +1,7 @@
 //! Discover sibling images and identify co-registered channels from explicit identity and grids.
 //! Only roots already in the host's authorized dataset registry are considered.
 use newvolim_io::{level_transform, read_array_info, read_dataset_metadata};
-pub use newvolim_protocol::GroupImage;
+use newvolim_protocol::GroupImage;
 use std::{
     collections::HashSet,
     io::Read,

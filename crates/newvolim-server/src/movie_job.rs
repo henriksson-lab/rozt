@@ -134,7 +134,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
     let shape = summary
         .voxel_shape_xyz
         .ok_or("movie input has no spatial voxel shape")?;
-    let feature_store = crate::features::FeatureStore::default();
+    let feature_store = crate::features::store::FeatureStore::default();
     validate_overlay_revisions(&project, &context, &feature_store)?;
     let spacing = session
         .portable_level_spacings()
@@ -869,7 +869,7 @@ pub(crate) fn annotation_revision(
 }
 
 pub(crate) fn feature_revision(
-    features: &crate::features::FeatureStore,
+    features: &crate::features::store::FeatureStore,
     root: &Path,
 ) -> Result<String, String> {
     let manifest = features.manifest(root)?;
@@ -894,7 +894,7 @@ pub(crate) fn feature_revision(
 fn validate_overlay_revisions(
     project: &newvolim_protocol::MovieProject,
     context: &MovieJobContext<'_>,
-    features: &crate::features::FeatureStore,
+    features: &crate::features::store::FeatureStore,
 ) -> Result<(), String> {
     let scene = &project.scene_keyframes[0].scene;
     let annotation_expected = scene

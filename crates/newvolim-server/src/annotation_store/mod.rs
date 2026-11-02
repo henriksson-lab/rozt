@@ -14,7 +14,7 @@ use std::{
 use fs2::FileExt;
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
-pub use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
+use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
 use newvolim_scene::{
     qupath::{containing_parent, Annotation},
     qupath_geojson, Annotation as SceneAnnotation,
