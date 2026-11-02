@@ -4,7 +4,7 @@ use crate::session::LocalSession;
 /// and return its id. The point is not rounded to a voxel: the pick tests reason about
 /// distances of hundredths of a micron either side of a first-opacity surface, and the pick
 /// itself compares the exact closest-approach distance against the frame's `f32` depth.
-pub(super) fn place_on_ray(
+pub(in crate::routes::tests) fn place_on_ray(
     session: &mut LocalSession,
     label: &str,
     origin: [f64; 3],
@@ -22,7 +22,10 @@ pub(super) fn place_on_ray(
 /// Entry and exit distances of a physical world ray through the fixture's level-zero box:
 /// 128x128x32 voxels at 0.26x0.26x0.29 um with no translation, voxel-centred (half a voxel
 /// either side of the first and last voxel positions), as `layer_world_box` builds it.
-pub(super) fn fixture_box_crossing(origin: [f64; 3], direction: [f64; 3]) -> Option<(f64, f64)> {
+pub(in crate::routes::tests) fn fixture_box_crossing(
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Option<(f64, f64)> {
     let spacing = [0.26, 0.26, 0.29];
     let minimum = spacing.map(|s| -0.5 * s);
     let maximum = [127.5 * 0.26, 127.5 * 0.26, 31.5 * 0.29];
@@ -50,7 +53,7 @@ pub(super) fn fixture_box_crossing(origin: [f64; 3], direction: [f64; 3]) -> Opt
 /// `f32` depth's resolution at these distances. Little room is the fixture's nature: its
 /// volume begins at the entry face on nearly every ray, so a route sampling every 0.13 um
 /// puts its surface 0.065 um in, and the server's saturating transfer under a voxel.
-pub(super) fn roomiest_pixel(
+pub(in crate::routes::tests) fn roomiest_pixel(
     pixels: usize,
     ray: impl Fn(usize) -> ([f64; 3], [f64; 3]),
     depth: impl Fn(usize) -> f64,
