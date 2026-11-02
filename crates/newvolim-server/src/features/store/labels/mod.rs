@@ -29,6 +29,7 @@ use state::CachedLabelArray;
 
 pub(super) mod identity;
 pub(super) mod identity_segment_maps;
+pub(super) mod proofreading_context;
 pub(in crate::features) mod segment_map;
 pub(super) mod state;
 
@@ -223,8 +224,7 @@ impl LabelFeatures<'_> {
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
             self.store.labels.dense_edits.apply_plane(
-                self.store,
-                root,
+                self.store.state_dataset_dir(root),
                 label,
                 plane,
                 level,
@@ -352,8 +352,7 @@ impl LabelFeatures<'_> {
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
             self.store.labels.dense_edits.apply_plane(
-                self.store,
-                root,
+                self.store.state_dataset_dir(root),
                 label,
                 plane,
                 level,
@@ -681,10 +680,13 @@ impl LabelFeatures<'_> {
             .ok_or("unknown label layer")?;
         let (values, _, _) = self.read_label_region(label, 0, x, y, 1, 1, z, t)?;
         let fragment = if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.store
-                .labels
-                .dense_edits
-                .value(self.store, root, label, t, [x, y, z], values[0])?
+            self.store.labels.dense_edits.value(
+                self.store.state_dataset_dir(root),
+                label,
+                t,
+                [x, y, z],
+                values[0],
+            )?
         } else {
             values[0]
         };

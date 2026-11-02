@@ -10,7 +10,7 @@ use std::{
 use newvolim_protocol::OrthogonalPlane;
 use serde::{Deserialize, Serialize};
 
-use super::{model::LabelLayer, store::FeatureStore};
+use super::model::LabelLayer;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 struct Voxel {
@@ -58,11 +58,10 @@ pub(super) struct DenseLabelEdits {
 }
 
 impl DenseLabelEdits {
-    fn path(store: &FeatureStore, root: &Path, label: &LabelLayer) -> Result<PathBuf, String> {
-        store
-            .state_dataset_dir(root)
+    fn path(state_dataset_dir: Option<PathBuf>, label: &LabelLayer) -> Result<PathBuf, String> {
+        state_dataset_dir
             .map(|dir| {
-                dir.join(FeatureStore::label_review_name(&label.name))
+                dir.join(format!("label--{}", label.name))
                     .join("dense-label-edits.json")
             })
             .ok_or_else(|| {
@@ -115,27 +114,25 @@ impl DenseLabelEdits {
 
     pub(super) fn revision(
         &self,
-        store: &FeatureStore,
-        root: &Path,
+        state_dataset_dir: Option<PathBuf>,
         label: &LabelLayer,
     ) -> Result<u64, String> {
-        if store.state_dataset_dir(root).is_none() {
+        if state_dataset_dir.is_none() {
             return Ok(0);
         }
-        let path = Self::path(store, root, label)?;
+        let path = Self::path(state_dataset_dir, label)?;
         self.with_loaded(path, |loaded| Ok(loaded.disk.revision))
     }
 
     pub(super) fn status(
         &self,
-        store: &FeatureStore,
-        root: &Path,
+        state_dataset_dir: Option<PathBuf>,
         label: &LabelLayer,
     ) -> Result<(u64, bool, bool), String> {
-        if store.state_dataset_dir(root).is_none() {
+        if state_dataset_dir.is_none() {
             return Ok((0, false, false));
         }
-        let path = Self::path(store, root, label)?;
+        let path = Self::path(state_dataset_dir, label)?;
         self.with_loaded(path, |loaded| {
             Ok((
                 loaded.disk.revision,
@@ -147,13 +144,12 @@ impl DenseLabelEdits {
 
     pub(super) fn history(
         &self,
-        store: &FeatureStore,
-        root: &Path,
+        state_dataset_dir: Option<PathBuf>,
         label: &LabelLayer,
         expected: u64,
         redo: bool,
     ) -> Result<(u64, usize), String> {
-        let path = Self::path(store, root, label)?;
+        let path = Self::path(state_dataset_dir, label)?;
         self.with_loaded(path.clone(), |loaded| {
             if loaded.disk.revision != expected {
                 return Err(format!(
@@ -203,17 +199,16 @@ impl DenseLabelEdits {
 
     pub(super) fn value(
         &self,
-        store: &FeatureStore,
-        root: &Path,
+        state_dataset_dir: Option<PathBuf>,
         label: &LabelLayer,
         t: u32,
         xyz: [u32; 3],
         base: u64,
     ) -> Result<u64, String> {
-        if store.state_dataset_dir(root).is_none() {
+        if state_dataset_dir.is_none() {
             return Ok(base);
         }
-        let path = Self::path(store, root, label)?;
+        let path = Self::path(state_dataset_dir, label)?;
         self.with_loaded(path, |loaded| {
             Ok(loaded
                 .values
@@ -231,16 +226,15 @@ impl DenseLabelEdits {
     /// values remove an override. One call is one undo step.
     pub(super) fn commit(
         &self,
-        store: &FeatureStore,
-        root: &Path,
+        state_dataset_dir: Option<PathBuf>,
         label: &LabelLayer,
         expected: u64,
         edits: &[(u32, [u32; 3], u64, u64)],
     ) -> Result<(u64, usize), String> {
-        if store.state_dataset_dir(root).is_none() {
+        if state_dataset_dir.is_none() {
             return Err("dense label editing requires a configured server state directory".into());
         }
-        let path = Self::path(store, root, label)?;
+        let path = Self::path(state_dataset_dir, label)?;
         self.with_loaded(path.clone(), |loaded| {
             if loaded.disk.revision != expected {
                 return Err(format!(
@@ -294,8 +288,7 @@ impl DenseLabelEdits {
 
     pub(super) fn apply_plane(
         &self,
-        store: &FeatureStore,
-        root: &Path,
+        state_dataset_dir: Option<PathBuf>,
         label: &LabelLayer,
         plane: OrthogonalPlane,
         level: usize,
@@ -305,10 +298,10 @@ impl DenseLabelEdits {
         t: u32,
         ids: &mut [u64],
     ) -> Result<(), String> {
-        if store.state_dataset_dir(root).is_none() {
+        if state_dataset_dir.is_none() {
             return Ok(());
         }
-        let path = Self::path(store, root, label)?;
+        let path = Self::path(state_dataset_dir, label)?;
         if !path.is_file()
             && !self
                 .loaded

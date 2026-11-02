@@ -48,6 +48,13 @@ fn feature_models_and_operations_have_one_way_ownership() {
     let operations = include_str!("operations.rs");
     let identity = include_str!("store/labels/identity.rs");
     let segment_maps = include_str!("store/labels/identity_segment_maps.rs");
+    let proofreading = include_str!("store/labels/proofreading_context.rs");
+    let segment_map_service = include_str!("store/labels/segment_map.rs");
+    let segment_map_production = segment_map_service
+        .split("#[cfg(test)]\nuse crate::features::store::FeatureStore;")
+        .next()
+        .expect("segment-map service source");
+    let dense_edits = include_str!("dense_label_edits.rs");
     let segmentation_summary = include_str!("segmentation_summary.rs");
     let root = include_str!("mod.rs");
     assert!(!model.contains("use super::*"));
@@ -62,6 +69,13 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(segment_maps.contains("struct IdentitySegmentMaps"));
     assert!(segment_maps.contains("cache: SegmentMapCache"));
     assert!(segment_maps.contains("state_root: Option<Arc<PathBuf>>"));
+    assert!(proofreading.contains("catalog: FeatureCatalog"));
+    assert!(proofreading.contains("labels: LabelFeatureStore"));
+    assert!(proofreading.contains("identity_maps: IdentitySegmentMaps"));
+    assert!(!proofreading.contains("FeatureStore"));
+    assert!(!segment_map_production.contains("FeatureStore"));
+    assert!(!segment_map_production.contains("self.store"));
+    assert!(!dense_edits.contains("FeatureStore"));
     assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
     assert!(!segmentation_summary.contains("use super::*"));
     assert!(!root.contains("LabelIdentityResolver"));

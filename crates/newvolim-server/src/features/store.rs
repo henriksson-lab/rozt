@@ -1,4 +1,4 @@
-use super::discovery::{discover, hashed_color, hashed_domain_color};
+use super::discovery::{hashed_color, hashed_domain_color};
 use super::{
     model::{
         ColumnValues, DatasetFeatures, MeasurementTable, ObjectTable, ReviewDisk, ReviewFlags,
@@ -29,7 +29,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{atomic::Ordering, Arc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -64,6 +64,7 @@ mod cache;
 mod labels;
 use labels::identity::LabelIdentityResolver;
 use labels::identity_segment_maps::IdentitySegmentMaps;
+use labels::proofreading_context::ProofreadingContext;
 use labels::state::LabelFeatureStore;
 use labels::LabelFeatures;
 
@@ -94,8 +95,12 @@ impl FeatureStore {
         TrackingFeatures::new(self)
     }
 
-    pub(crate) fn segment_maps(&self) -> segment_map::SegmentMapFeatures<'_> {
-        segment_map::SegmentMapFeatures::new(self)
+    pub(crate) fn segment_maps(&self) -> segment_map::SegmentMapFeatures {
+        segment_map::SegmentMapFeatures::new(ProofreadingContext {
+            catalog: self.catalog.clone(),
+            labels: self.labels.clone(),
+            identity_maps: self.identity_segment_maps(),
+        })
     }
 
     pub fn invalidate_discovery(&self) -> Result<(), String> {
@@ -355,8 +360,7 @@ impl FeatureStore {
             }
             if label.segment_map.is_none() && label.region_graph.is_none() {
                 self.labels.dense_edits.apply_plane(
-                    self,
-                    root,
+                    self.state_dataset_dir(root),
                     label,
                     OrthogonalPlane::Xy,
                     level,
@@ -910,35 +914,7 @@ impl FeatureStore {
     }
 
     pub(super) fn dataset(&self, root: &Path) -> Result<Arc<DatasetFeatures>, String> {
-        let key = root.to_owned();
-        let slot = {
-            let mut datasets = self
-                .catalog
-                .datasets
-                .lock()
-                .map_err(|_| "feature cache lock was poisoned")?;
-            if let Some(slot) = datasets.get_cloned(&key) {
-                slot
-            } else {
-                let slot = Arc::new(Mutex::new(None));
-                datasets.insert(key, slot.clone());
-                slot
-            }
-        };
-        // Discovery parses complete measurement tables. Serialize only callers for this exact
-        // dataset; unrelated datasets continue on their own slots. The Arc snapshot remains
-        // valid if its LRU entry is evicted while an in-flight request uses it.
-        let mut state = slot
-            .lock()
-            .map_err(|_| "dataset feature slot was poisoned")?;
-        if let Some(found) = state.as_ref() {
-            return Ok(found.clone());
-        }
-        let mut loaded = discover(root)?;
-        self.apply_tracking_identity_overlays(root, &mut loaded)?;
-        let loaded = Arc::new(loaded);
-        *state = Some(loaded.clone());
-        Ok(loaded)
+        self.catalog.dataset(root)
     }
 
     pub(super) fn tracking_identity_path(&self, root: &Path, name: &str) -> PathBuf {
@@ -954,45 +930,6 @@ impl FeatureStore {
 
     pub(super) fn source_tracking_identity_path(root: &Path, name: &str) -> PathBuf {
         root.join("tracking").join(name).join("identity-state.json")
-    }
-
-    pub(super) fn apply_tracking_identity_overlays(
-        &self,
-        root: &Path,
-        data: &mut DatasetFeatures,
-    ) -> Result<(), String> {
-        for set in &mut data.tracking {
-            let sidecar = self.tracking_identity_path(root, &set.detections);
-            let source = Self::source_tracking_identity_path(root, &set.detections);
-            let path = if sidecar.is_file() { &sidecar } else { &source };
-            if !path.is_file() {
-                continue;
-            }
-            let state: TrackingIdentityState = serde_json::from_slice(
-                &fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?,
-            )
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-            let table = data
-                .objects
-                .iter()
-                .find(|table| table.name == set.detections)
-                .ok_or("tracking detections table disappeared")?;
-            let ids = table
-                .ids
-                .as_ref()
-                .ok_or("tracking detections table has no IDs")?;
-            Arc::make_mut(set).apply_identity_state(ids, &state)?;
-        }
-        for table in &mut data.objects {
-            if let Some(set) = data
-                .tracking
-                .iter()
-                .find(|set| set.detections == table.name)
-            {
-                table.tracking = Some(set.clone());
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn synthesize_tracking_identity(
@@ -1219,14 +1156,7 @@ impl FeatureStore {
     /// This dataset's directory in the server state root, when one is configured. Edits go
     /// there instead of into the dataset (which may be read-only).
     pub(super) fn state_dataset_dir(&self, root: &Path) -> Option<PathBuf> {
-        let state_root = self.catalog.state_root.as_ref()?;
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-        let mut hash = 0xcbf29ce484222325_u64;
-        for byte in canonical.to_string_lossy().as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        Some(state_root.join(format!("{hash:016x}")))
+        self.catalog.state_dataset_dir(root)
     }
 
     pub(super) fn review_dir(&self, root: &Path, name: &str) -> PathBuf {

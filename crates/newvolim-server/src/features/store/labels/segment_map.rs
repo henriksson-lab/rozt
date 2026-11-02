@@ -24,7 +24,9 @@ use std::time::SystemTime;
 use blockflow::ops::rag::Rag;
 use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
-use crate::features::{model::LabelLayer, store::FeatureStore};
+use crate::features::model::LabelLayer;
+#[cfg(test)]
+use crate::features::store::FeatureStore;
 use blockflow_label_edit::{dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, Plane};
 use newvolim_protocol::{
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
@@ -40,7 +42,7 @@ use ngff_label_map::{
     EditMeta, EditRecord, IdentityResolver, LoadedSegmentMap, SegmentMap, SegmentMapState,
 };
 
-use super::identity_segment_maps::current;
+use super::{identity_segment_maps::current, proofreading_context::ProofreadingContext};
 
 /// The `attributes.region_graph` of a label group, resolved to the file, if declared and valid.
 pub(in crate::features) fn discover_region_graph(label_dir: &Path) -> Option<PathBuf> {
@@ -154,17 +156,17 @@ fn invalid(message: impl Into<String>) -> ngff_label_map::Error {
     ngff_label_map::Error::Invalid(message.into())
 }
 
-pub(crate) struct SegmentMapFeatures<'a> {
-    store: &'a FeatureStore,
+pub(crate) struct SegmentMapFeatures {
+    context: ProofreadingContext,
 }
 
-impl<'a> SegmentMapFeatures<'a> {
-    pub(in crate::features::store) fn new(store: &'a FeatureStore) -> Self {
-        Self { store }
+impl SegmentMapFeatures {
+    pub(in crate::features::store) fn new(context: ProofreadingContext) -> Self {
+        Self { context }
     }
 }
 
-impl SegmentMapFeatures<'_> {
+impl SegmentMapFeatures {
     /// Paint a fragment partition by collecting the exact stored fragments under one continuous
     /// brush path and assigning them in one append-only map transaction.
     pub fn paint_fragments(
@@ -370,19 +372,18 @@ impl SegmentMapFeatures<'_> {
             ],
             request.timepoint,
         )?;
-        let sampled = self.store.labels.dense_edits.value(
-            self.store,
-            root,
+        let sampled = self.context.labels.dense_edits.value(
+            self.context.state_dataset_dir(root),
             label,
             request.timepoint,
             request.sample_xyz,
             sample_base,
         )?;
         let current_revision = self
-            .store
+            .context
             .labels
             .dense_edits
-            .revision(self.store, root, label)?;
+            .revision(self.context.state_dataset_dir(root), label)?;
         if current_revision != request.expected_revision {
             return Err(format!(
                 "revision conflict: expected {}, current {current_revision}",
@@ -428,9 +429,8 @@ impl SegmentMapFeatures<'_> {
             request.timepoint,
         )?;
         let mut current = base.clone();
-        self.store.labels.dense_edits.apply_plane(
-            self.store,
-            root,
+        self.context.labels.dense_edits.apply_plane(
+            self.context.state_dataset_dir(root),
             label,
             request.plane,
             0,
@@ -464,9 +464,8 @@ impl SegmentMapFeatures<'_> {
                 target,
             ));
         }
-        let (revision, changed) = self.store.labels.dense_edits.commit(
-            self.store,
-            root,
+        let (revision, changed) = self.context.labels.dense_edits.commit(
+            self.context.state_dataset_dir(root),
             label,
             request.expected_revision,
             &edits,
@@ -498,14 +497,14 @@ impl SegmentMapFeatures<'_> {
         if entity.id.timepoint.is_some_and(|time| time != timepoint) {
             return Err("the locked target belongs to another timepoint".into());
         }
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let authoritative = data
             .labels
             .iter()
             .find(|item| item.name == label.name)
             .ok_or("unknown label layer")?;
         let resolver = super::identity::LabelIdentityResolver {
-            segment_maps: self.store.identity_segment_maps(),
+            segment_maps: self.context.identity_maps.clone(),
             root,
             data: &data,
             label: authoritative,
@@ -535,9 +534,9 @@ impl SegmentMapFeatures<'_> {
 
     /// The writable location in the state root (when configured).
     fn state_segment_map(&self, root: &Path, label: &LabelLayer) -> Option<SegmentMapStore> {
-        self.store.state_dataset_dir(root).map(|dir| {
+        self.context.state_dataset_dir(root).map(|dir| {
             SegmentMapStore::new(
-                dir.join(FeatureStore::label_review_name(&label.name))
+                dir.join(format!("label--{}", label.name))
                     .join(store::DEFAULT_DIR),
             )
         })
@@ -565,20 +564,11 @@ impl SegmentMapFeatures<'_> {
         label: &LabelLayer,
         f: impl FnOnce(&LoadedSegmentMap) -> R,
     ) -> Result<Option<R>, String> {
-        self.store
-            .identity_segment_maps()
-            .with_segment_map(root, label, f)
+        self.context.identity_maps.with_segment_map(root, label, f)
     }
 
     fn label_layer(&self, root: &Path, name: &str) -> Result<LabelLayer, String> {
-        FeatureStore::validate_feature_name(name)?;
-        self.store
-            .dataset(root)?
-            .labels
-            .iter()
-            .find(|label| label.name == name)
-            .cloned()
-            .ok_or_else(|| "unknown label layer".into())
+        self.context.label_layer(root, name)
     }
 
     pub fn segment_map_status(&self, root: &Path, name: &str) -> Result<SegmentMapStatus, String> {
@@ -589,10 +579,10 @@ impl SegmentMapFeatures<'_> {
             Self::status_of(loaded.state(), storage.unwrap_or("none"), region_graph)
         })?;
         let dense_status = if status.is_none() {
-            self.store
+            self.context
                 .labels
                 .dense_edits
-                .status(self.store, root, &label)?
+                .status(self.context.state_dataset_dir(root), &label)?
         } else {
             (0, false, false)
         };
@@ -675,7 +665,7 @@ impl SegmentMapFeatures<'_> {
     ) -> Result<SegmentMapEditResponse, String> {
         let label = self.label_layer(root, name)?;
         let (store, storage) = self.writable_segment_map(root, &label)?;
-        let slot = self.store.labels.segment_maps.slot(root, &label.name)?;
+        let slot = self.context.labels.segment_maps.slot(root, &label.name)?;
         let mut cached = slot.lock().map_err(|_| "segment map lock was poisoned")?;
         let loaded = current(&mut cached, &store)?;
         let record = store
@@ -723,11 +713,12 @@ impl SegmentMapFeatures<'_> {
         expected: u64,
         redo: bool,
     ) -> Result<SegmentMapEditResponse, String> {
-        let (revision, changed) = self
-            .store
-            .labels
-            .dense_edits
-            .history(self.store, root, label, expected, redo)?;
+        let (revision, changed) = self.context.labels.dense_edits.history(
+            self.context.state_dataset_dir(root),
+            label,
+            expected,
+            redo,
+        )?;
         let status = self.segment_map_status(root, &label.name)?;
         Ok(SegmentMapEditResponse {
             edit: SegmentMapEdit {
@@ -829,7 +820,7 @@ impl SegmentMapFeatures<'_> {
         if seeds_a.is_empty() || seeds_b.is_empty() {
             return Err("a split needs at least one seed on each side".into());
         }
-        let graph = self.store.labels.region_graphs.get(&graph_path)?;
+        let graph = self.context.labels.region_graphs.get(&graph_path)?;
         let graph_max = u64::from(graph.index.max_label());
         let mut outcome = None;
         let response = self.edit_segment_map(
@@ -901,7 +892,14 @@ impl SegmentMapFeatures<'_> {
             return Err("background cannot be detached".into());
         }
         let graph_max = match &label.region_graph {
-            Some(path) => u64::from(self.store.labels.region_graphs.get(path)?.index.max_label()),
+            Some(path) => u64::from(
+                self.context
+                    .labels
+                    .region_graphs
+                    .get(path)?
+                    .index
+                    .max_label(),
+            ),
             None => 0,
         };
         self.edit_segment_map(root, name, request.expected_revision, author, |state| {
@@ -943,12 +941,7 @@ impl SegmentMapFeatures<'_> {
             .and_then(|_| store::write_attribute(&label.root, store::DEFAULT_DIR))
             .map_err(|error| error.to_string())?;
         // The label's metadata now declares the map: rediscover so tiles and the manifest see it.
-        self.store
-            .catalog
-            .datasets
-            .lock()
-            .map_err(|_| "feature cache lock was poisoned")?
-            .remove(&root.to_owned());
+        self.context.invalidate_dataset(root)?;
         Ok((created, "dataset"))
     }
 }
