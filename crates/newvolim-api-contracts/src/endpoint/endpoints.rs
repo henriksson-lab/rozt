@@ -627,7 +627,7 @@ declare_route!(
 );
 declare_route!(
     DATASET_METADATA_REFRESH,
-    LegacyDatasetsMetadataRefresh,
+    DatasetsMetadataRefresh,
     Post,
     "/v1/datasets/metadata/refresh",
     body = (),
@@ -636,17 +636,17 @@ declare_route!(
 );
 declare_route!(
     DATASET_METADATA_PATCH,
-    LegacyDatasetsMetadataPatch,
+    DatasetsMetadataPatch,
     Patch,
     "/v1/datasets/metadata",
     body = BulkImageMetadataPatchRequest,
     response = BulkImageMetadataPatchResponse,
     access = AccessClass::Write
 );
-declare_route!(COLLECTIONS_LIST, LegacyCollectionsList, Get, "/v1/collections", body = (), response = Vec<CollectionSummary>, access = AccessClass::Read);
+declare_route!(COLLECTIONS_LIST, CollectionsList, Get, "/v1/collections", body = (), response = Vec<CollectionSummary>, access = AccessClass::Read);
 declare_route!(
     COLLECTION_GET,
-    LegacyCollectionsGet,
+    CollectionsGet,
     Get,
     "/v1/collections/{id}",
     path_params = CollectionPath,
@@ -657,7 +657,7 @@ declare_route!(
 );
 declare_route!(
     COLLECTION_REFRESH_METADATA,
-    LegacyCollectionsRefreshMetadata,
+    CollectionsRefreshMetadata,
     Post,
     "/v1/collections/{id}/refresh-metadata",
     path_params = CollectionPath,
@@ -668,7 +668,7 @@ declare_route!(
 );
 declare_route!(
     DATASET_METADATA_GET,
-    LegacyDatasetMetadataGet,
+    DatasetMetadataGet,
     Get,
     "/v1/datasets/{dataset}/metadata",
     path_params = DatasetPath,
@@ -679,7 +679,7 @@ declare_route!(
 );
 declare_route!(
     DATASET_METADATA_REPLACE,
-    LegacyDatasetMetadataReplace,
+    DatasetMetadataReplace,
     Put,
     "/v1/datasets/{dataset}/metadata",
     path_params = DatasetPath,
@@ -690,7 +690,7 @@ declare_route!(
 );
 declare_route!(
     JOB_COMPATIBILITY,
-    LegacyJobsCompatibility,
+    JobsCompatibility,
     Post,
     "/v2/job-definitions/compatibility",
     body = JobCompatibilityRequest,
@@ -699,7 +699,7 @@ declare_route!(
 );
 declare_route!(
     JOB_DRAFT_GET,
-    LegacyJobsDraftsGet,
+    JobsDraftsGet,
     Get,
     "/v2/job-launch-drafts/{id}",
     path_params = JobPath,
@@ -710,7 +710,7 @@ declare_route!(
 );
 declare_route!(
     JOB_DRAFT_PATCH,
-    LegacyJobsDraftsPatch,
+    JobsDraftsPatch,
     Patch,
     "/v2/job-launch-drafts/{id}",
     path_params = JobPath,
@@ -721,7 +721,7 @@ declare_route!(
 );
 declare_route!(
     JOB_BATCH_GET,
-    LegacyJobsBatchGet,
+    JobsBatchGet,
     Get,
     "/v2/job-batches/{id}",
     path_params = JobPath,
@@ -732,7 +732,7 @@ declare_route!(
 );
 declare_route!(
     JOB_BATCH_CANCEL,
-    LegacyJobsBatchCancel,
+    JobsBatchCancel,
     Post,
     "/v2/job-batches/{id}/cancel",
     path_params = JobPath,
@@ -741,7 +741,7 @@ declare_route!(
     response = JobBatchSummary,
     access = AccessClass::Jobs
 );
-declare_route!(JOB_OUTPUT_ROOTS, LegacyJobsOutputRoots, Get, "/v1/job-output-roots", body = (), response = Vec<JobOutputRootSummary>, access = AccessClass::Read);
+declare_route!(JOB_OUTPUT_ROOTS, JobsOutputRoots, Get, "/v1/job-output-roots", body = (), response = Vec<JobOutputRootSummary>, access = AccessClass::Read);
 // External publishers call this after atomically replacing dataset pixels.
 declare_route!(
     INVALIDATE_DATASET,
@@ -1080,17 +1080,17 @@ declare_route!(
 // Named contracts for the job-control and catalogue surface.  These keep the historical
 // marker names while replacing their former byte/map compatibility codecs with the exact
 // path, query, body and response types consumed by the server handlers.
-declare_route!(LEGACY_MODELS_LIST, LegacyModelsList, Get, "/v1/models",
+declare_route!(MODELS_LIST, ModelsList, Get, "/v1/models",
         body = (), response = Vec<SegmentationModelRevision>, access = AccessClass::Read);
-declare_route!(LEGACY_MODELS_ALIAS_SET, LegacyModelsAliasSet, Post, "/v1/model-aliases",
+declare_route!(MODELS_ALIAS_SET, ModelsAliasSet, Post, "/v1/model-aliases",
         body = ModelAliasRequest, response = Vec<SegmentationModelRevision>, access = AccessClass::Write);
-declare_route!(LEGACY_MODELS_ARCHIVE_SET, LegacyModelsArchiveSet, Post,
+declare_route!(MODELS_ARCHIVE_SET, ModelsArchiveSet, Post,
         "/v1/models/{modelId}/revisions/{revisionId}/archive",
         path_params = ModelRevisionPath, query = NoParameters, body = ModelArchiveRequest,
         response = Vec<SegmentationModelRevision>, access = AccessClass::Write);
 declare_route!(
-    LEGACY_DATASETS_SCAN_STATUS,
-    LegacyDatasetsScanStatus,
+    DATASETS_SCAN_STATUS,
+    DatasetsScanStatus,
     Get,
     "/v1/datasets/rescan",
     body = (),
@@ -1098,8 +1098,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_DATASETS_RESCAN,
-    LegacyDatasetsRescan,
+    DATASETS_RESCAN,
+    DatasetsRescan,
     Post,
     "/v1/datasets/rescan",
     path_params = NoParameters,
@@ -1108,12 +1108,12 @@ declare_route!(
     response = newvolim_protocol::CatalogScanStatus,
     access = AccessClass::Write
 );
-declare_route!(LEGACY_COLLECTIONS_RESCAN, LegacyCollectionsRescan, Post,
+declare_route!(COLLECTIONS_RESCAN, CollectionsRescan, Post,
         "/v1/collections/rescan", body = (), response = Vec<CollectionSummary>,
         access = AccessClass::Write);
 declare_route!(
-    LEGACY_COLLECTIONS_EMBEDDING,
-    LegacyCollectionsEmbedding,
+    COLLECTIONS_EMBEDDING,
+    CollectionsEmbedding,
     Get,
     "/v1/collections/{id}/embeddings/{embeddingId}",
     path_params = CollectionEmbeddingPath,
@@ -1123,8 +1123,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_COLLECTIONS_QUERY_EMBEDDING,
-    LegacyCollectionsQueryEmbedding,
+    COLLECTIONS_QUERY_EMBEDDING,
+    CollectionsQueryEmbedding,
     Post,
     "/v1/collections/{id}/query/embedding",
     path_params = CollectionPath,
@@ -1134,8 +1134,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_COLLECTIONS_QUERY_HISTOGRAM,
-    LegacyCollectionsQueryHistogram,
+    COLLECTIONS_QUERY_HISTOGRAM,
+    CollectionsQueryHistogram,
     Post,
     "/v1/collections/{id}/query/histogram",
     path_params = CollectionPath,
@@ -1144,13 +1144,13 @@ declare_route!(
     response = CollectionHistogram,
     access = AccessClass::Read
 );
-declare_route!(LEGACY_COLLECTIONS_LOOKUP_OBJECTS, LegacyCollectionsLookupObjects, Post,
+declare_route!(COLLECTIONS_LOOKUP_OBJECTS, CollectionsLookupObjects, Post,
         "/v1/collections/{id}/query/objects", path_params = CollectionPath,
         query = NoParameters, body = ObservationLookupRequest, response = Vec<LocatedObject>,
         access = AccessClass::Read);
 declare_route!(
-    LEGACY_JOBS_DRAFT_DELETE,
-    LegacyJobsDraftsDelete,
+    JOBS_DRAFT_DELETE,
+    JobsDraftsDelete,
     Delete,
     "/v2/job-launch-drafts/{id}",
     path_params = JobPath,
@@ -1160,8 +1160,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_UPLOADS_CREATE,
-    LegacyUploadsCreate,
+    UPLOADS_CREATE,
+    UploadsCreate,
     Post,
     "/v1/uploads",
     path_params = NoParameters,
@@ -1171,8 +1171,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_UPLOADS_STATUS,
-    LegacyUploadsStatus,
+    UPLOADS_STATUS,
+    UploadsStatus,
     Get,
     "/v1/uploads/{id}",
     path_params = UploadPath,
@@ -1182,8 +1182,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_UPLOADS_DELETE,
-    LegacyUploadsDelete,
+    UPLOADS_DELETE,
+    UploadsDelete,
     Delete,
     "/v1/uploads/{id}",
     path_params = UploadPath,
@@ -1193,8 +1193,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_UPLOADS_COMPLETE,
-    LegacyUploadsComplete,
+    UPLOADS_COMPLETE,
+    UploadsComplete,
     Post,
     "/v1/uploads/{id}/complete",
     path_params = UploadPath,
@@ -1203,12 +1203,12 @@ declare_route!(
     response = UploadSessionSummary,
     access = AccessClass::Jobs
 );
-declare_route!(LEGACY_JOBS_CLEAR_COMPLETED, LegacyJobsClearCompleted, Delete,
+declare_route!(JOBS_CLEAR_COMPLETED, JobsClearCompleted, Delete,
         "/v1/jobs/completed", path_params = NoParameters, query = NoParameters, body = (),
         response = Vec<String>, access = AccessClass::Jobs);
 declare_route!(
-    LEGACY_JOBS_CLEAR,
-    LegacyJobsClear,
+    JOBS_CLEAR,
+    JobsClear,
     Delete,
     "/v1/jobs/{id}",
     path_params = JobPath,
@@ -1217,12 +1217,12 @@ declare_route!(
     response = NoParameters,
     access = AccessClass::Jobs
 );
-declare_route!(LEGACY_JOBS_PROGRESS, LegacyJobsProgress, Get, "/v1/jobs/{id}/progress",
+declare_route!(JOBS_PROGRESS, JobsProgress, Get, "/v1/jobs/{id}/progress",
         path_params = JobPath, query = NoParameters, body = (),
         response = Option<JobRunProgress>, access = AccessClass::Read);
 declare_route!(
-    LEGACY_JOBS_EVENTS,
-    LegacyJobsEvents,
+    JOBS_EVENTS,
+    JobsEvents,
     Get,
     "/v1/jobs/{id}/events",
     path_params = JobPath,
@@ -1232,8 +1232,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_JOBS_STDOUT,
-    LegacyJobsStdout,
+    JOBS_STDOUT,
+    JobsStdout,
     Get,
     "/v1/jobs/{id}/stdout",
     path_params = JobPath,
@@ -1243,8 +1243,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_JOBS_STDERR,
-    LegacyJobsStderr,
+    JOBS_STDERR,
+    JobsStderr,
     Get,
     "/v1/jobs/{id}/stderr",
     path_params = JobPath,
@@ -1254,8 +1254,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_JOBS_CANCEL,
-    LegacyJobsCancel,
+    JOBS_CANCEL,
+    JobsCancel,
     Post,
     "/v1/jobs/{id}/cancel",
     path_params = JobPath,
@@ -1265,8 +1265,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_JOBS_PAUSE,
-    LegacyJobsPause,
+    JOBS_PAUSE,
+    JobsPause,
     Post,
     "/v1/jobs/{id}/pause",
     path_params = JobPath,
@@ -1276,8 +1276,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_JOBS_RESUME,
-    LegacyJobsResume,
+    JOBS_RESUME,
+    JobsResume,
     Post,
     "/v1/jobs/{id}/resume",
     path_params = JobPath,
@@ -1287,8 +1287,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_JOBS_APPROVE,
-    LegacyJobsApprove,
+    JOBS_APPROVE,
+    JobsApprove,
     Post,
     "/v1/jobs/{id}/approve",
     path_params = JobPath,
@@ -1298,8 +1298,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_JOBS_REJECT,
-    LegacyJobsReject,
+    JOBS_REJECT,
+    JobsReject,
     Post,
     "/v1/jobs/{id}/reject",
     path_params = JobPath,
@@ -1309,8 +1309,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_JOBS_PREVIEW,
-    LegacyJobsPreview,
+    JOBS_PREVIEW,
+    JobsPreview,
     Get,
     "/v1/jobs/{id}/preview",
     path_params = JobPath,
@@ -1320,8 +1320,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_JOBS_RETRY_CLEANUP,
-    LegacyJobsRetryCleanup,
+    JOBS_RETRY_CLEANUP,
+    JobsRetryCleanup,
     Post,
     "/v1/jobs/{id}/retry-cleanup",
     path_params = JobPath,
@@ -1331,8 +1331,8 @@ declare_route!(
     access = AccessClass::Jobs
 );
 declare_route!(
-    LEGACY_JOBS_RETRY,
-    LegacyJobsRetry,
+    JOBS_RETRY,
+    JobsRetry,
     Post,
     "/v1/jobs/{id}/retry",
     path_params = JobPath,
@@ -1343,8 +1343,8 @@ declare_route!(
 );
 
 declare_route!(
-    LEGACY_VESSEL_TRACING_PREVIEW,
-    LegacyVesselTracingPreview,
+    VESSEL_TRACING_PREVIEW,
+    VesselTracingPreview,
     Post,
     "/v1/datasets/{dataset}/vessel-tracing/preview",
     path_params = DatasetPath,
@@ -1354,8 +1354,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_ANNOTATION_SNAPSHOT_GET,
-    LegacyAnnotationSnapshotsGet,
+    ANNOTATION_SNAPSHOT_GET,
+    AnnotationSnapshotsGet,
     Get,
     "/v1/annotation-snapshots/{id}",
     path_params = JobPath,
@@ -1364,17 +1364,17 @@ declare_route!(
     response = newvolim_protocol::AnnotationSnapshot,
     access = AccessClass::Read
 );
-declare_transport_route!(LegacyModelsPreviewArtifact, Get,
+declare_transport_route!(ModelsPreviewArtifact, Get,
         "/v1/models/{modelId}/revisions/{revisionId}/artifacts/{role}",
         path_params = ModelArtifactPath, query = NoParameters, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/*"));
-declare_transport_route!(LegacyCollectionsObjectCrop, Get,
+declare_transport_route!(CollectionsObjectCrop, Get,
         "/v1/collections/{id}/object-crop", path_params = CollectionPath,
         query = CollectionObjectCropQuery, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
-declare_transport_route!(LegacyUploadsAppend, Put,
+declare_transport_route!(UploadsAppend, Put,
         "/v1/uploads/{id}/files/{index}", path_params = UploadChunkPath,
         query = UploadOffsetQuery, body = Vec<u8>, response = UploadSessionSummary,
         access = AccessClass::Jobs,
@@ -1382,8 +1382,8 @@ declare_transport_route!(LegacyUploadsAppend, Put,
         response_content = WireContentType::Json);
 
 declare_route!(
-    LEGACY_PORTABLE_PLAN,
-    LegacyPortablePlan,
+    PORTABLE_PLAN,
+    PortablePlan,
     Post,
     "/v1/datasets/{dataset}/portable/plan",
     path_params = DatasetPath,
@@ -1393,8 +1393,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_PORTABLE_SOURCE_PLAN,
-    LegacyPortableSourcePlan,
+    PORTABLE_SOURCE_PLAN,
+    PortableSourcePlan,
     Post,
     "/v1/datasets/{dataset}/portable/source-plan",
     path_params = DatasetPath,
@@ -1403,19 +1403,19 @@ declare_route!(
     response = SourcePlan,
     access = AccessClass::Read
 );
-declare_transport_route!(LegacyPortableChunks, Post,
+declare_transport_route!(PortableChunks, Post,
         "/v1/datasets/{dataset}/portable/chunks", path_params = DatasetPath,
         query = NoParameters, body = SceneChunksRequest, response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
-declare_transport_route!(LegacyPortableSourceChunks, Post,
+declare_transport_route!(PortableSourceChunks, Post,
         "/v1/datasets/{dataset}/portable/source-chunks", path_params = DatasetPath,
         query = NoParameters, body = SourcePlaneChunksRequest, response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
 declare_route!(
-    LEGACY_PORTABLE_SOURCE_STREAM_RETIRE,
-    LegacyPortableSourceStreamRetire,
+    PORTABLE_SOURCE_STREAM_RETIRE,
+    PortableSourceStreamRetire,
     Delete,
     "/v1/datasets/{dataset}/portable/source-stream",
     path_params = DatasetPath,
@@ -1425,7 +1425,7 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_transport_route!(
-    LegacyJobsProjections,
+    JobsProjections,
     Get,
     "/v2/jobs/projections",
     path_params = NoParameters,
@@ -1436,33 +1436,33 @@ declare_transport_route!(
     request_content = WireContentType::WebSocket,
     response_content = WireContentType::WebSocket
 );
-impl WebSocketRouteContract for LegacyJobsProjections {
+impl WebSocketRouteContract for JobsProjections {
     type ClientTextMessage = NoParameters;
     type ClientBinaryMessage = NoParameters;
     type ServerTextMessage = JobProjectionEvent;
     type ServerBinaryMessage = NoParameters;
 }
-declare_transport_route!(LegacyJobsArtifact, Get, "/v1/jobs/{id}/artifacts/{name}",
+declare_transport_route!(JobsArtifact, Get, "/v1/jobs/{id}/artifacts/{name}",
         path_params = JobArtifactPath, query = NoParameters, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("*/*"));
-declare_transport_route!(LegacyJobsPreviewTile, Get,
+declare_transport_route!(JobsPreviewTile, Get,
         "/v1/jobs/{id}/preview/tiles/xy/{level}/{tileX}/{tileY}",
         path_params = JobPreviewTilePath, query = newvolim_protocol::LabelTileQuery, body = (),
         response = Vec<u8>, access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
-declare_transport_route!(LegacyJobsPreviewPlaneTile, Get,
+declare_transport_route!(JobsPreviewPlaneTile, Get,
         "/v1/jobs/{id}/preview/tiles/{plane}/{level}/{cut}/{tileU}/{tileV}",
         path_params = JobPreviewPlaneTilePath, query = newvolim_protocol::LabelTileQuery, body = (),
         response = Vec<u8>, access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
 
-declare_compat_json_route!(LegacyAnnotationSnapshotsList, Get,
+declare_compat_json_route!(AnnotationSnapshotsList, Get,
         "/v1/datasets/{dataset}/annotation-snapshots", path_params = DatasetPath,
         handler_path = String, query = NoParameters, body = (),
         response = Vec<newvolim_protocol::AnnotationSnapshotSummary>, access = AccessClass::Read);
 declare_compat_json_route!(
-    LegacyAnnotationSnapshotsCreate,
+    AnnotationSnapshotsCreate,
     Post,
     "/v1/datasets/{dataset}/annotation-snapshots",
     path_params = DatasetPath,
@@ -1472,11 +1472,11 @@ declare_compat_json_route!(
     response = newvolim_protocol::AnnotationSnapshot,
     access = AccessClass::Write
 );
-declare_compat_json_route!(LegacyMoviesList, Get, "/v1/datasets/{dataset}/movies",
+declare_compat_json_route!(MoviesList, Get, "/v1/datasets/{dataset}/movies",
         path_params = DatasetPath, handler_path = String, query = NoParameters, body = (),
         response = Vec<newvolim_protocol::MovieProjectSummary>, access = AccessClass::Read);
 declare_compat_json_route!(
-    LegacyMoviesCreate,
+    MoviesCreate,
     Post,
     "/v1/datasets/{dataset}/movies",
     path_params = DatasetPath,
@@ -1487,7 +1487,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacyMoviesGet,
+    MoviesGet,
     Get,
     "/v1/datasets/{dataset}/movies/{id}",
     path_params = DatasetItemPath,
@@ -1498,7 +1498,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyMoviesUpdate,
+    MoviesUpdate,
     Put,
     "/v1/datasets/{dataset}/movies/{id}",
     path_params = DatasetItemPath,
@@ -1509,7 +1509,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacyMoviesDelete,
+    MoviesDelete,
     Delete,
     "/v1/datasets/{dataset}/movies/{id}",
     path_params = DatasetItemPath,
@@ -1519,18 +1519,18 @@ declare_compat_json_route!(
     response = NoParameters,
     access = AccessClass::Write
 );
-declare_compat_transport_route!(LegacyMoviesThumbnail, Get,
+declare_compat_transport_route!(MoviesThumbnail, Get,
         "/v1/datasets/{dataset}/movies/{id}/keyframes/{keyframe}/thumbnail",
         path_params = DatasetMovieKeyframePath, handler_path = (String, String, String),
         query = NoParameters, body = (), response = Vec<u8>, access = AccessClass::Read,
         request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
 
-declare_compat_json_route!(LegacyBookmarksList, Get, "/v1/datasets/{dataset}/bookmarks",
+declare_compat_json_route!(BookmarksList, Get, "/v1/datasets/{dataset}/bookmarks",
         path_params = DatasetPath, handler_path = String, query = NoParameters, body = (),
         response = Vec<newvolim_protocol::BookmarkSummary>, access = AccessClass::Read);
 declare_compat_json_route!(
-    LegacyBookmarksCreate,
+    BookmarksCreate,
     Post,
     "/v1/datasets/{dataset}/bookmarks",
     path_params = DatasetPath,
@@ -1541,7 +1541,7 @@ declare_compat_json_route!(
     access = AccessClass::View
 );
 declare_compat_json_route!(
-    LegacyBookmarksGet,
+    BookmarksGet,
     Get,
     "/v1/datasets/{dataset}/bookmarks/{id}",
     path_params = DatasetItemPath,
@@ -1552,7 +1552,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyBookmarksUpdate,
+    BookmarksUpdate,
     Put,
     "/v1/datasets/{dataset}/bookmarks/{id}",
     path_params = DatasetItemPath,
@@ -1563,7 +1563,7 @@ declare_compat_json_route!(
     access = AccessClass::View
 );
 declare_compat_json_route!(
-    LegacyBookmarksDelete,
+    BookmarksDelete,
     Delete,
     "/v1/datasets/{dataset}/bookmarks/{id}",
     path_params = DatasetItemPath,
@@ -1574,7 +1574,7 @@ declare_compat_json_route!(
     access = AccessClass::View
 );
 declare_compat_json_route!(
-    LegacyBookmarksShare,
+    BookmarksShare,
     Post,
     "/v1/datasets/{dataset}/bookmarks/{id}/shares",
     path_params = DatasetItemPath,
@@ -1585,7 +1585,7 @@ declare_compat_json_route!(
     access = AccessClass::View
 );
 declare_compat_json_route!(
-    LegacySharedViewsCreate,
+    SharedViewsCreate,
     Post,
     "/v1/datasets/{dataset}/shared-views",
     path_params = DatasetPath,
@@ -1595,11 +1595,11 @@ declare_compat_json_route!(
     response = newvolim_protocol::ShareLink,
     access = AccessClass::View
 );
-declare_compat_json_route!(LegacySharedViewsList, Get, "/v1/datasets/{dataset}/shared-views",
+declare_compat_json_route!(SharedViewsList, Get, "/v1/datasets/{dataset}/shared-views",
         path_params = DatasetPath, handler_path = String, query = NoParameters, body = (),
         response = Vec<newvolim_protocol::SharedViewSummary>, access = AccessClass::Read);
 declare_compat_json_route!(
-    LegacySharedViewsGet,
+    SharedViewsGet,
     Get,
     "/v1/shared-views/{token}",
     path_params = TokenPath,
@@ -1610,7 +1610,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacySharedViewsRevoke,
+    SharedViewsRevoke,
     Delete,
     "/v1/shared-views/{token}",
     path_params = TokenPath,
@@ -1621,11 +1621,11 @@ declare_compat_json_route!(
     access = AccessClass::View
 );
 
-declare_compat_json_route!(LegacySamWorkAreaList, Get, "/v1/datasets/{dataset}/sam/work-areas",
+declare_compat_json_route!(SamWorkAreaList, Get, "/v1/datasets/{dataset}/sam/work-areas",
         path_params = DatasetPath, handler_path = String, query = NoParameters, body = (),
         response = Vec<newvolim_protocol::SamWorkArea>, access = AccessClass::Read);
 declare_compat_json_route!(
-    LegacySamWorkAreaCreate,
+    SamWorkAreaCreate,
     Post,
     "/v1/datasets/{dataset}/sam/work-areas",
     path_params = DatasetPath,
@@ -1636,7 +1636,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySamWorkAreaRead,
+    SamWorkAreaRead,
     Get,
     "/v1/datasets/{dataset}/sam/work-areas/{id}",
     path_params = DatasetItemPath,
@@ -1647,7 +1647,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacySamWorkAreaEdit,
+    SamWorkAreaEdit,
     Patch,
     "/v1/datasets/{dataset}/sam/work-areas/{id}",
     path_params = DatasetItemPath,
@@ -1658,7 +1658,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySamWorkAreaDelete,
+    SamWorkAreaDelete,
     Delete,
     "/v1/datasets/{dataset}/sam/work-areas/{id}",
     path_params = DatasetItemPath,
@@ -1669,7 +1669,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySamWorkAreaClear,
+    SamWorkAreaClear,
     Delete,
     "/v1/datasets/{dataset}/sam/work-areas/{id}/prompts",
     path_params = DatasetItemPath,
@@ -1679,13 +1679,13 @@ declare_compat_json_route!(
     response = newvolim_protocol::SamWorkArea,
     access = AccessClass::Write
 );
-declare_compat_transport_route!(LegacySamWorkAreaPreview, Get,
+declare_compat_transport_route!(SamWorkAreaPreview, Get,
         "/v1/datasets/{dataset}/sam/work-areas/{id}/preview", path_params = DatasetItemPath,
         handler_path = (String, String), query = NoParameters, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
 declare_compat_json_route!(
-    LegacySamMaskSessionCreate,
+    SamMaskSessionCreate,
     Post,
     "/v1/datasets/{dataset}/sam/mask-sessions",
     path_params = DatasetPath,
@@ -1695,14 +1695,14 @@ declare_compat_json_route!(
     response = newvolim_protocol::SamMaskSessionState,
     access = AccessClass::Write
 );
-declare_compat_transport_route!(LegacySamMaskSessionEdit, Patch,
+declare_compat_transport_route!(SamMaskSessionEdit, Patch,
         "/v1/datasets/{dataset}/sam/mask-sessions/{id}", path_params = DatasetItemPath,
         handler_path = (String, String), query = NoParameters, body = Vec<u8>,
         response = newvolim_protocol::SamMaskSessionState, access = AccessClass::Write,
         request_content = WireContentType::Binary("application/octet-stream"),
         response_content = WireContentType::Json);
 declare_compat_json_route!(
-    LegacySamMaskSessionDelete,
+    SamMaskSessionDelete,
     Delete,
     "/v1/datasets/{dataset}/sam/mask-sessions/{id}",
     path_params = DatasetItemPath,
@@ -1713,7 +1713,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySamAccept,
+    SamAccept,
     Post,
     "/v1/datasets/{dataset}/sam/accept",
     path_params = DatasetPath,
@@ -1724,7 +1724,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySamPropagationStart,
+    SamPropagationStart,
     Post,
     "/v1/datasets/{dataset}/sam/propagations",
     path_params = DatasetPath,
@@ -1735,7 +1735,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySamPropagationStatus,
+    SamPropagationStatus,
     Get,
     "/v1/datasets/{dataset}/sam/propagations/{id}",
     path_params = DatasetItemPath,
@@ -1746,7 +1746,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacySamPropagationCancel,
+    SamPropagationCancel,
     Delete,
     "/v1/datasets/{dataset}/sam/propagations/{id}",
     path_params = DatasetItemPath,
@@ -1756,14 +1756,14 @@ declare_compat_json_route!(
     response = newvolim_protocol::SamPropagationStatus,
     access = AccessClass::Write
 );
-declare_compat_transport_route!(LegacySamPropagationSlice, Get,
+declare_compat_transport_route!(SamPropagationSlice, Get,
         "/v1/datasets/{dataset}/sam/propagations/{id}/slices/{z}",
         path_params = DatasetPropagationSlicePath, handler_path = (String, String, u32),
         query = NoParameters, body = (), response = Vec<u8>, access = AccessClass::Read,
         request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
 declare_compat_json_route!(
-    LegacySamPropagationCorrect,
+    SamPropagationCorrect,
     Post,
     "/v1/datasets/{dataset}/sam/propagations/{id}/correct",
     path_params = DatasetItemPath,
@@ -1774,7 +1774,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySamPropagationCommit,
+    SamPropagationCommit,
     Post,
     "/v1/datasets/{dataset}/sam/propagations/{id}/commit",
     path_params = DatasetItemPath,
@@ -1784,14 +1784,14 @@ declare_compat_json_route!(
     response = newvolim_protocol::SamAcceptResponse,
     access = AccessClass::Write
 );
-declare_compat_transport_route!(LegacySamPreview, Post, "/v1/datasets/{dataset}/sam/preview",
+declare_compat_transport_route!(SamPreview, Post, "/v1/datasets/{dataset}/sam/preview",
         path_params = DatasetPath, handler_path = String, query = NoParameters,
         body = newvolim_protocol::SamPreviewRequest, response = Vec<u8>, access = AccessClass::Write,
         request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
 
 declare_compat_json_route!(
-    LegacyDatasetImageDescriptor,
+    DatasetImageDescriptor,
     Get,
     "/v1/datasets/{dataset}/image",
     path_params = DatasetPath,
@@ -1802,7 +1802,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyDatasetFeatures,
+    DatasetFeatures,
     Get,
     "/v1/datasets/{dataset}/features",
     path_params = DatasetPath,
@@ -1813,7 +1813,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyLabelsValue,
+    LabelsValue,
     Get,
     "/v1/datasets/{dataset}/labels/{label}/value",
     path_params = DatasetLabelPath,
@@ -1824,7 +1824,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyObjectsQuery,
+    ObjectsQuery,
     Get,
     "/v1/datasets/{dataset}/objects/{objects}",
     path_params = DatasetObjectsPath,
@@ -1835,7 +1835,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyObjectsRow,
+    ObjectsRow,
     Get,
     "/v1/datasets/{dataset}/objects/{objects}/rows/{row}",
     path_params = DatasetObjectRowPath,
@@ -1846,7 +1846,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyObjectsItem,
+    ObjectsItem,
     Get,
     "/v1/datasets/{dataset}/objects/{objects}/items/{id}",
     path_params = DatasetObjectItemPath,
@@ -1857,7 +1857,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyObjectsReview,
+    ObjectsReview,
     Get,
     "/v1/datasets/{dataset}/objects/{objects}/review",
     path_params = DatasetObjectsPath,
@@ -1868,7 +1868,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyObjectsReviewEdit,
+    ObjectsReviewEdit,
     Patch,
     "/v1/datasets/{dataset}/objects/{objects}/review",
     path_params = DatasetObjectsPath,
@@ -1879,7 +1879,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacyLabelsReview,
+    LabelsReview,
     Get,
     "/v1/datasets/{dataset}/labels/{label}/review",
     path_params = DatasetLabelPath,
@@ -1890,7 +1890,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyLabelsReviewEdit,
+    LabelsReviewEdit,
     Patch,
     "/v1/datasets/{dataset}/labels/{label}/review",
     path_params = DatasetLabelPath,
@@ -1901,7 +1901,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacyLabelsReviewItem,
+    LabelsReviewItem,
     Get,
     "/v1/datasets/{dataset}/labels/{label}/review/{id}",
     path_params = DatasetLabelItemPath,
@@ -1912,7 +1912,7 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
-    LegacyLabelsPaint,
+    LabelsPaint,
     Post,
     "/v1/datasets/{dataset}/labels/{label}/paint",
     path_params = DatasetLabelPath,
@@ -1923,7 +1923,7 @@ declare_compat_json_route!(
     access = AccessClass::Write
 );
 declare_compat_json_route!(
-    LegacySegmentationsTrash,
+    SegmentationsTrash,
     Delete,
     "/v1/datasets/{dataset}/segmentations/{name}",
     path_params = DatasetSegmentationPath,
@@ -1933,12 +1933,12 @@ declare_compat_json_route!(
     response = newvolim_protocol::TrashEntry,
     access = AccessClass::Write
 );
-declare_compat_json_route!(LegacySegmentationsTrashList, Get,
+declare_compat_json_route!(SegmentationsTrashList, Get,
         "/v1/datasets/{dataset}/segmentations/trash", path_params = DatasetPath,
         handler_path = String, query = NoParameters, body = (),
         response = Vec<newvolim_protocol::TrashEntry>, access = AccessClass::Read);
 declare_compat_json_route!(
-    LegacySegmentationsRestore,
+    SegmentationsRestore,
     Post,
     "/v1/datasets/{dataset}/segmentations/trash/{id}/restore",
     path_params = DatasetItemPath,
@@ -1948,11 +1948,11 @@ declare_compat_json_route!(
     response = newvolim_protocol::TrashEntry,
     access = AccessClass::Write
 );
-declare_compat_json_route!(LegacyDatasetRegions, Get, "/v1/datasets/{dataset}/regions",
+declare_compat_json_route!(DatasetRegions, Get, "/v1/datasets/{dataset}/regions",
         path_params = DatasetPath, handler_path = String, query = RegionQuery, body = (),
         response = Vec<newvolim_protocol::RegionCount>, access = AccessClass::Read);
 declare_compat_json_route!(
-    LegacyDatasetPlaneProfile,
+    DatasetPlaneProfile,
     Get,
     "/v1/datasets/{dataset}/profile/{plane}",
     path_params = DatasetPlanePath,
@@ -1963,17 +1963,17 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 
-declare_compat_transport_route!(LegacyDatasetZarr, Get,
+declare_compat_transport_route!(DatasetZarr, Get,
         "/v1/datasets/{dataset}/zarr/{*asset}", path_params = DatasetAssetPath,
         handler_path = (String, String), query = NoParameters, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/*"));
-declare_compat_transport_route!(LegacyDatasetsThumbnail, Get,
+declare_compat_transport_route!(DatasetsThumbnail, Get,
         "/v1/datasets/{dataset}/thumbnail", path_params = DatasetPath, handler_path = String,
         query = ThumbnailQuery, body = (), response = Vec<u8>, access = AccessClass::Read,
         request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
-declare_compat_transport_route!(LegacyLabelsRawPlaneTile, Get,
+declare_compat_transport_route!(LabelsRawPlaneTile, Get,
         "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tileU}/{tileV}",
         path_params = DatasetLabelTilePath,
         handler_path = (String, String, String, usize, u32, u32, u32),
@@ -1981,55 +1981,55 @@ declare_compat_transport_route!(LegacyLabelsRawPlaneTile, Get,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
 
-declare_route!(LEGACY_DISPLAY_CHANNELS, LegacyDisplayChannels, Get,
+declare_route!(DISPLAY_CHANNELS, DisplayChannels, Get,
         "/v1/datasets/{dataset}/channels", path_params = DatasetPath,
         query = NoParameters, body = (), response = Vec<LayerChannelSummary>, access = AccessClass::Read);
-declare_route!(LEGACY_DISPLAY_CHANNEL_EDIT, LegacyDisplayChannelEdit, Post,
+declare_route!(DISPLAY_CHANNEL_EDIT, DisplayChannelEdit, Post,
         "/v1/datasets/{dataset}/channels", path_params = DatasetPath,
         query = NoParameters, body = ChannelEdit, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DATASET_IMAGE_GROUP, LegacyDatasetImageGroup, Get,
+declare_route!(DATASET_IMAGE_GROUP, DatasetImageGroup, Get,
         "/v1/datasets/{dataset}/image-group", path_params = DatasetPath,
         query = NoParameters, body = (), response = Vec<GroupImage>, access = AccessClass::Read);
-declare_route!(LEGACY_DISPLAY_LAYER_ADD, LegacyDisplayLayerAdd, Post,
+declare_route!(DISPLAY_LAYER_ADD, DisplayLayerAdd, Post,
         "/v1/datasets/{dataset}/layers", path_params = DatasetPath,
         query = NoParameters, body = ImageInstanceAddRequest, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DISPLAY_LAYERS_STATE, LegacyDisplayLayersState, Put,
+declare_route!(DISPLAY_LAYERS_STATE, DisplayLayersState, Put,
         "/v1/datasets/{dataset}/layers/state", path_params = DatasetPath,
         query = NoParameters, body = ImageInstanceDisplayStateRequest, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DISPLAY_LAYER_REMOVE, LegacyDisplayLayerRemove, Delete,
+declare_route!(DISPLAY_LAYER_REMOVE, DisplayLayerRemove, Delete,
         "/v1/datasets/{dataset}/layers/{layer}", path_params = DatasetLayerPath,
         query = NoParameters, body = (), response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DISPLAY_LAYER_VISIBILITY, LegacyDisplayLayerVisibility, Put,
+declare_route!(DISPLAY_LAYER_VISIBILITY, DisplayLayerVisibility, Put,
         "/v1/datasets/{dataset}/layers/{layer}/visibility", path_params = DatasetLayerPath,
         query = NoParameters, body = LayerVisibility, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DISPLAY_LAYER_ORDER, LegacyDisplayLayerOrder, Put,
+declare_route!(DISPLAY_LAYER_ORDER, DisplayLayerOrder, Put,
         "/v1/datasets/{dataset}/layers/{layer}/order", path_params = DatasetLayerPath,
         query = NoParameters, body = ImageInstanceOrderEdit, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DISPLAY_LAYER_TRANSFORM, LegacyDisplayLayerTransform, Put,
+declare_route!(DISPLAY_LAYER_TRANSFORM, DisplayLayerTransform, Put,
         "/v1/datasets/{dataset}/layers/{layer}/transform", path_params = DatasetLayerPath,
         query = NoParameters, body = ImageInstanceTransformEdit, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DISPLAY_LAYER_PLACEMENT, LegacyDisplayLayerPlacement, Put,
+declare_route!(DISPLAY_LAYER_PLACEMENT, DisplayLayerPlacement, Put,
         "/v1/datasets/{dataset}/layers/{layer}/placement", path_params = DatasetLayerPath,
         query = NoParameters, body = ImageInstancePlacementEdit, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_route!(LEGACY_DISPLAY_COMPARISON_RESTORE, LegacyDisplayComparisonRestore, Post,
+declare_route!(DISPLAY_COMPARISON_RESTORE, DisplayComparisonRestore, Post,
         "/v1/datasets/{dataset}/layers/restore", path_params = DatasetPath,
         query = NoParameters, body = newvolim_protocol::ViewerSnapshot, response = Vec<LayerChannelSummary>, access = AccessClass::View);
-declare_transport_route!(LegacyDisplayInstanceOverlays, Post,
+declare_transport_route!(DisplayInstanceOverlays, Post,
         "/v1/datasets/{dataset}/instance-overlays", path_params = DatasetPath,
         query = NoParameters, body = Vec<ImageInstanceOverlays>, response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
-declare_transport_route!(LegacyObjectsMarkers3d, Get,
+declare_transport_route!(ObjectsMarkers3d, Get,
         "/v1/datasets/{dataset}/objects-3d", path_params = DatasetPath,
         query = newvolim_protocol::ObjectMarkersQuery, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
-declare_route!(LEGACY_ANNOTATIONS_PROJECTION, LegacyAnnotationsProjection, Get,
+declare_route!(ANNOTATIONS_PROJECTION, AnnotationsProjection, Get,
         "/v1/datasets/{dataset}/annotations/projection", path_params = DatasetPath,
         query = AnnotationSceneQuery, body = (), response = Vec<u32>, access = AccessClass::Read);
 declare_route!(
-    LEGACY_LANDMARKS_SURFACE_PICK,
-    LegacyLandmarksSurfacePick,
+    LANDMARKS_SURFACE_PICK,
+    LandmarksSurfacePick,
     Post,
     "/v1/datasets/{dataset}/landmarks/surface-pick",
     path_params = DatasetPath,
@@ -2038,12 +2038,12 @@ declare_route!(
     response = newvolim_protocol::LandmarkSurfacePickResponse,
     access = AccessClass::Read
 );
-declare_route!(LEGACY_ANNOTATIONS_ROI_TABLES, LegacyAnnotationsRoiTables, Get,
+declare_route!(ANNOTATIONS_ROI_TABLES, AnnotationsRoiTables, Get,
         "/v1/datasets/{dataset}/annotations/roi-tables", path_params = DatasetPath,
         query = NoParameters, body = (), response = Vec<RoiTableSummary>, access = AccessClass::Read);
 declare_route!(
-    LEGACY_ANNOTATIONS_SAVE,
-    LegacyAnnotationsSave,
+    ANNOTATIONS_SAVE,
+    AnnotationsSave,
     Post,
     "/v1/datasets/{dataset}/annotations/{layer}/save",
     path_params = DatasetLayerPath,
@@ -2053,8 +2053,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_SAVE_TO,
-    LegacyAnnotationsSaveTo,
+    ANNOTATIONS_SAVE_TO,
+    AnnotationsSaveTo,
     Post,
     "/v1/datasets/{dataset}/annotations/{layer}/save-to",
     path_params = DatasetLayerPath,
@@ -2064,8 +2064,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_SAVE_ROI,
-    LegacyAnnotationsSaveRoi,
+    ANNOTATIONS_SAVE_ROI,
+    AnnotationsSaveRoi,
     Post,
     "/v1/datasets/{dataset}/annotations/{layer}/save-roi",
     path_params = DatasetLayerPath,
@@ -2075,8 +2075,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_RENEST,
-    LegacyAnnotationsRenest,
+    ANNOTATIONS_RENEST,
+    AnnotationsRenest,
     Post,
     "/v1/datasets/{dataset}/annotations/{layer}/renest",
     path_params = DatasetLayerPath,
@@ -2087,8 +2087,8 @@ declare_route!(
 );
 
 declare_route!(
-    LEGACY_ANNOTATIONS_INSTANCE_SOURCES,
-    LegacyAnnotationsInstanceSources,
+    ANNOTATIONS_INSTANCE_SOURCES,
+    AnnotationsInstanceSources,
     Get,
     "/v1/datasets/{dataset}/annotations/instances",
     path_params = DatasetPath,
@@ -2097,10 +2097,10 @@ declare_route!(
     response = InstanceAnnotationSources,
     access = AccessClass::Read
 );
-declare_route!(LEGACY_ANNOTATIONS_INSTANCE_OWNERS, LegacyAnnotationsInstanceOwners, Get, "/v1/datasets/{dataset}/annotations/instance-owners", path_params = DatasetPath, query = InstanceAnnotationQuery, body = (), response = Vec<(u64, newvolim_protocol::ImageAnnotationOwner)>, access = AccessClass::Read);
+declare_route!(ANNOTATIONS_INSTANCE_OWNERS, AnnotationsInstanceOwners, Get, "/v1/datasets/{dataset}/annotations/instance-owners", path_params = DatasetPath, query = InstanceAnnotationQuery, body = (), response = Vec<(u64, newvolim_protocol::ImageAnnotationOwner)>, access = AccessClass::Read);
 declare_route!(
-    LEGACY_PHYSICAL_OBJECTS_LIST,
-    LegacyPhysicalObjectsList,
+    PHYSICAL_OBJECTS_LIST,
+    PhysicalObjectsList,
     Get,
     "/v1/datasets/{dataset}/physical-objects",
     path_params = DatasetPath,
@@ -2110,8 +2110,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_PHYSICAL_OBJECTS_IMPORT,
-    LegacyPhysicalObjectsImport,
+    PHYSICAL_OBJECTS_IMPORT,
+    PhysicalObjectsImport,
     Post,
     "/v1/datasets/{dataset}/physical-objects",
     path_params = DatasetPath,
@@ -2121,8 +2121,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_PHYSICAL_OBJECTS_CLEAR,
-    LegacyPhysicalObjectsClear,
+    PHYSICAL_OBJECTS_CLEAR,
+    PhysicalObjectsClear,
     Delete,
     "/v1/datasets/{dataset}/physical-objects",
     path_params = DatasetPath,
@@ -2132,8 +2132,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_PHYSICAL_OBJECTS_DISPLAY,
-    LegacyPhysicalObjectsDisplay,
+    PHYSICAL_OBJECTS_DISPLAY,
+    PhysicalObjectsDisplay,
     Patch,
     "/v1/datasets/{dataset}/physical-objects/{id}",
     path_params = DatasetObjectIdPath,
@@ -2143,8 +2143,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_PHYSICAL_OBJECTS_DELETE,
-    LegacyPhysicalObjectsDelete,
+    PHYSICAL_OBJECTS_DELETE,
+    PhysicalObjectsDelete,
     Delete,
     "/v1/datasets/{dataset}/physical-objects/{id}",
     path_params = DatasetObjectIdPath,
@@ -2153,10 +2153,10 @@ declare_route!(
     response = PhysicalObjectDocument,
     access = AccessClass::Write
 );
-declare_route!(LEGACY_ANNOTATIONS_LAYERS, LegacyAnnotationsLayers, Get, "/v1/datasets/{dataset}/annotations", path_params = DatasetPath, query = NoParameters, body = (), response = Vec<AnnotationLayerResponse>, access = AccessClass::Read);
+declare_route!(ANNOTATIONS_LAYERS, AnnotationsLayers, Get, "/v1/datasets/{dataset}/annotations", path_params = DatasetPath, query = NoParameters, body = (), response = Vec<AnnotationLayerResponse>, access = AccessClass::Read);
 declare_route!(
-    LEGACY_ANNOTATIONS_LAYER_CREATE,
-    LegacyAnnotationsLayerCreate,
+    ANNOTATIONS_LAYER_CREATE,
+    AnnotationsLayerCreate,
     Post,
     "/v1/datasets/{dataset}/annotations",
     path_params = DatasetPath,
@@ -2166,8 +2166,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_ROI_IMPORT,
-    LegacyAnnotationsRoiImport,
+    ANNOTATIONS_ROI_IMPORT,
+    AnnotationsRoiImport,
     Post,
     "/v1/datasets/{dataset}/annotations/roi-tables/{name}",
     path_params = DatasetNamePath,
@@ -2177,8 +2177,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_LAYER,
-    LegacyAnnotationsLayer,
+    ANNOTATIONS_LAYER,
+    AnnotationsLayer,
     Get,
     "/v1/datasets/{dataset}/annotations/{layer}",
     path_params = DatasetLayerPath,
@@ -2188,8 +2188,8 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_ADD,
-    LegacyAnnotationsAdd,
+    ANNOTATIONS_ADD,
+    AnnotationsAdd,
     Post,
     "/v1/datasets/{dataset}/annotations/{layer}",
     path_params = DatasetLayerPath,
@@ -2199,8 +2199,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_LAYER_DELETE,
-    LegacyAnnotationsLayerDelete,
+    ANNOTATIONS_LAYER_DELETE,
+    AnnotationsLayerDelete,
     Delete,
     "/v1/datasets/{dataset}/annotations/{layer}",
     path_params = DatasetLayerPath,
@@ -2209,12 +2209,12 @@ declare_route!(
     response = NoParameters,
     access = AccessClass::Write
 );
-declare_transport_route!(LegacyAnnotationsGeojsonExport, Get, "/v1/datasets/{dataset}/annotations/{layer}/geojson", path_params = DatasetLayerPath, query = NoParameters, body = (), response = Vec<u8>, access = AccessClass::Read, request_content = WireContentType::Json, response_content = WireContentType::Binary("application/geo+json"));
-declare_transport_route!(LegacyAnnotationsGeojsonImport, Put, "/v1/datasets/{dataset}/annotations/{layer}/geojson", path_params = DatasetLayerPath, query = NoParameters, body = Vec<u8>, response = AnnotationLayerResponse, access = AccessClass::Write, request_content = WireContentType::Binary("application/geo+json"), response_content = WireContentType::Json);
-declare_route!(LEGACY_ANNOTATIONS_STATE_REPLACE, LegacyAnnotationsStateReplace, Put, "/v1/datasets/{dataset}/annotations/{layer}/state", path_params = DatasetLayerPath, query = NoParameters, body = Vec<QuPathAnnotation>, response = AnnotationLayerResponse, access = AccessClass::Write);
+declare_transport_route!(AnnotationsGeojsonExport, Get, "/v1/datasets/{dataset}/annotations/{layer}/geojson", path_params = DatasetLayerPath, query = NoParameters, body = (), response = Vec<u8>, access = AccessClass::Read, request_content = WireContentType::Json, response_content = WireContentType::Binary("application/geo+json"));
+declare_transport_route!(AnnotationsGeojsonImport, Put, "/v1/datasets/{dataset}/annotations/{layer}/geojson", path_params = DatasetLayerPath, query = NoParameters, body = Vec<u8>, response = AnnotationLayerResponse, access = AccessClass::Write, request_content = WireContentType::Binary("application/geo+json"), response_content = WireContentType::Json);
+declare_route!(ANNOTATIONS_STATE_REPLACE, AnnotationsStateReplace, Put, "/v1/datasets/{dataset}/annotations/{layer}/state", path_params = DatasetLayerPath, query = NoParameters, body = Vec<QuPathAnnotation>, response = AnnotationLayerResponse, access = AccessClass::Write);
 declare_route!(
-    LEGACY_DISPLAY_ANNOTATION_VISIBILITY,
-    LegacyDisplayAnnotationVisibility,
+    DISPLAY_ANNOTATION_VISIBILITY,
+    DisplayAnnotationVisibility,
     Put,
     "/v1/datasets/{dataset}/annotations/{layer}/visibility",
     path_params = DatasetLayerPath,
@@ -2224,8 +2224,8 @@ declare_route!(
     access = AccessClass::View
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_UPDATE,
-    LegacyAnnotationsUpdate,
+    ANNOTATIONS_UPDATE,
+    AnnotationsUpdate,
     Put,
     "/v1/datasets/{dataset}/annotations/{layer}/{id}",
     path_params = DatasetAnnotationPath,
@@ -2235,8 +2235,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_DELETE,
-    LegacyAnnotationsDelete,
+    ANNOTATIONS_DELETE,
+    AnnotationsDelete,
     Delete,
     "/v1/datasets/{dataset}/annotations/{layer}/{id}",
     path_params = DatasetAnnotationPath,
@@ -2246,8 +2246,8 @@ declare_route!(
     access = AccessClass::Write
 );
 declare_route!(
-    LEGACY_ANNOTATIONS_DETACH,
-    LegacyAnnotationsDetach,
+    ANNOTATIONS_DETACH,
+    AnnotationsDetach,
     Post,
     "/v1/datasets/{dataset}/annotations/{layer}/{id}/detach",
     path_params = DatasetAnnotationPath,

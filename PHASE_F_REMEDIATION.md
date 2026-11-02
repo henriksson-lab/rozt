@@ -170,5 +170,5 @@ Focused release evidence is recorded after the minimal/default/selected matrix b
 - [x] Native UI/server release checks and focused invariant suites pass.
 - [x] Module size, semantic coupling, semantic visibility, formatting, diff, and actionable lint gates
   pass with no unowned exception.
-- [ ] Three fresh parallel audits find no actionable correctness or ownership issue.
-- [ ] ROZT and `rust_refactor` are checkpointed with clean worktrees.
+- [x] Three fresh parallel audits find no actionable correctness or ownership issue.
+- [x] ROZT and `rust_refactor` are checkpointed with clean worktrees.

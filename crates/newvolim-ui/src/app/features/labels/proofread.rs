@@ -5,16 +5,20 @@
 //! saw; a 409 (another edit got there first) refreshes the status and says so.
 
 use crate::api;
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
     LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintTarget, LabelSummary,
     SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
 };
-use crate::app::feature_store::LayerId;
-use crate::app::http_client::{get_route, post_route};
-use crate::app::{
-    spawn_local, AnnotationCommand, AnnotationTool, FeatureCommand, LabelUiState, Plane, Session,
-};
+use crate::app::features::labels::ui_state::LabelUiState;
+use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::feature_store::LayerId;
+use crate::app::services::http_client::{get_route, post_route};
+use crate::app::services::session::Session;
+use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 
 fn typed_display_entity(
     summary: &LabelSummary,
@@ -275,10 +279,10 @@ impl Session {
             }
         }
         if id == 0 {
-            self.status.set("No label at this position".into());
+            self.set_ui_status("No label at this position");
             return;
         }
-        self.status.set(if has_map {
+        self.set_ui_status(if has_map {
             format!("Selected {name} · segment {id}")
         } else {
             format!("Selected {name} · ID {id}")
@@ -370,7 +374,7 @@ impl Session {
                     has_map,
                 },
             ));
-        self.status.set(match id {
+        self.set_ui_status(match id {
             None => "No label selected".into(),
             Some(id) if has_map => format!("Selected {name} · segment {id}"),
             Some(id) => format!("Selected {name} · ID {id}"),
@@ -735,7 +739,7 @@ impl Session {
             conflict_policy: conflict,
         };
         let dataset = identity.route_name.clone();
-        let target = match api::route_target::<newvolim_api_contracts::endpoints::LegacyLabelsPaint>(
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::LabelsPaint>(
             &self.origin.get_untracked(),
             &newvolim_api_contracts::endpoints::DatasetLabelPath {
                 dataset: dataset.clone(),
@@ -777,20 +781,19 @@ impl Session {
                             format!("ID {}", response.target_id)
                         }
                     ));
-                    let inspect =
-                        api::route_target::<newvolim_api_contracts::endpoints::LegacyLabelsValue>(
-                            &self.origin.get_untracked(),
-                            &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                                dataset: dataset.clone(),
-                                label: name.clone(),
-                            },
-                            &newvolim_api_contracts::endpoints::LabelValueQuery {
-                                x: request.sample_xyz[0],
-                                y: request.sample_xyz[1],
-                                z: request.sample_xyz[2],
-                                t: request.timepoint,
-                            },
-                        );
+                    let inspect = api::route_target::<newvolim_api_contracts::endpoints::LabelsValue>(
+                        &self.origin.get_untracked(),
+                        &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                            dataset: dataset.clone(),
+                            label: name.clone(),
+                        },
+                        &newvolim_api_contracts::endpoints::LabelValueQuery {
+                            x: request.sample_xyz[0],
+                            y: request.sample_xyz[1],
+                            z: request.sample_xyz[2],
+                            t: request.timepoint,
+                        },
+                    );
                     if let Ok(value) = match inspect {
                         Ok(target) => get_route(&target).await,
                         Err(error) => Err(error.into()),

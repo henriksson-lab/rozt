@@ -199,7 +199,11 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
     fn evict_to_budget(&mut self) -> Vec<K> {
         let mut evicted = Vec::new();
         let mut skipped = 0;
-        while self.total_weight > self.budget && self.order.len() > 1 {
+        // The budget is a hard admission bound, not a target which may be exceeded by the
+        // newest/only entry.  Pins are the sole exception: callers explicitly keep a presented
+        // resource alive until its guard is dropped.  In particular, an unpinned value larger
+        // than the whole cache evicts itself and never becomes resident in the adapter.
+        while self.total_weight > self.budget && !self.order.is_empty() {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -278,6 +282,24 @@ mod tests {
         assert_eq!(policy.preload("b", 3), vec!["b"]);
         assert!(policy.unpin(&"a").is_empty());
         assert_eq!(policy.preload("c", 4), vec!["a"]);
+    }
+
+    #[test]
+    fn an_oversized_unpinned_entry_is_not_admitted() {
+        let mut policy = BoundedCachePolicy::new(4);
+        assert_eq!(policy.preload("too-large", 5), vec!["too-large"]);
+        assert!(!policy.contains(&"too-large"));
+        assert_eq!(policy.metrics().weight, 0);
+    }
+
+    #[test]
+    fn an_explicit_pin_is_the_only_budget_exception() {
+        let mut policy = BoundedCachePolicy::new(4);
+        policy.pin("visible");
+        assert!(policy.preload("visible", 5).is_empty());
+        assert_eq!(policy.metrics().weight, 5);
+        assert_eq!(policy.unpin(&"visible"), vec!["visible"]);
+        assert_eq!(policy.metrics().weight, 0);
     }
 
     #[test]

@@ -11,9 +11,10 @@ use crate::app::{
     api, apply_saved_pane, effective_placement, instance_overlays, load_gate, save_gate,
     save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
     HashMap, HashSet, MeasurementLut, ObjectDisplayMode, RawChunkCache, RawLabelTileCache,
-    RawSourcePlanCache, Renderer, Session, WorkspaceRequestIdentity,
+    RawSourcePlanCache, Session, WorkspaceRequestIdentity,
 };
 use crate::lifecycle::RequestToken;
+use crate::workspace_presentation::Renderer;
 use leptos::prelude::*;
 
 fn movie_label_mode(value: Label3dMode) -> MovieSelectedLabel3dMode {
@@ -118,7 +119,7 @@ impl Session {
         spawn_local(async move {
             let result = async {
                 let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyAnnotationSnapshotsList,
+                    newvolim_api_contracts::endpoints::AnnotationSnapshotsList,
                 >(
                     &identity.origin,
                     &newvolim_api_contracts::endpoints::DatasetPath { dataset },
@@ -658,14 +659,13 @@ impl Session {
         let presentation = self.presentation_store();
         spawn_local(async move {
             let result = async {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::LegacyMoviesList>(
-                        &identity.origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: identity.route_name.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    )?;
+                let target = api::route_target::<newvolim_api_contracts::endpoints::MoviesList>(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: identity.route_name.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
                 get_route(&target).await
             }
             .await;
@@ -1062,7 +1062,7 @@ impl Session {
         spawn_local(async move {
             let result = async {
                 let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayComparisonRestore,
+                    newvolim_api_contracts::endpoints::DisplayComparisonRestore,
                 >(
                     &identity.origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {

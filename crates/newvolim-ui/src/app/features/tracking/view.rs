@@ -11,15 +11,18 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::JsCast;
 
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{self, *};
-use crate::app::feature_store::{FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId};
-use crate::app::{
-    download_bytes, get_route, patch_route, post_route, ObjectDisplayMode, PanePreset, Plane,
-    Session,
+use crate::app::services::feature_store::{
+    FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId,
 };
+use crate::app::services::http_client::{download_bytes, get_route, patch_route, post_route};
+use crate::app::services::session::Session;
+use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };
+use crate::ui_capabilities::PaneCapability as PanePreset;
 use newvolim_protocol::TrailOverlay;
 
 /// Which part of the lineage around the selected track the trails and series cover.

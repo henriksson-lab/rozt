@@ -78,6 +78,22 @@ pub enum ToolWorkspace {
 }
 
 impl ToolCapability {
+    pub const fn is_sam_brush(self) -> bool {
+        matches!(
+            self,
+            Self::SamBrushAdd
+                | Self::SamBrushSubtract
+                | Self::SamBrushErase
+                | Self::SamCorrectionAdd
+                | Self::SamCorrectionRemove
+                | Self::SamCorrectionPick
+        )
+    }
+
+    pub const fn is_sam(self) -> bool {
+        matches!(self.workspace(), ToolWorkspace::Sam)
+    }
+
     pub const fn workspace(self) -> ToolWorkspace {
         match self {
             Self::Pan | Self::Profile => ToolWorkspace::Global,
@@ -920,6 +936,18 @@ mod tests {
         assert_eq!(
             capability(UiCapability::WorkspacePage(WorkspacePageCapability::Plates)).compiled(),
             cfg!(feature = "ui-page-plates")
+        );
+    }
+
+    #[test]
+    fn state_dependent_ribbons_include_their_discovery_overlay() {
+        assert!(
+            !compiled(UiCapability::Ribbon(RibbonCapability::Proofread))
+                || compiled(UiCapability::Overlay(OverlayCapability::Labels))
+        );
+        assert!(
+            !compiled(UiCapability::Ribbon(RibbonCapability::Tracking))
+                || compiled(UiCapability::Overlay(OverlayCapability::Tracking))
         );
     }
 

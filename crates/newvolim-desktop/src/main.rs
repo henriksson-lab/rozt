@@ -3,16 +3,17 @@
 use std::{path::Path, sync::Mutex};
 
 use newvolim_portable::routes::{
-    annotation_placements, cache_pickable_depth, desktop_frame_size, direct_route_frame,
-    direct_route_physical_rays, native_portable_camera_draw_for_session,
-    native_portable_draw_for_session, native_portable_scene_camera_draw_for_session,
-    palace_scene_slice_rgba, palace_slice_aspect_ratios, palace_slice_payload,
-    pick_local_dataset_annotation, pick_native_portable_annotation_for_session,
-    pick_native_portable_scene_annotation_for_session, project_session_annotation_words,
-    render_native_portable_scene_camera_draw_for_session, AnnotationPickPayload,
-    AnnotationPickRequest, AnnotationPlacement, ChannelStateInput, ChannelStateInputExt,
-    FramePayload, NativeLayerAdmission, NativePortableDrawRequest, NativePortablePickRequest,
-    NativePortableScenePickRequest, OrthogonalPayload, PickableDepthCache,
+    annotation_placements, cache_pickable_depth, desktop_frame_size,
+    direct_route_frame_with_receipt, direct_route_physical_rays,
+    native_portable_camera_draw_for_session, native_portable_draw_for_session,
+    native_portable_scene_camera_draw_for_session, palace_scene_slice_rgba,
+    palace_slice_aspect_ratios, palace_slice_payload, pick_local_dataset_annotation,
+    pick_native_portable_annotation_for_session, pick_native_portable_scene_annotation_for_session,
+    project_session_annotation_words, render_native_portable_scene_camera_draw_for_session,
+    AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement, ChannelStateInput,
+    ChannelStateInputExt, FramePayload, NativeLayerAdmission, NativePortableDrawRequest,
+    NativePortablePickRequest, NativePortableScenePickRequest, OrthogonalPayload,
+    PickableDepthCache,
 };
 use newvolim_portable::session::{
     LoadedLocalChunk, LocalLayerChunkPlan, LocalLayerRenderRequest, LocalSession, SessionSummary,
@@ -484,7 +485,7 @@ fn render_native_portable_camera_draw(
     };
     let packet = native_portable_camera_draw_for_session(request, &owned)?;
     let rays = direct_route_physical_rays(&owned, &packet)?;
-    let frame = direct_route_frame(&owned, &packet, &rays)?;
+    let (frame, _receipt) = direct_route_frame_with_receipt(&owned, &packet, &rays)?;
     FramePayload::portable_frame_attachments(frame.attachments)
 }
 
@@ -1073,8 +1074,7 @@ mod tests {
         }
         assert!(api.contains("/v1/frames") && api.contains("/channels") && api.contains("/layers"));
         assert!(
-            rendering.contains("LegacyPortablePlan")
-                && rendering.contains("post_route(&plan_target"),
+            rendering.contains("PortablePlan") && rendering.contains("post_route(&plan_target"),
             "the page runs client-side residency against the server's routes"
         );
         assert!(

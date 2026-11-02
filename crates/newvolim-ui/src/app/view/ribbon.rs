@@ -4,17 +4,23 @@
 
 use std::collections::HashSet;
 
+use super::overlay_components::sam_prompts_can_preview;
 use crate::api::{
     AnnotationLayerKind, OrthogonalPlane, SamAcceptMode, SamPropagationDirection,
     SamPropagationState,
 };
+use crate::app::core::Camera;
 use crate::app::feature_store::LayerId;
-use crate::app::{
-    annotation_tool_icon, compiled_capabilities, sam_prompts_can_preview, AnnotationCommand,
-    AnnotationTool, Camera, FeatureCommand, PanePreset, Renderer, Session, TrackScope,
-    UiCapability, UiCapabilityClass, ViewMode,
+use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::feature_store::FeatureCommand;
+use crate::app::services::session::Session;
+use crate::app::tool_icon::annotation_tool_icon;
+use crate::tracking_state::TrackScope;
+use crate::ui_capabilities::{
+    capability, compiled, compiled_capabilities, PaneCapability as PanePreset,
+    ToolCapability as AnnotationTool, ToolWorkspace, UiCapability, UiCapabilityClass,
 };
-use crate::ui_capabilities::{capability, compiled, ToolWorkspace};
+use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
 
 pub use crate::ui_capabilities::RibbonCapability as RibbonTab;
@@ -30,26 +36,98 @@ fn mount_ribbon_tab(tab: RibbonTab, is_2d: Signal<bool>) -> AnyView {
     if !spec.compiled() {
         return view! { <span class="capability-unavailable">{format!("{} is unavailable", spec.label)}</span> }.into_any();
     }
-    match spec.capability {
-        UiCapability::Ribbon(RibbonTab::View) => view! { <ViewTab is_2d=is_2d/> }.into_any(),
-        #[cfg(feature = "ui-ribbon-annotations")]
-        UiCapability::Ribbon(RibbonTab::Annotate) => view! { <AnnotateTab/> }.into_any(),
-        #[cfg(feature = "ui-ribbon-landmarks")]
-        UiCapability::Ribbon(RibbonTab::Landmarks) => view! { <LandmarksTab/> }.into_any(),
-        #[cfg(feature = "ui-ribbon-vessel")]
-        UiCapability::Ribbon(RibbonTab::VesselTrace) => {
-            view! { <crate::app::vessel_tracing::VesselTraceTab/> }.into_any()
-        }
-        #[cfg(feature = "ui-ribbon-sam")]
-        UiCapability::Ribbon(RibbonTab::Sam) => view! { <SamTab/> }.into_any(),
-        #[cfg(feature = "ui-ribbon-tracking")]
-        UiCapability::Ribbon(RibbonTab::Tracking) => view! { <TrackingTab/> }.into_any(),
-        #[cfg(feature = "ui-ribbon-labels")]
-        UiCapability::Ribbon(RibbonTab::Proofread) => {
-            view! { <crate::app::proofread::ProofreadTab/> }.into_any()
-        }
-        _ => view! { <span class="capability-unavailable">"Ribbon unavailable"</span> }.into_any(),
-    }
+    RIBBON_ADAPTERS
+        .iter()
+        .find(|adapter| adapter.tab == tab)
+        .map(|adapter| (adapter.mount)(is_2d))
+        .unwrap_or_else(|| {
+            view! { <span class="capability-unavailable">"Ribbon unavailable"</span> }.into_any()
+        })
+}
+
+#[derive(Clone, Copy)]
+struct RibbonAdapter {
+    tab: RibbonTab,
+    mount: fn(Signal<bool>) -> AnyView,
+}
+
+fn mount_view_tab(is_2d: Signal<bool>) -> AnyView {
+    view! { <ViewTab is_2d=is_2d/> }.into_any()
+}
+#[cfg(feature = "ui-ribbon-annotations")]
+fn mount_annotate_tab(_: Signal<bool>) -> AnyView {
+    view! { <AnnotateTab/> }.into_any()
+}
+#[cfg(feature = "ui-ribbon-landmarks")]
+fn mount_landmarks_tab(_: Signal<bool>) -> AnyView {
+    view! { <LandmarksTab/> }.into_any()
+}
+#[cfg(feature = "ui-ribbon-vessel")]
+fn mount_vessel_tab(_: Signal<bool>) -> AnyView {
+    view! { <crate::app::vessel_tracing::VesselTraceTab/> }.into_any()
+}
+#[cfg(feature = "ui-ribbon-sam")]
+fn mount_sam_tab(_: Signal<bool>) -> AnyView {
+    view! { <SamTab/> }.into_any()
+}
+#[cfg(feature = "ui-ribbon-tracking")]
+fn mount_tracking_tab(_: Signal<bool>) -> AnyView {
+    view! { <TrackingTab/> }.into_any()
+}
+#[cfg(feature = "ui-ribbon-labels")]
+fn mount_proofread_tab(_: Signal<bool>) -> AnyView {
+    view! { <crate::app::proofread::ProofreadTab/> }.into_any()
+}
+
+static RIBBON_ADAPTERS: &[RibbonAdapter] = &[
+    RibbonAdapter {
+        tab: RibbonTab::View,
+        mount: mount_view_tab,
+    },
+    #[cfg(feature = "ui-ribbon-annotations")]
+    RibbonAdapter {
+        tab: RibbonTab::Annotate,
+        mount: mount_annotate_tab,
+    },
+    #[cfg(feature = "ui-ribbon-landmarks")]
+    RibbonAdapter {
+        tab: RibbonTab::Landmarks,
+        mount: mount_landmarks_tab,
+    },
+    #[cfg(feature = "ui-ribbon-vessel")]
+    RibbonAdapter {
+        tab: RibbonTab::VesselTrace,
+        mount: mount_vessel_tab,
+    },
+    #[cfg(feature = "ui-ribbon-sam")]
+    RibbonAdapter {
+        tab: RibbonTab::Sam,
+        mount: mount_sam_tab,
+    },
+    #[cfg(feature = "ui-ribbon-tracking")]
+    RibbonAdapter {
+        tab: RibbonTab::Tracking,
+        mount: mount_tracking_tab,
+    },
+    #[cfg(feature = "ui-ribbon-labels")]
+    RibbonAdapter {
+        tab: RibbonTab::Proofread,
+        mount: mount_proofread_tab,
+    },
+];
+
+fn assert_ribbon_adapter_parity() {
+    assert!(
+        compiled_capabilities(UiCapabilityClass::Ribbon).all(|spec| {
+            let UiCapability::Ribbon(tab) = spec.capability else {
+                return false;
+            };
+            RIBBON_ADAPTERS.iter().any(|adapter| adapter.tab == tab)
+        })
+    );
+    assert!(RIBBON_ADAPTERS
+        .iter()
+        .all(|adapter| capability(UiCapability::Ribbon(adapter.tab)).compiled()));
 }
 
 fn select_tool(session: Session, tool: AnnotationTool) {
@@ -83,6 +161,7 @@ pub(in crate::app) fn RibbonGroup(label: &'static str, children: Children) -> im
 
 #[component]
 pub fn Ribbon() -> impl IntoView {
+    assert_ribbon_adapter_parity();
     let session = expect_context::<Session>();
     let tab = RwSignal::new(RibbonTab::View);
     let collapsed = RwSignal::new(false);

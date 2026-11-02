@@ -2,15 +2,25 @@
 
 use crate::api::{ObjectOverlayRequest, PerPlane, SelectedLabel3dRequest};
 use crate::app::feature_store::{FeatureEffects, LayerId};
+use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
 use crate::app::{
     Arc, DatasetTabId, FeatureCommand, FrameGate, GateClause, GateEditorState, GatePlotKind,
     GatePlotResponse, GatePlotSpec, HashMap, LabelPaintConflictPolicy, LineProfileResponse,
-    LineProfileView, MeasurementLut, MeasurementUiState, ObjectContextMenu, ObjectManifestSnapshot,
-    ObjectPresentation, ObjectRuntime, ObjectUiState, Plane, ProofTool, ProofreadState, SeedSide,
-    TrackGate, TrackStat,
+    MeasurementLut, MeasurementUiState, ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime,
+    ObjectUiState, Plane, ProofTool, ProofreadState, SeedSide, TrackGate, TrackStat,
 };
 use crate::measurement_gate::{accepts_completion, apply_gate_command, GateCommand};
 use leptos::prelude::*;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct LineProfileView {
+    pub(in crate::app) plane: crate::api::OrthogonalPlane,
+    pub(in crate::app) line: [[f64; 2]; 2],
+    pub(in crate::app) level: u32,
+    pub(in crate::app) response: Option<crate::api::LineProfileResponse>,
+    pub(in crate::app) loading: bool,
+    pub(in crate::app) error: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct ObjectMarkerCacheKey {

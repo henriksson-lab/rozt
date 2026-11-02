@@ -944,7 +944,7 @@ async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStor
     let Ok(initial) = jobs.job_projection() else {
         return;
     };
-    if send_ws_text::<endpoints::LegacyJobsProjections>(&mut socket, &initial)
+    if send_ws_text::<endpoints::JobsProjections>(&mut socket, &initial)
         .await
         .is_err()
     {
@@ -952,7 +952,7 @@ async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStor
     }
     loop {
         let event = tokio::select! {
-            message = receive_ws::<endpoints::LegacyJobsProjections>(&mut socket, MAX_SOCKET_REQUEST_BYTES) => match message {
+            message = receive_ws::<endpoints::JobsProjections>(&mut socket, MAX_SOCKET_REQUEST_BYTES) => match message {
                 None | Some(Err(_)) | Some(Ok(InboundWebSocket::Closed)) => break,
                 _ => None,
             },
@@ -963,7 +963,7 @@ async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStor
             },
         };
         let Some(event) = event else { continue };
-        if send_ws_text::<endpoints::LegacyJobsProjections>(&mut socket, &event)
+        if send_ws_text::<endpoints::JobsProjections>(&mut socket, &event)
             .await
             .is_err()
         {
@@ -1804,7 +1804,7 @@ fn job_log(
 pub(super) async fn job_artifact(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobArtifactPath>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyJobsArtifact>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::JobsArtifact>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::JobArtifactPath { id, name } = path;
     let path = state
         .jobs
@@ -1841,7 +1841,7 @@ pub(super) async fn job_artifact(
         .map_err(|error| {
             CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         })?;
-    BinaryRouteResponse::<endpoints::LegacyJobsArtifact>::from_response(response)
+    BinaryRouteResponse::<endpoints::JobsArtifact>::from_response(response)
 }
 
 async fn persisted_job_mutation<R, F>(
@@ -1984,7 +1984,7 @@ pub(super) async fn job_label_preview_tile(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPreviewTilePath>,
     Query(query): Query<LabelTileQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyJobsPreviewTile>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::JobsPreviewTile>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::JobPreviewTilePath {
         id,
         level,
@@ -2016,7 +2016,7 @@ pub(super) async fn job_label_preview_tile(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    BinaryRouteResponse::<endpoints::LegacyJobsPreviewTile>::from_parts(
+    BinaryRouteResponse::<endpoints::JobsPreviewTile>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
@@ -2029,7 +2029,7 @@ pub(super) async fn job_label_preview_plane_tile(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPreviewPlaneTilePath>,
     Query(query): Query<LabelTileQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyJobsPreviewPlaneTile>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::JobsPreviewPlaneTile>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::JobPreviewPlaneTilePath {
         id,
         plane,
@@ -2070,7 +2070,7 @@ pub(super) async fn job_label_preview_plane_tile(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    BinaryRouteResponse::<endpoints::LegacyJobsPreviewPlaneTile>::from_parts(
+    BinaryRouteResponse::<endpoints::JobsPreviewPlaneTile>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),

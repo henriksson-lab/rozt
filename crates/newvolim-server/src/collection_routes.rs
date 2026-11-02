@@ -4,7 +4,7 @@ use super::{
     CanonicalApiError, CatalogScanMode, ChannelStateInput, HeaderValue, Json, LocalSession, Query,
     State, StatusCode,
 };
-use crate::catalog_routes::{persist_catalog_generation, CatalogService};
+use crate::catalog_routes::{catalog_service, persist_catalog_generation};
 use crate::collection_store::CollectionQueryEngine;
 use newvolim_portable::routes::ChannelStateInputExt;
 
@@ -199,7 +199,7 @@ pub(super) async fn get_collection_object_crop(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::CollectionObjectCropQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyCollectionsObjectCrop>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::CollectionsObjectCrop>, CanonicalApiError> {
     let id = path.id;
     let collection_id = newvolim_protocol::CollectionId(id);
     let catalog = state.collection_catalog()?;
@@ -326,7 +326,7 @@ pub(super) async fn get_collection_object_crop(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    BinaryRouteResponse::<endpoints::LegacyCollectionsObjectCrop>::from_parts(
+    BinaryRouteResponse::<endpoints::CollectionsObjectCrop>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (
@@ -533,7 +533,7 @@ pub(super) async fn rescan_collections(
 ) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
     // Collections and datasets are one publication. Reusing the unified scan prevents this
     // compatibility endpoint from exposing new collection manifests beside an old dataset map.
-    CatalogService::new(state.clone())
+    catalog_service(state.clone())
         .rescan_now(false, true, CatalogScanMode::FullAudit)
         .await
         .map_err(crate::catalog_routes::catalog_command_error_to_api)?;

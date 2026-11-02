@@ -186,8 +186,9 @@ impl ChunkCache {
         result
     }
 
-    /// Insert one chunk, evicting the oldest until the budget holds (the new chunk always fits,
-    /// even alone over budget, so a frame can never starve).
+    /// Insert one chunk, evicting the oldest until the hard budget holds. A chunk larger than the
+    /// complete cache budget is not retained; a caller that needs transient use must keep its own
+    /// shared copy rather than turning the cache into unbounded shared state.
     pub fn preload(&self, request: &ChunkRequest, words: Vec<u32>) {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
@@ -206,18 +207,22 @@ impl ChunkCache {
         words: Vec<u32>,
     ) {
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
-        notify_chunk_waiters(&mut inner, &key, true);
         let words: Arc<[u32]> = words.into();
         debug_assert_eq!(policy_claim.key(), &key);
         let evicted = inner.policy.complete(policy_claim, words.len());
-        inner.words.insert(key, words);
+        let admitted = inner.policy.contains(&key);
+        if admitted {
+            inner.words.insert(key.clone(), words);
+        }
         for evicted in evicted {
             inner.words.remove(&evicted);
         }
+        notify_chunk_waiters(&mut inner, &key, admitted);
     }
 
     /// Atomically claim responsibility for fetching a missing key. Exactly one concurrent pane
-    /// receives `true`; other panes wait for that owner to insert or abandon it.
+    /// receives the claim; other panes wait for that owner to insert, abandon, or complete a
+    /// value which the hard cache budget declines to admit.
     pub fn claim_fetch(&self, request: &ChunkRequest) -> Option<ChunkFetchClaim> {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
@@ -251,6 +256,8 @@ impl ChunkCache {
 
     /// Wait for the owner of this exact immutable chunk fetch. This is notification-driven so
     /// hidden panes do not wake the browser every 10 ms while another pane owns the request.
+    /// `true` means the value is resident; `false` means the fetch was abandoned or completed
+    /// without cache admission, and the caller may retry, use its own transient value, or stop.
     pub async fn wait_fetch(&self, request: &ChunkRequest) -> bool {
         let key = Self::key(request);
         let receiver = {
@@ -1023,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_evicts_oldest_first_within_its_budget_and_never_starves_the_newest() {
+    fn the_cache_evicts_oldest_first_and_rejects_an_oversized_entry() {
         let cache = ChunkCache::new(10);
         let request = |chunk_index: u32| ChunkRequest {
             layer_id: 1,
@@ -1045,10 +1052,8 @@ mod tests {
         );
         assert_eq!(cache.total_words(), 8);
         cache.preload(&request(4), vec![0; 40]);
-        assert!(
-            cache.contains(&request(4)) && cache.len() == 1,
-            "an over-budget chunk still lands, alone"
-        );
+        assert!(!cache.contains(&request(4)));
+        assert_eq!((cache.len(), cache.total_words()), (0, 0));
         // Re-inserting refreshes, not duplicates.
         let cache = ChunkCache::new(100);
         cache.preload(&request(1), vec![0; 4]);
@@ -1057,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_fetch_waiters_are_notified_on_insert_or_abandon() {
+    fn chunk_fetch_waiters_observe_insert_abandon_and_admission_rejection() {
         futures::executor::block_on(async {
             let cache = ChunkCache::new(16);
             let request = ChunkRequest {
@@ -1075,8 +1080,17 @@ mod tests {
             claim.complete(vec![1]);
             assert!(waiting.await);
 
+            let mut oversized = request.clone();
+            oversized.chunk_index = 1;
+            let bounded = ChunkCache::new(1);
+            let claim = bounded.claim_fetch(&oversized).expect("first owner");
+            let waiting = bounded.wait_fetch(&oversized);
+            claim.complete(vec![1, 2]);
+            assert!(!waiting.await, "self-evicted completion is not resident");
+            assert!(!bounded.contains(&oversized));
+
             let mut abandoned = request.clone();
-            abandoned.chunk_index = 1;
+            abandoned.chunk_index = 2;
             let claim = cache.claim_fetch(&abandoned).expect("first owner");
             let waiting = cache.wait_fetch(&abandoned);
             drop(claim);

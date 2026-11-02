@@ -3,9 +3,8 @@ use crate::api::{
     CollectionHistogram, CollectionManifest, CollectionRangePredicate, CollectionSummary,
     DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LocatedObject, ObjectRef,
 };
-use crate::app::{
-    AnalysisHistogramMode, AnalysisQueryKey, AnalysisStore, Arc, HashMap, RequestToken,
-};
+use crate::app::features::analysis::model::AnalysisHistogramMode;
+use crate::app::{AnalysisQueryKey, AnalysisStore, Arc, HashMap, RequestToken};
 use leptos::prelude::*;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

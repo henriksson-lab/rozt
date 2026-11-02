@@ -150,7 +150,7 @@ pub(super) async fn set_model_archived(
 pub(super) async fn get_model_preview_artifact(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::ModelArtifactPath>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyModelsPreviewArtifact>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::ModelsPreviewArtifact>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::ModelArtifactPath {
         model_id,
         revision_id,
@@ -181,7 +181,7 @@ pub(super) async fn get_model_preview_artifact(
             "invalid artifact media type".into(),
         )
     })?;
-    BinaryRouteResponse::<endpoints::LegacyModelsPreviewArtifact>::from_parts(
+    BinaryRouteResponse::<endpoints::ModelsPreviewArtifact>::from_parts(
         [(header::CONTENT_TYPE, content_type)],
         bytes,
     )
@@ -417,7 +417,7 @@ pub(super) async fn movie_keyframe_thumbnail(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id, keyframe)): AxumPath<(String, String, String)>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyMoviesThumbnail>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::MoviesThumbnail>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let feature_root = state.resolve_features(&dataset)?;
     let project = state
@@ -440,7 +440,7 @@ pub(super) async fn movie_keyframe_thumbnail(
         .thumbnail(&id, &keyframe, project.revision)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
     {
-        return BinaryRouteResponse::<endpoints::LegacyMoviesThumbnail>::from_parts(
+        return BinaryRouteResponse::<endpoints::MoviesThumbnail>::from_parts(
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
                 (
@@ -563,7 +563,7 @@ pub(super) async fn movie_keyframe_thumbnail(
         .movies
         .store_thumbnail(&id, &keyframe, project.revision, &png)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    BinaryRouteResponse::<endpoints::LegacyMoviesThumbnail>::from_parts(
+    BinaryRouteResponse::<endpoints::MoviesThumbnail>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (

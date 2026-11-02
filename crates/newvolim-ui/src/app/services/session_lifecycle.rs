@@ -2,13 +2,14 @@
 use super::session::CatalogRefreshAuthority;
 use crate::api::{DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability};
 use crate::app::http_client::{delete_route, post_route};
+use crate::app::services::image_view::PendingImageView;
 use crate::app::services::JobStore;
 use crate::app::{
     api, dataset_tab_session, save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
     spawn_local, update_workspace_url, AnalysisDomainStore, AnnotationTool, CatalogStore,
     CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, DatasetResourcePool,
-    HashSet, PaneId, PanePreset, PendingImageView, Plane, PlateDomainStore, ResourcePhase,
-    RouteStore, Session, ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
+    HashSet, PaneId, PanePreset, Plane, PlateDomainStore, ResourcePhase, RouteStore, Session,
+    ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
 };
 use crate::dataset_workspace::DatasetAuthority;
 use leptos::prelude::*;
@@ -525,13 +526,12 @@ impl Session {
         let request_generation = self.begin_catalog_refresh_request();
         self.status.set("Refreshing image metadata…".into());
         spawn_local(async move {
-            let target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyDatasetsMetadataRefresh,
-            >(
-                &origin,
-                &newvolim_protocol::NoParameters {},
-                &newvolim_protocol::NoParameters {},
-            );
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::DatasetsMetadataRefresh>(
+                    &origin,
+                    &newvolim_protocol::NoParameters {},
+                    &newvolim_protocol::NoParameters {},
+                );
             match match target {
                 Ok(target) => post_route(&target, &()).await,
                 Err(error) => Err(error.into()),
@@ -606,7 +606,7 @@ impl Session {
                 spawn_local(async move {
                     let empty = newvolim_protocol::NoParameters {};
                     if let Ok(target) = api::route_target::<
-                        newvolim_api_contracts::endpoints::LegacySamMaskSessionDelete,
+                        newvolim_api_contracts::endpoints::SamMaskSessionDelete,
                     >(
                         &mask_origin,
                         &newvolim_api_contracts::endpoints::DatasetItemPath {

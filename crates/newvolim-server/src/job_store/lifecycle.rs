@@ -11,7 +11,15 @@ pub(super) fn mark_summary_lost(
     summary: &mut JobSummary,
     message: &str,
 ) -> Result<(), String> {
-    summary.state = JobStateMachine::apply(summary.state, JobEvent::Lost).map_err(str::to_owned)?;
+    // Recovery evidence can invalidate a previously projected terminal state (for example, a
+    // Succeeded projection whose publication record or result is unreadable). The interactive
+    // state machine correctly forbids changing terminal states, but recovery must quarantine the
+    // individual job instead of aborting recovery of every other job.
+    summary.state = if summary.state.terminal() {
+        JobLifecycleState::Lost
+    } else {
+        JobStateMachine::apply(summary.state, JobEvent::Lost).map_err(str::to_owned)?
+    };
     summary.finished_at_ms = Some(now_ms());
     summary.error = Some(message.into());
     summary.progress.phase = "lost".into();

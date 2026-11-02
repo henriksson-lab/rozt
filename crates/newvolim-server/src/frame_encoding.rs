@@ -1,8 +1,9 @@
 //! Bounded volume-frame encoding helpers.
+use super::VolumeImageCodec;
+#[cfg(feature = "renderer-native")]
 use super::{
     FrameSize, LocalSession, MarkerSet, NativeMaskVolume, NativeProjectedMarker, PathBuf,
     ScalarPlacement, ScalarRenderMode, ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
-    VolumeImageCodec,
 };
 
 pub(super) fn encode_portable_volume_transport(
@@ -42,6 +43,7 @@ pub(super) fn encode_portable_volume_transport(
     Ok((image, depth))
 }
 
+#[cfg(feature = "renderer-native")]
 pub(super) fn encode_palace_volume_transport(
     attachments: &palace_png::FrameAttachments,
     wants_depth: bool,
@@ -67,6 +69,7 @@ pub(super) fn encode_palace_volume_transport(
     Ok((image, depth))
 }
 
+#[cfg(feature = "renderer-native")]
 pub(super) fn palace_native_scalar_request(
     session: &LocalSession,
 ) -> Option<(PathBuf, Vec<(ScalarVolumeSource, ScalarTransfer)>)> {
@@ -124,6 +127,7 @@ pub(super) fn palace_native_scalar_request(
     Some((root, channels))
 }
 
+#[cfg(feature = "renderer-native")]
 pub(super) fn palace_native_masks(markers: &MarkerSet) -> Option<Vec<NativeMaskVolume>> {
     markers
         .masks
@@ -184,6 +188,7 @@ pub(super) fn palace_native_masks(markers: &MarkerSet) -> Option<Vec<NativeMaskV
         .collect()
 }
 
+#[cfg(feature = "renderer-native")]
 pub(super) fn palace_native_markers(
     markers: &MarkerSet,
     camera: &newvolim_residency::points::ProjectionCamera,

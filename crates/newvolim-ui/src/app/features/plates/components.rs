@@ -1,15 +1,20 @@
 //! Plate feature views.
+use crate::api;
 use crate::api::{
     dataset_thumbnail_url, GateDefinition, GatePlotKind, GatePlotRequest, GatePlotResponse,
     PlateDetail, PlateWell,
 };
 use crate::app::http_client::{get_route_abortable, post_route_abortable};
 use crate::app::request_authority::RequestAuthority;
-use crate::app::{
-    api, spawn_local, update_workspace_url, HashMap, HashSet, PlateDisplayMode, Rc, Session,
-    WorkspacePage,
-};
+use crate::app::services::plate_store::PlateDisplayMode;
+use crate::app::services::session::Session;
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PlateStatisticCatalogKey {
@@ -191,14 +196,13 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
             let mut common: Option<HashMap<String, [f64; 2]>> = None;
             let mut failures = 0usize;
             for (_, dataset, objects) in sources.iter() {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
-                        &origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: dataset.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    );
+                let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                );
                 let Ok(manifest) = (match target {
                     Ok(target) => get_route_abortable(&target, ticket.signal()).await,
                     Err(error) => Err(error.into()),

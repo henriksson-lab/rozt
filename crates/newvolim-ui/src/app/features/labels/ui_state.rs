@@ -1,9 +1,7 @@
 //! Label feature view state.
 use crate::api::{LabelInspection, LabelSummary, ReviewSummary, SegmentMapStatus};
-use crate::app::{
-    feature_store::{Label3dMode, LayerId},
-    MergePick,
-};
+use crate::app::services::feature_store::{Label3dMode, LayerId};
+use crate::label_presentation::MergePick;
 
 /// Read-only join returned to components. Ownership lives in three keyed stores; this value is a
 /// snapshot and deliberately has no `DerefMut` escape hatch.

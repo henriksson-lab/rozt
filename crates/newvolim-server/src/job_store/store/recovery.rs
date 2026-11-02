@@ -1,15 +1,16 @@
 use super::{
-    append_text, canonical_reservation_record, commit_projection_transition,
-    create_durable_reservation, fs, lost_summary_from_manifest, mark_summary_lost, now_ms,
-    publish_separate_output, quarantine_corrupt_record, quarantine_output_reservation,
-    read_backend_handle, read_json, recover_projection_transition, recovery_manifest_from_summary,
-    release_upload_lease, remove_file_durable, sync_directory, validate_store_id,
-    write_json_atomic, Arc, AtomicBool, BackendCancellationIntent, BackendHandle, BackendState,
-    BatchAdmissionState, DatasetChangeHook, DatasetId, DatasetPublication, DatasetPublicationPhase,
-    DatasetVersionValidator, DurableClearIntent, DurableClearPhase, DurableOutputReservation,
-    HashSet, JobEvent, JobLifecycleState, JobManifest, JobMonitor, JobOutputTarget,
-    JobStateMachine, JobStore, JobSummary, Mutex, PersistedJobBatch, ResolvedJobInput, StoredJob,
-    TerminalProjection, Value, MANIFEST_SCHEMA_VERSION, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    append_text, canonical_reservation_record, cleanup_separate_output,
+    commit_projection_transition, create_durable_reservation, fs, lost_summary_from_manifest,
+    mark_summary_lost, now_ms, publish_separate_output, quarantine_corrupt_record,
+    quarantine_output_reservation, read_backend_handle, read_json, recover_projection_transition,
+    recovery_manifest_from_summary, release_upload_lease, remove_file_durable, sync_directory,
+    validate_store_id, write_json_atomic, Arc, AtomicBool, BackendCancellationIntent,
+    BackendHandle, BackendState, BatchAdmissionState, DatasetChangeHook, DatasetId,
+    DatasetPublication, DatasetPublicationPhase, DatasetVersionValidator, DurableClearIntent,
+    DurableClearPhase, DurableOutputReservation, HashSet, JobEvent, JobLifecycleState, JobManifest,
+    JobMonitor, JobOutputTarget, JobStateMachine, JobStore, JobSummary, Mutex, PersistedJobBatch,
+    ResolvedJobInput, StoredJob, TerminalProjection, Value, MANIFEST_SCHEMA_VERSION,
+    OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
 use crate::batch_backend::JobExecutionBackend;
 
@@ -145,7 +146,10 @@ impl JobStore {
             };
             let publication_path = directory.join("publication.json");
             let mut installed_publication = None;
-            if publication_path.is_file() {
+            let publication_recovery = (|| -> Result<(), String> {
+                if !publication_path.is_file() {
+                    return Ok(());
+                }
                 let mut publication: DatasetPublication = read_json(&publication_path)?;
                 if publication.phase == DatasetPublicationPhase::Prepared {
                     let resolved: ResolvedJobInput =
@@ -165,6 +169,17 @@ impl JobStore {
                         "installed publication has no immutable separate-output plan".to_owned()
                     })?;
                     let result_path = directory.join("result.json");
+                    if !output.destination_root.is_dir() || !result_path.is_file() {
+                        cleanup_separate_output(
+                            self.output_root_for(output)?,
+                            output,
+                            &summary.id,
+                        )?;
+                        remove_file_durable(&publication_path).map_err(|error| {
+                            format!("retire incomplete installed publication: {error}")
+                        })?;
+                        return Err("installed publication is incomplete after restart".into());
+                    }
                     let mut result: Value = read_json(&result_path)?;
                     let object = result
                         .as_object_mut()
@@ -180,8 +195,23 @@ impl JobStore {
                     write_json_atomic(&result_path, &result)?;
                     installed_publication = Some(publication);
                 }
-            }
-            if directory.join("publication-finalization.json").is_file() {
+                Ok(())
+            })();
+            let publication_recovery_failed = if let Err(error) = publication_recovery {
+                let mut message = format!("publication recovery failed: {error}");
+                if publication_path.is_file() {
+                    if let Err(quarantine) = quarantine_corrupt_record(&publication_path) {
+                        message.push_str(&format!("; quarantine failed: {quarantine}"));
+                    }
+                }
+                mark_summary_lost(&self.root, &mut summary, &message)?;
+                true
+            } else {
+                false
+            };
+            if !publication_recovery_failed
+                && directory.join("publication-finalization.json").is_file()
+            {
                 if summary.state != JobLifecycleState::Succeeded {
                     summary.finished_at_ms = None;
                     summary.progress.phase = "finalizingPublication".into();

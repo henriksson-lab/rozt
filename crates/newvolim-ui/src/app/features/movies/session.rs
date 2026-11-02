@@ -1,16 +1,19 @@
 //! Bookmark and movie feature operations.
+use crate::api;
 use crate::api::{
     BookmarkCreate, BookmarkUpdate, JobOutputTarget, MovieEasing, MovieOutputFormat,
     MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectUpdate, MovieRenderJobPayload,
     MovieRenderSettings, MovieSceneKeyframe, MovieTrack, QuaternionKeyframe, ScalarKeyframe,
     ShareCurrentView, U32Keyframe, Vec3Keyframe,
 };
+use crate::app::core::camera::quaternion_product;
+use crate::app::features::annotations::placement::effective_placement;
 use crate::app::http_client::{delete_route, get_route, post_route, put_route};
-use crate::app::{
-    api, effective_placement, quaternion_product, show_share_link, spawn_local, RenderMovieJob,
-    Session,
-};
+use crate::app::services::session::Session;
+use crate::workspace_route::show_share_link;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use newvolim_protocol::RenderMovieJob;
 
 fn dataset_route<R>(origin: &str, dataset: &str) -> Result<api::RouteTarget<R>, String>
 where
@@ -61,10 +64,10 @@ impl Session {
                 dataset: identity.route_name.clone(),
             };
             let bookmarks_target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyBookmarksList,
+                newvolim_api_contracts::endpoints::BookmarksList,
             >(&identity.origin, &dataset_path, &empty);
             let shares_target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacySharedViewsList,
+                newvolim_api_contracts::endpoints::SharedViewsList,
             >(&identity.origin, &dataset_path, &empty);
             let bookmarks = match bookmarks_target {
                 Ok(target) => get_route(&target).await,
@@ -92,7 +95,7 @@ impl Session {
                     presentation.apply(crate::app::PresentationCommand::BookmarksLoaded(bookmarks));
                     presentation.apply(crate::app::PresentationCommand::SharedViewsLoaded(shares));
                     if let Some(id) = default {
-                        self.status.set("Opening default view…".into());
+                        self.set_ui_status("Opening default view…");
                         self.open_bookmark(id);
                     }
                 }
@@ -112,9 +115,10 @@ impl Session {
         };
         spawn_local(async move {
             let result = async {
-                let target = dataset_route::<
-                    newvolim_api_contracts::endpoints::LegacyBookmarksCreate,
-                >(&identity.origin, &identity.route_name)?;
+                let target = dataset_route::<newvolim_api_contracts::endpoints::BookmarksCreate>(
+                    &identity.origin,
+                    &identity.route_name,
+                )?;
                 post_route(&target, &request).await
             }
             .await;
@@ -124,7 +128,7 @@ impl Session {
                         value,
                     )));
                     self.refresh_bookmarks();
-                    self.status.set("View bookmarked".into());
+                    self.set_ui_status("View bookmarked");
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
@@ -141,13 +145,14 @@ impl Session {
         };
         let presentation = self.presentation_store();
         spawn_local(async move {
-            let result = async {
-                let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::LegacyBookmarksGet,
-                >(&identity.origin, &identity.route_name, &id)?;
-                get_route(&target).await
-            }
-            .await;
+            let result =
+                async {
+                    let target = dataset_item_route::<
+                        newvolim_api_contracts::endpoints::BookmarksGet,
+                    >(&identity.origin, &identity.route_name, &id)?;
+                    get_route(&target).await
+                }
+                .await;
             match result {
                 Ok(value) if self.accepts_workspace_request(&identity) => {
                     self.apply_viewer_snapshot(value.snapshot.clone());
@@ -183,7 +188,7 @@ impl Session {
         spawn_local(async move {
             let result = async {
                 let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::LegacyBookmarksUpdate,
+                    newvolim_api_contracts::endpoints::BookmarksUpdate,
                 >(&identity.origin, &identity.route_name, &id)?;
                 put_route(&target, &request).await
             }
@@ -194,7 +199,7 @@ impl Session {
                         value,
                     )));
                     self.refresh_bookmarks();
-                    self.status.set("Bookmark updated".into());
+                    self.set_ui_status("Bookmark updated");
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
@@ -213,7 +218,7 @@ impl Session {
         spawn_local(async move {
             let result = async {
                 let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::LegacyBookmarksDelete,
+                    newvolim_api_contracts::endpoints::BookmarksDelete,
                 >(&identity.origin, &identity.route_name, &id)?;
                 delete_route(&target).await
             }
@@ -244,13 +249,14 @@ impl Session {
             return;
         };
         spawn_local(async move {
-            let result = async {
-                let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::LegacyBookmarksShare,
-                >(&identity.origin, &identity.route_name, &id)?;
-                post_route(&target, &()).await
-            }
-            .await;
+            let result =
+                async {
+                    let target = dataset_item_route::<
+                        newvolim_api_contracts::endpoints::BookmarksShare,
+                    >(&identity.origin, &identity.route_name, &id)?;
+                    post_route(&target, &()).await
+                }
+                .await;
             match result {
                 Ok(link) if self.accepts_workspace_request(&identity) => {
                     show_share_link(&link.relative_url);
@@ -274,9 +280,10 @@ impl Session {
         };
         spawn_local(async move {
             let result = async {
-                let target = dataset_route::<
-                    newvolim_api_contracts::endpoints::LegacySharedViewsCreate,
-                >(&identity.origin, &identity.route_name)?;
+                let target = dataset_route::<newvolim_api_contracts::endpoints::SharedViewsCreate>(
+                    &identity.origin,
+                    &identity.route_name,
+                )?;
                 post_route(&target, &request).await
             }
             .await;
@@ -300,22 +307,21 @@ impl Session {
         };
         spawn_local(async move {
             let result = async {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacySharedViewsRevoke,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::TokenPath {
-                        token: token.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::SharedViewsRevoke>(
+                        &identity.origin,
+                        &newvolim_api_contracts::endpoints::TokenPath {
+                            token: token.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
                 delete_route(&target).await
             }
             .await;
             match result {
                 Ok(_) if self.accepts_workspace_request(&identity) => {
                     self.refresh_bookmarks();
-                    self.status.set("Shared link revoked".into());
+                    self.set_ui_status("Shared link revoked");
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
@@ -353,7 +359,7 @@ impl Session {
         };
         spawn_local(async move {
             let result = async {
-                let target = dataset_route::<newvolim_api_contracts::endpoints::LegacyMoviesCreate>(
+                let target = dataset_route::<newvolim_api_contracts::endpoints::MoviesCreate>(
                     &identity.origin,
                     &identity.route_name,
                 )?;
@@ -387,9 +393,11 @@ impl Session {
         let presentation = self.presentation_store();
         spawn_local(async move {
             let result = async {
-                let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::LegacyMoviesGet,
-                >(&identity.origin, &identity.route_name, &id)?;
+                let target = dataset_item_route::<newvolim_api_contracts::endpoints::MoviesGet>(
+                    &identity.origin,
+                    &identity.route_name,
+                    &id,
+                )?;
                 get_route(&target).await
             }
             .await;
@@ -427,13 +435,14 @@ impl Session {
             default_render: project.default_render,
         };
         spawn_local(async move {
-            let result = async {
-                let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::LegacyMoviesUpdate,
-                >(&identity.origin, &identity.route_name, &id)?;
-                put_route(&target, &request).await
-            }
-            .await;
+            let result =
+                async {
+                    let target = dataset_item_route::<
+                        newvolim_api_contracts::endpoints::MoviesUpdate,
+                    >(&identity.origin, &identity.route_name, &id)?;
+                    put_route(&target, &request).await
+                }
+                .await;
             match result {
                 Ok(project) if self.accepts_workspace_request(&identity) => {
                     presentation.apply(crate::app::PresentationCommand::MovieLoaded(Some(project)));
@@ -1001,13 +1010,14 @@ impl Session {
         };
         let presentation = self.presentation_store();
         spawn_local(async move {
-            let result = async {
-                let target = dataset_item_route::<
-                    newvolim_api_contracts::endpoints::LegacyMoviesDelete,
-                >(&identity.origin, &identity.route_name, &id)?;
-                delete_route(&target).await
-            }
-            .await;
+            let result =
+                async {
+                    let target = dataset_item_route::<
+                        newvolim_api_contracts::endpoints::MoviesDelete,
+                    >(&identity.origin, &identity.route_name, &id)?;
+                    delete_route(&target).await
+                }
+                .await;
             match result {
                 Ok(_) if self.accepts_workspace_request(&identity) => {
                     if presentation

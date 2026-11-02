@@ -1,22 +1,102 @@
 //! Top-level Leptos composition view.
 
+use super::catalog_components::{auth_blocked, dataset_refused, FrontPage, LoginPage};
+use super::input_policy::keyboard_event_edits_field;
+use super::sidebar_components::{BuildPyramidAction, Sidebar};
+use super::workspace_components::ViewerShell;
+use crate::api::JobLifecycleState;
+use crate::app::core::catalog_persistence::dataset_tab_identity;
+use crate::app::core::route_store::RouteCommand;
 #[cfg(feature = "ui-page-analysis")]
-use crate::app::AnalysisPage;
+use crate::app::features::analysis::components::AnalysisPage;
 #[cfg(feature = "ui-page-jobs")]
-use crate::app::JobsPage;
+use crate::app::features::jobs::components::JobsPage;
 #[cfg(feature = "ui-page-plates")]
-use crate::app::PlatesPage;
-use crate::app::{
-    auth_blocked, capability, dataset_refused, dataset_tab_identity, is_sam_brush_tool,
-    is_sam_tool, keyboard_event_edits_field, update_workspace_url, AnnotationCommand,
-    AnnotationTool, BuildPyramidAction, FrontPage, JobLifecycleState, LoginPage,
-    MeasurementCommand, RouteCommand, SegmentationCommand, Session, Sidebar, UiCapability,
-    ViewerShell, WorkspacePage, WorkspaceRoute,
+use crate::app::features::plates::components::PlatesPage;
+use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::measurement_store::MeasurementCommand;
+use crate::app::services::segmentation_store::SegmentationCommand;
+use crate::app::services::session::Session;
+use crate::ui_capabilities::{
+    capability, compiled_capabilities, ToolCapability as AnnotationTool, UiCapability,
+    UiCapabilityClass,
 };
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
 
 fn page_is_compiled(page: WorkspacePage) -> bool {
     capability(UiCapability::WorkspacePage(page)).compiled()
+}
+
+#[derive(Clone, Copy)]
+struct WorkspacePageAdapter {
+    page: WorkspacePage,
+    mount: fn() -> AnyView,
+}
+
+fn mount_datasets_page() -> AnyView {
+    view! { <FrontPage/> }.into_any()
+}
+
+fn mount_dataset_page() -> AnyView {
+    view! { <DatasetPage/> }.into_any()
+}
+
+#[cfg(feature = "ui-page-plates")]
+fn mount_plates_page() -> AnyView {
+    view! { <PlatesPage/> }.into_any()
+}
+
+#[cfg(feature = "ui-page-analysis")]
+fn mount_analysis_page() -> AnyView {
+    view! { <AnalysisPage/> }.into_any()
+}
+
+#[cfg(feature = "ui-page-jobs")]
+fn mount_jobs_page() -> AnyView {
+    view! { <JobsPage/> }.into_any()
+}
+
+static WORKSPACE_PAGE_ADAPTERS: &[WorkspacePageAdapter] = &[
+    WorkspacePageAdapter {
+        page: WorkspacePage::Datasets,
+        mount: mount_datasets_page,
+    },
+    #[cfg(feature = "ui-page-plates")]
+    WorkspacePageAdapter {
+        page: WorkspacePage::Plates,
+        mount: mount_plates_page,
+    },
+    #[cfg(feature = "ui-page-analysis")]
+    WorkspacePageAdapter {
+        page: WorkspacePage::Analysis,
+        mount: mount_analysis_page,
+    },
+    #[cfg(feature = "ui-page-jobs")]
+    WorkspacePageAdapter {
+        page: WorkspacePage::Jobs,
+        mount: mount_jobs_page,
+    },
+    WorkspacePageAdapter {
+        page: WorkspacePage::Dataset,
+        mount: mount_dataset_page,
+    },
+];
+
+fn assert_workspace_page_adapter_parity() {
+    assert!(
+        compiled_capabilities(UiCapabilityClass::WorkspacePage).all(|spec| {
+            let UiCapability::WorkspacePage(page) = spec.capability else {
+                return false;
+            };
+            WORKSPACE_PAGE_ADAPTERS
+                .iter()
+                .any(|adapter| adapter.page == page)
+        })
+    );
+    assert!(WORKSPACE_PAGE_ADAPTERS
+        .iter()
+        .all(|adapter| capability(UiCapability::WorkspacePage(adapter.page)).compiled()));
 }
 
 fn mount_workspace_page(page: WorkspacePage) -> AnyView {
@@ -31,20 +111,14 @@ fn mount_workspace_page(page: WorkspacePage) -> AnyView {
         }
         .into_any();
     }
-    match spec.capability {
-        UiCapability::WorkspacePage(WorkspacePage::Datasets) => view! { <FrontPage/> }.into_any(),
-        #[cfg(feature = "ui-page-plates")]
-        UiCapability::WorkspacePage(WorkspacePage::Plates) => view! { <PlatesPage/> }.into_any(),
-        #[cfg(feature = "ui-page-analysis")]
-        UiCapability::WorkspacePage(WorkspacePage::Analysis) => {
-            view! { <AnalysisPage/> }.into_any()
-        }
-        #[cfg(feature = "ui-page-jobs")]
-        UiCapability::WorkspacePage(WorkspacePage::Jobs) => view! { <JobsPage/> }.into_any(),
-        UiCapability::WorkspacePage(WorkspacePage::Dataset) => view! { <DatasetPage/> }.into_any(),
-        _ => view! { <div class="capability-unavailable">"Page adapter is unavailable"</div> }
-            .into_any(),
-    }
+    WORKSPACE_PAGE_ADAPTERS
+        .iter()
+        .find(|adapter| adapter.page == page)
+        .map(|adapter| (adapter.mount)())
+        .unwrap_or_else(|| {
+            view! { <div class="capability-unavailable">"Page adapter is unavailable"</div> }
+                .into_any()
+        })
 }
 
 #[component]
@@ -97,6 +171,7 @@ fn DatasetPage() -> impl IntoView {
 
 #[component]
 pub fn App() -> impl IntoView {
+    assert_workspace_page_adapter_parity();
     let session = Session::new();
     provide_context(session);
     session.connect();
@@ -225,7 +300,7 @@ pub fn App() -> impl IntoView {
             session.annotation_store().change_temporary_pan(true);
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("z") {
             ev.prevent_default();
-            if is_sam_tool(session.annotation_store().tool.get_untracked()) {
+            if session.annotation_store().tool.get_untracked().is_sam() {
                 if ev.shift_key() {
                     session.redo_sam_prompt();
                 } else {
@@ -236,11 +311,15 @@ pub fn App() -> impl IntoView {
             }
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("y") {
             ev.prevent_default();
-            if is_sam_tool(session.annotation_store().tool.get_untracked()) {
+            if session.annotation_store().tool.get_untracked().is_sam() {
                 session.redo_sam_prompt();
             }
         } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
-            && is_sam_brush_tool(session.annotation_store().tool.get_untracked())
+            && session
+                .annotation_store()
+                .tool
+                .get_untracked()
+                .is_sam_brush()
         {
             ev.prevent_default();
             let factor = if matches!(ev.key().as_str(), "[" | "{") {

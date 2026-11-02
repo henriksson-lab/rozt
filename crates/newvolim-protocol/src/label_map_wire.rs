@@ -1,10 +1,7 @@
 //! Storage-neutral label identity wire types used when graph algorithms are not compiled in.
 
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    fmt,
-};
+use std::fmt;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -93,6 +90,7 @@ pub enum UnmappedBehavior {
     Zero,
     Missing,
 }
+
 fn default_unmapped() -> UnmappedBehavior {
     UnmappedBehavior::Missing
 }
@@ -118,15 +116,8 @@ pub struct IdentityGraphMetadata {
     pub version: u32,
     pub stored_domain: DomainId,
     pub default_display_domain: DomainId,
-    pub domains: BTreeMap<DomainId, IdentityDomain>,
+    pub domains: std::collections::BTreeMap<DomainId, IdentityDomain>,
     pub relations: Vec<RelationDescriptor>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RelationPath {
-    pub source: DomainId,
-    pub target: DomainId,
-    pub relations: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -138,54 +129,6 @@ pub struct RelationGeneration {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Generation(pub Vec<RelationGeneration>);
-
-#[derive(Clone, Debug)]
-pub struct IdentityGraph {
-    metadata: IdentityGraphMetadata,
-}
-impl IdentityGraph {
-    pub fn new(metadata: IdentityGraphMetadata) -> Result<Self, LabelMapWireError> {
-        Ok(Self { metadata })
-    }
-    pub fn path(
-        &self,
-        source: &DomainId,
-        target: &DomainId,
-    ) -> Result<RelationPath, LabelMapWireError> {
-        if source == target {
-            return Ok(RelationPath {
-                source: source.clone(),
-                target: target.clone(),
-                relations: Vec::new(),
-            });
-        }
-        let mut queue = VecDeque::from([(source.clone(), Vec::new())]);
-        let mut seen = std::collections::BTreeSet::from([source.clone()]);
-        while let Some((domain, path)) = queue.pop_front() {
-            for (index, relation) in self
-                .metadata
-                .relations
-                .iter()
-                .enumerate()
-                .filter(|(_, relation)| relation.from == domain)
-            {
-                let mut next = path.clone();
-                next.push(index);
-                if &relation.to == target {
-                    return Ok(RelationPath {
-                        source: source.clone(),
-                        target: target.clone(),
-                        relations: next,
-                    });
-                }
-                if seen.insert(relation.to.clone()) {
-                    queue.push_back((relation.to.clone(), next));
-                }
-            }
-        }
-        Err(LabelMapWireError("identity domains are not connected"))
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

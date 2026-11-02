@@ -3,24 +3,25 @@ use super::{
     MAX_SOCKET_REQUEST_BYTES, PALACE_REFINEMENT_IDLE, REQUEST_VIEW_SCOPE,
 };
 use super::{
-    current_view_scope, endpoints, header, is_unrenderable, mpsc, oneshot,
-    palace_native_scalar_request, render_volume_frame, scoped_blocking, AppState, Arc,
-    BinaryRouteResponse, BinaryVolumeFrame, CameraControls, CanonicalApiError, Duration,
-    FeatureStore, FrameCacheTelemetry, FrameJob, FrameProgress, FrameRenderer, FrameRequest,
-    FrameSize, FrameSocketControlReply, FrameTimings, HashMap, HashSet, HeaderValue,
-    InstalledVolumeScene, Instant, Json, LocalSession, MarkerSet, ObjectOverlayRequest, Ordering,
-    PalaceNativeConfig, PalaceNativeService, Path, PendingJobs, PersistentRefineResult,
-    PreparedSceneBuilder, PreparedScientificScene, RefinementTelemetry, RenderCompletion,
-    RenderDispatchCommand, RenderOutput, RenderStageRelease, RenderView, RenderedFrame,
-    RenderedRefinement, Response, SelectedLabel3dRequest, SessionId, SocketRenderCompletion, State,
-    StatusCode, VolumeImageCodec, VolumeRenderIntent, VolumeRenderWork, WebSocket,
-    WebSocketUpgrade, MAX_FRAME_PIXELS, PALACE_REFINEMENT_BUDGET,
+    current_view_scope, endpoints, header, is_unrenderable, mpsc, oneshot, render_volume_frame,
+    scoped_blocking, AppState, Arc, BinaryRouteResponse, BinaryVolumeFrame, CameraControls,
+    CanonicalApiError, Duration, FeatureStore, FrameCacheTelemetry, FrameJob, FrameProgress,
+    FrameRenderer, FrameRequest, FrameSize, FrameSocketControlReply, FrameTimings, HashMap,
+    HashSet, HeaderValue, InstalledVolumeScene, Instant, Json, LocalSession, MarkerSet,
+    ObjectOverlayRequest, Ordering, PalaceNativeConfig, PalaceNativeService, Path, PendingJobs,
+    PersistentRefineResult, PreparedSceneBuilder, PreparedScientificScene, RefinementTelemetry,
+    RenderCompletion, RenderDispatchCommand, RenderOutput, RenderStageRelease, RenderView,
+    RenderedFrame, RenderedRefinement, Response, SelectedLabel3dRequest, SessionId,
+    SocketRenderCompletion, State, StatusCode, VolumeImageCodec, VolumeRenderIntent,
+    VolumeRenderWork, WebSocket, WebSocketUpgrade, MAX_FRAME_PIXELS,
 };
 #[cfg(test)]
 use super::{
     is_dataset_name, movie_job, portable_orthogonal_slice_pngs_for_view,
     render_local_zarr_orthogonal_at_png, PathBuf, RenderedOrthogonal,
 };
+#[cfg(feature = "renderer-native")]
+use super::{palace_native_scalar_request, PALACE_REFINEMENT_BUDGET};
 use crate::pending_jobs::{PENDING_SESSION_LIMIT_MESSAGE, SUPERSEDED_MESSAGE};
 use axum::response::IntoResponse;
 #[cfg(test)]
@@ -782,7 +783,9 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         instance_overlays: installed.scene.instance_overlays,
                     };
                     generation = generation.wrapping_add(1);
-                    let work = if request.render_intent == VolumeRenderIntent::Final {
+                    let work = if cfg!(feature = "renderer-native")
+                        && request.render_intent == VolumeRenderIntent::Final
+                    {
                         VolumeRenderWork::Refine
                     } else {
                         VolumeRenderWork::Present(request.render_intent)
@@ -1173,12 +1176,18 @@ pub(super) async fn render_dispatcher(
 ) {
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel::<RenderCompletion>();
     let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<u64>();
+    #[cfg(feature = "renderer-native")]
     let palace_native = match PalaceNativeService::start(palace_config) {
         Ok(service) => Some(service),
         Err(error) => {
             eprintln!("Palace Vulkan worker unavailable: {error}");
             None
         }
+    };
+    #[cfg(not(feature = "renderer-native"))]
+    let palace_native = {
+        let _ = palace_config;
+        None::<PalaceNativeService>
     };
     let mut pending = PendingJobs::default();
     let mut gpu_owner = None::<u64>;
@@ -1299,12 +1308,20 @@ fn refine_volume_frame(
     controls: CameraControls,
     palace_native: Option<&PalaceNativeService>,
 ) -> Result<PersistentRefineResult, String> {
-    let session = session.ok_or("Palace refinement has no captured image recipe")?;
-    let (_native_root, transfers) = palace_native_scalar_request(session)
-        .ok_or("Palace refinement scene no longer satisfies native capability")?;
-    palace_native
-        .ok_or("Palace Vulkan worker is unavailable")?
-        .refine(size, controls, transfers, PALACE_REFINEMENT_BUDGET)
+    #[cfg(not(feature = "renderer-native"))]
+    {
+        let _ = (session, size, controls, palace_native);
+        Err("native Palace refinement is not installed in this server build".into())
+    }
+    #[cfg(feature = "renderer-native")]
+    {
+        let session = session.ok_or("Palace refinement has no captured image recipe")?;
+        let (_native_root, transfers) = palace_native_scalar_request(session)
+            .ok_or("Palace refinement scene no longer satisfies native capability")?;
+        palace_native
+            .ok_or("Palace Vulkan worker is unavailable")?
+            .refine(size, controls, transfers, PALACE_REFINEMENT_BUDGET)
+    }
 }
 
 fn prepare_volume_scene(job: &FrameJob) -> Result<PreparedScientificScene, String> {

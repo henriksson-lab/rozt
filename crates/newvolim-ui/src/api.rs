@@ -310,7 +310,7 @@ pub fn completed_jobs_url(origin: &str) -> String {
 }
 
 pub fn collections_url(origin: &str) -> String {
-    empty_route_path::<endpoints::LegacyCollectionsList>(origin)
+    empty_route_path::<endpoints::CollectionsList>(origin)
 }
 
 pub fn collection_url(origin: &str, id: &str) -> String {
@@ -388,15 +388,15 @@ pub fn collection_object_crop_url(
 }
 
 pub fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
-    dataset_label_route_path::<endpoints::LegacyLabelsPaint>(origin, dataset, label)
+    dataset_label_route_path::<endpoints::LabelsPaint>(origin, dataset, label)
 }
 
 pub fn movies_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyMoviesList>(origin, dataset)
+    dataset_route_path::<endpoints::MoviesList>(origin, dataset)
 }
 
 pub fn bookmarks_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyBookmarksList>(origin, dataset)
+    dataset_route_path::<endpoints::BookmarksList>(origin, dataset)
 }
 
 pub fn bookmark_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -412,11 +412,11 @@ pub fn bookmark_share_url(origin: &str, dataset: &str, id: &str) -> String {
 }
 
 pub fn shared_views_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacySharedViewsList>(origin, dataset)
+    dataset_route_path::<endpoints::SharedViewsList>(origin, dataset)
 }
 
 pub fn shared_view_url(origin: &str, token: &str) -> String {
-    route_path::<endpoints::LegacySharedViewsGet>(
+    route_path::<endpoints::SharedViewsGet>(
         origin,
         &endpoints::TokenPath {
             token: token.into(),
@@ -444,7 +444,7 @@ pub fn movie_keyframe_thumbnail_url(
 }
 
 pub fn job_label_preview_url(origin: &str, id: &str) -> String {
-    job_route_path::<endpoints::LegacyJobsPreview>(origin, id)
+    job_route_path::<endpoints::JobsPreview>(origin, id)
 }
 
 pub fn job_label_preview_tile_url(
@@ -458,7 +458,7 @@ pub fn job_label_preview_tile_url(
 ) -> String {
     format!(
         "{}?v={generation}&opacity=1&z={z}",
-        route_path::<endpoints::LegacyJobsPreviewTile>(
+        route_path::<endpoints::JobsPreviewTile>(
             origin,
             &endpoints::JobPreviewTilePath {
                 id: id.into(),
@@ -482,7 +482,7 @@ pub fn job_label_preview_plane_tile_url(
 ) -> String {
     format!(
         "{}?v={generation}&opacity=1",
-        route_path::<endpoints::LegacyJobsPreviewPlaneTile>(
+        route_path::<endpoints::JobsPreviewPlaneTile>(
             origin,
             &endpoints::JobPreviewPlaneTilePath {
                 id: id.into(),
@@ -498,7 +498,7 @@ pub fn job_label_preview_plane_tile_url(
 
 pub fn jobs_socket_url(origin: &str) -> String {
     let empty = newvolim_protocol::NoParameters {};
-    websocket_target::<endpoints::LegacyJobsProjections>(origin, &empty, &empty)
+    websocket_target::<endpoints::JobsProjections>(origin, &empty, &empty)
         .expect("job WebSocket route")
         .to_string()
 }
@@ -524,7 +524,7 @@ pub fn job_progress_url(origin: &str, id: &str) -> String {
 }
 
 pub fn job_artifact_url(origin: &str, id: &str, name: &str) -> String {
-    route_path::<endpoints::LegacyJobsArtifact>(
+    route_path::<endpoints::JobsArtifact>(
         origin,
         &endpoints::JobArtifactPath {
             id: id.into(),
@@ -549,7 +549,7 @@ pub fn job_definitions_url(origin: &str) -> String {
 }
 
 pub fn job_compatibility_url(origin: &str) -> String {
-    let path = newvolim_api_contracts::render_path::<endpoints::LegacyJobsCompatibility>(
+    let path = newvolim_api_contracts::render_path::<endpoints::JobsCompatibility>(
         &newvolim_protocol::NoParameters {},
     )
     .expect("parameter-free compatibility route");
@@ -573,7 +573,7 @@ pub fn job_batches_url(origin: &str) -> String {
 }
 
 pub fn job_output_roots_url(origin: &str) -> String {
-    empty_route_path::<endpoints::LegacyJobsOutputRoots>(origin)
+    empty_route_path::<endpoints::JobsOutputRoots>(origin)
 }
 
 pub fn auth_session_url(origin: &str) -> String {
@@ -593,15 +593,15 @@ pub fn auth_logout_url(origin: &str) -> String {
 }
 
 pub fn models_url(origin: &str) -> String {
-    empty_route_path::<endpoints::LegacyModelsList>(origin)
+    empty_route_path::<endpoints::ModelsList>(origin)
 }
 
 pub fn model_aliases_url(origin: &str) -> String {
-    empty_route_path::<endpoints::LegacyModelsAliasSet>(origin)
+    empty_route_path::<endpoints::ModelsAliasSet>(origin)
 }
 
 pub fn model_archive_url(origin: &str, model_id: &str, revision_id: &str) -> String {
-    route_path::<endpoints::LegacyModelsArchiveSet>(
+    route_path::<endpoints::ModelsArchiveSet>(
         origin,
         &endpoints::ModelRevisionPath {
             model_id: model_id.into(),
@@ -611,15 +611,15 @@ pub fn model_archive_url(origin: &str, model_id: &str, revision_id: &str) -> Str
 }
 
 pub fn annotation_snapshots_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyAnnotationSnapshotsList>(origin, dataset)
+    dataset_route_path::<endpoints::AnnotationSnapshotsList>(origin, dataset)
 }
 
 pub fn sam_preview_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacySamPreview>(origin, dataset)
+    dataset_route_path::<endpoints::SamPreview>(origin, dataset)
 }
 
 pub fn sam_work_areas_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacySamWorkAreaList>(origin, dataset)
+    dataset_route_path::<endpoints::SamWorkAreaList>(origin, dataset)
 }
 
 pub fn sam_work_area_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -639,11 +639,11 @@ pub fn sam_work_area_prompts_url(origin: &str, dataset: &str, id: &str) -> Strin
 }
 
 pub fn sam_accept_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacySamAccept>(origin, dataset)
+    dataset_route_path::<endpoints::SamAccept>(origin, dataset)
 }
 
 pub fn sam_mask_sessions_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacySamMaskSessionCreate>(origin, dataset)
+    dataset_route_path::<endpoints::SamMaskSessionCreate>(origin, dataset)
 }
 
 pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -655,7 +655,7 @@ pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
 }
 
 pub fn sam_propagations_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacySamPropagationStart>(origin, dataset)
+    dataset_route_path::<endpoints::SamPropagationStart>(origin, dataset)
 }
 
 pub fn sam_propagation_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -681,11 +681,11 @@ pub fn sam_propagation_commit_url(origin: &str, dataset: &str, id: &str) -> Stri
 pub type AnnotationLayer = newvolim_protocol::AnnotationLayerWire<Vec<Annotation>>;
 
 pub fn physical_objects_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyPhysicalObjectsList>(origin, dataset)
+    dataset_route_path::<endpoints::PhysicalObjectsList>(origin, dataset)
 }
 
 pub fn annotation_layers_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyAnnotationsLayers>(origin, dataset)
+    dataset_route_path::<endpoints::AnnotationsLayers>(origin, dataset)
 }
 
 pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
@@ -693,7 +693,7 @@ pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
 }
 
 pub fn landmark_surface_pick_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyLandmarksSurfacePick>(origin, dataset)
+    dataset_route_path::<endpoints::LandmarksSurfacePick>(origin, dataset)
 }
 
 pub fn annotation_projection_url(
@@ -748,17 +748,17 @@ pub fn object_markers_url(
     .expect("typed marker query serializes");
     format!(
         "{}?{query}",
-        dataset_route_path::<endpoints::LegacyObjectsMarkers3d>(origin, dataset)
+        dataset_route_path::<endpoints::ObjectsMarkers3d>(origin, dataset)
     )
 }
 
 /// `PUT /v1/datasets/{d}/layers/{layer}/visibility` with `{"visible": bool}`.
 pub fn layer_visibility_url(origin: &str, dataset: &str, layer_id: u64) -> String {
-    dataset_layer_route_path::<endpoints::LegacyDisplayLayerVisibility>(origin, dataset, layer_id)
+    dataset_layer_route_path::<endpoints::DisplayLayerVisibility>(origin, dataset, layer_id)
 }
 
 pub fn layer_url(origin: &str, dataset: &str, layer_id: u64) -> String {
-    dataset_layer_route_path::<endpoints::LegacyDisplayLayerRemove>(origin, dataset, layer_id)
+    dataset_layer_route_path::<endpoints::DisplayLayerRemove>(origin, dataset, layer_id)
 }
 
 pub fn layer_order_url(origin: &str, dataset: &str, layer_id: u64) -> String {
@@ -931,14 +931,14 @@ pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
 }
 
 pub fn features_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyDatasetFeatures>(origin, dataset)
+    dataset_route_path::<endpoints::DatasetFeatures>(origin, dataset)
 }
 
 pub(crate) fn features_target(
     origin: &str,
     dataset: &str,
-) -> Result<RouteTarget<endpoints::LegacyDatasetFeatures>, String> {
-    route_target::<endpoints::LegacyDatasetFeatures>(
+) -> Result<RouteTarget<endpoints::DatasetFeatures>, String> {
+    route_target::<endpoints::DatasetFeatures>(
         origin,
         &endpoints::DatasetPath {
             dataset: dataset.into(),
@@ -966,8 +966,8 @@ pub(crate) fn object_review_target(
     origin: &str,
     dataset: &str,
     objects: &str,
-) -> Result<RouteTarget<endpoints::LegacyObjectsReview>, String> {
-    route_target::<endpoints::LegacyObjectsReview>(
+) -> Result<RouteTarget<endpoints::ObjectsReview>, String> {
+    route_target::<endpoints::ObjectsReview>(
         origin,
         &endpoints::DatasetObjectsPath {
             dataset: dataset.into(),
@@ -981,8 +981,8 @@ pub(crate) fn label_review_target(
     origin: &str,
     dataset: &str,
     label: &str,
-) -> Result<RouteTarget<endpoints::LegacyLabelsReview>, String> {
-    route_target::<endpoints::LegacyLabelsReview>(
+) -> Result<RouteTarget<endpoints::LabelsReview>, String> {
+    route_target::<endpoints::LabelsReview>(
         origin,
         &endpoints::DatasetLabelPath {
             dataset: dataset.into(),
@@ -1012,7 +1012,7 @@ pub fn raw_label_plane_tile_url(
     let query = serde_urlencoded::to_string(query).expect("raw label query is scalar");
     format!(
         "{}?{query}",
-        route_path::<endpoints::LegacyLabelsRawPlaneTile>(
+        route_path::<endpoints::LabelsRawPlaneTile>(
             origin,
             &endpoints::DatasetLabelTilePath {
                 dataset: dataset.into(),
@@ -1037,7 +1037,7 @@ pub fn label_value_url(
 ) -> String {
     format!(
         "{}?x={x}&y={y}&z={z}&t={t}",
-        dataset_label_route_path::<endpoints::LegacyLabelsValue>(origin, dataset, label)
+        dataset_label_route_path::<endpoints::LabelsValue>(origin, dataset, label)
     )
 }
 pub(crate) fn label_value_target(
@@ -1048,8 +1048,8 @@ pub(crate) fn label_value_target(
     y: u32,
     z: u32,
     t: u32,
-) -> Result<RouteTarget<endpoints::LegacyLabelsValue>, String> {
-    route_target::<endpoints::LegacyLabelsValue>(
+) -> Result<RouteTarget<endpoints::LabelsValue>, String> {
+    route_target::<endpoints::LabelsValue>(
         origin,
         &endpoints::DatasetLabelPath {
             dataset: dataset.into(),
@@ -1083,7 +1083,7 @@ pub fn objects_url(
     .expect("object query contains only serializable scalar values");
     format!(
         "{}?{query}",
-        dataset_objects_route_path::<endpoints::LegacyObjectsQuery>(origin, dataset, objects)
+        dataset_objects_route_path::<endpoints::ObjectsQuery>(origin, dataset, objects)
     )
 }
 pub(crate) fn objects_target(
@@ -1094,8 +1094,8 @@ pub(crate) fn objects_target(
     toggled_only: bool,
     gate: Option<&GateDefinition>,
     t: Option<u32>,
-) -> Result<RouteTarget<endpoints::LegacyObjectsQuery>, String> {
-    route_target::<endpoints::LegacyObjectsQuery>(
+) -> Result<RouteTarget<endpoints::ObjectsQuery>, String> {
+    route_target::<endpoints::ObjectsQuery>(
         origin,
         &endpoints::DatasetObjectsPath {
             dataset: dataset.into(),
@@ -1117,7 +1117,7 @@ pub(crate) fn objects_target(
     )
 }
 pub fn object_row_url(origin: &str, dataset: &str, objects: &str, row: usize) -> String {
-    route_path::<endpoints::LegacyObjectsRow>(
+    route_path::<endpoints::ObjectsRow>(
         origin,
         &endpoints::DatasetObjectRowPath {
             dataset: dataset.into(),
@@ -1131,8 +1131,8 @@ pub(crate) fn object_row_target(
     dataset: &str,
     objects: &str,
     row: usize,
-) -> Result<RouteTarget<endpoints::LegacyObjectsRow>, String> {
-    route_target::<endpoints::LegacyObjectsRow>(
+) -> Result<RouteTarget<endpoints::ObjectsRow>, String> {
+    route_target::<endpoints::ObjectsRow>(
         origin,
         &endpoints::DatasetObjectRowPath {
             dataset: dataset.into(),
@@ -1143,7 +1143,7 @@ pub(crate) fn object_row_target(
     )
 }
 pub fn object_item_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
-    route_path::<endpoints::LegacyObjectsItem>(
+    route_path::<endpoints::ObjectsItem>(
         origin,
         &endpoints::DatasetObjectItemPath {
             dataset: dataset.into(),
@@ -1157,8 +1157,8 @@ pub(crate) fn object_item_target(
     dataset: &str,
     objects: &str,
     id: u64,
-) -> Result<RouteTarget<endpoints::LegacyObjectsItem>, String> {
-    route_target::<endpoints::LegacyObjectsItem>(
+) -> Result<RouteTarget<endpoints::ObjectsItem>, String> {
+    route_target::<endpoints::ObjectsItem>(
         origin,
         &endpoints::DatasetObjectItemPath {
             dataset: dataset.into(),
@@ -1169,10 +1169,10 @@ pub(crate) fn object_item_target(
     )
 }
 pub fn object_review_url(origin: &str, dataset: &str, objects: &str) -> String {
-    dataset_objects_route_path::<endpoints::LegacyObjectsReview>(origin, dataset, objects)
+    dataset_objects_route_path::<endpoints::ObjectsReview>(origin, dataset, objects)
 }
 pub fn label_review_url(origin: &str, dataset: &str, label: &str) -> String {
-    dataset_label_route_path::<endpoints::LegacyLabelsReview>(origin, dataset, label)
+    dataset_label_route_path::<endpoints::LabelsReview>(origin, dataset, label)
 }
 pub fn label_review_item_url(origin: &str, dataset: &str, label: &str, id: u64) -> String {
     format!("{}/{id}", label_review_url(origin, dataset, label))
@@ -1202,7 +1202,7 @@ where
     format!("{origin}{path}")
 }
 pub fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
-    route_path::<endpoints::LegacySegmentationsTrash>(
+    route_path::<endpoints::SegmentationsTrash>(
         origin,
         &endpoints::DatasetSegmentationPath {
             dataset: dataset.into(),
@@ -1211,10 +1211,10 @@ pub fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
     )
 }
 pub fn segmentation_trash_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacySegmentationsTrashList>(origin, dataset)
+    dataset_route_path::<endpoints::SegmentationsTrashList>(origin, dataset)
 }
 pub fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String {
-    route_path::<endpoints::LegacySegmentationsRestore>(
+    route_path::<endpoints::SegmentationsRestore>(
         origin,
         &endpoints::DatasetItemPath {
             dataset: dataset.into(),
@@ -1225,7 +1225,7 @@ pub fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String
 pub fn regions_url(origin: &str, dataset: &str, label: &str, objects: &str) -> String {
     format!(
         "{}?label={}&objects={}",
-        dataset_route_path::<endpoints::LegacyDatasetRegions>(origin, dataset),
+        dataset_route_path::<endpoints::DatasetRegions>(origin, dataset),
         encode_path(label),
         encode_path(objects)
     )
@@ -1278,7 +1278,7 @@ pub fn datasets_url(origin: &str) -> String {
 pub fn datasets_rescan_url(origin: &str, full: bool) -> String {
     format!(
         "{}{}",
-        empty_route_path::<endpoints::LegacyDatasetsScanStatus>(origin),
+        empty_route_path::<endpoints::DatasetsScanStatus>(origin),
         if full { "?full=true" } else { "" }
     )
 }
@@ -1301,27 +1301,27 @@ pub fn catalog_move_url(origin: &str) -> String {
 }
 
 pub fn channels_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyDisplayChannels>(origin, dataset)
+    dataset_route_path::<endpoints::DisplayChannels>(origin, dataset)
 }
 
 pub fn image_group_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyDatasetImageGroup>(origin, dataset)
+    dataset_route_path::<endpoints::DatasetImageGroup>(origin, dataset)
 }
 
 pub fn dataset_image_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyDatasetImageDescriptor>(origin, dataset)
+    dataset_route_path::<endpoints::DatasetImageDescriptor>(origin, dataset)
 }
 
 pub fn dataset_metadata_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyDatasetMetadataGet>(origin, dataset)
+    dataset_route_path::<endpoints::DatasetMetadataGet>(origin, dataset)
 }
 
 pub fn datasets_metadata_url(origin: &str) -> String {
-    empty_route_path::<endpoints::LegacyDatasetsMetadataPatch>(origin)
+    empty_route_path::<endpoints::DatasetsMetadataPatch>(origin)
 }
 
 pub fn datasets_metadata_refresh_url(origin: &str) -> String {
-    empty_route_path::<endpoints::LegacyDatasetsMetadataRefresh>(origin)
+    empty_route_path::<endpoints::DatasetsMetadataRefresh>(origin)
 }
 
 /// Keep a source-aligned tile near one physical screen tile across zoom levels. At ordinary
@@ -1371,7 +1371,7 @@ pub fn plane_profile_url(
         .join(",");
     format!(
         "{}?level={level}&u0={}&v0={}&u1={}&v1={}&cut={cut}&channels={channels}",
-        route_path::<endpoints::LegacyDatasetPlaneProfile>(
+        route_path::<endpoints::DatasetPlaneProfile>(
             origin,
             &endpoints::DatasetPlanePath {
                 dataset: dataset.into(),
@@ -1434,7 +1434,7 @@ pub fn plane_tile_level(
 }
 
 pub fn layers_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyDisplayLayerAdd>(origin, dataset)
+    dataset_route_path::<endpoints::DisplayLayerAdd>(origin, dataset)
 }
 
 pub fn layers_state_url(origin: &str, dataset: &str) -> String {
@@ -1566,7 +1566,7 @@ pub fn roll_orientation(orientation: [f32; 4], delta_radians: f32) -> [f32; 4] {
 }
 
 pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyPortableChunks>(origin, dataset)
+    dataset_route_path::<endpoints::PortableChunks>(origin, dataset)
 }
 
 pub fn layer_source_authorities(
@@ -1594,7 +1594,7 @@ pub fn layer_source_authorities(
 }
 
 pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
-    dataset_route_path::<endpoints::LegacyPortableSourceChunks>(origin, dataset)
+    dataset_route_path::<endpoints::PortableSourceChunks>(origin, dataset)
 }
 
 pub fn retire_source_stream_url(
@@ -1612,7 +1612,7 @@ pub fn retire_source_stream_url(
     .expect("stream retirement query serializes");
     format!(
         "{}?{query}",
-        dataset_route_path::<endpoints::LegacyPortableSourceStreamRetire>(origin, dataset)
+        dataset_route_path::<endpoints::PortableSourceStreamRetire>(origin, dataset)
     )
 }
 
@@ -2218,7 +2218,7 @@ pub fn plate_url(origin: &str, id: &str) -> String {
 pub fn dataset_thumbnail_url(origin: &str, dataset: &str, side: u32) -> String {
     format!(
         "{}?side={side}",
-        dataset_route_path::<endpoints::LegacyDatasetsThumbnail>(origin, dataset)
+        dataset_route_path::<endpoints::DatasetsThumbnail>(origin, dataset)
     )
 }
 
@@ -2284,6 +2284,14 @@ mod tracking_tests {
 #[cfg(test)]
 mod listing_tests {
     use super::*;
+
+    #[test]
+    fn browser_api_does_not_redeclare_contract_paths() {
+        let source = include_str!("api.rs");
+        assert!(!source.contains(concat!("\"", "/v", "1/")));
+        assert!(!source.contains(concat!("\"", "/v", "2/")));
+        assert!(!source.contains(concat!("endpoints::", "Legacy")));
+    }
 
     #[test]
     fn dataset_entries_read_the_server_overlay_fields() {

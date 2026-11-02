@@ -12,6 +12,35 @@ use super::{
 
 #[derive(Clone)]
 pub(super) struct CatalogService {
+    commands: std::sync::Arc<dyn CatalogCommandPort>,
+}
+
+type CatalogCommandFuture<T> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<T, CatalogCommandError>> + Send + 'static>,
+>;
+
+/// Application boundary for catalog mutations. Implementations may adapt storage and transport
+/// infrastructure, while callers and the service exchange only catalog commands and domain errors.
+trait CatalogCommandPort: Send + Sync {
+    fn create_directory(
+        &self,
+        request: CatalogCreateDirectoryRequest,
+    ) -> CatalogCommandFuture<CatalogDirectoryList>;
+    fn move_datasets(
+        &self,
+        request: CatalogMoveDatasetsRequest,
+    ) -> CatalogCommandFuture<DatasetList>;
+    fn rescan(
+        &self,
+        invalidate_features: bool,
+        full_audit: bool,
+        mode: CatalogScanMode,
+    ) -> CatalogCommandFuture<CatalogScanStatus>;
+    fn publish(&self, publication: DatasetPublication) -> CatalogCommandFuture<CatalogScanStatus>;
+}
+
+#[derive(Clone)]
+struct AxumCatalogCommandAdapter {
     state: AppState,
 }
 
@@ -60,26 +89,22 @@ pub(super) fn catalog_command_error_to_api(error: CatalogCommandError) -> Canoni
 }
 
 impl CatalogService {
-    pub(super) fn new(state: AppState) -> Self {
-        Self { state }
+    fn new(commands: std::sync::Arc<dyn CatalogCommandPort>) -> Self {
+        Self { commands }
     }
 
     async fn create_directory(
         self,
         request: CatalogCreateDirectoryRequest,
     ) -> Result<CatalogDirectoryList, CatalogCommandError> {
-        create_catalog_directory_transaction(self.state, request)
-            .await
-            .map_err(catalog_command_error_from_api)
+        self.commands.create_directory(request).await
     }
 
     async fn move_datasets(
         self,
         request: CatalogMoveDatasetsRequest,
     ) -> Result<DatasetList, CatalogCommandError> {
-        move_catalog_datasets_transaction(self.state, request)
-            .await
-            .map_err(catalog_command_error_from_api)
+        self.commands.move_datasets(request).await
     }
 
     pub(super) async fn rescan_now(
@@ -88,19 +113,70 @@ impl CatalogService {
         full_audit: bool,
         mode: CatalogScanMode,
     ) -> Result<CatalogScanStatus, CatalogCommandError> {
-        rescan_datasets_impl(self.state, invalidate_features, full_audit, mode)
+        self.commands
+            .rescan(invalidate_features, full_audit, mode)
             .await
-            .map_err(catalog_command_error_from_api)
     }
 
     pub(super) async fn publish(
         self,
         publication: DatasetPublication,
     ) -> Result<CatalogScanStatus, CatalogCommandError> {
-        publish_catalog_path_transaction(self.state, publication)
-            .await
-            .map_err(catalog_command_error_from_api)
+        self.commands.publish(publication).await
     }
+}
+
+impl CatalogCommandPort for AxumCatalogCommandAdapter {
+    fn create_directory(
+        &self,
+        request: CatalogCreateDirectoryRequest,
+    ) -> CatalogCommandFuture<CatalogDirectoryList> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            create_catalog_directory_transaction(state, request)
+                .await
+                .map_err(catalog_command_error_from_api)
+        })
+    }
+
+    fn move_datasets(
+        &self,
+        request: CatalogMoveDatasetsRequest,
+    ) -> CatalogCommandFuture<DatasetList> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            move_catalog_datasets_transaction(state, request)
+                .await
+                .map_err(catalog_command_error_from_api)
+        })
+    }
+
+    fn rescan(
+        &self,
+        invalidate_features: bool,
+        full_audit: bool,
+        mode: CatalogScanMode,
+    ) -> CatalogCommandFuture<CatalogScanStatus> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            rescan_datasets_impl(state, invalidate_features, full_audit, mode)
+                .await
+                .map_err(catalog_command_error_from_api)
+        })
+    }
+
+    fn publish(&self, publication: DatasetPublication) -> CatalogCommandFuture<CatalogScanStatus> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            publish_catalog_path_transaction(state, publication)
+                .await
+                .map_err(catalog_command_error_from_api)
+        })
+    }
+}
+
+pub(super) fn catalog_service(state: AppState) -> CatalogService {
+    CatalogService::new(std::sync::Arc::new(AxumCatalogCommandAdapter { state }))
 }
 
 fn invalidate_publication_authority(
@@ -439,7 +515,7 @@ pub(super) async fn create_catalog_directory(
     State(state): State<AppState>,
     Json(request): Json<CatalogCreateDirectoryRequest>,
 ) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
-    CatalogService::new(state)
+    catalog_service(state)
         .create_directory(request)
         .await
         .map(Json)
@@ -805,7 +881,7 @@ fn spawn_catalog_move_reconciliation(state: AppState, root: PathBuf, journal_pat
     tokio::spawn(async move {
         let mut attempts = 0_u32;
         loop {
-            match CatalogService::new(state.clone())
+            match catalog_service(state.clone())
                 .rescan_now(true, false, CatalogScanMode::Publication)
                 .await
             {
@@ -843,7 +919,7 @@ pub(super) async fn move_catalog_datasets(
     State(state): State<AppState>,
     Json(request): Json<CatalogMoveDatasetsRequest>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
-    CatalogService::new(state)
+    catalog_service(state)
         .move_datasets(request)
         .await
         .map(Json)
@@ -985,7 +1061,7 @@ async fn move_catalog_datasets_transaction(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    if let Err(error) = CatalogService::new(state.clone())
+    if let Err(error) = catalog_service(state.clone())
         .rescan_now(true, false, CatalogScanMode::Publication)
         .await
     {
@@ -1327,7 +1403,7 @@ pub(super) async fn rescan_datasets(
     }
     let worker = state.clone();
     tokio::spawn(async move {
-        if let Err(error) = CatalogService::new(worker.clone())
+        if let Err(error) = catalog_service(worker.clone())
             .rescan_now(true, full_audit, mode)
             .await
         {

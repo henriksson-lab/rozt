@@ -2,6 +2,7 @@
 
 use crate::app::dataset_tab_session;
 use crate::app::services::http_client::*;
+use crate::app::services::image_view::PendingImageView;
 use crate::app::services::JobStore;
 use crate::app::{
     api, api_origin, css_display_size, drag_orientation, fit_size_to_aspect,
@@ -12,13 +13,14 @@ use crate::app::{
     ChannelEdit, ChannelStateInput, DatasetCommand, DatasetResourcePool, DatasetRuntimeCommand,
     DatasetWorkspace, FeatureCommand, FeatureDomainCommand, FeatureDomainStore, FeatureEffects,
     FrameSocketBinaryCommand, ImageInstanceAddRequest, ImageInstanceOrderEdit, JobLifecycleState,
-    JobOutputTarget, MeasurementCommand, MeasurementDomainStore, PanePreset, PendingImageView,
-    PlacementDomainStore, PlateDomainStore, PresentationCommand, PresentationDomainStore,
-    PyramidJobView, RenderCommand, RenderStore, Renderer, RouteCommand, RouteStore, SceneMutation,
-    SegmentationCommand, SegmentationDomainStore, SeriesMode, TimeSelectionPolicy, ViewMode,
-    VolumeChannelMode, VolumeInteractionProfile, VolumeRequestStart, VolumeScene, VoxelFocus,
-    VoxelIndex, WorkspacePage, WorkspaceRoute, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+    JobOutputTarget, MeasurementCommand, MeasurementDomainStore, PanePreset, PlacementDomainStore,
+    PlateDomainStore, PresentationCommand, PresentationDomainStore, PyramidJobView, RenderCommand,
+    RenderStore, Renderer, RouteCommand, RouteStore, SceneMutation, SegmentationCommand,
+    SegmentationDomainStore, SeriesMode, TimeSelectionPolicy, ViewMode, VolumeChannelMode,
+    VolumeInteractionProfile, VolumeRequestStart, VolumeScene, VoxelFocus, VoxelIndex,
+    WorkspacePage, WorkspaceRoute, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
 };
+use crate::session_shell::SessionShellState;
 use leptos::prelude::*;
 
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
@@ -36,7 +38,7 @@ pub struct Session {
     pub(in crate::app) catalog: RwSignal<CatalogStore>,
     /// Catalog-page state survives route changes and consumes the same authoritative catalog.
     pub(in crate::app) catalog_view: CatalogViewStore,
-    /// Current route locator, retained for URLs and legacy endpoint paths only.
+    /// Current route locator, retained for canonical browser URL construction only.
     pub(in crate::app) dataset: RwSignal<Option<String>>,
     /// Stable catalogue identity for the current route and all open tabs.
     pub(in crate::app) dataset_key: RwSignal<Option<crate::catalog::CatalogDatasetKey>>,
@@ -102,13 +104,7 @@ impl CatalogRefreshAuthority {
 
 /// Presentation-shell commands are the only write boundary exposed to Leptos views. Scientific
 /// state uses its domain stores; these commands cover only shell text/disclosure/input state.
-pub(in crate::app) enum SessionUiCommand {
-    TogglePanel,
-    LayoutChanged,
-    OriginEntryChanged(String),
-    ErrorCleared,
-    StatusChanged(String),
-}
+pub(in crate::app) use crate::session_shell::SessionShellCommand as SessionUiCommand;
 
 impl Session {
     pub(in crate::app) fn begin_catalog_refresh_request(self) -> u64 {
@@ -119,13 +115,50 @@ impl Session {
         self.catalog_refresh.is_current(generation)
     }
     pub(in crate::app) fn dispatch_ui(self, command: SessionUiCommand) {
-        match command {
-            SessionUiCommand::TogglePanel => self.panel_open.update(|open| *open = !*open),
-            SessionUiCommand::LayoutChanged => self.layout_tick.update(|tick| *tick += 1),
-            SessionUiCommand::OriginEntryChanged(value) => self.origin_entry.set(value),
-            SessionUiCommand::ErrorCleared => self.error.set(None),
-            SessionUiCommand::StatusChanged(value) => self.status.set(value),
+        let before = SessionShellState {
+            panel_open: self.panel_open.get_untracked(),
+            layout_revision: self.layout_tick.get_untracked(),
+            origin_entry: self.origin_entry.get_untracked(),
+            status: self.status.get_untracked(),
+            error: self.error.get_untracked(),
+            notice: self.notice.get_untracked(),
+            busy: self.busy.get_untracked(),
+        };
+        let mut state = before.clone();
+        state.apply(command);
+        if state.panel_open != before.panel_open {
+            self.panel_open.set(state.panel_open);
         }
+        if state.layout_revision != before.layout_revision {
+            self.layout_tick.set(state.layout_revision);
+        }
+        if state.origin_entry != before.origin_entry {
+            self.origin_entry.set(state.origin_entry);
+        }
+        if state.status != before.status {
+            self.status.set(state.status);
+        }
+        if state.error != before.error {
+            self.error.set(state.error);
+        }
+        if state.notice != before.notice {
+            self.notice.set(state.notice);
+        }
+        if state.busy != before.busy {
+            self.busy.set(state.busy);
+        }
+    }
+
+    pub(in crate::app) fn set_ui_status(self, status: impl Into<String>) {
+        self.dispatch_ui(SessionUiCommand::StatusChanged(status.into()));
+    }
+
+    pub(in crate::app) fn clear_ui_error(self) {
+        self.dispatch_ui(SessionUiCommand::ErrorChanged(None));
+    }
+
+    pub(in crate::app) fn mark_layout_changed(self) {
+        self.dispatch_ui(SessionUiCommand::LayoutChanged);
     }
     pub(in crate::app) fn annotation_store(self) -> AnnotationDomainStore {
         self.tab_owners
@@ -258,9 +291,9 @@ impl Session {
             }
             self.open_jobs_socket();
             let models_result = async {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyModelsList,
-                >(&origin, &empty, &empty)?;
+                let target = api::route_target::<newvolim_api_contracts::endpoints::ModelsList>(
+                    &origin, &empty, &empty,
+                )?;
                 get_route(&target).await
             }
             .await;
@@ -318,7 +351,7 @@ impl Session {
                     if let Some(token) = wanted_route.shared_view.clone() {
                         self.status.set("Opening shared view…".into());
                         let shared = match api::route_target::<
-                            newvolim_api_contracts::endpoints::LegacySharedViewsGet,
+                            newvolim_api_contracts::endpoints::SharedViewsGet,
                         >(
                             &origin,
                             &newvolim_api_contracts::endpoints::TokenPath {
@@ -387,7 +420,7 @@ impl Session {
         });
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let rescan = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetsRescan>(
+            let rescan = api::route_target::<newvolim_api_contracts::endpoints::DatasetsRescan>(
                 &origin,
                 &empty,
                 &newvolim_api_contracts::endpoints::CatalogRescanQuery { full },
@@ -407,7 +440,7 @@ impl Session {
                         self.status.set(format!("Catalog: {}…", scan.phase));
                         gloo_timers::future::TimeoutFuture::new(250).await;
                         let status = api::route_target::<
-                            newvolim_api_contracts::endpoints::LegacyDatasetsScanStatus,
+                            newvolim_api_contracts::endpoints::DatasetsScanStatus,
                         >(&origin, &empty, &empty);
                         match match status {
                             Ok(target) => get_route(&target).await,

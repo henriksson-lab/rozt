@@ -480,9 +480,9 @@ impl SlurmBackend {
         command
     }
 
-    fn scheduler_state(&self, handle: &SlurmHandle) -> Result<Option<String>, String> {
+    fn scheduler_state(&self, handle: &SlurmHandle) -> Result<SlurmSchedulerState, String> {
         if let Some(outcome) = terminal_outcome(&handle.job_dir)? {
-            return Ok(Some(outcome));
+            return Ok(SlurmSchedulerState::Terminal(outcome));
         }
         let output = self
             .scheduler_command(&self.config.squeue)
@@ -492,9 +492,10 @@ impl SlurmBackend {
         if !output.status.success() {
             return Err(format!("squeue exited with {}", output.status));
         }
-        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !state.is_empty() {
-            return Ok(None);
+        let queue_state =
+            parse_sacct_state(&String::from_utf8_lossy(&output.stdout), &handle.job_id);
+        if queue_state != SlurmSchedulerState::Unknown {
+            return Ok(queue_state);
         }
         let output = self
             .scheduler_command(&self.config.sacct)
@@ -504,18 +505,17 @@ impl SlurmBackend {
                 "--jobs",
                 &handle.job_id,
                 "--format",
-                "State",
+                "JobIDRaw,State",
             ])
             .output()
             .map_err(|error| format!("run sacct: {error}"))?;
         if !output.status.success() {
             return Err(format!("sacct exited with {}", output.status));
         }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| line.split('|').next().unwrap_or(line).to_owned()))
+        Ok(parse_sacct_state(
+            &String::from_utf8_lossy(&output.stdout),
+            &handle.job_id,
+        ))
     }
 
     fn control(&self, handle: &BackendHandle, action: &str) -> Result<(), String> {
@@ -534,6 +534,91 @@ impl SlurmBackend {
             Err(format!("scontrol {action} exited with {status}"))
         }
     }
+}
+
+/// Scheduler observations deliberately distinguish an active allocation from absence in both
+/// queues. Absence is not terminal evidence and must surface as unavailable to durable recovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SlurmSchedulerState {
+    Running(String),
+    Terminal(String),
+    Unknown,
+}
+
+fn normalized_slurm_state(value: &str) -> &str {
+    value
+        .split('|')
+        .next()
+        .unwrap_or(value)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('+')
+}
+
+fn classify_slurm_state(value: &str) -> SlurmSchedulerState {
+    let state = normalized_slurm_state(value).to_ascii_uppercase();
+    if matches!(
+        state.as_str(),
+        "PENDING"
+            | "RUNNING"
+            | "CONFIGURING"
+            | "COMPLETING"
+            | "SUSPENDED"
+            | "RESIZING"
+            | "REQUEUED"
+            | "REQUEUE_FED"
+            | "REQUEUE_HOLD"
+            | "RESV_DEL_HOLD"
+            | "SIGNALING"
+            | "STAGE_OUT"
+            | "STOPPED"
+    ) {
+        return SlurmSchedulerState::Running(state);
+    }
+    if matches!(
+        state.as_str(),
+        "BOOT_FAIL"
+            | "CANCELLED"
+            | "COMPLETED"
+            | "DEADLINE"
+            | "FAILED"
+            | "NODE_FAIL"
+            | "OUT_OF_MEMORY"
+            | "PREEMPTED"
+            | "REVOKED"
+            | "SPECIAL_EXIT"
+            | "TIMEOUT"
+    ) {
+        return SlurmSchedulerState::Terminal(state);
+    }
+    SlurmSchedulerState::Unknown
+}
+
+fn parse_sacct_state(output: &str, requested_job_id: &str) -> SlurmSchedulerState {
+    let mut parent = None;
+    let mut running_step = None;
+    let mut terminal = None;
+    for row in output.lines().map(str::trim).filter(|row| !row.is_empty()) {
+        let mut columns = row.split('|');
+        let first = columns.next().unwrap_or("");
+        let second = columns.next().filter(|state| !state.is_empty());
+        let (row_job_id, state_text) = second.map_or((None, first), |state| (Some(first), state));
+        let state = classify_slurm_state(state_text);
+        if row_job_id == Some(requested_job_id) {
+            parent = Some(state);
+            continue;
+        }
+        match state {
+            SlurmSchedulerState::Running(_) if running_step.is_none() => running_step = Some(state),
+            SlurmSchedulerState::Terminal(_) if terminal.is_none() => terminal = Some(state),
+            _ => {}
+        }
+    }
+    parent
+        .or(running_step)
+        .or(terminal)
+        .unwrap_or(SlurmSchedulerState::Unknown)
 }
 
 #[cfg(feature = "backend-slurm")]
@@ -723,7 +808,7 @@ impl BatchBackend for SlurmBackend {
                 let mut unavailable_attempts = 0_u32;
                 loop {
                     match completion_backend.scheduler_state(&completion_handle) {
-                        Ok(Some(state)) => {
+                        Ok(SlurmSchedulerState::Terminal(state)) => {
                             let normalized = state.to_ascii_uppercase();
                             return Ok(BackendExit {
                                 success: normalized == "SUCCEEDED"
@@ -731,7 +816,20 @@ impl BatchBackend for SlurmBackend {
                                 description: state,
                             });
                         }
-                        Ok(None) => unavailable_attempts = 0,
+                        Ok(SlurmSchedulerState::Running(_)) => unavailable_attempts = 0,
+                        Ok(SlurmSchedulerState::Unknown) => {
+                            unavailable_attempts = unavailable_attempts.saturating_add(1);
+                            let line = format!(
+                                "SLURM status unknown (attempt {unavailable_attempts}): job is absent from squeue and sacct\n"
+                            );
+                            let _ = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(completion_handle.job_dir.join("stderr.log"))
+                                .and_then(|mut file| {
+                                    std::io::Write::write_all(&mut file, line.as_bytes())
+                                });
+                        }
                         Err(error) => {
                             unavailable_attempts = unavailable_attempts.saturating_add(1);
                             // Scheduler control-plane availability is not terminal evidence about
@@ -764,11 +862,13 @@ impl BatchBackend for SlurmBackend {
         let BackendHandle::Slurm(handle) = handle else {
             return Err("local process handle belongs to another backend".into());
         };
-        Ok(if self.scheduler_state(handle)?.is_none() {
-            BackendState::Running
-        } else {
-            BackendState::Exited
-        })
+        match self.scheduler_state(handle)? {
+            SlurmSchedulerState::Running(_) => Ok(BackendState::Running),
+            SlurmSchedulerState::Terminal(_) => Ok(BackendState::Exited),
+            SlurmSchedulerState::Unknown => Err(
+                "SLURM job is absent from both squeue and sacct; terminal state is unknown".into(),
+            ),
+        }
     }
 
     fn cancel(&self, handle: &BackendHandle) -> Result<(), String> {
@@ -1058,6 +1158,37 @@ mod tests {
     }
 
     #[test]
+    fn sacct_rows_distinguish_active_terminal_and_unknown_scheduler_states() {
+        assert_eq!(
+            parse_sacct_state("42|RUNNING|\n42.batch|COMPLETED|\n", "42"),
+            SlurmSchedulerState::Running("RUNNING".into())
+        );
+        assert_eq!(
+            parse_sacct_state("42|COMPLETED|\n42.batch|RUNNING|\n", "42"),
+            SlurmSchedulerState::Terminal("COMPLETED".into())
+        );
+        assert_eq!(
+            parse_sacct_state("42|CANCELLED by 1000|\n", "42"),
+            SlurmSchedulerState::Terminal("CANCELLED".into())
+        );
+        assert_eq!(
+            parse_sacct_state("42|MYSTERY|\n", "42"),
+            SlurmSchedulerState::Unknown
+        );
+        assert_eq!(parse_sacct_state("", "42"), SlurmSchedulerState::Unknown);
+        for state in ["REQUEUE_HOLD", "RESV_DEL_HOLD", "STOPPED"] {
+            assert_eq!(
+                parse_sacct_state(&format!("42|{state}|\n"), "42"),
+                SlurmSchedulerState::Running(state.into())
+            );
+        }
+        assert_eq!(
+            parse_sacct_state("COMPLETED\nRUNNING\n", "42"),
+            SlurmSchedulerState::Running("RUNNING".into())
+        );
+    }
+
+    #[test]
     fn slurm_adapter_submits_tracks_controls_and_reconciles_durable_terminal_state() {
         let root = tempfile::tempdir().unwrap();
         let commands = root.path().join("commands");
@@ -1079,7 +1210,7 @@ mod tests {
             ),
         );
         write_executable(&squeue, "printf 'RUNNING\\n'");
-        write_executable(&sacct, "printf 'COMPLETED|\\n'");
+        write_executable(&sacct, "printf '12345|COMPLETED|\\n'");
         write_executable(
             &scancel,
             &format!("printf 'cancel %s\\n' \"$*\" >> '{}'", controls.display()),
@@ -1179,6 +1310,10 @@ mod tests {
         assert!(controls.contains("control suspend 12345"));
         assert!(controls.contains("control resume 12345"));
         assert!(controls.contains("cancel 12345"));
+        write_executable(&backend.config.squeue, "exit 0");
+        write_executable(&backend.config.sacct, "exit 0");
+        let unknown = backend.poll(&launched.handle).unwrap_err();
+        assert!(unknown.contains("absent from both squeue and sacct"));
         std::fs::write(
             job_dir.join("launch/terminal.json"),
             br#"{"outcome":"succeeded","exitCode":0}"#,

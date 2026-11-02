@@ -1,17 +1,60 @@
 //! Analysis feature operations.
+use crate::api;
 use crate::api::{
     CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
     CollectionHistogramRequest, CollectionId, CollectionRangePredicate, EmbeddingId,
     EmbeddingPoint, ObservationLookupRequest,
 };
-use crate::app::http_client::{get_route, post_route};
-use crate::app::{
-    analysis_workspace_cache_key, api, load_analysis_workspace_cache, spawn_local,
-    update_workspace_url, AnalysisConnectionAuthority, AnalysisQueryKey, AnalysisWorkspaceCache,
-    Arc, FeatureCommand, HashSet, RequestToken, Session, WorkspacePage,
-    ANALYSIS_WORKSPACE_CACHE_VERSION,
-};
+use crate::app::core::route_store::RouteCommand;
+use crate::app::services::http_client::{get_route, post_route};
+use crate::app::services::session::Session;
+use crate::lifecycle::RequestToken;
+use crate::request_store::{AnalysisConnectionAuthority, AnalysisQueryKey};
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::{collections::HashSet, sync::Arc};
+
+const ANALYSIS_WORKSPACE_CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AnalysisWorkspaceCache {
+    version: u32,
+    collection_id: String,
+    #[serde(default)]
+    predicates: Vec<CollectionRangePredicate>,
+    #[serde(default)]
+    color_column: Option<String>,
+    #[serde(default)]
+    histogram_column: Option<String>,
+    #[serde(default)]
+    selected_objects: Vec<crate::api::ObjectRef>,
+    #[serde(default)]
+    axes: Vec<String>,
+    #[serde(default)]
+    view_3d: bool,
+}
+
+fn analysis_workspace_cache_key(collection_id: &str) -> String {
+    format!("rozt.analysisWorkspace.v{ANALYSIS_WORKSPACE_CACHE_VERSION}.{collection_id}")
+}
+
+fn load_analysis_workspace_cache(collection_id: &str) -> Option<AnalysisWorkspaceCache> {
+    let value = window()
+        .local_storage()
+        .ok()
+        .flatten()?
+        .get_item(&analysis_workspace_cache_key(collection_id))
+        .ok()
+        .flatten()?;
+    serde_json::from_str::<AnalysisWorkspaceCache>(&value)
+        .ok()
+        .filter(|cache| {
+            cache.version == ANALYSIS_WORKSPACE_CACHE_VERSION
+                && cache.collection_id == collection_id
+        })
+}
 
 impl Session {
     fn analysis_connection_authority(self) -> AnalysisConnectionAuthority {
@@ -21,9 +64,8 @@ impl Session {
         }
     }
     pub(in crate::app) fn show_analysis(self) {
-        self.route.apply(crate::app::RouteCommand::PageOpened(
-            WorkspacePage::Analysis,
-        ));
+        self.route
+            .apply(RouteCommand::PageOpened(WorkspacePage::Analysis));
         let selected = self
             .analysis
             .selected_collection
@@ -33,12 +75,11 @@ impl Session {
         let origin = self.origin.get_untracked();
         let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsList>(
-                    &origin,
-                    &newvolim_protocol::NoParameters {},
-                    &newvolim_protocol::NoParameters {},
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::CollectionsList>(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
@@ -102,11 +143,10 @@ impl Session {
     }
 
     pub(in crate::app) fn open_collection(self, id: String) {
-        self.route.apply(crate::app::RouteCommand::PageOpened(
-            WorkspacePage::Analysis,
-        ));
+        self.route
+            .apply(RouteCommand::PageOpened(WorkspacePage::Analysis));
         update_workspace_url(WorkspacePage::Analysis, Some(&id), None);
-        self.status.set(format!("Opening analysis {id}…"));
+        self.set_ui_status(format!("Opening analysis {id}…"));
         self.analysis
             .apply(crate::app::AnalysisCommand::DisplayEmbedding(None));
         self.analysis
@@ -170,7 +210,7 @@ impl Session {
         );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
-            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsGet>(
+            let target = api::route_target::<newvolim_api_contracts::endpoints::CollectionsGet>(
                 &origin,
                 &newvolim_api_contracts::endpoints::CollectionPath { id: id.clone() },
                 &newvolim_protocol::NoParameters {},
@@ -239,7 +279,7 @@ impl Session {
                         );
                         let embedding_token = self.begin_analysis_request(embedding_key.clone());
                         let target = api::route_target::<
-                            newvolim_api_contracts::endpoints::LegacyCollectionsQueryEmbedding,
+                            newvolim_api_contracts::endpoints::CollectionsQueryEmbedding,
                         >(
                             &origin,
                             &newvolim_api_contracts::endpoints::CollectionPath { id: id.clone() },
@@ -332,15 +372,14 @@ impl Session {
             collection.id.clone(),
             &request,
         );
-        let target = api::route_target::<
-            newvolim_api_contracts::endpoints::LegacyCollectionsQueryEmbedding,
-        >(
-            &origin,
-            &newvolim_api_contracts::endpoints::CollectionPath {
-                id: collection.id.0.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            api::route_target::<newvolim_api_contracts::endpoints::CollectionsQueryEmbedding>(
+                &origin,
+                &newvolim_api_contracts::endpoints::CollectionPath {
+                    id: collection.id.0.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         let request_token = self.begin_analysis_request(request_key.clone());
         self.analysis
             .apply(crate::app::AnalysisCommand::MarkEmbeddingLoading(true));
@@ -454,15 +493,14 @@ impl Session {
         let id = collection.id.0.clone();
         let request_key =
             AnalysisQueryKey::metadata(self.analysis_connection_authority(), collection.id);
-        let target = api::route_target::<
-            newvolim_api_contracts::endpoints::LegacyCollectionsRefreshMetadata,
-        >(
-            &origin,
-            &newvolim_api_contracts::endpoints::CollectionPath { id },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            api::route_target::<newvolim_api_contracts::endpoints::CollectionsRefreshMetadata>(
+                &origin,
+                &newvolim_api_contracts::endpoints::CollectionPath { id },
+                &newvolim_protocol::NoParameters {},
+            );
         let request_token = self.begin_analysis_request(request_key.clone());
-        self.status.set("Refreshing image metadata…".into());
+        self.set_ui_status("Refreshing image metadata…");
         spawn_local(async move {
             match match target {
                 Ok(target) => post_route(&target, &()).await,
@@ -476,7 +514,7 @@ impl Session {
                         .apply(crate::app::AnalysisCommand::DisplayCollection(Some(
                             manifest,
                         )));
-                    self.status.set("Image metadata refreshed".into());
+                    self.set_ui_status("Image metadata refreshed");
                     self.refresh_analysis_query();
                 }
                 Err(message) => {
@@ -514,15 +552,14 @@ impl Session {
             collection.id.clone(),
             &request,
         );
-        let target = api::route_target::<
-            newvolim_api_contracts::endpoints::LegacyCollectionsQueryHistogram,
-        >(
-            &origin,
-            &newvolim_api_contracts::endpoints::CollectionPath {
-                id: collection.id.0.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            api::route_target::<newvolim_api_contracts::endpoints::CollectionsQueryHistogram>(
+                &origin,
+                &newvolim_api_contracts::endpoints::CollectionPath {
+                    id: collection.id.0.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
             match match target {
@@ -601,15 +638,14 @@ impl Session {
             collection.id.clone(),
             &request,
         );
-        let target = api::route_target::<
-            newvolim_api_contracts::endpoints::LegacyCollectionsQueryHistogram,
-        >(
-            &origin,
-            &newvolim_api_contracts::endpoints::CollectionPath {
-                id: collection.id.0.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            api::route_target::<newvolim_api_contracts::endpoints::CollectionsQueryHistogram>(
+                &origin,
+                &newvolim_api_contracts::endpoints::CollectionPath {
+                    id: collection.id.0.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         let request_token = self.begin_analysis_request(request_key.clone());
         self.analysis
             .apply(crate::app::AnalysisCommand::MarkGroupedHistogramLoading(
@@ -645,25 +681,6 @@ impl Session {
                     ));
             }
         });
-    }
-
-    pub(in crate::app) fn clear_label_selection(self) {
-        for layer in self.feature_store().label_layers().get_untracked() {
-            let id = layer.id().clone();
-            self.dispatch_feature(FeatureCommand::ClearLabelSelection { layer: id.clone() });
-            self.dispatch_feature(FeatureCommand::SetIsolate {
-                layer: id.clone(),
-                value: false,
-            });
-            self.dispatch_feature(FeatureCommand::SetMergePick {
-                layer: id,
-                value: None,
-            });
-        }
-        self.measurement_store()
-            .apply(crate::app::MeasurementCommand::Proofread(
-                crate::app::ProofreadTransition::SelectionCleared,
-            ));
     }
 
     pub(in crate::app) fn set_analysis_range(self, column: String, range: Option<[f64; 2]>) {
@@ -761,14 +778,13 @@ impl Session {
             collection.id.clone(),
             &request,
         );
-        let target =
-            api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsLookupObjects>(
-                &origin,
-                &newvolim_api_contracts::endpoints::CollectionPath {
-                    id: collection.id.0.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            );
+        let target = api::route_target::<newvolim_api_contracts::endpoints::CollectionsLookupObjects>(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath {
+                id: collection.id.0.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
             match match target {

@@ -1,10 +1,10 @@
 use super::{
     endpoints, feature_store, header, portable_plane_line_profile, portable_xy_crop_rgba,
-    scoped_blocking, tracking, zarr_asset_path,
-    AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, Extension, FeatureStore, HashSet,
-    HeaderMap, HeaderName, HeaderValue, Identity, Instant, Json, LabelTileQuery, LabelValueQuery,
-    LocalSession, ObjectsQuery, OrthogonalPlane, Path, PlaneProfileQuery, Query, RegionQuery,
-    State, StatusCode, ThumbnailQuery, TileDisplayRecipe, MAX_ZARR_ASSET_BYTES,
+    scoped_blocking, tracking, zarr_asset_path, AppState, AxumPath, BinaryRouteResponse,
+    CanonicalApiError, Extension, FeatureStore, HashSet, HeaderMap, HeaderName, HeaderValue,
+    Identity, Instant, Json, LabelTileQuery, LabelValueQuery, LocalSession, ObjectsQuery,
+    OrthogonalPlane, Path, PlaneProfileQuery, Query, RegionQuery, State, StatusCode,
+    ThumbnailQuery, TileDisplayRecipe, MAX_ZARR_ASSET_BYTES,
 };
 use axum::response::IntoResponse;
 use newvolim_portable::routes::ChannelStateInputExt;
@@ -43,7 +43,7 @@ pub(super) async fn dataset_label_plane_ids(
         u32,
     )>,
     Query(query): Query<LabelTileQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyLabelsRawPlaneTile>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LabelsRawPlaneTile>, CanonicalApiError> {
     let started = Instant::now();
     let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
         (
@@ -132,7 +132,7 @@ pub(super) async fn dataset_label_plane_ids(
             "could not encode label timing header".to_owned(),
         )
     })?;
-    BinaryRouteResponse::<endpoints::LegacyLabelsRawPlaneTile>::from_parts(
+    BinaryRouteResponse::<endpoints::LabelsRawPlaneTile>::from_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -1117,7 +1117,7 @@ pub(super) async fn dataset_thumbnail(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<ThumbnailQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetsThumbnail>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::DatasetsThumbnail>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     let side = query.side.unwrap_or(144).clamp(48, 512);
@@ -1146,7 +1146,7 @@ pub(super) async fn dataset_thumbnail(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    BinaryRouteResponse::<endpoints::LegacyDatasetsThumbnail>::from_parts(
+    BinaryRouteResponse::<endpoints::DatasetsThumbnail>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (
@@ -1221,7 +1221,7 @@ pub(super) async fn dataset_plane_profile(
 pub(super) async fn read_zarr_asset(
     State(state): State<AppState>,
     AxumPath((dataset, asset)): AxumPath<(String, String)>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetZarr>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::DatasetZarr>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let path = zarr_asset_path(&root, &asset)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
@@ -1262,7 +1262,7 @@ pub(super) async fn read_zarr_asset(
     } else {
         HeaderValue::from_static("application/octet-stream")
     };
-    BinaryRouteResponse::<endpoints::LegacyDatasetZarr>::from_parts(
+    BinaryRouteResponse::<endpoints::DatasetZarr>::from_parts(
         [(header::CONTENT_TYPE, content_type)],
         bytes,
     )

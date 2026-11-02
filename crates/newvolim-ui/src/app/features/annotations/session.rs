@@ -1,16 +1,24 @@
 //! Annotation feature operations.
+use super::placement::effective_placement;
+use crate::api::{self as api, OrthogonalPlane as Plane};
 use crate::api::{
     normalized_focus_xyz, AnnotationLayer, AnnotationLayerCreateRequest, AnnotationLayerKind,
     Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfaceTarget,
 };
 use crate::app::http_client::{delete_route, get_route, post_route, put_route, put_route_binary};
-use crate::app::{
-    annotation_geometry, api, assign_distinct_colors, effective_placement, spawn_local, Annotation,
-    AnnotationCommand, AnnotationDomainStore, AnnotationPlane, AnnotationTool, AnnotationViewStyle,
-    Geometry, HashMap, LineProfileView, PanePreset, Plane, Session,
+use crate::app::services::annotation_store::{
+    AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
 };
+use crate::app::services::measurement_store::LineProfileView;
+use crate::app::services::session::Session;
+use crate::app::view::raw_plane_components::annotation_geometry;
+use crate::overlay_colors::assign_distinct_colors;
+use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use newvolim_scene::qupath::{Annotation, Geometry, Plane as AnnotationPlane};
+use std::collections::HashMap;
 
 impl Session {
     pub(in crate::app) fn refresh_annotations(self) {
@@ -45,14 +53,13 @@ impl Session {
         self.update_busy();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsLayers>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: annotation_dataset.clone(),
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsLayers>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: annotation_dataset.clone(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
@@ -195,12 +202,11 @@ impl Session {
         let request_identity = self.workspace_request_identity();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsRoiTables>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath { dataset },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsRoiTables>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                &empty,
+            );
             if let Ok(tables) = match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
@@ -375,16 +381,15 @@ impl Session {
         let annotations = self.annotation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyAnnotationsStateReplace,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                    dataset: dataset.clone(),
-                    layer,
-                },
-                &empty,
-            );
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::AnnotationsStateReplace>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.clone(),
+                        layer,
+                    },
+                    &empty,
+                );
             match match target {
                 Ok(target) => put_route(&target, &rows).await,
                 Err(error) => Err(error.into()),
@@ -401,7 +406,7 @@ impl Session {
                     self.select_annotation_layer_store(annotations, Some(layer));
                     self.set_annotation_layer_for_store(annotations, &dataset, updated);
                     annotations.dispatch(AnnotationCommand::SelectObject(None));
-                    self.error.set(None);
+                    self.clear_ui_error();
                     self.request_volume();
                 }
                 Err(message) => self.fail_workspace_request(&request_identity, message),
@@ -528,7 +533,7 @@ impl Session {
         };
         spawn_local(async move {
             let result = match api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyDatasetPlaneProfile,
+                newvolim_api_contracts::endpoints::DatasetPlaneProfile,
             >(&origin, &path, &query)
             {
                 Ok(target) => get_route(&target).await,
@@ -588,15 +593,14 @@ impl Session {
                 coordinate_system: None,
             };
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyAnnotationsLayerCreate,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset.clone(),
-                },
-                &empty,
-            );
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::AnnotationsLayerCreate>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
             match match target {
                 Ok(target) => post_route(&target, &body).await,
                 Err(error) => Err(error.into()),
@@ -623,7 +627,7 @@ impl Session {
                     );
                     self.select_annotation_layer_store(annotations, Some(layer.id));
                     self.set_annotation_layer_for_store(annotations, &dataset, layer);
-                    self.error.set(None);
+                    self.clear_ui_error();
                 }
                 Err(message) => self.fail_workspace_request(&request_identity, message),
             }
@@ -675,15 +679,14 @@ impl Session {
                 coordinate_system: Some(coordinate_system),
             };
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyAnnotationsLayerCreate,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset.clone(),
-                },
-                &empty,
-            );
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::AnnotationsLayerCreate>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
             match match target {
                 Ok(target) => post_route(&target, &body).await,
                 Err(error) => Err(error.into()),
@@ -714,7 +717,7 @@ impl Session {
                     self.set_annotation_layer_for_store(annotations, &dataset, layer);
                     annotations
                         .dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkPlace));
-                    self.error.set(None);
+                    self.clear_ui_error();
                 }
                 Err(message) => self.fail_workspace_request(&request_identity, message),
             }
@@ -981,14 +984,13 @@ impl Session {
         annotations.change_landmark_pick_state(true);
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyLandmarksSurfacePick>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::LandmarksSurfacePick>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
             let result = match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -1015,7 +1017,7 @@ impl Session {
                     annotations.dispatch(AnnotationCommand::SelectTool(
                         AnnotationTool::LandmarkSelect,
                     ));
-                    self.status.set(format!(
+                    self.set_ui_status(format!(
                         "Landmark placed at x {:.2}, y {:.2}, z {:.2}",
                         hit.voxel_xyz[0], hit.voxel_xyz[1], hit.voxel_xyz[2]
                     ));
@@ -1055,16 +1057,15 @@ impl Session {
         let annotations = self.annotation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyAnnotationsLayerDelete,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                    dataset: dataset.clone(),
-                    layer: id,
-                },
-                &empty,
-            );
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::AnnotationsLayerDelete>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.clone(),
+                        layer: id,
+                    },
+                    &empty,
+                );
             match match target {
                 Ok(target) => delete_route(&target).await,
                 Err(error) => Err(error.into()),
@@ -1094,7 +1095,7 @@ impl Session {
                     annotations.remove_style(id);
                     annotations.dispatch(AnnotationCommand::SelectObject(None));
                     annotations.remove_layer_undo(id);
-                    self.error.set(None);
+                    self.clear_ui_error();
                     self.request_volume();
                 }
                 Err(message) => self.fail(message.to_string()),
@@ -1120,15 +1121,14 @@ impl Session {
             spawn_local(async move {
                 let name = format!("manual_{}", js_sys::Date::now() as u64);
                 let empty = newvolim_protocol::NoParameters {};
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyAnnotationsLayerCreate,
-                >(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &empty,
-                );
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::AnnotationsLayerCreate>(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: dataset.clone(),
+                        },
+                        &empty,
+                    );
                 let body = AnnotationLayerCreateRequest {
                     name,
                     kind: AnnotationLayerKind::Annotation,
@@ -1188,7 +1188,7 @@ impl Session {
                 annotation.stroke_width = annotations.stroke_width.get_untracked();
             }
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsAdd>(
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsAdd>(
                 &origin,
                 &newvolim_api_contracts::endpoints::DatasetLayerPath {
                     dataset: dataset.clone(),
@@ -1210,7 +1210,7 @@ impl Session {
                     }
                     annotations.add_annotation(id, stored.clone());
                     annotations.dispatch(AnnotationCommand::SelectObject(Some(stored.id)));
-                    self.error.set(None);
+                    self.clear_ui_error();
                     self.request_volume();
                 }
                 Err(message) => self.fail(message.to_string()),
@@ -1236,16 +1236,15 @@ impl Session {
         spawn_local(async move {
             let _write = write_lock.lock().await;
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsUpdate>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
-                        dataset: dataset.clone(),
-                        layer,
-                        id: annotation.id,
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsUpdate>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
+                    dataset: dataset.clone(),
+                    layer,
+                    id: annotation.id,
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => put_route(&target, &annotation).await,
                 Err(error) => Err(error.into()),
@@ -1259,7 +1258,7 @@ impl Session {
                         return;
                     }
                     annotations.commit_annotation_edit(layer, stored);
-                    self.error.set(None);
+                    self.clear_ui_error();
                     self.request_volume();
                 }
                 Err(message) => self.fail(message.to_string()),
@@ -1286,16 +1285,15 @@ impl Session {
         spawn_local(async move {
             let _write = write_lock.lock().await;
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsDelete>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
-                        dataset: dataset.clone(),
-                        layer,
-                        id,
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsDelete>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
+                    dataset: dataset.clone(),
+                    layer,
+                    id,
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => delete_route(&target).await,
                 Err(error) => Err(error.into()),
@@ -1310,7 +1308,7 @@ impl Session {
                     }
                     annotations.remove_annotation(layer, id);
                     annotations.dispatch(AnnotationCommand::SelectObject(None));
-                    self.error.set(None);
+                    self.clear_ui_error();
                     self.request_volume();
                 }
                 Err(message) => self.fail(message.to_string()),
@@ -1351,15 +1349,14 @@ impl Session {
             // Capture after prior queued mutations have committed.
             let saved_generation = annotations.layer_edit_generation(layer);
             let empty = newvolim_protocol::NoParameters {};
-            let route =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsSaveTo>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.clone(),
-                        layer,
-                    },
-                    &empty,
-                );
+            let route = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsSaveTo>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer,
+                },
+                &empty,
+            );
             let body = newvolim_protocol::AnnotationSaveTarget { target };
             match match route {
                 Ok(route) => post_route(&route, &body).await,
@@ -1371,7 +1368,7 @@ impl Session {
                     }
                     self.refresh_peer_annotations();
                     annotations.mark_layer_saved(layer, saved_generation);
-                    self.status.set(format!(
+                    self.set_ui_status(format!(
                         "Saved {} annotations as {} to {}{}",
                         report.rows,
                         report.format,
@@ -1382,7 +1379,7 @@ impl Session {
                             String::new()
                         }
                     ));
-                    self.error.set(None);
+                    self.clear_ui_error();
                 }
                 Err(message) if self.accepts_workspace_request(&request_identity) => {
                     self.fail(message.to_string())
@@ -1421,15 +1418,14 @@ impl Session {
         };
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let route =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsSaveRoi>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.clone(),
-                        layer,
-                    },
-                    &empty,
-                );
+            let route = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsSaveRoi>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer,
+                },
+                &empty,
+            );
             match match route {
                 Ok(route) => post_route(&route, &()).await,
                 Err(error) => Err(error.into()),
@@ -1439,7 +1435,7 @@ impl Session {
                         return;
                     }
                     self.refresh_peer_annotations();
-                    self.status.set(format!(
+                    self.set_ui_status(format!(
                         "ROI table saved to {}; {} shapes reduced to boxes",
                         report.target, report.flattened
                     ));
@@ -1464,15 +1460,14 @@ impl Session {
         let annotations = self.annotation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let route =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsRoiImport>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetNamePath {
-                        dataset: dataset.clone(),
-                        name,
-                    },
-                    &empty,
-                );
+            let route = api::route_target::<newvolim_api_contracts::endpoints::AnnotationsRoiImport>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetNamePath {
+                    dataset: dataset.clone(),
+                    name,
+                },
+                &empty,
+            );
             match match route {
                 Ok(route) => post_route(&route, &()).await,
                 Err(error) => Err(error.into()),
@@ -1485,7 +1480,7 @@ impl Session {
                     self.select_annotation_layer_store(annotations, Some(layer.id));
                     self.set_annotation_layer_for_store(annotations, &dataset, layer);
                     debug_assert_eq!(annotations.identity().workspace, request_identity.workspace);
-                    self.error.set(None);
+                    self.clear_ui_error();
                     self.request_volume();
                 }
                 Err(message) if self.accepts_workspace_request(&request_identity) => {
@@ -1511,16 +1506,15 @@ impl Session {
         let annotations = self.annotation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let route = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyAnnotationsGeojsonImport,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                    dataset: dataset.clone(),
-                    layer,
-                },
-                &empty,
-            );
+            let route =
+                api::route_target::<newvolim_api_contracts::endpoints::AnnotationsGeojsonImport>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.clone(),
+                        layer,
+                    },
+                    &empty,
+                );
             match match route {
                 Ok(route) => put_route_binary(&route, text.into_bytes()).await,
                 Err(error) => Err(error.into()),
@@ -1535,7 +1529,7 @@ impl Session {
                     }
                     self.set_annotation_layer_for_store(annotations, &dataset, updated);
                     annotations.dispatch(AnnotationCommand::SelectObject(None));
-                    self.error.set(None);
+                    self.clear_ui_error();
                     self.request_volume();
                 }
                 Err(message) => self.fail(message.to_string()),
@@ -1558,7 +1552,7 @@ impl Session {
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let result = if suffix == "renest" {
-                match api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsRenest>(
+                match api::route_target::<newvolim_api_contracts::endpoints::AnnotationsRenest>(
                     &origin,
                     &newvolim_api_contracts::endpoints::DatasetLayerPath {
                         dataset: dataset.clone(),
@@ -1573,7 +1567,7 @@ impl Session {
                 .strip_suffix("/detach")
                 .and_then(|id| id.parse::<u64>().ok())
             {
-                match api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsDetach>(
+                match api::route_target::<newvolim_api_contracts::endpoints::AnnotationsDetach>(
                     &origin,
                     &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
                         dataset: dataset.clone(),
@@ -1595,7 +1589,7 @@ impl Session {
                     }
                     self.refresh_peer_annotations();
                     self.refresh_annotations();
-                    self.error.set(None);
+                    self.clear_ui_error();
                 }
                 Err(message) if self.accepts_workspace_request(&request_identity) => {
                     self.fail(message.to_string())

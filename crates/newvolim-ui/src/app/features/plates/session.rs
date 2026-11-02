@@ -1,7 +1,11 @@
 //! Plate feature operations.
+use crate::api;
 use crate::app::http_client::get_route;
-use crate::app::{api, spawn_local, update_workspace_url, PlateDisplayKey, Session, WorkspacePage};
+use crate::app::services::session::Session;
+use crate::request_store::PlateDisplayKey;
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 
 impl Session {
     pub(in crate::app) fn show_plates(self) {

@@ -1,7 +1,9 @@
 //! Headless measurement-gate predicates and column policy.
 
 use crate::api::{GateClause, ObjectPoint, TrackingSummary};
-use crate::app::{is_identity_column, GateEditorState, ObjectUiState};
+use crate::app::features::measurements::object_ui_state::ObjectUiState;
+use crate::measurement_gate::GateEditorState;
+use crate::tracking_state::is_identity_column;
 
 pub(in crate::app) fn object_point_matches_gate(
     layer: &ObjectUiState,

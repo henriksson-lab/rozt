@@ -44,7 +44,10 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
     let catalog_service = catalog
         .split("impl CatalogService")
         .nth(1)
-        .and_then(|tail| tail.split("fn invalidate_publication_authority").next())
+        .and_then(|tail| {
+            tail.split("impl CatalogCommandPort for AxumCatalogCommandAdapter")
+                .next()
+        })
         .expect("catalog service source");
     for forbidden in ["State<", "Json<", "CanonicalApiError", "StatusCode"] {
         assert!(
@@ -52,6 +55,53 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
             "catalog service regained transport type {forbidden}"
         );
     }
+
+    let catalog_service_fields = catalog
+        .split("pub(super) struct CatalogService")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("catalog service fields");
+    assert!(!catalog_service_fields.contains("AppState"));
+    for forbidden in [
+        "CanonicalApiError",
+        "StatusCode",
+        "create_catalog_directory_transaction",
+        "move_catalog_datasets_transaction",
+        "rescan_datasets_impl",
+        "publish_catalog_path_transaction",
+    ] {
+        assert!(
+            !catalog_service.contains(forbidden),
+            "catalog application boundary regained infrastructure dependency {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn model_preview_urls_are_rendered_from_endpoint_contracts() {
+    let source = include_str!("model_catalog.rs");
+    assert!(!source.contains("\"/v1/models/"));
+    assert!(source.contains("endpoints::ModelsPreviewArtifact"));
+}
+
+#[test]
+fn transient_overlay_source_failure_makes_catalog_candidate_partial() {
+    let unavailable = newvolim_io::SourcePolicyError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "mount unavailable",
+    ));
+    assert!(catalog_discovery::overlay_authorization_failure_is_partial(
+        &unavailable
+    ));
+    let partial_errors = vec!["overlay source unavailable".to_owned()];
+    assert!(!catalog_routes::catalog_candidate_is_installable(
+        &partial_errors
+    ));
+    assert!(
+        !catalog_discovery::overlay_authorization_failure_is_partial(
+            &newvolim_io::SourcePolicyError::NotAllowed("/outside".into())
+        )
+    );
 }
 use axum::{
     body::{to_bytes, Body},

@@ -2,8 +2,11 @@
 use crate::api::{
     ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
 };
-use crate::app::{js_error, spawn_local, SceneMutation, Session};
+use crate::app::services::http_client::js_error;
+use crate::app::services::scene_mutation::SceneMutation;
+use crate::app::services::session::Session;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 
 pub(in crate::app) fn effective_placement(layer: &LayerChannelSummary) -> RigidPlacement {

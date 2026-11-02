@@ -4,6 +4,8 @@ use crate::api::{DatasetId, DatasetInputRef, InputRole, JobInputSelection, JobLi
 use leptos::prelude::document;
 use wasm_bindgen::JsValue;
 
+pub(in crate::app) const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
+
 pub(in crate::app) fn job_dataset_inputs(
     definition_id: &str,
     dataset_ids: &[String],

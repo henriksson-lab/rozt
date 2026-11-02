@@ -253,9 +253,18 @@ mod tests {
         rust_sources_below(&app.join("features"), &mut sources);
 
         for source in &sources {
+            let imports_parent_facade = source.lines().any(|line| {
+                let line = line.trim();
+                let Some(path) = line.strip_prefix("use crate::app::") else {
+                    return false;
+                };
+                path == "*;"
+                    || path.starts_with('{')
+                    || (!path.contains("::") && path.ends_with(';'))
+            });
             assert!(
-                !source.contains("use super::*") && !source.contains("use crate::app::*"),
-                "production UI module imported its parent namespace wholesale"
+                !source.contains("use super::*") && !imports_parent_facade,
+                "production UI module imported the crate::app parent facade instead of its inward owner"
             );
             for writer in [
                 "session.origin_entry.set(",
@@ -265,6 +274,19 @@ mod tests {
                 "session.notice.set(",
                 "session.panel_open.update(",
                 "session.busy.set(",
+                "self.origin_entry.set(",
+                "self.layout_tick.update(",
+                "self.layout_tick.set(",
+                "self.status.set(",
+                "self.status.update(",
+                "self.error.set(",
+                "self.error.update(",
+                "self.notice.set(",
+                "self.notice.update(",
+                "self.panel_open.update(",
+                "self.panel_open.set(",
+                "self.busy.set(",
+                "self.busy.update(",
             ] {
                 assert!(
                     !source.contains(writer),
@@ -279,6 +301,41 @@ mod tests {
             !features.contains("#[path ="),
             "feature modules must use their real nested filesystem ownership"
         );
+
+        assert!(sources
+            .iter()
+            .all(|source| !source.contains("use crate::app::{")));
+    }
+
+    #[test]
+    fn page_and_ribbon_dispatch_use_parity_checked_adapter_registries() {
+        let pages = include_str!("app/view/app_component.rs");
+        assert!(pages.contains("static WORKSPACE_PAGE_ADAPTERS"));
+        assert!(!pages.contains("match spec.capability"));
+        for page in ["Datasets", "Plates", "Analysis", "Jobs", "Dataset"] {
+            assert!(
+                pages.contains(&format!("page: WorkspacePage::{page}")),
+                "page adapter registry omitted {page}"
+            );
+        }
+
+        let ribbon = include_str!("app/view/ribbon.rs");
+        assert!(ribbon.contains("static RIBBON_ADAPTERS"));
+        assert!(!ribbon.contains("match spec.capability"));
+        for tab in [
+            "View",
+            "Annotate",
+            "Landmarks",
+            "VesselTrace",
+            "Sam",
+            "Tracking",
+            "Proofread",
+        ] {
+            assert!(
+                ribbon.contains(&format!("tab: RibbonTab::{tab}")),
+                "ribbon adapter registry omitted {tab}"
+            );
+        }
     }
 
     #[test]
@@ -381,7 +438,7 @@ mod tests {
                 "missing compiled projection for {capability}"
             );
         }
-        let sam = include_str!("app/features/sam/preview.rs");
+        let sam = include_str!("app/features/sam/preview/sam_adapter.rs");
         assert!(sam.contains("OverlayCapability::SamObjects"));
     }
 
@@ -421,5 +478,109 @@ mod tests {
 
         assert!(include_str!("app/core/job_support.rs").contains("fn job_dataset_inputs"));
         assert!(include_str!("app/core/catalog_persistence.rs").contains("fn dataset_tab_identity"));
+    }
+
+    #[test]
+    fn optional_workspace_implementations_are_elided_not_stubbed_in_place() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(manifest
+            .contains("ui-ribbon-tracking = [\"ui-label-identities\", \"ui-overlay-tracking\"]"));
+        assert!(manifest
+            .contains("ui-ribbon-labels = [\"ui-label-identities\", \"ui-overlay-labels\"]"));
+        assert!(manifest.contains("ui-overlay-labels = [\"ui-label-edit\"]"));
+
+        let analysis = include_str!("app/features/analysis/mod.rs");
+        assert!(analysis
+            .contains("#[cfg(feature = \"ui-page-analysis\")]\npub(in crate::app) mod session;"));
+        assert!(analysis.contains("#[cfg(not(feature = \"ui-page-analysis\"))]\npub(in crate::app) mod session_unavailable;"));
+
+        let plates = include_str!("app/features/plates/mod.rs");
+        assert!(plates
+            .contains("#[cfg(feature = \"ui-page-plates\")]\npub(in crate::app) mod session;"));
+        assert!(plates.contains("#[cfg(not(feature = \"ui-page-plates\"))]\npub(in crate::app) mod session_unavailable;"));
+
+        let annotations = include_str!("app/features/annotations/mod.rs");
+        assert!(annotations.contains(
+            "#[cfg(feature = \"ui-ribbon-vessel\")]\npub(in crate::app) mod vessel_tracing;"
+        ));
+
+        let gating = include_str!("app/features/measurements/gating_view.rs");
+        assert!(gating.contains(
+            "#[cfg(feature = \"ui-pane-gating\")]\n#[component]\npub(in crate::app) fn GatePanel"
+        ));
+
+        let sam = include_str!("app/features/sam/mod.rs");
+        for module in ["areas", "preview"] {
+            assert!(
+                sam.contains(&format!(
+                    "#[cfg(any(feature = \"ui-ribbon-sam\", feature = \"ui-overlay-sam\"))]\npub(in crate::app) mod {module};"
+                )),
+                "SAM browser adapter {module} must be absent from feature-off builds"
+            );
+        }
+        assert!(sam.contains("mod unavailable;"));
+
+        let tracking = include_str!("app/features/tracking/mod.rs");
+        assert!(tracking.contains("pub(in crate::app) mod controller;"));
+        assert!(tracking.contains("mod controller_unavailable;"));
+
+        let services = include_str!("app/services/mod.rs");
+        assert!(services.contains("pub(in crate::app) mod layer_loader;"));
+        assert!(!include_str!("app/features/sam/preview.rs").contains("fn refresh_layers"));
+    }
+
+    #[test]
+    fn pane_gate_and_vessel_domain_owners_are_leptos_free() {
+        let app = include_str!("app.rs");
+        for old_owner in [
+            "pub enum GatePlotSpec",
+            "pub struct GateEditorState",
+            "pub enum MeasurementLut",
+            "pub enum ObjectDisplayMode",
+            "pub enum PaneLayout",
+            "pub enum PaneContent",
+        ] {
+            assert!(
+                !app.contains(old_owner),
+                "app facade still owns {old_owner}"
+            );
+        }
+        for source in [
+            include_str!("job_projection.rs"),
+            include_str!("label_presentation.rs"),
+            include_str!("measurement_gate.rs"),
+            include_str!("segmentation_state.rs"),
+            include_str!("tracking_lineage.rs"),
+            include_str!("tracking_state.rs"),
+            include_str!("workspace_presentation.rs"),
+            include_str!("vessel_workspace.rs"),
+        ] {
+            assert!(
+                !source.contains("leptos"),
+                "headless owner gained a Leptos dependency"
+            );
+        }
+    }
+
+    #[test]
+    fn sam_tracking_and_jobs_keep_domain_owners_outside_leptos_adapters() {
+        let segmentation = include_str!("app/services/segmentation_store.rs");
+        assert!(segmentation.contains("PromptHistory"));
+        assert!(segmentation.contains("CorrectionHistory"));
+        assert!(segmentation.contains("record_propagation_mask"));
+
+        let tracking = include_str!("app/features/tracking/mod.rs");
+        assert!(tracking.contains("pub(in crate::app) use crate::tracking_state as state;"));
+        assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/app/features/tracking/state.rs")
+            .exists());
+
+        let jobs = include_str!("app/features/jobs/session.rs");
+        assert!(jobs.contains("Always-on background-job application-service adapter"));
+        assert!(!jobs.contains("#[component]"));
+        assert!(!jobs.contains("view!"));
+        assert!(
+            include_str!("app/features/jobs/mod.rs").contains("#[cfg(feature = \"ui-page-jobs\")]")
+        );
     }
 }

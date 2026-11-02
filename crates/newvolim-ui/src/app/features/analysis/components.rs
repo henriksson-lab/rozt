@@ -1,19 +1,29 @@
 //! Analysis workspace views.
+use crate::api::{self as api, OrthogonalPlane as Plane};
 use crate::api::{
     collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
     CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
     EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
 };
-use crate::app::http_client::get_route_abortable;
-use crate::app::request_authority::RequestAuthority;
-use crate::app::{
-    api, format_gate_axis_value, format_job_timestamp, metadata_property_text, spawn_local,
-    AnalysisHistogramMode, AnalysisImageRequestKey, AnalysisLabelPreference, ChannelColorPicker,
-    ContrastRange, Embedding3dTransform, EmbeddingCanvasTransform, EmbeddingProjector, HashMap,
-    HashSet, ImageViewState, PendingImageView, Plane, PlanePaneController, PlaneViewport,
-    RawLabelLayer, RawPlaneState, RawPlaneSurface, Session,
+use crate::app::core::job_support::format_job_timestamp;
+use crate::app::core::request_authority::RequestAuthority;
+use crate::app::features::analysis::model::{
+    AnalysisHistogramMode, AnalysisLabelPreference, Embedding3dTransform, EmbeddingCanvasTransform,
+    EmbeddingProjector, ImageViewState, PlanePaneController,
 };
+use crate::app::services::analysis_store::AnalysisImageRequestKey;
+use crate::app::services::http_client::get_route_abortable;
+use crate::app::services::image_view::PendingImageView;
+use crate::app::services::plane_viewport::PlaneViewport;
+use crate::app::services::session::Session;
+use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
+use crate::app::view::metadata_components::metadata_property_text;
+use crate::app::view::raw_plane_components::RawPlaneSurface;
+use crate::app::view::raw_plane_components::{RawLabelLayer, RawPlaneState};
+use crate::app::view::workspace_components::format_gate_axis_value;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
 
 fn analysis_image_request_key(
@@ -1086,19 +1096,18 @@ fn AnalysisChannelRow(
 #[component]
 fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
     let session = expect_context::<Session>();
-    let plane = controller.plane;
-    let ImageViewState {
-        descriptor,
-        dataset_route,
-        layers,
-        windows,
-        focus,
-        zoom,
-        cut,
-        timepoint,
-        label_summaries,
-        label_preferences,
-    } = controller.image;
+    let plane = controller.plane();
+    let image = controller.image();
+    let descriptor = image.descriptor();
+    let dataset_route = image.dataset_route();
+    let layers = image.layers();
+    let windows = image.windows();
+    let focus = image.focus();
+    let zoom = image.zoom();
+    let cut = image.cut();
+    let timepoint = image.timepoint();
+    let label_summaries = image.label_summaries();
+    let label_preferences = image.label_preferences();
     let authority = crate::dataset_workspace::DatasetAuthority {
         origin: session.origin.get_untracked(),
         source_id: descriptor.source_id.clone(),
@@ -1163,7 +1172,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                 timepoint: timepoint.get(),
                 batch_generation: pane_generation,
                 render_stream: newvolim_protocol::RenderStreamId::analysis_pane(
-                    controller.pane_id.0,
+                    controller.pane_id().0,
                 ),
                 owner_token: Some(pane_owner.with_value(|owner| owner.token())),
                 cache: cache.clone(),
@@ -1180,15 +1189,13 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
 #[component]
 fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
     let session = expect_context::<Session>();
-    let pane_id = controller.pane_id;
+    let pane_id = controller.pane_id();
     let image_controller = controller.clone();
-    let ImageViewState {
-        descriptor,
-        focus,
-        zoom,
-        cut,
-        ..
-    } = controller.image;
+    let image = controller.image();
+    let descriptor = image.descriptor();
+    let focus = image.focus();
+    let zoom = image.zoom();
+    let cut = image.cut();
     let descriptor = StoredValue::new(descriptor);
     let node_ref = NodeRef::<leptos::html::Div>::new();
     let layout_tick = RwSignal::new(0_u32);
@@ -1386,7 +1393,7 @@ fn source_object_pane() -> impl IntoView {
             labels_loading.set(true);
             labels_error.set(None);
             let feature_target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
+                api::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
                     &request_key.origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {
                         dataset: dataset_route.clone(),
@@ -1434,15 +1441,14 @@ fn source_object_pane() -> impl IntoView {
                 );
                 descriptor.set(Some(cached));
             } else {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDatasetImageDescriptor,
-                >(
-                    &analysis_origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset_route.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                );
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::DatasetImageDescriptor>(
+                        &analysis_origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: dataset_route.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    );
                 let Ok(descriptor_ticket) = descriptor_request.issue(request_key) else {
                     return;
                 };
@@ -1601,25 +1607,25 @@ fn source_object_pane() -> impl IntoView {
                         </div>
                     }>
                         {move || descriptor.get().map(|descriptor| view! {
-                            <ImagePaneCore controller={PlanePaneController {
+                            <ImagePaneCore controller={PlanePaneController::new(
                                 pane_id,
-                                plane: Plane::Xy,
-                                image: ImageViewState {
+                                Plane::Xy,
+                                ImageViewState::new(
                                     descriptor,
-                                    dataset_route: requested_dataset
+                                    requested_dataset
                                         .get_value()
                                         .map(|key| key.route_token())
                                         .unwrap_or_default(),
                                     layers,
                                     windows,
-                                    label_summaries,
-                                    label_preferences,
                                     focus,
                                     zoom,
                                     cut,
                                     timepoint,
-                                },
-                            }}/>
+                                    label_summaries,
+                                    label_preferences,
+                                ),
+                            )}/>
                         })}
                     </Show>
                     <details class="analysis-channels">

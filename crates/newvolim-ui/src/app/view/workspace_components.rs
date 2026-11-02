@@ -1,19 +1,28 @@
 //! Workspace composition views.
 
-use crate::app::view::Ribbon;
-#[cfg(feature = "ui-pane-gating")]
-use crate::app::GatePanel;
-#[cfg(feature = "ui-pane-movies")]
-use crate::app::MoviePane;
-use crate::app::{
-    color_hex, normalize_profile_channels, AxisSliders, LayerId, LineProfileResponse,
-    MeasurementCommand, MeasurementLut, OrthoPaneLeaf, PaneContent, PaneLayout, PanePreset,
-    PaneSplitId, PresentationCommand, ProfileSample, ProfileTransition, ProofreadTransition,
-    ReviewOperation, SegmentationCommand, Session, SplitAxis, VolumePane, YAxisSlider,
+use super::ortho_components::OrthoPaneLeaf;
+use crate::api::{
+    color_hex, normalize_profile_channels, LineProfileResponse, ProfileSample, ReviewOperation,
 };
+#[cfg(feature = "ui-pane-gating")]
+use crate::app::features::measurements::gating_view::GatePanel;
+use crate::app::features::measurements::gating_view::{AxisSliders, VolumePane, YAxisSlider};
 #[cfg(feature = "ui-pane-tracking")]
-use crate::app::{LineagePanel, TimeSeriesPanel};
+use crate::app::features::tracking::view::{LineagePanel, TimeSeriesPanel};
+use crate::app::services::feature_store::LayerId;
+use crate::app::services::measurement_store::{
+    MeasurementCommand, ProfileTransition, ProofreadTransition,
+};
+use crate::app::services::presentation_store::PresentationCommand;
+use crate::app::services::segmentation_store::SegmentationCommand;
+use crate::app::services::session::Session;
+#[cfg(feature = "ui-pane-movies")]
+use crate::app::view::sidebar_components::MoviePane;
+use crate::app::view::Ribbon;
+use crate::measurement_gate::MeasurementLut;
+use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::ui_capabilities::{capability, PaneCapability, UiCapability};
+use crate::workspace_presentation::{PaneContent, PaneLayout, PaneSplitId, SplitAxis};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 

@@ -63,7 +63,10 @@ mod chunk_io;
 pub use chunk_io::DatasetPixels;
 
 struct LocalArrayFetcher {
-    reader: Arc<newvolim_io::LocalArrayReader>,
+    readers: chunk_io::LocalArrayReaderPool,
+    identity: String,
+    root: PathBuf,
+    array_path: String,
 }
 
 /// Scalar representation used by the native-width browser source-chunk route.
@@ -108,8 +111,8 @@ impl ChunkFetcher for LocalArrayFetcher {
             .iter()
             .map(|&value| value as u64)
             .collect::<Vec<_>>();
-        self.reader
-            .read_region(&start, &shape)
+        self.readers
+            .read_region(&self.identity, &self.root, &self.array_path, &start, &shape)
             .map_err(|error| blockflow::Error::backend(error.to_string()))
     }
 }

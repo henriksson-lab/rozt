@@ -1,22 +1,35 @@
 //! Measurement and gating feature operations.
+use crate::api::{self as api, OrthogonalPlane as Plane};
 use crate::api::{
     default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateEvaluateRequest,
     GatePlotKind, GatePlotRequest, GateReviewMutation, GateReviewOperation, LabelInspection,
     PaneTrails, PerPlane, ReviewMutation, ReviewOperation, SegmentMapStatus, SegmentMergeRequest,
     SegmentUndoRequest,
 };
-use crate::app::feature_store::{FeatureDomainCommand, Label3dMode, LayerId};
-use crate::app::http_client::{
+use crate::app::core::workspace_request::WorkspaceRequestIdentity;
+use crate::app::features::labels::proofread::ProofContext;
+use crate::app::features::labels::ui_state::LabelUiState;
+use crate::app::features::measurements::gating_state::gateable_columns;
+use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
+use crate::app::features::measurements::object_ui_state::{typed_object_record, ObjectContextMenu};
+use crate::app::features::measurements::ui_state::MeasurementUiState;
+use crate::app::services::feature_store::{
+    FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId,
+};
+use crate::app::services::http_client::{
     delete_route, download_bytes, get_route, patch_route, post_route, post_route_abortable,
     post_route_bytes,
 };
-use crate::app::{
-    api, assign_distinct_colors, gateable_columns, label_supports_plane, selected_object_id,
-    spawn_local, typed_object_record, FeatureCommand, GateEditorState, HashMap, LabelUiState,
-    MeasurementLut, MeasurementUiState, MergePick, ObjectContextMenu, ObjectDisplayMode,
-    ObjectUiState, PanePreset, Plane, ProofContext, Session, ViewMode, WorkspaceRequestIdentity,
-};
+use crate::app::services::session::Session;
+use crate::app::view::raw_plane_components::label_supports_plane;
+use crate::label_presentation::MergePick;
+use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
+use crate::overlay_colors::assign_distinct_colors;
+use crate::ui_capabilities::PaneCapability as PanePreset;
+use crate::workspace_presentation::ViewMode;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ReviewSync {
@@ -686,18 +699,17 @@ impl Session {
                 )
             })
             .unwrap_or_default();
-        let target =
-            match api::route_target::<newvolim_api_contracts::endpoints::LegacyLabelsReviewEdit>(
-                &self.origin.get_untracked(),
-                &newvolim_api_contracts::endpoints::DatasetLabelPath {
-                    dataset: dataset.clone(),
-                    label: name.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            ) {
-                Ok(target) => target,
-                Err(message) => return self.fail(message.to_string()),
-            };
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::LabelsReviewEdit>(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                dataset: dataset.clone(),
+                label: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.fail(message.to_string()),
+        };
         spawn_local(async move {
             match patch_route(
                 &target,
@@ -765,18 +777,17 @@ impl Session {
         let deleted_id = (operation == ReviewOperation::Delete)
             .then(|| ids.first().copied())
             .flatten();
-        let target =
-            match api::route_target::<newvolim_api_contracts::endpoints::LegacyObjectsReviewEdit>(
-                &self.origin.get_untracked(),
-                &newvolim_api_contracts::endpoints::DatasetObjectsPath {
-                    dataset: dataset.clone(),
-                    objects: name.clone(),
-                },
-                &newvolim_protocol::NoParameters {},
-            ) {
-                Ok(target) => target,
-                Err(message) => return self.fail(message.to_string()),
-            };
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::ObjectsReviewEdit>(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetObjectsPath {
+                dataset: dataset.clone(),
+                objects: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.fail(message.to_string()),
+        };
         spawn_local(async move {
             match patch_route(
                 &target,
@@ -855,7 +866,7 @@ impl Session {
         };
         let store = self.measurement_store();
         let empty = newvolim_protocol::NoParameters {};
-        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacySegmentationsTrash>(
+        let target = api::route_target::<newvolim_api_contracts::endpoints::SegmentationsTrash>(
             &identity.origin,
             &newvolim_api_contracts::endpoints::DatasetSegmentationPath {
                 dataset: identity.route_name.clone(),
@@ -893,18 +904,17 @@ impl Session {
             return;
         };
         let features = self.feature_store();
-        let target = match api::route_target::<
-            newvolim_api_contracts::endpoints::LegacySegmentationsTrashList,
-        >(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: identity.route_name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
+        let target =
+            match api::route_target::<newvolim_api_contracts::endpoints::SegmentationsTrashList>(
+                &identity.origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: identity.route_name.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            ) {
+                Ok(target) => target,
+                Err(message) => return self.fail(message.to_string()),
+            };
         spawn_local(async move {
             let result = get_route(&target).await;
             if !self.accepts_workspace_request(&identity) {
@@ -923,19 +933,18 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let target = match api::route_target::<
-            newvolim_api_contracts::endpoints::LegacySegmentationsRestore,
-        >(
-            &identity.origin,
-            &newvolim_api_contracts::endpoints::DatasetItemPath {
-                dataset: identity.route_name.clone(),
-                id: id.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        ) {
-            Ok(target) => target,
-            Err(message) => return self.fail(message.to_string()),
-        };
+        let target =
+            match api::route_target::<newvolim_api_contracts::endpoints::SegmentationsRestore>(
+                &identity.origin,
+                &newvolim_api_contracts::endpoints::DatasetItemPath {
+                    dataset: identity.route_name.clone(),
+                    id: id.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            ) {
+                Ok(target) => target,
+                Err(message) => return self.fail(message.to_string()),
+            };
         spawn_local(async move {
             let result = post_route(&target, &()).await;
             if !self.accepts_workspace_request(&identity) {
@@ -1439,7 +1448,7 @@ impl Session {
             .find(|layer| layer.summary.name == name)
             .and_then(selected_object_id)
         {
-            self.status.set(format!("Selected {name} · ID {id}"));
+            self.set_ui_status(format!("Selected {name} · ID {id}"));
             // A segmentation result can expose both a label image and its measurement table.
             // Their declared identity contract means selecting either representation selects the
             // same biological object; keep the mask editor and 3D mask highlight in sync.
@@ -1915,17 +1924,16 @@ impl Session {
                     xyz: [x, y, z],
                 });
                 let Some(objects) = objects else {
-                    let status_target = api::route_target::<
-                        newvolim_api_contracts::endpoints::LegacyLabelsReviewItem,
-                    >(
-                        &item_origin,
-                        &newvolim_api_contracts::endpoints::DatasetLabelItemPath {
-                            dataset: item_dataset.clone(),
-                            label: label_name.clone(),
-                            id: label.id,
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    );
+                    let status_target =
+                        api::route_target::<newvolim_api_contracts::endpoints::LabelsReviewItem>(
+                            &item_origin,
+                            &newvolim_api_contracts::endpoints::DatasetLabelItemPath {
+                                dataset: item_dataset.clone(),
+                                label: label_name.clone(),
+                                id: label.id,
+                            },
+                            &newvolim_protocol::NoParameters {},
+                        );
                     let toggled = match status_target {
                         Ok(target) => get_route(&target).await.ok(),
                         Err(_) => None,
@@ -2014,7 +2022,7 @@ impl Session {
             return;
         };
         let features = self.feature_store();
-        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetRegions>(
+        let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetRegions>(
             &origin,
             &newvolim_api_contracts::endpoints::DatasetPath { dataset },
             &newvolim_api_contracts::endpoints::RegionQuery { label, objects },

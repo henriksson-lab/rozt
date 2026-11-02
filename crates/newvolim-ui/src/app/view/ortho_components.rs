@@ -3,21 +3,62 @@ use crate::api::{
     plane_tile_level, AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke,
     SamPointPrompt,
 };
-use crate::app::{
-    annotation_geometry, annotation_svg_path, annotation_z_fade, apply_sam_preview_corrections,
-    axis_slider, closest_annotation_edge, draw_object_overlay, draw_sam_mask_preview,
-    implicitly_inspects_lineage, is_rectangle_annotation, is_sam_brush_tool, is_sam_tool,
-    move_annotation_drag, object_supports_cut, physical_size, profile_length_label, proofread,
-    sam_mask_value_at, selected_handle, spawn_local, Annotation, AnnotationCommand, AnnotationDrag,
-    AnnotationHandle, AnnotationPlane, AnnotationTool, ClickPanGesture, DatasetCommand, Geometry,
-    HashSet, InstanceOverlayPlane, ObjectContextMenu, PaneId, PanePreset, PeerAnnotations, Plane,
-    PlaneViewport, RawPlaneCanvas, SamAreaContextMenu, Session, TrackOverlay,
+use crate::app::features::annotations::instance_annotations;
+use crate::app::features::annotations::instance_annotations::PeerAnnotations;
+use crate::app::features::annotations::instance_overlays::InstanceOverlayPlane;
+#[cfg(feature = "ui-ribbon-vessel")]
+use crate::app::features::annotations::vessel_tracing;
+use crate::app::features::labels::proofread;
+use crate::app::features::measurements::gating_view::axis_slider;
+use crate::app::features::measurements::object_ui_state::object_supports_cut;
+use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
+use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::plane_viewport::PlaneViewport;
+use crate::app::services::segmentation_store::SamAreaContextMenu;
+use crate::app::services::session::Session;
+use crate::app::view::browser_geometry::physical_size;
+use crate::app::view::overlay_components::{
+    apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,
 };
-use crate::app::{instance_annotations, vessel_tracing};
+use crate::app::view::raw_plane_components::{
+    annotation_geometry, annotation_svg_path, annotation_z_fade, closest_annotation_edge,
+    implicitly_inspects_lineage, is_rectangle_annotation, move_annotation_drag, selected_handle,
+    RawPlaneCanvas,
+};
+use crate::app::view::raw_plane_components::{AnnotationDrag, AnnotationHandle};
+use crate::app::view::workspace_components::profile_length_label;
+use crate::dataset_workspace::DatasetCommand;
+use crate::tracking_state::TrackOverlay;
 use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
+use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
+use crate::workspace_presentation::PaneId;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_scene::qupath;
+use newvolim_scene::qupath::{Annotation, Geometry, Plane as AnnotationPlane};
+use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
+
+#[derive(Clone, Copy)]
+struct ClickPanGesture {
+    tool: AnnotationTool,
+    at: [f64; 2],
+    client: [i32; 2],
+    additive: bool,
+    annotation: Option<u64>,
+    annotation_layer: Option<u64>,
+}
+
+#[cfg(feature = "ui-ribbon-vessel")]
+fn vessel_trace_preview(plane: Plane, scale: f64) -> AnyView {
+    view! { <vessel_tracing::TracePreview plane=plane scale=scale/> }.into_any()
+}
+
+#[cfg(not(feature = "ui-ribbon-vessel"))]
+fn vessel_trace_preview(_: Plane, _: f64) -> AnyView {
+    ().into_any()
+}
 
 #[component]
 fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
@@ -324,7 +365,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         ev.prevent_default();
         active_pointer.set_value(Some(ev.pointer_id()));
         let tool = session.annotation_store().tool.get_untracked();
-        if is_sam_tool(tool) && !session.selected_sam_model_supports(plane) {
+        if tool.is_sam() && !session.selected_sam_model_supports(plane) {
             session.fail(format!(
                 "The selected segmentation model does not support {} prompts",
                 plane.label()
@@ -364,7 +405,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         if !panning {
             session.annotation_store().select_draft_plane(plane);
             let Some((at, input_viewport)) = world_at(&ev) else {
-                if is_sam_tool(tool) {
+                if tool.is_sam() {
                     session
                         .fail("Cannot place a SAM prompt because this pane has no image geometry");
                 }
@@ -376,7 +417,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     | AnnotationTool::SamNegative
                     | AnnotationTool::SamBox
                     | AnnotationTool::SamPolygon
-            ) || is_sam_brush_tool(tool)
+            ) || tool.is_sam_brush()
             {
                 let Some(area) = session.segmentation_store().work_area().get_untracked() else {
                     session.fail("Draw or select a SAM work area first");
@@ -673,7 +714,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     };
     let on_move = move |ev: web_sys::PointerEvent| {
         let tool = session.annotation_store().tool.get_untracked();
-        let brush_tool = is_sam_brush_tool(tool);
+        let brush_tool = tool.is_sam_brush();
         if brush_tool
             && session
                 .segmentation_store()
@@ -735,7 +776,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             let Some((mut at, _)) = world_at(&ev) else {
                 return;
             };
-            if tool == AnnotationTool::SamBox || is_sam_brush_tool(tool) {
+            if tool == AnnotationTool::SamBox || tool.is_sam_brush() {
                 if let Some(area) = session.segmentation_store().work_area().get_untracked() {
                     at[0] = at[0].clamp(
                         f64::from(area.bounds[0]),
@@ -994,7 +1035,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             session
                 .annotation_store()
                 .dispatch(AnnotationCommand::ClearDraft);
-        } else if is_sam_brush_tool(tool) {
+        } else if tool.is_sam_brush() {
             let points = session.annotation_store().draft.get_untracked();
             if !points.is_empty() {
                 let mode = match tool {
@@ -1097,7 +1138,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 ));
             return;
         }
-        if ev.shift_key() && is_sam_brush_tool(session.annotation_store().tool.get_untracked()) {
+        if ev.shift_key()
+            && session
+                .annotation_store()
+                .tool
+                .get_untracked()
+                .is_sam_brush()
+        {
             let factor = (-ev.delta_y() * 0.002).exp();
             session
                 .segmentation_store()
@@ -1402,7 +1449,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         AnnotationTool::SamPolygon => AnnotationTool::Polygon,
                         _ => tool,
                     };
-                    if is_sam_brush_tool(tool)
+                    if tool.is_sam_brush()
                         || (tool == AnnotationTool::Select
                             && session.measurement_store().proofread().with(|state| state.tool)
                                 == Some(proofread::ProofTool::Paint))
@@ -1513,7 +1560,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         style:width=format!("{width}px") style:height=format!("{height}px")
                         viewBox=format!("0 0 {} {}", shape[h_axis], shape[plane.axes().1]) preserveAspectRatio="none">
                         {annotations_enabled.then(|| view! { <PeerAnnotations plane=plane scale=scale/> })}
-                        <vessel_tracing::TracePreview plane=plane scale=scale/>
+                        {vessel_trace_preview(plane, scale)}
                         {visible.into_iter().map(|(active, item, style, owning_plane)| {
                             // A typed landmark has one authoritative spatial position and is
                             // projected into every orthogonal pane.  Its compatibility GeoJSON

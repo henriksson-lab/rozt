@@ -123,13 +123,13 @@ pub(super) async fn get_sam_work_area_preview(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<BinaryRouteResponse<endpoints::LegacySamWorkAreaPreview>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::SamWorkAreaPreview>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     let bytes = state
         .sam_masks
         .preview(&identity.0, &dataset, &id)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
-    BinaryRouteResponse::<endpoints::LegacySamWorkAreaPreview>::from_parts(
+    BinaryRouteResponse::<endpoints::SamWorkAreaPreview>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
@@ -217,7 +217,7 @@ pub(super) async fn sam_preview(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamPreviewRequest>,
-) -> Result<BinaryRouteResponse<endpoints::LegacySamPreview>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::SamPreview>, CanonicalApiError> {
     let response = compute_sam_preview(&state, &identity.0, &dataset, request).await?;
     let bytes = encode_sam_preview_binary(&response).map_err(|message| {
         (
@@ -225,7 +225,7 @@ pub(super) async fn sam_preview(
             format!("could not encode SAM preview: {message}"),
         )
     })?;
-    BinaryRouteResponse::<endpoints::LegacySamPreview>::from_parts(
+    BinaryRouteResponse::<endpoints::SamPreview>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
@@ -691,7 +691,7 @@ pub(super) async fn sam_propagation_slice(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id, z)): AxumPath<(String, String, u32)>,
-) -> Result<BinaryRouteResponse<endpoints::LegacySamPropagationSlice>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::SamPropagationSlice>, CanonicalApiError> {
     let worker = state.sam.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -711,7 +711,7 @@ pub(super) async fn sam_propagation_slice(
             format!("could not encode SAM propagation slice: {message}"),
         )
     })?;
-    BinaryRouteResponse::<endpoints::LegacySamPropagationSlice>::from_parts(
+    BinaryRouteResponse::<endpoints::SamPropagationSlice>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),

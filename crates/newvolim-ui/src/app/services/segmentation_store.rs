@@ -1,13 +1,25 @@
 //! Interactive segmentation/model workspace service.
 
 use crate::api::{
-    AnnotationClassSchema, AnnotationSnapshotSummary, SamAcceptMode, SamBoxPrompt,
-    SamMaskSessionState, SamMaskStroke, SamMaskTilePlanes, SamPointPrompt, SamPreviewResponse,
-    SamPromptSet, SamPropagationDirection, SamPropagationStatus, SamRleMask, SamWorkArea,
-    SegmentationModelRevision,
+    AnnotationClassSchema, AnnotationSnapshotSummary, SamAcceptMode, SamMaskSessionState,
+    SamMaskStroke, SamMaskTilePlanes, SamPreviewResponse, SamPromptSet, SamPropagationDirection,
+    SamPropagationStatus, SamRleMask, SamWorkArea, SegmentationModelRevision,
 };
-use crate::app::{default_sam_label_schema, HashMap, SamAreaContextMenu};
+use crate::app::default_sam_label_schema;
+pub(in crate::app) use crate::segmentation_state::PromptEdit as SamPromptEdit;
+use crate::segmentation_state::{
+    record_propagation_mask, upsert_work_area, CorrectionHistory, PromptCommand, PromptHistory,
+};
 use leptos::prelude::*;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct SamAreaContextMenu {
+    pub client: [i32; 2],
+    pub id: String,
+    pub name: String,
+    pub point_index: Option<usize>,
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct SegmentationDomainStore {
@@ -98,14 +110,6 @@ pub(in crate::app) enum SegmentationCommand {
     PropagationGenerationAdvanced,
 }
 
-pub(in crate::app) enum SamPromptEdit {
-    AddPoint(SamPointPrompt),
-    AddBox(SamBoxPrompt),
-    AddMaskStroke(SamMaskStroke),
-    DeletePoint(usize),
-    Clear,
-}
-
 macro_rules! segmentation_reads {
     ($(($read:ident, $field:ident, $ty:ty)),+ $(,)?) => {$(
         pub(in crate::app) fn $read(self) -> ReadSignal<$ty> { self.$field.read_only() }
@@ -113,6 +117,37 @@ macro_rules! segmentation_reads {
 }
 
 impl SegmentationDomainStore {
+    fn prompt_history(self) -> PromptHistory {
+        PromptHistory {
+            current: self.prompts.get_untracked(),
+            undo: self.prompt_undo.get_untracked(),
+            redo: self.prompt_redo.get_untracked(),
+        }
+    }
+
+    fn apply_prompt(self, command: PromptCommand) {
+        let mut state = self.prompt_history();
+        state.apply(command);
+        self.prompts.set(state.current);
+        self.prompt_undo.set(state.undo);
+        self.prompt_redo.set(state.redo);
+        self.preview.set(None);
+    }
+
+    fn correction_history(self) -> CorrectionHistory {
+        CorrectionHistory {
+            applied: self.corrections.get_untracked(),
+            redo: self.correction_redo.get_untracked(),
+        }
+    }
+
+    fn apply_corrections(self, edit: impl FnOnce(&mut CorrectionHistory)) {
+        let mut state = self.correction_history();
+        edit(&mut state);
+        self.corrections.set(state.applied);
+        self.correction_redo.set(state.redo);
+    }
+
     segmentation_reads!(
         (models, models, Vec<SegmentationModelRevision>),
         (snapshots, snapshots, Vec<AnnotationSnapshotSummary>),
@@ -167,68 +202,25 @@ impl SegmentationDomainStore {
             SegmentationCommand::WorkAreaRemoved(id) => self
                 .work_areas
                 .update(|areas| areas.retain(|area| area.id != id)),
-            SegmentationCommand::WorkAreaUpserted(value) => self.work_areas.update(|areas| {
-                if let Some(area) = areas.iter_mut().find(|area| area.id == value.id) {
-                    *area = value;
-                } else {
-                    areas.push(value);
-                    areas.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-                }
-            }),
+            SegmentationCommand::WorkAreaUpserted(value) => self
+                .work_areas
+                .update(|areas| upsert_work_area(areas, value)),
             SegmentationCommand::WorkAreasGenerationSet(value) => {
                 self.work_areas_generation.set_value(value)
             }
             SegmentationCommand::WorkAreasGenerationAdvanced => self
                 .work_areas_generation
                 .update_value(|value| *value = value.wrapping_add(1)),
-            SegmentationCommand::PromptsRestored(value) => self.prompts.set(value),
+            SegmentationCommand::PromptsRestored(value) => {
+                self.apply_prompt(PromptCommand::Restore(value))
+            }
             SegmentationCommand::PromptEdited { z, edit } => {
-                let previous = self.prompts.get_untracked();
-                self.prompt_undo.update(|items| {
-                    items.push(previous);
-                    if items.len() > 100 {
-                        items.remove(0);
-                    }
-                });
-                self.prompt_redo.set(Vec::new());
-                self.prompts.update(|prompts| {
-                    prompts.revision = prompts.revision.wrapping_add(1);
-                    prompts.z = z;
-                    match edit {
-                        SamPromptEdit::AddPoint(value) => prompts.points.push(value),
-                        SamPromptEdit::AddBox(value) => prompts.boxes.push(value),
-                        SamPromptEdit::AddMaskStroke(value) => prompts.mask_strokes.push(value),
-                        SamPromptEdit::DeletePoint(index) => {
-                            if index < prompts.points.len() {
-                                prompts.points.remove(index);
-                            }
-                        }
-                        SamPromptEdit::Clear => {
-                            prompts.points.clear();
-                            prompts.boxes.clear();
-                            prompts.mask_strokes.clear();
-                        }
-                    }
-                });
-                self.preview.set(None);
+                self.apply_prompt(PromptCommand::Edit { z, edit })
             }
-            SegmentationCommand::PromptUndo => {
-                if let Some(previous) = self.prompt_undo.write().pop() {
-                    self.prompt_redo.write().push(self.prompts.get_untracked());
-                    self.prompts.set(previous);
-                    self.preview.set(None);
-                }
-            }
-            SegmentationCommand::PromptRedo => {
-                if let Some(next) = self.prompt_redo.write().pop() {
-                    self.prompt_undo.write().push(self.prompts.get_untracked());
-                    self.prompts.set(next);
-                    self.preview.set(None);
-                }
-            }
+            SegmentationCommand::PromptUndo => self.apply_prompt(PromptCommand::Undo),
+            SegmentationCommand::PromptRedo => self.apply_prompt(PromptCommand::Redo),
             SegmentationCommand::PromptHistoryCleared => {
-                self.prompt_undo.set(Vec::new());
-                self.prompt_redo.set(Vec::new());
+                self.apply_prompt(PromptCommand::ClearHistory)
             }
             SegmentationCommand::PromptMaskSessionChanged(value) => {
                 self.prompts.update(|prompts| prompts.mask_session = value)
@@ -236,22 +228,12 @@ impl SegmentationDomainStore {
             SegmentationCommand::CorrectionsLoaded(value) => self.corrections.set(value),
             SegmentationCommand::CorrectionRedoLoaded(value) => self.correction_redo.set(value),
             SegmentationCommand::CorrectionAdded(value) => {
-                self.corrections.update(|items| items.push(value));
-                self.correction_redo.set(Vec::new());
+                self.apply_corrections(|state| state.add(value))
             }
-            SegmentationCommand::CorrectionUndo => {
-                if let Some(value) = self.corrections.write().pop() {
-                    self.correction_redo.write().push(value);
-                }
-            }
-            SegmentationCommand::CorrectionRedo => {
-                if let Some(value) = self.correction_redo.write().pop() {
-                    self.corrections.write().push(value);
-                }
-            }
+            SegmentationCommand::CorrectionUndo => self.apply_corrections(CorrectionHistory::undo),
+            SegmentationCommand::CorrectionRedo => self.apply_corrections(CorrectionHistory::redo),
             SegmentationCommand::CorrectionsCleared => {
-                self.corrections.set(Vec::new());
-                self.correction_redo.set(Vec::new());
+                self.apply_corrections(CorrectionHistory::clear)
             }
             SegmentationCommand::MaskSessionChanged(value) => self.mask_session.set(value),
             SegmentationCommand::BrushDiameterSet(value) => {
@@ -271,13 +253,9 @@ impl SegmentationDomainStore {
                 self.propagation_preview_z.set(value)
             }
             SegmentationCommand::PropagationMasksLoaded(value) => self.propagation_masks.set(value),
-            SegmentationCommand::PropagationMaskRecorded(value) => {
-                self.propagation_masks.update(|items| {
-                    items.retain(|(_, loaded, _)| *loaded != value.1);
-                    items.push(value);
-                    items.sort_unstable_by_key(|(_, z, _)| *z);
-                })
-            }
+            SegmentationCommand::PropagationMaskRecorded(value) => self
+                .propagation_masks
+                .update(|items| record_propagation_mask(items, value)),
             SegmentationCommand::PropagationRangeStart(value) => self.z_start.set(value),
             SegmentationCommand::PropagationRangeEnd(value) => self.z_end.set(value),
             SegmentationCommand::PropagationDirectionSelected(value) => self.direction.set(value),

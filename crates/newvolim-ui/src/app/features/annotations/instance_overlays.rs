@@ -1,13 +1,17 @@
 //! Basic source-owned label/object inspection for a placed image; no resampled store.
 //! Annotation capability overlay.
+use super::placement::effective_placement;
+use crate::api::{self as api, OrthogonalPlane as Plane};
 use crate::api::{
     FeatureManifest, ImageInstanceOverlays, LayerChannelSummary, ObjectOverlayRequest,
     SelectedLabel3dRequest,
 };
 use crate::app::http_client::{get_route_abortable, post_route_bytes};
 use crate::app::request_authority::RequestAuthority;
-use crate::app::{api, effective_placement, spawn_local, Arc, Plane, Session};
+use crate::app::services::session::Session;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct InstanceOverlayKey(pub Vec<ImageInstanceOverlays>);
@@ -132,15 +136,14 @@ impl Session {
         }
         self.placement_store()
             .apply(crate::app::PlacementCommand::DisplayMarkersCleared);
-        let target = crate::api::route_target::<
-            newvolim_api_contracts::endpoints::LegacyDisplayInstanceOverlays,
-        >(
-            &self.origin.get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: identity.route_name.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            crate::api::route_target::<newvolim_api_contracts::endpoints::DisplayInstanceOverlays>(
+                &self.origin.get_untracked(),
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: identity.route_name.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         spawn_local(async move {
             let result = match target {
                 Ok(target) => post_route_bytes(&target, &requests).await,
@@ -232,7 +235,7 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
             return;
         };
         let request_authority = authority;
-        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
+        let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetFeatures>(
             &key.origin,
             &newvolim_api_contracts::endpoints::DatasetPath {
                 dataset: key.dataset.clone(),

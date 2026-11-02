@@ -1,19 +1,29 @@
 //! Catalog and login views.
+use super::metadata_components::{metadata_property_text, BulkMetadataEditor, ImageMetadataEditor};
+use crate::api;
 use crate::api::{
     CatalogCreateDirectoryRequest, CatalogMoveDatasetsRequest, CatalogSourceKind,
     CompatibleJobDefinitionsRequest, CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
     JobLaunchSource,
 };
-use crate::app::http_client::{get_route, post_route};
-use crate::app::{
-    api, catalog_job_definition, is_unrenderable_message, job_dataset_inputs,
-    job_kind_for_definition, metadata_property_text, open_jobs_launch_url,
+use crate::app::core::catalog_persistence::{
     save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
-    selected_image_dataset_ids, spawn_local, BulkMetadataEditor, CatalogProjection, CatalogQuery,
-    CatalogRowKind, CatalogTreeState, HashSet, ImageMetadataEditor, MetadataOperator,
-    MetadataPredicate, Session, WorkspacePage,
 };
+use crate::app::core::job_support::job_dataset_inputs;
+use crate::app::http_client::{get_route, post_route};
+use crate::app::services::session::Session;
+use crate::catalog::{
+    CatalogProjection, CatalogQuery, CatalogRowKind, CatalogTreeState, MetadataOperator,
+    MetadataPredicate,
+};
+use crate::catalog_choices::{
+    catalog_job_definition, job_kind_for_definition, selected_image_dataset_ids,
+};
+use crate::lifecycle::is_unrenderable_message;
+use crate::workspace_route::{open_jobs_launch_url, WorkspacePage};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::HashSet;
 
 /// The opened dataset's first view was refused for its storage (or its storage rules out every
 /// view): the loading overlay then shows why and how to fix it instead of waiting.
@@ -628,7 +638,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             let connection_generation=session.connection_generation.get_value();
                             let request_generation=session.begin_catalog_refresh_request();
                             organizing.set(true);
-                            session.dispatch_ui(crate::app::SessionUiCommand::ErrorCleared);
+                            session.dispatch_ui(crate::app::SessionUiCommand::ErrorChanged(None));
                             spawn_local(async move {
                                 let target=api::route_target::<newvolim_api_contracts::endpoints::CatalogCreateDirectory>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
                                 let result=match target { Ok(target) => post_route(&target,&CatalogCreateDirectoryRequest{source_id:source_id.clone(),parent,name:name.clone()}).await, Err(error) => Err(error.into()) };
@@ -672,7 +682,7 @@ pub(in crate::app) fn FrontPage() -> impl IntoView {
                             let request_generation=move_generation.get_value().wrapping_add(1).max(1);
                             move_generation.set_value(request_generation);
                             organizing.set(true);
-                            session.dispatch_ui(crate::app::SessionUiCommand::ErrorCleared);
+                            session.dispatch_ui(crate::app::SessionUiCommand::ErrorChanged(None));
                             session.dispatch_ui(crate::app::SessionUiCommand::StatusChanged(format!("Moving {} image{}…",datasets.len(),if datasets.len()==1{""}else{"s"})));
                             spawn_local(async move {
                                 let target=api::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});

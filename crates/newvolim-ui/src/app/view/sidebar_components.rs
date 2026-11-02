@@ -1,21 +1,37 @@
 //! Dataset sidebar views.
+use super::channel_components::ChannelRow;
+use super::metadata_components::ImageMetadataEditor;
+use super::surface_controls::SurfaceControls;
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{
     annotation_layer_url, color_hex, movie_keyframe_thumbnail_url, parse_color_hex,
     AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
     MovieOutputFormat, MovieTrack, ReviewOperation,
 };
-use crate::app::feature_store::{label3d_mode_control, FeatureCommand, Label3dMode, LayerId};
+use crate::app::core::image_group::ImageGroupControls;
+use crate::app::core::job_support::{job_state_name, BUILD_PYRAMID_DEFINITION};
+use crate::app::features::annotations::instance_annotations::AnnotationSourceControl;
+use crate::app::features::annotations::instance_overlays::InstanceOverlaysControl;
+use crate::app::features::annotations::placement::PlacementControls;
+use crate::app::features::measurements::object_ui_state::selected_object_id;
 #[cfg(feature = "ui-overlay-tracking")]
-use crate::app::TrackingControls;
-use crate::app::{
-    is_identity_column, job_state_name, js_error, selected_object_id, show_share_link, spawn_local,
-    AnnotationCommand, AnnotationSourceControl, AnnotationTool, ChannelRow, ImageGroupControls,
-    ImageMetadataEditor, InstanceOverlaysControl, MergePick, ObjectDisplayMode, ObjectType,
-    PlacementControls, Plane, Session, SurfaceControls, WorkspacePage, BUILD_PYRAMID_DEFINITION,
+use crate::app::features::tracking::view::TrackingControls;
+use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::feature_store::{
+    label3d_mode_control, FeatureCommand, Label3dMode, LayerId,
 };
+use crate::app::services::http_client::js_error;
+use crate::app::services::session::Session;
+use crate::label_presentation::MergePick;
+use crate::measurement_gate::ObjectDisplayMode;
+use crate::tracking_state::is_identity_column;
+use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
+use crate::workspace_route::{show_share_link, WorkspacePage};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use newvolim_scene::qupath;
+use newvolim_scene::qupath::ObjectType;
 use wasm_bindgen::prelude::*;
 
 #[component]
@@ -529,13 +545,45 @@ fn SamObjectControls() -> impl IntoView {
     }
 }
 
+#[cfg(feature = "ui-label-identities")]
+fn label_color_domains(
+    metadata: Option<&ngff_label_map::IdentityGraphMetadata>,
+) -> Vec<(ngff_label_map::DomainId, String)> {
+    metadata
+        .and_then(|metadata| {
+            ngff_label_map::IdentityGraph::new(metadata.clone())
+                .ok()
+                .map(|graph| (metadata, graph))
+        })
+        .map(|(metadata, graph)| {
+            metadata
+                .domains
+                .iter()
+                .filter(|(domain, descriptor)| {
+                    descriptor.role != "fragment"
+                        && domain != &&metadata.default_display_domain
+                        && graph.path(&metadata.default_display_domain, domain).is_ok()
+                })
+                .map(|(domain, descriptor)| (domain.clone(), descriptor.role.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(not(feature = "ui-label-identities"))]
+fn label_color_domains(
+    _: Option<&ngff_label_map::IdentityGraphMetadata>,
+) -> Vec<(ngff_label_map::DomainId, String)> {
+    Vec::new()
+}
+
 #[component]
 fn FeatureControls() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
         <Show when=move||compiled(UiCapability::Overlay(OverlayCapability::Labels)) && !session.feature_store().label_layers().get().is_empty()>
             <div class="layer-block"><h3>"Labels" <Show when=move||session.feature_store().label_layers().get().iter().any(|label|label.selections().next().is_some())><button class="plain-button compact-button" title="Clear every label selection" on:click=move|_|session.clear_label_selection()>"Unselect"</button></Show></h3>
-            <For each=move||session.feature_store().label_layers().get() key=|label|label.id().clone() children=move|label|{let name=label.summary.name.clone();let expand_name=name.clone();let expanded_id=LayerId::new(name.clone());let expanded=Signal::derive(move||session.feature_store().label_layers().get().iter().find(|candidate|candidate.id()==&expanded_id).is_some_and(|candidate|candidate.expanded));let title_name=name.clone();let label_visible=label.visible;let edit_name=name.clone();let opacity_name=name.clone();let color_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let fragment_name=name.clone();let isolate_name=name.clone();let all_shape_name=name.clone();let all_shade_name=name.clone();let selected_color_mode_name=name.clone();let selected_color_name=name.clone();let shade_name=name.clone();let shape_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;let selection_count=label.selections().count();let timepoints=label.summary.timepoints;let has_color_table=label.summary.has_color_table;let color_domains=label.summary.identity_graph.as_ref().and_then(|metadata|ngff_label_map::IdentityGraph::new(metadata.clone()).ok().map(|graph|(metadata,graph))).map(|(metadata,graph)|metadata.domains.iter().filter(|(domain,descriptor)|descriptor.role!="fragment"&&domain!=&&metadata.default_display_domain&&graph.path(&metadata.default_display_domain,domain).is_ok()).map(|(domain,descriptor)|(domain.clone(),descriptor.role.clone())).collect::<Vec<_>>()).unwrap_or_default();view!{
+            <For each=move||session.feature_store().label_layers().get() key=|label|label.id().clone() children=move|label|{let name=label.summary.name.clone();let expand_name=name.clone();let expanded_id=LayerId::new(name.clone());let expanded=Signal::derive(move||session.feature_store().label_layers().get().iter().find(|candidate|candidate.id()==&expanded_id).is_some_and(|candidate|candidate.expanded));let title_name=name.clone();let label_visible=label.visible;let edit_name=name.clone();let opacity_name=name.clone();let color_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let fragment_name=name.clone();let isolate_name=name.clone();let all_shape_name=name.clone();let all_shade_name=name.clone();let selected_color_mode_name=name.clone();let selected_color_name=name.clone();let shade_name=name.clone();let shape_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;let selection_count=label.selections().count();let timepoints=label.summary.timepoints;let has_color_table=label.summary.has_color_table;let color_domains=label_color_domains(label.summary.identity_graph.as_ref());view!{
                 <LayerCardShell expanded=expanded disclosure_label="Show or hide label settings"
                     on_toggle=Callback::new(move|_|session.dispatch_feature(FeatureCommand::ToggleExpanded{layer:LayerId::new(expand_name.clone())}))
                     header=Box::new(move||view!{

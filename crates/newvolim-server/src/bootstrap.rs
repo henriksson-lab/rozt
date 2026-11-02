@@ -3,34 +3,33 @@ use super::{
     annotation_roi_tables, annotation_store, append_upload, approve_job_review, auth_gate,
     auth_guest_login, auth_login, auth_logout, auth_policy, auth_session, auth_store,
     browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
-    cancel_job, cancel_job_batch, catalog_routes, catalog_scan_status, clear_completed_jobs,
-    clear_job, clear_physical_objects, clear_sam_work_area, compatible_job_definitions,
-    complete_upload, create_annotation_layer, create_annotation_snapshot, create_bookmark,
-    create_catalog_directory, create_job_launch_draft, create_movie, create_sam_mask_session,
-    create_sam_work_area, create_upload, dataset_channels, dataset_features,
-    dataset_image_descriptor, dataset_image_group, dataset_image_metadata,
+    cancel_job, cancel_job_batch, catalog_routes, catalog_scan_status, catalog_service,
+    clear_completed_jobs, clear_job, clear_physical_objects, clear_sam_work_area,
+    compatible_job_definitions, complete_upload, create_annotation_layer,
+    create_annotation_snapshot, create_bookmark, create_catalog_directory, create_job_launch_draft,
+    create_movie, create_sam_mask_session, create_sam_work_area, create_upload, dataset_channels,
+    dataset_features, dataset_image_descriptor, dataset_image_group, dataset_image_metadata,
     dataset_instance_overlays, dataset_label_plane_ids, dataset_label_review,
     dataset_label_review_item, dataset_label_value, dataset_lineage_annotations,
     dataset_list_entries, dataset_object_export, dataset_object_gate_evaluate,
     dataset_object_gate_plot, dataset_object_item, dataset_object_markers, dataset_object_review,
-    dataset_object_row, dataset_objects, dataset_plane_profile,
-    dataset_region_counts, dataset_segment_info, dataset_segment_map, dataset_segmentation_trash,
-    dataset_settings, dataset_thumbnail, dataset_tracking_band, dataset_tracking_lineage,
-    dataset_tracking_overview, dataset_tracking_resolve, dataset_tracking_series,
-    dataset_tracking_series_batch, dataset_tracking_track, dataset_tracking_trails,
-    delete_annotation, delete_annotation_layer, delete_bookmark,
-    delete_job_launch_draft, delete_movie, delete_sam_mask_session, delete_sam_work_area,
-    delete_upload, detach_annotation, detach_dataset_fragment, edit_physical_object, endpoints,
-    export_annotation_geojson, frame_socket, get_annotation_snapshot, get_bookmark, get_collection,
-    get_collection_embedding, get_collection_object_crop, get_job_launch_draft,
-    get_model_preview_artifact, get_movie, get_plate, get_sam_work_area, get_sam_work_area_preview,
-    get_shared_view, get_upload, header, health, hydrate_dataset_metadata,
-    import_annotation_geojson, import_annotation_roi, import_physical_objects,
-    instance_annotation_layers, instance_annotation_owners, invalidate_dataset,
-    isolate_view_recipe, job_artifact, job_batch_summary, job_definition_compatibility,
-    job_definitions, job_detail, job_events, job_label_preview, job_label_preview_plane_tile,
-    job_label_preview_tile, job_output_roots, job_progress, job_projection,
-    job_projection_notifications, job_stderr, job_stdout, landmark_surface_pick,
+    dataset_object_row, dataset_objects, dataset_plane_profile, dataset_region_counts,
+    dataset_segment_info, dataset_segment_map, dataset_segmentation_trash, dataset_settings,
+    dataset_thumbnail, dataset_tracking_band, dataset_tracking_lineage, dataset_tracking_overview,
+    dataset_tracking_resolve, dataset_tracking_series, dataset_tracking_series_batch,
+    dataset_tracking_track, dataset_tracking_trails, delete_annotation, delete_annotation_layer,
+    delete_bookmark, delete_job_launch_draft, delete_movie, delete_sam_mask_session,
+    delete_sam_work_area, delete_upload, detach_annotation, detach_dataset_fragment,
+    edit_physical_object, endpoints, export_annotation_geojson, frame_socket,
+    get_annotation_snapshot, get_bookmark, get_collection, get_collection_embedding,
+    get_collection_object_crop, get_job_launch_draft, get_model_preview_artifact, get_movie,
+    get_plate, get_sam_work_area, get_sam_work_area_preview, get_shared_view, get_upload, header,
+    health, hydrate_dataset_metadata, import_annotation_geojson, import_annotation_roi,
+    import_physical_objects, instance_annotation_layers, instance_annotation_owners,
+    invalidate_dataset, isolate_view_recipe, job_artifact, job_batch_summary,
+    job_definition_compatibility, job_definitions, job_detail, job_events, job_label_preview,
+    job_label_preview_plane_tile, job_label_preview_tile, job_output_roots, job_progress,
+    job_projection, job_projection_notifications, job_stderr, job_stdout, landmark_surface_pick,
     list_annotation_snapshots, list_bookmarks, list_catalog_directories, list_collections,
     list_datasets, list_jobs, list_models, list_movies, list_plates, list_sam_work_areas,
     list_shared_views, lookup_collection_objects, mark_catalog_scan_failed, merge_dataset_segments,
@@ -56,16 +55,15 @@ use super::{
     update_annotation, update_bookmark, update_movie, update_sam_work_area, vessel_tracing,
     with_overlay_entries, AnnotationSnapshotStore, AnnotationStore, AppState, Arc, Args, AtomicU64,
     AuthMode, AuthStore, BaseModelRuntime, CatalogIdentityIndex, CatalogIndex,
-    CatalogScanCoordinator, CatalogScanMode, CatalogService, CatalogSourceConfig,
-    CheckpointDigestCache, CollectionCatalog, Command, CompressionLayer, CompressionLevel,
-    CorsLayer, DatasetId, DatasetPixels, DatasetVersionStore, DefaultBodyLimit, Duration,
-    FeatureStore, GuestCommand, HashMap, HashSet, HeaderName, HeaderValue, JobBackendChoice,
-    JobStore, LiveCatalogSnapshot, LocalSourcePolicy, Method, ModelCatalog, ModelJobConfig,
-    MovieStore, PalaceNativeConfig, Path, PathBuf, PersistedCatalogSnapshot, PlateCatalog,
-    RegistryConfig, Router, RwLock, Sam2Variant, SamMaskStore, SamWorker,
-    SegmentationModelRevision, ServeDir, SessionStore, SetResponseHeaderLayer, SlurmBackendConfig,
-    UploadStore, UserCommand, ViewStore, MAX_SAM_MASK_PATCH_BYTES, SCIENTIFIC_SESSION_STORE,
-    UPLOAD_CHUNK_SIZE,
+    CatalogScanCoordinator, CatalogScanMode, CatalogSourceConfig, CheckpointDigestCache,
+    CollectionCatalog, Command, CompressionLayer, CompressionLevel, CorsLayer, DatasetId,
+    DatasetPixels, DatasetVersionStore, DefaultBodyLimit, Duration, FeatureStore, GuestCommand,
+    HashMap, HashSet, HeaderName, HeaderValue, JobBackendChoice, JobStore, LiveCatalogSnapshot,
+    LocalSourcePolicy, Method, ModelCatalog, ModelJobConfig, MovieStore, PalaceNativeConfig, Path,
+    PathBuf, PersistedCatalogSnapshot, PlateCatalog, RegistryConfig, Router, RwLock, Sam2Variant,
+    SamMaskStore, SamWorker, SegmentationModelRevision, ServeDir, SessionStore,
+    SetResponseHeaderLayer, SlurmBackendConfig, UploadStore, UserCommand, ViewStore,
+    MAX_SAM_MASK_PATCH_BYTES, SCIENTIFIC_SESSION_STORE, UPLOAD_CHUNK_SIZE,
 };
 use crate::ContractRouterExt;
 use axum::middleware;
@@ -588,7 +586,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             status.phase = "queued".into();
             status.started_at_ms = Some(unix_now_ms());
         }
-        if let Err(error) = CatalogService::new(registry_state.clone())
+        if let Err(error) = catalog_service(registry_state.clone())
             .rescan_now(false, false, CatalogScanMode::Incremental)
             .await
         {
@@ -629,7 +627,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         status.phase = "queued".into();
                         status.started_at_ms = Some(unix_now_ms());
                     }
-                    if let Err(error) = CatalogService::new(registry_state.clone())
+                    if let Err(error) = catalog_service(registry_state.clone())
                         .rescan_now(true, true, CatalogScanMode::FullAudit)
                         .await
                     {
@@ -653,7 +651,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     status.started_at_ms = Some(unix_now_ms());
                 }
                 let publication_id = publication.publication_id.clone();
-                match CatalogService::new(registry_state.clone())
+                match catalog_service(registry_state.clone())
                     .publish(publication)
                     .await
                 {
@@ -763,19 +761,17 @@ pub(super) fn app_router(
     let view_sessions = auth.clone();
     let router = Router::new()
         .bound_json_route::<endpoints::Health, _, _>(health)
-        .bound_json_route::<endpoints::LegacyVesselTracingPreview, _, _>(vessel_tracing::preview)
+        .bound_json_route::<endpoints::VesselTracingPreview, _, _>(vessel_tracing::preview)
         .bound_json_route::<endpoints::AuthSessionRoute, _, _>(auth_session)
         .bound_json_route::<endpoints::AuthLogin, _, _>(auth_login)
         .bound_json_route::<endpoints::AuthGuest, _, _>(auth_guest_login)
         .bound_json_route::<endpoints::AuthLogout, _, _>(auth_logout)
         .bound_json_route::<endpoints::AuthPolicy, _, _>(auth_policy)
-        .bound_json_route::<endpoints::LegacyModelsList, _, _>(list_models)
-        .bound_json_route::<endpoints::LegacyModelsAliasSet, _, _>(set_model_alias)
-        .bound_json_route::<endpoints::LegacyModelsArchiveSet, _, _>(set_model_archived)
-        .bound_transport_route::<endpoints::LegacyModelsPreviewArtifact, _, _>(
-            get_model_preview_artifact,
-        )
-        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsGet, _, _>(get_annotation_snapshot)
+        .bound_json_route::<endpoints::ModelsList, _, _>(list_models)
+        .bound_json_route::<endpoints::ModelsAliasSet, _, _>(set_model_alias)
+        .bound_json_route::<endpoints::ModelsArchiveSet, _, _>(set_model_archived)
+        .bound_transport_route::<endpoints::ModelsPreviewArtifact, _, _>(get_model_preview_artifact)
+        .bound_json_route::<endpoints::AnnotationSnapshotsGet, _, _>(get_annotation_snapshot)
         .bound_transport_route::<endpoints::RenderFrame, _, _>(render_frame)
         .bound_transport_route::<endpoints::FrameSocket, _, _>(frame_socket)
         .bound_json_route::<endpoints::ListDatasets, _, _>(list_datasets)
@@ -783,152 +779,134 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::CatalogDirectories, _, _>(list_catalog_directories)
         .bound_json_route::<endpoints::CatalogCreateDirectory, _, _>(create_catalog_directory)
         .bound_json_route::<endpoints::CatalogMove, _, _>(move_catalog_datasets)
-        .bound_json_route::<endpoints::LegacyDatasetsScanStatus, _, _>(catalog_scan_status)
-        .bound_json_route::<endpoints::LegacyDatasetsRescan, _, _>(rescan_datasets)
-        .bound_json_route::<endpoints::LegacyDatasetsMetadataRefresh, _, _>(
+        .bound_json_route::<endpoints::DatasetsScanStatus, _, _>(catalog_scan_status)
+        .bound_json_route::<endpoints::DatasetsRescan, _, _>(rescan_datasets)
+        .bound_json_route::<endpoints::DatasetsMetadataRefresh, _, _>(
             refresh_dataset_metadata_catalog,
         )
-        .bound_json_route::<endpoints::LegacyDatasetsMetadataPatch, _, _>(patch_dataset_metadata)
-        .bound_json_route::<endpoints::LegacyCollectionsList, _, _>(list_collections)
-        .bound_json_route::<endpoints::LegacyCollectionsRescan, _, _>(rescan_collections)
-        .bound_json_route::<endpoints::LegacyCollectionsGet, _, _>(get_collection)
-        .bound_json_route::<endpoints::LegacyCollectionsRefreshMetadata, _, _>(
+        .bound_json_route::<endpoints::DatasetsMetadataPatch, _, _>(patch_dataset_metadata)
+        .bound_json_route::<endpoints::CollectionsList, _, _>(list_collections)
+        .bound_json_route::<endpoints::CollectionsRescan, _, _>(rescan_collections)
+        .bound_json_route::<endpoints::CollectionsGet, _, _>(get_collection)
+        .bound_json_route::<endpoints::CollectionsRefreshMetadata, _, _>(
             refresh_collection_metadata,
         )
-        .bound_json_route::<endpoints::LegacyCollectionsEmbedding, _, _>(get_collection_embedding)
-        .bound_json_route::<endpoints::LegacyCollectionsQueryEmbedding, _, _>(
-            query_collection_embedding,
-        )
-        .bound_json_route::<endpoints::LegacyCollectionsQueryHistogram, _, _>(
-            query_collection_histogram,
-        )
-        .bound_json_route::<endpoints::LegacyCollectionsLookupObjects, _, _>(
-            lookup_collection_objects,
-        )
-        .bound_transport_route::<endpoints::LegacyCollectionsObjectCrop, _, _>(
-            get_collection_object_crop,
-        )
+        .bound_json_route::<endpoints::CollectionsEmbedding, _, _>(get_collection_embedding)
+        .bound_json_route::<endpoints::CollectionsQueryEmbedding, _, _>(query_collection_embedding)
+        .bound_json_route::<endpoints::CollectionsQueryHistogram, _, _>(query_collection_histogram)
+        .bound_json_route::<endpoints::CollectionsLookupObjects, _, _>(lookup_collection_objects)
+        .bound_transport_route::<endpoints::CollectionsObjectCrop, _, _>(get_collection_object_crop)
         .bound_json_route::<endpoints::ListPlates, _, _>(list_plates)
         .bound_json_route::<endpoints::GetPlate, _, _>(get_plate)
         .bound_json_route::<endpoints::JobDefinitions, _, _>(job_definitions)
-        .bound_json_route::<endpoints::LegacyJobsCompatibility, _, _>(job_definition_compatibility)
+        .bound_json_route::<endpoints::JobsCompatibility, _, _>(job_definition_compatibility)
         .bound_json_route::<endpoints::CompatibleJobDefinitionsRoute, _, _>(
             compatible_job_definitions,
         )
         .bound_json_route::<endpoints::CreateJobLaunchDraft, _, _>(create_job_launch_draft)
-        .bound_json_route::<endpoints::LegacyJobsDraftsGet, _, _>(get_job_launch_draft)
-        .bound_json_route::<endpoints::LegacyJobsDraftsPatch, _, _>(patch_job_launch_draft)
-        .bound_json_route::<endpoints::LegacyJobsDraftsDelete, _, _>(delete_job_launch_draft)
+        .bound_json_route::<endpoints::JobsDraftsGet, _, _>(get_job_launch_draft)
+        .bound_json_route::<endpoints::JobsDraftsPatch, _, _>(patch_job_launch_draft)
+        .bound_json_route::<endpoints::JobsDraftsDelete, _, _>(delete_job_launch_draft)
         .bound_json_route::<endpoints::SubmitJobBatch, _, _>(submit_job_batch)
-        .bound_json_route::<endpoints::LegacyJobsBatchGet, _, _>(job_batch_summary)
-        .bound_json_route::<endpoints::LegacyJobsBatchCancel, _, _>(cancel_job_batch)
-        .bound_json_route::<endpoints::LegacyJobsOutputRoots, _, _>(job_output_roots)
-        .bound_json_route::<endpoints::LegacyUploadsCreate, _, _>(create_upload)
-        .bound_json_route::<endpoints::LegacyUploadsStatus, _, _>(get_upload)
-        .bound_json_route::<endpoints::LegacyUploadsDelete, _, _>(delete_upload)
-        .bound_json_route::<endpoints::LegacyUploadsComplete, _, _>(complete_upload)
-        .bound_transport_layered_route::<endpoints::LegacyUploadsAppend, _, _, _>(
+        .bound_json_route::<endpoints::JobsBatchGet, _, _>(job_batch_summary)
+        .bound_json_route::<endpoints::JobsBatchCancel, _, _>(cancel_job_batch)
+        .bound_json_route::<endpoints::JobsOutputRoots, _, _>(job_output_roots)
+        .bound_json_route::<endpoints::UploadsCreate, _, _>(create_upload)
+        .bound_json_route::<endpoints::UploadsStatus, _, _>(get_upload)
+        .bound_json_route::<endpoints::UploadsDelete, _, _>(delete_upload)
+        .bound_json_route::<endpoints::UploadsComplete, _, _>(complete_upload)
+        .bound_transport_layered_route::<endpoints::UploadsAppend, _, _, _>(
             append_upload,
             DefaultBodyLimit::max(UPLOAD_CHUNK_SIZE),
         )
         .bound_json_route::<endpoints::ListJobs, _, _>(list_jobs)
         .bound_json_route::<endpoints::SubmitJob, _, _>(submit_job)
         .bound_json_route::<endpoints::JobProjection, _, _>(job_projection)
-        .bound_transport_route::<endpoints::LegacyJobsProjections, _, _>(
-            job_projection_notifications,
-        )
-        .bound_json_route::<endpoints::LegacyJobsClearCompleted, _, _>(clear_completed_jobs)
+        .bound_transport_route::<endpoints::JobsProjections, _, _>(job_projection_notifications)
+        .bound_json_route::<endpoints::JobsClearCompleted, _, _>(clear_completed_jobs)
         .bound_json_route::<endpoints::JobDetailRoute, _, _>(job_detail)
-        .bound_json_route::<endpoints::LegacyJobsClear, _, _>(clear_job)
-        .bound_json_route::<endpoints::LegacyJobsProgress, _, _>(job_progress)
-        .bound_json_route::<endpoints::LegacyJobsEvents, _, _>(job_events)
-        .bound_json_route::<endpoints::LegacyJobsStdout, _, _>(job_stdout)
-        .bound_json_route::<endpoints::LegacyJobsStderr, _, _>(job_stderr)
-        .bound_transport_route::<endpoints::LegacyJobsArtifact, _, _>(job_artifact)
-        .bound_json_route::<endpoints::LegacyJobsCancel, _, _>(cancel_job)
-        .bound_json_route::<endpoints::LegacyJobsPause, _, _>(pause_job)
-        .bound_json_route::<endpoints::LegacyJobsResume, _, _>(resume_job)
-        .bound_json_route::<endpoints::LegacyJobsApprove, _, _>(approve_job_review)
-        .bound_json_route::<endpoints::LegacyJobsReject, _, _>(reject_job_review)
-        .bound_json_route::<endpoints::LegacyJobsPreview, _, _>(job_label_preview)
-        .bound_transport_route::<endpoints::LegacyJobsPreviewTile, _, _>(job_label_preview_tile)
-        .bound_transport_route::<endpoints::LegacyJobsPreviewPlaneTile, _, _>(
+        .bound_json_route::<endpoints::JobsClear, _, _>(clear_job)
+        .bound_json_route::<endpoints::JobsProgress, _, _>(job_progress)
+        .bound_json_route::<endpoints::JobsEvents, _, _>(job_events)
+        .bound_json_route::<endpoints::JobsStdout, _, _>(job_stdout)
+        .bound_json_route::<endpoints::JobsStderr, _, _>(job_stderr)
+        .bound_transport_route::<endpoints::JobsArtifact, _, _>(job_artifact)
+        .bound_json_route::<endpoints::JobsCancel, _, _>(cancel_job)
+        .bound_json_route::<endpoints::JobsPause, _, _>(pause_job)
+        .bound_json_route::<endpoints::JobsResume, _, _>(resume_job)
+        .bound_json_route::<endpoints::JobsApprove, _, _>(approve_job_review)
+        .bound_json_route::<endpoints::JobsReject, _, _>(reject_job_review)
+        .bound_json_route::<endpoints::JobsPreview, _, _>(job_label_preview)
+        .bound_transport_route::<endpoints::JobsPreviewTile, _, _>(job_label_preview_tile)
+        .bound_transport_route::<endpoints::JobsPreviewPlaneTile, _, _>(
             job_label_preview_plane_tile,
         )
-        .bound_json_route::<endpoints::LegacyJobsRetryCleanup, _, _>(retry_job_cleanup)
-        .bound_json_route::<endpoints::LegacyJobsRetry, _, _>(retry_job)
-        .bound_transport_route::<endpoints::LegacyDatasetZarr, _, _>(read_zarr_asset)
-        .bound_transport_route::<endpoints::LegacyDatasetsThumbnail, _, _>(dataset_thumbnail)
-        .bound_json_route::<endpoints::LegacyDatasetImageDescriptor, _, _>(dataset_image_descriptor)
-        .bound_json_route::<endpoints::LegacyDatasetMetadataGet, _, _>(dataset_image_metadata)
-        .bound_json_route::<endpoints::LegacyDatasetMetadataReplace, _, _>(
-            replace_dataset_image_metadata,
-        )
-        .bound_json_route::<endpoints::LegacyDatasetFeatures, _, _>(dataset_features)
-        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsList, _, _>(
-            list_annotation_snapshots,
-        )
-        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsCreate, _, _>(
-            create_annotation_snapshot,
-        )
-        .bound_json_route::<endpoints::LegacyMoviesList, _, _>(list_movies)
-        .bound_json_route::<endpoints::LegacyMoviesCreate, _, _>(create_movie)
-        .bound_json_route::<endpoints::LegacyMoviesGet, _, _>(get_movie)
-        .bound_json_route::<endpoints::LegacyMoviesUpdate, _, _>(update_movie)
-        .bound_json_route::<endpoints::LegacyMoviesDelete, _, _>(delete_movie)
-        .bound_transport_route::<endpoints::LegacyMoviesThumbnail, _, _>(movie_keyframe_thumbnail)
-        .bound_json_route::<endpoints::LegacyBookmarksList, _, _>(list_bookmarks)
-        .bound_json_route::<endpoints::LegacyBookmarksCreate, _, _>(create_bookmark)
-        .bound_json_route::<endpoints::LegacyBookmarksGet, _, _>(get_bookmark)
-        .bound_json_route::<endpoints::LegacyBookmarksUpdate, _, _>(update_bookmark)
-        .bound_json_route::<endpoints::LegacyBookmarksDelete, _, _>(delete_bookmark)
-        .bound_json_route::<endpoints::LegacyBookmarksShare, _, _>(share_bookmark)
-        .bound_json_route::<endpoints::LegacySharedViewsList, _, _>(list_shared_views)
-        .bound_json_route::<endpoints::LegacySharedViewsCreate, _, _>(share_current_view)
-        .bound_json_route::<endpoints::LegacySharedViewsGet, _, _>(get_shared_view)
-        .bound_json_route::<endpoints::LegacySharedViewsRevoke, _, _>(revoke_shared_view)
-        .bound_json_route::<endpoints::LegacySamWorkAreaList, _, _>(list_sam_work_areas)
-        .bound_json_route::<endpoints::LegacySamWorkAreaCreate, _, _>(create_sam_work_area)
-        .bound_json_route::<endpoints::LegacySamWorkAreaRead, _, _>(get_sam_work_area)
-        .bound_json_route::<endpoints::LegacySamWorkAreaEdit, _, _>(update_sam_work_area)
-        .bound_json_route::<endpoints::LegacySamWorkAreaDelete, _, _>(delete_sam_work_area)
-        .bound_transport_route::<endpoints::LegacySamWorkAreaPreview, _, _>(
-            get_sam_work_area_preview,
-        )
-        .bound_json_route::<endpoints::LegacySamWorkAreaClear, _, _>(clear_sam_work_area)
-        .bound_transport_route::<endpoints::LegacySamPreview, _, _>(sam_preview)
-        .bound_json_route::<endpoints::LegacySamMaskSessionCreate, _, _>(create_sam_mask_session)
-        .bound_transport_layered_route::<endpoints::LegacySamMaskSessionEdit, _, _, _>(
+        .bound_json_route::<endpoints::JobsRetryCleanup, _, _>(retry_job_cleanup)
+        .bound_json_route::<endpoints::JobsRetry, _, _>(retry_job)
+        .bound_transport_route::<endpoints::DatasetZarr, _, _>(read_zarr_asset)
+        .bound_transport_route::<endpoints::DatasetsThumbnail, _, _>(dataset_thumbnail)
+        .bound_json_route::<endpoints::DatasetImageDescriptor, _, _>(dataset_image_descriptor)
+        .bound_json_route::<endpoints::DatasetMetadataGet, _, _>(dataset_image_metadata)
+        .bound_json_route::<endpoints::DatasetMetadataReplace, _, _>(replace_dataset_image_metadata)
+        .bound_json_route::<endpoints::DatasetFeatures, _, _>(dataset_features)
+        .bound_json_route::<endpoints::AnnotationSnapshotsList, _, _>(list_annotation_snapshots)
+        .bound_json_route::<endpoints::AnnotationSnapshotsCreate, _, _>(create_annotation_snapshot)
+        .bound_json_route::<endpoints::MoviesList, _, _>(list_movies)
+        .bound_json_route::<endpoints::MoviesCreate, _, _>(create_movie)
+        .bound_json_route::<endpoints::MoviesGet, _, _>(get_movie)
+        .bound_json_route::<endpoints::MoviesUpdate, _, _>(update_movie)
+        .bound_json_route::<endpoints::MoviesDelete, _, _>(delete_movie)
+        .bound_transport_route::<endpoints::MoviesThumbnail, _, _>(movie_keyframe_thumbnail)
+        .bound_json_route::<endpoints::BookmarksList, _, _>(list_bookmarks)
+        .bound_json_route::<endpoints::BookmarksCreate, _, _>(create_bookmark)
+        .bound_json_route::<endpoints::BookmarksGet, _, _>(get_bookmark)
+        .bound_json_route::<endpoints::BookmarksUpdate, _, _>(update_bookmark)
+        .bound_json_route::<endpoints::BookmarksDelete, _, _>(delete_bookmark)
+        .bound_json_route::<endpoints::BookmarksShare, _, _>(share_bookmark)
+        .bound_json_route::<endpoints::SharedViewsList, _, _>(list_shared_views)
+        .bound_json_route::<endpoints::SharedViewsCreate, _, _>(share_current_view)
+        .bound_json_route::<endpoints::SharedViewsGet, _, _>(get_shared_view)
+        .bound_json_route::<endpoints::SharedViewsRevoke, _, _>(revoke_shared_view)
+        .bound_json_route::<endpoints::SamWorkAreaList, _, _>(list_sam_work_areas)
+        .bound_json_route::<endpoints::SamWorkAreaCreate, _, _>(create_sam_work_area)
+        .bound_json_route::<endpoints::SamWorkAreaRead, _, _>(get_sam_work_area)
+        .bound_json_route::<endpoints::SamWorkAreaEdit, _, _>(update_sam_work_area)
+        .bound_json_route::<endpoints::SamWorkAreaDelete, _, _>(delete_sam_work_area)
+        .bound_transport_route::<endpoints::SamWorkAreaPreview, _, _>(get_sam_work_area_preview)
+        .bound_json_route::<endpoints::SamWorkAreaClear, _, _>(clear_sam_work_area)
+        .bound_transport_route::<endpoints::SamPreview, _, _>(sam_preview)
+        .bound_json_route::<endpoints::SamMaskSessionCreate, _, _>(create_sam_mask_session)
+        .bound_transport_layered_route::<endpoints::SamMaskSessionEdit, _, _, _>(
             patch_sam_mask_session,
             DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES),
         )
-        .bound_transport_layered_route::<endpoints::LegacySamMaskSessionDelete, _, _, _>(
+        .bound_transport_layered_route::<endpoints::SamMaskSessionDelete, _, _, _>(
             delete_sam_mask_session,
             DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES),
         )
-        .bound_json_route::<endpoints::LegacySamAccept, _, _>(sam_accept)
-        .bound_json_route::<endpoints::LegacySamPropagationStart, _, _>(sam_start_propagation)
-        .bound_json_route::<endpoints::LegacySamPropagationStatus, _, _>(sam_propagation_status)
-        .bound_json_route::<endpoints::LegacySamPropagationCancel, _, _>(sam_cancel_propagation)
-        .bound_transport_route::<endpoints::LegacySamPropagationSlice, _, _>(sam_propagation_slice)
-        .bound_json_route::<endpoints::LegacySamPropagationCorrect, _, _>(sam_correct_propagation)
-        .bound_json_route::<endpoints::LegacySamPropagationCommit, _, _>(sam_commit_propagation)
-        .bound_transport_layered_route::<endpoints::LegacyLabelsRawPlaneTile, _, _, _>(
+        .bound_json_route::<endpoints::SamAccept, _, _>(sam_accept)
+        .bound_json_route::<endpoints::SamPropagationStart, _, _>(sam_start_propagation)
+        .bound_json_route::<endpoints::SamPropagationStatus, _, _>(sam_propagation_status)
+        .bound_json_route::<endpoints::SamPropagationCancel, _, _>(sam_cancel_propagation)
+        .bound_transport_route::<endpoints::SamPropagationSlice, _, _>(sam_propagation_slice)
+        .bound_json_route::<endpoints::SamPropagationCorrect, _, _>(sam_correct_propagation)
+        .bound_json_route::<endpoints::SamPropagationCommit, _, _>(sam_commit_propagation)
+        .bound_transport_layered_route::<endpoints::LabelsRawPlaneTile, _, _, _>(
             dataset_label_plane_ids,
             CompressionLayer::new()
                 .gzip(true)
                 .zstd(true)
                 .quality(CompressionLevel::Fastest),
         )
-        .bound_json_route::<endpoints::LegacyLabelsValue, _, _>(dataset_label_value)
-        .bound_transport_layered_route::<endpoints::LegacyObjectsQuery, _, _, _>(
+        .bound_json_route::<endpoints::LabelsValue, _, _>(dataset_label_value)
+        .bound_transport_layered_route::<endpoints::ObjectsQuery, _, _, _>(
             dataset_objects,
             CompressionLayer::new()
                 .gzip(true)
                 .zstd(true)
                 .quality(CompressionLevel::Fastest),
         )
-        .bound_json_route::<endpoints::LegacyObjectsRow, _, _>(dataset_object_row)
+        .bound_json_route::<endpoints::ObjectsRow, _, _>(dataset_object_row)
         .bound_json_route::<endpoints::TrackingTrack, _, _>(dataset_tracking_track)
         .bound_json_route::<endpoints::TrackingLineage, _, _>(dataset_tracking_lineage)
         .bound_json_route::<endpoints::TrackingOverview, _, _>(dataset_tracking_overview)
@@ -942,145 +920,125 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::TrackingSeriesBatch, _, _>(dataset_tracking_series_batch)
         .bound_json_route::<endpoints::TrackingBand, _, _>(dataset_tracking_band)
         .bound_json_route::<endpoints::TrackingEdits, _, _>(mutate_dataset_tracking)
-        .bound_json_route::<endpoints::LegacyObjectsItem, _, _>(dataset_object_item)
-        .bound_json_route::<endpoints::LegacyObjectsReview, _, _>(dataset_object_review)
-        .bound_json_route::<endpoints::LegacyObjectsReviewEdit, _, _>(mutate_dataset_object_review)
+        .bound_json_route::<endpoints::ObjectsItem, _, _>(dataset_object_item)
+        .bound_json_route::<endpoints::ObjectsReview, _, _>(dataset_object_review)
+        .bound_json_route::<endpoints::ObjectsReviewEdit, _, _>(mutate_dataset_object_review)
         .bound_json_route::<endpoints::ObjectGatePlot, _, _>(dataset_object_gate_plot)
         .bound_json_route::<endpoints::ObjectGateEvaluate, _, _>(dataset_object_gate_evaluate)
         .bound_transport_route::<endpoints::ObjectExport, _, _>(dataset_object_export)
         .bound_json_route::<endpoints::ObjectReviewFromGate, _, _>(
             mutate_dataset_object_review_from_gate,
         )
-        .bound_json_route::<endpoints::LegacySegmentationsTrash, _, _>(trash_dataset_segmentation)
-        .bound_json_route::<endpoints::LegacyLabelsReview, _, _>(dataset_label_review)
-        .bound_json_route::<endpoints::LegacyLabelsReviewEdit, _, _>(mutate_dataset_label_review)
-        .bound_json_route::<endpoints::LegacyLabelsReviewItem, _, _>(dataset_label_review_item)
+        .bound_json_route::<endpoints::SegmentationsTrash, _, _>(trash_dataset_segmentation)
+        .bound_json_route::<endpoints::LabelsReview, _, _>(dataset_label_review)
+        .bound_json_route::<endpoints::LabelsReviewEdit, _, _>(mutate_dataset_label_review)
+        .bound_json_route::<endpoints::LabelsReviewItem, _, _>(dataset_label_review_item)
         .bound_json_route::<endpoints::SegmentMapStatusRoute, _, _>(dataset_segment_map)
         .bound_json_route::<endpoints::SegmentMapMerge, _, _>(merge_dataset_segments)
         .bound_json_route::<endpoints::SegmentMapUndo, _, _>(undo_dataset_segment_map)
         .bound_json_route::<endpoints::SegmentMapRedo, _, _>(redo_dataset_segment_map)
         .bound_json_route::<endpoints::SegmentMapSplit, _, _>(split_dataset_segment)
         .bound_json_route::<endpoints::SegmentMapDetach, _, _>(detach_dataset_fragment)
-        .bound_json_route::<endpoints::LegacyLabelsPaint, _, _>(paint_dataset_label)
+        .bound_json_route::<endpoints::LabelsPaint, _, _>(paint_dataset_label)
         .bound_json_route::<endpoints::SegmentInfoRoute, _, _>(dataset_segment_info)
-        .bound_json_route::<endpoints::LegacySegmentationsTrashList, _, _>(
-            dataset_segmentation_trash,
-        )
-        .bound_json_route::<endpoints::LegacySegmentationsRestore, _, _>(
-            restore_dataset_segmentation,
-        )
-        .bound_json_route::<endpoints::LegacyDatasetRegions, _, _>(dataset_region_counts)
-        .bound_json_route::<endpoints::LegacyDatasetPlaneProfile, _, _>(dataset_plane_profile)
-        .bound_json_route::<endpoints::LegacyDisplayChannels, _, _>(dataset_channels)
-        .bound_json_route::<endpoints::LegacyDisplayChannelEdit, _, _>(set_dataset_channel)
-        .bound_json_route::<endpoints::LegacyAnnotationsInstanceSources, _, _>(
-            instance_annotation_layers,
-        )
-        .bound_json_route::<endpoints::LegacyAnnotationsInstanceOwners, _, _>(
-            instance_annotation_owners,
-        )
-        .bound_json_route::<endpoints::LegacyDatasetImageGroup, _, _>(dataset_image_group)
-        .bound_json_route::<endpoints::LegacyDisplayLayerAdd, _, _>(add_dataset_layer)
-        .bound_json_route::<endpoints::LegacyDisplayLayersState, _, _>(
-            set_dataset_image_display_state,
-        )
-        .bound_json_route::<endpoints::LegacyDisplayLayerRemove, _, _>(remove_dataset_layer)
-        .bound_json_route::<endpoints::LegacyDisplayLayerVisibility, _, _>(
-            set_dataset_layer_visibility,
-        )
-        .bound_json_route::<endpoints::LegacyDisplayLayerOrder, _, _>(move_dataset_layer)
-        .bound_json_route::<endpoints::LegacyDisplayLayerTransform, _, _>(
-            set_dataset_layer_transform,
-        )
-        .bound_json_route::<endpoints::LegacyDisplayLayerPlacement, _, _>(
-            set_dataset_layer_placement,
-        )
-        .bound_json_route::<endpoints::LegacyDisplayComparisonRestore, _, _>(
-            restore_image_comparison,
-        )
-        .bound_transport_route::<endpoints::LegacyDisplayInstanceOverlays, _, _>(
+        .bound_json_route::<endpoints::SegmentationsTrashList, _, _>(dataset_segmentation_trash)
+        .bound_json_route::<endpoints::SegmentationsRestore, _, _>(restore_dataset_segmentation)
+        .bound_json_route::<endpoints::DatasetRegions, _, _>(dataset_region_counts)
+        .bound_json_route::<endpoints::DatasetPlaneProfile, _, _>(dataset_plane_profile)
+        .bound_json_route::<endpoints::DisplayChannels, _, _>(dataset_channels)
+        .bound_json_route::<endpoints::DisplayChannelEdit, _, _>(set_dataset_channel)
+        .bound_json_route::<endpoints::AnnotationsInstanceSources, _, _>(instance_annotation_layers)
+        .bound_json_route::<endpoints::AnnotationsInstanceOwners, _, _>(instance_annotation_owners)
+        .bound_json_route::<endpoints::DatasetImageGroup, _, _>(dataset_image_group)
+        .bound_json_route::<endpoints::DisplayLayerAdd, _, _>(add_dataset_layer)
+        .bound_json_route::<endpoints::DisplayLayersState, _, _>(set_dataset_image_display_state)
+        .bound_json_route::<endpoints::DisplayLayerRemove, _, _>(remove_dataset_layer)
+        .bound_json_route::<endpoints::DisplayLayerVisibility, _, _>(set_dataset_layer_visibility)
+        .bound_json_route::<endpoints::DisplayLayerOrder, _, _>(move_dataset_layer)
+        .bound_json_route::<endpoints::DisplayLayerTransform, _, _>(set_dataset_layer_transform)
+        .bound_json_route::<endpoints::DisplayLayerPlacement, _, _>(set_dataset_layer_placement)
+        .bound_json_route::<endpoints::DisplayComparisonRestore, _, _>(restore_image_comparison)
+        .bound_transport_route::<endpoints::DisplayInstanceOverlays, _, _>(
             dataset_instance_overlays,
         )
-        .bound_transport_route::<endpoints::LegacyObjectsMarkers3d, _, _>(dataset_object_markers)
-        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsList, _, _, _>(
+        .bound_transport_route::<endpoints::ObjectsMarkers3d, _, _>(dataset_object_markers)
+        .bound_transport_layered_route::<endpoints::PhysicalObjectsList, _, _, _>(
             physical_objects,
             DefaultBodyLimit::max(16 * 1024 * 1024),
         )
-        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsImport, _, _, _>(
+        .bound_transport_layered_route::<endpoints::PhysicalObjectsImport, _, _, _>(
             import_physical_objects,
             DefaultBodyLimit::max(16 * 1024 * 1024),
         )
-        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsClear, _, _, _>(
+        .bound_transport_layered_route::<endpoints::PhysicalObjectsClear, _, _, _>(
             clear_physical_objects,
             DefaultBodyLimit::max(16 * 1024 * 1024),
         )
-        .bound_json_route::<endpoints::LegacyPhysicalObjectsDisplay, _, _>(edit_physical_object)
-        .bound_json_route::<endpoints::LegacyPhysicalObjectsDelete, _, _>(remove_physical_object)
-        .bound_json_route::<endpoints::LegacyAnnotationsLayers, _, _>(annotation_layers)
-        .bound_json_route::<endpoints::LegacyAnnotationsLayerCreate, _, _>(create_annotation_layer)
-        .bound_json_route::<endpoints::LegacyAnnotationsProjection, _, _>(annotation_projection)
-        .bound_json_route::<endpoints::LegacyLandmarksSurfacePick, _, _>(landmark_surface_pick)
-        .bound_json_route::<endpoints::LegacyAnnotationsRoiTables, _, _>(annotation_roi_tables)
-        .bound_json_route::<endpoints::LegacyAnnotationsRoiImport, _, _>(import_annotation_roi)
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsLayer, _, _, _>(
+        .bound_json_route::<endpoints::PhysicalObjectsDisplay, _, _>(edit_physical_object)
+        .bound_json_route::<endpoints::PhysicalObjectsDelete, _, _>(remove_physical_object)
+        .bound_json_route::<endpoints::AnnotationsLayers, _, _>(annotation_layers)
+        .bound_json_route::<endpoints::AnnotationsLayerCreate, _, _>(create_annotation_layer)
+        .bound_json_route::<endpoints::AnnotationsProjection, _, _>(annotation_projection)
+        .bound_json_route::<endpoints::LandmarksSurfacePick, _, _>(landmark_surface_pick)
+        .bound_json_route::<endpoints::AnnotationsRoiTables, _, _>(annotation_roi_tables)
+        .bound_json_route::<endpoints::AnnotationsRoiImport, _, _>(import_annotation_roi)
+        .bound_transport_layered_route::<endpoints::AnnotationsLayer, _, _, _>(
             annotation_layer,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsAdd, _, _, _>(
+        .bound_transport_layered_route::<endpoints::AnnotationsAdd, _, _, _>(
             add_annotation,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsLayerDelete, _, _, _>(
+        .bound_transport_layered_route::<endpoints::AnnotationsLayerDelete, _, _, _>(
             delete_annotation_layer,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsGeojsonExport, _, _, _>(
+        .bound_transport_layered_route::<endpoints::AnnotationsGeojsonExport, _, _, _>(
             export_annotation_geojson,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsGeojsonImport, _, _, _>(
+        .bound_transport_layered_route::<endpoints::AnnotationsGeojsonImport, _, _, _>(
             import_annotation_geojson,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsStateReplace, _, _, _>(
+        .bound_transport_layered_route::<endpoints::AnnotationsStateReplace, _, _, _>(
             replace_annotation_state,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_json_route::<endpoints::LegacyDisplayAnnotationVisibility, _, _>(
-            set_annotation_visibility,
-        )
-        .bound_json_route::<endpoints::LegacyAnnotationsSave, _, _>(save_annotation_layer)
-        .bound_json_route::<endpoints::LegacyAnnotationsSaveTo, _, _>(save_annotation_to)
-        .bound_json_route::<endpoints::LegacyAnnotationsSaveRoi, _, _>(save_annotation_roi)
-        .bound_json_route::<endpoints::LegacyAnnotationsRenest, _, _>(renest_annotation_layer)
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsUpdate, _, _, _>(
+        .bound_json_route::<endpoints::DisplayAnnotationVisibility, _, _>(set_annotation_visibility)
+        .bound_json_route::<endpoints::AnnotationsSave, _, _>(save_annotation_layer)
+        .bound_json_route::<endpoints::AnnotationsSaveTo, _, _>(save_annotation_to)
+        .bound_json_route::<endpoints::AnnotationsSaveRoi, _, _>(save_annotation_roi)
+        .bound_json_route::<endpoints::AnnotationsRenest, _, _>(renest_annotation_layer)
+        .bound_transport_layered_route::<endpoints::AnnotationsUpdate, _, _, _>(
             update_annotation,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_transport_layered_route::<endpoints::LegacyAnnotationsDelete, _, _, _>(
+        .bound_transport_layered_route::<endpoints::AnnotationsDelete, _, _, _>(
             delete_annotation,
             DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .bound_json_route::<endpoints::LegacyAnnotationsDetach, _, _>(detach_annotation)
+        .bound_json_route::<endpoints::AnnotationsDetach, _, _>(detach_annotation)
         .bound_json_route::<endpoints::GetSceneSettings, _, _>(dataset_settings)
         .bound_json_route::<endpoints::SetSceneSettings, _, _>(set_dataset_settings)
-        .bound_json_route::<endpoints::LegacyPortablePlan, _, _>(browser_scene_plan)
-        .bound_json_route::<endpoints::LegacyPortableSourcePlan, _, _>(browser_source_plan)
-        .bound_transport_layered_route::<endpoints::LegacyPortableChunks, _, _, _>(
+        .bound_json_route::<endpoints::PortablePlan, _, _>(browser_scene_plan)
+        .bound_json_route::<endpoints::PortableSourcePlan, _, _>(browser_source_plan)
+        .bound_transport_layered_route::<endpoints::PortableChunks, _, _, _>(
             browser_scene_chunks,
             CompressionLayer::new()
                 .gzip(true)
                 .zstd(true)
                 .quality(CompressionLevel::Fastest),
         )
-        .bound_transport_layered_route::<endpoints::LegacyPortableSourceChunks, _, _, _>(
+        .bound_transport_layered_route::<endpoints::PortableSourceChunks, _, _, _>(
             browser_source_chunks,
             CompressionLayer::new()
                 .gzip(true)
                 .zstd(true)
                 .quality(CompressionLevel::Fastest),
         )
-        .bound_json_route::<endpoints::LegacyPortableSourceStreamRetire, _, _>(retire_source_stream)
+        .bound_json_route::<endpoints::PortableSourceStreamRetire, _, _>(retire_source_stream)
         // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         .route_layer(middleware::from_fn_with_state(auth, auth_gate))
         .route_layer(middleware::from_fn_with_state(

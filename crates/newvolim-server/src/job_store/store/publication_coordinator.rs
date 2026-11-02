@@ -2,11 +2,11 @@ use super::{
     canonical_reservation_record, cleanup_separate_output, commit_projection_transition,
     create_durable_reservation, definition_descriptor, durable_reservation_path, fs, now_ms,
     publish_separate_output, quarantine_output_reservation, read_json, remove_file_durable,
-    stable_output_dataset_name, validate_output_paths, write_json_atomic, DurableOutputReservation,
-    HashSet, JobDefinitionDescriptor, JobEvent, JobOutputConflictPolicy, JobOutputRoot,
-    JobOutputTarget, JobProgress, JobStateMachine, JobStore, JobSubmission, Ordering,
-    OutputReservationGuard, Path, PathBuf, ResolvedJobInput, ResolvedSeparateOutput, Value,
-    DEFINITION_REGISTRY, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
+    stable_output_dataset_name, validate_output_paths, write_json_atomic, DatasetPublication,
+    DatasetPublicationPhase, DurableOutputReservation, HashSet, JobDefinitionDescriptor, JobEvent,
+    JobOutputConflictPolicy, JobOutputRoot, JobOutputTarget, JobProgress, JobStateMachine,
+    JobStore, JobSubmission, Ordering, OutputReservationGuard, Path, PathBuf, ResolvedJobInput,
+    ResolvedSeparateOutput, Value, DEFINITION_REGISTRY, OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
 };
 use newvolim_protocol::JobLifecycleState;
 use std::path::Component;
@@ -426,7 +426,7 @@ impl JobStore {
                 Value::String(output.configured_root_id.clone()),
             );
             if let Err(error) = write_json_atomic(&result_path, &result) {
-                let _ = cleanup_separate_output(self.output_root_for(output)?, output, id);
+                self.rollback_installed_publication(id, output)?;
                 return Err(error);
             }
         }
@@ -473,7 +473,7 @@ impl JobStore {
             None,
         ) {
             if let Some(output) = &resolved.separate_output {
-                let _ = cleanup_separate_output(self.output_root_for(output)?, output, id);
+                self.rollback_installed_publication(id, output)?;
             }
             return Err(error);
         }
@@ -489,6 +489,28 @@ impl JobStore {
             self.notify_publication(publication);
         }
         self.notify();
+        Ok(())
+    }
+
+    /// Roll back the filesystem installation and its durable intent as one ordered operation.
+    /// The intent remains when output cleanup fails, so recovery never mistakes a partially
+    /// cleaned destination for a fresh attempt.  Once cleanup is durable, retaining `Installed`
+    /// would instead resurrect a failed publication on restart, so retire it before returning.
+    pub(in crate::job_store) fn rollback_installed_publication(
+        &self,
+        id: &str,
+        output: &ResolvedSeparateOutput,
+    ) -> Result<(), String> {
+        let intent = self.root.join(id).join("publication.json");
+        let publication: DatasetPublication = read_json(&intent)?;
+        if publication.phase != DatasetPublicationPhase::Installed {
+            return Err("only an installed publication can be rolled back".into());
+        }
+        cleanup_separate_output(self.output_root_for(output)?, output, id)?;
+        if intent.is_file() {
+            remove_file_durable(&intent)
+                .map_err(|error| format!("retire rolled-back publication intent: {error}"))?;
+        }
         Ok(())
     }
 }

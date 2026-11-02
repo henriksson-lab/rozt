@@ -19,12 +19,13 @@ use crate::app::{
     scene_webgpu_present, selected_object_id, should_present_server_volume_frame, spawn_local,
     unrenderable_text, write_browser_clipboard, write_legacy_browser_clipboard, Arc,
     BinaryVolumeFrame, CachedVolumeFrame, Camera, ClipboardViewPosition, DatasetCommand, HashMap,
-    HashSet, ObjectDisplayMode, PaneContent, PaneId, PaneLayout, PanePreset, Plane, Rc, RefCell,
-    Renderer, RequestToken, SceneMutation, SceneMutationTicket, Session, Socket, ViewMode,
-    VolumeFramePresentation, VolumeInteractionProfile, VolumeInteractionTelemetry,
-    VolumeRequestStart, WorkspaceRequestIdentity, CHUNK_CACHE_WORDS, INTERACTION_SCALE_RANGE,
-    INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
+    HashSet, ObjectDisplayMode, Plane, Rc, RefCell, RequestToken, SceneMutation,
+    SceneMutationTicket, Session, Socket, VolumeFramePresentation, VolumeInteractionProfile,
+    VolumeInteractionTelemetry, VolumeRequestStart, WorkspaceRequestIdentity, CHUNK_CACHE_WORDS,
+    INTERACTION_SCALE_RANGE, INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
 };
+use crate::ui_capabilities::PaneCapability as PanePreset;
+use crate::workspace_presentation::{PaneContent, PaneId, PaneLayout, Renderer, ViewMode};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 
@@ -45,12 +46,12 @@ fn scene_plan_target(
     timepoint: u32,
 ) -> Result<
     (
-        api::RouteTarget<newvolim_api_contracts::endpoints::LegacyPortablePlan>,
+        api::RouteTarget<newvolim_api_contracts::endpoints::PortablePlan>,
         newvolim_protocol::ScenePlanRequest,
     ),
     String,
 > {
-    let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyPortablePlan>(
+    let target = api::route_target::<newvolim_api_contracts::endpoints::PortablePlan>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.to_owned(),
@@ -86,9 +87,8 @@ fn annotation_projection_target(
     focus_xyz: Option<[f32; 3]>,
     recipe: &TileDisplayRecipe,
     layers: &[MovieLayerState],
-) -> Result<api::RouteTarget<newvolim_api_contracts::endpoints::LegacyAnnotationsProjection>, String>
-{
-    api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsProjection>(
+) -> Result<api::RouteTarget<newvolim_api_contracts::endpoints::AnnotationsProjection>, String> {
+    api::route_target::<newvolim_api_contracts::endpoints::AnnotationsProjection>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.to_owned(),
@@ -1087,7 +1087,7 @@ impl Session {
                 presentation_revision,
             };
             let marker_target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyObjectsMarkers3d>(
+                api::route_target::<newvolim_api_contracts::endpoints::ObjectsMarkers3d>(
                     origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {
                         dataset: dataset.to_owned(),
@@ -2150,31 +2150,32 @@ impl Session {
         match mutation {
             SceneMutation::Channel(edit) => {
                 let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
+                    newvolim_api_contracts::endpoints::DisplayChannelEdit,
                 >(origin, &dataset_path, &empty)?;
                 post_route(&target, edit)
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Visibility { layer, visible } => {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayerVisibility,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerVisibility>(
+                        origin,
+                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                            dataset: dataset.to_owned(),
+                            layer: *layer,
+                        },
+                        &empty,
+                    )?;
                 put_route(&target, &LayerVisibility { visible: *visible })
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Add(request) | SceneMutation::AddCompanion { request, .. } => {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayerAdd,
-                >(origin, &dataset_path, &empty)?;
+                let target = api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerAdd>(
+                    origin,
+                    &dataset_path,
+                    &empty,
+                )?;
                 let mut layers = post_route(&target, request)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -2204,7 +2205,7 @@ impl Session {
                             state,
                         };
                         let target = api::route_target::<
-                            newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
+                            newvolim_api_contracts::endpoints::DisplayChannelEdit,
                         >(origin, &dataset_path, &empty)?;
                         layers = post_route(&target, &edit)
                             .await
@@ -2214,53 +2215,50 @@ impl Session {
                 Ok(layers)
             }
             SceneMutation::Remove { layer } => {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayerRemove,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerRemove>(
+                        origin,
+                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                            dataset: dataset.to_owned(),
+                            layer: *layer,
+                        },
+                        &empty,
+                    )?;
                 delete_route(&target)
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Order { layer, edit } => {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayerOrder,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerOrder>(
+                        origin,
+                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                            dataset: dataset.to_owned(),
+                            layer: *layer,
+                        },
+                        &empty,
+                    )?;
                 put_route(&target, edit)
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::Placement { layer, edit, .. } => {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayerPlacement,
-                >(
-                    origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: dataset.to_owned(),
-                        layer: *layer,
-                    },
-                    &empty,
-                )?;
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::DisplayLayerPlacement>(
+                        origin,
+                        &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                            dataset: dataset.to_owned(),
+                            layer: *layer,
+                        },
+                        &empty,
+                    )?;
                 put_route(&target, edit)
                     .await
                     .map_err(|error| error.to_string())
             }
             SceneMutation::CompleteState(request) => {
                 let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayersState,
+                    newvolim_api_contracts::endpoints::DisplayLayersState,
                 >(origin, &dataset_path, &empty)?;
                 put_route(&target, request)
                     .await

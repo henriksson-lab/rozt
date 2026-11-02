@@ -89,7 +89,10 @@ impl SessionPageCache {
         self.total_words += pages.iter().map(|page| page.words().len()).sum::<usize>();
         self.entries
             .push_back((key, plan.clone(), pages.to_vec(), lease));
-        while self.total_words > Self::BUDGET_WORDS && self.entries.len() > 1 {
+        // Packed pages have no presentation pins.  Keep the declared 256 MiB limit hard even
+        // when one camera working set is larger than the entire cache; its lease is then dropped
+        // with the self-evicted entry and the caller may still use its local page copy.
+        while self.total_words > Self::BUDGET_WORDS && !self.entries.is_empty() {
             let Some((oldest_key, _, oldest, _)) = self.entries.pop_front() else {
                 break;
             };

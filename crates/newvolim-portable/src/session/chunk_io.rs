@@ -1,15 +1,94 @@
-use super::{ChunkCache, MemoryBudget, SessionError};
+use super::{ChunkCache, LocalArrayFetcher, MemoryBudget, SessionError};
 use std::{
-    collections::HashMap,
-    path::Path,
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+
+const LOCAL_ARRAY_READER_CACHE_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct LocalArrayReaderCache {
+    entries: HashMap<String, Arc<newvolim_io::LocalArrayReader>>,
+    order: VecDeque<String>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct LocalArrayReaderPool(Arc<Mutex<LocalArrayReaderCache>>);
+
+impl LocalArrayReaderPool {
+    fn reader(
+        &self,
+        identity: &str,
+        root: &Path,
+        array_path: &str,
+    ) -> Result<Arc<newvolim_io::LocalArrayReader>, SessionError> {
+        if let Some(reader) = self
+            .0
+            .lock()
+            .map_err(|_| SessionError::LayerSource("array reader cache was poisoned".into()))?
+            .get(identity)
+        {
+            return Ok(reader);
+        }
+        let opened = Arc::new(
+            newvolim_io::LocalArrayReader::open(root, array_path)
+                .map_err(SessionError::LayerSource)?,
+        );
+        let mut readers = self
+            .0
+            .lock()
+            .map_err(|_| SessionError::LayerSource("array reader cache was poisoned".into()))?;
+        Ok(readers.insert(identity.to_owned(), opened))
+    }
+
+    pub(super) fn read_region(
+        &self,
+        identity: &str,
+        root: &Path,
+        array_path: &str,
+        start: &[u64],
+        shape: &[u64],
+    ) -> Result<Vec<u8>, String> {
+        self.reader(identity, root, array_path)
+            .map_err(|error| error.to_string())?
+            .read_region(start, shape)
+    }
+}
+
+impl LocalArrayReaderCache {
+    fn get(&mut self, identity: &str) -> Option<Arc<newvolim_io::LocalArrayReader>> {
+        let reader = self.entries.get(identity).cloned()?;
+        self.order.retain(|candidate| candidate != identity);
+        self.order.push_back(identity.to_owned());
+        Some(reader)
+    }
+
+    fn insert(
+        &mut self,
+        identity: String,
+        reader: Arc<newvolim_io::LocalArrayReader>,
+    ) -> Arc<newvolim_io::LocalArrayReader> {
+        if let Some(existing) = self.get(&identity) {
+            return existing;
+        }
+        self.entries.insert(identity.clone(), reader.clone());
+        self.order.push_back(identity);
+        while self.entries.len() > LOCAL_ARRAY_READER_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        reader
+    }
+}
 
 #[derive(Clone)]
 pub struct DatasetPixels {
     pub(super) cache: Arc<ChunkCache>,
     pub(super) budget: MemoryBudget,
-    pub(super) readers: Arc<Mutex<HashMap<String, Arc<newvolim_io::LocalArrayReader>>>>,
+    readers: LocalArrayReaderPool,
 }
 
 impl std::fmt::Debug for DatasetPixels {
@@ -23,17 +102,14 @@ impl std::fmt::Debug for DatasetPixels {
 
 impl Default for DatasetPixels {
     fn default() -> Self {
-        static SHARED: OnceLock<(
-            Arc<ChunkCache>,
-            MemoryBudget,
-            Arc<Mutex<HashMap<String, Arc<newvolim_io::LocalArrayReader>>>>,
-        )> = OnceLock::new();
+        static SHARED: OnceLock<(Arc<ChunkCache>, MemoryBudget, LocalArrayReaderPool)> =
+            OnceLock::new();
         let (cache, budget, readers) = SHARED.get_or_init(|| {
             let budget = MemoryBudget::new(8 * 1024 * 1024 * 1024);
             (
                 Arc::new(ChunkCache::new(budget.clone(), 512 * 1024 * 1024)),
                 budget,
-                Arc::new(Mutex::new(HashMap::new())),
+                LocalArrayReaderPool::default(),
             )
         });
         Self {
@@ -53,7 +129,7 @@ impl DatasetPixels {
                 cache_capacity_bytes.min(total_memory_bytes),
             )),
             budget,
-            readers: Arc::new(Mutex::new(HashMap::new())),
+            readers: LocalArrayReaderPool::default(),
         }
     }
 
@@ -69,32 +145,17 @@ impl DatasetPixels {
         self.budget.try_acquire_opportunistic(bytes)
     }
 
-    pub(super) fn local_reader(
+    pub(super) fn local_fetcher(
         &self,
         identity: &str,
         root: &Path,
         array_path: &str,
-    ) -> Result<Arc<newvolim_io::LocalArrayReader>, SessionError> {
-        if let Some(reader) = self
-            .readers
-            .lock()
-            .map_err(|_| SessionError::LayerSource("array reader cache was poisoned".into()))?
-            .get(identity)
-            .cloned()
-        {
-            return Ok(reader);
+    ) -> LocalArrayFetcher {
+        LocalArrayFetcher {
+            readers: self.readers.clone(),
+            identity: identity.to_owned(),
+            root: PathBuf::from(root),
+            array_path: array_path.to_owned(),
         }
-        let opened = Arc::new(
-            newvolim_io::LocalArrayReader::open(root, array_path)
-                .map_err(SessionError::LayerSource)?,
-        );
-        let mut readers = self
-            .readers
-            .lock()
-            .map_err(|_| SessionError::LayerSource("array reader cache was poisoned".into()))?;
-        Ok(readers
-            .entry(identity.to_owned())
-            .or_insert_with(|| opened.clone())
-            .clone())
     }
 }

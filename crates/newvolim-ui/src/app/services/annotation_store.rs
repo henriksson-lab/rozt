@@ -1,13 +1,53 @@
 //! Workspace-scoped annotation domain service.
 
 use crate::annotation_domain::{AnnotationCommand as RevisionCommand, AnnotationSnapshot};
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{AnnotationLayer, RoiTableSummary};
-use crate::app::{
-    annotation_editors, instance_annotations, Annotation, AnnotationTool, AnnotationViewStyle,
-    HashMap, ObjectType, Plane,
-};
+use crate::app::features::annotations::{editors as annotation_editors, instance_annotations};
 use crate::dataset_workspace::{DomainCommandIdentity, WorkspaceDomain};
+use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use newvolim_scene::qupath::{Annotation, ObjectType};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct AnnotationViewStyle {
+    pub(in crate::app) class: String,
+    pub(in crate::app) class_color: [u8; 3],
+    pub(in crate::app) object_type: ObjectType,
+    pub(in crate::app) stroke_width: Option<f64>,
+    pub(in crate::app) dense_region: bool,
+    pub(in crate::app) filter: Option<String>,
+    pub(in crate::app) world_radius: bool,
+    pub(in crate::app) radius: f64,
+    pub(in crate::app) class_radii: HashMap<String, f64>,
+    pub(in crate::app) filled: bool,
+    pub(in crate::app) color_by_class: bool,
+    pub(in crate::app) opacity: f64,
+    pub(in crate::app) point_size: f64,
+    pub(in crate::app) slab: f64,
+}
+
+impl Default for AnnotationViewStyle {
+    fn default() -> Self {
+        Self {
+            class: String::new(),
+            class_color: [51, 230, 255],
+            object_type: ObjectType::Annotation,
+            stroke_width: None,
+            dense_region: false,
+            filter: None,
+            world_radius: false,
+            radius: 20.0,
+            class_radii: HashMap::new(),
+            filled: false,
+            color_by_class: false,
+            opacity: 0.95,
+            point_size: 11.0,
+            slab: 8.0,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::app) enum AnnotationCommand {

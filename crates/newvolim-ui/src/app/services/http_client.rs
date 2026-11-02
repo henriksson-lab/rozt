@@ -5,9 +5,20 @@
 //! declaration.
 
 use crate::api::view_scope;
-use crate::app::{api, js_error};
+use crate::app::api;
 use leptos::prelude::window;
 use wasm_bindgen::JsCast;
+
+pub(in crate::app) fn js_error(error: wasm_bindgen::JsValue) -> String {
+    error
+        .as_string()
+        .or_else(|| {
+            js_sys::Reflect::get(&error, &wasm_bindgen::JsValue::from_str("message"))
+                .ok()
+                .and_then(|message| message.as_string())
+        })
+        .unwrap_or_else(|| format!("{error:?}"))
+}
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum RouteClientError<E> {
@@ -537,18 +548,17 @@ pub(in crate::app) async fn retire_source_stream(
     render_stream: newvolim_protocol::RenderStreamId,
     through_generation: Option<u64>,
 ) -> Result<(), String> {
-    let target =
-        api::route_target::<newvolim_api_contracts::endpoints::LegacyPortableSourceStreamRetire>(
-            origin,
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: dataset.into(),
-            },
-            &newvolim_protocol::RenderStreamRetireQuery {
-                render_client,
-                render_stream,
-                through_generation,
-            },
-        )?;
+    let target = api::route_target::<newvolim_api_contracts::endpoints::PortableSourceStreamRetire>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.into(),
+        },
+        &newvolim_protocol::RenderStreamRetireQuery {
+            render_client,
+            render_stream,
+            through_generation,
+        },
+    )?;
     let _: newvolim_protocol::NoParameters = delete_route(&target)
         .await
         .map_err(|error| error.to_string())?;

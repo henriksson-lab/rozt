@@ -1,4 +1,5 @@
 //! Background-job views.
+use crate::api;
 use crate::api::{
     job_artifact_url, BuildCollectionJobPayload, CellposeJobPayload,
     CollectionEmbeddingComputation, CollectionId, CollectionJobEmbedding, CollectionJobSource,
@@ -12,18 +13,100 @@ use crate::api::{
 use crate::app::core::job_support::{
     dataset_ids_from_inputs, format_job_timestamp, job_state_name,
 };
-use crate::app::http_client::{get_route, post_route, put_route_binary};
-use crate::app::{
-    api, capability, conversion_output_path, image_dataset_choices, job_kind_for_definition,
-    js_error, spawn_local, unique_conversion_output_paths, update_workspace_url,
-    valid_output_directory, ActiveLearningItem, CollectionSourceDraft, HashMap, Session,
-    UiCapability, UiCapabilityClass, ViewMode, WorkspacePage, WorkspaceRoute,
-};
+use crate::app::services::http_client::{get_route, js_error, post_route, put_route_binary};
+use crate::app::services::session::Session;
+use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
 use crate::ui_capabilities::JobFormCapability;
-use crate::ui_capabilities::{compiled_capabilities, job_form_available, job_form_for_key};
+use crate::ui_capabilities::{
+    capability, compiled_capabilities, job_form_available, job_form_for_key, UiCapability,
+    UiCapabilityClass,
+};
+use crate::workspace_presentation::ViewMode;
+use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use newvolim_protocol::UploadInputRef;
+use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
+
+#[derive(Clone)]
+struct ActiveLearningItem {
+    area_id: String,
+    area_name: String,
+    class_name: String,
+    priority: f64,
+    reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CollectionSourceDraft {
+    dataset: String,
+    table: String,
+    identity_domain: String,
+    radius_column: String,
+}
+
+fn conversion_dataset_name(source_name: &str) -> String {
+    let lower = source_name.to_ascii_lowercase();
+    let suffix = [
+        ".ome.tiff",
+        ".ome.tif",
+        ".tiff",
+        ".tif",
+        ".nd2",
+        ".czi",
+        ".lif",
+        ".ims",
+        ".lsm",
+    ]
+    .into_iter()
+    .find(|suffix| lower.ends_with(suffix));
+    let stem = suffix
+        .map(|suffix| &source_name[..source_name.len() - suffix.len()])
+        .unwrap_or_else(|| {
+            source_name
+                .rsplit_once('.')
+                .map_or(source_name, |(stem, _)| stem)
+        });
+    let safe = stem
+        .trim()
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect::<String>();
+    format!("{}.ome.zarr", if safe.is_empty() { "image" } else { &safe })
+}
+
+fn conversion_output_path(directory: &str, source_name: &str) -> String {
+    let directory = directory.trim().trim_end_matches('/');
+    let name = conversion_dataset_name(source_name);
+    if directory.is_empty() {
+        name
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+fn valid_output_directory(directory: &str) -> bool {
+    let directory = directory.trim();
+    let normalized = directory.trim_end_matches('/');
+    directory.is_empty()
+        || (!directory.starts_with('/')
+            && !directory.contains('\\')
+            && normalized
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != ".."))
+}
+
+fn unique_conversion_output_paths(names: &[String], directory: &str) -> bool {
+    let mut paths = std::collections::HashSet::new();
+    names
+        .iter()
+        .all(|name| paths.insert(conversion_output_path(directory, name)))
+}
 
 fn selected_job_output(
     root: RwSignal<String>,
@@ -62,7 +145,7 @@ async fn upload_and_submit_conversion_v2(
             size: file.size() as u64,
         }],
     };
-    let create = api::route_target::<newvolim_api_contracts::endpoints::LegacyUploadsCreate>(
+    let create = api::route_target::<newvolim_api_contracts::endpoints::UploadsCreate>(
         &origin, &empty, &empty,
     )?;
     let upload: UploadSessionSummary = post_route(&create, &request)
@@ -78,7 +161,7 @@ async fn upload_and_submit_conversion_v2(
         let buffer = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
             .await
             .map_err(js_error)?;
-        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyUploadsAppend>(
+        let target = api::route_target::<newvolim_api_contracts::endpoints::UploadsAppend>(
             &origin,
             &newvolim_api_contracts::endpoints::UploadChunkPath {
                 id: upload.id.clone(),
@@ -97,7 +180,7 @@ async fn upload_and_submit_conversion_v2(
             100.0 * offset as f64 / total_bytes as f64
         ));
     }
-    let complete = api::route_target::<newvolim_api_contracts::endpoints::LegacyUploadsComplete>(
+    let complete = api::route_target::<newvolim_api_contracts::endpoints::UploadsComplete>(
         &origin,
         &newvolim_api_contracts::endpoints::UploadPath {
             id: upload.id.clone(),
@@ -292,18 +375,19 @@ fn refresh_registration_channels(
     spawn_local(async move {
         let mut common: Option<Vec<String>> = None;
         for dataset in datasets {
-            let result = async {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::LegacyDisplayChannels>(
-                        &origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: dataset.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    )?;
-                get_route(&target).await
-            }
-            .await;
+            let result =
+                async {
+                    let target =
+                        api::route_target::<newvolim_api_contracts::endpoints::DisplayChannels>(
+                            &origin,
+                            &newvolim_api_contracts::endpoints::DatasetPath {
+                                dataset: dataset.clone(),
+                            },
+                            &newvolim_protocol::NoParameters {},
+                        )?;
+                    get_route(&target).await
+                }
+                .await;
             let Ok(layers) = result else {
                 return;
             };
@@ -435,14 +519,13 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
         let origin = session.origin.get_untracked();
         spawn_local(async move {
             let result = async {
-                let target =
-                    api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsDraftsGet>(
-                        &origin,
-                        &newvolim_api_contracts::endpoints::JobPath {
-                            id: launch_id.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    )?;
+                let target = api::route_target::<newvolim_api_contracts::endpoints::JobsDraftsGet>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::JobPath {
+                        id: launch_id.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
                 get_route(&target).await
             }
             .await;

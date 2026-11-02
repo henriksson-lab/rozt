@@ -1,9 +1,75 @@
+#[derive(Clone, Debug)]
+pub(super) struct PalaceNativeConfig {
+    pub(super) cpu_cache_bytes: usize,
+    pub(super) gpu_cache_bytes: u64,
+    pub(super) cached_datasets: usize,
+    pub(super) devices: Vec<usize>,
+}
+
+impl Default for PalaceNativeConfig {
+    fn default() -> Self {
+        Self {
+            cpu_cache_bytes: 512 * 1024 * 1024,
+            gpu_cache_bytes: 512 * 1024 * 1024,
+            cached_datasets: 32,
+            devices: vec![0],
+        }
+    }
+}
+
+#[cfg(feature = "renderer-native")]
 use super::{
-    Arc, CameraControls, Duration, FrameSize, NativeMaskVolume, NativeProjectedMarker,
-    PalaceNativeConfig, PalaceNativeRequest, PalaceNativeWorker, Path, PersistentFrameRenderer,
-    PersistentRefineResult, PersistentRenderResult, ProgressiveFramePolicy, ScalarTransfer,
-    ScalarVolumeSource,
+    Arc, CameraControls, Duration, FrameSize, NativeMaskVolume, NativeProjectedMarker, Path,
+    PathBuf, PersistentFrameRenderer, PersistentRefineResult, PersistentRenderResult,
+    ProgressiveFramePolicy, ScalarTransfer, ScalarVolumeSource,
 };
+
+#[cfg(feature = "renderer-native")]
+enum PalaceNativeRequest {
+    Render {
+        root: PathBuf,
+        size: FrameSize,
+        controls: CameraControls,
+        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
+        annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
+        world_annotations: Option<palace_frame::NativeWorldAnnotationPacket>,
+        masks: Vec<NativeMaskVolume>,
+        markers: Vec<NativeProjectedMarker>,
+        mask_camera: Option<palace_frame::CameraRayBasis>,
+        policy: ProgressiveFramePolicy,
+        response: std::sync::mpsc::SyncSender<Result<PersistentRenderResult, String>>,
+    },
+    Refine {
+        size: FrameSize,
+        controls: CameraControls,
+        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
+        frame_duration: Duration,
+        response: std::sync::mpsc::SyncSender<Result<PersistentRefineResult, String>>,
+    },
+    Shutdown,
+}
+
+#[cfg(feature = "renderer-native")]
+struct PalaceNativeWorker {
+    requests: std::sync::mpsc::Sender<PalaceNativeRequest>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "renderer-native")]
+impl Drop for PalaceNativeWorker {
+    fn drop(&mut self) {
+        let _ = self.requests.send(PalaceNativeRequest::Shutdown);
+        if let Ok(thread) = self.thread.get_mut() {
+            if let Some(thread) = thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "renderer-native"))]
+#[derive(Clone)]
+pub(super) struct PalaceNativeService;
 
 /// Sendable handle for a Palace renderer which remains on one dedicated OS thread.
 ///
@@ -12,10 +78,12 @@ use super::{
 /// task, lets Palace retain Vulkan pipelines, feedback state, and CPU/GPU allocations across all
 /// server frames.
 #[derive(Clone)]
+#[cfg(feature = "renderer-native")]
 pub(super) struct PalaceNativeService {
-    pub(super) worker: Arc<PalaceNativeWorker>,
+    worker: Arc<PalaceNativeWorker>,
 }
 
+#[cfg(feature = "renderer-native")]
 impl PalaceNativeService {
     pub(super) fn start(config: PalaceNativeConfig) -> Result<Self, String> {
         let (requests, receiver) = std::sync::mpsc::channel::<PalaceNativeRequest>();

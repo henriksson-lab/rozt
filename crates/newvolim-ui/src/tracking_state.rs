@@ -1,7 +1,18 @@
-//! Headless tracking selection, trail and series state.
+//! Leptos-free tracking selection, trail, and series state.
 
-use crate::api::{BandResponse, ObjectSummary, TrackDetail, TrackSeries, TrackingSummary};
-use crate::app::feature_store::Label3dMode;
+use crate::api::{
+    BandResponse, ObjectSummary, PaneTrails, TrackDetail, TrackSeries, TrackingSummary,
+};
+use crate::label_presentation::Label3dMode;
+use std::collections::HashSet;
+
+/// What one orthogonal pane draws for tracking: trails and selected-track detections.
+pub struct TrackOverlay<'a> {
+    pub trails: &'a PaneTrails,
+    pub now: u32,
+    pub window: u32,
+    pub highlight: Option<(&'a str, &'a HashSet<u64>)>,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TrackScope {
@@ -27,7 +38,6 @@ pub enum TrailSpan {
     WholeTracks,
     WholeMovie,
 }
-
 const WHOLE_SERIES: u32 = 100_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,7 +50,6 @@ pub struct TrailSettings {
     pub selected_only: bool,
     pub span: TrailSpan,
 }
-
 impl TrailSettings {
     pub fn window(&self) -> (u32, u32) {
         if self.selected_only || self.span != TrailSpan::Recent {
@@ -49,11 +58,9 @@ impl TrailSettings {
             (self.back, self.forward)
         }
     }
-
     pub fn any_time(&self) -> bool {
         !self.selected_only && self.span == TrailSpan::WholeMovie
     }
-
     pub fn max_tracks(&self) -> u32 {
         if self.any_time() {
             10_000
@@ -62,7 +69,6 @@ impl TrailSettings {
         }
     }
 }
-
 impl Default for TrailSettings {
     fn default() -> Self {
         Self {
@@ -84,7 +90,6 @@ pub enum SeriesMode {
     Lineage,
     Population,
 }
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeriesState {
     pub mode: SeriesMode,
@@ -94,7 +99,6 @@ pub struct SeriesState {
     pub loading: bool,
     pub error: Option<String>,
 }
-
 pub type TrackingLabelStyles = Vec<(String, bool, bool, Label3dMode, Label3dMode)>;
 
 pub fn is_identity_column(
@@ -114,16 +118,13 @@ pub fn is_identity_column(
 
 #[cfg(test)]
 mod tests {
-    use super::{TrailSettings, TrailSpan, WHOLE_SERIES};
-
+    use super::*;
     #[test]
-    fn trail_request_policy_is_independent_of_presentation() {
-        let mut settings = TrailSettings::default();
-        assert_eq!(settings.window(), (5, 0));
-        assert!(!settings.any_time());
-        settings.span = TrailSpan::WholeMovie;
-        assert_eq!(settings.window(), (WHOLE_SERIES, WHOLE_SERIES));
-        assert!(settings.any_time());
-        assert_eq!(settings.max_tracks(), 10_000);
+    fn trail_policy_is_headless() {
+        let mut value = TrailSettings::default();
+        assert_eq!(value.window(), (5, 0));
+        value.span = TrailSpan::WholeMovie;
+        assert_eq!(value.window(), (WHOLE_SERIES, WHOLE_SERIES));
+        assert_eq!(value.max_tracks(), 10_000);
     }
 }

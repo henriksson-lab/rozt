@@ -16,3 +16,20 @@ impl Default for Camera {
         }
     }
 }
+
+pub(in crate::app) fn quaternion_product(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
+    let [lx, ly, lz, lw] = left;
+    let [rx, ry, rz, rw] = right;
+    let value = [
+        lw * rx + lx * rw + ly * rz - lz * ry,
+        lw * ry - lx * rz + ly * rw + lz * rx,
+        lw * rz + lx * ry - ly * rx + lz * rw,
+        lw * rw - lx * rx - ly * ry - lz * rz,
+    ];
+    let norm = value.iter().map(|part| part * part).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        value.map(|part| part / norm)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}

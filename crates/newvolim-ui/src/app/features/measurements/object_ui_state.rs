@@ -1,11 +1,41 @@
 //! Measured-object view state.
-use crate::api::{ObjectPoint, ObjectSummary, PerPlane, ReviewSummary};
-use crate::app::{feature_store::LayerId, ObjectDisplayMode};
+use crate::api::{Axis3, ObjectPoint, ObjectSummary, OrthogonalPlane, PerPlane, ReviewSummary};
+use crate::app::features::labels::proofread::ProofContext;
+use crate::app::services::feature_store::LayerId;
+use crate::measurement_gate::ObjectDisplayMode;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct SelectedObjectRecord {
     pub id: u64,
     pub values: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct ObjectContextMenu {
+    pub(in crate::app) client: [i32; 2],
+    pub(in crate::app) object_name: String,
+    pub(in crate::app) id: u64,
+    pub(in crate::app) toggled: bool,
+    pub(in crate::app) centroid: [f64; 3],
+    pub(in crate::app) label_only: bool,
+    pub(in crate::app) proof: Option<ProofContext>,
+}
+
+pub(in crate::app) fn typed_object_record(
+    summary: &ObjectSummary,
+    values: serde_json::Value,
+) -> Option<SelectedObjectRecord> {
+    let value = summary
+        .identity_column
+        .as_deref()
+        .and_then(|column| values.get(column))
+        .or_else(|| values.get("id"))
+        .or_else(|| values.get("label_id"))?;
+    let id = value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|value| u64::try_from(value).ok()))
+        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))?;
+    Some(SelectedObjectRecord { id, values })
 }
 
 /// Explicit join of the independently-owned manifest, runtime and presentation records.
@@ -31,6 +61,14 @@ pub(in crate::app) struct ObjectUiState {
     pub categorical: bool,
     pub isolate_selected_3d: bool,
     pub display_mode: ObjectDisplayMode,
+}
+
+pub(in crate::app) fn selected_object_id(layer: &ObjectUiState) -> Option<u64> {
+    layer.selected.as_ref().map(|selected| selected.id)
+}
+
+pub(in crate::app) fn object_supports_cut(has_z: bool, plane: OrthogonalPlane) -> bool {
+    has_z || plane.axes().2 != Axis3::Z.index()
 }
 
 #[derive(Clone, Debug, PartialEq)]

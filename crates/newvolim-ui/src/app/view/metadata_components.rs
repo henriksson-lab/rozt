@@ -1,12 +1,25 @@
 //! Metadata editor views.
+use crate::api;
 use crate::api::{
     BulkImageMetadataPatchRequest, DatasetImageMetadata, ImageMetadataDocument,
     ImageMetadataPatchOperation, ImageMetadataPatchStatus, ImageMetadataProperty,
     ReplaceImageMetadataRequest,
 };
 use crate::app::http_client::{get_route, patch_route, put_route};
-use crate::app::{api, spawn_local, HashSet, MetadataDraftRow, Session};
+use crate::app::services::session::Session;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::HashSet;
+
+#[derive(Clone)]
+struct MetadataDraftRow {
+    key: String,
+    kind: String,
+    value: String,
+    display_name: String,
+    unit: String,
+    description: String,
+}
 
 fn metadata_draft(key: String, property: ImageMetadataProperty) -> MetadataDraftRow {
     let (kind, value, display_name, unit, description) = match property {
@@ -157,7 +170,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
         request_generation.set_value(generation);
         let origin = session.origin.get_untracked();
         let connection = session.connection_generation.get_value();
-        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetMetadataGet>(
+        let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetMetadataGet>(
             &origin,
             &newvolim_api_contracts::endpoints::DatasetPath {
                 dataset: dataset.get_value(),
@@ -235,7 +248,7 @@ pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>)
                                     let connection = session.connection_generation.get_value();
                                     let generation = request_generation.get_value().wrapping_add(1).max(1);
                                     request_generation.set_value(generation);
-                                    let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetMetadataReplace>(
+                                    let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetMetadataReplace>(
                                         &origin,
                                         &newvolim_api_contracts::endpoints::DatasetPath { dataset: dataset.get_value() },
                                         &newvolim_protocol::NoParameters {},
@@ -336,7 +349,7 @@ pub(in crate::app) fn BulkMetadataEditor(
                             let connection = session.connection_generation.get_value();
                             let generation = request_generation.get_value().wrapping_add(1).max(1);
                             request_generation.set_value(generation);
-                            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetsMetadataPatch>(
+                            let target = api::route_target::<newvolim_api_contracts::endpoints::DatasetsMetadataPatch>(
                                 &origin,
                                 &newvolim_protocol::NoParameters {},
                                 &newvolim_protocol::NoParameters {},

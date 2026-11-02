@@ -12,8 +12,17 @@ use newvolim_protocol::{
     JobProjectionEvent, JobSummary,
 };
 
-use crate::app::{PyramidJobView, Socket};
+use crate::app::services::socket::Socket;
 use crate::ui_capabilities::JobFormCapability;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct PyramidJobView {
+    pub(in crate::app) id: String,
+    pub(in crate::app) dataset: String,
+    pub(in crate::app) state: crate::api::JobLifecycleState,
+    pub(in crate::app) percent: Option<f64>,
+    pub(in crate::app) message: String,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct PendingJobSubmission {

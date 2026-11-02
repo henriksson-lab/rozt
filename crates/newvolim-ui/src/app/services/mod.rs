@@ -11,7 +11,9 @@ pub(in crate::app) mod dataset_tab_session;
 pub(in crate::app) mod dataset_workspace;
 pub(in crate::app) mod feature_store;
 pub(in crate::app) mod http_client;
+pub(in crate::app) mod image_view;
 pub(in crate::app) mod job_store;
+pub(in crate::app) mod layer_loader;
 pub(in crate::app) mod measurement_store;
 pub(in crate::app) mod placement_store;
 pub(in crate::app) mod plane_cache;
@@ -25,5 +27,6 @@ pub(in crate::app) mod session;
 pub(in crate::app) mod session_lifecycle;
 pub(in crate::app) mod session_render;
 pub(in crate::app) mod session_scene;
+pub(in crate::app) mod socket;
 
 pub(in crate::app) use job_store::{JobStore, PendingJobSubmission};

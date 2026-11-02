@@ -789,8 +789,7 @@ use newvolim_portable::{
         execute_portable_render_plan, palace_annotation_primitives, planned_scene_route_frame,
         portable_plane_crop_rgba, portable_plane_line_profile, portable_pyramid_shapes_xyz,
         portable_xy_crop_rgba, rgba_over_black_rgb, scene_render_plan, source_chunk_plan_only,
-        ChannelStateInput,
-        ChannelStateInputExt, NativePortableDrawRequest, RouteRenderer,
+        ChannelStateInput, ChannelStateInputExt, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
 };
@@ -833,9 +832,12 @@ use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
 #[cfg(test)]
 use palace_frame::render_local_zarr_orthogonal_at_png;
+#[cfg(feature = "renderer-native")]
+use palace_frame::render_local_zarr_with_camera_attachments;
+use palace_frame::{CameraControls, FrameSize, PersistentRefineResult};
+#[cfg(feature = "renderer-native")]
 use palace_frame::{
-    render_local_zarr_with_camera_attachments, CameraControls, FrameSize, NativeMaskVolume,
-    NativeProjectedMarker, PersistentFrameRenderer, PersistentRefineResult, PersistentRenderResult,
+    NativeMaskVolume, NativeProjectedMarker, PersistentFrameRenderer, PersistentRenderResult,
     ProgressiveFramePolicy, ScalarPlacement, ScalarRenderMode, ScalarTransfer,
     ScalarVolumeSelection, ScalarVolumeSource,
 };
@@ -1370,23 +1372,30 @@ struct VolumeRenderFrame {
 // smooth, but input arriving every animation frame crossed the service-rate boundary and made
 // the newest-only queue skip sharply. The settled request restores full convergence immediately
 // after input stops, so spending fewer samples on a transient frame is the correct trade-off.
+#[cfg(feature = "renderer-native")]
 const PALACE_INTERACTIVE_BUDGET: Duration = Duration::from_millis(5);
 // Settled work begins only after the camera debounce. A full convergence-sized slice avoids
 // repeatedly rebuilding and submitting the same persistent Palace frame across refinements.
+#[cfg(feature = "renderer-native")]
 const PALACE_SETTLED_BUDGET: Duration = Duration::from_millis(50);
 /// Palace's deadline bounds a convergence slice, not an individual Vulkan dispatch. Very short
 /// slices repeat setup and can turn a two-pass refinement into many long, non-preemptible passes.
 /// Responsiveness instead comes from the idle delay, low-priority admission, and latest-only
 /// pending camera state; once refinement is admitted, give it enough time to converge efficiently.
+#[cfg(feature = "renderer-native")]
 const PALACE_REFINEMENT_BUDGET: Duration = Duration::from_millis(50);
 /// Do not start background convergence immediately after the useful settled preview. This timer
 /// is owned by the socket request and is aborted when a newer camera arrives.
 const PALACE_REFINEMENT_IDLE: Duration = Duration::from_millis(120);
 mod frame_encoding;
+#[cfg(feature = "renderer-native")]
 use frame_encoding::encode_palace_volume_transport;
 use frame_encoding::encode_portable_volume_transport;
+#[cfg(feature = "renderer-native")]
 use frame_encoding::palace_native_markers;
+#[cfg(feature = "renderer-native")]
 use frame_encoding::palace_native_masks;
+#[cfg(feature = "renderer-native")]
 use frame_encoding::palace_native_scalar_request;
 
 /// The volume frame for one request. With the dataset's portable session available this is
@@ -1408,14 +1417,13 @@ fn render_volume_frame(
     stage: &mut RenderStageRelease,
 ) -> Result<VolumeRenderFrame, String> {
     if let Some(session) = session {
+        #[cfg(feature = "renderer-native")]
         let native_request = palace_native_scalar_request(session);
-        let render_plan = scene_render_plan(
-            session,
-            markers,
-            wants_depth,
-            true,
-            palace_native.is_some() && native_request.is_some(),
-        );
+        #[cfg(feature = "renderer-native")]
+        let native_available = palace_native.is_some() && native_request.is_some();
+        #[cfg(not(feature = "renderer-native"))]
+        let native_available = false;
+        let render_plan = scene_render_plan(session, markers, wants_depth, true, native_available);
         let semantics = render_plan.intent;
         #[cfg(not(feature = "overlay-scientific"))]
         if semantics.projected_annotations
@@ -1484,8 +1492,7 @@ fn render_volume_frame(
         // multi-second CPU preparation path even when the graph was modest.
         #[cfg(feature = "renderer-native")]
         let native_admitted = render_plan.attempt(RenderBackend::PalaceNativeScene);
-        #[cfg(not(feature = "renderer-native"))]
-        let native_admitted: Option<&newvolim_render::planner::PlannedRender> = None;
+        #[cfg(feature = "renderer-native")]
         if let (Some(service), Some((native_root, transfers)), Some(plan)) =
             (palace_native, native_request, native_admitted)
         {
@@ -1795,26 +1802,43 @@ fn render_volume_frame(
             }
         }
     }
-    let attachments = render_palace_native(palace_native, root, size, controls)?;
-    stage.release();
-    let (png, pfm) = encode_palace_volume_transport(&attachments, wants_depth, image_codec)?;
-    Ok(VolumeRenderFrame {
-        png,
-        mime_type: image_codec.mime_type(),
-        codec: image_codec,
-        ray_distance_pfm: pfm,
-        renderer: "vulkan",
-        native_timings: None,
-        portable_gpu_ms: 0.0,
-        attachment_ms: 0.0,
-        overlay_ms: 0.0,
-        encode_ms: 0.0,
-        annotation_projection_ms: 0.0,
-        cache: Default::default(),
-        portable_phases: Default::default(),
-    })
+    #[cfg(not(feature = "renderer-native"))]
+    {
+        let _ = (
+            palace_native,
+            root,
+            size,
+            controls,
+            wants_depth,
+            image_codec,
+            stage,
+        );
+        Err("native Palace renderer is not installed in this server build".into())
+    }
+    #[cfg(feature = "renderer-native")]
+    {
+        let attachments = render_palace_native(palace_native, root, size, controls)?;
+        stage.release();
+        let (png, pfm) = encode_palace_volume_transport(&attachments, wants_depth, image_codec)?;
+        Ok(VolumeRenderFrame {
+            png,
+            mime_type: image_codec.mime_type(),
+            codec: image_codec,
+            ray_distance_pfm: pfm,
+            renderer: "vulkan",
+            native_timings: None,
+            portable_gpu_ms: 0.0,
+            attachment_ms: 0.0,
+            overlay_ms: 0.0,
+            encode_ms: 0.0,
+            annotation_projection_ms: 0.0,
+            cache: Default::default(),
+            portable_phases: Default::default(),
+        })
+    }
 }
 
+#[cfg(feature = "renderer-native")]
 fn render_palace_native(
     service: Option<&PalaceNativeService>,
     root: &Path,
@@ -2127,6 +2151,7 @@ use catalog_routes::catalog_directories;
 #[cfg(test)]
 use catalog_routes::catalog_directory;
 use catalog_routes::catalog_scan_status;
+use catalog_routes::catalog_service;
 use catalog_routes::create_catalog_directory;
 #[cfg(test)]
 use catalog_routes::dataset_publication_changed;
@@ -2146,7 +2171,6 @@ use catalog_routes::rescan_datasets;
 use catalog_routes::restore_persisted_catalog;
 #[cfg(test)]
 use catalog_routes::validate_catalog_components;
-use catalog_routes::CatalogService;
 
 mod sam_routes;
 use sam_routes::apply_sam_image_recipe;
@@ -2419,67 +2443,8 @@ struct RefinementTelemetry {
     since_present_ms: f64,
 }
 
-#[derive(Clone, Debug)]
-struct PalaceNativeConfig {
-    cpu_cache_bytes: usize,
-    gpu_cache_bytes: u64,
-    cached_datasets: usize,
-    devices: Vec<usize>,
-}
-
-impl Default for PalaceNativeConfig {
-    fn default() -> Self {
-        Self {
-            cpu_cache_bytes: 512 * 1024 * 1024,
-            gpu_cache_bytes: 512 * 1024 * 1024,
-            cached_datasets: 32,
-            devices: vec![0],
-        }
-    }
-}
-
-enum PalaceNativeRequest {
-    Render {
-        root: PathBuf,
-        size: FrameSize,
-        controls: CameraControls,
-        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
-        annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
-        world_annotations: Option<palace_frame::NativeWorldAnnotationPacket>,
-        masks: Vec<NativeMaskVolume>,
-        markers: Vec<NativeProjectedMarker>,
-        mask_camera: Option<palace_frame::CameraRayBasis>,
-        policy: ProgressiveFramePolicy,
-        response: std::sync::mpsc::SyncSender<Result<PersistentRenderResult, String>>,
-    },
-    Refine {
-        size: FrameSize,
-        controls: CameraControls,
-        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
-        frame_duration: Duration,
-        response: std::sync::mpsc::SyncSender<Result<PersistentRefineResult, String>>,
-    },
-    Shutdown,
-}
-
 mod palace_native_service;
-use palace_native_service::PalaceNativeService;
-
-struct PalaceNativeWorker {
-    requests: std::sync::mpsc::Sender<PalaceNativeRequest>,
-    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl Drop for PalaceNativeWorker {
-    fn drop(&mut self) {
-        let _ = self.requests.send(PalaceNativeRequest::Shutdown);
-        if let Ok(thread) = self.thread.get_mut() {
-            if let Some(thread) = thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-}
+use palace_native_service::{PalaceNativeConfig, PalaceNativeService};
 
 mod prepared_scene_builder;
 use prepared_scene_builder::PreparedSceneBuilder;

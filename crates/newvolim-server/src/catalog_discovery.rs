@@ -8,6 +8,12 @@ use super::{
 use sha2::Digest;
 use std::io::BufReader;
 
+pub(super) fn overlay_authorization_failure_is_partial(
+    error: &newvolim_io::SourcePolicyError,
+) -> bool {
+    matches!(error, newvolim_io::SourcePolicyError::Io(_))
+}
+
 /// Reversible, byte-stable identity text for filesystem names.  Display strings may be lossy,
 /// but catalog keys must never alias two distinct non-UTF8 paths or silently omit one.
 pub(super) fn os_catalog_identity(value: &std::ffi::OsStr) -> String {
@@ -213,6 +219,17 @@ pub(super) fn build_incremental_registry(
         for overlay in discovered.overlays {
             let image = match config.policy.authorize(&overlay.source) {
                 Ok(image) => image,
+                Err(error) if overlay_authorization_failure_is_partial(&error) => {
+                    // This is an availability observation, not evidence that the overlay was
+                    // deleted. Installing the candidate would turn a transient mount failure into
+                    // durable catalog removal, so make the entire generation non-authoritative.
+                    partial_errors.push(format!(
+                        "overlay {} source {}: {error}",
+                        overlay.root.display(),
+                        overlay.source.display()
+                    ));
+                    continue;
+                }
                 Err(error) => {
                     eprintln!(
                         "overlay {} refused: source {} is not authorized: {error}",

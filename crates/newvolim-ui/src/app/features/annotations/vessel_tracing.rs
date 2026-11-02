@@ -1,25 +1,16 @@
 //! Source-space tracing annotation workspace; previews never enter annotation layers.
+use super::instance_annotations;
 use crate::api::AnnotationLayerKind;
+use crate::api::OrthogonalPlane as Plane;
 use crate::app::feature_store::FeatureDomainCommand;
 use crate::app::http_client::post_route;
-use crate::app::{
-    annotation_svg_path, instance_annotations, spawn_local, Annotation, Plane, Session,
-};
+use crate::app::services::session::Session;
+use crate::app::view::raw_plane_components::annotation_svg_path;
+use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
-#[derive(Clone, Default)]
-pub(in crate::app) struct TraceWorkspace {
-    pub dataset: String,
-    pub revision: String,
-    pub instance: String,
-    pub sources: Vec<[f64; 3]>,
-    pub targets: Vec<Vec<[f64; 3]>>,
-    pub required: Vec<[f64; 3]>,
-    pub preview: Option<TraceGraphData>,
-    pub busy: bool,
-    pub generation: u64,
-    pub edit: Option<(u64, u64, String, TraceGraphData)>,
-}
+use newvolim_scene::qupath::Annotation;
 impl Session {
     fn trace_invalidate(self) {
         self.feature_store()
@@ -79,15 +70,14 @@ impl Session {
         let generation = state.generation + 1;
         self.feature_store()
             .dispatch_domain(FeatureDomainCommand::BeginVesselPreview(generation));
-        let target = crate::api::route_target::<
-            newvolim_api_contracts::endpoints::LegacyVesselTracingPreview,
-        >(
-            &self.origin.get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: state.dataset.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
+        let target =
+            crate::api::route_target::<newvolim_api_contracts::endpoints::VesselTracingPreview>(
+                &self.origin.get_untracked(),
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: state.dataset.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         let existing = state
             .edit
             .as_ref()
@@ -131,8 +121,8 @@ impl Session {
                             preview: Some(graph),
                         },
                     );
-                    self.status.set(
-                        "Trace preview ready. Inspect all planes, then explicitly Apply.".into(),
+                    self.set_ui_status(
+                        "Trace preview ready. Inspect all planes, then explicitly Apply.",
                     );
                 }
                 Err(e) => {

@@ -7,11 +7,12 @@ use crate::api::{
 };
 use crate::app::tracking_state::{self, SeriesMode, TrackScope};
 use crate::app::{
-    tracking_view, vessel_tracing, Arc, FeatureManifestSnapshot, LabelUiState, LayerPresentation,
-    LayerRuntime, MergePick, ObjectDisplayMode, ObjectPresentation, Plane, SeriesState,
-    TrackSelection, TrailSettings,
+    Arc, FeatureManifestSnapshot, LabelUiState, LayerPresentation, LayerRuntime, ObjectDisplayMode,
+    ObjectPresentation, Plane, SeriesState, TrackSelection, TrailSettings,
 };
 use crate::label_identity::transition_payload;
+pub(in crate::app) use crate::label_presentation::Label3dMode;
+use crate::label_presentation::MergePick;
 use leptos::prelude::*;
 use newvolim_protocol::TraceGraphData;
 use std::collections::HashMap;
@@ -170,68 +171,6 @@ pub(in crate::app) struct FeatureEffects {
     pub lineage_series_reload: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::app) enum Label3dMode {
-    Hidden,
-    Filled {
-        shaded: bool,
-    },
-    Surface {
-        exclude_volume_boundary: bool,
-        shaded: bool,
-    },
-}
-
-impl Label3dMode {
-    pub fn visible(self) -> bool {
-        self != Self::Hidden
-    }
-    pub fn surface_only(self) -> bool {
-        matches!(self, Self::Surface { .. })
-    }
-    pub fn excludes_boundary(self) -> bool {
-        matches!(
-            self,
-            Self::Surface {
-                exclude_volume_boundary: true,
-                ..
-            }
-        )
-    }
-    pub fn shaded(self) -> bool {
-        match self {
-            Self::Hidden => false,
-            Self::Filled { shaded } | Self::Surface { shaded, .. } => shaded,
-        }
-    }
-    pub fn with_shading(self, shaded: bool) -> Self {
-        match self {
-            Self::Hidden => Self::Hidden,
-            Self::Filled { .. } => Self::Filled { shaded },
-            Self::Surface {
-                exclude_volume_boundary,
-                ..
-            } => Self::Surface {
-                exclude_volume_boundary,
-                shaded,
-            },
-        }
-    }
-    pub fn from_control(value: &str) -> Self {
-        match value {
-            "filled" => Self::Filled { shaded: true },
-            "surface-edge" => Self::Surface {
-                exclude_volume_boundary: false,
-                shaded: true,
-            },
-            "surface-inner" => Self::Surface {
-                exclude_volume_boundary: true,
-                shaded: true,
-            },
-            _ => Self::Hidden,
-        }
-    }
-}
 pub(in crate::app) fn label3d_mode_control(value: Label3dMode) -> &'static str {
     match value {
         Label3dMode::Hidden => "none",
@@ -527,7 +466,7 @@ pub(in crate::app) struct FeatureDomainStore {
     /// invalidate immutable raw label tiles.
     label_content_revision: RwSignal<LabelContentRevision>,
     label_presentation_revision: RwSignal<LabelPresentationRevision>,
-    vessel_trace: RwSignal<vessel_tracing::TraceWorkspace>,
+    vessel_trace: RwSignal<crate::vessel_workspace::TraceWorkspace>,
     label_layers: LabelLayerStore,
     hovered_labels: RwSignal<Vec<(String, LabelInspection)>>,
     hovered_label_position: RwSignal<Option<(Plane, [u32; 3])>>,
@@ -546,11 +485,8 @@ pub(in crate::app) struct FeatureDomainStore {
     trail_generation: StoredValue<PerPlane<u64>>,
 }
 
-fn invalidate_vessel_edit(workspace: &mut vessel_tracing::TraceWorkspace) {
-    workspace.preview = None;
-    workspace.busy = false;
-    workspace.edit = None;
-    workspace.generation = workspace.generation.wrapping_add(1);
+fn invalidate_vessel_edit(workspace: &mut crate::vessel_workspace::TraceWorkspace) {
+    workspace.invalidate_edit();
 }
 
 /// Every non-presentation mutation of dataset feature state.  Keeping these transitions as data
@@ -600,7 +536,7 @@ pub(in crate::app) enum FeatureDomainCommand {
         result: Result<(Vec<TrackSeries>, Option<BandResponse>), String>,
     },
     TrackingLabelStylesChanged(Option<tracking_state::TrackingLabelStyles>),
-    BindVesselWorkspace(vessel_tracing::TraceWorkspace),
+    BindVesselWorkspace(crate::vessel_workspace::TraceWorkspace),
     InvalidateVessel,
     BeginVesselPreview(u64),
     CompleteVesselPreview {
@@ -749,7 +685,11 @@ impl FeatureDomainStore {
             label_presentation_revision,
             LabelPresentationRevision
         ),
-        (vessel_trace, vessel_trace, vessel_tracing::TraceWorkspace),
+        (
+            vessel_trace,
+            vessel_trace,
+            crate::vessel_workspace::TraceWorkspace
+        ),
         (
             hovered_labels,
             hovered_labels,
@@ -960,7 +900,7 @@ impl FeatureDomainStore {
             }),
             FeatureDomainCommand::ClearVessel => self.vessel_trace.update(|v| {
                 let generation = v.generation.wrapping_add(1);
-                *v = vessel_tracing::TraceWorkspace {
+                *v = crate::vessel_workspace::TraceWorkspace {
                     generation,
                     ..Default::default()
                 };
@@ -1019,7 +959,7 @@ impl FeatureDomainStore {
         Self {
             label_content_revision: RwSignal::new(LabelContentRevision::default()),
             label_presentation_revision: RwSignal::new(LabelPresentationRevision::default()),
-            vessel_trace: RwSignal::new(vessel_tracing::TraceWorkspace::default()),
+            vessel_trace: RwSignal::new(crate::vessel_workspace::TraceWorkspace::default()),
             label_layers: LabelLayerStore::new(),
             hovered_labels: RwSignal::new(Vec::new()),
             hovered_label_position: RwSignal::new(None),

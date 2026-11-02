@@ -21,9 +21,9 @@ pub mod label_map {
 #[cfg(not(feature = "label-map-types"))]
 pub mod label_map {
     pub use crate::label_map_wire::{
-        DomainId, EditOp, EntityKey, Generation, IdScope, IdentityDomain, IdentityGraph,
-        IdentityGraphMetadata, RelationDescriptor, RelationGeneration, RelationKind, ScopedId,
-        TrackingEdit, TrackingEditOperation, UnmappedBehavior,
+        DomainId, EditOp, EntityKey, Generation, IdScope, IdentityDomain, IdentityGraphMetadata,
+        RelationDescriptor, RelationGeneration, RelationKind, ScopedId, TrackingEdit,
+        TrackingEditOperation, UnmappedBehavior,
     };
 }
 

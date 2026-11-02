@@ -1,14 +1,17 @@
 //! SAM work-area operations.
 use crate::api::{
-    decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
-    AnnotationSnapshotCreate, AnnotationSnapshotSelection, SamPromptSet, SamWorkAreaCreate,
-    SamWorkAreaUpdate,
+    self as api, decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
+    AnnotationSnapshotCreate, AnnotationSnapshotSelection, OrthogonalPlane as Plane, SamPromptSet,
+    SamWorkAreaCreate, SamWorkAreaUpdate,
 };
-use crate::app::http_client::{delete_route, get_route_bytes, patch_route, post_route};
-use crate::app::{
-    api, spawn_local, AnnotationCommand, AnnotationTool, DatasetCommand, HashMap, Plane, Session,
-};
+use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::http_client::{delete_route, get_route_bytes, patch_route, post_route};
+use crate::app::services::session::Session;
+use crate::dataset_workspace::DatasetCommand;
+use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::HashMap;
 
 impl Session {
     pub(in crate::app) fn create_sam_training_snapshot(self) {
@@ -77,18 +80,17 @@ impl Session {
             selection_query: Some("all accepted named SAM results in the current schema".into()),
         };
         let origin = self.origin.get_untracked();
-        self.status.set("Creating immutable training set…".into());
+        self.set_ui_status("Creating immutable training set…");
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyAnnotationSnapshotsCreate,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: dataset.clone(),
-                },
-                &empty,
-            );
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::AnnotationSnapshotsCreate>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
             match match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -97,7 +99,7 @@ impl Session {
                     if !self.accepts_workspace_request(&identity) {
                         return;
                     }
-                    self.status.set(format!(
+                    self.set_ui_status(format!(
                         "Training set ‘{}’ created with {} labels",
                         snapshot.name,
                         snapshot.samples.len()
@@ -170,7 +172,7 @@ impl Session {
             self.set_focus(focus);
             self.annotation_store()
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamPositive));
-            self.status.set(format!("SAM work area: {}", area.name));
+            self.set_ui_status(format!("SAM work area: {}", area.name));
             if area.preview.is_some() {
                 let Some(identity) = self.workspace_request_identity() else {
                     return;
@@ -179,16 +181,15 @@ impl Session {
                 let id = area.id;
                 spawn_local(async move {
                     let empty = newvolim_protocol::NoParameters {};
-                    let target = api::route_target::<
-                        newvolim_api_contracts::endpoints::LegacySamWorkAreaPreview,
-                    >(
-                        &identity.origin,
-                        &newvolim_api_contracts::endpoints::DatasetItemPath {
-                            dataset: identity.route_name.clone(),
-                            id: id.clone(),
-                        },
-                        &empty,
-                    );
+                    let target =
+                        api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaPreview>(
+                            &identity.origin,
+                            &newvolim_api_contracts::endpoints::DatasetItemPath {
+                                dataset: identity.route_name.clone(),
+                                id: id.clone(),
+                            },
+                            &empty,
+                        );
                     if let Ok(bytes) = match target {
                         Ok(target) => get_route_bytes(&target).await,
                         Err(error) => Err(error.into()),
@@ -286,7 +287,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         self.segmentation_store()
             .apply(crate::app::SegmentationCommand::InferenceChanged(true));
-        self.status.set("Creating SAM work area…".into());
+        self.set_ui_status("Creating SAM work area…");
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
@@ -294,14 +295,13 @@ impl Session {
         let segmentation = self.segmentation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacySamWorkAreaCreate>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaCreate>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => post_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -378,15 +378,14 @@ impl Session {
         let segmentation = self.segmentation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacySamWorkAreaDelete>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetItemPath {
-                        dataset: dataset.clone(),
-                        id: area.id.clone(),
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaDelete>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetItemPath {
+                    dataset: dataset.clone(),
+                    id: area.id.clone(),
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => delete_route(&target).await,
                 Err(error) => Err(error.into()),
@@ -400,7 +399,7 @@ impl Session {
                     }
                     segmentation
                         .apply(crate::app::SegmentationCommand::WorkAreasGenerationAdvanced);
-                    self.status.set(if deleted_active {
+                    self.set_ui_status(if deleted_active {
                         "SAM work area deleted; draw or select another area".into()
                     } else {
                         format!("Deleted SAM work area ‘{}’", area.name)
@@ -621,15 +620,14 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacySamWorkAreaEdit>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetItemPath {
-                        dataset: dataset.clone(),
-                        id: id.clone(),
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::SamWorkAreaEdit>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetItemPath {
+                    dataset: dataset.clone(),
+                    id: id.clone(),
+                },
+                &empty,
+            );
             let saved_ok = match match target {
                 Ok(target) => patch_route(&target, &request).await,
                 Err(error) => Err(error.into()),
@@ -682,7 +680,7 @@ impl Session {
                     self.request_sam_preview();
                 }
             } else if saved_ok {
-                self.status.set("SAM prompts saved; press Preview".into());
+                self.set_ui_status("SAM prompts saved; press Preview");
             }
         });
     }

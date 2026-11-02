@@ -73,7 +73,7 @@ pub trait RouteContract: 'static {
     const COMPATIBILITY: Option<CompatibilityPolicy> = None;
 }
 
-/// Marker for operations whose complete public JSON DTO contract lives in this crate. Legacy
+/// Marker for operations whose complete public JSON DTO contract lives in this crate. Historical
 /// compatibility codecs deliberately do not implement this trait, so server/client adapters can
 /// require a fully named contract without accidentally admitting a byte-oriented compatibility
 /// operation.
@@ -336,11 +336,15 @@ macro_rules! declare_compat_json_route {
             const MARKER: &'static str = stringify!($marker);
             const ACCESS: AccessClass = $access;
             const COMPATIBILITY: Option<CompatibilityPolicy> = Some(CompatibilityPolicy {
-                owner: concat!("newvolim-server handler for ", $path),
+                owner: concat!("newvolim-server::", stringify!($marker)),
                 removal_condition: concat!(
-                    "remove only after the ",
-                    $path,
-                    " handler accepts its declared named Path DTO and its route-specific contract test no longer exercises HandlerPath"
+                    "remove ",
+                    stringify!($marker),
+                    " compatibility after its server handler accepts ",
+                    stringify!($path_params),
+                    " directly instead of ",
+                    stringify!($handler_path),
+                    " and its route parity test no longer exercises HandlerPath"
                 ),
                 codec_version: 1,
             });
@@ -376,11 +380,15 @@ macro_rules! declare_compat_transport_route {
             const REQUEST_CONTENT: WireContentType = $request_content;
             const RESPONSE_CONTENT: WireContentType = $response_content;
             const COMPATIBILITY: Option<CompatibilityPolicy> = Some(CompatibilityPolicy {
-                owner: concat!("newvolim-server handler for ", $path),
+                owner: concat!("newvolim-server::", stringify!($marker)),
                 removal_condition: concat!(
-                    "remove only after the ",
-                    $path,
-                    " handler accepts its declared named Path DTO and its route-specific contract test no longer exercises HandlerPath"
+                    "remove ",
+                    stringify!($marker),
+                    " compatibility after its server handler accepts ",
+                    stringify!($path_params),
+                    " directly instead of ",
+                    stringify!($handler_path),
+                    " and its route parity test no longer exercises HandlerPath"
                 ),
                 codec_version: 1,
             });
@@ -500,15 +508,33 @@ mod tests {
     #[test]
     fn every_compatibility_route_names_its_owner_and_removal_condition() {
         let compatibility = endpoints::inventory()
-            .filter_map(|route| route.compatibility)
+            .filter_map(|route| route.compatibility.map(|policy| (route, policy)))
             .collect::<Vec<_>>();
         assert!(!compatibility.is_empty());
-        for policy in compatibility {
-            assert!(!policy.owner.is_empty());
-            assert!(!policy.removal_condition.is_empty());
+        for (route, policy) in compatibility {
+            assert!(policy.owner.starts_with("newvolim-server::"));
+            assert!(policy.owner.ends_with(route.marker));
+            assert!(policy.removal_condition.contains(route.marker));
+            assert!(policy.removal_condition.contains("server handler accepts"));
+            assert!(policy.removal_condition.contains("route parity test"));
             assert_eq!(policy.codec_version, 1);
         }
         assert_eq!(<endpoints::SubmitJob as RouteContract>::COMPATIBILITY, None);
+    }
+
+    #[test]
+    fn live_endpoint_markers_are_domain_names_not_migration_status() {
+        for route in endpoints::inventory() {
+            assert!(
+                !route.marker.starts_with("Legacy"),
+                "live route {} still exposes migration marker {}",
+                route.path,
+                route.marker
+            );
+        }
+        let source = include_str!("endpoint/endpoints.rs");
+        assert!(!source.contains("Legacy"));
+        assert!(!source.contains("LEGACY_"));
     }
 
     #[test]

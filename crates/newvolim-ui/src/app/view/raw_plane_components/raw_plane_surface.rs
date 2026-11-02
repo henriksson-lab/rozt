@@ -1,13 +1,42 @@
 //! Shared progressive raw-plane presentation used by every image workspace.
+use super::{
+    build_raw_plane_tiles, present_raw_plane_tiles, progressive_raw_plane_tiles,
+    raw_plane_display_key, reproject_raw_plane_tiles, PlaneDisplayKey, RawPlaneState, RawPlaneTile,
+};
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::SourceChunkValues;
 use crate::app::http_client::retire_source_stream;
-use crate::app::{
-    build_raw_plane_tiles, physical_size, present_raw_plane_tiles, progressive_raw_plane_tiles,
-    raw_plane_display_key, reproject_raw_plane_tiles, spawn_local, Arc, PaneRenderSession,
-    PinGuard, Plane, PresentedRawPlane, RawChunkKey, RawPlaneIdentity, RawPlaneState,
-    PLANE_FETCH_SETTLE_MS, RAW_BULK_BATCH_CHUNKS, RAW_FIRST_BATCH_CHUNKS,
-};
+use crate::app::services::render_store::PaneRenderSession;
+use crate::app::view::browser_geometry::physical_size;
+use crate::dataset_workspace::DatasetTabId;
+use crate::plane_loading::RawChunkKey;
+use crate::resource_cache::PinGuard;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::sync::Arc;
+
+const PLANE_FETCH_SETTLE_MS: u32 = 12;
+const RAW_FIRST_BATCH_CHUNKS: usize = 4;
+const RAW_BULK_BATCH_CHUNKS: usize = 64;
+
+#[derive(Clone, PartialEq, Eq)]
+struct RawPlaneIdentity {
+    tab_id: DatasetTabId,
+    origin: String,
+    dataset: String,
+    publication: newvolim_protocol::PinnedDatasetVersion,
+    source_revision: String,
+    plane: Plane,
+    timepoint: u32,
+    cut: u32,
+    display_key: PlaneDisplayKey,
+}
+
+#[derive(Clone)]
+struct PresentedRawPlane {
+    identity: RawPlaneIdentity,
+    tiles: Vec<RawPlaneTile>,
+}
 
 #[component]
 pub(in crate::app) fn RawPlaneSurface(

@@ -1,12 +1,17 @@
 //! Native annotations remain attached to their source; display copies are view-local.
 //! Annotation capability operations and views.
+use super::placement::effective_placement;
+use crate::api::{self as api, OrthogonalPlane as Plane};
 use crate::api::{LandmarkPosition, LayerChannelSummary};
 use crate::app::http_client::get_route;
-use crate::app::{
-    annotation_svg_path, api, effective_placement, spawn_local, Annotation, AnnotationCommand,
-    AnnotationTool, Geometry, HashMap, Plane, Session,
-};
+use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::session::Session;
+use crate::app::view::raw_plane_components::annotation_svg_path;
+use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use newvolim_scene::qupath::{Annotation, Geometry};
+use std::collections::HashMap;
 pub(in crate::app) type AnnotationDatasetSource =
     newvolim_api_contracts::endpoints::AnnotationDatasetSource;
 
@@ -51,13 +56,12 @@ impl Session {
         let annotations = self.annotation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyAnnotationsInstanceSources,
-            >(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath { dataset },
-                &empty,
-            );
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::AnnotationsInstanceSources>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                    &empty,
+                );
             match match target {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),

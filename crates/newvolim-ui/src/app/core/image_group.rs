@@ -27,15 +27,14 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
         let Some(dataset) = dataset else { return };
         spawn_local(async move {
             let result = async {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDatasetImageGroup,
-                >(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::DatasetImageGroup>(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: dataset.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
                 get_route(&target).await
             }
             .await;

@@ -1,6 +1,8 @@
 //! Typed browser route for the top-level ROZT workspace.
 
 use std::collections::HashMap;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsValue;
 
 pub use crate::ui_capabilities::WorkspacePageCapability as WorkspacePage;
 
@@ -75,6 +77,79 @@ impl WorkspaceRoute {
         }
         serde_urlencoded::to_string(values).unwrap_or_default()
     }
+}
+
+/// Push a canonical top-level workspace route without reloading the application.
+#[cfg(target_arch = "wasm32")]
+pub fn update_workspace_url(page: WorkspacePage, dataset: Option<&str>, job: Option<&str>) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let location = window.location();
+    let Ok(pathname) = location.pathname() else {
+        return;
+    };
+    let route = WorkspaceRoute {
+        page,
+        dataset: (page == WorkspacePage::Dataset)
+            .then(|| dataset.map(str::to_owned))
+            .flatten(),
+        job: job.map(str::to_owned),
+        plate: (page == WorkspacePage::Plates)
+            .then(|| dataset.map(str::to_owned))
+            .flatten(),
+        collection: (page == WorkspacePage::Analysis)
+            .then(|| dataset.map(str::to_owned))
+            .flatten(),
+        ..WorkspaceRoute::default()
+    };
+    let query = route.query();
+    let url = if query.is_empty() {
+        pathname
+    } else {
+        format!("{pathname}?{query}")
+    };
+    let current = format!(
+        "{}{}",
+        location.pathname().unwrap_or_default(),
+        location.search().unwrap_or_default()
+    );
+    if current != url {
+        if let Ok(history) = window.history() {
+            let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&url));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn open_jobs_launch_url(launch_id: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let location = window.location();
+    let Ok(pathname) = location.pathname() else {
+        return;
+    };
+    let query = WorkspaceRoute {
+        page: WorkspacePage::Jobs,
+        launch: Some(launch_id.to_owned()),
+        ..WorkspaceRoute::default()
+    }
+    .query();
+    if let Ok(history) = window.history() {
+        let _ =
+            history.push_state_with_url(&JsValue::NULL, "", Some(&format!("{pathname}?{query}")));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn show_share_link(relative: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let origin = window.location().origin().unwrap_or_default();
+    let url = format!("{}{}", origin.trim_end_matches('/'), relative);
+    let _ = window.prompt_with_message_and_default("Copy this shared view link", &url);
 }
 
 #[cfg(test)]

@@ -2,8 +2,7 @@ use super::{
     blockflow_dtype, linear_chunk_index, native_chunk_scalar, native_chunk_words,
     portable_dtype_width, portable_native_bytes_xyz, portable_words_xyz, read_array_region, Arc,
     ArrayPolicy, CachePublicationProof, ChunkTransportBudget, LayerId, LayerRenderLimits,
-    LoadedLocalChunk, LocalArrayFetcher, LocalLayerChunkPlan, LocalSession, NativeChunkScalar,
-    Region, SessionError,
+    LoadedLocalChunk, LocalLayerChunkPlan, LocalSession, NativeChunkScalar, Region, SessionError,
 };
 
 impl LocalSession {
@@ -121,9 +120,9 @@ impl LocalSession {
             source.chunk_shape,
             source.dtype
         );
-        let reader = self
+        let fetcher = self
             .pixels
-            .local_reader(&identity, &root, &source.array_path)?;
+            .local_fetcher(&identity, &root, &source.array_path);
         let array = self
             .pixels
             .cache
@@ -141,7 +140,7 @@ impl LocalSession {
                     .collect::<Vec<_>>(),
                 dtype,
                 ArrayPolicy::default(),
-                Arc::new(LocalArrayFetcher { reader }),
+                Arc::new(fetcher),
             )
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         let chunks = coordinates

@@ -138,13 +138,16 @@ where
     }
 
     fn complete_claimed(&mut self, policy_claim: PolicyClaim<K>, key: K, value: V) {
-        self.notify_waiters(&key, true);
         debug_assert!(policy_claim.key() == &key);
         let evicted = self.policy.complete(policy_claim, (self.size_of)(&value));
-        self.entries.insert(key.clone(), value);
-        for key in evicted {
-            self.entries.remove(&key);
+        let admitted = self.policy.contains(&key);
+        if admitted {
+            self.entries.insert(key.clone(), value);
         }
+        for evicted in evicted {
+            self.entries.remove(&evicted);
+        }
+        self.notify_waiters(&key, admitted);
     }
 
     /// Deliberate non-fetch insertion, used for already-local/precomputed resources.
@@ -192,9 +195,9 @@ where
         }
     }
 
-    /// Wait without polling for the owner of an immutable fetch to either insert or abandon it.
-    /// `true` means the value was inserted; `false` means the owner was dropped or the cache was
-    /// disposed and the caller may retry or stop.
+    /// Wait without polling for the owner of an immutable fetch to finish. `true` means the value
+    /// is resident; `false` means the owner was dropped, the cache was disposed, or the hard
+    /// budget declined admission, and the caller may retry, use its own transient value, or stop.
     pub async fn wait_shared(cache: &Rc<RefCell<Self>>, key: K) -> bool {
         let receiver = { cache.borrow_mut().subscribe_fetch(key.clone()) };
         let Some(receiver) = receiver else {
@@ -258,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_fetch_notifies_waiters_without_polling() {
+    fn fetch_waiters_observe_insert_abandon_and_admission_rejection() {
         futures::executor::block_on(async {
             let cache = Rc::new(RefCell::new(ResourceCache::new(8, |value: &Vec<u8>| {
                 value.len()
@@ -272,6 +275,15 @@ mod tests {
             let waiting = ResourceCache::wait_shared(&cache, "a");
             claim.complete(vec![1]);
             assert!(waiting.await);
+
+            let bounded = Rc::new(RefCell::new(ResourceCache::new(1, |value: &Vec<u8>| {
+                value.len()
+            })));
+            let claim = ResourceCache::claim_shared(&bounded, "oversized").unwrap();
+            let waiting = ResourceCache::wait_shared(&bounded, "oversized");
+            claim.complete(vec![1, 2]);
+            assert!(!waiting.await, "self-evicted completion is not resident");
+            assert!(!bounded.borrow().contains(&"oversized"));
         });
     }
 }

@@ -25,9 +25,7 @@ use blockflow::ops::rag::Rag;
 use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
 use super::{FeatureStore, LabelLayer};
-use blockflow_label_edit::{
-    dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, Plane,
-};
+use blockflow_label_edit::{dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, Plane};
 use newvolim_protocol::{
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
     OrthogonalPlane,

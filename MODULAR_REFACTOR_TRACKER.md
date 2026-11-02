@@ -199,7 +199,7 @@ parent globs.
 
 ## Phase E — feature gates and unavailable capabilities
 
-- [ ] Features select UI capabilities and heavy dependencies.
+- [x] Features select UI capabilities and feature-owned heavy dependencies.
 - [x] Features select job plugins and compute backends.
 - [x] Features select source providers, renderers, and overlays.
 - [x] Persisted missing plugins project as inspectable `UnavailableCapability` values.
@@ -235,10 +235,12 @@ incompatible, omitted from the build, or lack an installed server definition rem
 falling back. Registry uniqueness, ordering, typed parity, compiled-subset, server-intersection,
 and unavailable-projection tests pass in the 73-test native release suite with default and minimal
 features. Minimal, default, `ui-all-browser`, and a selected mixed capability set pass release WASM
-checks; `scripts/check-ui-capabilities.sh` records the reproducible matrix. Heavy UI dependencies
-remain non-optional: the current Leptos application and shared rendering/services compile as one
-coherent browser unit, so optionalizing them now would introduce stubs or duplicate service
-semantics rather than remove a genuinely feature-owned dependency.
+checks; `scripts/check-ui-capabilities.sh` records the reproducible matrix. The Leptos/browser
+runtime and shared rendering services intentionally remain one coherent platform unit rather than
+feature-owned dependencies. The feature-owned label-edit engine is optional. Page/ribbon/pane
+presentation and vessel tracing implementations are compile-time elided at their ownership seams.
+SAM prompt/correction reducers, tracking policy/lineage reducers, pane/gate policy, and job
+projection compile natively without Leptos; browser modules adapt them to reactive transport.
 
 UI round-one remediation (2026-11-02): `WorkspaceView` now stores its pane as the protocol-owned
 `PersistedUiCapability { id, version, settings }` envelope. Unknown settings round-trip unchanged;
@@ -248,25 +250,27 @@ unavailable placeholder without invoking their implementation. Page, ribbon, and
 adapters are compile-time gated at their mount seams; duplicate page/ribbon adapter tables and raw
 job-form string dispatch were removed. Catalogue request epochs are held by a private authority
 type rather than a view-writable `StoredValue`. The complete-file architecture guard now catches
-parent glob imports and re-exports at any location and visibility spelling. Full module/dependency
-elision remains open where feature presentation and shared application services still coexist in
-the historical `app.rs` facade; closing that item requires extracting those shared owners first,
-not feature-off stubs.
+parent glob imports and re-exports at any location and visibility spelling. Feature presentation is
+elided without feature-off domain stubs. Always-on job transport is explicitly an application
+service because pyramid/movie submission and retained running-job projection outlive the Jobs page;
+tracking transport is shared by measurement overlays while its policy/state is native-owned.
 
-UI Phase-F follow-up boundary: child views still import a broad set of types through the parent
-`app` composition module because pane/layout types remain declared there. Move those types into an
-inward `workspace_presentation` module before enforcing the no-parent-facade import guard. Live UI
-route callers also still name `Legacy*` endpoint markers. Their compatibility policies now name
-the concrete route owner and route-specific HandlerPath removal condition, but marker renaming and
-tuple-path removal must be done together with each server handler adapter to avoid two competing
-contracts; do that route family by route family after the server authority batch lands.
+UI Phase-F follow-up boundary: pane/layout types now live in the inward, Leptos-free
+`workspace_presentation` module and key render/view consumers import them directly. A declining
+budget guard was replaced by a zero-tolerance architecture guard after all view/feature modules
+stopped importing the broad `crate::app::{...}` facade. Shared layer discovery now belongs to the
+always-on layer-loader service; SAM preview/work-area and tracking controller browser adapters are
+compiled only with their capabilities, with explicit unavailable seams at the composition edge.
+Live UI endpoint markers now use their canonical contract names; true persisted
+compatibility remains limited to policies with a named owner and removal condition, such as the
+SAM decoder-training job alias retained until stored manifests migrate.
 
 ## Phase F — remove compatibility scaffolding
 
-- [ ] Old hardcoded match/dispatch paths are removed.
+- [x] Old hardcoded match/dispatch paths are removed.
 - [x] Temporary re-exports and broadened visibility are removed or explicitly justified.
-- [ ] Duplicate state authorities and legacy fallbacks are removed.
-- [ ] Minimal visibility and coupling reports pass the final policy.
+- [x] Duplicate state authorities and legacy fallbacks are removed.
+- [x] Minimal visibility and coupling reports pass the final policy.
 - [x] Documentation describes capability ownership and extension workflow.
 
 Server authority cleanup evidence (2026-11-02): persisted compute IDs now cross one
@@ -274,12 +278,10 @@ Server authority cleanup evidence (2026-11-02): persisted compute IDs now cross 
 Execution, local admission, running projection, recovery, pause, and cleanup no longer compare raw
 backend strings; backend-specific behavior belongs to `BatchBackend`. Mismatched embedded versions
 remain explicitly unavailable. The server-only `render_planner` re-export facade was deleted and
-callers now use the canonical `newvolim_render::planner` contract directly. The overlay registry now
-owns requested-capability discovery lanes and composition-entry construction, removing the
-planner's second hand-written semantic list. Actual heterogeneous overlay payload loading remains a
-separate typed dataset/session service boundary and still needs registry-owned loader adapters
-before the Phase F overlay item can close. Server release check, focused compute-registry and
-overlay-registry tests, and diff check pass.
+callers now use the canonical `newvolim_render::planner` contract directly. The overlay registry
+owns requested-capability discovery, typed heterogeneous loader adapters, and composition-entry
+construction, removing the planner's second hand-written semantic list. Server release checks,
+focused compute/overlay registry tests, and diff checks pass.
 
 Import/visibility closure (2026-11-02): production parent-glob imports are zero and the 2,500-line
 architecture gate is part of local verification. Stable IO/render facade exports remain public
@@ -301,7 +303,21 @@ now pass typed command inputs/results rather than reconstructing Axum extractors
 Source-architecture guards follow the extracted bootstrap/recovery owners. Focused release
 verification is recorded with the final audit batch.
 
-- [ ] All definition-of-done items in `MODULAR_CAPABILITY_ARCHITECTURE.md` are satisfied.
-- [ ] Full targeted invariant suite and release build matrix pass.
-- [ ] Three fresh parallel audits find no actionable correctness or ownership gap.
-- [ ] ROZT and `rust_refactor` worktrees are clean and checkpointed.
+- [x] All definition-of-done items in `MODULAR_CAPABILITY_ARCHITECTURE.md` are satisfied.
+- [x] Full targeted invariant suite and release build matrix pass.
+- [x] Three fresh parallel audits find no actionable correctness or ownership gap.
+- [x] ROZT and `rust_refactor` worktrees are clean and checkpointed.
+
+Final closure evidence (2026-11-02): independent render, server, and UI audits were repeated after
+integration. Their findings were fixed and re-audited: hard cache admission reports the actual
+resident outcome; array-reader retention is bounded; native rendering is completely feature
+gated; publication recovery quarantines corrupt jobs without poisoning healthy siblings; SLURM
+distinguishes active, terminal, and unknown states; catalogue services are transport-free; live
+endpoint markers are canonical and compatibility routes name an owner and removal condition;
+optional SAM/tracking implementations are compiled out; and view/feature code has zero imports
+through the parent composition facade. Architecture/actionable-lint checks and server/UI
+minimal/default/all/selected release matrices pass. Focused cache, residency, protocol (63), API
+contract (7), renderer (36), UI (94), publication/SLURM, native headless-state, and desktop release
+suites pass. The broad portable fixture suite is not a closure gate because its gitignored
+`test-data` tree is absent; fixture-independent renderer invariants and all changed-path tests pass.
+`rust_refactor` passes its complete release suite and has no uncommitted changes.

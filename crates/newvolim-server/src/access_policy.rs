@@ -55,47 +55,47 @@ struct OperationOverride {
 
 const OVERRIDES: &[OperationOverride] = &[
     OperationOverride {
-        operation_id: <endpoints::LegacyLabelsPaint as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::LabelsPaint as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamPreview as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamPreview as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamWorkAreaList as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamWorkAreaList as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamWorkAreaCreate as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamWorkAreaCreate as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamWorkAreaRead as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamWorkAreaRead as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamWorkAreaEdit as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamWorkAreaEdit as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamWorkAreaPreview as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamWorkAreaPreview as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamWorkAreaClear as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamWorkAreaClear as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamMaskSessionCreate as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamMaskSessionCreate as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamMaskSessionEdit as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamMaskSessionEdit as RouteContract>::OPERATION_ID,
         audited: false,
     },
     OperationOverride {
-        operation_id: <endpoints::LegacySamMaskSessionDelete as RouteContract>::OPERATION_ID,
+        operation_id: <endpoints::SamMaskSessionDelete as RouteContract>::OPERATION_ID,
         audited: false,
     },
 ];
@@ -277,9 +277,9 @@ mod tests {
         }
         for name in [
             <endpoints::SubmitJob as RouteContract>::OPERATION_ID,
-            <endpoints::LegacyJobsRetry as RouteContract>::OPERATION_ID,
-            <endpoints::LegacyJobsCancel as RouteContract>::OPERATION_ID,
-            <endpoints::LegacyJobsClear as RouteContract>::OPERATION_ID,
+            <endpoints::JobsRetry as RouteContract>::OPERATION_ID,
+            <endpoints::JobsCancel as RouteContract>::OPERATION_ID,
+            <endpoints::JobsClear as RouteContract>::OPERATION_ID,
         ] {
             let operation = operations().iter().find(|op| op.name == name).unwrap();
             assert_eq!(operation.access, Jobs);

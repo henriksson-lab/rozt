@@ -3,14 +3,23 @@ use crate::api::{
     depth_scale_from_slider, slider_from_depth_scale, GateClause, GatePlotKind, GatePlotResponse,
     GateReviewOperation, ObjectPoint, TimeSelectionPolicy, TrackStat, TrackingSummary,
 };
+use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
+use crate::app::features::tracking::state::is_identity_column;
 #[cfg(feature = "ui-pane-gating")]
-use crate::app::GateScopeControls;
-use crate::app::{
-    css_display_size, format_gate_axis_value, is_identity_column, measurement_lut_color,
-    measurement_lut_gradient, physical_size, sam_mask_svg_path, selected_object_id, AnnotationTool,
-    BuildPyramidAction, CubeView, GateEditorState, MeasurementLut, ObjectDisplayMode,
-    ObjectUiState, PanePreset, Renderer, Session, VOLUME_WHEEL_ZOOM_FACTOR,
+use crate::app::features::tracking::view::GateScopeControls;
+use crate::app::services::session::Session;
+use crate::app::view::browser_geometry::{
+    css_display_size, physical_size, VOLUME_WHEEL_ZOOM_FACTOR,
 };
+use crate::app::view::overlay_components::sam_mask_svg_path;
+use crate::app::view::sidebar_components::BuildPyramidAction;
+use crate::app::view::workspace_components::{
+    format_gate_axis_value, measurement_lut_color, measurement_lut_gradient,
+};
+use crate::cube::CubeView;
+use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
+use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
+use crate::workspace_presentation::Renderer;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 

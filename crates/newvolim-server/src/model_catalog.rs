@@ -379,17 +379,26 @@ fn model_evaluation(
         parent: metrics(&report.parent_per_class),
         median_latency_micros: report.median_latency_micros,
         parent_median_latency_micros: report.parent_median_latency_micros,
-        qualitative_preview: report.preview_sample_id.map(|sample_id| {
-            let base = format!(
-                "/v1/models/{}/revisions/{}/artifacts",
-                model.model_id, model.revision_id
-            );
-            ModelQualitativePreview {
-                sample_id,
-                target_url: format!("{base}/evaluationTargetPreview"),
-                parent_url: format!("{base}/evaluationParentPreview"),
-                candidate_url: format!("{base}/evaluationCandidatePreview"),
-            }
-        }),
+        qualitative_preview: report
+            .preview_sample_id
+            .map(|sample_id| {
+                let artifact = |role: &str| {
+                    newvolim_api_contracts::render_path::<
+                        newvolim_api_contracts::endpoints::ModelsPreviewArtifact,
+                    >(&newvolim_api_contracts::endpoints::ModelArtifactPath {
+                        model_id: model.model_id.clone(),
+                        revision_id: model.revision_id.clone(),
+                        role: role.into(),
+                    })
+                    .map_err(|error| format!("render model preview artifact route: {error}"))
+                };
+                Ok::<_, String>(ModelQualitativePreview {
+                    sample_id,
+                    target_url: artifact("evaluationTargetPreview")?,
+                    parent_url: artifact("evaluationParentPreview")?,
+                    candidate_url: artifact("evaluationCandidatePreview")?,
+                })
+            })
+            .transpose()?,
     }))
 }

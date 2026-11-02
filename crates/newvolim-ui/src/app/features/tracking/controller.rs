@@ -5,9 +5,12 @@ use std::collections::{BTreeMap, HashSet};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::api::OrthogonalPlane as Plane;
 use crate::api::{self, *};
 use crate::app::feature_store::{FeatureCommand, FeatureDomainCommand, Label3dMode, LayerId};
-use crate::app::{get_route, patch_route, ObjectDisplayMode, Plane, Session};
+use crate::app::services::http_client::{get_route, patch_route};
+use crate::app::services::session::Session;
+use crate::measurement_gate::ObjectDisplayMode;
 use crate::tracking_lineage::{
     accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
 };

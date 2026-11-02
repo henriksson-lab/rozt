@@ -1,6 +1,89 @@
 //! Pure measurement-gate transitions. Browser request cancellation is an adapter concern.
 
-use newvolim_protocol::{GateClause, GateDefinition, PolygonGate, RangeGate};
+use newvolim_protocol::{
+    GateClause, GateDefinition, GatePlotKind, GatePlotResponse, PolygonGate, RangeGate,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GatePlotSpec {
+    Histogram {
+        x: String,
+    },
+    Scatter {
+        x: String,
+        y: String,
+        color: Option<String>,
+    },
+}
+
+impl GatePlotSpec {
+    pub fn kind(&self) -> GatePlotKind {
+        match self {
+            Self::Histogram { .. } => GatePlotKind::Histogram,
+            Self::Scatter { .. } => GatePlotKind::Scatter,
+        }
+    }
+
+    pub fn x(&self) -> &str {
+        match self {
+            Self::Histogram { x } | Self::Scatter { x, .. } => x,
+        }
+    }
+
+    pub fn y(&self) -> Option<&str> {
+        match self {
+            Self::Histogram { .. } => None,
+            Self::Scatter { y, .. } => Some(y),
+        }
+    }
+
+    pub fn color(&self) -> Option<&str> {
+        match self {
+            Self::Histogram { .. } => None,
+            Self::Scatter { color, .. } => color.as_deref(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MeasurementLut {
+    #[default]
+    Viridis,
+    Cividis,
+    Magma,
+    BlueOrange,
+    Grayscale,
+}
+
+impl MeasurementLut {
+    pub fn from_id(value: &str) -> Self {
+        match value {
+            "cividis" => Self::Cividis,
+            "magma" => Self::Magma,
+            "blue-orange" => Self::BlueOrange,
+            "grayscale" => Self::Grayscale,
+            _ => Self::Viridis,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateEditorState {
+    pub object_name: String,
+    pub plot: GatePlotSpec,
+    pub lut: MeasurementLut,
+    pub gate: GateDefinition,
+    pub response: Option<GatePlotResponse>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectDisplayMode {
+    All,
+    Toggled,
+    Gated,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GateSnapshot {

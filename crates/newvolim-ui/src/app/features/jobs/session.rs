@@ -1,4 +1,10 @@
-//! Background-job feature operations.
+//! Always-on background-job application-service adapter.
+//!
+//! This transport remains compiled when the Jobs page is absent: dataset opening can submit a
+//! pyramid job, movie tools submit render jobs, and retained jobs must keep receiving projection
+//! events. Optional forms and diagnostics live in `components.rs`; revision ordering belongs to
+//! the native `job_projection` reducer.
+use crate::api;
 use crate::api::{
     jobs_socket_url, BuildCollectionJobPayload, CellposeJobPayload, JobBatchSubmission,
     JobDefinitionId, JobDefinitionVersion, JobLaunchDraft, JobLifecycleState,
@@ -6,15 +12,22 @@ use crate::api::{
     RegisterMergeJobPayload, RequestedJobResources, RequestedOutputPlacement,
     SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
 };
-use crate::app::http_client::{delete_route, download_bytes, get_route, post_route};
-use crate::app::{
-    api, close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
-    job_kind_for_definition, spawn_local, update_workspace_url, BuildCollectionJob,
-    BuildPyramidJob, CellposeJob, HashSet, JobDefinition, JobProjectionEvent, PendingJobSubmission,
-    PyramidJobView, Rc, RefCell, RegisterMergeJob, SamWholeImageJob, Session, Socket, StardistJob,
-    TrainSamDecoderJob, WorkspacePage,
+use crate::app::core::job_support::{
+    close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
 };
+use crate::app::services::http_client::{delete_route, download_bytes, get_route, post_route};
+use crate::app::services::job_store::{PendingJobSubmission, PyramidJobView};
+use crate::app::services::session::Session;
+use crate::app::services::socket::Socket;
+use crate::catalog_choices::job_kind_for_definition;
+use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use newvolim_protocol::{
+    BuildCollectionJob, BuildPyramidJob, CellposeJob, JobDefinition, JobProjectionEvent,
+    RegisterMergeJob, SamWholeImageJob, StardistJob, TrainSamDecoderJob,
+};
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use wasm_bindgen::prelude::*;
 
 impl Session {
@@ -34,7 +47,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             };
             let output_roots = match api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyJobsOutputRoots,
+                newvolim_api_contracts::endpoints::JobsOutputRoots,
             >(&origin, &empty, &empty)
             {
                 Ok(target) => get_route(&target).await,
@@ -46,10 +59,9 @@ impl Session {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            let models = match api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyModelsList,
-            >(&origin, &empty, &empty)
-            {
+            let models = match api::route_target::<newvolim_api_contracts::endpoints::ModelsList>(
+                &origin, &empty, &empty,
+            ) {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
@@ -111,7 +123,7 @@ impl Session {
                         ) {
                             if active_preview_state == Some(JobLifecycleState::AwaitingReview) {
                                 let preview = api::route_target::<
-                                    newvolim_api_contracts::endpoints::LegacyJobsPreview,
+                                    newvolim_api_contracts::endpoints::JobsPreview,
                                 >(
                                     &origin,
                                     &newvolim_api_contracts::endpoints::JobPath { id: id.clone() },
@@ -256,10 +268,10 @@ impl Session {
 
     pub(in crate::app) fn set_model_alias(self, alias: String, revision_id: String) {
         let origin = self.origin.get_untracked();
-        self.error.set(None);
+        self.clear_ui_error();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyModelsAliasSet>(
+            let target = api::route_target::<newvolim_api_contracts::endpoints::ModelsAliasSet>(
                 &origin, &empty, &empty,
             );
             match match target {
@@ -281,18 +293,17 @@ impl Session {
         archived: bool,
     ) {
         let origin = self.origin.get_untracked();
-        self.error.set(None);
+        self.clear_ui_error();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let target =
-                api::route_target::<newvolim_api_contracts::endpoints::LegacyModelsArchiveSet>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::ModelRevisionPath {
-                        model_id,
-                        revision_id,
-                    },
-                    &empty,
-                );
+            let target = api::route_target::<newvolim_api_contracts::endpoints::ModelsArchiveSet>(
+                &origin,
+                &newvolim_api_contracts::endpoints::ModelRevisionPath {
+                    model_id,
+                    revision_id,
+                },
+                &empty,
+            );
             match match target {
                 Ok(target) => post_route(&target, &ModelArchiveRequest { archived }).await,
                 Err(error) => Err(error.into()),
@@ -346,10 +357,10 @@ impl Session {
                 return;
             };
             if let Some(projection) = event.data().as_string().and_then(|text| {
-                api::decode_websocket_text::<
-                        newvolim_api_contracts::endpoints::LegacyJobsProjections,
-                    >(&text)
-                    .ok()
+                api::decode_websocket_text::<newvolim_api_contracts::endpoints::JobsProjections>(
+                    &text,
+                )
+                .ok()
             }) {
                 self.apply_job_projection(projection);
             }
@@ -414,7 +425,7 @@ impl Session {
         });
         self.job_store.close_form();
         self.job_store.clear_selection();
-        self.error.set(None);
+        self.clear_ui_error();
         true
     }
 
@@ -762,33 +773,30 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let path = newvolim_api_contracts::endpoints::JobPath { id: id.clone() };
-            let events =
-                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsEvents>(
-                    &origin,
-                    &path,
-                    &newvolim_api_contracts::endpoints::JobEventsQuery {
-                        since: 0,
-                        limit: 200,
-                    },
-                ) {
-                    Ok(target) => get_route(&target).await,
-                    Err(error) => Err(error.into()),
-                };
+            let events = match api::route_target::<newvolim_api_contracts::endpoints::JobsEvents>(
+                &origin,
+                &path,
+                &newvolim_api_contracts::endpoints::JobEventsQuery {
+                    since: 0,
+                    limit: 200,
+                },
+            ) {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
             let log_query = newvolim_api_contracts::endpoints::JobLogQuery {
                 offset: 0,
                 limit: 1024 * 1024,
             };
-            let stdout = match api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyJobsStdout,
-            >(&origin, &path, &log_query)
-            {
+            let stdout = match api::route_target::<newvolim_api_contracts::endpoints::JobsStdout>(
+                &origin, &path, &log_query,
+            ) {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            let stderr = match api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyJobsStderr,
-            >(&origin, &path, &log_query)
-            {
+            let stderr = match api::route_target::<newvolim_api_contracts::endpoints::JobsStderr>(
+                &origin, &path, &log_query,
+            ) {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
@@ -811,14 +819,14 @@ impl Session {
                 limit: 1024 * 1024,
             };
             let result = if stream == "stderr" {
-                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsStderr>(
+                match api::route_target::<newvolim_api_contracts::endpoints::JobsStderr>(
                     &origin, &path, &query,
                 ) {
                     Ok(target) => get_route(&target).await,
                     Err(error) => Err(error.into()),
                 }
             } else {
-                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsStdout>(
+                match api::route_target::<newvolim_api_contracts::endpoints::JobsStdout>(
                     &origin, &path, &query,
                 ) {
                     Ok(target) => get_route(&target).await,
@@ -844,15 +852,14 @@ impl Session {
         let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result =
-                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsPreview>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::JobPath { id: id.clone() },
-                    &empty,
-                ) {
-                    Ok(target) => get_route(&target).await,
-                    Err(error) => Err(error.into()),
-                };
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::JobsPreview>(
+                &origin,
+                &newvolim_api_contracts::endpoints::JobPath { id: id.clone() },
+                &empty,
+            ) {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
             if !self.accepts_connection(connection_generation, &origin) {
                 return;
             }
@@ -864,10 +871,10 @@ impl Session {
                     self.job_store.label_preview_opened(preview);
                     self.dataset_runtime()
                         .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
-                    self.status.set(if level_zero_tiles > 64 {
-                        "SAM preview opened; zoom in to load completed regions (at most 64 live tiles at once)".into()
+                    self.set_ui_status(if level_zero_tiles > 64 {
+                        "SAM preview opened; zoom in to load completed regions (at most 64 live tiles at once)"
                     } else {
-                        "Showing the staged SAM result; Publish or Reject it from Jobs".into()
+                        "Showing the staged SAM result; Publish or Reject it from Jobs"
                     });
                 }
                 Err(message) => self.fail(message.to_string()),
@@ -882,50 +889,52 @@ impl Session {
             let path = newvolim_api_contracts::endpoints::JobPath { id: id.clone() };
             let empty = newvolim_protocol::NoParameters {};
             let result = match action {
-                "cancel" => match api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyJobsCancel,
-                >(&origin, &path, &empty)
-                {
+                "cancel" => {
+                    match api::route_target::<newvolim_api_contracts::endpoints::JobsCancel>(
+                        &origin, &path, &empty,
+                    ) {
+                        Ok(target) => post_route(&target, &()).await,
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                "pause" => match api::route_target::<newvolim_api_contracts::endpoints::JobsPause>(
+                    &origin, &path, &empty,
+                ) {
                     Ok(target) => post_route(&target, &()).await,
                     Err(error) => Err(error.into()),
                 },
-                "pause" => match api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyJobsPause,
-                >(&origin, &path, &empty)
-                {
-                    Ok(target) => post_route(&target, &()).await,
-                    Err(error) => Err(error.into()),
-                },
-                "resume" => match api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyJobsResume,
-                >(&origin, &path, &empty)
-                {
-                    Ok(target) => post_route(&target, &()).await,
-                    Err(error) => Err(error.into()),
-                },
-                "approve" => match api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyJobsApprove,
-                >(&origin, &path, &empty)
-                {
-                    Ok(target) => post_route(&target, &()).await,
-                    Err(error) => Err(error.into()),
-                },
-                "reject" => match api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyJobsReject,
-                >(&origin, &path, &empty)
-                {
-                    Ok(target) => post_route(&target, &()).await,
-                    Err(error) => Err(error.into()),
-                },
-                "retry" => match api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyJobsRetry,
-                >(&origin, &path, &empty)
-                {
+                "resume" => {
+                    match api::route_target::<newvolim_api_contracts::endpoints::JobsResume>(
+                        &origin, &path, &empty,
+                    ) {
+                        Ok(target) => post_route(&target, &()).await,
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                "approve" => {
+                    match api::route_target::<newvolim_api_contracts::endpoints::JobsApprove>(
+                        &origin, &path, &empty,
+                    ) {
+                        Ok(target) => post_route(&target, &()).await,
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                "reject" => {
+                    match api::route_target::<newvolim_api_contracts::endpoints::JobsReject>(
+                        &origin, &path, &empty,
+                    ) {
+                        Ok(target) => post_route(&target, &()).await,
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                "retry" => match api::route_target::<newvolim_api_contracts::endpoints::JobsRetry>(
+                    &origin, &path, &empty,
+                ) {
                     Ok(target) => post_route(&target, &()).await,
                     Err(error) => Err(error.into()),
                 },
                 "retry-cleanup" => match api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyJobsRetryCleanup,
+                    newvolim_api_contracts::endpoints::JobsRetryCleanup,
                 >(&origin, &path, &empty)
                 {
                     Ok(target) => post_route(&target, &()).await,
@@ -962,7 +971,7 @@ impl Session {
         let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsClear>(
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::JobsClear>(
                 &origin,
                 &newvolim_api_contracts::endpoints::JobPath { id },
                 &empty,
@@ -1023,13 +1032,13 @@ impl Session {
             self.dataset_runtime()
                 .apply(crate::app::DatasetRuntimeCommand::TilesInvalidated);
         }
-        self.error.set(None);
+        self.clear_ui_error();
         self.status
             .set(format!("Clearing {} completed jobs…", completed.len()));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let result = match api::route_target::<
-                newvolim_api_contracts::endpoints::LegacyJobsClearCompleted,
+                newvolim_api_contracts::endpoints::JobsClearCompleted,
             >(&origin, &empty, &empty)
             {
                 Ok(target) => delete_route(&target).await,

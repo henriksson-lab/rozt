@@ -17,6 +17,7 @@ pub mod channel_groups;
 pub mod cube;
 pub mod dataset_workspace;
 pub mod job_projection;
+pub mod label_presentation;
 extern crate self as ngff_label_map;
 #[cfg(not(feature = "ui-label-identities"))]
 pub use newvolim_protocol::label_map::*;
@@ -33,8 +34,13 @@ pub mod plane_mapping;
 pub mod request_store;
 pub mod resource_cache;
 pub mod scene_requests;
+pub mod segmentation_state;
+pub mod session_shell;
 pub mod tracking_lineage;
+pub mod tracking_state;
 pub mod ui_capabilities;
+pub mod vessel_workspace;
+pub mod workspace_presentation;
 pub mod workspace_route;
 
 #[cfg(target_arch = "wasm32")]

@@ -349,7 +349,7 @@ pub(super) async fn import_annotation_roi(
 pub(super) async fn export_annotation_geojson(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyAnnotationsGeojsonExport>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::AnnotationsGeojsonExport>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let bytes = state
         .annotations
@@ -357,7 +357,7 @@ pub(super) async fn export_annotation_geojson(
             qupath_geojson::write(&item.annotations).map_err(|error| error.to_string())
         })
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    BinaryRouteResponse::<endpoints::LegacyAnnotationsGeojsonExport>::from_parts(
+    BinaryRouteResponse::<endpoints::AnnotationsGeojsonExport>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/geo+json"),
@@ -1521,7 +1521,7 @@ pub(super) async fn browser_scene_chunks(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<SceneChunksRequest>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyPortableChunks>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::PortableChunks>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let _dataset_read_leases = state
         .jobs
@@ -1550,7 +1550,7 @@ pub(super) async fn browser_scene_chunks(
         bytes.extend_from_slice(&words_le_bytes(words));
     }
     let body = batch.into_bytes(bytes).into_body();
-    BinaryRouteResponse::<endpoints::LegacyPortableChunks>::from_body_parts(
+    BinaryRouteResponse::<endpoints::PortableChunks>::from_body_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
@@ -1566,7 +1566,7 @@ pub(super) async fn browser_source_chunks(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<SourcePlaneChunksRequest>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyPortableSourceChunks>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::PortableSourceChunks>, CanonicalApiError> {
     let started = Instant::now();
     let root = state.resolve_dataset(&dataset)?;
     let _dataset_read_leases = state
@@ -1609,7 +1609,7 @@ pub(super) async fn browser_source_chunks(
         )
     })?;
     let body = batch.into_bytes(bytes).into_body();
-    BinaryRouteResponse::<endpoints::LegacyPortableSourceChunks>::from_body_parts(
+    BinaryRouteResponse::<endpoints::PortableSourceChunks>::from_body_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -2357,7 +2357,7 @@ pub(super) async fn dataset_instance_overlays(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(requests): Json<Vec<newvolim_protocol::ImageInstanceOverlays>>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyDisplayInstanceOverlays>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::DisplayInstanceOverlays>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
@@ -2371,7 +2371,7 @@ pub(super) async fn dataset_instance_overlays(
     .await
     .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
-    BinaryRouteResponse::<endpoints::LegacyDisplayInstanceOverlays>::from_parts(
+    BinaryRouteResponse::<endpoints::DisplayInstanceOverlays>::from_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -2387,7 +2387,7 @@ pub(super) async fn dataset_object_markers(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Query(query): Query<newvolim_protocol::ObjectMarkersQuery>,
-) -> Result<BinaryRouteResponse<endpoints::LegacyObjectsMarkers3d>, CanonicalApiError> {
+) -> Result<BinaryRouteResponse<endpoints::ObjectsMarkers3d>, CanonicalApiError> {
     let requests = query.overlays.0;
     let labels = query.labels.map(|labels| labels.0).unwrap_or_default();
     let budget = query
@@ -2436,7 +2436,7 @@ pub(super) async fn dataset_object_markers(
             "could not encode marker timing header".to_owned(),
         )
     })?;
-    BinaryRouteResponse::<endpoints::LegacyObjectsMarkers3d>::from_parts(
+    BinaryRouteResponse::<endpoints::ObjectsMarkers3d>::from_parts(
         [
             (
                 header::CONTENT_TYPE,

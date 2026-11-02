@@ -79,6 +79,25 @@ fn bead_store_with_validator(
     enabled: bool,
     validator: DatasetVersionValidator,
 ) -> JobStore {
+    bead_store_with_validator_and_output_roots(
+        root,
+        enabled,
+        validator,
+        vec![JobOutputRoot {
+            id: "derived".into(),
+            path: root.to_owned(),
+            allow_symlinks: false,
+        }],
+    )
+}
+
+#[cfg(unix)]
+fn bead_store_with_validator_and_output_roots(
+    root: &Path,
+    enabled: bool,
+    validator: DatasetVersionValidator,
+    output_roots: Vec<JobOutputRoot>,
+) -> JobStore {
     let store = JobStore::open(
         root.join("jobs"),
         128 * 1024 * 1024,
@@ -100,11 +119,7 @@ fn bead_store_with_validator(
         None,
         enabled.then(|| PathBuf::from("/bin/sh")),
         None,
-        vec![JobOutputRoot {
-            id: "derived".into(),
-            path: root.to_owned(),
-            allow_symlinks: false,
-        }],
+        output_roots,
     )
     .unwrap();
     store.recover(validator, Vec::new()).unwrap();
@@ -745,6 +760,181 @@ fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
     assert!(published.finished_at_ms.is_some());
     assert!(!store.root.join(job_id).join("publication.json").exists());
     assert!(store.output_reservations.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn rolled_back_installed_publication_does_not_resurrect_during_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let store = bead_store(root.path(), false);
+    let job_id = "rolled-back-publication";
+    let upload_root = root.path().join("upload").join("data");
+    fs::create_dir_all(&upload_root).unwrap();
+    write_json_atomic(
+        &upload_root.parent().unwrap().join("manifest.json"),
+        &json!({"id":"upload", "complete":true}),
+    )
+    .unwrap();
+    store
+        .claim_batch_capacity("owner", &[job_id.to_owned()])
+        .unwrap();
+    store
+        .submit_deferred_for_batch(
+            conversion_request("rolled-back.ome.zarr"),
+            upload_root.clone(),
+            upload_root,
+            Vec::new(),
+            Vec::new(),
+            None,
+            "owner".into(),
+            None,
+            job_id.into(),
+        )
+        .unwrap();
+    let resolved: ResolvedJobInput =
+        read_json(&store.root.join(job_id).join("launch/input.json")).unwrap();
+    let output = resolved.separate_output.unwrap();
+    fs::create_dir_all(&output.staging_root).unwrap();
+    write_json_atomic(
+        &output.staging_root.join(OUTPUT_OWNER_FILE),
+        &json!({"schema":"rozt.job-output-owner/v1", "jobId":job_id}),
+    )
+    .unwrap();
+    write_json_atomic(
+        &store.root.join(job_id).join("result.json"),
+        &json!({"seriesWritten":[0]}),
+    )
+    .unwrap();
+
+    let prepared = store.persist_publication_intent(job_id, &output).unwrap();
+    publish_separate_output(store.output_root_for(&output).unwrap(), &output, job_id).unwrap();
+    let installed = store.mark_publication_installed(job_id, prepared).unwrap();
+    store
+        .rollback_installed_publication(job_id, &output)
+        .unwrap();
+    fs::remove_file(store.root.join(job_id).join("result.json")).unwrap();
+
+    assert!(!output.destination_root.exists());
+    assert!(!store.root.join(job_id).join("publication.json").exists());
+    // Simulate the stale Installed record written by an older server after it had already
+    // cleaned the destination and result. Recovery must retire it locally, not abort startup or
+    // publish a phantom dataset.
+    write_json_atomic(
+        &store.root.join(job_id).join("publication.json"),
+        &installed,
+    )
+    .unwrap();
+    drop(store);
+    let reopened = bead_store(root.path(), false);
+    assert!(reopened.detail(job_id).is_ok());
+    assert!(!reopened.root.join(job_id).join("publication.json").exists());
+    assert!(reopened.publication_coordinator().pending().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_recovery_isolates_corruption_and_removed_output_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let store = bead_store(root.path(), false);
+    let upload_root = root.path().join("upload-isolation").join("data");
+    fs::create_dir_all(&upload_root).unwrap();
+    write_json_atomic(
+        &upload_root.parent().unwrap().join("manifest.json"),
+        &json!({"id":"upload-isolation", "complete":true}),
+    )
+    .unwrap();
+    let submit = |id: &str, name: &str| {
+        store
+            .claim_batch_capacity("owner", &[id.to_owned()])
+            .unwrap();
+        store
+            .submit_deferred_for_batch(
+                conversion_request(name),
+                upload_root.clone(),
+                upload_root.clone(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                "owner".into(),
+                None,
+                id.into(),
+            )
+            .unwrap();
+    };
+    submit("missing-output-config", "missing-config.ome.zarr");
+    submit("corrupt-publication", "corrupt.ome.zarr");
+    submit("healthy-recovery", "healthy.ome.zarr");
+
+    let bad_id = "missing-output-config";
+    let input_path = store.root.join(bad_id).join("launch/input.json");
+    let resolved: ResolvedJobInput = read_json(&input_path).unwrap();
+    let output = resolved.separate_output.as_ref().unwrap().clone();
+    fs::create_dir_all(&output.staging_root).unwrap();
+    write_json_atomic(
+        &output.staging_root.join(OUTPUT_OWNER_FILE),
+        &json!({"schema":"rozt.job-output-owner/v1", "jobId":bad_id}),
+    )
+    .unwrap();
+    write_json_atomic(
+        &store.root.join(bad_id).join("result.json"),
+        &json!({"seriesWritten":[0]}),
+    )
+    .unwrap();
+    let prepared = store.persist_publication_intent(bad_id, &output).unwrap();
+    publish_separate_output(store.output_root_for(&output).unwrap(), &output, bad_id).unwrap();
+    store.mark_publication_installed(bad_id, prepared).unwrap();
+    assert!(store.root.join(bad_id).join("publication.json").is_file());
+    assert_eq!(
+        read_json::<DatasetPublication>(&store.root.join(bad_id).join("publication.json"))
+            .unwrap()
+            .phase,
+        DatasetPublicationPhase::Installed
+    );
+    fs::remove_file(input_path).unwrap();
+
+    fs::write(
+        store
+            .root
+            .join("corrupt-publication")
+            .join("publication.json"),
+        b"{not-json",
+    )
+    .unwrap();
+    // Keep recovery deterministic and transport-free: none of these fixtures should launch a
+    // worker. The two damaged terminal projections must be quarantined while the healthy one is
+    // retained, proving that one job cannot abort or poison recovery of its siblings.
+    for id in [bad_id, "corrupt-publication", "healthy-recovery"] {
+        let status_path = store.root.join(id).join("status.json");
+        let mut summary: JobSummary = read_json(&status_path).unwrap();
+        summary.state = JobLifecycleState::Succeeded;
+        summary.finished_at_ms = Some(now_ms());
+        write_json_atomic(&status_path, &summary).unwrap();
+    }
+    drop(store);
+
+    let reopened = bead_store_with_validator_and_output_roots(
+        root.path(),
+        false,
+        Arc::new(|_, _| Ok(())),
+        Vec::new(),
+    );
+    assert_eq!(
+        reopened.detail(bad_id).unwrap().summary.state,
+        JobLifecycleState::Lost
+    );
+    assert_eq!(
+        reopened
+            .detail("corrupt-publication")
+            .unwrap()
+            .summary
+            .state,
+        JobLifecycleState::Lost
+    );
+    assert!(reopened.detail("healthy-recovery").is_ok());
+    assert_eq!(
+        reopened.detail("healthy-recovery").unwrap().summary.state,
+        JobLifecycleState::Succeeded
+    );
 }
 
 #[cfg(unix)]
