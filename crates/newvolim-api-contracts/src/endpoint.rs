@@ -221,6 +221,7 @@ macro_rules! declare_compat_transport_route {
 }
 
 pub mod endpoints;
+pub mod domains;
 
 #[cfg(test)]
 mod tests {

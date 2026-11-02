@@ -39,7 +39,7 @@ pub(crate) async fn create_job_launch_draft(
 pub(crate) async fn get_job_launch_draft(
     State(state): State<JobDraftStoreContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::JobPath>,
 ) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
     drafts::get_draft(&state, &identity.0, &path.id)
         .map(Json)
@@ -49,7 +49,7 @@ pub(crate) async fn get_job_launch_draft(
 pub(crate) async fn patch_job_launch_draft(
     State(state): State<JobDraftContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::JobPath>,
     Json(patch): Json<PatchJobLaunchDraftRequest>,
 ) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
     drafts::patch_draft(state, identity.0, path.id, patch)
@@ -61,7 +61,7 @@ pub(crate) async fn patch_job_launch_draft(
 pub(crate) async fn delete_job_launch_draft(
     State(state): State<JobDraftStoreContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::JobPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
     drafts::delete_draft(state, identity.0, path.id)
         .await

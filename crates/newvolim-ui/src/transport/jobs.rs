@@ -1,7 +1,7 @@
 use crate::transport::core::{
     empty_route_path, encode_path, job_route_path, route_path, websocket_target,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::jobs as endpoints;
 use newvolim_protocol::OrthogonalPlane;
 
 pub(crate) fn jobs_url(origin: &str) -> String {

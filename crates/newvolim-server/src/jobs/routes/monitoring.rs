@@ -11,7 +11,7 @@ use crate::http::error::{canonical_internal, CanonicalApiError};
 use crate::jobs::application::capabilities::{
     JobDiscoveryService, JobProjectionService, JobQueryService,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::jobs as endpoints;
 
 pub(crate) async fn job_output_roots(
     State(discovery): State<JobDiscoveryService>,

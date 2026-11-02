@@ -6,7 +6,7 @@ use axum::{
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     Json,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::render as endpoints;
 use newvolim_protocol::{
     SceneChunksRequest, ScenePlanRequest, SceneSettings, SourcePlaneChunksRequest,
 };

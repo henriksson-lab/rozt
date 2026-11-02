@@ -1,7 +1,7 @@
 //! Typed tracking endpoint construction.
 
 use crate::transport::core::{route_path, route_target, RouteTarget};
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::tracking as endpoints;
 use newvolim_protocol::{
     GateDefinition, TrackingBandQuery, TrackingLineageQuery, TrackingOverviewQuery,
     TrackingSeriesQuery, TrackingTrailsQuery, TrailEvent, TrailSegment,

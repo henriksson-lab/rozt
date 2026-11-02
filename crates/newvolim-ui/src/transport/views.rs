@@ -1,5 +1,5 @@
 use crate::transport::core::{dataset_route_path, encode_path, route_path};
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::views as endpoints;
 
 pub(crate) fn movies_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::MoviesList>(origin, dataset)

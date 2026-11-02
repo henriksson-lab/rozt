@@ -42,7 +42,7 @@ pub(crate) async fn submit_job_batch(
 pub(crate) async fn job_batch_summary(
     State(state): State<JobBatchControlContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
     summarize_batch(&state, &identity.0, &path.id)
         .map(Json)
@@ -52,7 +52,7 @@ pub(crate) async fn job_batch_summary(
 pub(crate) async fn cancel_job_batch(
     State(state): State<JobBatchControlContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
     cancel_batch(&state, &identity.0, &path.id)
         .await

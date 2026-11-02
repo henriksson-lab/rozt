@@ -1,5 +1,5 @@
 use crate::transport::core::{dataset_route_path, empty_route_path, encode_path};
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::analysis as endpoints;
 use newvolim_protocol::ObjectRef;
 
 pub(crate) fn collections_url(origin: &str) -> String {

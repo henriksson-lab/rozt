@@ -15,7 +15,7 @@ use crate::jobs::application::operations::{
     label_preview_summary, label_preview_xy_tile, mutate_job, retry_job as retry, JobMutation,
     OperationsError, OperationsErrorKind,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::jobs as endpoints;
 
 fn operation_error_to_api(error: OperationsError) -> CanonicalApiError {
     let status = match error.kind {

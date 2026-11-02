@@ -1,5 +1,5 @@
 use crate::transport::core::{dataset_route_path, empty_route_path, route_path};
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::catalog as endpoints;
 
 pub(crate) fn auth_session_url(origin: &str) -> String {
     empty_route_path::<endpoints::AuthSessionRoute>(origin)

@@ -9,7 +9,7 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     Json,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::jobs as endpoints;
 use newvolim_protocol::{ModelAliasRequest, ModelArchiveRequest, SegmentationModelRevision};
 
 pub(crate) async fn list_models(

@@ -10,7 +10,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
 use crate::jobs::application::capabilities::{JobArtifactService, JobQueryService};
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::jobs as endpoints;
 pub(crate) async fn job_detail(
     State(jobs): State<JobQueryService>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,

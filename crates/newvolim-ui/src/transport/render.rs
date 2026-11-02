@@ -1,5 +1,5 @@
 use crate::transport::core::{dataset_route_path, route_path, websocket_target};
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::render as endpoints;
 use newvolim_protocol::{LayerChannelSummary, OrthogonalPlane};
 
 pub(crate) fn api_origin(

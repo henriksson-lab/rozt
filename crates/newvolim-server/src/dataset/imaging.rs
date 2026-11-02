@@ -8,7 +8,7 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     Json,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::render as endpoints;
 use newvolim_portable::routes::ChannelStateInputExt;
 use newvolim_portable::{
     routes::{portable_plane_line_profile, portable_xy_crop_rgba},

@@ -54,7 +54,7 @@ impl CollectionCropApplication {
     pub(crate) async fn render(
         &self,
         collection_id: CollectionId,
-        query: newvolim_api_contracts::endpoints::CollectionObjectCropQuery,
+        query: newvolim_api_contracts::domains::analysis::CollectionObjectCropQuery,
         dataset_root: PathBuf,
     ) -> Result<Vec<u8>, CollectionCropError> {
         let manifest = self

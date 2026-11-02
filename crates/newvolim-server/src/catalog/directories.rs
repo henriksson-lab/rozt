@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::catalog as endpoints;
 use newvolim_protocol::{CatalogCreateDirectoryRequest, CatalogDirectoryList};
 use std::path::{Path, PathBuf};
 

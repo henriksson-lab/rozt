@@ -28,7 +28,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::render as endpoints;
 use newvolim_protocol::{
     BinaryVolumeFrame, FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest,
     FrameSocketControlReply, FrameSocketRequest as SocketRequest, FrameTimings, RenderView,

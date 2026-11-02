@@ -13,7 +13,7 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     Json,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::analysis as endpoints;
 
 pub(crate) async fn list_collections(
     State(state): State<CollectionRouteState>,

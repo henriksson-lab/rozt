@@ -26,7 +26,7 @@ pub(crate) async fn create_upload(
 pub(crate) async fn get_upload(
     State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     uploads::status(state, identity.0, path.id)
         .await
@@ -37,11 +37,11 @@ pub(crate) async fn get_upload(
 pub(crate) async fn append_upload(
     State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadChunkPath>,
-    Query(query): Query<newvolim_api_contracts::endpoints::UploadOffsetQuery>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::UploadChunkPath>,
+    Query(query): Query<newvolim_api_contracts::domains::jobs::UploadOffsetQuery>,
     bytes: Bytes,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
-    let newvolim_api_contracts::endpoints::UploadChunkPath { id, index } = path;
+    let newvolim_api_contracts::domains::jobs::UploadChunkPath { id, index } = path;
     uploads::append(state, identity.0, id, index, query.offset, bytes)
         .await
         .map(Json)
@@ -51,7 +51,7 @@ pub(crate) async fn append_upload(
 pub(crate) async fn complete_upload(
     State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     uploads::complete(state, identity.0, path.id)
         .await
@@ -62,7 +62,7 @@ pub(crate) async fn complete_upload(
 pub(crate) async fn delete_upload(
     State(state): State<UploadApplicationContext>,
     Extension(identity): Extension<Identity>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::jobs::UploadPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
     uploads::remove(state, identity.0, path.id)
         .await

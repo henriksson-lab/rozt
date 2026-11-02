@@ -42,7 +42,7 @@ impl VesselTracingRouteState {
 /// Thin HTTP adapter. Source decoding, validation, and numerical tracing live in `application`.
 pub(crate) async fn preview(
     State(state): State<VesselTracingRouteState>,
-    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::DatasetPath>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::domains::graphs::DatasetPath>,
     Json(body): Json<PreviewRequest>,
 ) -> Result<Json<TraceGraphData>, CanonicalApiError> {
     let dataset = path.dataset;

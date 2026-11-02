@@ -9,7 +9,8 @@ use newvolim_protocol::{
     Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, PropertyBagEntry, PropertyKey,
     PropertyValue, TraceAlgorithmRecord, TraceGraphData, TraceGraphEdge, TraceGraphNode,
 };
-pub(super) type PreviewRequest = newvolim_api_contracts::endpoints::VesselTracingPreviewRequest;
+pub(super) type PreviewRequest =
+    newvolim_api_contracts::domains::graphs::VesselTracingPreviewRequest;
 pub(super) fn run(
     root: &std::path::Path,
     dataset: &str,

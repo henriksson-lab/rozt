@@ -384,8 +384,8 @@ fn model_evaluation(
             .map(|sample_id| {
                 let artifact = |role: &str| {
                     newvolim_api_contracts::render_path::<
-                        newvolim_api_contracts::endpoints::ModelsPreviewArtifact,
-                    >(&newvolim_api_contracts::endpoints::ModelArtifactPath {
+                        newvolim_api_contracts::domains::jobs::ModelsPreviewArtifact,
+                    >(&newvolim_api_contracts::domains::jobs::ModelArtifactPath {
                         model_id: model.model_id.clone(),
                         revision_id: model.revision_id.clone(),
                         role: role.into(),

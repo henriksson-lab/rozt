@@ -8,7 +8,7 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     Json,
 };
-use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::domains::render as endpoints;
 use newvolim_portable::session::LayerChannelSummary;
 use newvolim_protocol::{
     ChannelEdit, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
