@@ -1,9 +1,8 @@
 use crate::app_state::AppState;
-use crate::dataset::image_group::application::restore_comparison;
-use crate::dataset::image_group::overlays::placed_instance_overlays;
+use crate::dataset::image_group::application::{
+    ImageGroupApplication, ImageGroupError, ImageGroupErrorKind,
+};
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::image_group;
-use crate::server_services::scoped_blocking;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderValue, StatusCode},
@@ -16,6 +15,18 @@ use newvolim_protocol::{
     ImageInstanceTransformEdit, LayerVisibility,
 };
 use std::{collections::HashMap, time::Instant};
+
+fn application(state: &AppState) -> ImageGroupApplication {
+    ImageGroupApplication::new(state.sessions.clone(), state.features.clone())
+}
+
+fn application_error(error: ImageGroupError) -> CanonicalApiError {
+    let status = match error.kind {
+        ImageGroupErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        ImageGroupErrorKind::TaskFailed => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    CanonicalApiError::new(status, error.message)
+}
 
 /// Siblings share a container, not necessarily a field of view. Offer explicit selection;
 /// never automatically overlay equal-shaped images from different sites.
@@ -33,15 +44,11 @@ pub(crate) async fn dataset_image_group(
             .map(|(name, root)| (name.clone(), root.clone()))
             .collect()
     };
-    scoped_blocking(move || image_group::sibling_images(&root, registered))
+    application(&state)
+        .siblings(root, registered)
         .await
         .map(Json)
-        .map_err(|_| {
-            CanonicalApiError::from((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "image group task failed".to_owned(),
-            ))
-        })
+        .map_err(application_error)
 }
 
 pub(crate) async fn add_dataset_layer(
@@ -57,26 +64,18 @@ pub(crate) async fn add_dataset_layer(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let layer_dataset = layer.dataset_id;
     let instance_id = layer.instance_id;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || {
-        sessions.add_layer(
-            &dataset,
-            &root,
-            &layer_dataset,
-            &layer_root,
-            &source_revision,
-            &instance_id,
+    application(&state)
+        .add_layer(
+            dataset,
+            root,
+            layer_dataset,
+            layer_root,
+            source_revision,
+            instance_id,
         )
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
-    .map(Json)
+        .await
+        .map(Json)
+        .map_err(application_error)
 }
 
 pub(crate) async fn remove_dataset_layer(
@@ -84,17 +83,11 @@ pub(crate) async fn remove_dataset_layer(
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || sessions.remove_layer(&dataset, &root, layer))
+    application(&state)
+        .remove_layer(dataset, root, layer)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "session task failed".into(),
-            )
-        })?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
+        .map_err(application_error)
 }
 
 pub(crate) async fn move_dataset_layer(
@@ -103,17 +96,11 @@ pub(crate) async fn move_dataset_layer(
     Json(edit): Json<ImageInstanceOrderEdit>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || sessions.move_layer(&dataset, &root, layer, edit.direction))
+    application(&state)
+        .move_layer(dataset, root, layer, edit.direction)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "session task failed".into(),
-            )
-        })?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
+        .map_err(application_error)
 }
 
 pub(crate) async fn set_dataset_layer_transform(
@@ -122,19 +109,11 @@ pub(crate) async fn set_dataset_layer_transform(
     Json(edit): Json<ImageInstanceTransformEdit>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || {
-        sessions.set_layer_translation(&dataset, &root, layer, edit.translation_xyz)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session task failed".into(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
-    .map(Json)
+    application(&state)
+        .set_layer_translation(dataset, root, layer, edit.translation_xyz)
+        .await
+        .map(Json)
+        .map_err(application_error)
 }
 
 /// Validate every source and reconstruct the complete stack on a clone before one commit.
@@ -182,13 +161,10 @@ pub(crate) async fn restore_image_comparison(
         }
         sources.insert(image.dataset_id.clone(), source);
     }
-    let sessions = state.sessions.clone();
-    let layers = scoped_blocking(move || {
-        restore_comparison(&sessions, &dataset, &root, &snapshot, &sources)
-    })
-    .await
-    .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let layers = application(&state)
+        .restore(dataset, root, snapshot, sources)
+        .await
+        .map_err(application_error)?;
     Ok(Json(layers))
 }
 
@@ -218,17 +194,11 @@ pub(crate) async fn set_dataset_layer_placement(
             "image source revision changed; refresh before applying a pose".into(),
         )));
     }
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || sessions.set_layer_placement(&dataset, &root, layer, edit))
+    application(&state)
+        .set_layer_placement(dataset, root, layer, edit)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "placement task failed".into(),
-            )
-        })?
-        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))
         .map(Json)
+        .map_err(application_error)
 }
 
 /// Apply the identity-keyed state of the complete image stack as one validated transaction.
@@ -238,17 +208,11 @@ pub(crate) async fn set_dataset_image_display_state(
     Json(display): Json<ImageInstanceDisplayStateRequest>,
 ) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || sessions.set_image_display_state(&dataset, &root, display))
+    application(&state)
+        .set_display_state(dataset, root, display)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "session task failed".into(),
-            )
-        })?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
+        .map_err(application_error)
 }
 
 /// Replace one channel's transfer state; every later frame of the dataset renders it.
@@ -266,18 +230,10 @@ pub(crate) async fn apply_channel_edit(
     edit: ChannelEdit,
 ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || {
-        sessions.set_channel_state(&dataset, &root, edit.layer_id, edit.channel, edit.state)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+    application(state)
+        .set_channel(dataset, root, edit)
+        .await
+        .map_err(application_error)
 }
 
 /// Show or hide one image layer; every later frame of the dataset follows. With every image
@@ -299,16 +255,10 @@ pub(crate) async fn apply_layer_visibility(
     visible: bool,
 ) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || sessions.set_layer_visible(&dataset, &root, layer_id, visible))
+    application(state)
+        .set_layer_visible(dataset, root, layer_id, visible)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "session task failed".to_owned(),
-            )
-        })?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+        .map_err(application_error)
 }
 
 /// Upper bound on markers one request may ask for.
@@ -320,18 +270,11 @@ pub(crate) async fn dataset_instance_overlays(
     Json(requests): Json<Vec<newvolim_protocol::ImageInstanceOverlays>>,
 ) -> Result<BinaryRouteResponse<endpoints::DisplayInstanceOverlays>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let session = state
-        .sessions
-        .session_for(&dataset, &root)
-        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     let roots = state.catalog_snapshot()?.overlays.clone();
-    let features = state.features.clone();
-    let bytes = scoped_blocking(move || {
-        placed_instance_overlays(&session, &features, &roots, &requests).map(|m| m.encode())
-    })
-    .await
-    .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let bytes = application(&state)
+        .instance_overlays(dataset, root, roots, requests)
+        .await
+        .map_err(application_error)?;
     BinaryRouteResponse::<endpoints::DisplayInstanceOverlays>::from_parts(
         [
             (
@@ -358,36 +301,11 @@ pub(crate) async fn dataset_object_markers(
     let _ = query.v;
     let root = state.resolve_dataset(&dataset)?;
     let feature_root = state.resolve_features(&dataset)?;
-    let sessions = state.sessions.clone();
-    let features = state.features.clone();
     let started = Instant::now();
-    let bytes = scoped_blocking(move || {
-        let session = sessions.session_for(&dataset, &root)?;
-        let spacing = session
-            .portable_level_spacings()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-            .ok_or("object markers need level-zero spacing")?;
-        features
-            .overlays()
-            .scene_markers(
-                &feature_root,
-                &requests,
-                &labels,
-                spacing.map(f64::from),
-                budget,
-            )
-            .map(|set| set.encode())
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "object marker task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let bytes = application(&state)
+        .object_markers(dataset, root, feature_root, requests, labels, budget)
+        .await
+        .map_err(application_error)?;
     let timing = HeaderValue::try_from(format!(
         "markers;dur={:.3}",
         started.elapsed().as_secs_f64() * 1_000.0
