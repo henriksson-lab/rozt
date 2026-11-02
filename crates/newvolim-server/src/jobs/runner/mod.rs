@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     env, fs,
-    io::Read,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -30,12 +29,11 @@ use ngff_object_table::{
     ColumnRole, ColumnSpec, CoordinateColumn, DType, SpatialIndexSpec, TableSpec, TableWriter,
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
-use crate::{inspect_job, pyramid_job};
+use crate::inspect_job;
 
 mod execution_support;
-use execution_support::{now_ms, path_sha256, write_json_atomic};
+use execution_support::{now_ms, write_json_atomic};
 
 pub fn main() {
     if let Err(error) = run() {
@@ -310,6 +308,8 @@ pub(crate) fn execute_build_collection(
 
 #[cfg(feature = "job-collection")]
 mod collection;
+mod collection_embedding;
+mod collection_io;
 #[cfg(feature = "job-collection")]
 use collection::run_build_collection;
 
@@ -425,406 +425,19 @@ fn run_register_merge(
     Ok(())
 }
 
-enum ModelInvocation {
-    Cellpose(CellposeJobPayload),
-    Stardist(StardistJobPayload),
-}
+mod model_execution;
+use model_execution::{run_model_executable, ModelInvocation};
 
-struct ModelTargetLock(PathBuf);
+mod label_measurement;
+use label_measurement::run_label_measurement;
 
-impl Drop for ModelTargetLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
+mod pyramid;
+use pyramid::run_build_pyramid;
 
-impl ModelInvocation {
-    fn result_name(&self) -> &str {
-        match self {
-            Self::Cellpose(payload) => &payload.result_name,
-            Self::Stardist(payload) => &payload.result_name,
-        }
-    }
-}
-
-fn run_model_executable(
-    job_dir: &Path,
-    _progress_path: &Path,
-    manifest: &JobManifest,
-    input_root: &Path,
-    invocation: ModelInvocation,
-) -> Result<(), String> {
-    let executable = env::var_os("ROZT_MODEL_EXECUTABLE")
-        .map(PathBuf::from)
-        .ok_or("ROZT_MODEL_EXECUTABLE is not set")?;
-    let model = env::var_os("ROZT_MODEL_PATH")
-        .map(PathBuf::from)
-        .ok_or("ROZT_MODEL_PATH is not set")?;
-    let weights = env::var_os("ROZT_MODEL_WEIGHTS").map(PathBuf::from);
-    validate_implementation_artifact(manifest, &executable, &model, weights.as_deref())?;
-    let result_name = invocation.result_name().trim().to_owned();
-    let labels_root = input_root.join("labels");
-    fs::create_dir_all(&labels_root).map_err(|error| error.to_string())?;
-    let lock = labels_root.join(format!(".{result_name}.rozt.lock"));
-    let mut lock_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)
-        .map_err(|error| format!("lock model result {result_name}: {error}"))?;
-    serde_json::to_writer(&mut lock_file, &json!({"jobId":manifest.id}))
-        .map_err(|error| error.to_string())?;
-    lock_file.sync_all().map_err(|error| error.to_string())?;
-    let _target_lock = ModelTargetLock(lock.clone());
-    let metrics_path = job_dir.join("launch/model-runtime.json");
-
-    let mut command = Command::new(&executable);
-    command
-        .env("ROZT_JOB_METRICS_FILE", &metrics_path)
-        .arg("--zarr")
-        .arg(input_root)
-        .arg("--model")
-        .arg(&model)
-        .arg("--layer")
-        .arg(&result_name)
-        .arg("--workers")
-        .arg(manifest.resources.cpus_per_node.max(1).to_string());
-    match &invocation {
-        ModelInvocation::Cellpose(payload) => {
-            command
-                .arg("--channel")
-                .arg(payload.channel.to_string())
-                .arg("--halo")
-                .arg(payload.halo.to_string())
-                .arg("--blocks")
-                .arg(join_u32(&payload.blocks))
-                .arg("--empty-below")
-                .arg(payload.empty_below.to_string())
-                .arg("--cellprob-threshold")
-                .arg(payload.cellprob_threshold.to_string())
-                .arg("--flow-threshold")
-                .arg(payload.flow_threshold.to_string())
-                .arg("--min-size")
-                .arg(payload.minimum_size.to_string())
-                .arg("--batch-size")
-                .arg(payload.batch_size.to_string());
-            if let Some(diameter) = payload.diameter {
-                command.arg("--diameter").arg(diameter.to_string());
-            }
-        }
-        ModelInvocation::Stardist(payload) => {
-            command
-                .arg("--channel")
-                .arg(payload.channel.to_string())
-                .arg("--halo")
-                .arg(payload.halo.to_string())
-                .arg("--blocks")
-                .arg(join_u32(&payload.blocks))
-                .arg("--empty-below")
-                .arg(payload.empty_below.to_string())
-                .arg("--low")
-                .arg(payload.low.to_string())
-                .arg("--high")
-                .arg(payload.high.to_string());
-            if let Some(weights) = &weights {
-                command.arg("--weights").arg(weights);
-            }
-            if let Some(value) = payload.probability_threshold {
-                command.arg("--prob-threshold").arg(value.to_string());
-            }
-            if let Some(value) = payload.nms_threshold {
-                command.arg("--nms-threshold").arg(value.to_string());
-            }
-        }
-    }
-    let status = command
-        .status()
-        .map_err(|error| format!("launch model executable {}: {error}", executable.display()))?;
-    if !status.success() {
-        return Err(format!("model executable exited with {status}"));
-    }
-    let runtime_metrics = read_model_runtime_metrics(&metrics_path, &manifest.id)?;
-    for output in [
-        input_root.join("labels").join(&result_name),
-        input_root.join("tables").join(&result_name),
-    ] {
-        if output.is_dir() {
-            fs::write(
-                output.join(".rozt-job-owner.json"),
-                serde_json::to_vec(&json!({"jobId":manifest.id})).map_err(|e| e.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-        }
-    }
-    write_json_atomic(
-        &job_dir.join("result.json"),
-        &json!({"label":result_name,"table":result_name,"provenance":{
-            "jobId":manifest.id,"definition":manifest.definition_id,
-            "implementation":manifest.implementation_artifact,"model":manifest.model_artifact,
-            "weights":manifest.weights_artifact,"profile":manifest.resources,
-            "runtime":runtime_metrics,
-            "inputDataset":manifest.input_dataset,"payload":manifest.payload}}),
-    )?;
-    write_json_atomic(
-        &job_dir.join("launch/terminal.json"),
-        &json!({"atMs":now_ms(),"outcome":"succeeded","exitCode":0}),
-    )?;
-    Ok(())
-}
-
-fn read_model_runtime_metrics(path: &Path, job_id: &str) -> Result<serde_json::Value, String> {
-    let metrics: serde_json::Value = serde_json::from_slice(&fs::read(path).map_err(|error| {
-        format!(
-            "model executable did not publish runtime metrics {}: {error}",
-            path.display()
-        )
-    })?)
-    .map_err(|error| format!("parse model runtime metrics {}: {error}", path.display()))?;
-    if metrics.get("schema").and_then(serde_json::Value::as_str) != Some("rozt.model-runtime/v1")
-        || metrics.get("jobId").and_then(serde_json::Value::as_str) != Some(job_id)
-    {
-        return Err("model runtime metrics have the wrong schema or job identity".into());
-    }
-    Ok(metrics)
-}
-
-fn join_u32(values: &[u32]) -> String {
-    values
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn run_label_measurement(
-    job_dir: &Path,
-    progress_path: &Path,
-    manifest: &JobManifest,
-    input_root: &Path,
-    payload: MeasureLabelsJobPayload,
-) -> Result<(), String> {
-    let started = now_ms();
-    let mut progress = blockflow_progress::StreamWriter::create(
-        progress_path,
-        json!({
-            "type":"run_started","schema":blockflow_progress::SCHEMA,
-            "version":blockflow_progress::VERSION,"level":"blocks","run":manifest.id,
-            "t_unix_ms":started,"strategy":"label-measurement-local-process",
-            "resources":manifest.resources,"volume":[1,1,1],"tasks":1,
-            "phases":[{"phase":0,"grid":[1,1,1],"blocks":1,
-                "ops":[{"slot":0,"name":"measure label objects"}]}]
-        }),
-    )
-    .map_err(|error| error.to_string())?;
-    progress
-        .event(json!({"type":"task_admitted","phase":0,"index":[0,0,0]}), 1)
-        .map_err(|error| error.to_string())?;
-    let pyramid = blockflow::ome_zarr::OmeVolumePyramid::open(
-        input_root,
-        payload.channel as usize,
-        payload.timepoint as usize,
-    )
-    .map_err(|error| error.to_string())?;
-    let published = blockflow::label_publish::publish_object_table_for_label(
-        &pyramid,
-        payload.label_name.trim(),
-        payload.result_name.trim(),
-        &manifest.id,
-        payload.replace,
-    )
-    .map_err(|error| error.to_string())?;
-    progress
-        .event(json!({"type":"block_written","phase":0,"index":[0,0,0]}), 2)
-        .map_err(|error| error.to_string())?;
-    progress
-        .write(
-            &json!({"type":"run_finished","t_unix_ms":now_ms(),
-                "elapsed_ms":now_ms().saturating_sub(started),"outcome":"ok","tasks":1,
-                "done":[1],"events":2,"listener_faults":0}),
-            true,
-        )
-        .map_err(|error| error.to_string())?;
-    write_json_atomic(
-        &job_dir.join("result.json"),
-        &json!({"table":published.name,"objects":published.objects,"provenance":{
-            "jobId":manifest.id,"definition":manifest.definition_id,
-            "inputDataset":manifest.input_dataset,"profile":manifest.resources,
-            "payload":payload}}),
-    )?;
-    write_json_atomic(
-        &job_dir.join("launch/terminal.json"),
-        &json!({"atMs":now_ms(),"outcome":"succeeded","exitCode":0}),
-    )?;
-    println!("table={}\nobjects={}", published.name, published.objects);
-    Ok(())
-}
-
-fn run_build_pyramid(
-    job_dir: &Path,
-    progress_path: &Path,
-    manifest: &JobManifest,
-    input_root: &Path,
-    payload: BuildPyramidJobPayload,
-) -> Result<(), String> {
-    let outcome = pyramid_job::run(
-        pyramid_job::RunContext {
-            job_dir,
-            progress_path,
-            manifest,
-            input_root,
-        },
-        &payload,
-    )?;
-    let image_group = match outcome.image_group.strip_prefix(input_root) {
-        Ok(relative) if relative.as_os_str().is_empty() => ".".to_owned(),
-        Ok(relative) => relative.display().to_string(),
-        Err(_) => outcome.image_group.display().to_string(),
-    };
-    write_json_atomic(
-        &job_dir.join("result.json"),
-        &json!({"addedLevels":outcome.added,"levels":outcome.levels,
-            "imageGroup":image_group,"layout":outcome.layout,"uncompressedBytes":outcome.bytes,
-            "provenance":{"jobId":manifest.id,"definition":manifest.definition_id,
-            "inputDataset":manifest.input_dataset,"profile":manifest.resources,
-            "payload":payload}}),
-    )?;
-    write_json_atomic(
-        &job_dir.join("launch/terminal.json"),
-        &json!({"atMs":now_ms(),"outcome":"succeeded","exitCode":0}),
-    )?;
-    println!(
-        "added_levels={:?}\nlevels={}\nlayout={}",
-        outcome.added, outcome.levels, outcome.layout
-    );
-    Ok(())
-}
-
-fn validate_artifact(manifest: &JobManifest) -> Result<(), String> {
-    let artifact = manifest
-        .artifact
-        .as_ref()
-        .ok_or("job manifest has no executable artifact identity")?;
-    if artifact.kind != JobArtifactKind::Executable {
-        return Err("external runner manifest does not name an executable artifact".into());
-    }
-    let executable = env::current_exe().map_err(|error| format!("locate job runner: {error}"))?;
-    let actual = executable_sha256(&executable)?;
-    if actual != artifact.sha256 {
-        return Err(format!(
-            "job runner digest differs from manifest artifact {}",
-            artifact.identity
-        ));
-    }
-    Ok(())
-}
-
-fn validate_implementation_artifact(
-    manifest: &JobManifest,
-    executable: &Path,
-    model: &Path,
-    weights: Option<&Path>,
-) -> Result<(), String> {
-    let artifact = manifest
-        .implementation_artifact
-        .as_ref()
-        .ok_or("model job manifest has no implementation artifact identity")?;
-    if artifact.kind != JobArtifactKind::Executable
-        || artifact.identity != executable.display().to_string()
-        || artifact.sha256 != executable_sha256(executable)?
-    {
-        return Err(
-            "configured model executable differs from the immutable manifest artifact".into(),
-        );
-    }
-    let model_artifact = manifest
-        .model_artifact
-        .as_ref()
-        .ok_or("model job manifest has no model artifact identity")?;
-    if model_artifact.kind != JobArtifactKind::Model
-        || model_artifact.identity != model.display().to_string()
-        || model_artifact.sha256 != path_sha256(model)?
-    {
-        return Err("configured model differs from the immutable manifest artifact".into());
-    }
-    match (&manifest.weights_artifact, weights) {
-        (None, None) => {}
-        (Some(artifact), Some(path))
-            if artifact.kind == JobArtifactKind::Model
-                && artifact.identity == path.display().to_string()
-                && artifact.sha256 == path_sha256(path)? => {}
-        _ => {
-            return Err(
-                "configured model weights differ from the immutable manifest artifact".into(),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn validate_executable_implementation(
-    manifest: &JobManifest,
-    executable: &Path,
-) -> Result<(), String> {
-    let artifact = manifest
-        .implementation_artifact
-        .as_ref()
-        .ok_or("job manifest has no implementation artifact identity")?;
-    if artifact.kind != JobArtifactKind::Executable
-        || artifact.identity != executable.display().to_string()
-        || artifact.sha256 != executable_sha256(executable)?
-    {
-        return Err("configured executable differs from the immutable manifest artifact".into());
-    }
-    Ok(())
-}
-
-fn executable_sha256(executable: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(executable)
-        .map_err(|error| format!("open executable {}: {error}", executable.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("hash job runner: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-fn validate_compute_environment(manifest: &JobManifest) -> Result<(), String> {
-    let resources = &manifest.resources;
-    let expected = [
-        (
-            "ROZT_MAX_MEMORY_PER_NODE_BYTES",
-            resources.maximum_memory_per_node,
-        ),
-        ("ROZT_CPUS_PER_NODE", u64::from(resources.cpus_per_node)),
-        ("ROZT_GPUS_PER_NODE", u64::from(resources.gpus_per_node)),
-        ("ROZT_WALL_TIME_SECONDS", resources.wall_time_seconds),
-        ("ROZT_SCRATCH_BYTES", resources.scratch_bytes),
-    ];
-    for (name, manifest_value) in expected {
-        let environment_value = env::var(name)
-            .map_err(|_| format!("{name} is not set"))?
-            .parse::<u64>()
-            .map_err(|error| format!("invalid {name}: {error}"))?;
-        if environment_value != manifest_value {
-            return Err(format!(
-                "manifest value {manifest_value} differs from {name}={environment_value}"
-            ));
-        }
-    }
-    if env::var("ROZT_COMPUTE_PROFILE_ID").ok().as_deref() != Some(resources.profile_id.as_str()) {
-        return Err("manifest and environment compute profile IDs differ".into());
-    }
-    if env::var("ROZT_GPU_KIND").ok().as_deref() != resources.gpu_kind.as_deref() {
-        return Err("manifest and environment GPU kinds differ".into());
-    }
-    Ok(())
-}
+mod artifact_validation;
+use artifact_validation::{
+    validate_artifact, validate_compute_environment, validate_executable_implementation,
+};
 
 #[derive(Clone)]
 struct AcceptedInstance {

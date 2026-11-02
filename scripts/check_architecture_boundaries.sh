@@ -1159,6 +1159,29 @@ if rg -n 'crate::jobs::store::definition_registry::(DEFINITION_REGISTRY|definiti
     status=1
 fi
 
+# Compute backends and runner adapters have one physical owner each. Keeping their implementations
+# out of the registry/composition roots prevents the old mixed files from silently growing back.
+if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?struct[[:space:]]+LocalProcessBackend\b' \
+    crates/newvolim-server/src/batch_backend.rs \
+    crates/newvolim-server/src/batch_backend/slurm.rs >/dev/null; then
+    echo 'local process backend escaped batch_backend/local.rs' >&2
+    status=1
+fi
+
+if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?struct[[:space:]]+(SlurmBackend|SlurmBackendConfig)\b' \
+    crates/newvolim-server/src/batch_backend.rs \
+    crates/newvolim-server/src/batch_backend/local.rs >/dev/null; then
+    echo 'Slurm backend escaped batch_backend/slurm.rs' >&2
+    status=1
+fi
+
+if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+(run_external_model|validate_runner_artifact|validate_model_artifact|run_label_measurement|run_pyramid_job|compute_collection_embedding|read_table_f64|read_table_u64)\b' \
+    crates/newvolim-server/src/jobs/runner/mod.rs \
+    crates/newvolim-server/src/jobs/runner/collection.rs >/dev/null; then
+    echo 'specialized runner implementation returned to a runner composition/assembly root' >&2
+    status=1
+fi
+
 if rg -n '^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?fn[[:space:]]+(viewer_links|legacy_string|legacy_u64|legacy_dataset|decode_legacy_result|legacy_viewer_links|decode_legacy_execution_event|payload_schema|model_artifact|compiled_in_server_artifact|memory_permits)\b' \
     crates/newvolim-server/src/jobs/store/mod.rs >/dev/null; then
     echo 'legacy, artifact identity, and store policy helpers must remain in canonical owners' >&2
