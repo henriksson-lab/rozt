@@ -224,8 +224,8 @@ impl Session {
                     true,
                 ),
             );
-            self.status
-                .set("Saving SAM prompts, then updating the preview…".into());
+            self.shell
+                .status("Saving SAM prompts, then updating the preview…");
             if !segmentation.area_save_inflight().get_untracked() {
                 segmentation.apply(crate::app::services::segmentation_store::SegmentationCommand::AreaSaveDirtyChanged(true));
                 self.save_sam_work_area();

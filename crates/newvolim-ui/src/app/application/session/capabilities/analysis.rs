@@ -273,8 +273,8 @@ impl SessionCapabilities {
                         return;
                     }
                     self.analysis
-                        .status
-                        .set(format!("{} observations", manifest.observation_count));
+                        .shell
+                        .status(format!("{} observations", manifest.observation_count));
                     let embedding = manifest.embeddings.first().map(|item| item.id.0.clone());
                     let first_measurement = manifest
                         .columns
@@ -968,12 +968,12 @@ impl super::AnalysisController {
     }
 
     fn set_status(self, message: impl Into<String>) {
-        self.status.set(message.into());
+        self.shell.status(message);
     }
 
     fn fail(self, message: impl Into<String>) {
         let message = message.into();
         web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&message));
-        self.error.set(Some(message));
+        self.shell.error(Some(message));
     }
 }

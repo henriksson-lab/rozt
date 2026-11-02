@@ -248,17 +248,17 @@ impl Session {
             super::instance_overlays::InstanceOverlayRenderController::new();
         let proofread = super::proofread_controller::ProofreadController::new(resources);
         let plate = PlateDomainStore::new();
-        let status = RwSignal::new("Not connected".into());
-        let error = RwSignal::new(None);
-        let notice = RwSignal::new(None);
-        let busy = RwSignal::new(false);
-        let shell = super::shell_effects::SessionShellEffects::new(status, error);
+        let shell = super::shell_controller::SessionShellController::new();
+        let status = shell.status_projection();
+        let error = shell.error_projection();
+        let notice = shell.notice_projection();
+        let busy = shell.busy_projection();
         let route = RouteStore::new(WorkspaceRoute::parse(
             &window().location().search().unwrap_or_default(),
         ));
         Self {
             capabilities: super::capabilities::SessionCapabilities::new(
-                route, origin, requests, plate, catalog, analysis, status, error,
+                route, origin, requests, plate, catalog, analysis, shell,
             ),
             analysis,
             origin,
@@ -285,7 +285,7 @@ impl Session {
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
             plate,
-            layout_tick: RwSignal::new(0),
+            layout_tick: shell.layout_revision(),
             status,
             error,
             notice,
@@ -297,7 +297,7 @@ impl Session {
     pub(in crate::app) fn fail(self, message: impl Into<String>) {
         let message = message.into();
         web_sys::console::error_1(&JsValue::from_str(&message));
-        self.error.set(Some(message.to_string()));
+        self.shell.error(Some(message.to_string()));
     }
 
     pub(in crate::app) fn volume_lifecycle_pending(self) -> bool {
@@ -336,7 +336,7 @@ impl Session {
                 .measurements()
                 .feature_loading()
                 .get_untracked();
-        self.busy.set(busy);
+        self.shell.busy(busy);
     }
 
     fn begin_auth_request(self) -> (String, u64, u64) {
@@ -351,8 +351,8 @@ impl Session {
 
     pub(in crate::app) fn login(self, username: String, password: String) {
         let (origin, connection, request_generation) = self.begin_auth_request();
-        self.error.set(None);
-        self.status.set("Signing in…".into());
+        self.shell.clear_error();
+        self.shell.status("Signing in…");
         spawn_local(async move {
             let request = LoginRequest { username, password };
             let target =
@@ -382,8 +382,8 @@ impl Session {
     /// Sign in as the server's passwordless guest.
     pub(in crate::app) fn login_guest(self) {
         let (origin, connection, request_generation) = self.begin_auth_request();
-        self.error.set(None);
-        self.status.set("Signing in as guest…".into());
+        self.shell.clear_error();
+        self.shell.status("Signing in as guest…");
         spawn_local(async move {
             let target =
                 crate::api::core::route_target::<newvolim_api_contracts::endpoints::AuthGuest>(
@@ -607,7 +607,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         let connection = self.request_authority().connection_generation();
         let request_generation = self.begin_catalog_refresh_request();
-        self.status.set("Refreshing image metadata…".into());
+        self.shell.status("Refreshing image metadata…");
         spawn_local(async move {
             let target = crate::api::core::route_target::<
                 newvolim_api_contracts::endpoints::DatasetsMetadataRefresh,
@@ -625,7 +625,7 @@ impl Session {
                         && self.catalog_refresh_request_is_current(request_generation) =>
                 {
                     self.apply_dataset_list(list);
-                    self.status.set("Image metadata refreshed".into());
+                    self.shell.status("Image metadata refreshed");
                 }
                 Err(message)
                     if self.accepts_connection(connection, &origin)

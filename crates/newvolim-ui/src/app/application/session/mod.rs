@@ -30,7 +30,7 @@ mod resources;
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam;
 mod scene;
-mod shell_effects;
+mod shell_controller;
 pub(in crate::app) mod surface_controller;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
@@ -131,7 +131,7 @@ pub(in crate::app) struct Session {
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
     instance_overlay_render: instance_overlays::InstanceOverlayRenderController,
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
-    pub(in crate::app) shell: shell_effects::SessionShellEffects,
+    pub(in crate::app) shell: shell_controller::SessionShellController,
     pub(in crate::app) job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
     /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
@@ -146,16 +146,17 @@ pub(in crate::app) struct Session {
     /// Explicit navigation lifecycle. Dataset metadata may provide a shape before any view has
     /// chosen a focus, so shape availability cannot stand in for initialized navigation.
     /// Bumped on window resize so pane geometry recomputes.
-    pub(in crate::app) layout_tick: RwSignal<u32>,
-    pub(in crate::app) status: RwSignal<String>,
-    pub(in crate::app) error: RwSignal<Option<String>>,
+    /// Read-only shell projections. All mutation is routed through `shell` commands.
+    pub(in crate::app) layout_tick: ReadSignal<u32>,
+    pub(in crate::app) status: ReadSignal<String>,
+    pub(in crate::app) error: ReadSignal<Option<String>>,
     /// A sticky note in the status line (why the renderer fell back), cleared on the next
     /// renderer or view change.
-    pub(in crate::app) notice: RwSignal<Option<String>>,
+    pub(in crate::app) notice: ReadSignal<Option<String>>,
     /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
     pub(in crate::app) panel_open: RwSignal<bool>,
-    pub(in crate::app) busy: RwSignal<bool>,
+    pub(in crate::app) busy: ReadSignal<bool>,
 }
 
 impl std::ops::Deref for Session {
@@ -199,22 +200,22 @@ impl Session {
             self.panel_open.set(state.panel_open);
         }
         if state.layout_revision != before.layout_revision {
-            self.layout_tick.set(state.layout_revision);
+            self.shell.layout_changed();
         }
         if state.origin_entry != before.origin_entry {
             self.origin_entry.set(state.origin_entry);
         }
         if state.status != before.status {
-            self.status.set(state.status);
+            self.shell.status(state.status);
         }
         if state.error != before.error {
-            self.error.set(state.error);
+            self.shell.error(state.error);
         }
         if state.notice != before.notice {
-            self.notice.set(state.notice);
+            self.shell.notice(state.notice);
         }
         if state.busy != before.busy {
-            self.busy.set(state.busy);
+            self.shell.busy(state.busy);
         }
     }
 
@@ -279,9 +280,9 @@ impl Session {
             .with_tabs(|owners| owners.rotate_connection_epoch());
         self.analysis.retire_requests();
         self.origin.set(origin.clone());
-        self.error.set(None);
+        self.shell.clear_error();
         self.auth_checked.set(false);
-        self.status.set(format!("Connecting to {origin}…"));
+        self.shell.status(format!("Connecting to {origin}…"));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let auth_target = crate::api::core::route_target::<
@@ -307,7 +308,7 @@ impl Session {
             self.auth_session.set(Some(auth.clone()));
             self.auth_checked.set(true);
             if auth.required && !auth.authenticated {
-                self.status.set("Login required".into());
+                self.shell.status("Login required");
                 return;
             }
             self.open_jobs_socket();
@@ -359,7 +360,7 @@ impl Session {
                 }
                 Err(_) => return,
             }
-            self.status.set(format!("Listing datasets at {origin}…"));
+            self.shell.status(format!("Listing datasets at {origin}…"));
             let datasets = match crate::api::core::route_target::<
                 newvolim_api_contracts::endpoints::ListDatasets,
             >(&origin, &empty, &empty)
@@ -369,14 +370,14 @@ impl Session {
             };
             match datasets {
                 Ok(list) if self.accepts_connection(connection_generation, &origin) => {
-                    self.status
-                        .set(format!("{} datasets at {origin}", list.entries.len()));
+                    self.shell
+                        .status(format!("{} datasets at {origin}", list.entries.len()));
                     let wanted_route =
                         WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
                     self.route.restore(wanted_route.clone());
                     self.apply_dataset_list(list);
                     if let Some(token) = wanted_route.shared_view.clone() {
-                        self.status.set("Opening shared view…".into());
+                        self.shell.status("Opening shared view…");
                         let shared = match crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::SharedViewsGet,
                         >(
@@ -441,10 +442,10 @@ impl Session {
         let origin = self.origin.get_untracked();
         let connection_generation = self.request_authority().connection_generation();
         let request_generation = self.begin_catalog_refresh_request();
-        self.status.set(if full {
-            "Starting full catalog audit…".into()
+        self.shell.status(if full {
+            "Starting full catalog audit…"
         } else {
-            "Starting incremental catalog scan…".into()
+            "Starting incremental catalog scan…"
         });
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -467,7 +468,7 @@ impl Session {
                         {
                             return;
                         }
-                        self.status.set(format!("Catalog: {}…", scan.phase));
+                        self.shell.status(format!("Catalog: {}…", scan.phase));
                         gloo_timers::future::TimeoutFuture::new(250).await;
                         let status = crate::api::core::route_target::<
                             newvolim_api_contracts::endpoints::DatasetsScanStatus,
@@ -510,7 +511,7 @@ impl Session {
                         {
                             let count = list.entries.len();
                             self.apply_dataset_list(list);
-                            self.status.set(format!(
+                            self.shell.status(format!(
                                 "Found {count} datasets in {:.2} s · {} metadata reused · {} read",
                                 scan.elapsed_ms.unwrap_or(0) as f64 / 1000.0,
                                 scan.metadata_reused,
@@ -628,8 +629,8 @@ impl Session {
                 owner.render.apply(RenderCommand::SocketDetached);
                 owner.render.apply(RenderCommand::SocketSceneCleared);
             }
-            self.status.set(
-                "Dataset was republished; cached state is read-only until you reload it".into(),
+            self.shell.status(
+                "Dataset was republished; cached state is read-only until you reload it",
             );
             return false;
         }
@@ -669,11 +670,11 @@ impl Session {
                 .presentation()
                 .apply(PresentationCommand::PreviousPaneRemembered(None));
         }
-        self.error.set(None);
+        self.shell.clear_error();
         self.resources
             .runtime()
             .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(None));
-        self.status.set(format!("Opening {route_name}…"));
+        self.shell.status(format!("Opening {route_name}…"));
         self.resources
             .presentation()
             .apply(PresentationCommand::DefaultViewPending(
@@ -695,7 +696,7 @@ impl Session {
         }
         self.open_socket();
         if had_cached {
-            self.status.set(format!(
+            self.shell.status(format!(
                 "Restored cached view for {route_name}; refreshing metadata…"
             ));
         }
@@ -1396,7 +1397,7 @@ impl Session {
     }
 
     pub fn set_renderer(self, renderer: Renderer) {
-        self.notice.set(None);
+        self.shell.notice(None);
         if self.resources.presentation().renderer().get_untracked() != renderer {
             self.resources
                 .presentation()
@@ -1406,7 +1407,7 @@ impl Session {
     }
 
     pub fn set_view_mode(self, mode: ViewMode) {
-        self.notice.set(None);
+        self.shell.notice(None);
         self.resources
             .presentation()
             .apply(PresentationCommand::ViewSelected(mode));
@@ -1443,7 +1444,7 @@ impl Session {
         // The mode's classes and hidden panes must reach browser layout before anything reads
         // clientWidth/clientHeight for the replacement geometry.
         request_animation_frame(move || {
-            self.layout_tick.update(|tick| *tick += 1);
+            self.shell.layout_changed();
             self.request_volume();
         });
     }
@@ -1546,7 +1547,7 @@ impl Session {
             js_sys::Date::now(),
             self.resources.workspace().layers.get_untracked().len()
         );
-        self.status.set(format!("Adding layer {layer_dataset}…"));
+        self.shell.status(format!("Adding layer {layer_dataset}…"));
         self.queue_scene_mutation(SceneMutation::Add(ImageInstanceAddRequest {
             dataset_id: layer_dataset,
             instance_id,

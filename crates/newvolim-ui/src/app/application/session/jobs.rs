@@ -574,8 +574,8 @@ impl Session {
         };
         if job.state == JobLifecycleState::Succeeded {
             self.job_store.presentation().clear_pyramid();
-            self.notice
-                .set(Some(format!("Pyramid built: {}", job.progress.message)));
+            self.shell
+                .notice(Some(format!("Pyramid built: {}", job.progress.message)));
             if self.dataset.get_untracked().as_deref() == Some(tracked.dataset.as_str()) {
                 self.reload_dataset();
             }
@@ -1089,8 +1089,8 @@ impl Session {
             );
         }
         self.clear_ui_error();
-        self.status
-            .set(format!("Clearing {} completed jobs…", completed.len()));
+        self.shell
+            .status(format!("Clearing {} completed jobs…", completed.len()));
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let result = match crate::api::core::route_target::<
@@ -1107,8 +1107,8 @@ impl Session {
                 Ok(cleared) => {
                     let cleared = cleared.into_iter().collect::<HashSet<_>>();
                     self.job_store.domain().jobs_retired(&cleared);
-                    self.status
-                        .set(format!("Cleared {} completed jobs", cleared.len()));
+                    self.shell
+                        .status(format!("Cleared {} completed jobs", cleared.len()));
                 }
                 Err(message) => {
                     // The request may have failed after a partial server-side change. Re-read

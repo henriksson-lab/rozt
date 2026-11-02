@@ -289,7 +289,7 @@ impl Session {
                         );
                     }
                     if active {
-                        self.error.set(None);
+                        self.shell.clear_error();
                     }
                 }
                 Err(message) if active => self.fail(message.to_string()),
@@ -410,7 +410,7 @@ impl Session {
             if self.dataset.get_untracked().is_none() {
                 return;
             }
-            self.status.set("Frame socket closed; reconnecting…".into());
+            self.shell.status("Frame socket closed; reconnecting…");
             let reconnect_identity = close_identity.clone();
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(750).await;
@@ -430,7 +430,7 @@ impl Session {
             if render.transport().generation() == generation
                 && self.workspace_requests.accepts(&error_identity)
             {
-                self.status.set("Frame socket error; reconnecting…".into());
+                self.shell.status("Frame socket error; reconnecting…");
             }
         });
         ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -736,8 +736,8 @@ impl Session {
                         ),
                     );
                     self.update_busy();
-                    self.error.set(None);
-                    self.status.set(summary);
+                    self.shell.clear_error();
+                    self.shell.status(summary);
                     if render.invalidation().browser_dirty() {
                         self.request_volume();
                     }
@@ -770,7 +770,7 @@ impl Session {
                     // No WebGPU, or a failed pass: say so and go back to server frames rather
                     // than leave the 3D pane empty.
                     web_sys::console::error_1(&JsValue::from_str(&message));
-                    self.notice.set(Some(format!(
+                    self.shell.notice(Some(format!(
                         "WebGPU render failed: {message}. Showing server frames."
                     )));
                     self.resources.presentation().apply(
@@ -981,7 +981,7 @@ impl Session {
                 StepOutcome::Planned => {
                     let missing = client.missing_chunks();
                     fetched += missing.len();
-                    self.status.set(format!(
+                    self.shell.status(format!(
                         "Browser residency: pass {passes}, fetching {} chunks…",
                         missing.len()
                     ));
@@ -1390,7 +1390,7 @@ impl Session {
                     if !self.workspace_requests.accepts(&identity) {
                         return;
                     }
-                    self.error.set(None);
+                    self.shell.clear_error();
                     let presented_ms = js_sys::Date::now();
                     let present_fps = render
                         .interaction()
@@ -1417,7 +1417,7 @@ impl Session {
                     let dropped = (dropped > 0)
                         .then(|| format!("; {dropped} superseded"))
                         .unwrap_or_default();
-                    self.status.update(|status| {
+                    self.shell.update_status(|status| {
                         *status = format!(
                             "{status}; visible {visible_ms:.0} ms (delivery {delivery_ms:.0}, decode {decode_ms:.1}, draw {draw_ms:.1}){fps}{dropped}"
                         );
@@ -1643,7 +1643,7 @@ impl Session {
                 })
                 .unwrap_or_default();
             let cache = frame.cache;
-            self.status.set(format!(
+            self.shell.status(format!(
                 "Server volume {} via {} ({}) in {:.0} ms{}{}{}{}{}{}{}",
                 match frame.progress {
                     newvolim_protocol::FrameProgress::Preview => "preview",
@@ -1850,8 +1850,8 @@ impl Session {
         spawn_local(async move {
             if write_browser_clipboard(&text).await.is_ok() {
                 if self.workspace_requests.accepts(&identity) {
-                    self.status.set("View position copied".into());
-                    self.error.set(None);
+                    self.shell.status("View position copied");
+                    self.shell.clear_error();
                 }
                 return;
             }
@@ -1864,8 +1864,8 @@ impl Session {
             };
             match write_legacy_browser_clipboard(&text) {
                 Ok(()) => {
-                    self.status.set("View position copied".into());
-                    self.error.set(None);
+                    self.shell.status("View position copied");
+                    self.shell.clear_error();
                     let _ = window.alert_with_message("View position copied to the clipboard.");
                 }
                 Err(message) => {
@@ -1977,8 +1977,8 @@ impl Session {
                     return;
                 }
             }
-            self.error.set(None);
-            self.status.set("View position pasted".into());
+            self.shell.clear_error();
+            self.shell.status("View position pasted");
         });
     }
 
@@ -2030,7 +2030,7 @@ impl Session {
 
     pub(in crate::app) fn relayout(self) {
         request_animation_frame(move || {
-            self.layout_tick.update(|tick| *tick += 1);
+            self.shell.layout_changed();
             self.request_volume();
         });
     }
@@ -2181,11 +2181,11 @@ impl Session {
                         runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated);
                         if active {
                             self.refresh_peer_annotations();
-                            self.status.set(ticket.mutation.success_status().into());
+                            self.shell.status(ticket.mutation.success_status());
                         }
                     }
                     if active {
-                        self.error.set(None);
+                        self.shell.clear_error();
                     }
                 }
                 Err(message) if active => {
@@ -2391,7 +2391,7 @@ impl Session {
                 })
                 .collect(),
         };
-        self.status.set("Applying image display state…".into());
+        self.shell.status("Applying image display state…");
         self.queue_scene_mutation(SceneMutation::CompleteState(request));
     }
 }

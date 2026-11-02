@@ -344,7 +344,7 @@ impl Session {
                     Renderer::Server,
                 ),
             );
-            self.notice.set(Some(
+            self.shell.notice(Some(
                 "Movie preview uses the deterministic server renderer".into(),
             ));
         }
@@ -1078,7 +1078,7 @@ impl Session {
                     .as_ref()
                     .is_some_and(|identity| self.workspace_requests.accepts(identity))
                 {
-                    self.layout_tick.update(|tick| *tick += 1);
+                    self.shell.layout_changed();
                     runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::LayoutReadinessChanged(
                         true,
                     ));
@@ -1090,7 +1090,7 @@ impl Session {
         } else {
             format!("; {}", warnings.join("; "))
         };
-        self.status.set(format!(
+        self.shell.status(format!(
             "Applied shared view ({applied_channels} channel settings){suffix}"
         ));
     }
@@ -1120,8 +1120,8 @@ impl Session {
             return;
         };
         let commands = self.resources.workspace().commands();
-        self.status
-            .set("Validating comparison sources and restoring placement…".into());
+        self.shell
+            .status("Validating comparison sources and restoring placement…");
         spawn_local(async move {
             let result = async {
                 let target = crate::api::core::route_target::<

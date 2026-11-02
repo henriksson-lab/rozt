@@ -409,8 +409,8 @@ impl Session {
                 .annotations()
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamArea));
         }
-        self.status
-            .set(format!("Deleting SAM work area ‘{}’…", area.name));
+        self.shell
+            .status(format!("Deleting SAM work area ‘{}’…", area.name));
         let origin = self.origin.get_untracked();
         let request_identity = self.workspace_requests.identity();
         let annotations = self.resources.annotations();
@@ -549,8 +549,8 @@ impl Session {
             .iter()
             .any(|class| class.name.eq_ignore_ascii_case(&name))
         {
-            self.status
-                .set(format!("Annotation type ‘{name}’ already exists"));
+            self.shell
+                .status(format!("Annotation type ‘{name}’ already exists"));
             return;
         }
         let class_id = schema
@@ -602,8 +602,8 @@ impl Session {
             ),
         );
         self.queue_sam_work_area_save();
-        self.status
-            .set(format!("Annotation type ‘{name}’ selected"));
+        self.shell
+            .status(format!("Annotation type ‘{name}’ selected"));
     }
 
     pub(in crate::app) fn rename_sam_annotation_type(self) {
@@ -637,8 +637,8 @@ impl Session {
             .iter()
             .any(|class| class.class_id != class_id && class.name.eq_ignore_ascii_case(&name))
         {
-            self.status
-                .set(format!("Annotation type ‘{name}’ already exists"));
+            self.shell
+                .status(format!("Annotation type ‘{name}’ already exists"));
             return;
         }
         if let Some(class) = schema
@@ -654,8 +654,8 @@ impl Session {
                 ),
             );
             self.queue_sam_work_area_save();
-            self.status
-                .set(format!("Annotation type renamed to ‘{name}’"));
+            self.shell
+                .status(format!("Annotation type renamed to ‘{name}’"));
         }
     }
 

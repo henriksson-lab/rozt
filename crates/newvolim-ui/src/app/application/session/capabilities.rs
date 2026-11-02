@@ -7,6 +7,7 @@
 use crate::api::{ObjectColumn, OrthogonalPlane as Plane, ReviewOperation};
 use crate::api::{SamWorkAreaChannel, SamWorkAreaImageRecipe};
 use crate::app::application::session::requests::SessionRequestAuthority;
+use crate::app::application::session::shell_controller::SessionShellController;
 use crate::app::core::route_store::{RouteCommand, RouteStore};
 use crate::app::services::analysis_store::AnalysisDomainStore;
 use crate::app::services::plate_store::PlateDomainStore;
@@ -27,8 +28,7 @@ pub(in crate::app) struct AnalysisController {
     store: AnalysisDomainStore,
     origin: RwSignal<String>,
     requests: SessionRequestAuthority,
-    status: RwSignal<String>,
-    error: RwSignal<Option<String>>,
+    shell: SessionShellController,
 }
 
 impl std::ops::Deref for AnalysisController {
@@ -70,8 +70,7 @@ impl SessionCapabilities {
         plate: PlateDomainStore,
         catalog: RwSignal<CatalogStore>,
         analysis: AnalysisDomainStore,
-        status: RwSignal<String>,
-        error: RwSignal<Option<String>>,
+        shell: SessionShellController,
     ) -> Self {
         Self {
             analysis: AnalysisController {
@@ -79,8 +78,7 @@ impl SessionCapabilities {
                 store: analysis,
                 origin,
                 requests,
-                status,
-                error,
+                shell,
             },
             plates: PlateController {
                 route,
