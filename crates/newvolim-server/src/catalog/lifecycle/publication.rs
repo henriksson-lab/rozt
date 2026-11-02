@@ -7,11 +7,12 @@ use super::snapshot::persisted_catalog_snapshot;
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::clock::unix_now_ms;
+use crate::dataset_revision::zarr_metadata_revision;
 use crate::{
-    dataset_list_entries, hydrate_dataset_metadata, scoped_blocking, unified_dataset_name,
-    walk_catalog_subtree, with_overlay_entries, zarr_metadata_revision, BTreeMap, CatalogScanMode,
-    CatalogScanStatus, Component, DatasetPublication, HashMap, HashSet, LiveCatalogSnapshot, Path,
-    PathBuf, PersistedCatalogSnapshot,
+    BTreeMap, CatalogScanMode, CatalogScanStatus, Component, DatasetPublication, HashMap, HashSet,
+    LiveCatalogSnapshot, Path, PathBuf, PersistedCatalogSnapshot, dataset_list_entries,
+    hydrate_dataset_metadata, scoped_blocking, unified_dataset_name, walk_catalog_subtree,
+    with_overlay_entries,
 };
 
 #[derive(Clone)]

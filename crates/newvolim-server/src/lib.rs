@@ -23,6 +23,7 @@ mod batch_backend;
 mod clock;
 mod collection_store;
 mod dataset_identity;
+mod dataset_revision;
 mod dataset_version_store;
 mod features;
 mod image_group;
@@ -52,6 +53,8 @@ use auth_store::{AuthStore, Identity};
 use batch_backend::SlurmBackendConfig;
 use collection_store::CollectionCatalog;
 use dataset_version_store::DatasetVersionStore;
+#[cfg(test)]
+use dataset_revision::zarr_metadata_revision;
 use features::store::FeatureStore;
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
@@ -176,6 +179,7 @@ use catalog::coordinator::CatalogScanCoordinator;
 
 mod session_store;
 use session_store::SessionStore;
+mod scene_projection;
 
 #[cfg(feature = "renderer-native")]
 use render::model::PALACE_REFINEMENT_BUDGET;
@@ -223,7 +227,7 @@ use dataset::scene::parse_focus_query;
 use dataset::scene::parse_orientation_query;
 use dataset::scene::{
     browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
-    dataset_settings, retire_source_stream, scene_settings, set_dataset_settings,
+    dataset_settings, retire_source_stream, set_dataset_settings,
 };
 use http::health::health;
 
@@ -258,7 +262,6 @@ use view_routes::share_bookmark;
 use view_routes::share_current_view;
 use view_routes::update_bookmark;
 use view_routes::update_movie;
-use view_routes::zarr_metadata_revision;
 
 use crate::jobs::routes::admission::submit_job;
 use crate::jobs::routes::batch::{cancel_job_batch, job_batch_summary, submit_job_batch};

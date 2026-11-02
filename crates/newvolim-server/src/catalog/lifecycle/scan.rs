@@ -6,10 +6,11 @@ use super::snapshot::persisted_catalog_snapshot;
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::clock::unix_now_ms;
+use crate::dataset_revision::zarr_metadata_revision;
 use crate::{
-    build_incremental_registry, dataset_list_entries, hydrate_dataset_metadata, scoped_blocking,
-    with_overlay_entries, zarr_metadata_revision, CatalogScanMode, CatalogScanStatus,
-    DatasetVersion, HashMap, HashSet, LiveCatalogSnapshot, PathBuf,
+    CatalogScanMode, CatalogScanStatus, DatasetVersion, HashMap, HashSet, LiveCatalogSnapshot,
+    PathBuf, build_incremental_registry, dataset_list_entries, hydrate_dataset_metadata,
+    scoped_blocking, with_overlay_entries,
 };
 
 pub(crate) fn invalidate_publication_authority(

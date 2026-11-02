@@ -741,4 +741,33 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?trait[[:space:]]+RecoveryPort\b' \
     crates/newvolim-server/src/jobs/store -g '*.rs' || true)
 
+# Scene/API projections and immutable dataset fingerprints are lower data authorities. Session and
+# catalog code must not import either behavior from route modules, which closes the annotation /
+# session / dataset-scene / app-state cycle.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/scene_projection.rs) continue ;;
+    esac
+    printf '%s:%s: scene_settings escaped its projection owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+scene_settings\b' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/dataset_revision.rs) continue ;;
+    esac
+    printf '%s:%s: zarr_metadata_revision escaped its identity owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+zarr_metadata_revision\b' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
+if rg -n 'crate::(dataset::scene|view_routes)' \
+    crates/newvolim-server/src/session_store.rs >/dev/null; then
+    echo 'SessionStore must not depend on dataset or view route adapters' >&2
+    status=1
+fi
+
 exit "$status"

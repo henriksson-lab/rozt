@@ -1,19 +1,12 @@
+use crate::scene_projection::scene_settings;
 use crate::{
-    apply_tile_recipe, demand_scene_plan_only, encode_source_chunks_binary, endpoints, header,
-    is_unrenderable, scoped_blocking, source_chunk_plan_only, validate_render_extent, AppState,
-    AxumPath, BinaryRouteResponse, CanonicalApiError, HeaderMap, HeaderName, HeaderValue, Instant,
-    Json, LocalSession, NativePortableDrawRequest, Query, RenderView, SceneChunksRequest,
+    AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, HeaderMap, HeaderName, HeaderValue,
+    Instant, Json, LocalSession, NativePortableDrawRequest, Query, RenderView, SceneChunksRequest,
     ScenePlanParameters, ScenePlanRequest, SceneSettings, SourceChunkScalar,
-    SourcePlaneChunksRequest, State, StatusCode,
+    SourcePlaneChunksRequest, State, StatusCode, apply_tile_recipe, demand_scene_plan_only,
+    encode_source_chunks_binary, endpoints, header, is_unrenderable, scoped_blocking,
+    source_chunk_plan_only, validate_render_extent,
 };
-pub(crate) fn scene_settings(session: &LocalSession) -> SceneSettings {
-    SceneSettings {
-        depth_scale: session.depth_scale(),
-        timepoint: session.timepoint(),
-        timepoint_count: session.timepoint_count(),
-        time_selection_policy: session.time_selection_policy(),
-    }
-}
 
 pub(crate) async fn dataset_settings(
     State(state): State<AppState>,
