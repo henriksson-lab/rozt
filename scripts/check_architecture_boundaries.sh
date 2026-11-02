@@ -1096,7 +1096,7 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+zarr_metadata_revision\b' \
     crates/newvolim-server/src -g '*.rs' || true)
 
-if rg -n 'crate::(dataset::scene|view_routes)' \
+if rg -n 'crate::(dataset::scene|views::routes)' \
     crates/newvolim-server/src/session_store.rs >/dev/null; then
     echo 'SessionStore must not depend on dataset or view route adapters' >&2
     status=1

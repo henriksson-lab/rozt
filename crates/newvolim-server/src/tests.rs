@@ -71,7 +71,7 @@ use crate::{
     sam_mask_store::SamMaskStore,
     session_store::SessionStore,
     upload_store::UploadStore,
-    view_store::ViewStore,
+    views::store::ViewStore,
 };
 use axum::{
     extract::{Path as AxumPath, State},

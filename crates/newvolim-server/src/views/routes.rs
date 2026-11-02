@@ -41,7 +41,7 @@ use std::{path::Path, sync::Mutex};
 /// [`access_policy`] before its handler runs. Unlisted operations are refused, read-only
 /// accounts are refused operations that change data or run jobs, and audited operations are
 /// logged with their actor first (a request whose audit record cannot be written is refused).
-pub(super) async fn auth_gate(
+pub(crate) async fn auth_gate(
     State(auth): State<AuthStore>,
     matched: Option<MatchedPath>,
     mut request: Request<Body>,
@@ -103,7 +103,7 @@ pub(super) async fn auth_gate(
 }
 
 /// `GET /v1/auth/policy`: the whole access policy, and which operations this account may use.
-pub(super) async fn auth_policy(
+pub(crate) async fn auth_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<OperationPolicy>>, CanonicalApiError> {
@@ -128,7 +128,7 @@ pub(super) async fn auth_policy(
 }
 
 /// `GET /v1/models`: immutable model revisions available to this server.
-pub(super) async fn list_models(
+pub(crate) async fn list_models(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
     state
@@ -138,7 +138,7 @@ pub(super) async fn list_models(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn set_model_alias(
+pub(crate) async fn set_model_alias(
     State(state): State<AppState>,
     Json(request): Json<ModelAliasRequest>,
 ) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
@@ -153,7 +153,7 @@ pub(super) async fn set_model_alias(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn set_model_archived(
+pub(crate) async fn set_model_archived(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::ModelRevisionPath>,
     Json(request): Json<ModelArchiveRequest>,
@@ -171,7 +171,7 @@ pub(super) async fn set_model_archived(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn get_model_preview_artifact(
+pub(crate) async fn get_model_preview_artifact(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::ModelArtifactPath>,
 ) -> Result<BinaryRouteResponse<endpoints::ModelsPreviewArtifact>, CanonicalApiError> {
@@ -211,7 +211,7 @@ pub(super) async fn get_model_preview_artifact(
     )
 }
 
-pub(super) async fn get_annotation_snapshot(
+pub(crate) async fn get_annotation_snapshot(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<AnnotationSnapshot>, CanonicalApiError> {
@@ -223,7 +223,7 @@ pub(super) async fn get_annotation_snapshot(
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
-pub(super) async fn list_movies(
+pub(crate) async fn list_movies(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -236,7 +236,7 @@ pub(super) async fn list_movies(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn list_bookmarks(
+pub(crate) async fn list_bookmarks(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -249,7 +249,7 @@ pub(super) async fn list_bookmarks(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn create_bookmark(
+pub(crate) async fn create_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -264,7 +264,7 @@ pub(super) async fn create_bookmark(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn get_bookmark(
+pub(crate) async fn get_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -277,7 +277,7 @@ pub(super) async fn get_bookmark(
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
-pub(super) async fn update_bookmark(
+pub(crate) async fn update_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -300,7 +300,7 @@ pub(super) async fn update_bookmark(
         })
 }
 
-pub(super) async fn delete_bookmark(
+pub(crate) async fn delete_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -313,7 +313,7 @@ pub(super) async fn delete_bookmark(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn share_bookmark(
+pub(crate) async fn share_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -326,7 +326,7 @@ pub(super) async fn share_bookmark(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn share_current_view(
+pub(crate) async fn share_current_view(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -341,7 +341,7 @@ pub(super) async fn share_current_view(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn list_shared_views(
+pub(crate) async fn list_shared_views(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -354,7 +354,7 @@ pub(super) async fn list_shared_views(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn get_shared_view(
+pub(crate) async fn get_shared_view(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
 ) -> Result<Json<newvolim_protocol::SharedView>, CanonicalApiError> {
@@ -366,7 +366,7 @@ pub(super) async fn get_shared_view(
     Ok(Json(value))
 }
 
-pub(super) async fn revoke_shared_view(
+pub(crate) async fn revoke_shared_view(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(token): AxumPath<String>,
@@ -396,7 +396,7 @@ fn require_movie_placement_support(
     Ok(())
 }
 
-pub(super) async fn create_movie(
+pub(crate) async fn create_movie(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -424,7 +424,7 @@ pub(super) async fn create_movie(
     Ok((StatusCode::CREATED, Json(movie)))
 }
 
-pub(super) async fn get_movie(
+pub(crate) async fn get_movie(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -437,7 +437,7 @@ pub(super) async fn get_movie(
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
-pub(super) async fn movie_keyframe_thumbnail(
+pub(crate) async fn movie_keyframe_thumbnail(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id, keyframe)): AxumPath<(String, String, String)>,
@@ -599,7 +599,7 @@ pub(super) async fn movie_keyframe_thumbnail(
     )
 }
 
-pub(super) async fn update_movie(
+pub(crate) async fn update_movie(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -709,7 +709,7 @@ fn hydrate_movie_scene_revisions(
     Ok(())
 }
 
-pub(super) async fn delete_movie(
+pub(crate) async fn delete_movie(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -726,7 +726,7 @@ pub(super) async fn delete_movie(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn list_annotation_snapshots(
+pub(crate) async fn list_annotation_snapshots(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -739,7 +739,7 @@ pub(super) async fn list_annotation_snapshots(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn create_annotation_snapshot(
+pub(crate) async fn create_annotation_snapshot(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -824,7 +824,7 @@ fn snapshot_image_digest(
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub(super) fn object_table_revision(root: &Path, table_id: &str) -> Result<String, String> {
+pub(crate) fn object_table_revision(root: &Path, table_id: &str) -> Result<String, String> {
     let metadata = std::fs::read(root.join("tables").join(table_id).join("zarr.json"))
         .map_err(|error| format!("read object table metadata: {error}"))?;
     let mut digest = Sha256::new();
@@ -834,7 +834,7 @@ pub(super) fn object_table_revision(root: &Path, table_id: &str) -> Result<Strin
 }
 
 /// `POST /v1/auth/guest`: sign in as the passwordless guest, when the server enables it.
-pub(super) async fn auth_guest_login(
+pub(crate) async fn auth_guest_login(
     State(state): State<AppState>,
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let (session, cookies) = state
@@ -863,7 +863,7 @@ fn session_response(
     Ok((headers, Json(session)))
 }
 
-pub(super) async fn auth_session(
+pub(crate) async fn auth_session(
     State(state): State<AppState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
@@ -875,7 +875,7 @@ pub(super) async fn auth_session(
     session_response(session, cookies).map_err(Into::into)
 }
 
-pub(super) async fn auth_login(
+pub(crate) async fn auth_login(
     State(state): State<AppState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Json(request): Json<LoginRequest>,
@@ -914,7 +914,7 @@ pub(super) async fn auth_login(
     session_response(session, cookies).map_err(Into::into)
 }
 
-pub(super) async fn auth_logout(
+pub(crate) async fn auth_logout(
     State(state): State<AppState>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,

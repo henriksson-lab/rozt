@@ -21,7 +21,12 @@ impl LabelIdentityResolver<'_> {
         IdentityError::Invalid(error.to_string())
     }
 
-    fn tracking(&self) -> Option<(&crate::tracking::TrackingSet, Option<&ObjectTable>)> {
+    fn tracking(
+        &self,
+    ) -> Option<(
+        &crate::features::tracking::TrackingSet,
+        Option<&ObjectTable>,
+    )> {
         let tracking = self.data.tracking.iter().find(|set| {
             set.label.as_deref() == Some(self.label.name.as_str())
                 || set.track_label.as_deref() == Some(self.label.name.as_str())

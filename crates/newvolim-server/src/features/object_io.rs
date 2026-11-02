@@ -181,7 +181,8 @@ pub(super) fn read_native_object_table(path: &Path, name: String) -> Result<Obje
         .extensions
         .get("tracking")
         .and_then(|value| {
-            serde_json::from_value::<crate::tracking::TrackingExtension>(value.clone()).ok()
+            serde_json::from_value::<crate::features::tracking::TrackingExtension>(value.clone())
+                .ok()
         })
         .filter(|extension| extension.version == 1);
     let identity_domain = spec

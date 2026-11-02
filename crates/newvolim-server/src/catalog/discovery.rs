@@ -19,7 +19,8 @@ use crate::{
             UnifiedCatalogDiscovery,
         },
     },
-    dataset_identity, image_group,
+    dataset::image_group::discovery as image_group,
+    dataset_identity,
     jobs::repository::domain::JobOutputRoot,
     plates::model::{PlateCatalog, PlateRecord},
 };

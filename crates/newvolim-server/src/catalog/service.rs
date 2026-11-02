@@ -18,7 +18,7 @@ use super::{
     model::LiveCatalogSnapshot,
 };
 use crate::{
-    collection_store::CollectionCatalog, http::error::CanonicalApiError,
+    collections::store::CollectionCatalog, http::error::CanonicalApiError,
     session_store::SessionStore,
 };
 

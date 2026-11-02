@@ -73,7 +73,7 @@ impl TrackingFeatures {
     }
 
     fn synthesize_identity(
-        set: &crate::tracking::TrackingSet,
+        set: &crate::features::tracking::TrackingSet,
         ids: &[u64],
     ) -> Result<TrackingIdentityState, String> {
         let track_of_detection = ids
@@ -94,7 +94,7 @@ impl TrackingFeatures {
                         ScopedId::at_time(set.time_of_row[pair[0]], ids[pair[0]]),
                         ScopedId::at_time(set.time_of_row[pair[1]], ids[pair[1]]),
                     ),
-                    crate::tracking::KIND_CONTINUE,
+                    crate::features::tracking::KIND_CONTINUE,
                 );
             }
             let Some(&last) = node.rows.last() else {
@@ -281,7 +281,7 @@ impl TrackingFeatures {
         (
             Arc<DatasetFeatures>,
             usize,
-            Arc<crate::tracking::TrackingSet>,
+            Arc<crate::features::tracking::TrackingSet>,
         ),
         String,
     > {
@@ -300,7 +300,7 @@ impl TrackingFeatures {
 
     pub(in crate::features) fn detection_point(
         table: &ObjectTable,
-        set: &crate::tracking::TrackingSet,
+        set: &crate::features::tracking::TrackingSet,
         row: usize,
     ) -> newvolim_protocol::DetectionPoint {
         let [z, y, x] = table.positions[row];

@@ -18,6 +18,7 @@ mod measured_features;
 mod overlay_loader;
 mod review;
 mod table_metadata;
+pub(super) mod tracking;
 mod trash;
 #[cfg(test)]
 use store::labels::segment_map;

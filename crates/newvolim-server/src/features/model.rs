@@ -70,9 +70,9 @@ pub(super) struct ObjectTable {
     /// for a table without time: it is shown at every timepoint, as before.
     pub(super) times: Option<Vec<u32>>,
     /// The table's declared tracking role (`extensions["tracking"]` of a native table).
-    pub(super) extension: Option<crate::tracking::TrackingExtension>,
+    pub(super) extension: Option<crate::features::tracking::TrackingExtension>,
     /// For a detections table: its tracks, lineage and drift, attached by discovery.
-    pub(super) tracking: Option<Arc<crate::tracking::TrackingSet>>,
+    pub(super) tracking: Option<Arc<crate::features::tracking::TrackingSet>>,
 }
 
 #[derive(Clone, Debug)]
@@ -184,7 +184,7 @@ pub(super) struct DatasetFeatures {
     pub(super) atlas: HashMap<u64, AtlasEntry>,
     pub(super) feature_metadata: HashMap<(String, String), FeatureMetadata>,
     /// Tracking results, one per detections table (which also carries it).
-    pub(super) tracking: Vec<Arc<crate::tracking::TrackingSet>>,
+    pub(super) tracking: Vec<Arc<crate::features::tracking::TrackingSet>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

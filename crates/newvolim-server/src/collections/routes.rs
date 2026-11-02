@@ -1,10 +1,10 @@
 use crate::catalog::routes::{catalog_command_error_to_api, catalog_service};
-use crate::collection_store::CollectionQueryEngine;
+use crate::collections::store::CollectionQueryEngine;
 use crate::{
     app_state::AppState,
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
     server_services::scoped_blocking,
-    view_routes::object_table_revision,
+    views::routes::object_table_revision,
 };
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -18,7 +18,7 @@ use newvolim_portable::{
 };
 use newvolim_protocol::CatalogScanMode;
 
-pub(super) async fn list_collections(
+pub(crate) async fn list_collections(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
     state
@@ -28,7 +28,7 @@ pub(super) async fn list_collections(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn get_collection(
+pub(crate) async fn get_collection(
     State(state): State<AppState>,
     AxumPath(endpoints::CollectionPath { id }): AxumPath<endpoints::CollectionPath>,
 ) -> Result<Json<newvolim_protocol::CollectionManifest>, CanonicalApiError> {
@@ -40,7 +40,7 @@ pub(super) async fn get_collection(
         .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
-pub(super) async fn refresh_collection_metadata(
+pub(crate) async fn refresh_collection_metadata(
     State(state): State<AppState>,
     AxumPath(endpoints::CollectionPath { id }): AxumPath<endpoints::CollectionPath>,
 ) -> Result<Json<newvolim_protocol::CollectionManifest>, CanonicalApiError> {
@@ -52,7 +52,7 @@ pub(super) async fn refresh_collection_metadata(
         .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
-pub(super) async fn get_collection_embedding(
+pub(crate) async fn get_collection_embedding(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionEmbeddingPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::EmbeddingLimitQuery>,
@@ -79,7 +79,7 @@ pub(super) async fn get_collection_embedding(
     .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
-pub(super) async fn query_collection_embedding(
+pub(crate) async fn query_collection_embedding(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Json(request): Json<newvolim_protocol::CollectionEmbeddingQuery>,
@@ -99,7 +99,7 @@ pub(super) async fn query_collection_embedding(
         .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
-pub(super) async fn query_collection_histogram(
+pub(crate) async fn query_collection_histogram(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Json(request): Json<newvolim_protocol::CollectionHistogramRequest>,
@@ -119,7 +119,7 @@ pub(super) async fn query_collection_histogram(
         .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
-pub(super) async fn lookup_collection_objects(
+pub(crate) async fn lookup_collection_objects(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Json(request): Json<newvolim_protocol::ObservationLookupRequest>,
@@ -167,7 +167,7 @@ pub(super) async fn lookup_collection_objects(
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn get_collection_object_crop(
+pub(crate) async fn get_collection_object_crop(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Query(query): Query<newvolim_api_contracts::endpoints::CollectionObjectCropQuery>,
@@ -500,7 +500,7 @@ fn apply_collection_display_recipe(
     Ok(())
 }
 
-pub(super) async fn rescan_collections(
+pub(crate) async fn rescan_collections(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
     // Collections and datasets are one publication. Reusing the unified scan prevents this

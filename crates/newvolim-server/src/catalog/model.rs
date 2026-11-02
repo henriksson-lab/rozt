@@ -6,7 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::plates::model::PlateRecord;
-use crate::{catalog::identity_index::CatalogIdentityIndex, collection_store::CollectionCatalog};
+use crate::{catalog::identity_index::CatalogIdentityIndex, collections::store::CollectionCatalog};
 use newvolim_protocol::DatasetListEntry;
 use std::collections::HashMap;
 

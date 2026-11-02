@@ -1,6 +1,9 @@
 use crate::{
-    dataset::image_group::overlays::placed_instance_overlays, dataset_identity,
-    features::store::FeatureStore, image_group, movie_job, server_services::scoped_blocking,
+    dataset::image_group::{discovery, overlays::placed_instance_overlays},
+    dataset_identity,
+    features::store::FeatureStore,
+    movie_job,
+    server_services::scoped_blocking,
     session_store::SessionStore,
 };
 use newvolim_portable::session::LayerChannelSummary;
@@ -64,7 +67,7 @@ impl ImageGroupApplication {
         root: PathBuf,
         registered: Vec<(String, PathBuf)>,
     ) -> Result<Vec<newvolim_protocol::GroupImage>, ImageGroupError> {
-        scoped_blocking(move || image_group::sibling_images(&root, registered))
+        scoped_blocking(move || discovery::sibling_images(&root, registered))
             .await
             .map_err(|_| ImageGroupError::task_failed("image group"))
     }

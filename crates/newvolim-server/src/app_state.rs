@@ -17,7 +17,7 @@ use crate::{
         model::LiveCatalogSnapshot,
         service::{CatalogAccess, CatalogSnapshotStore},
     },
-    collection_store::CollectionCatalog,
+    collections::store::CollectionCatalog,
     features::store::FeatureStore,
     http::error::CanonicalApiError,
     jobs::store::owner::JobStore,
@@ -28,7 +28,7 @@ use crate::{
     sam_worker::SamWorker,
     session_store::SessionStore,
     upload_store::UploadStore,
-    view_store::ViewStore,
+    views::store::ViewStore,
 };
 
 #[derive(Clone)]

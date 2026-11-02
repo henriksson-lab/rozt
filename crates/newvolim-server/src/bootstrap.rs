@@ -31,12 +31,12 @@ use crate::{
     },
     checkpoint_digest_cache::CheckpointDigestCache,
     cli::{Args, AuthMode, Command, GuestCommand, JobBackendChoice, UserCommand},
-    collection_routes::{
+    collections::routes::{
         get_collection, get_collection_embedding, get_collection_object_crop, list_collections,
         lookup_collection_objects, query_collection_embedding, query_collection_histogram,
         refresh_collection_metadata, rescan_collections,
     },
-    collection_store::CollectionCatalog,
+    collections::store::CollectionCatalog,
     dataset::{
         annotations::routes::{
             add_annotation, annotation_layer, annotation_layers, annotation_projection,
@@ -132,7 +132,7 @@ use crate::{
     session_store::SessionStore,
     upload_store::{UploadStore, UPLOAD_CHUNK_SIZE},
     vessel_tracing,
-    view_routes::{
+    views::routes::{
         auth_gate, auth_guest_login, auth_login, auth_logout, auth_policy, auth_session,
         create_annotation_snapshot, create_bookmark, create_movie, delete_bookmark, delete_movie,
         get_annotation_snapshot, get_bookmark, get_model_preview_artifact, get_movie,
@@ -140,7 +140,7 @@ use crate::{
         list_shared_views, movie_keyframe_thumbnail, revoke_shared_view, set_model_alias,
         set_model_archived, share_bookmark, share_current_view, update_bookmark, update_movie,
     },
-    view_store::ViewStore,
+    views::store::ViewStore,
 };
 use axum::{
     extract::DefaultBodyLimit,

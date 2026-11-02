@@ -361,7 +361,7 @@ fn reference_name(reference: &str) -> Option<String> {
 /// existed). Tracks and links tables are then removed from the overlay list: they are lineage,
 /// not objects to draw. A malformed result is reported and left as plain tables.
 fn attach_tracking(root: &Path, out: &mut DatasetFeatures) {
-    use crate::tracking::TrackingExtension;
+    use crate::features::tracking::TrackingExtension;
     let mut plans: Vec<(String, TrackingExtension, Option<PathBuf>)> = Vec::new();
     for table in &out.objects {
         match &table.extension {
@@ -442,10 +442,17 @@ fn build_tracking(
     root: &Path,
     out: &DatasetFeatures,
     name: &str,
-    extension: &crate::tracking::TrackingExtension,
+    extension: &crate::features::tracking::TrackingExtension,
     summary_path: Option<&Path>,
-) -> Result<(crate::tracking::TrackingSet, Option<String>, Option<String>), String> {
-    use crate::tracking::{TrackingInput, TrackingSet};
+) -> Result<
+    (
+        crate::features::tracking::TrackingSet,
+        Option<String>,
+        Option<String>,
+    ),
+    String,
+> {
+    use crate::features::tracking::{TrackingInput, TrackingSet};
     let table = out
         .objects
         .iter()
