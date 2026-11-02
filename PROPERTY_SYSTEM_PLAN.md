@@ -1,6 +1,6 @@
 # Shared property system plan
 
-Status: designed and audited, not yet implemented.
+Status: active; canonical contracts plus tracking/lineage and image-metadata adapters are implemented.
 
 Goal: let ROZT attach typed properties to image metadata, authored annotations, detections,
 tracks, lineages, division events, tracking links, trace graphs, graph nodes and graph edges while
@@ -243,7 +243,7 @@ exist, otherwise users could corrupt operational attributes.
       lineage property editors.
 - [ ] Unify scalar predicate compilation/evaluation for object and collection columns; migrate
       gating/color/plot pickers to shared descriptors.
-- [ ] Adapt image metadata while preserving its current document persistence and bulk operations.
+- [x] Adapt image metadata while preserving its current document persistence and bulk operations.
 - [ ] Add annotation adapter and typed revisioned mutation operations with QuPath round-trip tests.
 - [ ] Split trace algorithm provenance from editable graph properties, add graph/node/edge adapters
       and legacy string-attribute readers.

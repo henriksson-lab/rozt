@@ -35,7 +35,7 @@ Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
       daughter-outcome and topology commands.
 - [ ] Reuse one typed versioned-document/CAS primitive where tracking and metadata genuinely share
       atomic persistence semantics.
-- [ ] Adapt image metadata and remove duplicated conversions/formatting without initially changing
+- [x] Adapt image metadata and remove duplicated conversions/formatting without initially changing
       its persistence contract.
 - [ ] Adapt annotation measurements/metadata with QuPath foreign-field round-trip preservation.
 - [ ] Split trace algorithm/provenance state from editable graph/node/edge properties and retain
