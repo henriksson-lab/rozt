@@ -1,4 +1,3 @@
-use super::metadata_values::physical_length_scale;
 use crate::features::store::FeatureStore;
 use crate::{
     dataset_identity, endpoints, header, image_group, movie_job, scoped_blocking, AppState,
@@ -126,48 +125,6 @@ pub(crate) async fn set_dataset_layer_transform(
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
     .map(Json)
-}
-
-pub(crate) fn validated_image_placement(
-    session: &LocalSession,
-    layer_id: u64,
-    edit: &newvolim_protocol::ImageInstancePlacementEdit,
-) -> Result<newvolim_scene::RigidPlacement, String> {
-    let layers = session.layer_channels();
-    let primary = layers
-        .iter()
-        .find(|l| l.instance_id == "primary")
-        .ok_or("scene has no primary image reference")?;
-    let target = layers
-        .iter()
-        .find(|l| l.layer_id == layer_id)
-        .ok_or("image instance is absent")?;
-    if target.instance_id == "primary" && !edit.placement.is_identity() {
-        return Err("the primary image is the fixed placement reference".into());
-    }
-    let unit_for = |id| -> Result<f64, String> {
-        let xy = session
-            .portable_layer_plane_unit(newvolim_scene::LayerId(id), 0, 1)
-            .map_err(|e| e.to_string())?
-            .ok_or("image XY axes need known matching physical units")?;
-        let xz = session
-            .portable_layer_plane_unit(newvolim_scene::LayerId(id), 0, 2)
-            .map_err(|e| e.to_string())?
-            .ok_or("image XZ axes need known matching physical units")?;
-        let scale = physical_length_scale(&xy).ok_or("image physical unit is unsupported")?;
-        if Some(scale) != physical_length_scale(&xz) {
-            return Err("image axes use inconsistent physical units".into());
-        }
-        Ok(scale)
-    };
-    let scene_unit = unit_for(primary.layer_id)?;
-    let input_unit = physical_length_scale(&edit.physical_unit)
-        .ok_or("placement requires an explicit supported physical length unit")?;
-    let p = edit.placement.validated()?;
-    newvolim_scene::RigidPlacement::new(
-        p.rotation_xyzw,
-        p.translation_xyz.map(|v| v * (input_unit / scene_unit)),
-    )
 }
 
 /// Validate every source and reconstruct the complete stack on a clone before one commit.

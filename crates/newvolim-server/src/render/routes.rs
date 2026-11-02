@@ -18,7 +18,9 @@ use crate::{
     VolumeRenderIntent, VolumeRenderWork, WebSocket, WebSocketUpgrade,
 };
 #[cfg(test)]
-use crate::{is_dataset_name, PathBuf};
+use crate::PathBuf;
+#[cfg(test)]
+use crate::catalog::model::is_dataset_name;
 use axum::response::IntoResponse;
 
 fn volume_renderer_available() -> bool {

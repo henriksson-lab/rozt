@@ -805,4 +805,22 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+catalog_metadata\b' \
     crates/newvolim-server/src -g '*.rs' || true)
 
+# Physical placement conversion belongs below both session state and HTTP dataset routes. A route
+# helper imported by SessionStore reconnects AppState, annotation/session, and route composition.
+if rg -n 'dataset::image_group' \
+    crates/newvolim-server/src/session_store.rs >/dev/null; then
+    echo 'SessionStore must not depend on dataset image-group routes' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/image_placement.rs) continue ;;
+    esac
+    printf '%s:%s: image placement validation escaped its lower owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+(validated_image_placement|physical_length_scale)\b' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
 exit "$status"

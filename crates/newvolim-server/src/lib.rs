@@ -27,6 +27,7 @@ mod dataset_revision;
 mod dataset_version_store;
 mod features;
 mod image_group;
+mod image_placement;
 mod inspect_job;
 pub mod jobs;
 mod model_catalog;
@@ -213,9 +214,8 @@ use dataset::annotations::{
 use dataset::image_group::{
     add_dataset_layer, apply_channel_edit, apply_layer_visibility, dataset_image_group,
     dataset_instance_overlays, dataset_object_markers, move_dataset_layer, remove_dataset_layer,
-    restore_image_comparison, set_dataset_channel,
-    set_dataset_image_display_state, set_dataset_layer_placement, set_dataset_layer_transform,
-    set_dataset_layer_visibility, validated_image_placement,
+    restore_image_comparison, set_dataset_channel, set_dataset_image_display_state,
+    set_dataset_layer_placement, set_dataset_layer_transform, set_dataset_layer_visibility,
 };
 use dataset::metadata::{
     dataset_channels, dataset_image_descriptor, dataset_image_metadata, patch_dataset_metadata,
@@ -379,6 +379,7 @@ use catalog::discovery::dataset_list_entries;
 #[cfg(test)]
 use catalog::discovery::discover_catalog_source;
 use catalog::discovery::hydrate_dataset_metadata;
+#[cfg(test)]
 use catalog::model::is_dataset_name;
 use catalog::discovery::parse_catalog_sources;
 use catalog::discovery::parse_dataset_registry;
