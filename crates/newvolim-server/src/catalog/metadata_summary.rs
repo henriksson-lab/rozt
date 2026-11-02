@@ -5,9 +5,9 @@ use std::{
     path::Path,
 };
 
-use newvolim_protocol::{
-    DatasetCatalogMetadata, DatasetListEntry, ImageMetadataKeySummary, ImageMetadataProperty,
-};
+use newvolim_protocol::{DatasetCatalogMetadata, DatasetListEntry, ImageMetadataKeySummary};
+
+use crate::dataset::metadata_values::protocol_metadata_property;
 
 pub(crate) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
     let loaded = (|| -> Result<DatasetCatalogMetadata, String> {
@@ -27,7 +27,7 @@ pub(crate) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
             .document
             .properties
             .into_iter()
-            .map(|(key, value)| (key, catalog_metadata_property(value)))
+            .map(|(key, value)| (key, protocol_metadata_property(value)))
             .collect();
         Ok(DatasetCatalogMetadata {
             revision: snapshot.revision,
@@ -44,75 +44,12 @@ pub(crate) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
     })
 }
 
-fn catalog_metadata_property(
-    value: blockflow::image_metadata::ImageMetadataProperty,
-) -> ImageMetadataProperty {
-    use blockflow::image_metadata::ImageMetadataProperty as B;
-    match value {
-        B::Categorical {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ImageMetadataProperty::Categorical {
-            value,
-            display_name,
-            unit,
-            description,
-        },
-        B::String {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ImageMetadataProperty::String {
-            value,
-            display_name,
-            unit,
-            description,
-        },
-        B::Boolean {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ImageMetadataProperty::Boolean {
-            value,
-            display_name,
-            unit,
-            description,
-        },
-        B::Integer {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ImageMetadataProperty::Integer {
-            value,
-            display_name,
-            unit,
-            description,
-        },
-        B::Float {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ImageMetadataProperty::Float {
-            value,
-            display_name,
-            unit,
-            description,
-        },
-    }
-}
-
 pub(crate) fn metadata_key_summaries(entries: &[DatasetListEntry]) -> Vec<ImageMetadataKeySummary> {
     let mut summaries = BTreeMap::<String, (String, usize, HashSet<String>, bool)>::new();
     for metadata in entries.iter().filter_map(|entry| entry.metadata.as_ref()) {
         for (key, property) in &metadata.properties {
-            let kind = property_kind(property).to_owned();
-            let value = property_value(property);
+            let kind = property.type_name().to_owned();
+            let value = property.value_text();
             let summary = summaries
                 .entry(key.clone())
                 .or_insert_with(|| (kind.clone(), 0, HashSet::new(), false));
@@ -139,24 +76,4 @@ pub(crate) fn metadata_key_summaries(entries: &[DatasetListEntry]) -> Vec<ImageM
             },
         )
         .collect()
-}
-
-fn property_kind(property: &ImageMetadataProperty) -> &'static str {
-    match property {
-        ImageMetadataProperty::Categorical { .. } => "categorical",
-        ImageMetadataProperty::String { .. } => "string",
-        ImageMetadataProperty::Boolean { .. } => "boolean",
-        ImageMetadataProperty::Integer { .. } => "integer",
-        ImageMetadataProperty::Float { .. } => "float",
-    }
-}
-
-fn property_value(property: &ImageMetadataProperty) -> String {
-    match property {
-        ImageMetadataProperty::Categorical { value, .. }
-        | ImageMetadataProperty::String { value, .. } => value.clone(),
-        ImageMetadataProperty::Boolean { value, .. } => value.to_string(),
-        ImageMetadataProperty::Integer { value, .. } => value.to_string(),
-        ImageMetadataProperty::Float { value, .. } => value.to_string(),
-    }
 }

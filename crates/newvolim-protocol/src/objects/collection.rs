@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::sources::metadata::ImageMetadataProperty;
 use crate::sources::version::PinnedDatasetVersion;
+use crate::PropertyValueKind;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -177,6 +178,18 @@ pub enum CollectionColumnType {
     Float,
     String,
     Categorical,
+}
+
+impl From<PropertyValueKind> for CollectionColumnType {
+    fn from(value: PropertyValueKind) -> Self {
+        match value {
+            PropertyValueKind::Boolean => Self::Boolean,
+            PropertyValueKind::Integer => Self::SignedInteger,
+            PropertyValueKind::Number => Self::Float,
+            PropertyValueKind::Text => Self::String,
+            PropertyValueKind::Category => Self::Categorical,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]

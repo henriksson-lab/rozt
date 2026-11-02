@@ -19,57 +19,13 @@ struct MetadataDraftRow {
 }
 
 fn metadata_draft(key: String, property: ImageMetadataProperty) -> MetadataDraftRow {
-    let (kind, value, display_name, unit, description) = match property {
-        ImageMetadataProperty::Categorical {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ("categorical", value, display_name, unit, description),
-        ImageMetadataProperty::String {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ("string", value, display_name, unit, description),
-        ImageMetadataProperty::Boolean {
-            value,
-            display_name,
-            unit,
-            description,
-        } => (
-            "boolean",
-            value.to_string(),
-            display_name,
-            unit,
-            description,
-        ),
-        ImageMetadataProperty::Integer {
-            value,
-            display_name,
-            unit,
-            description,
-        } => (
-            "integer",
-            value.to_string(),
-            display_name,
-            unit,
-            description,
-        ),
-        ImageMetadataProperty::Float {
-            value,
-            display_name,
-            unit,
-            description,
-        } => ("float", value.to_string(), display_name, unit, description),
-    };
     MetadataDraftRow {
         key,
-        kind: kind.into(),
-        value,
-        display_name: display_name.unwrap_or_default(),
-        unit: unit.unwrap_or_default(),
-        description: description.unwrap_or_default(),
+        kind: property.type_name().into(),
+        value: property.value_text(),
+        display_name: property.display_name().unwrap_or_default().into(),
+        unit: property.unit().unwrap_or_default().into(),
+        description: property.description().unwrap_or_default().into(),
     }
 }
 
@@ -79,74 +35,18 @@ fn metadata_property(row: &MetadataDraftRow) -> Result<ImageMetadataProperty, St
     let unit = (!row.unit.trim().is_empty()).then(|| row.unit.trim().to_owned());
     let description =
         (!row.description.trim().is_empty()).then(|| row.description.trim().to_owned());
-    let common = || (display_name.clone(), unit.clone(), description.clone());
-    Ok(match row.kind.as_str() {
-        "categorical" => {
-            let (display_name, unit, description) = common();
-            ImageMetadataProperty::Categorical {
-                value: row.value.clone(),
-                display_name,
-                unit,
-                description,
-            }
-        }
-        "string" => {
-            let (display_name, unit, description) = common();
-            ImageMetadataProperty::String {
-                value: row.value.clone(),
-                display_name,
-                unit,
-                description,
-            }
-        }
-        "boolean" => {
-            let (display_name, unit, description) = common();
-            ImageMetadataProperty::Boolean {
-                value: row
-                    .value
-                    .parse()
-                    .map_err(|_| format!("{} must be true or false", row.key))?,
-                display_name,
-                unit,
-                description,
-            }
-        }
-        "integer" => {
-            let (display_name, unit, description) = common();
-            ImageMetadataProperty::Integer {
-                value: row
-                    .value
-                    .parse()
-                    .map_err(|_| format!("{} must be an integer", row.key))?,
-                display_name,
-                unit,
-                description,
-            }
-        }
-        "float" => {
-            let (display_name, unit, description) = common();
-            ImageMetadataProperty::Float {
-                value: row
-                    .value
-                    .parse()
-                    .map_err(|_| format!("{} must be a number", row.key))?,
-                display_name,
-                unit,
-                description,
-            }
-        }
-        _ => return Err(format!("unknown metadata type {}", row.kind)),
-    })
+    ImageMetadataProperty::parse(
+        &row.kind,
+        row.value.clone(),
+        display_name,
+        unit,
+        description,
+    )
+    .map_err(|message| format!("{}: {message}", row.key))
 }
 
 pub(in crate::app) fn metadata_property_text(property: &ImageMetadataProperty) -> String {
-    match property {
-        ImageMetadataProperty::Categorical { value, .. }
-        | ImageMetadataProperty::String { value, .. } => value.clone(),
-        ImageMetadataProperty::Boolean { value, .. } => value.to_string(),
-        ImageMetadataProperty::Integer { value, .. } => value.to_string(),
-        ImageMetadataProperty::Float { value, .. } => value.to_string(),
-    }
+    property.value_text()
 }
 
 #[component]

@@ -11,7 +11,8 @@ use newvolim_protocol::{
     CollectionColumnScope, CollectionColumnType, CollectionEmbeddingQuery, CollectionHistogram,
     CollectionHistogramGroup, CollectionHistogramRequest, CollectionId, CollectionManifest,
     CollectionRangePredicate, CollectionSource, CollectionSummary, EmbeddingId, EmbeddingPoint,
-    EmbeddingSample, ImageMetadataProperty, LocatedObject, ObjectLocator, ObjectRef,
+    EmbeddingSample, ImageMetadataProperty, ImageMetadataSchemaAccumulator, LocatedObject,
+    ObjectLocator, ObjectRef,
 };
 use parquet::{
     file::reader::{FileReader, SerializedFileReader},
@@ -349,38 +350,13 @@ impl CollectionCatalog {
             source.image_metadata = properties;
         }
         record.manifest.schema_version = newvolim_protocol::COLLECTION_MANIFEST_VERSION;
-        let mut declarations = std::collections::BTreeMap::<
-            String,
-            (
-                CollectionColumnType,
-                Option<String>,
-                Option<String>,
-                std::collections::BTreeSet<String>,
-            ),
-        >::new();
+        let mut declarations = ImageMetadataSchemaAccumulator::default();
         for source in &record.manifest.sources {
-            for (name, property) in &source.image_metadata {
-                let (data_type, display_name, unit, category) = metadata_declaration(property);
-                let entry = declarations.entry(name.clone()).or_insert_with(|| {
-                    (
-                        data_type,
-                        display_name.clone(),
-                        unit.clone(),
-                        Default::default(),
-                    )
-                });
-                if entry.0 != data_type {
-                    return Err(format!("image metadata {name:?} has inconsistent types"));
-                }
-                if entry.2.is_some() && unit.is_some() && entry.2 != unit {
-                    return Err(format!("image metadata {name:?} has inconsistent units"));
-                }
-                if let Some(category) = category {
-                    entry.3.insert(category);
-                }
-            }
+            declarations.observe(&source.image_metadata)?;
         }
-        for (name, (data_type, display_name, unit, categories)) in declarations {
+        let source_count = declarations.document_count();
+        for declaration in declarations.finish() {
+            let name = declaration.key;
             if record
                 .manifest
                 .columns
@@ -391,20 +367,15 @@ impl CollectionCatalog {
                     "image metadata column {name:?} collides with an observation column"
                 ));
             }
-            let nullable = record
-                .manifest
-                .sources
-                .iter()
-                .any(|source| !source.image_metadata.contains_key(&name));
             record.manifest.columns.push(CollectionColumn {
                 name,
-                data_type,
+                data_type: declaration.value_kind.into(),
                 role: CollectionColumnRole::ImageMetadata,
                 scope: CollectionColumnScope::Dataset,
-                display_name,
-                unit,
-                nullable,
-                categories: categories.into_iter().collect(),
+                display_name: declaration.display_name,
+                unit: declaration.unit,
+                nullable: declaration.present < source_count,
+                categories: declaration.categories,
             });
         }
         record.manifest.validate()?;
@@ -933,70 +904,7 @@ fn categorical_value(
     if scope != CollectionColumnScope::Dataset {
         return None;
     }
-    match source.image_metadata.get(name)? {
-        ImageMetadataProperty::Categorical { value, .. }
-        | ImageMetadataProperty::String { value, .. } => Some(value.clone()),
-        ImageMetadataProperty::Boolean { value, .. } => Some(value.to_string()),
-        _ => None,
-    }
-}
-
-fn metadata_declaration(
-    property: &ImageMetadataProperty,
-) -> (
-    CollectionColumnType,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
-    match property {
-        ImageMetadataProperty::Categorical {
-            value,
-            display_name,
-            unit,
-            ..
-        } => (
-            CollectionColumnType::Categorical,
-            display_name.clone(),
-            unit.clone(),
-            Some(value.clone()),
-        ),
-        ImageMetadataProperty::String {
-            display_name, unit, ..
-        } => (
-            CollectionColumnType::String,
-            display_name.clone(),
-            unit.clone(),
-            None,
-        ),
-        ImageMetadataProperty::Boolean {
-            value,
-            display_name,
-            unit,
-            ..
-        } => (
-            CollectionColumnType::Boolean,
-            display_name.clone(),
-            unit.clone(),
-            Some(value.to_string()),
-        ),
-        ImageMetadataProperty::Integer {
-            display_name, unit, ..
-        } => (
-            CollectionColumnType::SignedInteger,
-            display_name.clone(),
-            unit.clone(),
-            None,
-        ),
-        ImageMetadataProperty::Float {
-            display_name, unit, ..
-        } => (
-            CollectionColumnType::Float,
-            display_name.clone(),
-            unit.clone(),
-            None,
-        ),
-    }
+    source.image_metadata.get(name)?.category_text()
 }
 
 fn categorical_color(index: usize) -> [u8; 3] {

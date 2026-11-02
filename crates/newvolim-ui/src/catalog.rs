@@ -566,29 +566,11 @@ impl CatalogIndex {
 }
 
 fn metadata_property_equals(property: &ImageMetadataProperty, candidate: &str) -> bool {
-    match property {
-        ImageMetadataProperty::Categorical { value, .. }
-        | ImageMetadataProperty::String { value, .. } => value == candidate,
-        ImageMetadataProperty::Boolean { value, .. } => candidate
-            .parse::<bool>()
-            .is_ok_and(|candidate| candidate == *value),
-        ImageMetadataProperty::Integer { value, .. } => candidate
-            .parse::<i64>()
-            .is_ok_and(|candidate| candidate == *value),
-        ImageMetadataProperty::Float { value, .. } => candidate
-            .parse::<f64>()
-            .is_ok_and(|candidate| candidate == *value),
-    }
+    property.matches_text(candidate)
 }
 
 fn metadata_property_has_display_value(property: &ImageMetadataProperty) -> bool {
-    match property {
-        ImageMetadataProperty::Categorical { value, .. }
-        | ImageMetadataProperty::String { value, .. } => !value.trim().is_empty(),
-        ImageMetadataProperty::Boolean { .. }
-        | ImageMetadataProperty::Integer { .. }
-        | ImageMetadataProperty::Float { .. } => true,
-    }
+    property.has_display_value()
 }
 
 #[cfg(test)]

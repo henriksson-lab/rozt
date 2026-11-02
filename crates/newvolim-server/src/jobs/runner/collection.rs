@@ -460,104 +460,27 @@ pub(super) fn run_build_collection(
             categories: Vec::new(),
         })
         .collect::<Vec<_>>();
-    let mut metadata_columns = std::collections::BTreeMap::<
-        String,
-        (
-            CollectionColumnType,
-            Option<String>,
-            Option<String>,
-            std::collections::BTreeSet<String>,
-            bool,
-        ),
-    >::new();
+    let mut metadata_columns = newvolim_protocol::ImageMetadataSchemaAccumulator::default();
     for source in &source_manifests {
-        for (name, property) in &source.image_metadata {
-            let (data_type, display_name, unit, category) = match property {
-                newvolim_protocol::ImageMetadataProperty::Categorical {
-                    value,
-                    display_name,
-                    unit,
-                    ..
-                } => (
-                    CollectionColumnType::Categorical,
-                    display_name.clone(),
-                    unit.clone(),
-                    Some(value.clone()),
-                ),
-                newvolim_protocol::ImageMetadataProperty::String {
-                    display_name, unit, ..
-                } => (
-                    CollectionColumnType::String,
-                    display_name.clone(),
-                    unit.clone(),
-                    None,
-                ),
-                newvolim_protocol::ImageMetadataProperty::Boolean {
-                    value,
-                    display_name,
-                    unit,
-                    ..
-                } => (
-                    CollectionColumnType::Boolean,
-                    display_name.clone(),
-                    unit.clone(),
-                    Some(value.to_string()),
-                ),
-                newvolim_protocol::ImageMetadataProperty::Integer {
-                    display_name, unit, ..
-                } => (
-                    CollectionColumnType::SignedInteger,
-                    display_name.clone(),
-                    unit.clone(),
-                    None,
-                ),
-                newvolim_protocol::ImageMetadataProperty::Float {
-                    display_name, unit, ..
-                } => (
-                    CollectionColumnType::Float,
-                    display_name.clone(),
-                    unit.clone(),
-                    None,
-                ),
-            };
-            let entry = metadata_columns.entry(name.clone()).or_insert_with(|| {
-                (
-                    data_type,
-                    display_name.clone(),
-                    unit.clone(),
-                    Default::default(),
-                    false,
-                )
-            });
-            if entry.0 != data_type {
-                return Err(format!("image metadata {name:?} has inconsistent types"));
-            }
-            if entry.2.is_some() && unit.is_some() && entry.2 != unit {
-                return Err(format!("image metadata {name:?} has inconsistent units"));
-            }
-            if let Some(category) = category {
-                entry.3.insert(category);
-            }
-        }
+        metadata_columns.observe(&source.image_metadata)?;
     }
-    for (name, (data_type, display_name, unit, categories, _)) in metadata_columns {
+    let source_count = metadata_columns.document_count();
+    for metadata_column in metadata_columns.finish() {
+        let name = metadata_column.key;
         if columns.iter().any(|column| column.name == name) {
             return Err(format!(
                 "image metadata column {name:?} collides with an observation column"
             ));
         }
-        let nullable = source_manifests
-            .iter()
-            .any(|source| !source.image_metadata.contains_key(&name));
         columns.push(CollectionColumn {
             name,
-            data_type,
+            data_type: metadata_column.value_kind.into(),
             role: CollectionColumnRole::ImageMetadata,
             scope: newvolim_protocol::CollectionColumnScope::Dataset,
-            display_name,
-            unit,
-            nullable,
-            categories: categories.into_iter().collect(),
+            display_name: metadata_column.display_name,
+            unit: metadata_column.unit,
+            nullable: metadata_column.present < source_count,
+            categories: metadata_column.categories,
         });
     }
     let (

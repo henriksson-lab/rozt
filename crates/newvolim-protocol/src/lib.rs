@@ -195,11 +195,11 @@ pub use sources::catalog::{
     DatasetRecord, PlateListEntry,
 };
 pub use sources::metadata::{
-    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, DatasetCatalogMetadata,
-    DatasetImageMetadata, ImageMetadataDocument, ImageMetadataKeySummary,
-    ImageMetadataPatchOperation, ImageMetadataPatchResult, ImageMetadataPatchStatus,
-    ImageMetadataProperty, ImageMetadataProvenance, ReplaceImageMetadataRequest,
-    IMAGE_METADATA_SCHEMA_VERSION,
+    canonical_image_metadata_key, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
+    DatasetCatalogMetadata, DatasetImageMetadata, ImageMetadataColumnSchema, ImageMetadataDocument,
+    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchResult,
+    ImageMetadataPatchStatus, ImageMetadataProperty, ImageMetadataProvenance,
+    ImageMetadataSchemaAccumulator, ReplaceImageMetadataRequest, IMAGE_METADATA_SCHEMA_VERSION,
 };
 pub use sources::version::{DatasetVersion, PinnedDatasetVersion};
 pub use tracking::contracts::{
