@@ -1,9 +1,9 @@
 use std::ffi::OsString;
 
 use super::definition_model::{
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
-    SubmissionPolicy,
+    DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
+    JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
+    SeparateOutputStaging, SubmissionPolicy,
 };
 use super::legacy_result::{legacy_string, legacy_u64, legacy_viewer_links};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
@@ -98,7 +98,7 @@ pub(super) fn execute_movie<'a>(
 }
 
 pub(super) fn collection_definition_environment(
-    _store: &JobStore,
+    _runtime: &DefinitionRuntime<'_>,
     _manifest: &JobManifest,
     input: &ResolvedJobInput,
     environment: &mut Vec<(OsString, OsString)>,

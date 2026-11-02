@@ -10,18 +10,18 @@ use uuid::Uuid;
 
 use super::artifact_identity::model_artifact;
 use super::definition_model::{
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
-    SeparateOutputStaging, SubmissionPolicy,
+    DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
+    JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
+    PayloadBindingHints, SeparateOutputStaging, SubmissionPolicy,
 };
 use super::legacy_result::{legacy_string, legacy_u64};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use super::persistence::read_json;
 use super::{
     decode_job_payload, decode_labels, descriptor, push_owned, validate_training_payload,
-    ArtifactCallback, EnvironmentCallback, JobStore, LaunchValidationCallback,
-    ModelArtifactCallback, PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition,
-    ValidationCallback, TRAIN_SAM_DECODER_DEFINITION,
+    ArtifactCallback, EnvironmentCallback, LaunchValidationCallback, ModelArtifactCallback,
+    PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
+    TRAIN_SAM_DECODER_DEFINITION,
 };
 
 #[cfg(feature = "job-sam")]
@@ -142,7 +142,7 @@ pub(super) fn training_launch_validation(id: &str, value: Value) -> Result<Value
 }
 
 pub(super) fn training_definition_environment(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     manifest: &JobManifest,
     _input: &ResolvedJobInput,
     environment: &mut Vec<(OsString, OsString)>,
@@ -152,7 +152,7 @@ pub(super) fn training_definition_environment(
     };
     Uuid::parse_str(source_id)
         .map_err(|_| "training retry source is not a valid job ID".to_owned())?;
-    let source_directory = store.root().join(source_id);
+    let source_directory = runtime.job_root.join(source_id);
     let source_manifest: JobManifest = read_json(&source_directory.join("manifest.json"))?;
     if source_manifest.definition_id != manifest.definition_id
         || source_manifest.payload != manifest.payload
@@ -202,18 +202,17 @@ pub(super) fn training_artifacts(m: &JobManifest) -> Result<OwnedArtifactInvento
 }
 
 pub(super) fn sam_model_artifacts(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     _payload: &Value,
 ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-    store
+    runtime
         .sam_checkpoint
-        .as_deref()
         .map(|path| model_artifact(path).map(|artifact| (Some(artifact), None)))
         .unwrap_or(Ok((None, None)))
 }
 
 pub(super) fn training_model_artifacts(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     payload: &Value,
 ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
     let family = payload
@@ -221,11 +220,11 @@ pub(super) fn training_model_artifacts(
         .and_then(Value::as_str)
         .ok_or("training payload has no trusted base model family")?;
     let path = match family {
-        "sam1-vit" => store.sam1_checkpoint.as_deref(),
-        "sam2.1-hiera" => store.sam_checkpoint.as_deref(),
-        "sam2.1-hiera-small" => store.sam2_small_checkpoint.as_deref(),
-        "sam2.1-hiera-base-plus" => store.sam2_base_plus_checkpoint.as_deref(),
-        "sam2.1-hiera-large" => store.sam2_large_checkpoint.as_deref(),
+        "sam1-vit" => runtime.sam1_checkpoint,
+        "sam2.1-hiera" => runtime.sam_checkpoint,
+        "sam2.1-hiera-small" => runtime.sam2_small_checkpoint,
+        "sam2.1-hiera-base-plus" => runtime.sam2_base_plus_checkpoint,
+        "sam2.1-hiera-large" => runtime.sam2_large_checkpoint,
         _ => None,
     }
     .ok_or_else(|| format!("no checkpoint configured for model family {family}"))?;

@@ -8,9 +8,9 @@ use newvolim_protocol::{
 use serde_json::{json, Value};
 
 use super::definition_model::{
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
-    SeparateOutputStaging, SubmissionPolicy,
+    DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
+    JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
+    PayloadBindingHints, SeparateOutputStaging, SubmissionPolicy,
 };
 use super::legacy_result::{legacy_dataset, legacy_string, legacy_viewer_links};
 use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
@@ -19,7 +19,7 @@ use crate::jobs::definition_catalog::BeadLayerDistanceJob;
 
 use super::{
     contract_result, dataset_input_contract, decode_job_payload, descriptor, push_owned,
-    ArtifactCallback, ContractCallback, EnvironmentCallback, JobStore, LaunchValidationCallback,
+    ArtifactCallback, ContractCallback, EnvironmentCallback, LaunchValidationCallback,
     PayloadBindingsCallback, ResolvePayloadCallback, ResultDecoderCallback, ServerJobDefinition,
     ValidationCallback,
 };
@@ -121,14 +121,13 @@ pub(super) fn registration_launch_validation(id: &str, value: Value) -> Result<V
 
 #[cfg(feature = "job-bead")]
 pub(super) fn bead_definition_environment(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     _manifest: &JobManifest,
     input: &ResolvedJobInput,
     environment: &mut Vec<(OsString, OsString)>,
 ) -> Result<(), String> {
-    let executable = store
+    let executable = runtime
         .bead_executable
-        .as_ref()
         .ok_or("bead workflow executable is not configured")?;
     environment.push((
         "ROZT_BEAD_EXECUTABLE".into(),
@@ -142,14 +141,13 @@ pub(super) fn bead_definition_environment(
 }
 
 pub(super) fn registration_definition_environment(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     _manifest: &JobManifest,
     input: &ResolvedJobInput,
     environment: &mut Vec<(OsString, OsString)>,
 ) -> Result<(), String> {
-    let executable = store
+    let executable = runtime
         .registration_executable
-        .as_deref()
         .ok_or("registration executable is not configured")?;
     environment.push((
         "ROZT_REGISTRATION_EXECUTABLE".into(),

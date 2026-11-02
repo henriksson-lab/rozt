@@ -1,46 +1,46 @@
-use super::artifact_identity::{compiled_in_server_artifact, payload_schema};
+use super::artifact_identity::compiled_in_server_artifact;
+use super::coordinator::{CoordinatorPort, CoordinatorSubmission};
 use super::dataset_lease_manager::{DatasetLeaseGuard, DatasetLeaseManager};
 use super::definition_model::{
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobResourcePolicy,
+    DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
+    JobImplementationPolicy, JobResourcePolicy,
 };
-use super::coordinator::{CoordinatorPort, CoordinatorSubmission};
-use super::definition_registry::{DEFINITION_REGISTRY, definition_descriptor};
+use super::definition_registry::{definition_descriptor, DEFINITION_REGISTRY};
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
     ResolvedJobInput, ResolvedSeparateOutput,
 };
-use super::output_reservation::{OutputReservationGuard, create_durable_reservation};
+use super::output_reservation::{create_durable_reservation, OutputReservationGuard};
 use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
-use super::store_policy::{MANIFEST_SCHEMA_VERSION, memory_permits};
+use super::store_policy::{memory_permits, MANIFEST_SCHEMA_VERSION};
 use super::upload_lease::{acquire_upload_lease, release_upload_lease};
 pub(super) mod repository_model;
+#[cfg(feature = "job-convert")]
+use super::ConvertOmeZarrJobPayload;
 use super::{
-    Arc, BackendHandle, BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition,
-    ComputeBackendId, ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap,
-    HashSet, InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode,
-    JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
-    JobCompatibilityResult, JobCoordinator, JobDefinitionId, JobDefinitionSummary,
-    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionBackend, JobId,
-    JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest, JobMonitor,
-    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
-    JobProgressTile, JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine,
-    JobSubmission, JobSummary, JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex,
-    OnceLock, OpenOptions, OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path,
-    PathBuf, PinnedDatasetInput, PinnedDatasetLocator, SAM_REVIEW_SCHEMA_VERSION, SamJobReview,
-    SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
-    SlurmBackendConfig, TypedJobDefinition, Uuid, Value, add_job_scratch_artifacts,
-    append_lifecycle_transition, broadcast, capability_child_path,
+    add_job_scratch_artifacts, append_lifecycle_transition, broadcast, capability_child_path,
     cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
     cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
     commit_projection_transition, executable_artifact, json, lost_summary_from_manifest,
     mark_summary_lost, marker_owned_by_job, prepare_bead_overlay, publish_sam_review,
     publish_separate_output, quarantine_corrupt_record, read_backend_handle, rebase_sam_review,
     recover_projection_transition, recovery_manifest_from_summary, remove_owned_tree,
-    stable_output_dataset_name, validate_output_paths, verify_attempt_owner,
+    stable_output_dataset_name, validate_output_paths, verify_attempt_owner, Arc, BackendHandle,
+    BackendLaunch, BackendState, BatchBackend, BuiltinJobDefinition, ComputeBackendId,
+    ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet,
+    InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
+    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
+    JobCoordinator, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail,
+    JobEvent, JobEventPage, JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId,
+    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
+    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
+    JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
+    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
+    OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput,
+    PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload, Semaphore,
+    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, Uuid, Value,
+    SAM_REVIEW_SCHEMA_VERSION,
 };
-#[cfg(feature = "job-convert")]
-use super::ConvertOmeZarrJobPayload;
 use repository_model::StoredJob;
 use std::{
     fs::{self, File},
@@ -423,7 +423,12 @@ impl ExecutionPort for JobStore {
             "ROZT_MODEL_REGISTRY".into(),
             self.model_registry_root.as_os_str().to_owned(),
         ));
-        DEFINITION_REGISTRY.append_environment(self, manifest, input, environment)
+        DEFINITION_REGISTRY.append_environment(
+            &self.definition_runtime(),
+            manifest,
+            input,
+            environment,
+        )
     }
 
     fn configured_output_root(&self, id: &str) -> Option<&JobOutputRoot> {
@@ -1090,21 +1095,24 @@ impl JobStore {
             .clone()
     }
 
-    pub(super) fn typed_definition<D: TypedJobDefinition>(
-        &self,
-        descriptor: JobDefinitionDescriptor,
-    ) -> JobDefinitionSummary {
-        debug_assert_eq!(D::KIND, descriptor.kind);
-        debug_assert_eq!(D::VERSION, descriptor.version);
-        JobDefinitionSummary {
-            id: D::KIND.id().into(),
-            version: D::VERSION,
-            name: descriptor.name.into(),
-            description: descriptor.description.into(),
-            payload_schema: payload_schema::<D::Payload>(),
-            profile: self.resources_for(descriptor),
-            supports_pause: descriptor.supports_pause,
-            artifact: self.artifact_for(descriptor).ok(),
+    fn definition_runtime(&self) -> DefinitionRuntime<'_> {
+        DefinitionRuntime {
+            job_root: self.repository.root(),
+            sam_checkpoint: self.sam_checkpoint.as_deref().map(PathBuf::as_path),
+            sam2_small_checkpoint: self.sam2_small_checkpoint.as_deref().map(PathBuf::as_path),
+            sam2_base_plus_checkpoint: self
+                .sam2_base_plus_checkpoint
+                .as_deref()
+                .map(PathBuf::as_path),
+            sam2_large_checkpoint: self.sam2_large_checkpoint.as_deref().map(PathBuf::as_path),
+            sam1_checkpoint: self.sam1_checkpoint.as_deref().map(PathBuf::as_path),
+            cellpose: self.cellpose.as_deref(),
+            stardist: self.stardist.as_deref(),
+            registration_executable: self
+                .registration_executable
+                .as_deref()
+                .map(PathBuf::as_path),
+            bead_executable: self.bead_executable.as_deref().map(PathBuf::as_path),
         }
     }
 
@@ -1112,7 +1120,13 @@ impl JobStore {
         DEFINITION_REGISTRY
             .descriptors()
             .filter(|descriptor| self.definition_available(*descriptor))
-            .map(|descriptor| DEFINITION_REGISTRY.summary(self, descriptor))
+            .map(|descriptor| {
+                DEFINITION_REGISTRY.summary(
+                    descriptor,
+                    self.resources_for(descriptor),
+                    self.artifact_for(descriptor).ok(),
+                )
+            })
             .collect()
     }
 
@@ -1214,7 +1228,11 @@ impl JobStore {
         descriptor: JobDefinitionDescriptor,
         payload: &serde_json::Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-        DEFINITION_REGISTRY.model_artifacts(self, descriptor.kind.id(), payload)
+        DEFINITION_REGISTRY.model_artifacts(
+            &self.definition_runtime(),
+            descriptor.kind.id(),
+            payload,
+        )
     }
 
     /// Perform the durable store's validation and output admission checks without creating a

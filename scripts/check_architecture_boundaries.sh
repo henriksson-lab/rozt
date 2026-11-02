@@ -872,4 +872,12 @@ if rg -n '^use[[:space:]]+super::(\{|\*)' \
     status=1
 fi
 
+# Definition callbacks receive an immutable admission-time runtime record. The registry must not
+# regain the full durable store or obtain storage/lifecycle authority through a broad trait.
+if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
+    crates/newvolim-server/src/jobs/store/definition_registry.rs >/dev/null; then
+    echo 'definition registry must depend on DefinitionRuntime, not concrete JobStore' >&2
+    status=1
+fi
+
 exit "$status"

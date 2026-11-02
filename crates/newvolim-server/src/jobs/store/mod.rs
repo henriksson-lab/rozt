@@ -46,7 +46,8 @@ mod publication;
 mod store_policy;
 mod upload_lease;
 use definition_model::{
-    JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints, SubmissionPolicy,
+    DefinitionRuntime, JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints,
+    SubmissionPolicy,
 };
 use lifecycle::{
     append_lifecycle_transition, commit_projection_transition, lost_summary_from_manifest,
@@ -75,7 +76,7 @@ use crate::jobs::definition_catalog::ExternalExecution;
 #[derive(Clone, Copy, Debug)]
 struct RegisteredDefinition {
     descriptor: JobDefinitionDescriptor,
-    summary: fn(&JobStore, JobDefinitionDescriptor) -> JobDefinitionSummary,
+    summary: fn(JobDefinitionDescriptor, JobResources, Option<JobArtifact>) -> JobDefinitionSummary,
     validate: fn(Value) -> Result<Value, String>,
     validate_launch: fn(&str, Value) -> Result<Value, String>,
     contracts: fn(
@@ -84,7 +85,7 @@ struct RegisteredDefinition {
     artifacts: fn(&JobManifest) -> Result<OwnedArtifactInventory, String>,
     decode_result: fn(Value) -> Result<JobResultDocument, String>,
     environment: fn(
-        &JobStore,
+        &DefinitionRuntime<'_>,
         &JobManifest,
         &ResolvedJobInput,
         &mut Vec<(OsString, OsString)>,
@@ -94,8 +95,10 @@ struct RegisteredDefinition {
     catalog_advertised: bool,
     resolve_payload: fn(Value, &[DatasetCompatibility]) -> Result<Value, String>,
     submission_policy: SubmissionPolicy,
-    model_artifacts:
-        fn(&JobStore, &Value) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>,
+    model_artifacts: fn(
+        &DefinitionRuntime<'_>,
+        &Value,
+    ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>,
     payload_bindings: fn(&Value) -> Result<PayloadBindingHints, String>,
 }
 
@@ -145,7 +148,7 @@ mod collection_movie_pyramid_definition;
 mod conversion_definition;
 
 fn no_definition_environment(
-    _store: &JobStore,
+    _runtime: &DefinitionRuntime<'_>,
     _manifest: &JobManifest,
     _input: &ResolvedJobInput,
     _environment: &mut Vec<(OsString, OsString)>,
@@ -263,7 +266,7 @@ fn push_owned(
 }
 
 fn no_model_artifacts(
-    _store: &JobStore,
+    _runtime: &DefinitionRuntime<'_>,
     _payload: &Value,
 ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
     Ok((None, None))
@@ -277,14 +280,16 @@ type ContractCallback = fn(
 type ArtifactCallback = fn(&JobManifest) -> Result<OwnedArtifactInventory, String>;
 type ResultDecoderCallback = fn(Value) -> Result<JobResultDocument, String>;
 type EnvironmentCallback = fn(
-    &JobStore,
+    &DefinitionRuntime<'_>,
     &JobManifest,
     &ResolvedJobInput,
     &mut Vec<(OsString, OsString)>,
 ) -> Result<(), String>;
 type ResolvePayloadCallback = fn(Value, &[DatasetCompatibility]) -> Result<Value, String>;
-type ModelArtifactCallback =
-    fn(&JobStore, &Value) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>;
+type ModelArtifactCallback = fn(
+    &DefinitionRuntime<'_>,
+    &Value,
+) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>;
 type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHints, String>;
 
 /// Server behavior owned by one typed protocol definition. Adding a built-in job requires one
@@ -353,10 +358,29 @@ pub(crate) const fn external_execution<D: ServerJobDefinition>() -> Option<Exter
     }
 }
 
+fn typed_definition<D: TypedJobDefinition>(
+    descriptor: JobDefinitionDescriptor,
+    profile: JobResources,
+    artifact: Option<JobArtifact>,
+) -> JobDefinitionSummary {
+    debug_assert_eq!(D::KIND, descriptor.kind);
+    debug_assert_eq!(D::VERSION, descriptor.version);
+    JobDefinitionSummary {
+        id: D::KIND.id().into(),
+        version: D::VERSION,
+        name: descriptor.name.into(),
+        description: descriptor.description.into(),
+        payload_schema: artifact_identity::payload_schema::<D::Payload>(),
+        profile,
+        supports_pause: descriptor.supports_pause,
+        artifact,
+    }
+}
+
 const fn registered<D: ServerJobDefinition>() -> RegisteredDefinition {
     RegisteredDefinition {
         descriptor: D::DESCRIPTOR,
-        summary: JobStore::typed_definition::<D>,
+        summary: typed_definition::<D>,
         validate: D::VALIDATE,
         validate_launch: D::VALIDATE_LAUNCH,
         contracts: D::CONTRACTS,

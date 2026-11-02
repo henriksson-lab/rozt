@@ -2,9 +2,9 @@ use std::ffi::OsString;
 
 use super::artifact_identity::model_artifact;
 use super::definition_model::{
-    JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
-    JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
-    SeparateOutputStaging,
+    DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
+    JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
+    PayloadBindingHints, SeparateOutputStaging,
 };
 use super::model::{ModelJobConfig, OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use newvolim_protocol::{
@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use super::{
     decode_job_payload, decode_labels, descriptor, push_owned, validate_model_payload,
-    ArtifactCallback, EnvironmentCallback, JobStore, ModelArtifactCallback,
-    PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
+    ArtifactCallback, EnvironmentCallback, ModelArtifactCallback, PayloadBindingsCallback,
+    ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
 };
 
 #[cfg(feature = "job-cellpose")]
@@ -135,31 +135,21 @@ fn configured_model_environment(
 }
 
 pub(super) fn cellpose_definition_environment(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     _manifest: &JobManifest,
     input: &ResolvedJobInput,
     environment: &mut Vec<(OsString, OsString)>,
 ) -> Result<(), String> {
-    configured_model_environment(
-        CellposeJob::KIND.id(),
-        store.cellpose.as_deref(),
-        input,
-        environment,
-    )
+    configured_model_environment(CellposeJob::KIND.id(), runtime.cellpose, input, environment)
 }
 
 pub(super) fn stardist_definition_environment(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     _manifest: &JobManifest,
     input: &ResolvedJobInput,
     environment: &mut Vec<(OsString, OsString)>,
 ) -> Result<(), String> {
-    configured_model_environment(
-        StardistJob::KIND.id(),
-        store.stardist.as_deref(),
-        input,
-        environment,
-    )
+    configured_model_environment(StardistJob::KIND.id(), runtime.stardist, input, environment)
 }
 
 pub(super) fn cellpose_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
@@ -197,17 +187,17 @@ fn configured_model_artifacts(
 }
 
 pub(super) fn cellpose_model_artifacts(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     _payload: &Value,
 ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-    configured_model_artifacts(store.cellpose.as_deref())
+    configured_model_artifacts(runtime.cellpose)
 }
 
 pub(super) fn stardist_model_artifacts(
-    store: &JobStore,
+    runtime: &DefinitionRuntime<'_>,
     _payload: &Value,
 ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-    configured_model_artifacts(store.stardist.as_deref())
+    configured_model_artifacts(runtime.stardist)
 }
 
 pub(super) fn validate_cellpose(value: Value) -> Result<Value, String> {

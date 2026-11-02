@@ -1,11 +1,12 @@
 use super::definition_model::{
-    JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints, SubmissionPolicy,
+    DefinitionRuntime, JobDefinitionDescriptor, JobExecutionClass, PayloadBindingHints,
+    SubmissionPolicy,
 };
 use super::model::{OwnedArtifactInventory, ResolvedJobInput};
 use super::{
     BuiltinJobDefinition, DatasetCompatibility, EmbeddedExecution, ExternalExecution, JobArtifact,
     JobBatchMode, JobDefinitionSummary, JobDefinitionVersion, JobInputContract, JobManifest,
-    JobOutputContract, JobResultDocument, JobStore, RegisteredDefinition, Value,
+    JobOutputContract, JobResources, JobResultDocument, RegisteredDefinition, Value,
 };
 use std::{collections::HashSet, ffi::OsString};
 
@@ -135,11 +136,11 @@ impl DefinitionRegistry {
 
     pub(super) fn model_artifacts(
         self,
-        store: &JobStore,
+        runtime: &DefinitionRuntime<'_>,
         id: &str,
         payload: &Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-        (self.entry(id)?.model_artifacts)(store, payload)
+        (self.entry(id)?.model_artifacts)(runtime, payload)
     }
 
     pub fn payload_bindings(
@@ -165,13 +166,14 @@ impl DefinitionRegistry {
 
     pub(super) fn summary(
         self,
-        store: &JobStore,
         descriptor: JobDefinitionDescriptor,
+        profile: JobResources,
+        artifact: Option<JobArtifact>,
     ) -> JobDefinitionSummary {
         let entry = self
             .entry_for_kind(descriptor.kind)
             .expect("descriptor came from definition registry");
-        (entry.summary)(store, descriptor)
+        (entry.summary)(descriptor, profile, artifact)
     }
 
     pub fn validate_payload(
@@ -232,12 +234,12 @@ impl DefinitionRegistry {
 
     pub(super) fn append_environment(
         self,
-        store: &JobStore,
+        runtime: &DefinitionRuntime<'_>,
         manifest: &JobManifest,
         input: &ResolvedJobInput,
         environment: &mut Vec<(OsString, OsString)>,
     ) -> Result<(), String> {
-        (self.entry(&manifest.definition_id)?.environment)(store, manifest, input, environment)
+        (self.entry(&manifest.definition_id)?.environment)(runtime, manifest, input, environment)
     }
 
     pub(super) fn embedded_execution(self, id: &str) -> Result<Option<EmbeddedExecution>, String> {

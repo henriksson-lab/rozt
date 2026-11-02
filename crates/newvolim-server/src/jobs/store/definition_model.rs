@@ -1,8 +1,28 @@
 //! Definition metadata shared by the registry, admission and execution layers.
 
+use std::path::Path;
+
 use newvolim_protocol::{
     BuiltinJobDefinition, CleanupContract, DatasetAccess, JobOutputTarget, PublicationMode,
 };
+
+use super::model::ModelJobConfig;
+
+/// Immutable runtime inputs exposed to definition callbacks during admission. Keeping this record
+/// below the registry prevents a definition from acquiring storage or lifecycle authority merely
+/// because it needs one configured executable or model path.
+pub(crate) struct DefinitionRuntime<'a> {
+    pub(super) job_root: &'a Path,
+    pub(super) sam_checkpoint: Option<&'a Path>,
+    pub(super) sam2_small_checkpoint: Option<&'a Path>,
+    pub(super) sam2_base_plus_checkpoint: Option<&'a Path>,
+    pub(super) sam2_large_checkpoint: Option<&'a Path>,
+    pub(super) sam1_checkpoint: Option<&'a Path>,
+    pub(super) cellpose: Option<&'a ModelJobConfig>,
+    pub(super) stardist: Option<&'a ModelJobConfig>,
+    pub(super) registration_executable: Option<&'a Path>,
+    pub(super) bead_executable: Option<&'a Path>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum JobExecutionClass {
