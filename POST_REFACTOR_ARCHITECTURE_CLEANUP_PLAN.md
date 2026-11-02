@@ -128,7 +128,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       implementation crates use adapters instead of substituting public Rust types by feature.
 - [x] Remove serialized `usize/isize`; use validated fixed-width indices/counts and add a guard
       forbidding pointer-width wire fields.
-- [ ] Replace string-parsed render/admission/storage/progress failures with typed errors and enums;
+- [x] Replace string-parsed render/admission/storage/progress failures with typed errors and enums;
       stringify only at API/UI boundaries.
 - [x] Turn renderer and overlay registration into static host-composed extension descriptors with
       opaque IDs/capabilities while preserving the exhaustive point/segment/triangle primitive
@@ -137,7 +137,7 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       in its adapter and residency focused on request/page/chunk/cache ownership.
 - [x] Return typed binary render attachments from portable rendering; desktop/socket adapters own
       Base64/data-URL/IPC encoding and extra copies are removed from interactive paths.
-- [ ] Split API endpoint contracts by domain and retire unused compatibility tuple/constants only
+- [x] Split API endpoint contracts by domain and retire unused compatibility tuple/constants only
       after external-consumer evidence.
 - [ ] Clarify scene versus protocol ownership: scientific scene/domain types should not be owned by
       transport merely because both serialize them.
