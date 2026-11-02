@@ -2,6 +2,7 @@
 mod binary_admission;
 mod clipboard_controller;
 mod frame_socket_controller;
+mod interaction_policy;
 mod scene_mutation_transport;
 mod scene_request;
 mod settings_controller;
@@ -9,6 +10,7 @@ mod settings_controller;
 use binary_admission::BinaryFrameAdmission;
 use clipboard_controller::{ClipboardWrite, ViewClipboardController};
 use frame_socket_controller::{FrameSocketController, FrameSocketPresentationPort};
+use interaction_policy::VolumeInteractionPolicy;
 use scene_mutation_transport::SceneMutationTransport;
 use scene_request::SceneRequestBuilder;
 use settings_controller::{SceneSettingsController, SceneSettingsPresentationPort};
@@ -23,8 +25,7 @@ use crate::app::core::render_identity::{
     VolumeRenderingMode,
 };
 use crate::app::core::render_policy::{
-    interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE,
-    INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
+    interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
 };
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::features::annotations::placement::effective_placement;
@@ -39,8 +40,7 @@ use crate::app::services::http_client::{get_route, get_route_bytes, post_route};
 use crate::app::services::measurement_store::ObjectMarkerCacheKey;
 use crate::app::services::render_store::{
     should_present_server_volume_frame, unrenderable_text, CachedVolumeFrame,
-    VolumeFramePresentation, VolumeInteractionProfile, VolumeInteractionTelemetry,
-    VolumeRequestStart, CHUNK_CACHE_WORDS,
+    VolumeFramePresentation, VolumeRequestStart, CHUNK_CACHE_WORDS,
 };
 use crate::dataset_workspace::DatasetCommand;
 use crate::lifecycle::{is_unrenderable_message, RequestToken};
@@ -1140,76 +1140,21 @@ impl Session {
         let request_start = admission.request_start;
         let latest_request = admission.latest_request;
         let timings = frame.timings;
-        let render_ms = f64::from(timings.render_ms);
-        let refinement_ms = f64::from(timings.refinement_ms);
-        let queue_ms = f64::from(timings.queue_ms);
-        let server_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
-        // A rapid drag can supersede the request whose start record is retained by the UI. Those
-        // older interactive frames are still the most important overload samples: ignoring them
-        // left the preview scale at the high-quality slow-motion value precisely when the queue
-        // crossed its service-rate limit. Matched replies include end-to-end delivery time;
-        // monotonic superseded previews conservatively adapt from server time alone.
-        let interaction_sample = request_start
-            .as_ref()
-            .filter(|start| start.interactive)
-            .map(|start| {
-                let wall_ms = (received_ms - start.started_ms).max(0.1);
-                (
-                    start.profile_key.clone(),
-                    start.scale,
-                    wall_ms,
-                    (wall_ms - server_ms).max(0.0),
-                )
-            })
-            .or_else(|| {
-                (frame.progress == newvolim_protocol::FrameProgress::Preview).then(|| {
-                    let profile_key = self.volume_interaction_profile_key();
-                    let scale = self
-                        .resources
-                        .render()
-                        .interaction()
-                        .profiles()
-                        .get(&profile_key)
-                        .map_or(INTERACTION_SCALE_RANGE.0, |profile| profile.scale);
-                    (profile_key, scale, server_ms.max(0.1), 0.0)
-                })
-            });
-        if let Some((profile_key, sample_scale, wall_ms, delivery_ms)) = interaction_sample {
-            let old_profile = self
-                .resources
-                .render()
-                .interaction()
-                .profiles()
-                .get(&profile_key)
-                .copied();
-            let smoothed_wall = old_profile
-                .and_then(|profile| profile.telemetry)
-                .map(|old| old.wall_ms * 0.65 + wall_ms * 0.35)
-                .unwrap_or(wall_ms);
-            let adjustment = (INTERACTION_TARGET_MS / smoothed_wall)
-                .sqrt()
-                .clamp(0.75, 1.25);
-            let scale = (sample_scale * adjustment)
-                .clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
-            let telemetry = VolumeInteractionTelemetry {
-                wall_ms: smoothed_wall,
-                server_ms,
-                delivery_ms,
-                scale: sample_scale,
-            };
-            self.resources.render().apply(
-                crate::app::services::render_store::RenderCommand::InteractionProfileSampled {
-                    key: profile_key,
-                    profile: VolumeInteractionProfile {
-                        scale,
-                        telemetry: Some(telemetry),
-                        settled_ms: old_profile.and_then(|profile| profile.settled_ms),
-                    },
-                    scale,
-                    telemetry,
-                },
-            );
-        }
+        let preview_profile = (frame.progress == newvolim_protocol::FrameProgress::Preview)
+            .then(|| self.volume_interaction_profile_key());
+        let sample = VolumeInteractionPolicy::observe(
+            self.resources.render(),
+            &frame,
+            request_start.as_ref(),
+            received_ms,
+            preview_profile,
+        );
+        let (render_ms, refinement_ms, queue_ms, server_ms) = (
+            sample.render_ms,
+            sample.refinement_ms,
+            sample.queue_ms,
+            sample.server_ms,
+        );
         let server_refining =
             latest_request && frame.progress == newvolim_protocol::FrameProgress::Refining;
         if frame.progress == newvolim_protocol::FrameProgress::Final {
