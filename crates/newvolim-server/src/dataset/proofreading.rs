@@ -52,7 +52,7 @@ pub(crate) async fn dataset_object_review(
 ) -> Result<Json<features::ReviewSummary>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.review_summary(&root, &objects))
+    scoped_blocking(move || features.reviews().review_summary(&root, &objects))
         .await
         .map_err(|_| {
             (
@@ -70,7 +70,7 @@ pub(crate) async fn dataset_label_review(
 ) -> Result<Json<features::ReviewSummary>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.label_review_summary(&root, &label))
+    scoped_blocking(move || features.reviews().label_review_summary(&root, &label))
         .await
         .map_err(|_| {
             (
@@ -88,7 +88,7 @@ pub(crate) async fn dataset_label_review_item(
 ) -> Result<Json<serde_json::Value>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.label_review_item(&root, &label, id))
+    scoped_blocking(move || features.reviews().label_review_item(&root, &label, id))
         .await
         .map_err(|_| {
             (
@@ -109,14 +109,18 @@ pub(crate) async fn mutate_dataset_label_review(
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let changed_layer = label.clone();
-    let result = scoped_blocking(move || features.mutate_label_review(&root, &label, mutation))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "label review mutation task failed".into(),
-            )
-        })?;
+    let result = scoped_blocking(move || {
+        features
+            .reviews()
+            .mutate_label_review(&root, &label, mutation)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "label review mutation task failed".into(),
+        )
+    })?;
     let summary = result.map_err(|message| -> CanonicalApiError {
         let status = if message.contains("revision conflict") {
             StatusCode::CONFLICT
@@ -378,14 +382,15 @@ pub(crate) async fn mutate_dataset_object_review(
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let changed_layer = objects.clone();
-    let result = scoped_blocking(move || features.mutate_review(&root, &objects, mutation))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "review mutation task failed".into(),
-            )
-        })?;
+    let result =
+        scoped_blocking(move || features.reviews().mutate_review(&root, &objects, mutation))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "review mutation task failed".into(),
+                )
+            })?;
     let summary = result.map_err(|message| -> CanonicalApiError {
         let status = if message.contains("revision conflict")
             || message.contains("stale")

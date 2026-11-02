@@ -15,7 +15,7 @@ type DatasetFeatureSlot = Arc<Mutex<Option<Arc<DatasetFeatures>>>>;
 /// Other feature services share this owner rather than maintaining independent discovery or
 /// persistence identities.
 #[derive(Clone)]
-pub(super) struct FeatureCatalog {
+pub(in crate::features) struct FeatureCatalog {
     pub(super) datasets: Arc<Mutex<BoundedLru<PathBuf, DatasetFeatureSlot>>>,
     pub(super) state_root: Option<Arc<PathBuf>>,
 }
@@ -30,7 +30,11 @@ impl Default for FeatureCatalog {
 }
 
 impl FeatureCatalog {
-    pub(in crate::features::store) fn state_dataset_dir(&self, root: &Path) -> Option<PathBuf> {
+    pub(in crate::features) fn has_state_root(&self) -> bool {
+        self.state_root.is_some()
+    }
+
+    pub(in crate::features) fn state_dataset_dir(&self, root: &Path) -> Option<PathBuf> {
         let state_root = self.state_root.as_ref()?;
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let mut hash = 0xcbf29ce484222325_u64;
@@ -41,10 +45,7 @@ impl FeatureCatalog {
         Some(state_root.join(format!("{hash:016x}")))
     }
 
-    pub(in crate::features::store) fn dataset(
-        &self,
-        root: &Path,
-    ) -> Result<Arc<DatasetFeatures>, String> {
+    pub(in crate::features) fn dataset(&self, root: &Path) -> Result<Arc<DatasetFeatures>, String> {
         let key = root.to_owned();
         let slot = {
             let mut datasets = self
@@ -125,7 +126,7 @@ impl FeatureCatalog {
         Ok(())
     }
 
-    pub(in crate::features::store) fn invalidate_dataset(&self, root: &Path) -> Result<(), String> {
+    pub(in crate::features) fn invalidate_dataset(&self, root: &Path) -> Result<(), String> {
         self.datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?

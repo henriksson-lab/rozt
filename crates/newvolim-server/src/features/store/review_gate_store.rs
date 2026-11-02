@@ -16,13 +16,13 @@ type ReviewKey = (PathBuf, String);
 /// FeatureStore remains the dataset composition root. Locking, revision replacement, token
 /// lifetime, and invalidation live here so those invariants cannot drift between feature APIs.
 #[derive(Clone, Default)]
-pub(super) struct ReviewGateStore {
+pub(in crate::features) struct ReviewGateStore {
     reviews: Arc<Mutex<HashMap<ReviewKey, ReviewDisk>>>,
     gates: Arc<Mutex<HashMap<String, EvaluatedGate>>>,
 }
 
 impl ReviewGateStore {
-    pub(super) fn clear_gate_tokens(&self) -> Result<(), String> {
+    pub(in crate::features) fn clear_gate_tokens(&self) -> Result<(), String> {
         self.gates
             .lock()
             .map_err(|_| "gate token lock was poisoned")?
@@ -30,7 +30,7 @@ impl ReviewGateStore {
         Ok(())
     }
 
-    pub(super) fn retain_gate_tokens_for_roots(
+    pub(in crate::features) fn retain_gate_tokens_for_roots(
         &self,
         roots: &std::collections::HashSet<PathBuf>,
     ) -> Result<(), String> {
@@ -41,7 +41,7 @@ impl ReviewGateStore {
         Ok(())
     }
 
-    pub(super) fn invalidate_dataset(&self, root: &Path) -> Result<(), String> {
+    pub(in crate::features) fn invalidate_dataset(&self, root: &Path) -> Result<(), String> {
         self.reviews
             .lock()
             .map_err(|_| "review lock was poisoned")?
@@ -53,7 +53,7 @@ impl ReviewGateStore {
         Ok(())
     }
 
-    pub(super) fn review_or_load<F>(
+    pub(in crate::features) fn review_or_load<F>(
         &self,
         root: &Path,
         name: &str,
@@ -77,7 +77,11 @@ impl ReviewGateStore {
         Ok(review)
     }
 
-    pub(super) fn replace_review(&self, key: ReviewKey, review: ReviewDisk) -> Result<(), String> {
+    pub(in crate::features) fn replace_review(
+        &self,
+        key: ReviewKey,
+        review: ReviewDisk,
+    ) -> Result<(), String> {
         self.reviews
             .lock()
             .map_err(|_| "review lock was poisoned")?
@@ -85,7 +89,7 @@ impl ReviewGateStore {
         Ok(())
     }
 
-    pub(super) fn update_review<M, P>(
+    pub(in crate::features) fn update_review<M, P>(
         &self,
         key: ReviewKey,
         latest: ReviewDisk,
@@ -116,7 +120,7 @@ impl ReviewGateStore {
         Ok(next)
     }
 
-    pub(super) fn issue_gate(
+    pub(in crate::features) fn issue_gate(
         &self,
         dataset: &Path,
         result: &str,
@@ -145,7 +149,7 @@ impl ReviewGateStore {
         Ok((token, expires_in_seconds))
     }
 
-    pub(super) fn resolve_gate(
+    pub(in crate::features) fn resolve_gate(
         &self,
         token: &str,
         dataset: &Path,

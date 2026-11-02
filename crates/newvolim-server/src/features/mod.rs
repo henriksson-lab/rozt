@@ -16,7 +16,9 @@ mod dense_label_edits;
 mod label_metadata;
 mod measured_features;
 mod overlay_loader;
+mod review;
 mod table_metadata;
+mod trash;
 #[cfg(test)]
 use store::segment_map;
 

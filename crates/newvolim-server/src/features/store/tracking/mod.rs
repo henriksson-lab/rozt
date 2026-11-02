@@ -15,6 +15,7 @@ use super::{labels::LabelFeatures, read_context::FeatureReadContext};
 use crate::features::{
     model::{ColumnValues, DatasetFeatures, ObjectTable},
     operations::{decimation_key, decimation_threshold, logical_review_flags, splitmix64},
+    review::ReviewFeatures,
 };
 
 pub(super) mod state;
@@ -60,9 +61,10 @@ impl TrackingFeatures {
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown object table")?;
-        let review = self.context.review(root, table)?;
+        let review = self.context.reviews.review(root, table)?;
         let mut matches =
             self.context
+                .reviews
                 .matching_rows(root, table, bounds, toggled_only, gate, time)?;
         let total = matches.len();
         // Above `max`, show the same deterministic, unbiased subset the 3D view uses instead of
@@ -583,6 +585,7 @@ impl TrackingFeatures {
             // Every track with a detection in view anywhere in the window.
             None if any_time => self
                 .context
+                .reviews
                 .matching_rows(root, table, bounds, false, None, None)?
                 .into_iter()
                 .filter(|&row| (lo..=hi).contains(&set.time_of_row[row]))
@@ -590,6 +593,7 @@ impl TrackingFeatures {
                 .collect(),
             None => self
                 .context
+                .reviews
                 .matching_rows(root, table, bounds, false, None, Some(t))?
                 .into_iter()
                 .filter_map(|row| set.track_of(row))
@@ -710,11 +714,11 @@ impl TrackingFeatures {
     ) -> Result<Vec<newvolim_protocol::TrackSeries>, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
-        let values = FeatureReadContext::numeric_column(table, column)?;
+        let values = ReviewFeatures::numeric_column(table, column)?;
         let elapsed = set
             .elapsed_column
             .as_deref()
-            .and_then(|c| FeatureReadContext::numeric_column(table, c).ok());
+            .and_then(|c| ReviewFeatures::numeric_column(table, c).ok());
         tracks
             .iter()
             .map(|track| {
@@ -755,9 +759,10 @@ impl TrackingFeatures {
     ) -> Result<newvolim_protocol::BandResponse, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
-        let values = FeatureReadContext::numeric_column(table, column)?;
+        let values = ReviewFeatures::numeric_column(table, column)?;
         let tracks: BTreeSet<u64> = self
             .context
+            .reviews
             .matching_rows(root, table, bounds, false, gate, Some(t))?
             .into_iter()
             .filter_map(|row| set.track_of(row))
@@ -814,7 +819,7 @@ impl TrackingFeatures {
             .positions
             .get(row)
             .ok_or("object row is outside the table")?;
-        let review = self.context.review(root, table)?;
+        let review = self.context.reviews.review(root, table)?;
         let id = table.ids.as_ref().and_then(|ids| ids.get(row)).copied();
         let (toggled, deleted) = logical_review_flags(table, &review, row);
         let mut columns = serde_json::Map::new();
@@ -843,7 +848,7 @@ impl TrackingFeatures {
         id: u64,
     ) -> Result<serde_json::Value, String> {
         let data = self.context.dataset(root)?;
-        let table = FeatureReadContext::table(&data, name)?;
+        let table = ReviewFeatures::table(&data, name)?;
         let row = table
             .rows_by_id
             .get(&id)

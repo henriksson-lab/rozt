@@ -25,6 +25,8 @@ use crate::features::model::LabelLayer;
 use crate::features::model::{ObjectTable, ReviewDisk};
 #[cfg(test)]
 use crate::features::operations::logical_review_flags;
+#[cfg(test)]
+use crate::features::review::ReviewFeatures;
 use identity::LabelIdentityResolver;
 use state::CachedLabelArray;
 
@@ -521,19 +523,19 @@ impl LabelFeatures {
             .map(
                 |(name, toggled_only, gate, highlight_gate)| -> Result<_, String> {
                     if let Some(label_name) = name.strip_prefix("@label:") {
-                        let review = self.context.load_sparse_review(
+                        let review = self.context.reviews.load_sparse_review(
                             root,
-                            &FeatureReadContext::label_review_name(label_name),
+                            &ReviewFeatures::label_review_name(label_name),
                         )?;
                         return Ok(LabelReviewFilter::Labels(review, toggled_only));
                     }
-                    let table = FeatureReadContext::table(&data, name)?;
-                    let review = self.context.review(root, table)?;
+                    let table = ReviewFeatures::table(&data, name)?;
+                    let review = self.context.reviews.review(root, table)?;
                     let gate = gate
-                        .map(|gate| FeatureReadContext::gate_mask(table, gate))
+                        .map(|gate| ReviewFeatures::gate_mask(table, gate))
                         .transpose()?;
                     let highlight_gate = highlight_gate
-                        .map(|gate| FeatureReadContext::gate_mask(table, gate))
+                        .map(|gate| ReviewFeatures::gate_mask(table, gate))
                         .transpose()?;
                     Ok(LabelReviewFilter::Objects(
                         table,

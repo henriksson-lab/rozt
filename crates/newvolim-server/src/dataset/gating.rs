@@ -19,7 +19,7 @@ pub(crate) async fn dataset_object_gate_plot(
 ) -> Result<Json<features::GatePlotResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.gate_plot(&root, &objects, request))
+    scoped_blocking(move || features.reviews().gate_plot(&root, &objects, request))
         .await
         .map_err(|_| {
             (
@@ -40,7 +40,7 @@ pub(crate) async fn dataset_object_gate_evaluate(
 ) -> Result<Json<features::GateEvaluateResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.evaluate_gate(&root, &objects, request))
+    scoped_blocking(move || features.reviews().evaluate_gate(&root, &objects, request))
         .await
         .map_err(|_| {
             (
@@ -62,15 +62,16 @@ pub(crate) async fn dataset_object_export(
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let filename = format!("{}-objects.csv", objects.replace(['\"', '\\'], "_"));
-    let bytes = scoped_blocking(move || features.export_objects(&root, &objects, request))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "object export task failed".into(),
-            )
-        })?
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let bytes =
+        scoped_blocking(move || features.reviews().export_objects(&root, &objects, request))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "object export task failed".into(),
+                )
+            })?
+            .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -96,15 +97,18 @@ pub(crate) async fn mutate_dataset_object_review_from_gate(
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let changed_layer = objects.clone();
-    let result =
-        scoped_blocking(move || features.mutate_review_from_gate(&root, &objects, mutation))
-            .await
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "gate review task failed".into(),
-                )
-            })?;
+    let result = scoped_blocking(move || {
+        features
+            .reviews()
+            .mutate_review_from_gate(&root, &objects, mutation)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "gate review task failed".into(),
+        )
+    })?;
     let summary = result.map_err(|message| {
         let status = if message.contains("revision conflict")
             || message.contains("stale")
@@ -132,7 +136,7 @@ pub(crate) async fn trash_dataset_segmentation(
 ) -> Result<Json<features::TrashEntry>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.trash_segmentation(&root, &name))
+    scoped_blocking(move || features.trash().trash_segmentation(&root, &name))
         .await
         .map_err(|_| {
             (
@@ -150,7 +154,7 @@ pub(crate) async fn dataset_segmentation_trash(
 ) -> Result<Json<Vec<features::TrashEntry>>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.trash_entries(&root))
+    scoped_blocking(move || features.trash().trash_entries(&root))
         .await
         .map_err(|_| {
             (
@@ -168,7 +172,7 @@ pub(crate) async fn restore_dataset_segmentation(
 ) -> Result<Json<features::TrashEntry>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.restore_segmentation(&root, &id))
+    scoped_blocking(move || features.trash().restore_segmentation(&root, &id))
         .await
         .map_err(|_| {
             (

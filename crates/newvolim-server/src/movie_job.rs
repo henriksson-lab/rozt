@@ -932,13 +932,13 @@ pub(crate) fn feature_revision(
     digest.update(serde_json::to_vec(&manifest).map_err(|error| error.to_string())?);
     for label in &manifest.labels {
         digest.update(
-            serde_json::to_vec(&features.label_review_summary(root, &label.name)?)
+            serde_json::to_vec(&features.reviews().label_review_summary(root, &label.name)?)
                 .map_err(|error| error.to_string())?,
         );
     }
     for objects in &manifest.objects {
         digest.update(
-            serde_json::to_vec(&features.review_summary(root, &objects.name)?)
+            serde_json::to_vec(&features.reviews().review_summary(root, &objects.name)?)
                 .map_err(|error| error.to_string())?,
         );
     }
