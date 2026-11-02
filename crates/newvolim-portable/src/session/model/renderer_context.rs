@@ -31,7 +31,7 @@ impl LocalSession {
         layer_id: LayerId,
         timepoint: u32,
     ) -> Result<newvolim_protocol::SourceIdentity, SessionError> {
-        let source = self.layer_datasets.get(&layer_id).ok_or_else(|| {
+        let source = self.layer_scene.datasets.get(&layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
         })?;
         Ok(newvolim_protocol::SourceIdentity {

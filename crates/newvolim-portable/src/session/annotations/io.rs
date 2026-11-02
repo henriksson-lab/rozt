@@ -51,9 +51,13 @@ impl LocalSession {
     /// the scene until this explicit operation; reopening a dataset is the other deliberate
     /// reset boundary.
     pub fn remove_annotation(&mut self, id: AnnotationId) -> Result<Annotation, SessionError> {
-        let removed = self.scene.remove_annotation(id).ok_or_else(|| {
-            SessionError::Annotation(format!("annotation {} does not exist", id.0))
-        })?;
+        let removed = self
+            .layer_scene
+            .scene
+            .remove_annotation(id)
+            .ok_or_else(|| {
+                SessionError::Annotation(format!("annotation {} does not exist", id.0))
+            })?;
         self.refresh_annotation_overlays();
         Ok(removed)
     }
@@ -146,7 +150,7 @@ impl LocalSession {
             ));
         }
         let mut scene = if merge {
-            self.scene.clone()
+            self.layer_scene.scene.clone()
         } else {
             Scene::default()
         };
@@ -173,7 +177,7 @@ impl LocalSession {
                 .insert_annotation(annotation)
                 .map_err(|error| SessionError::AnnotationDocument(error.to_string()))?;
         }
-        self.scene = scene;
+        self.layer_scene.scene = scene;
         self.refresh_annotation_overlays();
         self.next_annotation_id = next_annotation_id;
         Ok(())
@@ -310,7 +314,8 @@ impl LocalSession {
         })?;
         let annotation = Annotation::new(id, label, geometry, [255, 216, 72])
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
-        self.scene
+        self.layer_scene
+            .scene
             .insert_annotation(annotation.clone())
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
         self.refresh_annotation_overlays();

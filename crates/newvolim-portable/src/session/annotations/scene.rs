@@ -7,7 +7,7 @@ use super::super::{
 
 impl LocalSession {
     pub fn annotations(&self) -> &[Annotation] {
-        self.scene.annotations()
+        self.layer_scene.scene.annotations()
     }
 
     pub fn annotation_overlays(&self) -> &[AnnotationOverlay] {
@@ -30,8 +30,9 @@ impl LocalSession {
     /// Image layers and camera/display state remain owned by `self`; only the annotation lane and
     /// its derived immutable packets are shared.
     pub fn install_prepared_annotation_binding(&mut self, prepared: &LocalSession) {
-        self.scene
-            .replace_annotations_shared(prepared.scene.shared_annotations());
+        self.layer_scene
+            .scene
+            .replace_annotations_shared(prepared.layer_scene.scene.shared_annotations());
         self.next_annotation_id = prepared.next_annotation_id;
         self.landmark_annotation_ids = prepared.landmark_annotation_ids.clone();
         self.graph_volume_modes = prepared.graph_volume_modes.clone();
@@ -48,7 +49,8 @@ impl LocalSession {
             line_radius: 0.25,
         };
         self.annotation_overlays = Arc::new(
-            self.scene
+            self.layer_scene
+                .scene
                 .annotations()
                 .iter()
                 .map(|annotation| annotation_overlay(annotation, STYLE))
@@ -236,6 +238,7 @@ impl LocalSession {
         annotations: Vec<Annotation>,
     ) -> Result<(), SessionError> {
         let mut next_annotations = self
+            .layer_scene
             .scene
             .annotations()
             .iter()
@@ -257,7 +260,8 @@ impl LocalSession {
                 .map_err(|e| SessionError::Annotation(e.to_string()))?;
             next_annotations.push(item);
         }
-        self.scene
+        self.layer_scene
+            .scene
             .replace_annotations(next_annotations)
             .map_err(|e| SessionError::Annotation(e.to_string()))?;
         self.refresh_annotation_overlays();
@@ -271,6 +275,7 @@ impl LocalSession {
         items: &[QuPathAnnotation],
     ) -> Result<(), SessionError> {
         let mut next_annotations = self
+            .layer_scene
             .scene
             .annotations()
             .iter()
@@ -383,7 +388,8 @@ impl LocalSession {
                 }
             }
         }
-        self.scene
+        self.layer_scene
+            .scene
             .replace_annotations(next_annotations)
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
         self.refresh_annotation_overlays();
@@ -413,6 +419,7 @@ impl LocalSession {
         )>,
     ) -> Result<(), SessionError> {
         let mut next_annotations = self
+            .layer_scene
             .scene
             .annotations()
             .iter()
@@ -448,7 +455,8 @@ impl LocalSession {
             }
             next_annotations.push(annotation);
         }
-        self.scene
+        self.layer_scene
+            .scene
             .replace_annotations(next_annotations)
             .map_err(|e| SessionError::Annotation(e.to_string()))?;
         self.landmark_annotation_ids = Arc::new(landmarks);

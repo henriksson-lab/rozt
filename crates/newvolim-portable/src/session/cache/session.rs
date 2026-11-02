@@ -10,10 +10,10 @@ impl LocalSession {
         level: u32,
         channel: u32,
     ) -> Result<Option<PackedPageKey>, SessionError> {
-        let source = self.layer_sources.get(&layer_id).ok_or_else(|| {
+        let source = self.layer_scene.sources.get(&layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("image layer {} has no admitted source", layer_id.0))
         })?;
-        let dataset = self.layer_datasets.get(&layer_id).ok_or_else(|| {
+        let dataset = self.layer_scene.datasets.get(&layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!(
                 "image layer {} has no dataset identity",
                 layer_id.0

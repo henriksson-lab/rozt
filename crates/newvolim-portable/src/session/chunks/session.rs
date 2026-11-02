@@ -60,7 +60,8 @@ impl LocalSession {
         )?;
         let root = self.layer_dataset(layer_id)?.0.to_path_buf();
         let cache_publication = self
-            .layer_datasets
+            .layer_scene
+            .datasets
             .get(&layer_id)
             .map(|dataset| dataset.cache_publication)
             .ok_or_else(|| {
@@ -108,7 +109,8 @@ impl LocalSession {
         // invalidation boundary shared with browser caches. Include it here so neither an opened
         // codec pipeline nor decoded chunks can survive such a replacement under the old key.
         let source_revision = self
-            .layer_datasets
+            .layer_scene
+            .datasets
             .get(&layer_id)
             .map_or("", |dataset| dataset.source_revision.as_str());
         let dtype = blockflow_dtype(&source.dtype)?;

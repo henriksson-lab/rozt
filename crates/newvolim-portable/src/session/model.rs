@@ -1,7 +1,4 @@
-use super::{
-    AnnotationId, AnnotationOverlay, DatasetMetadata, DepthScale, HashMap, HashSet, LayerDataset,
-    LayerId, LocalOmeZarrSource, Scene, TimeSelectionPolicy,
-};
+use super::{AnnotationId, AnnotationOverlay, DatasetMetadata, DepthScale, HashMap, HashSet};
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug, Default)]
@@ -9,20 +6,7 @@ pub struct LocalSession {
     pub(super) dataset_root: Option<PathBuf>,
     pub(super) metadata: Option<DatasetMetadata>,
     pub(super) voxel_shape_xyz: Option<[u64; 3]>,
-    pub(super) scene: Scene,
-    pub(super) layer_sources: HashMap<LayerId, LocalOmeZarrSource>,
-    /// The dataset each image layer reads. The first layer reads the opened dataset; layers
-    /// added with [`LocalSession::add_portable_image_layer`] read their own. Every per-layer
-    /// resolution — level sources, transforms, spacings, chunk reads — goes through this map,
-    /// so a layer never silently reads the opened dataset's arrays.
-    pub(super) layer_datasets: HashMap<LayerId, LayerDataset>,
-    /// Physical time in the primary image's declared unit. Every image layer
-    /// maps this value through its own acquisition timeline.
-    pub(super) scene_time: f64,
-    pub(super) time_selection_policy: TimeSelectionPolicy,
-    /// Monotonic within this scene. A removed image instance never donates its identity to a
-    /// later instance, so delayed replies and saved state cannot target the wrong image.
-    pub(super) next_layer_id: u64,
+    pub(super) layer_scene: LayerSceneState,
     pub(super) next_annotation_id: u64,
     /// Scene annotation IDs originating from typed landmarks. Their semantic survives the
     /// QuPath-to-render conversion here so presentation may keep them visibly selectable
@@ -53,8 +37,10 @@ pub struct LocalSession {
 }
 
 mod chunk_runtime;
+mod layer_scene;
 mod layers_timeline;
 mod ray_context;
 mod renderer_context;
 
 pub(in crate::session) use chunk_runtime::ChunkRuntime;
+pub(in crate::session) use layer_scene::LayerSceneState;

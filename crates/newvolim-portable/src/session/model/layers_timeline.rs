@@ -13,12 +13,13 @@ impl LocalSession {
             translation: value.translation,
             placement: value.placement,
         };
-        self.scene
+        self.layer_scene
+            .scene
             .layers()
             .iter()
             .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
             .map(|layer| {
-                let source = self.layer_datasets.get(&layer.id);
+                let source = self.layer_scene.datasets.get(&layer.id);
                 let metadata = source.map(|source| &source.metadata);
                 LayerChannelSummary {
                     layer_id: layer.id.0,
@@ -104,6 +105,7 @@ impl LocalSession {
             .first()
             .ok_or_else(|| SessionError::LayerSource("dataset declares no levels".into()))?;
         let channels = self
+            .layer_scene
             .scene
             .layer(layer_id)
             .map(|layer| {
@@ -139,6 +141,7 @@ impl LocalSession {
                 .three_d_error?;
             Some(if several {
                 let name = self
+                    .layer_scene
                     .scene
                     .layer(request.layer.layer_id)
                     .map(|layer| layer.name.clone())
@@ -159,40 +162,13 @@ impl LocalSession {
         layer_id: LayerId,
         visible: bool,
     ) -> Result<(), SessionError> {
-        let layer = self.scene.layer_mut(layer_id).ok_or_else(|| {
-            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
-        })?;
-        if layer.kind != newvolim_scene::LayerKind::Image {
-            return Err(SessionError::LayerSource(format!(
-                "layer {} is not an image layer",
-                layer_id.0
-            )));
-        }
-        layer.visible = visible;
-        Ok(())
+        self.layer_scene.set_layer_visible(layer_id, visible)
     }
 
     /// Remove one added image instance. The primary image is the coordinate/navigation anchor
     /// and cannot be removed from its own dataset session.
     pub fn remove_image_layer(&mut self, layer_id: LayerId) -> Result<(), SessionError> {
-        if layer_id == LayerId(0) {
-            return Err(SessionError::LayerSource(
-                "the primary image cannot be removed from its dataset session".into(),
-            ));
-        }
-        let layer = self.scene.layer(layer_id).ok_or_else(|| {
-            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
-        })?;
-        if layer.kind != newvolim_scene::LayerKind::Image {
-            return Err(SessionError::LayerSource(format!(
-                "layer {} is not an image layer",
-                layer_id.0
-            )));
-        }
-        self.scene.remove_layer(layer_id);
-        self.layer_sources.remove(&layer_id);
-        self.layer_datasets.remove(&layer_id);
-        Ok(())
+        self.layer_scene.remove_image_layer(layer_id)
     }
 
     /// Move an image one position in image compositing order. Non-image scene overlays retain
@@ -202,35 +178,7 @@ impl LocalSession {
         layer_id: LayerId,
         direction: i8,
     ) -> Result<(), SessionError> {
-        if !matches!(direction, -1 | 1) {
-            return Err(SessionError::LayerSource(
-                "image layer direction must be -1 or 1".into(),
-            ));
-        }
-        let images = self
-            .scene
-            .layers()
-            .iter()
-            .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
-            .map(|layer| layer.id)
-            .collect::<Vec<_>>();
-        let index = images
-            .iter()
-            .position(|id| *id == layer_id)
-            .ok_or_else(|| {
-                SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
-            })?;
-        let other = if direction < 0 {
-            index.checked_sub(1)
-        } else {
-            (index + 1 < images.len()).then_some(index + 1)
-        };
-        if let Some(other) = other {
-            self.scene
-                .swap_layers(layer_id, images[other])
-                .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-        }
-        Ok(())
+        self.layer_scene.move_image_layer(layer_id, direction)
     }
 
     /// Apply a presentation translation while preserving the dataset's authored scale. The
@@ -241,18 +189,8 @@ impl LocalSession {
         layer_id: LayerId,
         translation: [f64; 3],
     ) -> Result<(), SessionError> {
-        let layer = self.scene.layer_mut(layer_id).ok_or_else(|| {
-            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
-        })?;
-        if layer.kind != newvolim_scene::LayerKind::Image {
-            return Err(SessionError::LayerSource(format!(
-                "layer {} is not an image layer",
-                layer_id.0
-            )));
-        }
-        layer.transform = LayerTransform::new(layer.transform.scale, translation)
-            .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-        Ok(())
+        self.layer_scene
+            .set_image_layer_translation(layer_id, translation)
     }
 
     /// Apply proper physical placement after the immutable source calibration.
@@ -262,44 +200,15 @@ impl LocalSession {
         layer_id: LayerId,
         placement: newvolim_scene::RigidPlacement,
     ) -> Result<(), SessionError> {
-        let placement = placement.validated().map_err(SessionError::LayerSource)?;
-        let layer = self.scene.layer(layer_id).ok_or_else(|| {
-            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
-        })?;
-        if layer.kind != newvolim_scene::LayerKind::Image {
-            return Err(SessionError::LayerSource(format!(
-                "layer {} is not an image layer",
-                layer_id.0
-            )));
-        }
-        let authored = self
-            .layer_datasets
-            .get(&layer_id)
-            .map(|s| s.source_transform)
-            .unwrap_or(layer.transform);
-        let transformed = authored
-            .with_placement(placement)
-            .map_err(|e| SessionError::LayerSource(e.to_string()))?;
-        self.scene
-            .layer_mut(layer_id)
-            .expect("validated image layer")
-            .transform = transformed;
-        Ok(())
+        self.layer_scene
+            .set_image_layer_placement(layer_id, placement)
     }
 
     /// Whether any image layer is visible with at least one enabled channel: when none is,
     /// renderers draw overlays alone. A layer whose channels are all disabled contributes
     /// nothing to a render plan, so it counts as hidden here.
     pub fn has_visible_image_layer(&self) -> bool {
-        self.scene.layers().iter().any(|layer| {
-            layer.kind == newvolim_scene::LayerKind::Image
-                && layer.visible
-                && self
-                    .layer_datasets
-                    .get(&layer.id)
-                    .is_none_or(|dataset| dataset.time_visible)
-                && layer.channels.iter().any(|channel| channel.enabled)
-        })
+        self.layer_scene.has_visible_image_layer()
     }
 
     /// The narrow scene shape Palace's native scalar-volume raycaster can reproduce without
@@ -310,11 +219,12 @@ impl LocalSession {
     /// same geometry so one conservative LOD can be selected across all sources. A lone channel
     /// may instead be an isosurface.
     pub fn palace_native_scalar_channels(&self) -> Option<Vec<PalaceNativeScalarChannel>> {
-        let images = self.scene.layers().iter().filter(|layer| {
+        let images = self.layer_scene.scene.layers().iter().filter(|layer| {
             layer.kind == newvolim_scene::LayerKind::Image
                 && layer.visible
                 && self
-                    .layer_datasets
+                    .layer_scene
+                    .datasets
                     .get(&layer.id)
                     .is_none_or(|dataset| dataset.time_visible)
                 && layer.channels.iter().any(|channel| channel.enabled)
@@ -327,8 +237,8 @@ impl LocalSession {
         let mut selected = Vec::new();
         let mut geometry = None;
         for layer in images {
-            let dataset = self.layer_datasets.get(&layer.id)?;
-            let source = self.layer_sources.get(&layer.id)?;
+            let dataset = self.layer_scene.datasets.get(&layer.id)?;
+            let source = self.layer_scene.sources.get(&layer.id)?;
             if source.spatial_axes_xyz.contains(&VIRTUAL_SPATIAL_AXIS) {
                 return None;
             }
@@ -450,53 +360,8 @@ impl LocalSession {
         state: ChannelState,
         enforce_renderer_limit: bool,
     ) -> Result<(), SessionError> {
-        ChannelWindow::new(state.window.start, state.window.end)
-            .map_err(|error| SessionError::LayerSource(format!("channel window: {error:?}")))?;
-        if !state.opacity.is_finite() || !(0.0..=1.0).contains(&state.opacity) {
-            return Err(SessionError::LayerSource(format!(
-                "channel opacity {} is outside [0, 1]",
-                state.opacity
-            )));
-        }
-        let enabled_elsewhere = self
-            .scene
-            .layers()
-            .iter()
-            .flat_map(|layer| {
-                layer
-                    .channels
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, state)| (layer.id, index, state))
-            })
-            .filter(|(id, index, current)| {
-                !(*id == layer_id && *index == channel) && current.enabled
-            })
-            .count();
-        if enforce_renderer_limit && state.enabled && enabled_elsewhere >= 4 {
-            return Err(SessionError::LayerSource(
-                "four image channels are already enabled; disable one before enabling another"
-                    .into(),
-            ));
-        }
-        let layer = self.scene.layer_mut(layer_id).ok_or_else(|| {
-            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
-        })?;
-        if layer.kind != newvolim_scene::LayerKind::Image {
-            return Err(SessionError::LayerSource(format!(
-                "layer {} is not an image layer",
-                layer_id.0
-            )));
-        }
-        if channel >= layer.channels.len() {
-            return Err(SessionError::LayerSource(format!(
-                "layer {} has {} channels, so channel {channel} does not exist",
-                layer_id.0,
-                layer.channels.len()
-            )));
-        }
-        layer.channels[channel] = state;
-        Ok(())
+        self.layer_scene
+            .set_channel_state(layer_id, channel, state, enforce_renderer_limit)
     }
 
     /// Atomically replace the complete display state of every loaded image instance.
@@ -510,6 +375,7 @@ impl LocalSession {
         states: &[ImageInstanceDisplayState],
     ) -> Result<(), SessionError> {
         let image_layers = self
+            .layer_scene
             .scene
             .layers()
             .iter()
@@ -526,7 +392,8 @@ impl LocalSession {
         let by_instance = image_layers
             .iter()
             .map(|layer_id| {
-                self.layer_datasets
+                self.layer_scene
+                    .datasets
                     .get(layer_id)
                     .map(|source| (source.instance_id.as_str(), *layer_id))
                     .ok_or_else(|| {
@@ -553,6 +420,7 @@ impl LocalSession {
                 ))
             })?;
             let layer = self
+                .layer_scene
                 .scene
                 .layer(*layer_id)
                 .expect("indexed image layer exists");
@@ -601,6 +469,7 @@ impl LocalSession {
         // Disable first so exchanging channels across images never observes a transient fifth.
         for layer_id in &image_layers {
             let channel_count = next
+                .layer_scene
                 .scene
                 .layer(*layer_id)
                 .expect("validated image layer exists")
@@ -608,6 +477,7 @@ impl LocalSession {
                 .len();
             for index in 0..channel_count {
                 let mut channel = next
+                    .layer_scene
                     .scene
                     .layer(*layer_id)
                     .expect("validated image layer exists")
@@ -629,6 +499,7 @@ impl LocalSession {
             }
             for desired in &state.channels {
                 let mut channel = next
+                    .layer_scene
                     .scene
                     .layer(layer_id)
                     .expect("validated image layer exists")
@@ -663,6 +534,7 @@ impl LocalSession {
         }
         let mut found = false;
         let image_layers = self
+            .layer_scene
             .scene
             .layers()
             .iter()
@@ -670,7 +542,11 @@ impl LocalSession {
             .map(|layer| layer.id)
             .collect::<Vec<_>>();
         for id in image_layers {
-            let layer = self.scene.layer_mut(id).expect("image layer still exists");
+            let layer = self
+                .layer_scene
+                .scene
+                .layer_mut(id)
+                .expect("image layer still exists");
             layer.visible = layer.id == layer_id;
             for (index, state) in layer.channels.iter_mut().enumerate() {
                 let target = layer.id == layer_id && index == channel;

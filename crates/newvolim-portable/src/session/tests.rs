@@ -55,8 +55,8 @@ fn prepared_graph_binding_shares_all_revision_geometry_and_metadata() {
     );
 
     assert!(Arc::ptr_eq(
-        &frame.scene.shared_annotations(),
-        &prepared.scene.shared_annotations()
+        &frame.layer_scene.scene.shared_annotations(),
+        &prepared.layer_scene.scene.shared_annotations()
     ));
     assert!(Arc::ptr_eq(
         &frame.annotation_overlays,
@@ -120,6 +120,7 @@ fn palace_native_capability_admits_coregistered_scalar_channels() {
     // against Palace's paired depth attachment. A sidebar label layer therefore must not
     // evict an otherwise exact scalar scene from the native base-volume path.
     session
+        .layer_scene
         .scene
         .insert_layer(newvolim_scene::Layer::labels(
             LayerId(7),
@@ -130,7 +131,13 @@ fn palace_native_capability_admits_coregistered_scalar_channels() {
         .unwrap();
     assert_eq!(session.palace_native_scalar_channels().unwrap().len(), 2);
 
-    let mut first = session.scene.layer(LayerId(0)).unwrap().channels[0].clone();
+    let mut first = session
+        .layer_scene
+        .scene
+        .layer(LayerId(0))
+        .unwrap()
+        .channels[0]
+        .clone();
     first.enabled = false;
     session.set_channel_state(LayerId(0), 0, first).unwrap();
     let selected = session.palace_native_scalar_channel().unwrap();
@@ -220,8 +227,8 @@ BLAZE_pancreas_disc_alignment/Consecutive discs/h2760_5a_inspp_c00.ome.zarr",
     let mut session = LocalSession::default();
     session.open_local_omezarr(root).unwrap();
     session.prepare_default_portable_image_layer().unwrap();
-    let layer = session.scene.layers().first().unwrap();
-    let source = session.layer_sources.get(&layer.id).unwrap();
+    let layer = session.layer_scene.scene.layers().first().unwrap();
+    let source = session.layer_scene.sources.get(&layer.id).unwrap();
     assert!(
         session.palace_native_scalar_channels().is_some(),
         "OME 0.5 source axes={:?}, channel={:?}, time={:?}, spatial={:?}, channels={}",
@@ -778,7 +785,7 @@ fn added_channel_source_inherits_current_timepoint() {
     session.prepare_default_portable_image_layer().unwrap();
     session.set_timepoint(3).unwrap();
     let added = session.add_portable_image_layer(&companion).unwrap();
-    assert_eq!(session.layer_sources[&added].timepoint, 3);
+    assert_eq!(session.layer_scene.sources[&added].timepoint, 3);
     assert_eq!(session.timepoint(), 3);
     let path = companion.join("0/zarr.json");
     let mut metadata: serde_json::Value =
@@ -957,7 +964,7 @@ fn image_instance_is_bound_to_its_own_dataset_with_rigid_placement() {
     let placed = &session.layer_channels()[1];
     assert_eq!(placed.transform.translation, [10.0, 20.0, 30.0]);
     assert_eq!(placed.source_transform, authored);
-    let original_source = session.layer_sources.get(&second).unwrap().clone();
+    let original_source = session.layer_scene.sources.get(&second).unwrap().clone();
     let q = std::f64::consts::FRAC_1_SQRT_2;
     let pose = newvolim_scene::RigidPlacement::new([0., 0., q, q], [12., 13., 14.]).unwrap();
     session.set_image_layer_placement(second, pose).unwrap();
@@ -966,7 +973,7 @@ fn image_instance_is_bound_to_its_own_dataset_with_rigid_placement() {
     assert_eq!(placed.transform.translation, authored.translation);
     assert_eq!(placed.transform.placement, pose);
     assert_eq!(
-        session.layer_sources.get(&second).unwrap(),
+        session.layer_scene.sources.get(&second).unwrap(),
         &original_source
     );
     let level_transform = session.portable_layer_level_transform(second, 0).unwrap();
@@ -1166,7 +1173,7 @@ fn two_dimensional_ngff_is_admitted_as_a_singleton_z_volume() {
         [129, 307, 1]
     );
     assert_eq!(
-        session.scene.layers()[0].transform.scale,
+        session.layer_scene.scene.layers()[0].transform.scale,
         [0.325, 0.325, 0.325]
     );
     assert_eq!(session.layer_channels()[0].channels[0].window_end, 255.0);
@@ -1481,6 +1488,7 @@ fn session_exposes_the_shared_bounded_layer_render_plan() {
 
     let mut session = LocalSession::default();
     session
+        .layer_scene
         .scene
         .insert_layer(Layer::image(
             LayerId(42),
@@ -1526,6 +1534,7 @@ fn local_layer_request_binds_c_axis_and_rejects_an_unbound_layer() {
     let mut session = LocalSession::default();
     session.open_local_omezarr(root.path()).unwrap();
     session
+        .layer_scene
         .scene
         .insert_layer(Layer::image(
             LayerId(17),
@@ -1817,7 +1826,7 @@ fn portable_preparation_and_admission_keep_two_active_ome_channels_separate() {
     session
         .retain_isosurface_target(LayerId(0), 1, 0.625)
         .unwrap();
-    let layer = &session.scene.layers()[0];
+    let layer = &session.layer_scene.scene.layers()[0];
     assert!(layer.visible);
     assert!(!layer.channels[0].enabled);
     assert!(layer.channels[1].enabled);
@@ -1847,7 +1856,7 @@ fn portable_layer_admission_follows_the_chosen_level_in_both_array_and_transform
             .unwrap();
         let spatial: [usize; 3] = source.spatial_axes_xyz.map(|axis| axis as usize);
         let voxels: [u64; 3] = std::array::from_fn(|axis| source.shape[spatial[axis]]);
-        let layer = session.scene.layers().first().unwrap().clone();
+        let layer = session.layer_scene.scene.layers().first().unwrap().clone();
         let scale = layer.transform.scale;
         (
             voxels,

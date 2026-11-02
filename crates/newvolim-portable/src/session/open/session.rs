@@ -3,8 +3,8 @@ use super::super::{
     portable_axis_aligned_transform, read_array_info, read_dataset_metadata,
     scene_time_in_layer_units, scene_unit_conversion, select_timeline_index, Arc,
     CachePublicationProof, DatasetMetadata, DepthScale, LayerDataset, LayerId, LocalOmeZarrSource,
-    LocalSession, MetadataError, Path, PathBuf, PinnedDatasetVersion, Scene, SessionError,
-    SessionSummary, TimeSelectionPolicy,
+    LocalSession, MetadataError, Path, PathBuf, PinnedDatasetVersion, SessionError, SessionSummary,
+    TimeSelectionPolicy,
 };
 
 impl LocalSession {
@@ -26,7 +26,7 @@ impl LocalSession {
         &mut self,
         level: u32,
     ) -> Result<LocalOmeZarrSource, SessionError> {
-        if !self.scene.layers().is_empty() {
+        if !self.layer_scene.scene.layers().is_empty() {
             return Err(SessionError::LayerSource(
                 "default portable layer can only be prepared for an empty scene".into(),
             ));
@@ -43,14 +43,15 @@ impl LocalSession {
         let (layer, source) =
             image_layer_for_dataset(layer_id, "OME-Zarr level 0", &root, &metadata, level)?;
         let (timeline, time_unit) = layer_timeline(&root, &metadata, &source)?;
-        self.scene_time = timeline.first().copied().unwrap_or(0.0);
+        self.layer_scene.scene_time = timeline.first().copied().unwrap_or(0.0);
         let source_transform = layer.transform;
-        self.scene
+        self.layer_scene
+            .scene
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-        self.layer_sources.insert(layer_id, source.clone());
+        self.layer_scene.sources.insert(layer_id, source.clone());
         let (dataset_id, source_revision) = local_source_identity(&root);
-        self.layer_datasets.insert(
+        self.layer_scene.datasets.insert(
             layer_id,
             LayerDataset {
                 root,
@@ -67,7 +68,7 @@ impl LocalSession {
                 time_visible: true,
             },
         );
-        self.next_layer_id = 1;
+        self.layer_scene.next_layer_id = 1;
         Ok(source)
     }
 
@@ -100,15 +101,19 @@ impl LocalSession {
                 "image-layer cache identity requires non-empty dataset and source revision".into(),
             ));
         }
-        if !self.layer_datasets.contains_key(&layer_id) {
+        if !self.layer_scene.datasets.contains_key(&layer_id) {
             return Err(SessionError::LayerSource(format!(
                 "scene has no image layer {}",
                 layer_id.0
             )));
         }
-        let source = self.layer_datasets.get_mut(&layer_id).ok_or_else(|| {
-            SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
-        })?;
+        let source = self
+            .layer_scene
+            .datasets
+            .get_mut(&layer_id)
+            .ok_or_else(|| {
+                SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
+            })?;
         source.dataset_id = dataset_id;
         source.publication = publication;
         source.source_revision = source_revision;
@@ -193,14 +198,15 @@ impl LocalSession {
         } else {
             source_revision
         };
-        let layer_id = LayerId(self.next_layer_id.max(1));
+        let layer_id = LayerId(self.layer_scene.next_layer_id.max(1));
         let instance_id = if requested_instance_id.trim().is_empty() {
             format!("image-{}", layer_id.0)
         } else {
             requested_instance_id.trim().to_owned()
         };
         if self
-            .layer_datasets
+            .layer_scene
+            .datasets
             .values()
             .any(|source| source.instance_id == instance_id)
         {
@@ -215,21 +221,28 @@ impl LocalSession {
         let (mut layer, mut source) = image_layer_for_dataset(layer_id, name, &root, &metadata, 0)?;
         let (timeline, time_unit) = layer_timeline(&root, &metadata, &source)?;
         let reference_time_unit = self
-            .layer_datasets
+            .layer_scene
+            .datasets
             .get(&LayerId(0))
             .and_then(|dataset| dataset.time_unit.as_deref());
-        let layer_time =
-            scene_time_in_layer_units(self.scene_time, reference_time_unit, time_unit.as_deref())?;
+        let layer_time = scene_time_in_layer_units(
+            self.layer_scene.scene_time,
+            reference_time_unit,
+            time_unit.as_deref(),
+        )?;
         if source.time_axis.is_some() {
-            source.timepoint =
-                select_timeline_index(&timeline, layer_time, self.time_selection_policy)
-                    .and_then(|index| u32::try_from(index).ok())
-                    .ok_or_else(|| {
-                        SessionError::LayerSource(format!(
-                            "scene time {} has no acquisition under {:?}",
-                            self.scene_time, self.time_selection_policy
-                        ))
-                    })?;
+            source.timepoint = select_timeline_index(
+                &timeline,
+                layer_time,
+                self.layer_scene.time_selection_policy,
+            )
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or_else(|| {
+                SessionError::LayerSource(format!(
+                    "scene time {} has no acquisition under {:?}",
+                    self.layer_scene.scene_time, self.layer_scene.time_selection_policy
+                ))
+            })?;
         }
         let reference = self
             .metadata
@@ -242,6 +255,7 @@ impl LocalSession {
             std::array::from_fn(|d| layer.transform.translation[d] * scene_unit_scale[d]);
         let source_transform = layer.transform;
         let enabled_channels = self
+            .layer_scene
             .scene
             .layers()
             .iter()
@@ -255,11 +269,12 @@ impl LocalSession {
                 remaining = remaining.saturating_sub(1);
             }
         }
-        self.scene
+        self.layer_scene
+            .scene
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-        self.layer_sources.insert(layer_id, source);
-        self.layer_datasets.insert(
+        self.layer_scene.sources.insert(layer_id, source);
+        self.layer_scene.datasets.insert(
             layer_id,
             LayerDataset {
                 root,
@@ -276,7 +291,7 @@ impl LocalSession {
                 time_visible: true,
             },
         );
-        self.next_layer_id = layer_id
+        self.layer_scene.next_layer_id = layer_id
             .0
             .checked_add(1)
             .ok_or_else(|| SessionError::LayerSource("image layer IDs exhausted".into()))?;
@@ -289,7 +304,7 @@ impl LocalSession {
         &self,
         layer_id: LayerId,
     ) -> Result<(&Path, &DatasetMetadata), SessionError> {
-        if let Some(dataset) = self.layer_datasets.get(&layer_id) {
+        if let Some(dataset) = self.layer_scene.datasets.get(&layer_id) {
             return Ok((&dataset.root, &dataset.metadata));
         }
         let root = self.dataset_root.as_ref().ok_or_else(|| {
@@ -345,14 +360,12 @@ impl LocalSession {
         // The process cache uses canonical store and array identities, so reopening another
         // dataset cannot alias old source chunks. Renderer-specific packed pages still reset.
         self.chunk_runtime.reset_packed_pages();
-        self.layer_sources.clear();
-        self.layer_datasets.clear();
+        self.layer_scene.reset_for_dataset();
         self.dataset_root = Some(root);
         self.metadata = Some(metadata);
         self.voxel_shape_xyz = voxel_shape_xyz;
         // Physical annotation coordinates are meaningful only for the dataset that supplied
         // their NGFF transform. Never carry them into a newly opened root.
-        self.scene = Scene::default();
         self.annotation_overlays = Arc::new(Vec::new());
         self.world_graph_annotations = None;
         self.portable_world_annotations = None;
@@ -397,7 +410,8 @@ impl LocalSession {
             .iter()
             .cloned()
             .chain(
-                self.layer_datasets
+                self.layer_scene
+                    .datasets
                     .values()
                     .map(|dataset| dataset.root.clone()),
             )
@@ -412,84 +426,28 @@ impl LocalSession {
 
     /// Number of timepoints in the base image. A dataset without a T axis has one timepoint.
     pub fn timepoint_count(&self) -> u32 {
-        self.layer_datasets
-            .get(&LayerId(0))
-            .and_then(|dataset| u32::try_from(dataset.timeline.len()).ok())
-            .unwrap_or(1)
-            .max(1)
+        self.layer_scene.timepoint_count()
     }
 
     pub fn timepoint(&self) -> u32 {
-        self.layer_sources
-            .get(&LayerId(0))
-            .map_or(0, |source| source.timepoint)
+        self.layer_scene.timepoint()
     }
 
     /// Select a primary-image acquisition. Every other time-varying layer is
     /// selected by physical scene time, never by reusing this array index.
     pub fn set_timepoint(&mut self, timepoint: u32) -> Result<(), SessionError> {
-        let primary = self.layer_datasets.get(&LayerId(0)).ok_or_else(|| {
-            SessionError::LayerSource("primary image layer is not prepared".into())
-        })?;
-        let index = usize::try_from(timepoint).map_err(|_| {
-            SessionError::LayerSource("timepoint does not fit this platform".into())
-        })?;
-        let scene_time = *primary.timeline.get(index).ok_or_else(|| {
-            SessionError::LayerSource(format!(
-                "timepoint {timepoint} is outside primary extent {}",
-                primary.timeline.len()
-            ))
-        })?;
-        let primary_unit = primary.time_unit.clone();
-        self.scene_time = scene_time;
-        let ids = self.layer_datasets.keys().copied().collect::<Vec<_>>();
-        for id in ids {
-            let (selection, has_time_axis) = {
-                let dataset = &self.layer_datasets[&id];
-                let layer_time = scene_time_in_layer_units(
-                    scene_time,
-                    primary_unit.as_deref(),
-                    dataset.time_unit.as_deref(),
-                )?;
-                (
-                    select_timeline_index(
-                        &dataset.timeline,
-                        layer_time,
-                        self.time_selection_policy,
-                    ),
-                    self.layer_sources
-                        .get(&id)
-                        .is_some_and(|source| source.time_axis.is_some()),
-                )
-            };
-            if let Some(dataset) = self.layer_datasets.get_mut(&id) {
-                dataset.time_visible = selection.is_some() || !has_time_axis;
-            }
-            if has_time_axis {
-                if let Some(index) = selection {
-                    self.layer_sources
-                        .get_mut(&id)
-                        .expect("layer source exists")
-                        .timepoint = u32::try_from(index).map_err(|_| {
-                        SessionError::LayerSource("selected time index exceeds u32".into())
-                    })?;
-                }
-            }
-        }
-        Ok(())
+        self.layer_scene.set_timepoint(timepoint)
     }
 
     pub fn set_time_selection_policy(
         &mut self,
         policy: TimeSelectionPolicy,
     ) -> Result<(), SessionError> {
-        self.time_selection_policy = policy;
-        let current = self.timepoint();
-        self.set_timepoint(current)
+        self.layer_scene.set_time_selection_policy(policy)
     }
 
     pub fn time_selection_policy(&self) -> TimeSelectionPolicy {
-        self.time_selection_policy
+        self.layer_scene.time_selection_policy
     }
 
     /// Finest-level spatial calibration in XYZ order and the declared unit of each axis.
