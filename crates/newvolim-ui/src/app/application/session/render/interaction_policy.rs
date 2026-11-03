@@ -1,5 +1,8 @@
 use crate::app::core::render_identity::VolumeProfileKey;
-use crate::app::core::render_policy::{INTERACTION_SCALE_RANGE, INTERACTION_TARGET_MS};
+use crate::app::core::render_policy::{
+    interactive_transport_decision, InteractiveTransportObservation, INTERACTION_SCALE_RANGE,
+    VOLUME_FRAME_ENVELOPE_BYTES,
+};
 use crate::app::services::render_store::{
     RenderCommand, RenderStore, VolumeInteractionProfile, VolumeInteractionTelemetry,
     VolumeRequestStart,
@@ -23,6 +26,7 @@ impl VolumeInteractionPolicy {
         request_start: Option<&VolumeRequestStart>,
         received_ms: f64,
         preview_profile: Option<VolumeProfileKey>,
+        lossy_allowed: bool,
     ) -> FrameTimingSample {
         let render_ms = f64::from(frame.timings.render_ms);
         let refinement_ms = f64::from(frame.timings.refinement_ms);
@@ -57,25 +61,39 @@ impl VolumeInteractionPolicy {
                 .and_then(|profile| profile.telemetry)
                 .map(|old| old.wall_ms * 0.65 + wall_ms * 0.35)
                 .unwrap_or(wall_ms);
-            let adjustment = (INTERACTION_TARGET_MS / smoothed_wall)
-                .sqrt()
-                .clamp(0.75, 1.25);
-            let scale = (sample_scale * adjustment)
-                .clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
+            let wire_bytes = frame.color.len()
+                + frame.depth.as_ref().map_or(0, Vec::len)
+                + VOLUME_FRAME_ENVELOPE_BYTES
+                + newvolim_protocol::VOLUME_HEADER_BYTES;
+            let decision = interactive_transport_decision(InteractiveTransportObservation {
+                sample_scale,
+                smoothed_wall_ms: smoothed_wall,
+                server_ms,
+                delivery_ms,
+                encode_ms: f64::from(frame.timings.encode_ms),
+                wire_bytes: wire_bytes as u64,
+                codec: frame.codec,
+                lossy_allowed,
+            });
             let telemetry = VolumeInteractionTelemetry {
                 wall_ms: smoothed_wall,
                 server_ms,
                 delivery_ms,
                 scale: sample_scale,
+                wire_bytes: wire_bytes as u64,
+                encode_ms: f64::from(frame.timings.encode_ms),
+                throughput_mbps: decision.throughput_mbps,
+                codec: frame.codec,
             };
             render.apply(RenderCommand::InteractionProfileSampled {
                 key: profile_key,
                 profile: VolumeInteractionProfile {
-                    scale,
+                    scale: decision.scale,
                     telemetry: Some(telemetry),
                     settled_ms: old_profile.and_then(|profile| profile.settled_ms),
+                    lossy_quality: decision.lossy_quality,
                 },
-                scale,
+                scale: decision.scale,
                 telemetry,
             });
         }

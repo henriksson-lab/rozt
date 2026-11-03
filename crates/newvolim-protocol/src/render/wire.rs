@@ -19,7 +19,9 @@ use crate::sources::authority::SourceIdentity;
 use crate::sources::version::{DatasetVersion, PinnedDatasetVersion};
 
 const MAGIC: [u8; 4] = *b"ROZT";
-pub const RENDER_WIRE_VERSION: u16 = 4;
+/// Version 5 replaces one render-camera reserved byte with explicit interactive WebP quality.
+/// Bumping the envelope prevents a v4 peer from silently interpreting new semantics.
+pub const RENDER_WIRE_VERSION: u16 = 5;
 const KIND_VOLUME_FRAME: u8 = 1;
 const KIND_SET_VOLUME_SCENE: u8 = 2;
 const KIND_RENDER_VOLUME: u8 = 3;
@@ -176,7 +178,7 @@ where
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum FrameCodec {
     Png = 1,
@@ -195,7 +197,7 @@ impl FrameCodec {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum FrameProgress {
     Preview = 1,
@@ -854,6 +856,9 @@ pub struct BinaryRenderVolume {
     /// Request a lossy WebP only for an interactive, supersedable frame. Servers ignore this for
     /// settled/final requests.
     pub lossy_interactive: bool,
+    /// WebP quality for an interactive lossy frame. Zero selects the server default and is kept
+    /// when the adaptive controller has not selected a quality.
+    pub interactive_quality: u8,
 }
 
 /// Every binary command accepted by the frame WebSocket. Keeping dispatch here makes the route
@@ -893,6 +898,20 @@ impl BinaryRenderVolume {
         if self.scene_revision == 0 || self.width == 0 || self.height == 0 {
             return Err("binary volume request has invalid revision or dimensions".into());
         }
+        if self.interactive_quality != 0 && !(35..=90).contains(&self.interactive_quality) {
+            return Err(format!(
+                "binary volume request has invalid interactive quality {}",
+                self.interactive_quality
+            ));
+        }
+        if self.interactive_quality != 0 && !self.lossy_interactive {
+            return Err("interactive quality requires lossy interactive rendering".into());
+        }
+        if self.render_intent != VolumeRenderIntent::Interactive
+            && (self.lossy_interactive || self.interactive_quality != 0)
+        {
+            return Err("settled/final volume requests cannot select an interactive codec".into());
+        }
         if !self.zoom.is_finite()
             || self.zoom <= 0.0
             || self.orientation.iter().any(|value| !value.is_finite())
@@ -922,7 +941,8 @@ impl BinaryRenderVolume {
         });
         header.push(u8::from(self.depth));
         header.push(u8::from(self.lossy_interactive));
-        header.extend_from_slice(&[0; 5]);
+        header.push(self.interactive_quality);
+        header.extend_from_slice(&[0; 4]);
         debug_assert_eq!(header.len(), RENDER_VOLUME_HEADER_BYTES);
         encode_message(
             KIND_RENDER_VOLUME,
@@ -961,7 +981,13 @@ impl BinaryRenderVolume {
         };
         let depth = strict_bool(cursor.u8()?, "depth")?;
         let lossy_interactive = strict_bool(cursor.u8()?, "lossy-interactive")?;
-        if cursor.take::<5>()? != [0; 5] {
+        let interactive_quality = cursor.u8()?;
+        if interactive_quality != 0 && !(35..=90).contains(&interactive_quality) {
+            return Err(format!(
+                "binary volume request has invalid interactive quality {interactive_quality}"
+            ));
+        }
+        if cursor.take::<4>()? != [0; 4] {
             return Err("binary volume request has nonzero reserved bytes".into());
         }
         let value = Self {
@@ -976,6 +1002,7 @@ impl BinaryRenderVolume {
             render_intent,
             depth,
             lossy_interactive,
+            interactive_quality,
         };
         value.encode()?;
         Ok(value)
@@ -1053,6 +1080,9 @@ pub struct BinaryLabelTile {
 
 impl BinaryLabelTile {
     const MAX_PIXELS: usize = 1024 * 1024;
+    const ENCODING_RAW_U64: u8 = 0;
+    const ENCODING_ROW_RLE: u8 = 1;
+    const ENCODING_PALETTE: u8 = 2;
 
     fn validate_dimensions(
         texture_width: u32,
@@ -1108,22 +1138,29 @@ impl BinaryLabelTile {
         ] {
             put_u32(&mut header, value);
         }
-        let payload_len = pixels
+        let raw_len = pixels
             .checked_mul(8)
             .ok_or("label tile byte count overflow")?;
-        if payload_len > MAX_RENDER_WIRE_PAYLOAD {
+        if raw_len > MAX_RENDER_WIRE_PAYLOAD {
             return Err("label tile exceeds the binary payload limit".into());
         }
-        let mut payload = Vec::with_capacity(payload_len);
+        let mut raw = Vec::with_capacity(raw_len);
         for id in &self.ids {
-            put_u64(&mut payload, *id);
+            put_u64(&mut raw, *id);
         }
-        encode_message(KIND_LABEL_TILE, 0, &header, &payload)
+        let rle = Self::encode_row_rle(&self.ids, self.texture_width as usize);
+        let palette = Self::encode_palette(&self.ids)?;
+        let (encoding, payload) = [(Self::ENCODING_RAW_U64, raw), (Self::ENCODING_ROW_RLE, rle)]
+            .into_iter()
+            .chain(palette.map(|value| (Self::ENCODING_PALETTE, value)))
+            .min_by_key(|(_, bytes)| bytes.len())
+            .expect("raw label encoding is always available");
+        encode_message(KIND_LABEL_TILE, encoding, &header, &payload)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let (flags, header, payload) = decode_message(bytes, KIND_LABEL_TILE)?;
-        if flags != 0 || header.len() != LABEL_TILE_HEADER_BYTES || payload.len() % 8 != 0 {
+        let (encoding, header, payload) = decode_message(bytes, KIND_LABEL_TILE)?;
+        if header.len() != LABEL_TILE_HEADER_BYTES {
             return Err("invalid binary label tile envelope".into());
         }
         let mut header = Cursor::new(header);
@@ -1133,6 +1170,17 @@ impl BinaryLabelTile {
         let interior_y = header.u32()?;
         let interior_width = header.u32()?;
         let interior_height = header.u32()?;
+        let pixels = (texture_width as usize)
+            .checked_mul(texture_height as usize)
+            .ok_or("label tile pixel count overflow")?;
+        let ids = match encoding {
+            Self::ENCODING_RAW_U64 => Self::decode_raw(payload)?,
+            Self::ENCODING_ROW_RLE => {
+                Self::decode_row_rle(payload, pixels, texture_width as usize)?
+            }
+            Self::ENCODING_PALETTE => Self::decode_palette(payload, pixels)?,
+            value => return Err(format!("unknown binary label tile encoding {value}")),
+        };
         Self::validate_dimensions(
             texture_width,
             texture_height,
@@ -1140,7 +1188,7 @@ impl BinaryLabelTile {
             interior_y,
             interior_width,
             interior_height,
-            payload.len() / 8,
+            ids.len(),
         )?;
         Ok(Self {
             texture_width,
@@ -1149,11 +1197,159 @@ impl BinaryLabelTile {
             interior_y,
             interior_width,
             interior_height,
-            ids: payload
-                .chunks_exact(8)
-                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("chunk length is eight")))
-                .collect(),
+            ids,
         })
+    }
+
+    fn decode_raw(payload: &[u8]) -> Result<Vec<u64>, String> {
+        if !payload.len().is_multiple_of(8) {
+            return Err("raw label tile payload is not u64 aligned".into());
+        }
+        Ok(payload
+            .chunks_exact(8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("chunk length is eight")))
+            .collect())
+    }
+
+    /// Runs never cross a texture row. Keeping that invariant makes corruption local and makes
+    /// the codec especially effective for the long horizontal spans common in dense masks.
+    fn encode_row_rle(ids: &[u64], row_width: usize) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for row in ids.chunks(row_width) {
+            for run in row.chunk_by(|left, right| left == right) {
+                put_u32(&mut payload, run.len() as u32);
+                put_u64(&mut payload, run[0]);
+            }
+        }
+        payload
+    }
+
+    fn decode_row_rle(payload: &[u8], pixels: usize, row_width: usize) -> Result<Vec<u64>, String> {
+        if !payload.len().is_multiple_of(12) {
+            return Err("label RLE payload has a partial run".into());
+        }
+        let mut ids = Vec::with_capacity(pixels);
+        let mut column = 0usize;
+        for run in payload.chunks_exact(12) {
+            let count = u32::from_le_bytes(run[..4].try_into().unwrap()) as usize;
+            let id = u64::from_le_bytes(run[4..].try_into().unwrap());
+            if count == 0
+                || column.checked_add(count).is_none_or(|end| end > row_width)
+                || ids.len().checked_add(count).is_none_or(|end| end > pixels)
+            {
+                return Err("label RLE run exceeds the tile".into());
+            }
+            ids.resize(ids.len() + count, id);
+            column += count;
+            if column == row_width {
+                column = 0;
+            }
+        }
+        if ids.len() != pixels || column != 0 {
+            return Err("label RLE runs do not fill the tile".into());
+        }
+        Ok(ids)
+    }
+
+    fn encode_palette(ids: &[u64]) -> Result<Option<Vec<u8>>, String> {
+        use std::collections::BTreeMap;
+        let mut palette = Vec::<u64>::new();
+        let mut by_id = BTreeMap::<u64, u32>::new();
+        let mut indices = Vec::with_capacity(ids.len());
+        for id in ids {
+            let index = if let Some(index) = by_id.get(id) {
+                *index
+            } else {
+                let index = u32::try_from(palette.len())
+                    .map_err(|_| "label palette has too many entries")?;
+                palette.push(*id);
+                by_id.insert(*id, index);
+                index
+            };
+            indices.push(index);
+        }
+        // A palette larger than 16 bits is never competitive with raw u64 and would make decode
+        // allocation attacker-controlled for no useful compression benefit.
+        if palette.len() > u16::MAX as usize {
+            return Ok(None);
+        }
+        let bits = if palette.len() <= 1 {
+            0
+        } else {
+            (usize::BITS - (palette.len() - 1).leading_zeros()) as u8
+        };
+        let packed_len = ids
+            .len()
+            .checked_mul(bits as usize)
+            .and_then(|bits| bits.checked_add(7))
+            .map(|bits| bits / 8)
+            .ok_or("label palette index byte count overflow")?;
+        let mut payload = Vec::with_capacity(8 + palette.len() * 8 + packed_len);
+        put_u32(&mut payload, palette.len() as u32);
+        payload.extend_from_slice(&[bits, 0, 0, 0]);
+        for id in palette {
+            put_u64(&mut payload, id);
+        }
+        payload.resize(payload.len() + packed_len, 0);
+        let packed_at = payload.len() - packed_len;
+        for (pixel, index) in indices.into_iter().enumerate() {
+            for bit in 0..bits as usize {
+                if index & (1 << bit) != 0 {
+                    let offset = pixel * bits as usize + bit;
+                    payload[packed_at + offset / 8] |= 1 << (offset % 8);
+                }
+            }
+        }
+        Ok(Some(payload))
+    }
+
+    fn decode_palette(payload: &[u8], pixels: usize) -> Result<Vec<u64>, String> {
+        if payload.len() < 8 || payload[5..8] != [0, 0, 0] {
+            return Err("invalid label palette header".into());
+        }
+        let count = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+        let bits = payload[4] as usize;
+        if count == 0 || count > u16::MAX as usize || bits > 16 {
+            return Err("invalid label palette dimensions".into());
+        }
+        let required_bits = if count <= 1 {
+            0
+        } else {
+            (usize::BITS - (count - 1).leading_zeros()) as usize
+        };
+        if bits != required_bits {
+            return Err("label palette index width is non-canonical".into());
+        }
+        let palette_bytes = count.checked_mul(8).ok_or("label palette byte overflow")?;
+        let packed_bytes = pixels
+            .checked_mul(bits)
+            .and_then(|value| value.checked_add(7))
+            .map(|value| value / 8)
+            .ok_or("label palette index overflow")?;
+        if payload.len() != 8 + palette_bytes + packed_bytes {
+            return Err("label palette payload length is inconsistent".into());
+        }
+        let palette = payload[8..8 + palette_bytes]
+            .chunks_exact(8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        let packed = &payload[8 + palette_bytes..];
+        let mut ids = Vec::with_capacity(pixels);
+        for pixel in 0..pixels {
+            let mut index = 0usize;
+            for bit in 0..bits {
+                let offset = pixel * bits + bit;
+                if packed[offset / 8] & (1 << (offset % 8)) != 0 {
+                    index |= 1 << bit;
+                }
+            }
+            ids.push(
+                *palette
+                    .get(index)
+                    .ok_or("label palette index is out of range")?,
+            );
+        }
+        Ok(ids)
     }
 }
 
@@ -1293,7 +1489,7 @@ mod tests {
     fn binary_volume_frame_has_stable_prefix_and_round_trips() {
         let frame = sample();
         let encoded = frame.encode().unwrap();
-        assert_eq!(&encoded[..8], b"ROZT\x04\x00\x01\x01");
+        assert_eq!(&encoded[..8], b"ROZT\x05\x00\x01\x01");
         assert_eq!(
             encoded.len(),
             ENVELOPE_BYTES + VOLUME_HEADER_BYTES + frame.color.len() + 2
@@ -1382,10 +1578,19 @@ mod tests {
             render_intent: VolumeRenderIntent::Interactive,
             depth: false,
             lossy_interactive: true,
+            interactive_quality: 65,
         };
         let encoded = request.encode().unwrap();
-        assert_eq!(&encoded[..8], b"ROZT\x04\x00\x03\x01");
+        assert_eq!(&encoded[..8], b"ROZT\x05\x00\x03\x01");
         assert_eq!(BinaryRenderVolume::decode(&encoded).unwrap(), request);
+        let mut legacy_zero_quality = encoded.clone();
+        legacy_zero_quality[ENVELOPE_BYTES + 67] = 0;
+        assert_eq!(
+            BinaryRenderVolume::decode(&legacy_zero_quality)
+                .unwrap()
+                .interactive_quality,
+            0
+        );
         assert!(BinaryRenderVolume::decode(&encoded[..encoded.len() - 1]).is_err());
 
         let mut invalid_bool = encoded.clone();
@@ -1393,8 +1598,13 @@ mod tests {
         assert!(BinaryRenderVolume::decode(&invalid_bool)
             .unwrap_err()
             .contains("depth flag"));
+        let mut invalid_quality = encoded.clone();
+        invalid_quality[ENVELOPE_BYTES + 67] = 1;
+        assert!(BinaryRenderVolume::decode(&invalid_quality)
+            .unwrap_err()
+            .contains("interactive quality"));
         let mut invalid_reserved = encoded;
-        invalid_reserved[ENVELOPE_BYTES + 67] = 1;
+        invalid_reserved[ENVELOPE_BYTES + 68] = 1;
         assert!(BinaryRenderVolume::decode(&invalid_reserved)
             .unwrap_err()
             .contains("reserved"));
@@ -1439,7 +1649,7 @@ mod tests {
             scene,
         };
         let encoded = message.encode().unwrap();
-        assert_eq!(&encoded[..8], b"ROZT\x04\x00\x02\x00");
+        assert_eq!(&encoded[..8], b"ROZT\x05\x00\x02\x00");
         assert_eq!(BinarySetVolumeScene::decode(&encoded).unwrap(), message);
 
         let mut extended = serde_json::to_value(&message.scene).unwrap();
@@ -1495,7 +1705,13 @@ mod tests {
             ids: vec![0, 1, u32::MAX as u64 + 7, u64::MAX, 9, 10],
         };
         let encoded = tile.encode().unwrap();
-        assert_eq!(&encoded[..8], b"ROZT\x04\x00\x04\x00");
+        assert_eq!(&encoded[..4], b"ROZT");
+        assert_eq!(
+            u16::from_le_bytes(encoded[4..6].try_into().unwrap()),
+            RENDER_WIRE_VERSION
+        );
+        assert_eq!(encoded[6], KIND_LABEL_TILE);
+        assert_eq!(encoded[7], BinaryLabelTile::ENCODING_RAW_U64);
         assert_eq!(BinaryLabelTile::decode(&encoded).unwrap(), tile);
         let mut truncated = encoded;
         truncated.pop();
@@ -1511,6 +1727,72 @@ mod tests {
             ids: Vec::new(),
         };
         assert!(oversized.encode().unwrap_err().contains("limit"));
+    }
+
+    #[test]
+    fn label_tile_chooses_smallest_adaptive_encoding() {
+        let contiguous = BinaryLabelTile {
+            texture_width: 64,
+            texture_height: 32,
+            interior_x: 0,
+            interior_y: 0,
+            interior_width: 64,
+            interior_height: 32,
+            ids: (0..32)
+                .flat_map(|row| std::iter::repeat_n(row as u64 + 1, 64))
+                .collect(),
+        };
+        let encoded = contiguous.encode().unwrap();
+        assert_eq!(encoded[7], BinaryLabelTile::ENCODING_ROW_RLE);
+        assert!(
+            encoded.len() < 512,
+            "row RLE should beat the 16 KiB raw tile"
+        );
+        assert_eq!(BinaryLabelTile::decode(&encoded).unwrap(), contiguous);
+
+        let palette = BinaryLabelTile {
+            texture_width: 64,
+            texture_height: 64,
+            interior_x: 0,
+            interior_y: 0,
+            interior_width: 64,
+            interior_height: 64,
+            ids: (0..64 * 64).map(|pixel| (pixel % 3) as u64).collect(),
+        };
+        let encoded = palette.encode().unwrap();
+        assert_eq!(encoded[7], BinaryLabelTile::ENCODING_PALETTE);
+        assert!(
+            encoded.len() < 1_100,
+            "two-bit palette should beat 32 KiB raw"
+        );
+        assert_eq!(BinaryLabelTile::decode(&encoded).unwrap(), palette);
+    }
+
+    #[test]
+    fn label_tile_rejects_noncanonical_or_corrupt_adaptive_payloads() {
+        let tile = BinaryLabelTile {
+            texture_width: 8,
+            texture_height: 8,
+            interior_x: 0,
+            interior_y: 0,
+            interior_width: 8,
+            interior_height: 8,
+            ids: vec![7; 64],
+        };
+        let mut encoded = tile.encode().unwrap();
+        assert_eq!(encoded[7], BinaryLabelTile::ENCODING_PALETTE);
+        // A single-entry palette is canonical only with a zero-bit index stream.
+        let payload = ENVELOPE_BYTES + LABEL_TILE_HEADER_BYTES;
+        encoded[payload + 4] = 1;
+        assert!(BinaryLabelTile::decode(&encoded)
+            .unwrap_err()
+            .contains("non-canonical"));
+
+        let mut unknown = tile.encode().unwrap();
+        unknown[7] = 99;
+        assert!(BinaryLabelTile::decode(&unknown)
+            .unwrap_err()
+            .contains("unknown binary label tile encoding"));
     }
 
     #[test]

@@ -222,7 +222,9 @@ impl PresentationDomainStore {
             volume_focus: RwSignal::new([0.0; 3]),
             volume_center_locked: RwSignal::new(true),
             image_volume_visible: RwSignal::new(true),
-            lossy_interactive_volume: RwSignal::new(false),
+            // This enables the adaptive controller, not unconditional loss. It sends one lossy
+            // trial only on a delivery-bound link and falls back when encode cost is not repaid.
+            lossy_interactive_volume: RwSignal::new(true),
             renderer: RwSignal::new(Renderer::Server),
             movies: RwSignal::new(Vec::new()),
             bookmarks: RwSignal::new(Vec::new()),

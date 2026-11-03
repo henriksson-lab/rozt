@@ -159,6 +159,10 @@ pub struct FrameRequest {
     pub depth: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lossy_interactive: bool,
+    /// Requested WebP quality for supersedable interactive frames. Zero preserves the historical
+    /// server default; settled and final requests must leave it zero.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub interactive_quality: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,4 +181,8 @@ pub struct FrameRequest {
     pub movie_scene: Option<SceneSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instance_overlays: Vec<ImageInstanceOverlays>,
+}
+
+const fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }

@@ -6,8 +6,10 @@ use crate::app::core::{browser_error::js_error, render_identity::VolumePresentat
 use crate::app::services::{
     measurement_store::{MeasurementCommand, MeasurementDomainStore},
     render_store::{
-        CachedVolumeFrame, RenderCommand, RenderStore, VolumeFramePresentation,
-        VolumeInteractionTelemetry, VolumeRequestStart,
+        CachedVolumeFrame, RenderCommand, RenderStore, VolumeFrameDisposition,
+        VolumeFramePresentation, VolumeInteractionTelemetry, VolumeRequestStart,
+        VolumeTransportKey, VolumeTransportMessageKind, VolumeTransportObservation,
+        VolumeTransportTelemetry,
     },
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -37,6 +39,8 @@ pub(super) struct BinaryPresentationRequest {
     pub(super) request_start: Option<VolumeRequestStart>,
     pub(super) received_ms: f64,
     pub(super) server_ms: f64,
+    pub(super) progress: newvolim_protocol::FrameProgress,
+    pub(super) transport_bytes: u64,
 }
 
 /// Owns encoded-frame decode, monotonic canvas presentation, cache installation and presentation
@@ -133,6 +137,20 @@ impl BinaryFramePresenter {
             .await;
             match result {
                 Ok(VolumeFramePresentation::Drawn { decode_ms, draw_ms }) => {
+                    if request.transport_bytes > 0 {
+                        render.apply(RenderCommand::FrameTransportObserved(
+                            VolumeTransportObservation {
+                                key: VolumeTransportKey {
+                                    kind: VolumeTransportMessageKind::VolumeFrame,
+                                    codec: frame.codec,
+                                    progress: request.progress,
+                                    disposition: VolumeFrameDisposition::Presented,
+                                },
+                                bytes: request.transport_bytes,
+                                received_ms: request.received_ms,
+                            },
+                        ));
+                    }
                     render.apply(RenderCommand::PresentedKeyChanged(Some(
                         frame.presentation_key.clone(),
                     )));
@@ -173,15 +191,72 @@ impl BinaryFramePresenter {
                     });
                 }
                 Ok(VolumeFramePresentation::Superseded) => {
-                    render.apply(RenderCommand::SupersededFrameObserved)
+                    render.apply(RenderCommand::SupersededFrameObserved);
+                    if request.transport_bytes > 0 {
+                        render.apply(RenderCommand::FrameTransportObserved(
+                            VolumeTransportObservation {
+                                key: VolumeTransportKey {
+                                    kind: VolumeTransportMessageKind::VolumeFrame,
+                                    codec: frame.codec,
+                                    progress: request.progress,
+                                    disposition: VolumeFrameDisposition::Superseded,
+                                },
+                                bytes: request.transport_bytes,
+                                received_ms: request.received_ms,
+                            },
+                        ));
+                    }
                 }
                 Ok(VolumeFramePresentation::CanvasPending) => {
+                    if request.transport_bytes > 0 {
+                        render.apply(RenderCommand::FrameTransportObserved(
+                            VolumeTransportObservation {
+                                key: VolumeTransportKey {
+                                    kind: VolumeTransportMessageKind::VolumeFrame,
+                                    codec: frame.codec,
+                                    progress: request.progress,
+                                    disposition: VolumeFrameDisposition::Cached,
+                                },
+                                bytes: request.transport_bytes,
+                                received_ms: request.received_ms,
+                            },
+                        ));
+                    }
                     render.apply(RenderCommand::CachedFrameChanged(Some(frame)))
                 }
                 Err(error) if requests.accepts(&identity) => {
+                    if request.transport_bytes > 0 {
+                        render.apply(RenderCommand::FrameTransportObserved(
+                            VolumeTransportObservation {
+                                key: VolumeTransportKey {
+                                    kind: VolumeTransportMessageKind::VolumeFrame,
+                                    codec: frame.codec,
+                                    progress: request.progress,
+                                    disposition: VolumeFrameDisposition::Discarded,
+                                },
+                                bytes: request.transport_bytes,
+                                received_ms: request.received_ms,
+                            },
+                        ));
+                    }
                     shell.fail(format!("server frame presentation failed: {error}"))
                 }
-                Err(_) => {}
+                Err(_) => {
+                    if request.transport_bytes > 0 {
+                        render.apply(RenderCommand::FrameTransportObserved(
+                            VolumeTransportObservation {
+                                key: VolumeTransportKey {
+                                    kind: VolumeTransportMessageKind::VolumeFrame,
+                                    codec: frame.codec,
+                                    progress: request.progress,
+                                    disposition: VolumeFrameDisposition::Superseded,
+                                },
+                                bytes: request.transport_bytes,
+                                received_ms: request.received_ms,
+                            },
+                        ));
+                    }
+                }
             }
         });
     }
@@ -192,6 +267,7 @@ pub(super) fn server_frame_status(
     timing: &FrameTimingSample,
     markers: Option<(u64, u64)>,
     interaction: Option<VolumeInteractionTelemetry>,
+    aggregate: &VolumeTransportTelemetry,
 ) -> String {
     let timings = frame.timings;
     let transport_bytes = frame.color.len()
@@ -204,19 +280,36 @@ pub(super) fn server_frame_status(
     };
     let interaction = interaction
         .map(|value| {
+            let codec = match value.codec {
+                newvolim_protocol::FrameCodec::Png => "PNG",
+                newvolim_protocol::FrameCodec::LosslessWebp => "lossless WebP",
+                newvolim_protocol::FrameCodec::LossyWebp => "lossy WebP",
+            };
             format!(
-                "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
+                "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms, encode {:.0} ms, {:.1} Mbps, {:.2} MB {codec}",
                 value.wall_ms,
                 1_000.0 / value.wall_ms.max(1.0),
                 value.scale * 100.0,
                 value.server_ms,
                 value.delivery_ms,
+                value.encode_ms,
+                value.throughput_mbps,
+                value.wire_bytes as f64 / 1_000_000.0,
             )
         })
         .unwrap_or_default();
     let cache = frame.cache;
+    let aggregate = (aggregate.total_bytes > 0)
+        .then(|| {
+            format!(
+                "; session transport {:.1} MB at {:.1} Mbps",
+                aggregate.total_bytes as f64 / 1_000_000.0,
+                aggregate.effective_mbps()
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "Server volume {} via {} ({}) in {:.0} ms{}{}{}{}{}{}{}",
+        "Server volume {} via {} ({}) in {:.0} ms{}{}{}{}{}{}{}{}",
         match frame.progress {
             newvolim_protocol::FrameProgress::Preview => "preview",
             newvolim_protocol::FrameProgress::Refining => "preview; refining",
@@ -285,5 +378,6 @@ pub(super) fn server_frame_status(
             ))
             .unwrap_or_default(),
         interaction,
+        aggregate,
     )
 }

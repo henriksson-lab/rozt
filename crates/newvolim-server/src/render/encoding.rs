@@ -57,21 +57,21 @@ impl FrameConvergence {
 pub(crate) enum VolumeImageCodec {
     Png,
     LosslessWebp,
-    LossyWebp,
+    LossyWebp(u8),
 }
 
 impl VolumeImageCodec {
     pub(crate) const fn mime_type(self) -> &'static str {
         match self {
             Self::Png => "image/png",
-            Self::LosslessWebp | Self::LossyWebp => "image/webp",
+            Self::LosslessWebp | Self::LossyWebp(_) => "image/webp",
         }
     }
     pub(crate) const fn wire_codec(self) -> FrameCodec {
         match self {
             Self::Png => FrameCodec::Png,
             Self::LosslessWebp => FrameCodec::LosslessWebp,
-            Self::LossyWebp => FrameCodec::LossyWebp,
+            Self::LossyWebp(_) => FrameCodec::LossyWebp,
         }
     }
 }
@@ -151,11 +151,11 @@ pub(crate) fn encode_portable_volume_transport(
             attachments.height,
             &attachments.rgba,
         )?,
-        VolumeImageCodec::LossyWebp => palace_png::encode_rgba_webp_lossy_parts(
+        VolumeImageCodec::LossyWebp(quality) => palace_png::encode_rgba_webp_lossy_parts(
             attachments.width,
             attachments.height,
             &attachments.rgba,
-            78.0,
+            f32::from(quality),
         )?,
     };
     let depth = if wants_depth {
@@ -181,11 +181,11 @@ pub(crate) fn encode_palace_volume_transport(
     let image = match codec {
         VolumeImageCodec::Png => palace_png::encode_rgba(attachments.color()),
         VolumeImageCodec::LosslessWebp => palace_png::encode_rgba_webp(attachments.color())?,
-        VolumeImageCodec::LossyWebp => palace_png::encode_rgba_webp_lossy_parts(
+        VolumeImageCodec::LossyWebp(quality) => palace_png::encode_rgba_webp_lossy_parts(
             attachments.color().width(),
             attachments.color().height(),
             attachments.color().pixels(),
-            78.0,
+            f32::from(quality),
         )?,
     };
     let depth = wants_depth

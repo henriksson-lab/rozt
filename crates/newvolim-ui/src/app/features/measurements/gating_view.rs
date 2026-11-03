@@ -627,10 +627,10 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
                             }/>
                         " Show image volumes"
                     </label>
-                    <label title="Use smaller lossy WebP frames only while the camera is moving. This can help on slow links but costs more server CPU; settled frames remain lossless.">
+                    <label title="Allow the adaptive controller to use lossy WebP while the camera is moving when measured delivery savings repay its encode cost. Settled frames remain lossless.">
                         <input type="checkbox" prop:checked=move || session.resources.presentation().lossy_interactive_volume().get()
                             on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::InteractiveCompressionChanged(event_target_checked(&ev)))/>
-                        " Lossy motion frames"
+                        " Adaptive motion compression"
                     </label>
                     <label class="volume-depth-control"
                         title="How far rays see into the volume before accumulated opacity hides deeper voxels. Larger values see deeper.">

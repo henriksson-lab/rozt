@@ -25,6 +25,7 @@ fn frame_gate_and_segment_contracts_are_strict_and_round_trip() {
         render_intent: VolumeRenderIntent::Interactive,
         depth: false,
         lossy_interactive: true,
+        interactive_quality: 65,
         x: None,
         y: None,
         z: None,
@@ -38,6 +39,7 @@ fn frame_gate_and_segment_contracts_are_strict_and_round_trip() {
     let value = serde_json::to_value(&frame).unwrap();
     assert_eq!(value["viewGeneration"], 3);
     assert_eq!(value["lossyInteractive"], true);
+    assert_eq!(value["interactiveQuality"], 65);
     assert_eq!(
         serde_json::from_value::<FrameRequest>(value).unwrap(),
         frame

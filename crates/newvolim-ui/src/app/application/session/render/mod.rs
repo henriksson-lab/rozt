@@ -31,13 +31,16 @@ use crate::app::core::render_identity::{
     VolumeRenderingMode,
 };
 use crate::app::core::render_policy::{
-    interaction_settle_delay_ms, scaled_preview_size, MIN_VOLUME_ZOOM,
+    interaction_settle_delay_ms, scaled_preview_size, MIN_VOLUME_ZOOM, VOLUME_FRAME_ENVELOPE_BYTES,
 };
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
 use crate::app::services::browser_clipboard::ClipboardViewPosition;
 use crate::app::services::browser_geometry::physical_size;
-use crate::app::services::render_store::{should_present_server_volume_frame, VolumeRequestStart};
+use crate::app::services::render_store::{
+    should_present_server_volume_frame, RenderCommand, VolumeFrameDisposition, VolumeRequestStart,
+    VolumeTransportKey, VolumeTransportMessageKind, VolumeTransportObservation,
+};
 use crate::dataset_workspace::DatasetCommand;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::plane_mapping::normalized_focus_xyz;
@@ -557,6 +560,8 @@ impl Session {
             None,
             js_sys::Date::now(),
             0.0,
+            newvolim_protocol::FrameProgress::Final,
+            0,
         );
     }
 
@@ -571,6 +576,8 @@ impl Session {
         request_start: Option<VolumeRequestStart>,
         received_ms: f64,
         server_ms: f64,
+        progress: newvolim_protocol::FrameProgress,
+        transport_bytes: u64,
     ) {
         BinaryFramePresenter::present(
             BinaryPresentationRequest {
@@ -583,6 +590,8 @@ impl Session {
                 request_start,
                 received_ms,
                 server_ms,
+                progress,
+                transport_bytes,
             },
             self.workspace_requests,
             self.resources.render(),
@@ -597,7 +606,25 @@ impl Session {
 
     pub(in crate::app) fn handle_binary_volume_frame(self, frame: BinaryVolumeFrame) {
         let received_ms = js_sys::Date::now();
+        let transport_bytes = (frame.color.len()
+            + frame.depth.as_ref().map_or(0, Vec::len)
+            + VOLUME_FRAME_ENVELOPE_BYTES
+            + newvolim_protocol::VOLUME_HEADER_BYTES) as u64;
         let Some(admission) = BinaryFrameAdmission::admit(self.resources.render(), &frame) else {
+            self.resources
+                .render()
+                .apply(RenderCommand::FrameTransportObserved(
+                    VolumeTransportObservation {
+                        key: VolumeTransportKey {
+                            kind: VolumeTransportMessageKind::VolumeFrame,
+                            codec: frame.codec,
+                            progress: frame.progress,
+                            disposition: VolumeFrameDisposition::Superseded,
+                        },
+                        bytes: transport_bytes,
+                        received_ms,
+                    },
+                ));
             return;
         };
         let request_start = admission.request_start;
@@ -610,6 +637,10 @@ impl Session {
             request_start.as_ref(),
             received_ms,
             preview_profile,
+            self.resources
+                .presentation()
+                .lossy_interactive_volume()
+                .get_untracked(),
         );
         let (render_ms, refinement_ms, queue_ms, server_ms) = (
             sample.render_ms,
@@ -689,13 +720,31 @@ impl Session {
                 request_start,
                 received_ms,
                 server_total_ms,
+                frame.progress,
+                transport_bytes,
             );
             self.shell.status(server_frame_status(
                 &frame,
                 &sample,
                 markers,
                 self.resources.render().interaction().telemetry(),
+                &self.resources.render().interaction().transport(),
             ));
+        } else {
+            self.resources
+                .render()
+                .apply(RenderCommand::FrameTransportObserved(
+                    VolumeTransportObservation {
+                        key: VolumeTransportKey {
+                            kind: VolumeTransportMessageKind::VolumeFrame,
+                            codec: frame.codec,
+                            progress: frame.progress,
+                            disposition: VolumeFrameDisposition::Discarded,
+                        },
+                        bytes: transport_bytes,
+                        received_ms,
+                    },
+                ));
         }
         self.update_busy();
         if latest_request && self.resources.render().invalidation().volume_dirty() {

@@ -669,7 +669,7 @@ scene/camera split makes accidental per-frame reconstruction difficult to expres
 - [x] Persistent graph GPU record buffers with camera-only updates and graph-free hidden
   refinement passes.
 - [x] Separate CPU preparation and GPU project/bin, raster and resolve instrumentation in binary
-  protocol v4 and `Server-Timing`.
+  protocol v5 and `Server-Timing`.
 - [x] Native Palace scalar isosurface mode with progressive crossing state and two-sided shading.
 - [x] Native Palace route preserves projected annotations and selected/all categorical label
   volumes in Vulkan, and object/track overlays through the renderer-owned CPU depth fallback.
@@ -714,6 +714,16 @@ scene/camera split makes accidental per-frame reconstruction difficult to expres
   table remain to migrate.
 - [x] Phase-aware cold/warm/navigation benchmark command and optional route/median regression
   thresholds (`scripts/benchmark_frame_server.py`).
+- [x] Bandwidth-aware interactive presentation. Binary protocol v5 retains the fixed 88-byte
+  camera command while assigning one formerly reserved byte to a validated WebP quality. The
+  browser jointly adapts preview scale and quality from measured server, delivery and encode
+  costs, permits a lossless-to-lossy trial only on a delivery-bound link, and returns to lossless
+  when encode cost is not repaid. Settled/final frames remain lossless.
+- [x] Refinement checkpoints stay server-side after the first preview. GPU convergence continues,
+  but periodic images the browser intentionally discarded are no longer encoded or transferred;
+  the next image is the converged final frame.
+- [x] Typed browser transport accounting groups volume-frame bytes by codec, progress and final
+  disposition (presented, superseded, discarded or cached) and reports effective throughput.
 
 ## Correctness gates
 

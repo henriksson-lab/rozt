@@ -919,6 +919,7 @@ fn test_job_with_work(
             render_work,
             wants_depth: false,
             lossy_interactive: false,
+            interactive_quality: 0,
             view: RenderView::Volume,
             crosshair: None,
             slice_zooms: [1.0; 3],
@@ -2261,6 +2262,7 @@ fn frame_crosshair_is_all_or_nothing_and_orthogonal_only() {
         render_intent: VolumeRenderIntent::Settled,
         depth: false,
         lossy_interactive: false,
+        interactive_quality: 0,
         x,
         y,
         z,
@@ -4141,6 +4143,7 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
             render_intent: VolumeRenderIntent::Settled,
             depth: false,
             lossy_interactive: false,
+            interactive_quality: 0,
             x: None,
             y: None,
             z: None,
@@ -4186,6 +4189,7 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
             render_intent: VolumeRenderIntent::Settled,
             depth: false,
             lossy_interactive: false,
+            interactive_quality: 0,
             // Deliberately outside the fixture extent: the shared renderer boundary must
             // clamp all three linked panes before it reaches Palace.
             x: Some(u32::MAX),

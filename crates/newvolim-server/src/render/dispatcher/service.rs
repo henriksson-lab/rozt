@@ -279,7 +279,13 @@ fn start_render(
                                 VolumeRenderWork::Present(VolumeRenderIntent::Interactive)
                                     if request.lossy_interactive =>
                                 {
-                                    VolumeImageCodec::LossyWebp
+                                    VolumeImageCodec::LossyWebp(
+                                        if request.interactive_quality == 0 {
+                                            78
+                                        } else {
+                                            request.interactive_quality.clamp(35, 90)
+                                        },
+                                    )
                                 }
                                 VolumeRenderWork::Present(VolumeRenderIntent::Interactive) => {
                                     VolumeImageCodec::LosslessWebp

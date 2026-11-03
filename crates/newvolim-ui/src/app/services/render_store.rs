@@ -55,6 +55,10 @@ pub(in crate::app) struct VolumeInteractionTelemetry {
     pub(in crate::app) server_ms: f64,
     pub(in crate::app) delivery_ms: f64,
     pub(in crate::app) scale: f64,
+    pub(in crate::app) wire_bytes: u64,
+    pub(in crate::app) encode_ms: f64,
+    pub(in crate::app) throughput_mbps: f64,
+    pub(in crate::app) codec: newvolim_protocol::FrameCodec,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +66,82 @@ pub(in crate::app) struct VolumeInteractionProfile {
     pub(in crate::app) scale: f64,
     pub(in crate::app) telemetry: Option<VolumeInteractionTelemetry>,
     pub(in crate::app) settled_ms: Option<f64>,
+    pub(in crate::app) lossy_quality: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::app) enum VolumeFrameDisposition {
+    Presented,
+    Superseded,
+    Discarded,
+    Cached,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::app) enum VolumeTransportMessageKind {
+    VolumeFrame,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::app) struct VolumeTransportKey {
+    pub(in crate::app) kind: VolumeTransportMessageKind,
+    pub(in crate::app) codec: newvolim_protocol::FrameCodec,
+    pub(in crate::app) progress: newvolim_protocol::FrameProgress,
+    pub(in crate::app) disposition: VolumeFrameDisposition,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::app) struct VolumeTransportBucket {
+    pub(in crate::app) frames: u64,
+    pub(in crate::app) bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct VolumeTransportObservation {
+    pub(in crate::app) key: VolumeTransportKey,
+    pub(in crate::app) bytes: u64,
+    pub(in crate::app) received_ms: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct VolumeTransportTelemetry {
+    pub(in crate::app) first_received_ms: Option<f64>,
+    pub(in crate::app) last_received_ms: Option<f64>,
+    pub(in crate::app) total_bytes: u64,
+    pub(in crate::app) buckets: HashMap<VolumeTransportKey, VolumeTransportBucket>,
+}
+
+impl VolumeTransportTelemetry {
+    fn observe(&mut self, observation: VolumeTransportObservation) {
+        self.first_received_ms = Some(
+            self.first_received_ms
+                .map_or(observation.received_ms, |old| {
+                    old.min(observation.received_ms)
+                }),
+        );
+        self.last_received_ms = Some(
+            self.last_received_ms
+                .map_or(observation.received_ms, |old| {
+                    old.max(observation.received_ms)
+                }),
+        );
+        self.total_bytes = self.total_bytes.saturating_add(observation.bytes);
+        let bucket = self.buckets.entry(observation.key).or_default();
+        bucket.frames = bucket.frames.saturating_add(1);
+        bucket.bytes = bucket.bytes.saturating_add(observation.bytes);
+    }
+
+    pub(in crate::app) fn effective_mbps(&self) -> f64 {
+        let elapsed = self
+            .first_received_ms
+            .zip(self.last_received_ms)
+            .map_or(0.0, |(first, last)| (last - first).max(0.0));
+        if elapsed < 1.0 {
+            0.0
+        } else {
+            self.total_bytes as f64 * 8.0 / elapsed / 1_000.0
+        }
+    }
 }
 
 pub(in crate::app) fn should_present_server_volume_frame(
@@ -299,6 +379,7 @@ pub(in crate::app) struct InteractionTelemetry {
     interactive_scale: StoredValue<f64>,
     telemetry: StoredValue<Option<VolumeInteractionTelemetry>>,
     profiles: StoredValue<HashMap<VolumeProfileKey, VolumeInteractionProfile>>,
+    transport: StoredValue<VolumeTransportTelemetry>,
 }
 
 impl InteractionTelemetry {
@@ -310,6 +391,7 @@ impl InteractionTelemetry {
             interactive_scale: StoredValue::new(INTERACTION_SCALE_RANGE.0),
             telemetry: StoredValue::new(None),
             profiles: StoredValue::new(HashMap::new()),
+            transport: StoredValue::new(VolumeTransportTelemetry::default()),
         }
     }
 
@@ -330,6 +412,9 @@ impl InteractionTelemetry {
     }
     pub(in crate::app) fn profiles(self) -> HashMap<VolumeProfileKey, VolumeInteractionProfile> {
         self.profiles.get_value()
+    }
+    pub(in crate::app) fn transport(self) -> VolumeTransportTelemetry {
+        self.transport.get_value()
     }
 }
 
@@ -404,6 +489,7 @@ pub(in crate::app) enum RenderCommand {
     CachedFrameChanged(Option<CachedVolumeFrame>),
     FramePresentedAt(f64),
     SupersededFrameObserved,
+    FrameTransportObserved(VolumeTransportObservation),
     InteractionProfileSelected {
         scale: f64,
         telemetry: Option<VolumeInteractionTelemetry>,
@@ -531,6 +617,10 @@ impl RenderStore {
                 .interaction
                 .superseded_frames
                 .update_value(|v| *v = v.saturating_add(1)),
+            RenderCommand::FrameTransportObserved(observation) => self
+                .interaction
+                .transport
+                .update_value(|telemetry| telemetry.observe(observation)),
             RenderCommand::InteractionProfileSelected { scale, telemetry } => {
                 self.interaction.interactive_scale.set_value(scale);
                 self.interaction.telemetry.set_value(telemetry);
@@ -554,6 +644,7 @@ impl RenderStore {
                         scale: INTERACTION_SCALE_RANGE.0,
                         telemetry: None,
                         settled_ms: None,
+                        lossy_quality: None,
                     });
                     profile.settled_ms = Some(
                         profile
@@ -625,6 +716,9 @@ impl RenderStore {
         self.transport.request_start.set_value(None);
         self.presentation.preview.set_value(false);
         self.presentation.interactive_raf_pending.set_value(false);
+        self.interaction
+            .transport
+            .set_value(VolumeTransportTelemetry::default());
         self.invalidation
             .scene_mutations
             .update_value(|coordinator| {
@@ -730,5 +824,41 @@ impl<I: Clone + Eq + Send + Sync + 'static> PaneRenderSession<I> {
                 subscriber: PlaneSubscriberId(1),
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod bandwidth_tests {
+    use super::{
+        VolumeFrameDisposition, VolumeTransportKey, VolumeTransportMessageKind,
+        VolumeTransportObservation, VolumeTransportTelemetry,
+    };
+    use newvolim_protocol::{FrameCodec, FrameProgress};
+
+    fn observation(
+        disposition: VolumeFrameDisposition,
+        bytes: u64,
+        received_ms: f64,
+    ) -> VolumeTransportObservation {
+        VolumeTransportObservation {
+            key: VolumeTransportKey {
+                kind: VolumeTransportMessageKind::VolumeFrame,
+                codec: FrameCodec::LosslessWebp,
+                progress: FrameProgress::Preview,
+                disposition,
+            },
+            bytes,
+            received_ms,
+        }
+    }
+
+    #[test]
+    fn transport_telemetry_keeps_dispositions_and_effective_rate_typed() {
+        let mut telemetry = VolumeTransportTelemetry::default();
+        telemetry.observe(observation(VolumeFrameDisposition::Presented, 1_000, 10.0));
+        telemetry.observe(observation(VolumeFrameDisposition::Discarded, 500, 20.0));
+        assert_eq!(telemetry.total_bytes, 1_500);
+        assert_eq!(telemetry.buckets.len(), 2);
+        assert!((telemetry.effective_mbps() - 1.2).abs() < 0.001);
     }
 }

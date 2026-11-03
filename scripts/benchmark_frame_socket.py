@@ -142,7 +142,7 @@ def connect(url: str, timeout: float, view_scope: str | None) -> socket.socket:
 
 
 VOLUME_HEADER = struct.Struct("<QQQII4BII24f4QIHHQQ")
-RENDER_VOLUME_HEADER = struct.Struct("<QQQIIf3f4fBBB5x")
+RENDER_VOLUME_HEADER = struct.Struct("<QQQIIf3f4fBBBB4x")
 
 
 def percentile(values: list[float], quantile: float) -> float:
@@ -294,7 +294,7 @@ def decode_binary_volume(payload: bytes) -> tuple[dict[str, object], bytes]:
     if len(payload) < 16 or payload[:4] != b"ROZT":
         raise RuntimeError("invalid ROZT binary envelope")
     version, kind, flags, header_len, payload_len = struct.unpack_from("<HBBII", payload, 4)
-    if version != 4 or kind != 1 or header_len != VOLUME_HEADER.size:
+    if version != 5 or kind != 1 or header_len != VOLUME_HEADER.size:
         raise RuntimeError(
             f"unsupported ROZT binary message version={version} kind={kind} header={header_len}"
         )
@@ -319,7 +319,7 @@ def decode_binary_volume(payload: bytes) -> tuple[dict[str, object], bytes]:
     # These phases are siblings inside the server's render interval. Resolve/source/frame-graph
     # and GPU overlay phases are nested inside gpuMs and must not be subtracted again. The
     # remainder exposes planning, scalar/marker conversion, attachment handling and other host
-    # work which protocol v4 does not yet name explicitly.
+    # work which protocol v5 does not yet name explicitly.
     report["unattributedRenderMs"] = max(
         0.0,
         float(report["renderMs"])
@@ -488,6 +488,7 @@ def render_message(request: dict[str, object], revision: int = 1) -> bytes:
         request_id, request_id, revision, int(request["width"]), int(request["height"]),
         float(request["zoom"]), 0.0, 0.0, 0.0, *orientation, intent, 0,
         int(bool(request.get("lossyInteractive", False))),
+        int(request.get("interactiveQuality", 0)),
     )
     return rozt_message(3, 0, header)
 
@@ -498,7 +499,7 @@ def benchmark_configuration(
     sources: list[dict[str, object]],
 ) -> dict[str, object]:
     return {
-        "transport": "binary-frame-websocket-v4",
+        "transport": "binary-frame-websocket-v5",
         "endpoint": args.url,
         "dataset": args.dataset,
         "viewport": {"width": args.width, "height": args.height},
@@ -508,6 +509,7 @@ def benchmark_configuration(
             "only": args.preview_only,
             "burst": args.burst_previews,
             "lossy": args.lossy_preview,
+            "lossyQuality": args.lossy_quality if args.lossy_preview else None,
         },
         "cameraTrace": requests,
         "scene": {
@@ -539,6 +541,12 @@ def main() -> int:
     )
     parser.add_argument("--preview-orbit-step", type=int, default=0)
     parser.add_argument("--lossy-preview", action="store_true")
+    parser.add_argument(
+        "--lossy-quality",
+        type=int,
+        default=65,
+        help="WebP quality for --lossy-preview (35..90; default 65)",
+    )
     parser.add_argument(
         "--burst-previews",
         action="store_true",
@@ -615,6 +623,8 @@ def main() -> int:
     args = parser.parse_args()
     if not args.build_profile.strip():
         parser.error("--build-profile must not be empty")
+    if not 35 <= args.lossy_quality <= 90:
+        parser.error("--lossy-quality must be between 35 and 90")
     try:
         channel_window = tuple(float(value) for value in args.channel_window.split(","))
     except ValueError:
@@ -674,6 +684,7 @@ def main() -> int:
             "height": max(1, round(args.height * args.preview_scale)),
             "renderIntent": "interactive",
             "lossyInteractive": args.lossy_preview,
+            "interactiveQuality": args.lossy_quality if args.lossy_preview else 0,
         }
         for request_id in range(1, args.preview_count + 1)
     ] + ([] if args.preview_only else [

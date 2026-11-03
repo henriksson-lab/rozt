@@ -76,7 +76,7 @@ Rust types rather than parallel JSON/string conventions.
 All six graph-rendering optimizations in `PALACE_RENDERING_OVERHAUL.md` are implemented. A socket
 scene revision prepares annotation bindings and markers once; Palace retains a stable immutable
 graph buffer; camera projection/clipping and hybrid direct/16x16-tiled raster run on Vulkan; hidden
-volume-refinement passes do not redraw the graph; and binary render protocol v4 reports separate
+volume-refinement passes do not redraw the graph; and binary render protocol v5 reports separate
 CPU preparation and GPU project/bin, raster and resolve timings. Tile-index overflow falls back to
 an exact scan rather than dropping paths.
 

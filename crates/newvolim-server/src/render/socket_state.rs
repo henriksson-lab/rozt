@@ -4,7 +4,7 @@
 use crate::render::{
     admission::{RenderAdmissionError, RenderAdmissionErrorKind, RenderRouteState},
     dispatcher::model::{RenderDispatchCommand, SessionId},
-    encoding::RenderedFrame,
+    encoding::{FrameConvergence, RenderedFrame},
     frame::model::{PreparedScientificScene, RenderOutput, VolumeRenderWork},
 };
 use newvolim_portable::session::LocalSession;
@@ -20,10 +20,21 @@ use std::{
 use tokio::sync::mpsc;
 
 const MAX_REFINEMENT_PASSES: u16 = 128;
-const REFINEMENT_CHECKPOINT_MS: f64 = 600.0;
 const MAX_RETAINED_VOLUME_SCENES: usize = 8;
 const DEFAULT_SLICE_AXIS: u32 = 2;
 const PALACE_REFINEMENT_IDLE: Duration = Duration::from_millis(120);
+
+const fn refinement_continuation_work(convergence: FrameConvergence) -> VolumeRenderWork {
+    if convergence.is_final() {
+        VolumeRenderWork::Present(VolumeRenderIntent::Settled)
+    } else {
+        VolumeRenderWork::Refine
+    }
+}
+
+const fn emit_nonfinal_preview(preview_sent: bool) -> bool {
+    !preview_sent
+}
 
 #[cfg(test)]
 pub(crate) const fn socket_completion_is_active(completed: u64, active: u64) -> bool {
@@ -285,6 +296,13 @@ impl SocketRenderSession {
                     render_intent: camera.render_intent,
                     depth: camera.depth,
                     lossy_interactive: camera.lossy_interactive,
+                    interactive_quality: if !camera.lossy_interactive {
+                        0
+                    } else if camera.interactive_quality == 0 {
+                        78
+                    } else {
+                        camera.interactive_quality
+                    },
                     x: None,
                     y: None,
                     z: None,
@@ -353,12 +371,11 @@ impl SocketRenderSession {
                         refinement: completion.refinement,
                     })
                 } else {
-                    let checkpoint = completion.preview_sent
-                        && matches!(
-                            completion.work,
-                            VolumeRenderWork::Present(VolumeRenderIntent::Settled)
-                        );
-                    let presentation = (!completion.preview_sent || checkpoint).then_some(
+                    // The client deliberately holds the first preview until the final frame.
+                    // Sending periodic refining checkpoints therefore consumed encode/wire/decode
+                    // bandwidth only to be discarded. Publish one preview, keep refinement on the
+                    // server, and send the next image only when convergence is final.
+                    let presentation = emit_nonfinal_preview(completion.preview_sent).then_some(
                         SocketPresentation::Frame {
                             request: completion.request.clone(),
                             rendered,
@@ -401,14 +418,7 @@ impl SocketRenderSession {
                         "Palace did not converge within the bounded refinement pass limit",
                     );
                 }
-                let work = if refined.convergence.is_final()
-                    || refinement.since_present_ms >= REFINEMENT_CHECKPOINT_MS
-                {
-                    refinement.since_present_ms = 0.0;
-                    VolumeRenderWork::Present(VolumeRenderIntent::Settled)
-                } else {
-                    VolumeRenderWork::Refine
-                };
+                let work = refinement_continuation_work(refined.convergence);
                 SocketAction::continuing(
                     None,
                     SocketRenderTask {
@@ -562,7 +572,10 @@ impl SocketRenderSession {
 
 #[cfg(test)]
 mod cadence_tests {
-    use super::{schedule_decision, ScheduleDecision};
+    use super::{
+        emit_nonfinal_preview, refinement_continuation_work, schedule_decision, ScheduleDecision,
+    };
+    use crate::render::encoding::FrameConvergence;
     use crate::render::frame::model::VolumeRenderWork;
     use newvolim_protocol::VolumeRenderIntent;
 
@@ -596,5 +609,19 @@ mod cadence_tests {
         assert_eq!(presented, vec![1, 60, 61]);
         assert!(presented.windows(2).all(|ids| ids[0] < ids[1]));
         assert!(presented.len() < 61, "intermediate poses must be coalesced");
+    }
+
+    #[test]
+    fn refinement_stays_server_side_after_first_preview_until_convergence() {
+        assert!(emit_nonfinal_preview(false));
+        assert!(!emit_nonfinal_preview(true));
+        assert_eq!(
+            refinement_continuation_work(FrameConvergence::Preview),
+            VolumeRenderWork::Refine
+        );
+        assert_eq!(
+            refinement_continuation_work(FrameConvergence::Final),
+            VolumeRenderWork::Present(VolumeRenderIntent::Settled)
+        );
     }
 }

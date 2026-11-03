@@ -74,6 +74,7 @@ class BenchmarkSummaryTests(unittest.TestCase):
             preview_only=True,
             burst_previews=True,
             lossy_preview=True,
+            lossy_quality=65,
             legacy_scene=False,
             single_channel=True,
             channel_window=(10.0, 400.0),
@@ -150,7 +151,7 @@ class BenchmarkSummaryTests(unittest.TestCase):
         ]
         header = benchmark.VOLUME_HEADER.pack(*values)
         payload = b"ROZT" + __import__("struct").pack(
-            "<HBBII", 4, 1, 0, len(header), 4
+            "<HBBII", 5, 1, 0, len(header), 4
         ) + header + b"RIFF"
 
         report, _ = benchmark.decode_binary_volume(payload)

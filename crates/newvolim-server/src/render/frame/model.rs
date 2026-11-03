@@ -42,6 +42,7 @@ pub(crate) struct FrameRenderRequest {
     pub(crate) render_work: VolumeRenderWork,
     pub(crate) wants_depth: bool,
     pub(crate) lossy_interactive: bool,
+    pub(crate) interactive_quality: u8,
     pub(crate) view: RenderView,
     #[cfg(test)]
     pub(crate) crosshair: Option<[u32; 3]>,

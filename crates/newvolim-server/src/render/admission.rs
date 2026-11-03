@@ -209,6 +209,23 @@ pub(crate) async fn enqueue_render_work(
             "sliceAxis must be 0, 1, or 2",
         ));
     }
+    if request.interactive_quality != 0 && !(35..=90).contains(&request.interactive_quality) {
+        return Err(RenderAdmissionError::invalid(
+            "interactiveQuality must be zero or between 35 and 90",
+        ));
+    }
+    if request.interactive_quality != 0 && !request.lossy_interactive {
+        return Err(RenderAdmissionError::invalid(
+            "interactiveQuality requires lossyInteractive",
+        ));
+    }
+    if request.render_intent != newvolim_protocol::VolumeRenderIntent::Interactive
+        && (request.lossy_interactive || request.interactive_quality != 0)
+    {
+        return Err(RenderAdmissionError::invalid(
+            "settled/final requests cannot select an interactive codec",
+        ));
+    }
     let size = FrameSize::new(request.width, request.height)
         .map_err(|error| RenderAdmissionError::invalid(error.to_string()))?;
     let controls = CameraControls {
@@ -381,6 +398,7 @@ pub(crate) async fn enqueue_render_work(
                 render_work,
                 wants_depth: request.depth,
                 lossy_interactive: request.lossy_interactive,
+                interactive_quality: request.interactive_quality,
                 view: request.view,
                 #[cfg(test)]
                 crosshair,
