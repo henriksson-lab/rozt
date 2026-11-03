@@ -17,6 +17,20 @@ pub(in crate::app) struct PlaneDisplayKey {
     pub(in crate::app) label_presentation_revision: u64,
 }
 
+impl PlaneDisplayKey {
+    /// Whether already-decoded intensity values and their geometry remain reusable. LUT and
+    /// label presentation are deliberately excluded: those can be rebuilt from the immutable
+    /// source values without refetching pixels.
+    pub(in crate::app) fn same_intensity_content(&self, other: &Self) -> bool {
+        self.channels.len() == other.channels.len()
+            && self
+                .channels
+                .iter()
+                .zip(&other.channels)
+                .all(|(left, right)| left.same_content(right))
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::app) struct PlaneChannelDisplayKey {
     pub(super) layer_id: u64,
@@ -33,6 +47,21 @@ pub(in crate::app) struct PlaneChannelDisplayKey {
     pub(super) inverted: bool,
     pub(super) rotation: [u64; 4],
     pub(super) translation: [u64; 3],
+}
+
+impl PlaneChannelDisplayKey {
+    fn same_content(&self, other: &Self) -> bool {
+        self.layer_id == other.layer_id
+            && self.instance_id == other.instance_id
+            && self.dataset_id == other.dataset_id
+            && self.publication == other.publication
+            && self.source_revision == other.source_revision
+            && self.source_index == other.source_index
+            && self.visible == other.visible
+            && self.enabled == other.enabled
+            && self.rotation == other.rotation
+            && self.translation == other.translation
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -125,4 +154,61 @@ pub(in crate::app) struct RawLabelLayer {
     pub(in crate::app) hovered: HashSet<u64>,
     pub(in crate::app) color_domain: Option<crate::label_map_compat::DomainId>,
     pub(in crate::app) identity_generation: Option<crate::label_map_compat::Generation>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    fn display_key() -> PlaneDisplayKey {
+        PlaneDisplayKey {
+            channels: vec![PlaneChannelDisplayKey {
+                layer_id: 2,
+                instance_id: "primary".into(),
+                dataset_id: "image".into(),
+                publication: newvolim_protocol::PinnedDatasetVersion::new(
+                    NonZeroU64::new(7).unwrap(),
+                ),
+                source_revision: "source-r7".into(),
+                source_index: 1,
+                visible: true,
+                enabled: true,
+                color: [255, 0, 0],
+                window: [0, 1],
+                opacity: 1.0_f32.to_bits(),
+                inverted: false,
+                rotation: [0, 0, 0, 1.0_f64.to_bits()],
+                translation: [0; 3],
+            }],
+            labels: Vec::new(),
+            label_content_revision: 3,
+            label_presentation_revision: 4,
+        }
+    }
+
+    #[test]
+    fn intensity_content_ignores_lut_and_label_presentation() {
+        let original = display_key();
+        let mut changed = original.clone();
+        changed.channels[0].color = [0, 255, 255];
+        changed.channels[0].window = [9, 12];
+        changed.channels[0].opacity = 0.25_f32.to_bits();
+        changed.channels[0].inverted = true;
+        changed.label_content_revision += 1;
+        changed.label_presentation_revision += 1;
+        assert!(original.same_intensity_content(&changed));
+    }
+
+    #[test]
+    fn intensity_content_rejects_source_or_geometry_changes() {
+        let original = display_key();
+        let mut changed = original.clone();
+        changed.channels[0].source_revision = "source-r8".into();
+        assert!(!original.same_intensity_content(&changed));
+
+        changed = original.clone();
+        changed.channels[0].translation[0] = 1.0_f64.to_bits();
+        assert!(!original.same_intensity_content(&changed));
+    }
 }

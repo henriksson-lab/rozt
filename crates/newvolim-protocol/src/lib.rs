@@ -199,7 +199,10 @@ pub use sam::interaction::{
     SamWorkAreaCreate, SamWorkAreaPreviewState, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
     SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
-pub use sources::authority::{LabelContentAuthority, LayerSourceAuthority, SourceIdentity};
+pub use sources::authority::{
+    source_revision_fingerprint, source_revisions_share_fingerprint, LabelContentAuthority,
+    LayerSourceAuthority, SourceIdentity,
+};
 pub use sources::catalog::{
     default_catalog_source_id, CatalogCreateDirectoryRequest, CatalogDirectoryList,
     CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus, CatalogSource,

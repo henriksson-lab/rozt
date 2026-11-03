@@ -3,7 +3,8 @@
 use crate::app::services::http_client::retire_source_stream;
 use crate::app::services::raw_plane_pipeline::{
     build_raw_plane_tiles, progressive_raw_plane_tiles, raw_plane_display_key,
-    reproject_raw_plane_tiles, PlaneDisplayKey, RawPlaneState, RawPlaneTile,
+    reproject_raw_plane_tiles, PlaneDisplayKey, RawPlaneState, RawPlaneTile, RawTextureKey,
+    RawTextureValues,
 };
 use crate::app::services::render_store::PaneRenderSession;
 use crate::dataset_workspace::DatasetTabId;
@@ -15,7 +16,10 @@ use newvolim_protocol::{OrthogonalPlane as Plane, SourceChunkValues};
 use std::rc::Rc;
 use std::sync::Arc;
 
-const PLANE_FETCH_SETTLE_MS: u32 = 12;
+/// Camera gestures update presentation immediately, but transport starts only after a short quiet
+/// period. Pointer motion otherwise replaces three pane epochs at display refresh rate and turns
+/// useful shared-cache work into cancellation churn.
+const PLANE_FETCH_SETTLE_MS: u32 = 75;
 const RAW_FIRST_BATCH_CHUNKS: usize = 4;
 const RAW_BULK_BATCH_CHUNKS: usize = 64;
 
@@ -34,9 +38,21 @@ struct RawPlaneIdentity {
 
 impl RawPlaneIdentity {
     /// Only an identical semantic plane may remain under a progressive redraw. Camera focus and
-    /// zoom are intentionally absent: their existing world-space tiles can be reprojected.
+    /// zoom are intentionally absent: their existing world-space tiles can be reprojected. Label
+    /// and LUT presentation are also absent from content compatibility; labels are rebuilt and
+    /// source tiles are restyled from the current recipe before reuse.
     fn accepts_fallback(&self, previous: &Self) -> bool {
-        self == previous
+        self.tab_id == previous.tab_id
+            && self.origin == previous.origin
+            && self.dataset == previous.dataset
+            && self.publication == previous.publication
+            && self.source_revision == previous.source_revision
+            && self.plane == previous.plane
+            && self.timepoint == previous.timepoint
+            && self.cut == previous.cut
+            && self
+                .display_key
+                .same_intensity_content(&previous.display_key)
     }
 }
 
@@ -189,6 +205,13 @@ impl RawPlaneController {
             .clone()
             .filter(|presented| identity.accepts_fallback(&presented.identity))
         {
+            fallback
+                .tiles
+                .retain(|tile| matches!(tile.values, RawTextureValues::Source(_)));
+            crate::app::services::raw_plane_pipeline::restyle_raw_plane_intensity_tiles(
+                &state,
+                &mut fallback.tiles,
+            );
             reproject_raw_plane_tiles(&state, plane, cut, pane_size, &mut fallback.tiles);
             if let Err(message) =
                 presentation.present(pane_size[0], pane_size[1], &fallback.tiles, false)
@@ -196,7 +219,9 @@ impl RawPlaneController {
                 self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
                 return;
             }
-            progressive_fallback = Some(fallback.tiles);
+            if !fallback.tiles.is_empty() {
+                progressive_fallback = Some(fallback.tiles);
+            }
             self.status.set(Some(RawPlaneLoadStatus::Updating));
         } else {
             // A different cut, timepoint, dataset publication, plane or display recipe is not a
@@ -255,7 +280,25 @@ impl RawPlaneController {
                     }
                     return;
                 }
-                Ok(_) => {}
+                Ok((_, _, _, _, true)) => return,
+                Ok((width, height, tiles, _, false)) => {
+                    let draw_tiles =
+                        progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, false);
+                    if !draw_tiles.is_empty() {
+                        if let Err(message) = presentation.present(width, height, &draw_tiles, true)
+                        {
+                            self.fail(token, &identity, message);
+                            return;
+                        }
+                        self.accept_progress(
+                            token,
+                            identity.clone(),
+                            draw_tiles.clone(),
+                            &draw_cache,
+                        );
+                        progressive_fallback = Some(draw_tiles);
+                    }
+                }
                 Err(message) => {
                     if self.pane_session.accepts(token, &identity) {
                         self.fail(token, &identity, message);
@@ -307,7 +350,8 @@ impl RawPlaneController {
                     self.accept_complete(token, identity, tiles, desired, &draw_cache);
                     return;
                 }
-                self.pane_session.refining(token, &identity);
+                self.accept_progress(token, identity.clone(), draw_tiles.clone(), &draw_cache);
+                progressive_fallback = Some(draw_tiles);
                 batch_chunks = RAW_BULK_BATCH_CHUNKS;
                 gloo_timers::future::TimeoutFuture::new(0).await;
             }
@@ -330,6 +374,32 @@ impl RawPlaneController {
         let _ = self.pinned.try_update_value(|current| *current = next_pins);
         self.status.set(None);
         self.pane_session.presenting(token, &identity);
+    }
+
+    fn accept_progress(
+        self,
+        token: crate::lifecycle::RequestToken,
+        identity: RawPlaneIdentity,
+        tiles: Vec<RawPlaneTile>,
+        cache: &crate::plane_loading::RawChunkCache,
+    ) {
+        if !self.pane_session.accepts(token, &identity) {
+            return;
+        }
+        let next_pins = tiles
+            .iter()
+            .filter_map(|tile| match &tile.key {
+                RawTextureKey::Source { chunk, .. } => Some(cache.pin_key(chunk)),
+                RawTextureKey::Label { .. } => None,
+            })
+            .collect();
+        self.last_presented.set_value(Some(PresentedRawPlane {
+            identity: identity.clone(),
+            tiles,
+        }));
+        let _ = self.pinned.try_update_value(|current| *current = next_pins);
+        self.status.set(None);
+        self.pane_session.refining(token, &identity);
     }
 
     fn fail(
@@ -442,6 +512,9 @@ mod tests {
         assert!(!current.accepts_fallback(&different));
         different = current.clone();
         different.display_key.label_presentation_revision += 1;
-        assert!(!current.accepts_fallback(&different));
+        assert!(
+            current.accepts_fallback(&different),
+            "label presentation changes must retain immutable intensity pixels"
+        );
     }
 }

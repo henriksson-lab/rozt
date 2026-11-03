@@ -159,6 +159,16 @@ impl RawChunkCache {
     ) -> PinGuard<RawChunkKey, Arc<SourceChunkValues>> {
         ResourceCache::pin_shared(&self.0, self.key(request))
     }
+
+    /// Pin an already-presented texture by its immutable cache identity. Progressive
+    /// compositions can contain a mixture of the previous and current viewport, for which the
+    /// original request objects no longer form one convenient list.
+    pub(crate) fn pin_key(
+        &self,
+        key: &RawChunkKey,
+    ) -> PinGuard<RawChunkKey, Arc<SourceChunkValues>> {
+        ResourceCache::pin_shared(&self.0, key.clone())
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

@@ -18,6 +18,25 @@ pub(super) fn scene_layer_transform(
         placement: value.placement.into(),
     }
 }
+
+fn trace_graph_matches_layer_and_source(
+    graph_dataset_id: &str,
+    graph_source_revision: &str,
+    layer_dataset_id: &str,
+    layer_source_revision: &str,
+    runtime_source_revision: &str,
+) -> bool {
+    graph_dataset_id == layer_dataset_id
+        && newvolim_protocol::source_revisions_share_fingerprint(
+            graph_source_revision,
+            layer_source_revision,
+        )
+        && newvolim_protocol::source_revisions_share_fingerprint(
+            layer_source_revision,
+            runtime_source_revision,
+        )
+}
+
 pub(crate) fn bind_instance_annotations(
     session: &mut LocalSession,
     sessions: &SessionStore,
@@ -104,9 +123,18 @@ pub(crate) fn bind_instance_annotations(
             }
             for item in layer.annotations.iter() {
                 if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
-                    if graph.coordinate_system.dataset_id != image.dataset_id
-                        || graph.coordinate_system.source_revision != image.source_revision
-                    {
+                    // The annotation root is selected for this image by the catalog. Persisted
+                    // graphs may still carry an older presentation/legacy dataset name, so that
+                    // mutable alias cannot be compared with the current route name. Instead,
+                    // require the graph to agree with its owning layer and require that layer's
+                    // durable fingerprint to agree with the exact runtime source authority.
+                    if !trace_graph_matches_layer_and_source(
+                        &graph.coordinate_system.dataset_id,
+                        &graph.coordinate_system.source_revision,
+                        &layer.dataset_id,
+                        &layer.source_revision,
+                        &image.source_revision,
+                    ) {
                         return Err(
                             "trace graph belongs to a different source image revision".into()
                         );
@@ -195,4 +223,39 @@ pub(crate) fn bind_instance_annotations(
     }
     annotations.cache_prepared_binding(binding_key, session.clone());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trace_graph_matches_layer_and_source;
+
+    #[test]
+    fn legacy_graph_alias_and_bare_fingerprint_bind_to_current_runtime_authority() {
+        let persisted_alias = "ahlgren-human-omezarr-BLAZE_pancreas_disc_align-3c84af72";
+        let current_runtime_dataset =
+            "ds_0020b5d2f1392fba4416665a7f86b26851434b7212397805e1093bf270dd17dc";
+        let fingerprint = "zarr-metadata-sha256:4bb4839a";
+
+        // Dataset ownership comes from the catalog-selected annotation root, not from the
+        // mutable route alias. The graph must still agree with its persisted owning layer.
+        assert_ne!(persisted_alias, current_runtime_dataset);
+        assert!(trace_graph_matches_layer_and_source(
+            persisted_alias,
+            fingerprint,
+            persisted_alias,
+            fingerprint,
+            "dataset-v6383;zarr-metadata-sha256:4bb4839a",
+        ));
+    }
+
+    #[test]
+    fn binding_rejects_a_different_runtime_fingerprint() {
+        assert!(!trace_graph_matches_layer_and_source(
+            "legacy-alias",
+            "zarr-metadata-sha256:one",
+            "legacy-alias",
+            "zarr-metadata-sha256:one",
+            "dataset-v6383;zarr-metadata-sha256:two",
+        ));
+    }
 }

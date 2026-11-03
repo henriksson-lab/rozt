@@ -129,14 +129,75 @@ pub(in crate::app) fn progressive_raw_plane_tiles(
     if complete || fallback.is_none() {
         return preferred.to_vec();
     }
-    let mut output = fallback
+    let mut intensity = fallback
         .unwrap()
         .iter()
         .filter(|tile| !matches!(tile.values, RawTextureValues::Label(_)))
         .cloned()
         .collect::<Vec<_>>();
-    output.extend_from_slice(preferred);
+    let mut labels = Vec::new();
+    for tile in preferred {
+        if matches!(tile.values, RawTextureValues::Label(_)) {
+            labels.push(tile.clone());
+        } else if let Some(existing) = intensity.iter_mut().find(|old| old.key == tile.key) {
+            // Exact cache identities represent the same scalar footprint. Replacing instead of
+            // appending prevents opacity/LUT blending the same source values twice.
+            *existing = tile.clone();
+        } else {
+            intensity.push(tile.clone());
+        }
+    }
+    // A smaller level number is finer. Draw coarse coverage first so it can fill holes, then
+    // retain the finest resident data on top while the preferred target is incomplete. Equal
+    // levels keep their stable fallback/preferred order.
+    intensity.sort_by(|left, right| {
+        let level = |tile: &RawPlaneTile| match &tile.key {
+            RawTextureKey::Source { chunk, .. } => chunk.source.level,
+            RawTextureKey::Label { .. } => 0,
+        };
+        level(right).cmp(&level(left))
+    });
+    let mut output = intensity;
+    output.extend(labels);
     output
+}
+
+/// Reapply the current browser-side LUT to reusable intensity tiles. Geometry and immutable
+/// source values stay untouched; labels are excluded by callers because selection/hover state
+/// has its own presentation lifecycle.
+pub(in crate::app) fn restyle_raw_plane_intensity_tiles(
+    state: &RawPlaneState,
+    tiles: &mut [RawPlaneTile],
+) {
+    for tile in tiles {
+        let RawTextureKey::Source { chunk, .. } = &tile.key else {
+            continue;
+        };
+        let Some(layer) = state.layers.iter().find(|layer| {
+            layer.dataset_id == chunk.source.source.dataset_id.as_str()
+                && layer.publication == chunk.source.source.publication
+                && layer.source_revision == chunk.source.source.source_revision
+                && layer.instance_id == chunk.source.source.layer_instance
+        }) else {
+            continue;
+        };
+        let Some(channel) = layer
+            .channels
+            .iter()
+            .find(|channel| channel.source_index == chunk.source.source_index)
+        else {
+            continue;
+        };
+        let window = state
+            .windows
+            .get(&(layer.layer_id, channel.source_index))
+            .copied()
+            .unwrap_or([channel.window_start, channel.window_end]);
+        tile.window = [window[0] as f32, window[1] as f32];
+        tile.color = channel.color_srgb.map(|value| f32::from(value) / 255.0);
+        tile.opacity = channel.opacity;
+        tile.inverted = channel.inverted;
+    }
 }
 
 pub(in crate::app) fn reproject_raw_plane_tiles(
@@ -462,7 +523,6 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         }
     }
     needed.sort_by(|left, right| left.priority.total_cmp(&right.priority));
-    let intensity_complete = needed.is_empty();
     if fetch_missing {
         let count = ProgressivePlaneFetchPolicy::SHARED.count(needed.len(), fetch_limit);
         fetch_source_chunk_requests(
@@ -619,13 +679,13 @@ pub(in crate::app) async fn build_raw_plane_tiles(
     )
     .await?;
     output.extend(label_tiles);
+    let intensity_complete = desired.iter().all(|request| cache.contains(request));
     Ok((
         width,
         height,
         output,
         desired,
-        (intensity_complete || needed.iter().all(|request| cache.contains(request)))
-            && labels_complete,
+        intensity_complete && labels_complete,
     ))
 }
 
@@ -828,7 +888,6 @@ async fn build_raw_label_tiles(
                                 }
                             }
                         };
-                        cancellation.check()?;
                         let decoded = match newvolim_protocol::BinaryLabelTile::decode(&bytes) {
                             Ok(decoded) => decoded,
                             Err(message) => {
@@ -837,6 +896,10 @@ async fn build_raw_label_tiles(
                             }
                         };
                         claim.complete(Arc::new(decoded));
+                        // The immutable response belongs to the shared cache, not to this pane
+                        // epoch. Publish it first so a superseding camera can reuse it; only
+                        // presentation is cancelled.
+                        cancellation.check()?;
                         return Ok(());
                     }
                     match cache.wait_for_fetch(&tile.key).await {
@@ -1097,7 +1160,6 @@ async fn fetch_source_chunk_requests(
                             }
                         }
                     };
-                    cancellation.check()?;
                     let chunks = match source_chunks_from_le_bytes(&bytes, batch.len()) {
                         Ok(chunks) => chunks,
                         Err(message) => {
@@ -1112,7 +1174,6 @@ async fn fetch_source_chunk_requests(
                         }
                     };
                     for (request, values) in batch.iter().zip(chunks) {
-                        cancellation.check()?;
                         let key = cache.key(request);
                         let claim = owner_claims
                             .borrow_mut()
@@ -1120,6 +1181,10 @@ async fn fetch_source_chunk_requests(
                             .ok_or("source chunk fetch lost its ownership claim")?;
                         claim.complete(Arc::new(values));
                     }
+                    // Decoded scalar fragments are immutable and shared by every pane. A newer
+                    // pane epoch may reject this task's presentation, but must not discard bytes
+                    // which have already crossed the network and validated successfully.
+                    cancellation.check()?;
                 }
                 Ok::<(), String>(())
             }
