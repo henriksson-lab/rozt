@@ -12,9 +12,8 @@ pub use ports::PropertyMutationReceipt;
 pub use model::{
     FinitePropertyNumber, PropertyAssignment, PropertyBag, PropertyBagEntry, PropertyDefinition,
     PropertyKey, PropertyPatch, PropertyPatchOperation, PropertyPredicate, PropertyProvenance,
-    PropertyProvenanceSource, PropertyQueryRequest, PropertyReadRequest, PropertyRow,
-    PropertyScope, PropertySelection, PropertySourceId, PropertySubject, PropertySubjectKind,
-    PropertyValue, PropertyValueKind,
+    PropertyProvenanceSource, PropertyScope, PropertySourceId, PropertySubject,
+    PropertySubjectKind, PropertyValue, PropertyValueKind,
 };
 
 #[cfg(test)]

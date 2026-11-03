@@ -5,8 +5,7 @@
 //! dynamically for every row.
 
 use super::{
-    PropertyDefinition, PropertyPatch, PropertyQueryRequest, PropertyReadRequest, PropertyRow,
-    PropertyScope, PropertySelection, PropertySubject, PropertySubjectKind,
+    PropertyDefinition, PropertyPatch, PropertyScope, PropertySubject, PropertySubjectKind,
 };
 pub trait PropertySubjectAdapter {
     fn property_subject(&self) -> PropertySubject;
@@ -30,20 +29,6 @@ pub trait PropertySubjectResolver {
         scope: &PropertyScope,
         subject: &PropertySubject,
     ) -> Result<(), Self::Error>;
-}
-
-pub trait PropertyQuerySource {
-    type Error;
-
-    fn read_properties(
-        &self,
-        request: PropertyReadRequest,
-    ) -> Result<Vec<PropertyRow>, Self::Error>;
-
-    fn query_properties(
-        &self,
-        request: PropertyQueryRequest,
-    ) -> Result<PropertySelection, Self::Error>;
 }
 
 pub trait PropertyMutationPort {

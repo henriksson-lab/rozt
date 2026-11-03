@@ -112,37 +112,6 @@ fn property_bags_have_one_authoritative_key_and_validate_during_decode() {
 }
 
 #[test]
-fn property_wire_contract_round_trips_typed_subjects_and_predicates() {
-    let request = PropertyQueryRequest {
-        scope: scope(),
-        subject_kind: PropertySubjectKind::Division,
-        predicate: PropertyPredicate::All {
-            predicates: vec![
-                PropertyPredicate::Exists {
-                    key: key("user:reviewed"),
-                },
-                PropertyPredicate::NumberRange {
-                    key: key("measure:area"),
-                    minimum: Some(FinitePropertyNumber::new(3.0).unwrap()),
-                    maximum: Some(FinitePropertyNumber::new(8.0).unwrap()),
-                },
-            ],
-        },
-        limit: 100,
-    };
-    let json = serde_json::to_string(&request).unwrap();
-    assert_eq!(
-        serde_json::from_str::<PropertyQueryRequest>(&json).unwrap(),
-        request
-    );
-    let msgpack = rmp_serde::to_vec_named(&request).unwrap();
-    assert_eq!(
-        rmp_serde::from_slice::<PropertyQueryRequest>(&msgpack).unwrap(),
-        request
-    );
-}
-
-#[test]
 fn property_definitions_separate_category_dictionary_from_other_kinds() {
     let mut definition = PropertyDefinition {
         key: key("user:phenotype"),

@@ -118,8 +118,7 @@ pub use objects::query::{
 pub use properties::{
     FinitePropertyNumber, PropertyAssignment, PropertyBag, PropertyBagEntry, PropertyDefinition,
     PropertyKey, PropertyMutationReceipt, PropertyPatch, PropertyPatchOperation, PropertyPredicate,
-    PropertyProvenance, PropertyProvenanceSource, PropertyQueryRequest, PropertyReadRequest,
-    PropertyRow, PropertyScope, PropertySelection, PropertySourceId, PropertySubject,
+    PropertyProvenance, PropertyProvenanceSource, PropertyScope, PropertySourceId, PropertySubject,
     PropertySubjectKind, PropertyValue, PropertyValueKind,
 };
 pub use render::chunks::{
