@@ -65,10 +65,12 @@ fn planning_uses_the_overlay_registry_from_the_same_host_extension_set() {
         [CompositionSemantic::ProjectedAnnotations]
     );
 
-    let installed = RenderExtensions::new(
-        renderers,
-        OverlayRegistry::new([BUILTIN_OVERLAYS[0]]).unwrap(),
-    );
+    let custom_projected = OverlayDescriptor {
+        id: OverlayPluginId::new("example.overlay.custom-projected"),
+        ..BUILTIN_OVERLAYS[0]
+    };
+    let installed =
+        RenderExtensions::new(renderers, OverlayRegistry::new([custom_projected]).unwrap());
     let admitted = crate::planner::plan_with_extensions(
         intent,
         crate::planner::RenderEnvironment::ALL,
@@ -84,6 +86,14 @@ fn planning_uses_the_overlay_registry_from_the_same_host_extension_set() {
             owner: CompositionOwner::FinalCompositor,
             depth_mode: CompositionDepthMode::Projected,
         }]
+    );
+    assert_eq!(
+        installed
+            .overlays()
+            .by_semantic(CompositionSemantic::ProjectedAnnotations)
+            .unwrap()
+            .id,
+        custom_projected.id
     );
 }
 
@@ -233,9 +243,13 @@ fn overlay_registry_owns_typed_heterogeneous_loader_dispatch() {
         }
     }
 
+    let custom_marker_points = OverlayDescriptor {
+        id: OverlayPluginId::new("example.overlay.custom-points"),
+        ..BUILTIN_OVERLAYS[2]
+    };
     let registry = OverlayRegistry::new([
         BUILTIN_OVERLAYS[0],
-        BUILTIN_OVERLAYS[2],
+        custom_marker_points,
         BUILTIN_OVERLAYS[4],
     ])
     .unwrap();
@@ -265,6 +279,10 @@ fn overlay_registry_owns_typed_heterogeneous_loader_dispatch() {
             .map(|(_, payload)| *payload)
             .collect::<Vec<_>>()
     );
+    assert!(loaded
+        .iter()
+        .any(|(plugin, payload)| *plugin == custom_marker_points.id
+            && *payload == OverlayDiscovery::MarkerPoints));
 }
 
 #[cfg(all(feature = "renderer-demand", feature = "overlay-markers"))]

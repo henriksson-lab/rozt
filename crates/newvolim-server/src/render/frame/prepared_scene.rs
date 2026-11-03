@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use newvolim_portable::render::payload::scene_render_plan;
+use newvolim_portable::render::payload::scene_render_plan_with_extensions;
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{ObjectOverlayRequest, SelectedLabel3dRequest};
 use newvolim_render::overlay::MarkerSet;
@@ -29,6 +29,7 @@ pub(crate) struct PreparedSceneBuilder<'a> {
     pub(crate) annotations: &'a AnnotationStore,
     pub(crate) annotation_roots: &'a HashMap<String, PathBuf>,
     pub(crate) features: &'a FeatureStore,
+    pub(crate) extensions: &'a Arc<newvolim_render::RenderExtensions>,
 }
 
 impl PreparedSceneBuilder<'_> {
@@ -93,12 +94,20 @@ impl PreparedSceneBuilder<'_> {
         let native_available = false;
         let render_plans = session.as_ref().map(|session| {
             [false, true].map(|wants_depth| {
-                scene_render_plan(session, &markers, wants_depth, true, native_available)
+                scene_render_plan_with_extensions(
+                    session,
+                    &markers,
+                    wants_depth,
+                    true,
+                    native_available,
+                    self.extensions.as_ref(),
+                )
             })
         });
         Ok(PreparedScientificScene {
             session,
             markers,
+            extensions: self.extensions.clone(),
             render_plans,
             #[cfg(feature = "renderer-native")]
             native_volume,

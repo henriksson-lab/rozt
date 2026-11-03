@@ -180,6 +180,7 @@ fn prepare_volume_scene(scene: &FrameSceneAuthority) -> Result<PreparedScientifi
         annotations: &scene.annotations,
         annotation_roots: &scene.annotation_roots,
         features: &scene.features,
+        extensions: &scene.extensions,
     }
     .prepare(
         scene.captured_session.as_deref().cloned(),

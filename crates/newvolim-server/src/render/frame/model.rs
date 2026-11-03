@@ -26,6 +26,8 @@ pub(crate) struct FrameSceneAuthority {
     pub(crate) annotations: AnnotationStore,
     pub(crate) annotation_roots: HashMap<String, PathBuf>,
     pub(crate) features: FeatureStore,
+    /// Host-composed renderer/overlay authority captured with the immutable scene.
+    pub(crate) extensions: Arc<newvolim_render::RenderExtensions>,
     pub(crate) object_overlays: Vec<ObjectOverlayRequest>,
     pub(crate) selected_label_overlays: Vec<SelectedLabel3dRequest>,
     pub(crate) instance_overlays: Vec<newvolim_protocol::ImageInstanceOverlays>,
@@ -51,6 +53,7 @@ pub(crate) struct FrameRenderRequest {
 pub(crate) struct PreparedScientificScene {
     pub(crate) session: Option<LocalSession>,
     pub(crate) markers: Arc<MarkerSet>,
+    pub(crate) extensions: Arc<newvolim_render::RenderExtensions>,
     /// Complete backend/composition decisions for this immutable scene revision. Camera-only
     /// requests select the depth variant and never reconstruct the plan.
     pub(crate) render_plans: Option<[newvolim_render::planner::RenderPlan; 2]>,

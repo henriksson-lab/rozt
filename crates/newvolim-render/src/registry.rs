@@ -295,6 +295,17 @@ impl OverlayLoaderAdapter {
 }
 
 impl OverlayDiscovery {
+    /// Exhaustive semantic discovery lanes understood by the renderer-core contract. Host
+    /// plugins provide descriptors for these lanes under opaque IDs; discovery must never
+    /// enumerate the built-in plugin IDs because a host may replace one descriptor by semantic.
+    pub const ALL: [Self; 5] = [
+        Self::ProjectedAnnotations,
+        Self::WorldAnnotations,
+        Self::MarkerPoints,
+        Self::MarkerSegments,
+        Self::MaskVolumes,
+    ];
+
     pub const fn semantic(self) -> CompositionSemantic {
         match self {
             Self::ProjectedAnnotations => CompositionSemantic::ProjectedAnnotations,
@@ -446,14 +457,13 @@ impl OverlayRegistry {
     ) -> Result<Vec<OverlayDiscovery>, Vec<CompositionSemantic>> {
         let mut installed = Vec::new();
         let mut unavailable = Vec::new();
-        for descriptor in BUILTIN_OVERLAYS {
-            let discovery = descriptor.loader.discovery();
+        for discovery in OverlayDiscovery::ALL {
             if !discovery.requested(intent) {
                 continue;
             }
-            match self.by_id(descriptor.id) {
+            match self.by_semantic(discovery.semantic()) {
                 Ok(installed_descriptor) => installed.push(installed_descriptor.loader.discovery()),
-                Err(_) => unavailable.push(descriptor.semantic),
+                Err(_) => unavailable.push(discovery.semantic()),
             }
         }
         if unavailable.is_empty() {

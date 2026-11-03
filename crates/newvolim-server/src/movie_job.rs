@@ -416,18 +416,21 @@ fn prepare_frozen_scientific_scene(
     let native_available = native_volume.is_some();
     #[cfg(not(feature = "renderer-native"))]
     let native_available = false;
+    let extensions = features.render_extensions();
     let render_plans = Some([false, true].map(|wants_depth| {
-        newvolim_portable::render::payload::scene_render_plan(
+        newvolim_portable::render::payload::scene_render_plan_with_extensions(
             &session,
             &markers,
             wants_depth,
             true,
             native_available,
+            extensions.as_ref(),
         )
     }));
     Ok(PreparedScientificScene {
         session: Some(session),
         markers,
+        extensions,
         render_plans,
         #[cfg(feature = "renderer-native")]
         native_volume,

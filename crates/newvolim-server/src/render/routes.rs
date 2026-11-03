@@ -44,6 +44,7 @@ impl axum::extract::FromRef<crate::app_state::AppState> for RenderRouteState {
             sessions: state.sessions.clone(),
             annotations: state.annotations.clone(),
             features: state.features.clone(),
+            extensions: state.features.render_extensions(),
             dataset_reads: state.jobs.dataset_read_leases(),
             render_queue: state.render_queue.clone(),
             next_session_id: state.next_session_id.clone(),
@@ -51,8 +52,8 @@ impl axum::extract::FromRef<crate::app_state::AppState> for RenderRouteState {
     }
 }
 
-fn volume_renderer_available() -> bool {
-    newvolim_render::RenderExtensions::builtin()
+fn volume_renderer_available(extensions: &newvolim_render::RenderExtensions) -> bool {
+    extensions
         .renderers()
         .descriptors()
         .iter()
@@ -85,14 +86,16 @@ fn render_error_to_api(error: RenderAdmissionError) -> CanonicalApiError {
 ))]
 #[test]
 fn feature_minimal_server_reports_volume_renderer_unavailable() {
-    assert!(!volume_renderer_available());
+    assert!(!volume_renderer_available(
+        newvolim_render::RenderExtensions::builtin()
+    ));
 }
 
 pub(crate) async fn render_frame(
     State(state): State<RenderRouteState>,
     Json(request): Json<FrameRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::RenderFrame>, CanonicalApiError> {
-    if !volume_renderer_available() {
+    if !volume_renderer_available(state.extensions.as_ref()) {
         return Err(CanonicalApiError::unavailable_capability("volume-renderer"));
     }
     if request.view != RenderView::Volume {
@@ -197,7 +200,7 @@ pub(crate) async fn frame_socket(
     upgrade: WebSocketUpgrade,
     State(state): State<RenderRouteState>,
 ) -> Response {
-    if !volume_renderer_available() {
+    if !volume_renderer_available(state.extensions.as_ref()) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(newvolim_protocol::ApiProblem::new(

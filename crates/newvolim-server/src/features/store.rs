@@ -1,7 +1,7 @@
 use super::review::ReviewFeatures;
 use super::trash::SegmentationTrash;
 use crate::session_store::{DatasetRevisionReader, SessionStore};
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 #[derive(Clone)]
 pub(crate) struct FeatureStore {
@@ -12,6 +12,7 @@ pub(crate) struct FeatureStore {
     review_service: ReviewFeatures,
     trash: SegmentationTrash,
     revisions: DatasetRevisionReader,
+    render_extensions: Arc<newvolim_render::RenderExtensions>,
 }
 
 impl Default for FeatureStore {
@@ -19,6 +20,7 @@ impl Default for FeatureStore {
         Self::compose(
             FeatureCatalog::default(),
             DatasetRevisionReader::new(SessionStore::default()),
+            Arc::new(newvolim_render::RenderExtensions::builtin().clone()),
         )
     }
 }
@@ -51,7 +53,11 @@ mod overlays;
 use overlays::OverlayFeatures;
 
 impl FeatureStore {
-    fn compose(catalog: FeatureCatalog, revisions: DatasetRevisionReader) -> Self {
+    fn compose(
+        catalog: FeatureCatalog,
+        revisions: DatasetRevisionReader,
+        render_extensions: Arc<newvolim_render::RenderExtensions>,
+    ) -> Self {
         let queries = ObjectQueryStore::with_marker_capacity(8);
         let review_gates = review_gate_store::ReviewGateStore::default();
         let reviews = ReviewFeatures::new(catalog.clone(), review_gates);
@@ -63,6 +69,7 @@ impl FeatureStore {
             tracking: TrackingFeatureStore::default(),
             queries,
             revisions,
+            render_extensions,
         }
     }
 
@@ -110,6 +117,7 @@ impl FeatureStore {
             self.review_service.clone(),
             self.queries.clone(),
             self.tracking(),
+            self.render_extensions.clone(),
         )
     }
 
@@ -183,17 +191,31 @@ impl FeatureStore {
         Self::compose(
             FeatureCatalog::with_state_root(state_root),
             DatasetRevisionReader::new(SessionStore::default()),
+            Arc::new(newvolim_render::RenderExtensions::builtin().clone()),
         )
     }
 
     pub(crate) fn with_revision_reader(revisions: DatasetRevisionReader) -> Self {
-        Self::compose(FeatureCatalog::default(), revisions)
+        Self::compose(
+            FeatureCatalog::default(),
+            revisions,
+            Arc::new(newvolim_render::RenderExtensions::builtin().clone()),
+        )
     }
 
     pub(crate) fn with_state_root_and_sessions(
         state_root: Option<PathBuf>,
         revisions: DatasetRevisionReader,
+        render_extensions: Arc<newvolim_render::RenderExtensions>,
     ) -> Self {
-        Self::compose(FeatureCatalog::with_state_root(state_root), revisions)
+        Self::compose(
+            FeatureCatalog::with_state_root(state_root),
+            revisions,
+            render_extensions,
+        )
+    }
+
+    pub(crate) fn render_extensions(&self) -> Arc<newvolim_render::RenderExtensions> {
+        self.render_extensions.clone()
     }
 }

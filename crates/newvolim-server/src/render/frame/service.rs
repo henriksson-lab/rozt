@@ -5,7 +5,10 @@ use newvolim_portable::{
         error::PortableRenderFailureKind,
         model::{NativePortableDrawRequest, RouteRenderer},
         overlays::{empty_scene_frame, palace_annotation_primitives_for_route_into},
-        payload::{composite_scene_overlays, execute_portable_render_plan, scene_render_plan},
+        payload::{
+            composite_scene_overlays, execute_portable_render_plan_with_extensions,
+            scene_render_plan_with_extensions,
+        },
     },
     session::LocalSession,
 };
@@ -40,6 +43,7 @@ const PALACE_INTERACTIVE_BUDGET: std::time::Duration = std::time::Duration::from
 #[cfg(feature = "renderer-native")]
 const PALACE_SETTLED_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
+#[cfg(test)]
 pub(crate) fn render_volume_frame(
     session: Option<&LocalSession>,
     root: &Path,
@@ -66,6 +70,7 @@ pub(crate) fn render_volume_frame(
         None,
         None,
         None,
+        newvolim_render::RenderExtensions::builtin(),
     )
 }
 
@@ -100,6 +105,7 @@ pub(crate) fn render_prepared_volume_frame(
         Some(&prepared.native_masks),
         #[cfg(not(feature = "renderer-native"))]
         None,
+        prepared.extensions.as_ref(),
     )
 }
 
@@ -119,6 +125,7 @@ fn render_volume_frame_with_prepared_native(
     prepared_plan: Option<&RenderPlan>,
     #[cfg(feature = "renderer-native")] prepared_masks: Option<&[palace_frame::NativeMaskVolume]>,
     #[cfg(not(feature = "renderer-native"))] _prepared_masks: Option<&[()]>,
+    extensions: &newvolim_render::RenderExtensions,
 ) -> Result<VolumeRenderFrame, FrameRenderFailure> {
     if let Some(session) = session {
         #[cfg(feature = "renderer-native")]
@@ -135,7 +142,14 @@ fn render_volume_frame_with_prepared_native(
                 crate::render::allocation_probe::AllocationPhaseGuard::enter(
                     crate::render::allocation_probe::AllocationPhase::Plan,
                 );
-            rebuilt_plan = scene_render_plan(session, markers, wants_depth, true, native_available);
+            rebuilt_plan = scene_render_plan_with_extensions(
+                session,
+                markers,
+                wants_depth,
+                true,
+                native_available,
+                extensions,
+            );
             &rebuilt_plan
         };
         let semantics = render_plan.intent;
@@ -214,30 +228,44 @@ fn render_volume_frame_with_prepared_native(
                 crate::render::allocation_probe::AllocationPhaseGuard::enter(
                     crate::render::allocation_probe::AllocationPhase::OverlayPrepare,
                 );
+            let overlay_free = semantics.overlay_free();
             let annotation_projection_started = Instant::now();
-            let annotations = service.with_annotation_projection_scratch(|scratch| {
-                let mut annotations = service.take_annotation_packets()?;
-                palace_annotation_primitives_for_route_into(
-                    session,
-                    root,
-                    size,
-                    controls,
-                    true,
-                    scratch,
-                    &mut annotations,
-                )?;
-                Ok(annotations)
-            })?;
-            let world_annotations = session.world_graph_annotations().cloned();
+            let annotations = if overlay_free {
+                Vec::new()
+            } else {
+                service.with_annotation_projection_scratch(|scratch| {
+                    let mut annotations = service.take_annotation_packets()?;
+                    palace_annotation_primitives_for_route_into(
+                        session,
+                        root,
+                        size,
+                        controls,
+                        true,
+                        scratch,
+                        &mut annotations,
+                    )?;
+                    Ok(annotations)
+                })?
+            };
+            let world_annotations = if overlay_free {
+                None
+            } else {
+                session.world_graph_annotations().cloned()
+            };
             let projected_on_gpu = !annotations.is_empty();
             let world_on_gpu = world_annotations.is_some();
             let annotation_projection_ms =
                 annotation_projection_started.elapsed().as_secs_f64() * 1_000.0;
-            let marker_camera =
-                newvolim_portable::render::overlays::session_marker_camera(session, controls)?;
+            let marker_camera = if overlay_free {
+                None
+            } else {
+                Some(newvolim_portable::render::overlays::session_marker_camera(
+                    session, controls,
+                )?)
+            };
             let mixed_depth_overlays = !markers.masks.is_empty()
                 && (!markers.points.is_empty() || !markers.segments.is_empty());
-            let native_masks = if mixed_depth_overlays {
+            let native_masks = if overlay_free || mixed_depth_overlays {
                 Vec::new()
             } else {
                 prepared_masks.map_or_else(
@@ -250,8 +278,16 @@ fn render_volume_frame_with_prepared_native(
             // path remains on the exact CPU compositor until Palace and the CPU ray caster share
             // one deterministic depth-order key at near-coincident surfaces. Trails likewise
             // retain the CPU fallback for translucent overlap ordering.
-            let native_markers = if markers.masks.is_empty() {
-                palace_native_markers(markers, &marker_camera, size)
+            let native_markers = if overlay_free {
+                Some(Vec::new())
+            } else if markers.masks.is_empty() {
+                palace_native_markers(
+                    markers,
+                    marker_camera
+                        .as_ref()
+                        .expect("non-empty overlay intent has a marker camera"),
+                    size,
+                )
             } else {
                 None
             };
@@ -260,12 +296,15 @@ fn render_volume_frame_with_prepared_native(
             let overlay_camera = if native_masks.is_empty() && world_annotations.is_none() {
                 None
             } else {
+                let camera = marker_camera
+                    .as_ref()
+                    .expect("depth overlays have a marker camera");
                 Some(palace_frame::CameraRayBasis {
-                    origin: marker_camera.origin,
-                    forward: marker_camera.forward,
-                    right: marker_camera.right,
-                    up: marker_camera.up,
-                    focal_scale: marker_camera.focal_scale,
+                    origin: camera.origin,
+                    forward: camera.forward,
+                    right: camera.right,
+                    up: camera.up,
+                    focal_scale: camera.focal_scale,
                 })
             };
             let markers_need_depth = !markers.segments.is_empty()
@@ -460,7 +499,13 @@ fn render_volume_frame_with_prepared_native(
                     crate::render::allocation_probe::AllocationPhaseGuard::enter(
                         crate::render::allocation_probe::AllocationPhase::Renderer,
                     );
-                execute_portable_render_plan(session, request, markers, &render_plan)
+                execute_portable_render_plan_with_extensions(
+                    session,
+                    request,
+                    markers,
+                    &render_plan,
+                    extensions,
+                )
             };
             match portable_result {
                 Ok((plan, executed_frame)) => {

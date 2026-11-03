@@ -392,7 +392,24 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     markers: &render_overlay::MarkerSet,
     plan: &newvolim_render::planner::PlannedRender,
 ) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
-    let registry = newvolim_render::RenderExtensions::builtin().renderers();
+    execute_scene_route_frame_for_display_with_markers_and_extensions(
+        session,
+        request,
+        markers,
+        plan,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+/// Execute a selected portable backend against the same host registry used for admission.
+pub fn execute_scene_route_frame_for_display_with_markers_and_extensions(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &render_overlay::MarkerSet,
+    plan: &newvolim_render::planner::PlannedRender,
+    extensions: &newvolim_render::RenderExtensions,
+) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
+    let registry = extensions.renderers();
     let descriptor = registry
         .by_backend(plan.backend)
         .map_err(|error| RouteBackendFailure::internal(RouteRenderer::Native, error.to_string()))?;
@@ -480,23 +497,48 @@ pub fn scene_render_plan(
     include_session_overlays: bool,
     palace_native_available: bool,
 ) -> newvolim_render::planner::RenderPlan {
-    newvolim_render::planner::plan_scene_in_environment(
+    scene_render_plan_with_extensions(
         session,
-        newvolim_render::planner::OverlayIntent {
-            projected_annotations: include_session_overlays
-                && session.has_projected_annotation_fallback(),
-            world_annotations: include_session_overlays
-                && session.world_graph_annotations().is_some(),
-            marker_points: !markers.points.is_empty(),
-            marker_segments: !markers.segments.is_empty(),
-            mask_volumes: !markers.masks.is_empty(),
-            wants_depth,
+        markers,
+        wants_depth,
+        include_session_overlays,
+        palace_native_available,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+/// Build a scene plan against the exact host extension authority that will execute it.
+pub fn scene_render_plan_with_extensions(
+    session: &LocalSession,
+    markers: &render_overlay::MarkerSet,
+    wants_depth: bool,
+    include_session_overlays: bool,
+    palace_native_available: bool,
+    extensions: &newvolim_render::RenderExtensions,
+) -> newvolim_render::planner::RenderPlan {
+    newvolim_render::planner::plan_with_extensions(
+        {
+            let image = newvolim_render::planner::RenderScene::image_layer_semantics(session);
+            newvolim_render::planner::RenderIntent {
+                visible_image_layers: image.visible_image_layers,
+                enabled_channels: image.enabled_channels,
+                transformed_layers: image.transformed_layers,
+                projected_annotations: include_session_overlays
+                    && session.has_projected_annotation_fallback(),
+                world_annotations: include_session_overlays
+                    && session.world_graph_annotations().is_some(),
+                marker_points: !markers.points.is_empty(),
+                marker_segments: !markers.segments.is_empty(),
+                mask_volumes: !markers.masks.is_empty(),
+                wants_depth,
+            }
         },
         if palace_native_available {
             newvolim_render::planner::RenderEnvironment::ALL
         } else {
             newvolim_render::planner::RenderEnvironment::PORTABLE_ONLY
         },
+        extensions,
     )
 }
 
@@ -506,6 +548,28 @@ pub fn execute_portable_render_plan(
     request: NativePortableDrawRequest,
     markers: &render_overlay::MarkerSet,
     render_plan: &newvolim_render::planner::RenderPlan,
+) -> Result<
+    (
+        newvolim_render::planner::PlannedRender,
+        ExecutedRenderReceipt,
+    ),
+    PortableRenderFailure,
+> {
+    execute_portable_render_plan_with_extensions(
+        session,
+        request,
+        markers,
+        render_plan,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+pub fn execute_portable_render_plan_with_extensions(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &render_overlay::MarkerSet,
+    render_plan: &newvolim_render::planner::RenderPlan,
+    extensions: &newvolim_render::RenderExtensions,
 ) -> Result<
     (
         newvolim_render::planner::PlannedRender,
@@ -531,7 +595,9 @@ pub fn execute_portable_render_plan(
         .collect::<Vec<_>>();
     let mut failure_kinds = Vec::new();
     for plan in render_plan.portable_attempts() {
-        match execute_scene_route_frame_for_display_with_markers(session, request, markers, plan) {
+        match execute_scene_route_frame_for_display_with_markers_and_extensions(
+            session, request, markers, plan, extensions,
+        ) {
             Ok(receipt) => return Ok((plan.clone(), receipt)),
             Err(failure) => {
                 failure_kinds.push(failure.kind);

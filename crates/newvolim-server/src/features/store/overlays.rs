@@ -47,6 +47,7 @@ pub(crate) struct OverlayFeatures {
     reviews: ReviewFeatures,
     queries: ObjectQueryStore,
     tracking: TrackingFeatures,
+    render_extensions: Arc<newvolim_render::RenderExtensions>,
 }
 
 impl OverlayFeatures {
@@ -58,6 +59,7 @@ impl OverlayFeatures {
         reviews: ReviewFeatures,
         queries: ObjectQueryStore,
         tracking: TrackingFeatures,
+        render_extensions: Arc<newvolim_render::RenderExtensions>,
     ) -> Self {
         Self {
             catalog,
@@ -67,6 +69,7 @@ impl OverlayFeatures {
             reviews,
             queries,
             tracking,
+            render_extensions,
         }
     }
 
@@ -151,7 +154,10 @@ impl OverlayFeatures {
         set.points.append(&mut objects.points);
         set.segments.append(&mut objects.segments);
         set.masks.append(&mut objects.masks);
-        let set = Arc::new(overlay_loader::load_marker_payloads(set)?);
+        let set = Arc::new(overlay_loader::load_marker_payloads(
+            self.render_extensions.as_ref(),
+            set,
+        )?);
         self.queries
             .markers
             .lock()
@@ -436,9 +442,15 @@ impl OverlayFeatures {
         let mut set = MarkerSet::default();
         for ((table, rows), request) in selections.into_iter().zip(requests) {
             let opacity = request.opacity.clamp(0.0, 1.0);
-            let color_column = request.color_by.map(usize::try_from).transpose()
+            let color_column = request
+                .color_by
+                .map(usize::try_from)
+                .transpose()
                 .map_err(|_| "color column index exceeds this platform")?;
-            let size_column = request.size_by.map(usize::try_from).transpose()
+            let size_column = request
+                .size_by
+                .map(usize::try_from)
+                .transpose()
                 .map_err(|_| "size column index exceeds this platform")?;
             let color_values = color_column
                 .and_then(|column| table.columns.get(column))

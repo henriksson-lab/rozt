@@ -54,7 +54,10 @@ impl OverlayLoadContext for MarkerPayloadContext {
     }
 }
 
-pub(super) fn load_marker_payloads(mut source: MarkerSet) -> Result<MarkerSet, String> {
+pub(super) fn load_marker_payloads(
+    extensions: &RenderExtensions,
+    mut source: MarkerSet,
+) -> Result<MarkerSet, String> {
     let intent = RenderIntent {
         marker_points: !source.points.is_empty(),
         marker_segments: !source.segments.is_empty(),
@@ -69,7 +72,7 @@ pub(super) fn load_marker_payloads(mut source: MarkerSet) -> Result<MarkerSet, S
     // The intent requests only marker/table/mask capabilities. The shared host registry therefore
     // cannot call the projected/world methods, while discovery, planning and loading still use
     // one authoritative descriptor set.
-    let payloads = RenderExtensions::builtin()
+    let payloads = extensions
         .overlays()
         .load_requested(intent, &mut context)
         .map_err(|error| match error {
@@ -117,6 +120,9 @@ mod tests {
             }],
             ..MarkerSet::default()
         };
-        assert_eq!(load_marker_payloads(source.clone()).unwrap(), source);
+        assert_eq!(
+            load_marker_payloads(RenderExtensions::builtin(), source.clone()).unwrap(),
+            source
+        );
     }
 }

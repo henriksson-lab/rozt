@@ -607,8 +607,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let catalog_scan = CatalogScanCoordinator::default();
     catalog_scan.initialize(catalog_revision, datasets.len());
     let catalog_identity = CatalogIdentityIndex::build(&datasets, &overlays)?;
-    let features =
-        FeatureStore::with_state_root_and_sessions(state_root, scientific_sessions.revisions());
+    let render_extensions = Arc::new(newvolim_render::RenderExtensions::builtin().clone());
+    let features = FeatureStore::with_state_root_and_sessions(
+        state_root,
+        scientific_sessions.revisions(),
+        render_extensions,
+    );
     let source_chunks = SourceChunkService::new(SourceChunkServiceConfig::default())?;
     let blocking_work = BlockingWorkLimiter::new(8)?;
     let catalog = Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {

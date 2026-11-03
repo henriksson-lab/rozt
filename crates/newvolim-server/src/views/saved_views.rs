@@ -1,5 +1,5 @@
 use crate::render::context::MOVIE_THUMBNAIL_RENDER_LOCK;
-use crate::render::frame::service::render_volume_frame;
+use crate::render::frame::service::render_prepared_volume_frame;
 use crate::{
     app_state::SavedViewRouteState,
     auth_store::Identity,
@@ -329,11 +329,13 @@ pub(crate) async fn movie_keyframe_thumbnail(
                 )
                 .map_err(|error| error.to_string())?;
         }
+        let extensions = features.render_extensions();
         let prepared = PreparedSceneBuilder {
             sessions: &sessions,
             annotations: &annotations,
             annotation_roots: &annotation_roots,
             features: &features,
+            extensions: &extensions,
         }
         .prepare(
             Some(session),
@@ -345,6 +347,7 @@ pub(crate) async fn movie_keyframe_thumbnail(
         )?;
         let session = prepared
             .session
+            .as_ref()
             .ok_or("movie thumbnail has no image session")?;
         let shape = session
             .summary()
@@ -354,8 +357,8 @@ pub(crate) async fn movie_keyframe_thumbnail(
             (scene.camera.focus_xyz[axis] / shape[axis].max(1) as f64).clamp(0.0, 1.0) as f32
         }));
         let mut stage = RenderStageRelease::detached();
-        render_volume_frame(
-            Some(&session),
+        render_prepared_volume_frame(
+            &prepared,
             &primary,
             FrameSize::new(width, height).map_err(|error| error.to_string())?,
             CameraControls {
@@ -364,7 +367,6 @@ pub(crate) async fn movie_keyframe_thumbnail(
                 focus_xyz,
                 orientation: Some(scene.camera.orientation),
             },
-            &prepared.markers,
             None,
             VolumeRenderIntent::Settled,
             false,

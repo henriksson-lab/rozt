@@ -211,6 +211,26 @@ fn non_job_dataset_paths_receive_only_dataset_coordination_capabilities() {
 }
 
 #[test]
+fn render_extension_authority_is_captured_across_loading_planning_and_execution() {
+    let features = RustFacts::parse(include_str!("features/store.rs"));
+    assert!(features.struct_contains_type("FeatureStore", "RenderExtensions"));
+
+    let admission = RustFacts::parse(include_str!("render/admission.rs"));
+    assert!(admission.struct_contains_type("RenderRouteState", "RenderExtensions"));
+
+    let frame = RustFacts::parse(include_str!("render/frame/model.rs"));
+    assert!(frame.struct_contains_type("FrameSceneAuthority", "RenderExtensions"));
+    assert!(frame.struct_contains_type("PreparedScientificScene", "RenderExtensions"));
+
+    let loader = RustFacts::parse(include_str!("features/overlay_loader.rs"));
+    assert!(loader.contains_type("RenderExtensions"));
+    assert!(
+        !loader.has_function_call("builtin"),
+        "scientific overlay loading must use the injected host authority"
+    );
+}
+
+#[test]
 fn login_work_admission_is_injected_through_auth_route_state() {
     let state = RustFacts::parse(include_str!("app_state.rs"));
     assert!(state.struct_contains_type("AuthRouteState", "AuthenticationService"));
@@ -477,11 +497,13 @@ fn prepared_scene_builder_preserves_the_published_session_recipe() {
     let expected = session.layer_channels();
     let annotations = AnnotationStore::default();
     let features = FeatureStore::default();
+    let extensions = features.render_extensions();
     let prepared = PreparedSceneBuilder {
         sessions: &sessions,
         annotations: &annotations,
         annotation_roots: &HashMap::new(),
         features: &features,
+        extensions: &extensions,
     }
     .prepare(Some(session), &root, None, &[], &[], &[])
     .unwrap();
@@ -852,6 +874,8 @@ fn test_job_with_work(
     render_work: VolumeRenderWork,
     response: oneshot::Sender<RenderResult>,
 ) -> FrameJob {
+    let features = FeatureStore::default();
+    let extensions = features.render_extensions();
     FrameJob {
         admission: FrameAdmission {
             admitted_at: Instant::now(),
@@ -867,7 +891,8 @@ fn test_job_with_work(
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             annotation_roots: HashMap::new(),
-            features: FeatureStore::default(),
+            features,
+            extensions,
             object_overlays: Vec::new(),
             selected_label_overlays: Vec::new(),
             instance_overlays: Vec::new(),
@@ -1965,9 +1990,11 @@ fn native_warm_camera_frame_attributes_allocations() {
     let native = palace_native_scalar_request(&session).expect("fixture stays on native route");
     let root_identity = native.root.clone();
     let transfer_identity = native.transfers.clone();
+    let extensions = std::sync::Arc::new(newvolim_render::RenderExtensions::builtin().clone());
     let prepared = crate::render::frame::model::PreparedScientificScene {
         session: Some(session.clone()),
         markers: std::sync::Arc::new(MarkerSet::default()),
+        extensions,
         render_plans: Some([false, true].map(|wants_depth| {
             newvolim_portable::render::payload::scene_render_plan(
                 &session,
