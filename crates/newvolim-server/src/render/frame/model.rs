@@ -148,8 +148,8 @@ pub(crate) type RenderResult = Result<RenderOutput, FrameRenderFailure>;
 
 pub(crate) struct RenderedRefinement {
     pub(crate) render_ms: f64,
-    pub(crate) renderer: &'static str,
-    pub(crate) progress: &'static str,
+    pub(crate) backend: crate::render::encoding::RenderBackendIdentity,
+    pub(crate) convergence: crate::render::encoding::FrameConvergence,
     pub(crate) native_timings: palace_frame::PersistentRenderTimings,
     pub(crate) queue_ms: f64,
     pub(crate) _source_read_leases: Arc<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>>,

@@ -1,6 +1,8 @@
 use crate::render::dispatcher::model::{FrameJob, RenderDispatchCommand, SessionId};
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
-use crate::render::encoding::{RenderedFrame, RenderedFramePayload, VolumeImageCodec};
+use crate::render::encoding::{
+    FrameConvergence, RenderBackendIdentity, RenderedFrame, RenderedFramePayload, VolumeImageCodec,
+};
 use crate::render::frame::model::{
     FrameRenderFailure, FrameRenderFailureKind, FrameSceneAuthority, PreparedScientificScene,
     RenderOutput, RenderedRefinement, VolumeRenderWork,
@@ -225,15 +227,14 @@ fn start_render(
                     )
                     .map(|refined| {
                         stage.release();
-                        let is_final = refined.is_final();
                         RenderOutput::Refinement(RenderedRefinement {
                             render_ms: started.elapsed().as_secs_f64() * 1_000.0,
-                            renderer: if is_final {
-                                "palace-vulkan-refine-final"
+                            backend: RenderBackendIdentity::PalaceVulkan,
+                            convergence: if refined.is_final() {
+                                FrameConvergence::Final
                             } else {
-                                "palace-vulkan-refine-preview"
+                                FrameConvergence::Preview
                             },
-                            progress: if is_final { "final" } else { "preview" },
                             native_timings: refined.timings,
                             queue_ms,
                             _source_read_leases: scene.source_read_leases.clone(),
@@ -311,12 +312,8 @@ fn start_render(
                                 shown: objects_shown,
                                 total: objects_total,
                             },
-                            renderer: frame.renderer,
-                            progress: if frame.renderer == "palace-vulkan-preview" {
-                                "preview"
-                            } else {
-                                "final"
-                            },
+                            backend: frame.backend,
+                            convergence: frame.convergence,
                             _source_read_leases: scene.source_read_leases.clone(),
                             telemetry: RenderedFrameTelemetry {
                                 render_ms: started.elapsed().as_secs_f64() * 1_000.0,

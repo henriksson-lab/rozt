@@ -32,7 +32,7 @@ use crate::render::frame::model::{
 };
 use crate::render::{
     completion::RenderStageRelease,
-    encoding::encode_portable_volume_transport,
+    encoding::{encode_portable_volume_transport, FrameConvergence, RenderBackendIdentity},
     encoding::{VolumeImageCodec, VolumeRenderFrame},
     native::service::PalaceNativeService,
     telemetry::{PortablePhaseTelemetry, RenderCacheTelemetry},
@@ -197,7 +197,8 @@ fn render_volume_frame_with_prepared_native(
                 mime_type: image_codec.mime_type(),
                 codec: image_codec,
                 ray_distance_pfm: pfm,
-                renderer: "portable-empty",
+                backend: RenderBackendIdentity::PortableEmpty,
+                convergence: FrameConvergence::Final,
                 native_timings: None,
                 portable_gpu_ms: 0.0,
                 attachment_ms: 0.0,
@@ -366,10 +367,10 @@ fn render_volume_frame_with_prepared_native(
                     // run concurrently on this blocking worker.
                     stage.release();
                     let native_timings = native.timings;
-                    let renderer = if native.is_final() {
-                        "palace-vulkan-final"
+                    let convergence = if native.is_final() {
+                        FrameConvergence::Final
                     } else {
-                        "palace-vulkan-preview"
+                        FrameConvergence::Preview
                     };
                     let attachment_started = Instant::now();
                     let presentation_allocation_phase =
@@ -419,7 +420,8 @@ fn render_volume_frame_with_prepared_native(
                             mime_type: image_codec.mime_type(),
                             codec: image_codec,
                             ray_distance_pfm: pfm,
-                            renderer,
+                            backend: RenderBackendIdentity::PalaceVulkan,
+                            convergence,
                             native_timings: Some(native_timings),
                             portable_gpu_ms: palace_worker_ms,
                             attachment_ms,
@@ -454,7 +456,8 @@ fn render_volume_frame_with_prepared_native(
                             mime_type: image_codec.mime_type(),
                             codec: image_codec,
                             ray_distance_pfm: pfm,
-                            renderer,
+                            backend: RenderBackendIdentity::PalaceVulkan,
+                            convergence,
                             native_timings: Some(native_timings),
                             portable_gpu_ms: palace_worker_ms,
                             attachment_ms,
@@ -548,10 +551,10 @@ fn render_volume_frame_with_prepared_native(
                         page_hits: pages_after.0.saturating_sub(pages_before.0),
                         page_misses: pages_after.1.saturating_sub(pages_before.1),
                     };
-                    let renderer = match route {
-                        RouteRenderer::Demand => "portable-demand",
-                        RouteRenderer::Palace => "portable-palace",
-                        RouteRenderer::Native => "portable-native",
+                    let backend = match route {
+                        RouteRenderer::Demand => RenderBackendIdentity::PortableDemand,
+                        RouteRenderer::Palace => RenderBackendIdentity::PortablePalace,
+                        RouteRenderer::Native => RenderBackendIdentity::PortableNative,
                     };
                     let overlay_started = Instant::now();
                     let presentation_allocation_phase =
@@ -588,7 +591,8 @@ fn render_volume_frame_with_prepared_native(
                         mime_type: image_codec.mime_type(),
                         codec: image_codec,
                         ray_distance_pfm: pfm,
-                        renderer,
+                        backend,
+                        convergence: FrameConvergence::Final,
                         native_timings: None,
                         portable_gpu_ms,
                         attachment_ms: route_ms,
@@ -644,7 +648,8 @@ fn render_volume_frame_with_prepared_native(
             mime_type: image_codec.mime_type(),
             codec: image_codec,
             ray_distance_pfm: pfm,
-            renderer: "vulkan",
+            backend: RenderBackendIdentity::VulkanFallback,
+            convergence: FrameConvergence::Final,
             native_timings: None,
             portable_gpu_ms: 0.0,
             attachment_ms: 0.0,

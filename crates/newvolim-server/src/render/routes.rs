@@ -30,8 +30,8 @@ use axum::{
 };
 use newvolim_api_contracts::domains::render as endpoints;
 use newvolim_protocol::{
-    BinaryVolumeFrame, FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest,
-    FrameSocketControlReply, FrameSocketRequest as SocketRequest, FrameTimings, RenderView,
+    BinaryVolumeFrame, FrameCacheTelemetry, FrameProgress, FrameRequest, FrameSocketControlReply,
+    FrameSocketRequest as SocketRequest, FrameTimings, RenderView,
 };
 use std::sync::Arc;
 #[cfg(test)]
@@ -151,7 +151,7 @@ pub(crate) async fn render_frame(
         rendered.telemetry.session_prepare_ms,
         rendered.telemetry.queue_ms,
         rendered.telemetry.portable_gpu_ms,
-        rendered.renderer,
+        rendered.backend.telemetry_label(rendered.convergence),
         rendered.objects.shown,
         rendered.objects.total,
         native_timing,
@@ -236,13 +236,7 @@ async fn send_socket_volume(
         rendered.payload.depth = None;
     }
     let codec = rendered.payload.codec;
-    let renderer = if rendered.renderer.starts_with("palace-vulkan") {
-        FrameRenderer::PalaceVulkan
-    } else if rendered.renderer.starts_with("portable") {
-        FrameRenderer::Portable
-    } else {
-        FrameRenderer::VulkanFallback
-    };
+    let renderer = rendered.backend.wire_renderer();
     let frame = BinaryVolumeFrame {
         request_id: request.request_id,
         view_generation: request.view_generation,

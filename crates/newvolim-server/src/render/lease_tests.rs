@@ -7,7 +7,7 @@ use newvolim_protocol::{
 use crate::{
     jobs::admission::leases::DatasetLeaseManager,
     render::{
-        encoding::{RenderedFrame, RenderedFramePayload},
+        encoding::{FrameConvergence, RenderBackendIdentity, RenderedFrame, RenderedFramePayload},
         telemetry::{RenderedFrameTelemetry, RenderedObjectCounts},
     },
 };
@@ -39,8 +39,8 @@ async fn completed_frame_keeps_validated_source_read_lease_through_transport() {
             cache: Default::default(),
             portable_phases: Default::default(),
         },
-        renderer: "test",
-        progress: "final",
+        backend: RenderBackendIdentity::PortableDemand,
+        convergence: FrameConvergence::Final,
         _source_read_leases: Arc::new(held),
     };
     let writer = [PinnedDatasetInput {

@@ -336,7 +336,7 @@ impl SocketRenderSession {
         let request_id = completion.request.request_id;
         let mut action = match completion.result {
             Ok(RenderOutput::Volume(rendered)) => {
-                let final_frame = rendered.progress == "final";
+                let final_frame = rendered.convergence.is_final();
                 let interactive = matches!(
                     completion.work,
                     VolumeRenderWork::Present(VolumeRenderIntent::Interactive)
@@ -384,6 +384,10 @@ impl SocketRenderSession {
                 }
             }
             Ok(RenderOutput::Refinement(refined)) => {
+                debug_assert_eq!(
+                    refined.backend,
+                    crate::render::encoding::RenderBackendIdentity::PalaceVulkan
+                );
                 let mut refinement = completion.refinement;
                 refinement.passes = refinement.passes.saturating_add(1);
                 refinement.render_ms += refined.render_ms;
@@ -397,7 +401,7 @@ impl SocketRenderSession {
                         "Palace did not converge within the bounded refinement pass limit",
                     );
                 }
-                let work = if refined.progress == "final"
+                let work = if refined.convergence.is_final()
                     || refinement.since_present_ms >= REFINEMENT_CHECKPOINT_MS
                 {
                     refinement.since_present_ms = 0.0;
@@ -585,10 +589,7 @@ mod cadence_tests {
 
         let completed = active.take().expect("newest camera follows first preview");
         presented.push(completed.0);
-        assert_eq!(
-            schedule_decision(None, final_work),
-            ScheduleDecision::Start
-        );
+        assert_eq!(schedule_decision(None, final_work), ScheduleDecision::Start);
         active = Some((61, final_work));
         presented.push(active.take().unwrap().0);
 

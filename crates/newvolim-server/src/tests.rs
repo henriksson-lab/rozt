@@ -64,7 +64,7 @@ use crate::{
             },
             service::{close_render_session, render_dispatcher},
         },
-        encoding::VolumeImageCodec,
+        encoding::{FrameConvergence, RenderBackendIdentity, VolumeImageCodec},
         frame::{
             model::{
                 FrameRenderFailureKind, FrameRenderRequest, FrameSceneAuthority, RenderOutput,
@@ -208,6 +208,19 @@ fn non_job_dataset_paths_receive_only_dataset_coordination_capabilities() {
             "JobStore regained broad non-job capability {forbidden}"
         );
     }
+}
+
+#[test]
+fn durable_projection_revision_never_uses_atomic_arithmetic() {
+    let repository = RustFacts::parse(include_str!("jobs/repository/owner.rs"));
+    let identifiers = repository.identifiers();
+    for forbidden in ["fetch_add", "fetch_sub", "wrapping_add", "saturating_add"] {
+        assert!(
+            !identifiers.contains(forbidden),
+            "durable projection revision regained unchecked arithmetic `{forbidden}`"
+        );
+    }
+    assert!(repository.has_function_call("next_durable_revision"));
 }
 
 #[test]
@@ -1572,7 +1585,7 @@ fn server_volume_frame_is_the_portable_route_frame() {
         &mut stage,
     )
     .unwrap();
-    assert_eq!(rendered.renderer, "portable-demand");
+    assert_eq!(rendered.backend, RenderBackendIdentity::PortableDemand);
     assert_eq!(png_dimensions(&rendered.png), [48, 32]);
     let pfm = rendered
         .ray_distance_pfm
@@ -1622,7 +1635,7 @@ fn server_volume_frame_is_the_portable_route_frame() {
         &mut stage,
     )
     .unwrap();
-    assert_eq!(rendered.renderer, "vulkan");
+    assert_eq!(rendered.backend, RenderBackendIdentity::VulkanFallback);
     assert!(rendered.ray_distance_pfm.is_some());
 }
 
@@ -1657,7 +1670,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
     };
 
     let baseline = render(&session, &MarkerSet::default());
-    assert!(baseline.renderer.starts_with("palace-vulkan"));
+    assert_eq!(baseline.backend, RenderBackendIdentity::PalaceVulkan);
     assert!(baseline.native_timings.is_some());
 
     let mut annotated = session.clone();
@@ -1676,7 +1689,10 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
             .is_empty()
     );
     let annotation_frame = render(&annotated, &MarkerSet::default());
-    assert!(annotation_frame.renderer.starts_with("palace-vulkan"));
+    assert_eq!(
+        annotation_frame.backend,
+        RenderBackendIdentity::PalaceVulkan
+    );
     assert!(annotation_frame.native_timings.is_some());
 
     let marker_camera =
@@ -1694,7 +1710,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
         ..MarkerSet::default()
     };
     let marker_frame = render(&session, &markers);
-    assert!(marker_frame.renderer.starts_with("palace-vulkan"));
+    assert_eq!(marker_frame.backend, RenderBackendIdentity::PalaceVulkan);
     assert_ne!(marker_frame.png, baseline.png);
     assert!(marker_frame.ray_distance_pfm.is_none());
     assert_eq!(
@@ -1758,7 +1774,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
             ..MarkerSet::default()
         },
     );
-    assert!(mask_frame.renderer.starts_with("palace-vulkan"));
+    assert_eq!(mask_frame.backend, RenderBackendIdentity::PalaceVulkan);
     assert_ne!(mask_frame.png, mask_baseline.png);
     assert_eq!(mask_frame.overlay_ms, 0.0, "mask stayed on the GPU path");
     let warm_mask_frame = render(
@@ -1835,7 +1851,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
         )
         .unwrap();
     let placed_frame = render(&placed, &MarkerSet::default());
-    assert!(placed_frame.renderer.starts_with("palace-vulkan"));
+    assert_eq!(placed_frame.backend, RenderBackendIdentity::PalaceVulkan);
     assert_ne!(placed_frame.png, baseline.png);
 
     let multi_root = temp.path().join("native-four-channel.zarr");
@@ -1870,7 +1886,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
                 &mut stage,
             )
             .unwrap();
-            if frame.renderer == "palace-vulkan-final" {
+            if frame.convergence == FrameConvergence::Final {
                 return frame;
             }
         }
@@ -1888,7 +1904,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
             .set_channel_state(newvolim_scene::LayerId(0), index, channel)
             .unwrap();
         let frame = render_multi(&without_channel);
-        assert!(frame.renderer.starts_with("palace-vulkan"));
+        assert_eq!(frame.backend, RenderBackendIdentity::PalaceVulkan);
         assert_ne!(
             multi_frame.png, frame.png,
             "channel {index} must affect native compositing"
@@ -1923,7 +1939,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
     assert_eq!(sources.len(), 2);
     assert_ne!(sources[0].root, sources[1].root);
     let aligned_frame = render(&aligned_scene, &MarkerSet::default());
-    assert!(aligned_frame.renderer.starts_with("palace-vulkan"));
+    assert_eq!(aligned_frame.backend, RenderBackendIdentity::PalaceVulkan);
     let mut independently_placed = aligned_scene.clone();
     independently_placed
         .set_image_layer_placement(
@@ -1941,9 +1957,10 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
     assert_eq!(placed_sources.len(), 2);
     assert_ne!(placed_sources[0].placement, placed_sources[1].placement);
     let independently_placed_frame = render(&independently_placed, &MarkerSet::default());
-    assert!(independently_placed_frame
-        .renderer
-        .starts_with("palace-vulkan"));
+    assert_eq!(
+        independently_placed_frame.backend,
+        RenderBackendIdentity::PalaceVulkan
+    );
     let warm_independently_placed_frame = render(&independently_placed, &MarkerSet::default());
     assert_eq!(
         independently_placed_frame.png, warm_independently_placed_frame.png,
@@ -2026,7 +2043,7 @@ fn native_warm_camera_frame_attributes_allocations() {
     };
 
     let cold = render(CameraControls::default());
-    assert!(cold.renderer.starts_with("palace-vulkan"));
+    assert_eq!(cold.backend, RenderBackendIdentity::PalaceVulkan);
     let counters_before = service.revision_counters(native.transfers.as_ref(), &[], None);
     let before = AllocationProfile::snapshot();
     let warm = render(

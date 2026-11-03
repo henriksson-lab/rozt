@@ -2,7 +2,56 @@
 use crate::render::telemetry::{
     PortablePhaseTelemetry, RenderCacheTelemetry, RenderedFrameTelemetry, RenderedObjectCounts,
 };
-use newvolim_protocol::FrameCodec;
+use newvolim_protocol::{FrameCodec, FrameRenderer};
+
+/// Stable internal renderer identity. Presentation labels are derived from this value and must
+/// never be parsed to recover scheduling or wire semantics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenderBackendIdentity {
+    PalaceVulkan,
+    PortableEmpty,
+    PortableDemand,
+    PortablePalace,
+    PortableNative,
+    VulkanFallback,
+}
+
+impl RenderBackendIdentity {
+    pub(crate) const fn telemetry_label(self, convergence: FrameConvergence) -> &'static str {
+        match (self, convergence) {
+            (Self::PalaceVulkan, FrameConvergence::Preview) => "palace-vulkan-preview",
+            (Self::PalaceVulkan, FrameConvergence::Final) => "palace-vulkan-final",
+            (Self::PortableEmpty, _) => "portable-empty",
+            (Self::PortableDemand, _) => "portable-demand",
+            (Self::PortablePalace, _) => "portable-palace",
+            (Self::PortableNative, _) => "portable-native",
+            (Self::VulkanFallback, _) => "vulkan",
+        }
+    }
+
+    pub(crate) const fn wire_renderer(self) -> FrameRenderer {
+        match self {
+            Self::PalaceVulkan => FrameRenderer::PalaceVulkan,
+            Self::PortableEmpty
+            | Self::PortableDemand
+            | Self::PortablePalace
+            | Self::PortableNative => FrameRenderer::Portable,
+            Self::VulkanFallback => FrameRenderer::VulkanFallback,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FrameConvergence {
+    Preview,
+    Final,
+}
+
+impl FrameConvergence {
+    pub(crate) const fn is_final(self) -> bool {
+        matches!(self, Self::Final)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VolumeImageCodec {
@@ -31,8 +80,8 @@ pub(crate) struct RenderedFrame {
     pub(crate) payload: RenderedFramePayload,
     pub(crate) objects: RenderedObjectCounts,
     pub(crate) telemetry: RenderedFrameTelemetry,
-    pub(crate) renderer: &'static str,
-    pub(crate) progress: &'static str,
+    pub(crate) backend: RenderBackendIdentity,
+    pub(crate) convergence: FrameConvergence,
     pub(crate) _source_read_leases:
         std::sync::Arc<Vec<crate::jobs::admission::leases::DatasetLeaseGuard>>,
 }
@@ -49,7 +98,8 @@ pub(crate) struct VolumeRenderFrame {
     pub(crate) mime_type: &'static str,
     pub(crate) codec: VolumeImageCodec,
     pub(crate) ray_distance_pfm: Option<Vec<u8>>,
-    pub(crate) renderer: &'static str,
+    pub(crate) backend: RenderBackendIdentity,
+    pub(crate) convergence: FrameConvergence,
     pub(crate) native_timings: Option<palace_frame::PersistentRenderTimings>,
     pub(crate) portable_gpu_ms: f64,
     pub(crate) attachment_ms: f64,

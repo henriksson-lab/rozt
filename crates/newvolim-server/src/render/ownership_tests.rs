@@ -1,3 +1,5 @@
+use crate::rust_semantic::RustFacts;
+
 #[test]
 fn render_jobs_and_results_keep_capabilities_grouped() {
     let dispatcher_model = include_str!("dispatcher/model.rs");
@@ -35,6 +37,8 @@ fn render_jobs_and_results_keep_capabilities_grouped() {
         "payload: RenderedFramePayload",
         "objects: RenderedObjectCounts",
         "telemetry: RenderedFrameTelemetry",
+        "backend: RenderBackendIdentity",
+        "convergence: FrameConvergence",
     ] {
         assert!(rendered.contains(field), "RenderedFrame lost {field}");
     }
@@ -48,6 +52,29 @@ fn render_jobs_and_results_keep_capabilities_grouped() {
     assert!(frame_model.contains("type RenderResult"));
     assert!(!completion.contains("struct RenderedFrame"));
     assert!(!completion.contains("enum RenderOutput"));
+}
+
+#[test]
+fn renderer_labels_never_drive_backend_or_convergence_control_flow() {
+    let routes = RustFacts::parse(include_str!("routes.rs"));
+    let dispatcher = RustFacts::parse(include_str!("dispatcher/service.rs"));
+    let socket = RustFacts::parse(include_str!("socket_state.rs"));
+    for facts in [&routes, &dispatcher, &socket] {
+        assert!(!facts.has_method_call_on_field("renderer", "starts_with"));
+        assert!(!facts.has_string_comparison_on_field("renderer"));
+        assert!(!facts.has_string_comparison_on_field("progress"));
+    }
+    let encoding = RustFacts::parse(include_str!("encoding.rs"));
+    assert!(encoding.struct_field_type_contains(
+        "RenderedFrame",
+        "backend",
+        "RenderBackendIdentity"
+    ));
+    assert!(encoding.struct_field_type_contains(
+        "RenderedFrame",
+        "convergence",
+        "FrameConvergence"
+    ));
 }
 
 #[test]

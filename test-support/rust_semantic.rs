@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use syn::{
     visit::{self, Visit},
-    Expr, ExprCall, ExprMethodCall, File, ImplItem, Item, ItemFn, ItemImpl, ItemStruct, Macro,
-    Member, Path, Type, TypePath, UseTree,
+    BinOp, Expr, ExprBinary, ExprCall, ExprLit, ExprMethodCall, File, ImplItem, Item, ItemFn,
+    ItemImpl, ItemStruct, Lit, Macro, Member, Path, Type, TypePath, UseTree,
 };
 
 pub(crate) struct RustFacts {
@@ -193,6 +193,17 @@ impl RustFacts {
         let mut visitor = FieldMethodCallVisitor {
             field,
             method,
+            found: false,
+        };
+        visitor.visit_file(&self.file);
+        visitor.found
+    }
+
+    /// Returns whether an exact named field is compared with a string literal using `==` or `!=`.
+    /// This catches presentation strings being promoted into hidden control-flow contracts.
+    pub(crate) fn has_string_comparison_on_field(&self, field: &str) -> bool {
+        let mut visitor = FieldStringComparisonVisitor {
+            field,
             found: false,
         };
         visitor.visit_file(&self.file);
@@ -390,6 +401,44 @@ struct FieldMethodCallVisitor<'a> {
     field: &'a str,
     method: &'a str,
     found: bool,
+}
+
+struct FieldStringComparisonVisitor<'a> {
+    field: &'a str,
+    found: bool,
+}
+
+impl Visit<'_> for FieldStringComparisonVisitor<'_> {
+    fn visit_expr_binary(&mut self, node: &ExprBinary) {
+        if matches!(node.op, BinOp::Eq(_) | BinOp::Ne(_)) {
+            let left_field = expression_is_named_field(&node.left, self.field);
+            let right_field = expression_is_named_field(&node.right, self.field);
+            let left_string = matches!(
+                node.left.as_ref(),
+                Expr::Lit(ExprLit {
+                    lit: Lit::Str(_),
+                    ..
+                })
+            );
+            let right_string = matches!(
+                node.right.as_ref(),
+                Expr::Lit(ExprLit {
+                    lit: Lit::Str(_),
+                    ..
+                })
+            );
+            self.found |= (left_field && right_string) || (right_field && left_string);
+        }
+        visit::visit_expr_binary(self, node);
+    }
+}
+
+fn expression_is_named_field(expression: &Expr, expected: &str) -> bool {
+    match expression {
+        Expr::Field(field) => matches!(&field.member, Member::Named(name) if name == expected),
+        Expr::Paren(parenthesized) => expression_is_named_field(&parenthesized.expr, expected),
+        _ => false,
+    }
 }
 
 struct ReceiverPathVisitor<'a> {
@@ -668,5 +717,22 @@ mod tests {
         assert!(!facts.has_receiver_method_call(&["session", "status"], "update"));
         assert!(facts.references_receiver_path(&["session", "status"]));
         assert!(!facts.references_receiver_path(&["session", "missing"]));
+    }
+
+    #[test]
+    fn string_comparison_on_field_is_an_ast_fact() {
+        let facts = RustFacts::parse(
+            r#"
+            const DECOY: &str = "frame.progress == final";
+            fn classify(frame: &Frame, other: &str) {
+                let _ = frame.progress == "final";
+                let _ = "native" != frame.renderer;
+                let _ = other == "display only";
+            }
+            "#,
+        );
+        assert!(facts.has_string_comparison_on_field("progress"));
+        assert!(facts.has_string_comparison_on_field("renderer"));
+        assert!(!facts.has_string_comparison_on_field("other"));
     }
 }
