@@ -154,6 +154,13 @@ impl CatalogQueryRouteState {
         self.query.dataset_list()
     }
 
+    pub(super) fn dataset_list_for(
+        &self,
+        locator: impl AsRef<str>,
+    ) -> Result<newvolim_protocol::DatasetList, CatalogAccessError> {
+        self.query.dataset_list_for(locator)
+    }
+
     pub(super) fn resolve_source_revision(
         &self,
         locator: impl AsRef<str>,

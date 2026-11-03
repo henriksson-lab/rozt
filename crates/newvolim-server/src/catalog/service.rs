@@ -266,4 +266,100 @@ impl CatalogQuery {
             scan: self.scan.status(),
         })
     }
+
+    /// Project the catalog record needed by one direct dataset route without rebuilding the
+    /// complete browser catalog. This path is deliberately indexed by canonical identity: a
+    /// direct open must be O(the aliases for that dataset), not O(all configured datasets).
+    pub(crate) fn dataset_list_for(
+        &self,
+        locator: impl AsRef<str>,
+    ) -> Result<DatasetList, CatalogAccessError> {
+        let snapshot = self.snapshot()?;
+        let (id, canonical_name, _) =
+            Self::resolve_canonical_dataset_record_in(&snapshot, locator.as_ref())?;
+        let primary = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.name == canonical_name)
+            .ok_or_else(|| CatalogAccessError::internal("canonical catalog entry is missing"))?;
+        let feature_entry = primary
+            .overlays
+            .iter()
+            .find_map(|name| snapshot.entries.iter().find(|entry| entry.name == *name))
+            .unwrap_or(primary);
+        let publication_version = self
+            .sessions
+            .dataset_versions
+            .version(id.as_str())
+            .map_err(CatalogAccessError::internal)?
+            .try_into()
+            .map_err(CatalogAccessError::internal)?;
+        let mut entries = snapshot
+            .entries
+            .iter()
+            .filter(|entry| snapshot.identity.legacy_routes.get(&entry.name) == Some(&id))
+            .cloned()
+            .collect::<Vec<_>>();
+        for entry in &mut entries {
+            entry.dataset_id = id.clone();
+        }
+        let mut legacy_names = entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>();
+        legacy_names.sort();
+        legacy_names.dedup();
+        let record = DatasetRecord {
+            id: id.clone(),
+            source_id: primary.source_id.clone(),
+            logical_path: primary.path.clone(),
+            image_locator: DatasetLocator {
+                source_id: primary.source_id.clone(),
+                logical_path: primary.path.clone(),
+            },
+            feature_locator: DatasetLocator {
+                source_id: feature_entry.source_id.clone(),
+                logical_path: feature_entry.path.clone(),
+            },
+            kind: if primary.overlay_of.is_some() {
+                DatasetKind::Overlay
+            } else {
+                DatasetKind::Image
+            },
+            publication_version,
+            fingerprint: snapshot
+                .fingerprints
+                .get(&primary.name)
+                .cloned()
+                .unwrap_or_default(),
+            legacy_names,
+        };
+        let source = self
+            .config
+            .sources
+            .iter()
+            .find(|source| source.id == primary.source_id)
+            .ok_or_else(|| CatalogAccessError::internal("catalog source is missing"))?;
+        Ok(DatasetList {
+            partial: true,
+            records: vec![record],
+            legacy_datasets: Vec::new(),
+            sources: vec![CatalogSource {
+                id: source.id.clone(),
+                display_name: source.display_name.clone(),
+                kind: CatalogSourceKind::Local,
+                capabilities: CatalogSourceCapabilities {
+                    refresh: true,
+                    write_metadata: source.writable,
+                    organize: source.writable && source.root.is_some(),
+                },
+                error: None,
+            }],
+            metadata_keys: Vec::new(),
+            entries,
+            plates: Vec::new(),
+            catalog_revision: snapshot.revision,
+            scan: self.scan.status(),
+        })
+    }
 }

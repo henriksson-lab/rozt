@@ -83,34 +83,7 @@ pub(crate) async fn resolve_dataset_catalog(
     State(state): State<CatalogQueryRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
-    let mut list = state.dataset_list()?;
-    let route_id = dataset
-        .split_once("::")
-        .map_or(dataset.as_str(), |(_, id)| id);
-    let record_id = list
-        .records
-        .iter()
-        .find(|record| {
-            record.id.as_str() == route_id
-                || record.legacy_names.iter().any(|name| name == &dataset)
-        })
-        .map(|record| record.id.clone())
-        .or_else(|| {
-            list.entries
-                .iter()
-                .find(|entry| entry.name == dataset)
-                .map(|entry| entry.dataset_id.clone())
-        })
-        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "dataset not found".into()))?;
-    let source_id = list
-        .records
-        .iter()
-        .find(|record| record.id == record_id)
-        .map(|record| record.source_id.clone())
-        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "dataset not found".into()))?;
-    list.records.retain(|record| record.id == record_id);
-    list.entries.retain(|entry| entry.dataset_id == record_id);
-    list.sources.retain(|source| source.id == source_id);
+    let mut list = state.dataset_list_for(&dataset)?;
     if list
         .records
         .first()
@@ -140,9 +113,6 @@ pub(crate) async fn resolve_dataset_catalog(
             })?
             .to_owned();
     }
-    list.metadata_keys.clear();
-    list.plates.clear();
-    list.partial = true;
     Ok(Json(list))
 }
 
