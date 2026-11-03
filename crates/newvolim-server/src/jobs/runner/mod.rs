@@ -308,7 +308,9 @@ pub(crate) fn execute_build_collection(
 
 #[cfg(feature = "job-collection")]
 mod collection;
+#[cfg(feature = "job-collection")]
 mod collection_embedding;
+#[cfg(feature = "job-collection")]
 mod collection_io;
 #[cfg(feature = "job-collection")]
 use collection::run_build_collection;
