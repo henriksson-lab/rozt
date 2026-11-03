@@ -17,6 +17,6 @@ find "$ui_root/dist" -maxdepth 1 -type f \
   \( -name '*.wasm' -o -name '*.js' -o -name '*.css' \) -print0 |
 while IFS= read -r -d '' asset; do
   [[ "$(basename -- "$asset")" =~ -[[:xdigit:]]{16}(_bg)?\.(wasm|js|css)$ ]] || continue
-  brotli --force --quality 5 --output "${asset}.br" "$asset"
+  brotli --force --quality=5 --output="${asset}.br" "$asset"
   gzip -9 -n -c "$asset" > "${asset}.gz"
 done
