@@ -40,6 +40,13 @@ impl CanonicalApiError {
             problem: newvolim_protocol::ApiProblem::revision_conflict(message, current_revision),
         }
     }
+
+    pub(crate) fn unrenderable(message: String) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            problem: newvolim_protocol::ApiProblem::unrenderable(message),
+        }
+    }
 }
 
 impl From<(StatusCode, String)> for CanonicalApiError {
@@ -82,4 +89,17 @@ impl IntoResponse for CanonicalApiError {
 
 pub(crate) fn canonical_internal(message: impl Into<String>) -> CanonicalApiError {
     CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrenderable_error_preserves_machine_readable_kind() {
+        let error = CanonicalApiError::unrenderable("scene cannot fit".into());
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(error.problem.is_unrenderable());
+        assert_eq!(error.problem.message, "scene cannot fit");
+    }
 }

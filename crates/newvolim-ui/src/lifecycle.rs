@@ -2,11 +2,6 @@
 
 use std::{cell::Cell, rc::Rc};
 
-/// Whether a transport error carries the server's stable renderer-admission refusal.
-pub fn is_unrenderable_message(message: &str) -> bool {
-    message.contains("Cannot render 3D:") || message.contains("Cannot render 2D:")
-}
-
 #[derive(Clone, Debug)]
 pub struct CancellationToken(Rc<Cell<bool>>);
 

@@ -1,4 +1,7 @@
-use super::{super::requests::WorkspaceRequestController, scene_request::SceneRequestBuilder};
+use super::{
+    super::requests::WorkspaceRequestController, browser_failure::BrowserRenderFailure,
+    scene_request::SceneRequestBuilder,
+};
 use crate::app::application::session::shell_controller::SessionShellController;
 use crate::app::core::{
     browser_error::js_error, camera::Camera, render_identity::VolumePresentationKey,
@@ -61,7 +64,7 @@ impl BrowserFrameExecution {
         lifecycle_token: RequestToken,
         expected_key: VolumePresentationKey,
         identity: WorkspaceRequestIdentity,
-    ) -> Result<String, String> {
+    ) -> Result<String, BrowserRenderFailure> {
         use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
         let authorities =
             crate::transport::render::layer_source_authorities(&self.layers, self.timepoint)?;
@@ -84,7 +87,7 @@ impl BrowserFrameExecution {
         )?;
         let plan: ScenePlan = post_route(&plan_target, &plan_body)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(BrowserRenderFailure::from_route)?;
         if !self.workspace_requests.accepts(&identity) {
             return Err("browser volume owner was superseded".into());
         }
@@ -136,7 +139,7 @@ impl BrowserFrameExecution {
         )?;
         let projection_words: Vec<u32> = get_route(&projection_target)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(BrowserRenderFailure::from_route)?;
         if !self.workspace_requests.accepts(&identity) {
             return Err("browser volume owner was superseded".into());
         }
@@ -239,16 +242,18 @@ impl BrowserFrameExecution {
                         .level_counts
                         .iter()
                         .copied()
-                        .map(|count| usize::try_from(count).map_err(|_| "scene level count exceeds this browser target"))
+                        .map(|count| {
+                            usize::try_from(count)
+                                .map_err(|_| "scene level count exceeds this browser target")
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let coarser =
-                        newvolim_residency::coarser_levels(&plan.levels, &level_counts)
-                            .ok_or_else(|| {
-                                format!(
-                                    "the coarsest levels {:?} still need {required_pages} pages",
-                                    plan.levels
-                                )
-                            })?;
+                    let coarser = newvolim_residency::coarser_levels(&plan.levels, &level_counts)
+                        .ok_or_else(|| {
+                        format!(
+                            "the coarsest levels {:?} still need {required_pages} pages",
+                            plan.levels
+                        )
+                    })?;
                     let (target, body) = SceneRequestBuilder::plan(
                         origin,
                         dataset,
@@ -266,7 +271,7 @@ impl BrowserFrameExecution {
                     )?;
                     let plan: ScenePlan = post_route(&target, &body)
                         .await
-                        .map_err(|error| error.to_string())?;
+                        .map_err(BrowserRenderFailure::from_route)?;
                     if !self.workspace_requests.accepts(&identity) {
                         return Err("browser volume owner was superseded".into());
                     }

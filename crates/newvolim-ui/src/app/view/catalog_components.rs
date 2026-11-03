@@ -13,7 +13,6 @@ use crate::catalog::{
     MetadataPredicate,
 };
 use crate::catalog_choices::selected_image_dataset_ids;
-use crate::lifecycle::is_unrenderable_message;
 use leptos::prelude::*;
 use newvolim_protocol::{CatalogSourceKind, CreateJobLaunchDraftRequest, JobLaunchSource};
 use std::collections::HashSet;
@@ -22,10 +21,11 @@ use std::collections::HashSet;
 /// view): the loading overlay then shows why and how to fix it instead of waiting.
 pub(in crate::app) fn dataset_refused(session: Session) -> bool {
     session
-        .shell
-        .error_projection()
+        .resources
+        .runtime()
+        .volume_unrenderable()
         .get()
-        .is_some_and(|error| is_unrenderable_message(&error))
+        .is_some()
         || session
             .resources
             .workspace()

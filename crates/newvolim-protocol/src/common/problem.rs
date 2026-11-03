@@ -2,6 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const REVISION_CONFLICT_PROBLEM_CODE: &str = "revisionConflict";
+pub const UNRENDERABLE_PROBLEM_CODE: &str = "unrenderable";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -37,8 +38,16 @@ impl ApiProblem {
         }
     }
 
+    pub fn unrenderable(message: impl Into<String>) -> Self {
+        Self::new(UNRENDERABLE_PROBLEM_CODE, message)
+    }
+
     pub fn is_revision_conflict(&self) -> bool {
         self.code == REVISION_CONFLICT_PROBLEM_CODE
+    }
+
+    pub fn is_unrenderable(&self) -> bool {
+        self.code == UNRENDERABLE_PROBLEM_CODE
     }
 }
 
@@ -52,6 +61,14 @@ mod problem_tests {
         assert!(problem.is_revision_conflict());
         assert_eq!(problem.current_revision, Some(17));
         assert_eq!(problem.code, REVISION_CONFLICT_PROBLEM_CODE);
+    }
+
+    #[test]
+    fn unrenderable_has_a_distinct_machine_readable_code() {
+        let problem = ApiProblem::unrenderable("cannot render this scene");
+        assert!(problem.is_unrenderable());
+        assert_eq!(problem.code, UNRENDERABLE_PROBLEM_CODE);
+        assert_eq!(problem.message, "cannot render this scene");
     }
 }
 

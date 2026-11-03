@@ -23,7 +23,11 @@ fn application_error(error: SceneError) -> CanonicalApiError {
         SceneErrorKind::Unrenderable => StatusCode::UNPROCESSABLE_ENTITY,
         SceneErrorKind::Internal | SceneErrorKind::TaskFailed => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    CanonicalApiError::new(status, error.message)
+    if error.kind == SceneErrorKind::Unrenderable {
+        CanonicalApiError::unrenderable(error.message)
+    } else {
+        CanonicalApiError::new(status, error.message)
+    }
 }
 
 pub(crate) async fn dataset_settings(

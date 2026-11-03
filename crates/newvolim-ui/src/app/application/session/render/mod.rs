@@ -2,6 +2,7 @@
 mod binary_admission;
 mod binary_presentation;
 mod browser_execution;
+mod browser_failure;
 mod clipboard_controller;
 mod frame_socket_controller;
 mod interaction_policy;
@@ -14,6 +15,7 @@ use binary_presentation::{
     server_frame_status, BinaryFramePresenter, BinaryPresentationPort, BinaryPresentationRequest,
 };
 use browser_execution::BrowserFrameExecution;
+use browser_failure::{BrowserRenderFailure, BrowserRenderFailureKind};
 use clipboard_controller::{ClipboardWrite, ViewClipboardController};
 use frame_socket_controller::{FrameSocketController, FrameSocketPresentationPort};
 use interaction_policy::VolumeInteractionPolicy;
@@ -35,11 +37,8 @@ use crate::app::features::annotations::placement::effective_placement;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
 use crate::app::services::browser_clipboard::ClipboardViewPosition;
 use crate::app::services::browser_geometry::physical_size;
-use crate::app::services::render_store::{
-    should_present_server_volume_frame, unrenderable_text, VolumeRequestStart,
-};
+use crate::app::services::render_store::{should_present_server_volume_frame, VolumeRequestStart};
 use crate::dataset_workspace::DatasetCommand;
-use crate::lifecycle::is_unrenderable_message;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::plane_mapping::normalized_focus_xyz;
 use crate::scene_requests::{SceneMutation, SceneMutationTicket};
@@ -466,7 +465,7 @@ impl Session {
                         )
                         .await
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(BrowserRenderFailure::execution(error)),
             };
             let owned = render
                 .transport()
@@ -494,7 +493,8 @@ impl Session {
                         self.request_volume();
                     }
                 }
-                Err(message) if is_unrenderable_message(&message) => {
+                Err(error) if error.kind() == BrowserRenderFailureKind::Unrenderable => {
+                    let message = error.message().to_owned();
                     render.apply(
                         crate::app::services::render_store::RenderCommand::LifecycleFailed(
                             lifecycle_token,
@@ -506,11 +506,12 @@ impl Session {
                     // The server's frames would fail the same way: show why, do not fall back.
                     self.resources.runtime().apply(
                         crate::app::services::dataset_tab_session::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
-                            unrenderable_text(&message),
+                            message,
                         )),
                     );
                 }
-                Err(message) => {
+                Err(error) => {
+                    let message = error.to_string();
                     self.resources.render().apply(
                         crate::app::services::render_store::RenderCommand::LifecycleFailed(
                             lifecycle_token,

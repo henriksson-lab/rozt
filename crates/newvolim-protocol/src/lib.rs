@@ -35,7 +35,10 @@ pub use common::annotation_layer::{
     AnnotationPropertyPatchResponse,
 };
 pub use common::auth::{AccessClass, AuthSession, LoginRequest, OperationPolicy, ViewSessionId};
-pub use common::problem::{ApiProblem, NoParameters, QueryValueV1};
+pub use common::problem::{
+    ApiProblem, NoParameters, QueryValueV1, REVISION_CONFLICT_PROBLEM_CODE,
+    UNRENDERABLE_PROBLEM_CODE,
+};
 pub use common::view::{
     AnalysisView, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate,
     ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,

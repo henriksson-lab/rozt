@@ -764,4 +764,24 @@ mod tests {
         assert!(tabs.has_impl_method("DatasetTabRegistry", "active_binding"));
         assert!(tabs.has_method_call("clone"));
     }
+
+    #[test]
+    fn browser_renderer_fallback_uses_typed_problem_kinds() {
+        let failure = RustFacts::parse(include_str!(
+            "app/application/session/render/browser_failure.rs"
+        ));
+        assert!(failure.has_enum("BrowserRenderFailureKind"));
+        assert!(failure.has_impl_method("BrowserRenderFailure", "from_route"));
+        assert!(failure.has_method_call("is_unrenderable"));
+
+        let coordinator = RustFacts::parse(include_str!("app/application/session/render/mod.rs"));
+        assert!(coordinator.references_identifier("BrowserRenderFailureKind"));
+        assert!(!coordinator.has_function_call("is_unrenderable_message"));
+        assert!(!coordinator.has_function_call("unrenderable_text"));
+
+        let lifecycle = RustFacts::parse(include_str!("lifecycle.rs"));
+        assert!(!lifecycle.has_function("is_unrenderable_message"));
+        let render_store = RustFacts::parse(include_str!("app/services/render_store.rs"));
+        assert!(!render_store.has_function("unrenderable_text"));
+    }
 }

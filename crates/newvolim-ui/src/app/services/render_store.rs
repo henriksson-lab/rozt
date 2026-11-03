@@ -74,14 +74,6 @@ pub(in crate::app) fn should_present_server_volume_frame(
     ) || first_frame_for_key
 }
 
-pub(in crate::app) fn unrenderable_text(message: &str) -> String {
-    ["Cannot render 3D:", "Cannot render 2D:"]
-        .iter()
-        .find_map(|prefix| message.find(prefix))
-        .map(|start| message[start..].to_owned())
-        .unwrap_or_else(|| message.to_owned())
-}
-
 #[derive(Clone, Copy)]
 pub(in crate::app) struct VolumeTransportState {
     lifecycle: StoredValue<ResourceLifecycle<VolumePresentationKey>>,

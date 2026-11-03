@@ -72,7 +72,11 @@ fn render_error_status(kind: RenderAdmissionErrorKind) -> StatusCode {
 }
 
 fn render_error_to_api(error: RenderAdmissionError) -> CanonicalApiError {
-    CanonicalApiError::new(render_error_status(error.kind), error.message)
+    if error.kind == RenderAdmissionErrorKind::Unrenderable {
+        CanonicalApiError::unrenderable(error.message)
+    } else {
+        CanonicalApiError::new(render_error_status(error.kind), error.message)
+    }
 }
 
 #[cfg(all(
