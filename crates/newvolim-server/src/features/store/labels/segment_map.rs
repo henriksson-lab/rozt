@@ -676,7 +676,7 @@ impl SegmentMapFeatures {
     }
 
     /// An id above every fragment and segment the map or the region graph knows.
-    fn unused_segment_id(state: &SegmentMapState, graph_max: u64) -> u64 {
+    fn unused_segment_id(state: &SegmentMapState, graph_max: u64) -> ngff_label_map::Result<u64> {
         state
             .map()
             .entries()
@@ -684,7 +684,8 @@ impl SegmentMapFeatures {
             .chain([graph_max])
             .max()
             .unwrap_or(0)
-            .saturating_add(1)
+            .checked_add(1)
+            .ok_or_else(|| invalid("segment id space is exhausted"))
     }
 
     /// Fragment count (and the first fragments) of one segment.
@@ -772,7 +773,7 @@ impl SegmentMapFeatures {
                     &SplitOptions::default(),
                 )
                 .map_err(|error| invalid(error.to_string()))?;
-                let new_id = Self::unused_segment_id(state, graph_max);
+                let new_id = Self::unused_segment_id(state, graph_max)?;
                 let record = state.plan_assign(&split.parts[1], new_id)?;
                 outcome = Some((segment, new_id, split));
                 Ok(record)
@@ -826,7 +827,7 @@ impl SegmentMapFeatures {
                     "fragment {fragment} is already the only fragment of segment {segment}"
                 )));
             }
-            let new_id = Self::unused_segment_id(state, graph_max.max(fragment));
+            let new_id = Self::unused_segment_id(state, graph_max.max(fragment))?;
             state.plan_assign(&[fragment], new_id)
         })
     }
@@ -860,6 +861,22 @@ impl SegmentMapFeatures {
         // The label's metadata now declares the map: rediscover so tiles and the manifest see it.
         self.context.invalidate_dataset(root)?;
         Ok((created, "dataset"))
+    }
+}
+
+#[cfg(test)]
+mod id_allocation_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_segment_id_rejects_exhaustion_instead_of_reusing_the_maximum() {
+        let state = SegmentMapState::new(SegmentMap::new());
+        let error = SegmentMapFeatures::unused_segment_id(&state, u64::MAX).unwrap_err();
+        assert!(error.to_string().contains("segment id space is exhausted"));
+        assert_eq!(
+            SegmentMapFeatures::unused_segment_id(&state, 41).unwrap(),
+            42
+        );
     }
 }
 

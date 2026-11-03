@@ -100,6 +100,41 @@ mod adapter_registry_tests {
             assert_eq!(adapter.renderer.backend(), descriptor.backend);
         }
     }
+
+    #[test]
+    fn scene_plan_and_receipt_preserve_the_host_renderer_identity() {
+        let custom_id = newvolim_render::RendererId::new("test.host.empty");
+        let descriptor = newvolim_render::RendererDescriptor {
+            id: custom_id,
+            ..newvolim_render::RendererDescriptor::for_backend(
+                newvolim_render::planner::RenderBackend::EmptyScene,
+            )
+        };
+        let extensions = newvolim_render::RenderExtensions::new(
+            newvolim_render::RendererRegistry::new([descriptor]).unwrap(),
+            newvolim_render::OverlayRegistry::new([]).unwrap(),
+        );
+        let plan = scene_render_plan_with_extensions(
+            &LocalSession::default(),
+            &render_overlay::MarkerSet::default(),
+            false,
+            false,
+            false,
+            &extensions,
+        );
+        let attempt = plan
+            .attempt(newvolim_render::planner::RenderBackend::EmptyScene)
+            .expect("the host-installed empty renderer is admitted");
+        let receipt = attempt
+            .executed_receipt(
+                extensions.renderers(),
+                newvolim_render::planner::RenderBackend::EmptyScene,
+                newvolim_render::ExecutedComposition::default(),
+            )
+            .unwrap();
+
+        assert_eq!(receipt.renderer_id, custom_id);
+    }
 }
 
 fn portable_adapter(
@@ -183,14 +218,28 @@ pub(crate) fn direct_route_frame(
 /// Execute only renderer-core-admitted direct attempts and return proof for the exact backend
 /// that produced the frame. Executor failure advances only within that immutable plan.
 pub fn direct_route_frame_with_receipt(
-    _session: &LocalSession,
+    session: &LocalSession,
     packet: &newvolim_render::NativePortableCameraDrawInput,
     physical_rays: &[crate::session::PalacePhysicalRay],
+) -> Result<(RouteFrame, newvolim_render::planner::ExecutedRenderReceipt), String> {
+    direct_route_frame_with_receipt_and_extensions(
+        session,
+        packet,
+        physical_rays,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+/// Execute the direct route against the exact renderer authority installed by the host.
+pub fn direct_route_frame_with_receipt_and_extensions(
+    session: &LocalSession,
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+    physical_rays: &[crate::session::PalacePhysicalRay],
+    extensions: &newvolim_render::RenderExtensions,
 ) -> Result<(RouteFrame, newvolim_render::planner::ExecutedRenderReceipt), String> {
     if physical_rays.len() != packet.rays.len() {
         return Err("direct route rays do not match the packet".into());
     }
-    let extensions = newvolim_render::RenderExtensions::builtin();
     let registry = extensions.renderers();
     let intent = newvolim_render::planner::RenderIntent {
         visible_image_layers: 1,
@@ -221,7 +270,7 @@ pub fn direct_route_frame_with_receipt(
             ));
             continue;
         }
-        match execute(_session, packet, physical_rays) {
+        match execute(session, packet, physical_rays) {
             Ok(frame) => {
                 let mut consumed = newvolim_render::ExecutedComposition::default();
                 if !packet.draw.annotation_words.is_empty() {
@@ -633,14 +682,46 @@ pub fn planned_scene_route_frame(
     ),
     PortableRenderFailure,
 > {
-    let render_plan = scene_render_plan(
+    planned_scene_route_frame_with_extensions(
+        session,
+        request,
+        markers,
+        wants_depth,
+        include_session_overlays,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+/// Plan and execute a portable scene against one host-owned extension authority.
+pub fn planned_scene_route_frame_with_extensions(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &render_overlay::MarkerSet,
+    wants_depth: bool,
+    include_session_overlays: bool,
+    extensions: &newvolim_render::RenderExtensions,
+) -> Result<
+    (
+        newvolim_render::planner::PlannedRender,
+        ExecutedRenderReceipt,
+    ),
+    PortableRenderFailure,
+> {
+    let render_plan = scene_render_plan_with_extensions(
         session,
         markers,
         wants_depth,
         include_session_overlays,
         false,
+        extensions,
     );
-    execute_portable_render_plan(session, request, markers, &render_plan)
+    execute_portable_render_plan_with_extensions(
+        session,
+        request,
+        markers,
+        &render_plan,
+        extensions,
+    )
 }
 
 fn backend_composition(
@@ -1016,11 +1097,26 @@ pub fn render_native_portable_scene_camera_draw_for_session(
     request: NativePortableDrawRequest,
     session: &LocalSession,
 ) -> Result<BinaryFrameAttachments, String> {
+    render_native_portable_scene_camera_draw_for_session_with_extensions(
+        request,
+        session,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+/// Render a portable scene using the same extension authority installed by its host.
+pub fn render_native_portable_scene_camera_draw_for_session_with_extensions(
+    request: NativePortableDrawRequest,
+    session: &LocalSession,
+    extensions: &newvolim_render::RenderExtensions,
+) -> Result<BinaryFrameAttachments, String> {
     // One frame decision for display and pick alike (`scene_route_frame`): renderer-driven
     // demand first — the scene pass decides which chunks it needs, so the webview-supplied chunk
     // region is not consulted — then the region-based Palace scene, then the native recorder.
     let markers = render_overlay::MarkerSet::default();
-    let (plan, mut receipt) = planned_scene_route_frame(session, request, &markers, false, true)?;
+    let (plan, mut receipt) = planned_scene_route_frame_with_extensions(
+        session, request, &markers, false, true, extensions,
+    )?;
     let attachments = composite_scene_overlays(
         session,
         request,

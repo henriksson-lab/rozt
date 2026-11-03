@@ -69,11 +69,15 @@ pub use crate::render::palace::{
 };
 pub use crate::render::payload::{
     composite_palace_scene_annotations, composite_scene_overlays, direct_route_frame_with_receipt,
-    direct_route_physical_rays, execute_portable_render_plan,
-    execute_scene_route_frame_for_display_with_markers, palace_annotation_composite_on_adapter,
-    palace_dvr_scene_from_native_camera, pick_in_route_frame, planned_scene_route_frame,
-    render_native_portable_scene_camera_draw_for_session, scene_overlays_need_depth,
-    scene_render_plan,
+    direct_route_frame_with_receipt_and_extensions, direct_route_physical_rays,
+    execute_portable_render_plan, execute_portable_render_plan_with_extensions,
+    execute_scene_route_frame_for_display_with_markers,
+    execute_scene_route_frame_for_display_with_markers_and_extensions,
+    palace_annotation_composite_on_adapter, palace_dvr_scene_from_native_camera,
+    pick_in_route_frame, planned_scene_route_frame, planned_scene_route_frame_with_extensions,
+    render_native_portable_scene_camera_draw_for_session,
+    render_native_portable_scene_camera_draw_for_session_with_extensions,
+    scene_overlays_need_depth, scene_render_plan, scene_render_plan_with_extensions,
 };
 #[cfg(test)]
 pub use crate::render::payload::{
@@ -84,7 +88,10 @@ pub use crate::render::payload::{
 pub use crate::render::picking::portable_scene_pick_depth;
 pub use crate::render::picking::{
     cache_pickable_depth, pick_native_portable_annotation_for_session,
-    pick_native_portable_scene_annotation_for_session, PickableDepth, PickableDepthCache,
+    pick_native_portable_annotation_for_session_with_extensions,
+    pick_native_portable_scene_annotation_for_session,
+    pick_native_portable_scene_annotation_for_session_with_extensions, PickableDepth,
+    PickableDepthCache,
 };
 pub use crate::render::projection::{
     native_portable_camera_draw_for_session, native_portable_draw_for_session,

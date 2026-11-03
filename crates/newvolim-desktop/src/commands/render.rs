@@ -12,12 +12,12 @@ use newvolim_portable::render::{
         annotation_placements, pick_local_dataset_annotation, project_session_annotation_words,
     },
     payload::{
-        direct_route_frame_with_receipt, direct_route_physical_rays,
-        render_native_portable_scene_camera_draw_for_session,
+        direct_route_frame_with_receipt_and_extensions, direct_route_physical_rays,
+        render_native_portable_scene_camera_draw_for_session_with_extensions,
     },
     picking::{
-        cache_pickable_depth, pick_native_portable_annotation_for_session,
-        pick_native_portable_scene_annotation_for_session, PickableDepthCache,
+        cache_pickable_depth, pick_native_portable_annotation_for_session_with_extensions,
+        pick_native_portable_scene_annotation_for_session_with_extensions, PickableDepthCache,
     },
     projection::{
         native_portable_camera_draw_for_session, native_portable_draw_for_session,
@@ -34,6 +34,20 @@ use palace_frame::{
     render_synthetic_orthogonal_at_png, render_synthetic_orthogonal_png, render_synthetic_png,
     CameraControls,
 };
+
+/// One renderer/overlay authority installed by the desktop composition root and shared by render
+/// and pick commands. Keeping this in host state prevents the two paths from silently selecting
+/// different built-in registries.
+pub(crate) struct DesktopRenderExtensions(pub(crate) newvolim_render::RenderExtensions);
+
+impl Default for DesktopRenderExtensions {
+    fn default() -> Self {
+        Self(newvolim_render::RenderExtensions::new(
+            newvolim_render::RendererRegistry::builtin(),
+            newvolim_render::OverlayRegistry::builtin(),
+        ))
+    }
+}
 
 #[tauri::command]
 pub(crate) fn native_portable_scene_page_admission(
@@ -165,6 +179,7 @@ pub(crate) fn render_native_portable_orthogonal(
 pub(crate) fn render_native_portable_camera_draw(
     request: NativePortableDrawRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
+    extensions: tauri::State<'_, DesktopRenderExtensions>,
 ) -> Result<FramePayload, String> {
     let owned = {
         let session = session
@@ -174,7 +189,12 @@ pub(crate) fn render_native_portable_camera_draw(
     };
     let packet = native_portable_camera_draw_for_session(request, &owned)?;
     let rays = direct_route_physical_rays(&owned, &packet)?;
-    let (frame, _receipt) = direct_route_frame_with_receipt(&owned, &packet, &rays)?;
+    let (frame, _receipt) = direct_route_frame_with_receipt_and_extensions(
+        &owned,
+        &packet,
+        &rays,
+        &extensions.inner().0,
+    )?;
     FramePayload::portable_frame_attachments(frame.attachments)
 }
 
@@ -184,11 +204,17 @@ pub(crate) fn render_native_portable_camera_draw(
 pub(crate) fn render_native_portable_scene_camera_draw(
     request: NativePortableDrawRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
+    extensions: tauri::State<'_, DesktopRenderExtensions>,
 ) -> Result<FramePayload, String> {
     let session = session
         .lock()
         .map_err(|_| "desktop session lock was poisoned".to_owned())?;
-    render_native_portable_scene_camera_draw_for_session(request, &session).map(Into::into)
+    render_native_portable_scene_camera_draw_for_session_with_extensions(
+        request,
+        &session,
+        &extensions.inner().0,
+    )
+    .map(Into::into)
 }
 
 /// Render ordered scene layers as linked portable panes. The compositor nearest-samples each
@@ -269,11 +295,16 @@ pub(crate) fn render_native_portable_scene_orthogonal(
 pub(crate) fn pick_native_portable_annotation(
     request: NativePortablePickRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
+    extensions: tauri::State<'_, DesktopRenderExtensions>,
 ) -> Result<Option<AnnotationPickPayload>, String> {
     let session = session
         .lock()
         .map_err(|_| "desktop session lock was poisoned".to_owned())?;
-    pick_native_portable_annotation_for_session(request, &session)
+    pick_native_portable_annotation_for_session_with_extensions(
+        request,
+        &session,
+        &extensions.inner().0,
+    )
 }
 
 /// Pick an annotation against a newly rendered ordered portable scene. Scene DVR rays and
@@ -283,11 +314,16 @@ pub(crate) fn pick_native_portable_annotation(
 pub(crate) fn pick_native_portable_scene_annotation(
     request: NativePortableScenePickRequest,
     session: tauri::State<'_, Mutex<LocalSession>>,
+    extensions: tauri::State<'_, DesktopRenderExtensions>,
 ) -> Result<Option<AnnotationPickPayload>, String> {
     let session = session
         .lock()
         .map_err(|_| "desktop session lock was poisoned".to_owned())?;
-    pick_native_portable_scene_annotation_for_session(request, &session)
+    pick_native_portable_scene_annotation_for_session_with_extensions(
+        request,
+        &session,
+        &extensions.inner().0,
+    )
 }
 
 #[tauri::command]

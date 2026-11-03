@@ -33,6 +33,7 @@ fn main() {
     tauri::Builder::default()
         .manage(Mutex::new(LocalSession::default()))
         .manage(Mutex::new(PickableDepthCache::default()))
+        .manage(DesktopRenderExtensions::default())
         .invoke_handler(tauri::generate_handler![
             open_local_omezarr,
             prepare_default_portable_image_layer,

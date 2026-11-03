@@ -7,8 +7,8 @@ use super::palace::palace_portable_scene_camera_draw_on_adapter;
 #[cfg(test)]
 use super::payload::palace_dvr_scene_from_native_camera;
 use super::payload::{
-    direct_route_frame_with_receipt, direct_route_physical_rays, pick_in_route_frame,
-    planned_scene_route_frame,
+    direct_route_frame_with_receipt_and_extensions, direct_route_physical_rays,
+    pick_in_route_frame, planned_scene_route_frame_with_extensions,
 };
 use super::projection::native_portable_draw_for_session;
 use super::rays::{level_zero_spacing_xyz, portable_camera_rays_xyz};
@@ -79,6 +79,18 @@ pub fn pick_native_portable_annotation_for_session(
     request: NativePortablePickRequest,
     session: &LocalSession,
 ) -> Result<Option<AnnotationPickPayload>, String> {
+    pick_native_portable_annotation_for_session_with_extensions(
+        request,
+        session,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+pub fn pick_native_portable_annotation_for_session_with_extensions(
+    request: NativePortablePickRequest,
+    session: &LocalSession,
+    extensions: &newvolim_render::RenderExtensions,
+) -> Result<Option<AnnotationPickPayload>, String> {
     let (draw, root, voxel_origin_xyz) = native_portable_draw_for_session(request.draw, session)?;
     if request.x >= draw.extent_pixels[0] || request.y >= draw.extent_pixels[1] {
         return Err("portable annotation-pick pixel is outside the admitted extent".into());
@@ -107,13 +119,30 @@ pub fn pick_native_portable_annotation_for_session(
     // The same frame the render command displays for this packet — same renderer choice, same
     // physical distances, same rays — so selection is occluded by exactly what is on screen.
     let physical_rays = direct_route_physical_rays(session, &packet)?;
-    let (frame, _receipt) = direct_route_frame_with_receipt(session, &packet, &physical_rays)?;
+    let (frame, _receipt) = direct_route_frame_with_receipt_and_extensions(
+        session,
+        &packet,
+        &physical_rays,
+        extensions,
+    )?;
     pick_in_route_frame(&frame, index, session.annotation_primitives())
 }
 
 pub fn pick_native_portable_scene_annotation_for_session(
     request: NativePortableScenePickRequest,
     session: &LocalSession,
+) -> Result<Option<AnnotationPickPayload>, String> {
+    pick_native_portable_scene_annotation_for_session_with_extensions(
+        request,
+        session,
+        newvolim_render::RenderExtensions::builtin(),
+    )
+}
+
+pub fn pick_native_portable_scene_annotation_for_session_with_extensions(
+    request: NativePortableScenePickRequest,
+    session: &LocalSession,
+    extensions: &newvolim_render::RenderExtensions,
 ) -> Result<Option<AnnotationPickPayload>, String> {
     let size = desktop_frame_size(request.draw.width, request.draw.height, 1)?;
     if request.x >= size.width || request.y >= size.height {
@@ -128,8 +157,14 @@ pub fn pick_native_portable_scene_annotation_for_session(
     // preference — the demand-driven frame over the whole level when it is available, which a
     // region-bounded static packet is not the same surface as.
     let markers = newvolim_render::overlay::MarkerSet::default();
-    let (plan, mut receipt) =
-        planned_scene_route_frame(session, request.draw, &markers, true, false)?;
+    let (plan, mut receipt) = planned_scene_route_frame_with_extensions(
+        session,
+        request.draw,
+        &markers,
+        true,
+        false,
+        extensions,
+    )?;
     let composition = plan.composition_for(&receipt.backend_composition);
     newvolim_render::planner::finish_composition(&composition, &mut receipt.backend_composition)
         .map_err(|error| format!("composition receipt failed: {error:?}"))?;
