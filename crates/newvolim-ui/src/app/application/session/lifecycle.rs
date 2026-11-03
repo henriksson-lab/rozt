@@ -883,6 +883,7 @@ impl Session {
 
     pub(in crate::app) fn show_jobs(self) {
         let selected = self.navigation.show_jobs();
+        self.hydrate_full_catalog();
         self.refresh_jobs();
         if let Some(id) = selected {
             self.select_job(id);

@@ -8,6 +8,7 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 use crate::{
     auth_store::Identity, http::error::CanonicalApiError, server_services::register_contract_method,
@@ -54,7 +55,20 @@ where
         H: TypedContractHandler<R, S, T>,
         T: 'static,
     {
-        register_contract_method::<R, H, T, S>(self, handler)
+        // JSON is intentionally the readable control-plane representation.  Compression belongs
+        // to that representation boundary rather than to each individual endpoint, otherwise a
+        // newly added large catalog/table response silently ships uncompressed. Tower's default
+        // predicate skips tiny and already-compressed bodies.
+        register_contract_method::<R, _, T, S>(
+            self,
+            Handler::layer(
+                handler,
+                CompressionLayer::new()
+                    .gzip(true)
+                    .zstd(true)
+                    .quality(CompressionLevel::Fastest),
+            ),
+        )
     }
 
     fn bound_transport_route<R, H, T>(self, handler: H) -> Self
@@ -119,6 +133,14 @@ impl<R> ContractOutput<R> for Result<StatusCode, CanonicalApiError> where
 }
 
 impl<R> ContractOutput<R> for Response where R: newvolim_api_contracts::WebSocketRouteContract {}
+
+/// Conditional typed routes still own their declared JSON success representation, but a matching
+/// validator has no response body. The handler therefore needs the framework response solely for
+/// the HTTP 304 branch; the route contract continues to type its ordinary body and errors.
+impl<R> ContractOutput<R> for Result<Response, CanonicalApiError> where
+    R: newvolim_api_contracts::TypedJsonRouteContract<Error = newvolim_protocol::ApiProblem>
+{
+}
 
 pub(crate) trait TypedContractHandler<R, S, T>: Handler<T, S>
 where

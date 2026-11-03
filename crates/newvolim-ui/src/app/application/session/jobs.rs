@@ -25,7 +25,6 @@ impl Session {
 
     fn apply_job_effect(self, effect: JobEffect) {
         match effect {
-            JobEffect::ApplyDatasetList(datasets) => self.apply_dataset_list(datasets),
             JobEffect::RefreshObjectReviews => self.refresh_object_reviews(),
             JobEffect::RefreshLabelReviews => self.refresh_label_reviews(),
             JobEffect::RefreshSegmentMaps => self.refresh_segment_maps(true),

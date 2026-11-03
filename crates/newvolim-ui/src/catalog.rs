@@ -38,6 +38,8 @@ impl CatalogDatasetKey {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogStore {
+    pub partial: bool,
+    pub hydration_in_flight: bool,
     pub records: Vec<DatasetRecord>,
     pub sources: Vec<CatalogSource>,
     pub entries: Vec<DatasetListEntry>,
@@ -48,6 +50,8 @@ pub struct CatalogStore {
 
 impl CatalogStore {
     pub fn clear(&mut self) {
+        self.partial = false;
+        self.hydration_in_flight = false;
         self.records.clear();
         self.sources.clear();
         self.entries.clear();
@@ -57,6 +61,8 @@ impl CatalogStore {
     }
 
     pub fn apply_list(&mut self, list: DatasetList) {
+        self.partial = list.partial;
+        self.hydration_in_flight = false;
         let records = list.records.clone();
         let mut sources = list.sources;
         if sources.is_empty() {

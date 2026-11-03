@@ -346,20 +346,37 @@ impl Session {
                 }
                 Err(_) => return,
             }
+            let wanted_route =
+                WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
             self.shell.status(format!("Listing datasets at {origin}…"));
-            let datasets = match crate::transport::core::route_target::<
-                newvolim_api_contracts::endpoints::ListDatasets,
-            >(&origin, &empty, &empty)
-            {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
+            let datasets = if wanted_route.page == WorkspacePage::Dataset {
+                if let Some(dataset) = wanted_route.dataset.clone() {
+                    match crate::transport::core::route_target::<
+                        newvolim_api_contracts::endpoints::ResolveDatasetCatalog,
+                    >(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                        &empty,
+                    ) {
+                        Ok(target) => get_route(&target).await,
+                        Err(error) => Err(error.into()),
+                    }
+                } else {
+                    Err("dataset route has no dataset identity".to_owned().into())
+                }
+            } else {
+                match crate::transport::core::route_target::<
+                    newvolim_api_contracts::endpoints::ListDatasets,
+                >(&origin, &empty, &empty)
+                {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                }
             };
             match datasets {
                 Ok(list) if self.accepts_connection(connection_generation, &origin) => {
                     self.shell
                         .status(format!("{} datasets at {origin}", list.entries.len()));
-                    let wanted_route =
-                        WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
                     self.route.restore(wanted_route.clone());
                     self.apply_dataset_list(list);
                     if let Some(token) = wanted_route.shared_view.clone() {
@@ -420,6 +437,52 @@ impl Session {
                 Ok(_) => {}
                 Err(message) if self.accepts_connection(connection_generation, &origin) => {
                     self.fail(message.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Open the browser catalog and hydrate its full tree on demand. Direct dataset URLs start
+    /// from a one-record catalog, so they do not pay the complete catalog transfer unless the user
+    /// actually visits this page.
+    pub(in crate::app) fn show_datasets(self) {
+        self.route
+            .apply(RouteCommand::PageOpened(WorkspacePage::Datasets));
+        update_workspace_url(WorkspacePage::Datasets, None, None);
+        self.hydrate_full_catalog();
+    }
+
+    pub(in crate::app) fn hydrate_full_catalog(self) {
+        let needs_hydration = self
+            .identity
+            .catalog()
+            .with_untracked(|catalog| catalog.partial && !catalog.hydration_in_flight);
+        if !needs_hydration {
+            return;
+        }
+        self.identity
+            .dispatch(SessionIdentityCommand::CatalogHydrationStarted);
+        let origin = self.identity.origin().get_untracked();
+        let connection_generation = self.request_authority().connection_generation();
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::ListDatasets,
+            >(&origin, &empty, &empty)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            match result {
+                Ok(list) if self.accepts_connection(connection_generation, &origin) => {
+                    self.apply_dataset_list(list)
+                }
+                Ok(_) => {}
+                Err(error) if self.accepts_connection(connection_generation, &origin) => {
+                    self.identity
+                        .dispatch(SessionIdentityCommand::CatalogHydrationFailed);
+                    self.fail(error.to_string())
                 }
                 Err(_) => {}
             }
@@ -964,6 +1027,7 @@ impl Session {
                 scale: INTERACTION_SCALE_RANGE.0,
                 telemetry: None,
                 settled_ms: None,
+                lossy_quality: None,
             });
         let interactive_scale = if interactive {
             nearest_interaction_scale_bucket(profile.scale)
@@ -1158,7 +1222,13 @@ impl Session {
                     .resources
                     .presentation()
                     .lossy_interactive_volume()
-                    .get_untracked(),
+                    .get_untracked()
+                && profile.lossy_quality.is_some(),
+            interactive_quality: if interactive {
+                profile.lossy_quality.unwrap_or(0)
+            } else {
+                0
+            },
         };
         match self
             .render_lifecycle

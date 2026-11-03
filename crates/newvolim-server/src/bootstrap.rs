@@ -26,7 +26,7 @@ use crate::{
         routes::{
             catalog_publisher, catalog_scan_status, get_plate, invalidate_dataset, list_datasets,
             list_plates, refresh_collection_metadata, refresh_dataset_metadata_catalog,
-            rescan_collections, rescan_datasets,
+            rescan_collections, rescan_datasets, resolve_dataset_catalog,
         },
         service::CatalogQuery,
         storage::PersistedCatalogSnapshot,
@@ -35,7 +35,8 @@ use crate::{
     cli::{Args, AuthMode, Command, GuestCommand, JobBackendChoice, UserCommand},
     collections::routes::{
         get_collection, get_collection_embedding, get_collection_object_crop, list_collections,
-        lookup_collection_objects, query_collection_embedding, query_collection_histogram,
+        lookup_collection_objects, query_collection_embedding, query_collection_embedding_columnar,
+        query_collection_histogram,
     },
     collections::store::CollectionCatalog,
     dataset::{
@@ -151,9 +152,11 @@ use crate::{
     },
 };
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Request},
     http::{header, HeaderName, HeaderValue, Method},
-    middleware, Router,
+    middleware::{self, Next},
+    response::Response,
+    Router,
 };
 use blockflow::sam::Sam2Variant;
 use clap::Parser;
@@ -176,8 +179,42 @@ use tower_http::{
     compression::{CompressionLayer, CompressionLevel},
     cors::CorsLayer,
     services::ServeDir,
-    set_header::SetResponseHeaderLayer,
 };
+
+const REVALIDATE_CACHE_CONTROL: HeaderValue = HeaderValue::from_static("no-cache");
+const IMMUTABLE_CACHE_CONTROL: HeaderValue =
+    HeaderValue::from_static("public, max-age=31536000, immutable");
+
+fn fingerprinted_asset_path(path: &str) -> bool {
+    if path.starts_with("/v1/") {
+        return false;
+    }
+    let Some(file_name) = path.rsplit('/').next() else {
+        return false;
+    };
+    let Some((stem, _extension)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((_name, fingerprint)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    let fingerprint = fingerprint.strip_suffix("_bg").unwrap_or(fingerprint);
+    fingerprint.len() >= 16 && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn cache_response_by_resource_identity(request: Request, next: Next) -> Response {
+    let immutable = fingerprinted_asset_path(request.uri().path());
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        if immutable {
+            IMMUTABLE_CACHE_CONTROL
+        } else {
+            REVALIDATE_CACHE_CONTROL
+        },
+    );
+    response
+}
 
 fn sam2_revision(
     path: &Path,
@@ -932,6 +969,7 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::AuthGuest, _, _>(auth_guest_login)
         .bound_json_route::<endpoints::AuthLogout, _, _>(auth_logout)
         .bound_json_route::<endpoints::AuthPolicy, _, _>(auth_policy)
+        .bound_json_route::<endpoints::ResolveDatasetCatalog, _, _>(resolve_dataset_catalog)
         .bound_json_route::<endpoints::ModelsList, _, _>(list_models)
         .bound_json_route::<endpoints::ModelsAliasSet, _, _>(set_model_alias)
         .bound_json_route::<endpoints::ModelsArchiveSet, _, _>(set_model_archived)
@@ -958,6 +996,13 @@ pub(super) fn app_router(
         )
         .bound_json_route::<endpoints::CollectionsEmbedding, _, _>(get_collection_embedding)
         .bound_json_route::<endpoints::CollectionsQueryEmbedding, _, _>(query_collection_embedding)
+        .bound_transport_layered_route::<endpoints::CollectionsQueryEmbeddingColumnar, _, _, _>(
+            query_collection_embedding_columnar,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
         .bound_json_route::<endpoints::CollectionsQueryHistogram, _, _>(query_collection_histogram)
         .bound_json_route::<endpoints::CollectionsLookupObjects, _, _>(lookup_collection_objects)
         .bound_transport_route::<endpoints::CollectionsObjectCrop, _, _>(get_collection_object_crop)
@@ -1234,14 +1279,32 @@ pub(super) fn app_router(
     match page_dir {
         // Static files only where no API route matched; `index.html` for directory requests.
         Some(dir) => router
-            .fallback_service(ServeDir::new(dir))
-            // Trunk fingerprints assets and replaces index.html atomically. Revalidation keeps a
-            // browser from pairing a cached index with assets removed by a later build. Static
-            // files still use conditional requests, so an unchanged 50 MiB Wasm file returns 304.
-            .layer(SetResponseHeaderLayer::overriding(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            )),
+            .fallback_service(ServeDir::new(dir).precompressed_br().precompressed_gzip())
+            // Trunk fingerprints content assets, making them immutable by identity. The HTML
+            // shell and unfingerprinted helpers still revalidate so a deployment cannot pair an
+            // old index with assets removed by a newer build. API responses retain the historical
+            // no-cache policy unless their own route supplies a stronger validator.
+            .layer(middleware::from_fn(cache_response_by_resource_identity)),
         None => router,
+    }
+}
+
+#[cfg(test)]
+mod bandwidth_tests {
+    use super::fingerprinted_asset_path;
+
+    #[test]
+    fn only_content_fingerprinted_assets_are_immutable() {
+        assert!(fingerprinted_asset_path(
+            "/newvolim-ui-1c70c46334b531b4_bg.wasm"
+        ));
+        assert!(fingerprinted_asset_path("/style-862a990241bbc088.css"));
+        assert!(!fingerprinted_asset_path("/index.html"));
+        assert!(!fingerprinted_asset_path("/scene-webgpu.js"));
+        assert!(!fingerprinted_asset_path("/v1/datasets"));
+        assert!(!fingerprinted_asset_path(
+            "/v1/models/checkpoint-0123456789abcdef.bin"
+        ));
+        assert!(!fingerprinted_asset_path("/image-deadbeef.png"));
     }
 }

@@ -16,6 +16,8 @@ pub(super) enum SessionIdentityCommand {
     AuthorityCleared,
     WorkspaceCleared,
     CatalogCleared,
+    CatalogHydrationStarted,
+    CatalogHydrationFailed,
     CatalogLoaded(DatasetList),
     PlatesLoaded(Vec<newvolim_protocol::PlateListEntry>),
     DatasetLocatorsChanged(Vec<String>),
@@ -117,6 +119,12 @@ impl SessionIdentityStore {
             }
             SessionIdentityCommand::WorkspaceCleared => self.clear_workspace(),
             SessionIdentityCommand::CatalogCleared => self.catalog.update(CatalogStore::clear),
+            SessionIdentityCommand::CatalogHydrationStarted => self
+                .catalog
+                .update(|catalog| catalog.hydration_in_flight = true),
+            SessionIdentityCommand::CatalogHydrationFailed => self
+                .catalog
+                .update(|catalog| catalog.hydration_in_flight = false),
             SessionIdentityCommand::CatalogLoaded(list) => {
                 self.catalog.update(|catalog| catalog.apply_list(list));
             }

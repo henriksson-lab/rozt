@@ -191,6 +191,10 @@ impl DatasetRecord {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetList {
+    /// True when this response contains only the identity needed to open a direct dataset URL.
+    /// Consumers which need browsing or cross-dataset choices must hydrate the full catalog once.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
     #[serde(default)]
     pub records: Vec<DatasetRecord>,
     /// Decode-only adapter for catalog responses written before canonical records. It is never
@@ -209,6 +213,10 @@ pub struct DatasetList {
     pub catalog_revision: u64,
     #[serde(default)]
     pub scan: CatalogScanStatus,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A cheap plate row: no well arrays or per-field metadata are opened for this response.

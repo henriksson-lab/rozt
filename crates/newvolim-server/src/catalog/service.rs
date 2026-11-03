@@ -225,6 +225,7 @@ impl CatalogQuery {
             .map(|record| record.summary.clone())
             .collect();
         Ok(DatasetList {
+            partial: false,
             records: records.into_values().collect(),
             legacy_datasets: Vec::new(),
             sources: self

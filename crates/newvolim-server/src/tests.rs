@@ -2494,6 +2494,7 @@ fn zarr_asset_paths_reject_non_normal_components_before_file_access() {
 #[test]
 fn canonical_dataset_list_never_serializes_the_legacy_name_array() {
     let json = serde_json::to_value(DatasetList {
+        partial: false,
         records: Vec::new(),
         legacy_datasets: vec!["alpha".into(), "zeta".into()],
         sources: Vec::new(),

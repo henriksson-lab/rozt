@@ -62,5 +62,5 @@ node scripts/test_ui_admission.mjs
 (
     cd crates/newvolim-ui
     # Trunk 0.21 requires a boolean, not NO_COLOR=1 inherited from some shells.
-    env NO_COLOR=false trunk build --release
+    "$repo_root/scripts/build-ui-release.sh"
 )

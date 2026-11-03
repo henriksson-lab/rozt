@@ -57,8 +57,7 @@ Build the server and browser application:
 
 ```bash
 cargo build --release -p newvolim-server
-cd crates/newvolim-ui
-trunk build --release
+scripts/build-ui-release.sh
 ```
 
 ## Run

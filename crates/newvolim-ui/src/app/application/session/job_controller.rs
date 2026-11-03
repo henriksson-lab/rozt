@@ -19,7 +19,7 @@ use crate::workspace_route::{update_workspace_url, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
-    AuthSession, BuildCollectionJob, BuildPyramidJob, CellposeJob, DatasetList, JobDefinition,
+    AuthSession, BuildCollectionJob, BuildPyramidJob, CellposeJob, JobDefinition,
     JobProjectionEvent, RegisterMergeJob, SamWholeImageJob, StardistJob, TrainSamDecoderJob,
 };
 use newvolim_protocol::{
@@ -34,7 +34,6 @@ use wasm_bindgen::prelude::*;
 
 #[derive(Clone)]
 pub(in crate::app) enum JobEffect {
-    ApplyDatasetList(DatasetList),
     RefreshObjectReviews,
     RefreshLabelReviews,
     RefreshSegmentMaps,
@@ -122,13 +121,6 @@ impl JobController {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            let datasets = match crate::transport::core::route_target::<
-                newvolim_api_contracts::endpoints::ListDatasets,
-            >(&origin, &empty, &empty)
-            {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            };
             let models = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::ModelsList,
             >(&origin, &empty, &empty)
@@ -136,7 +128,7 @@ impl JobController {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             };
-            // Fetch volatile summaries last. Definitions, the catalog and models can take much
+            // Fetch volatile summaries last. Definitions and models can take much
             // longer, and an early job snapshot must not overwrite newer websocket state.
             let projection = match crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::JobProjection,
@@ -148,8 +140,8 @@ impl JobController {
             if !self.accepts_connection(connection_generation, &origin) {
                 return;
             }
-            match (projection, definitions, output_roots, datasets, models) {
-                (Ok(projection), Ok(definitions), Ok(output_roots), Ok(datasets), Ok(models)) => {
+            match (projection, definitions, output_roots, models) {
+                (Ok(projection), Ok(definitions), Ok(output_roots), Ok(models)) => {
                     let jobs = self
                         .store
                         .apply_projection(projection)
@@ -188,7 +180,8 @@ impl JobController {
                             models,
                         ),
                     );
-                    self.emit(JobEffect::ApplyDatasetList(datasets));
+                    // Dataset choices already project the session's shared catalog. Jobs refreshes
+                    // must not download that complete catalog a second time.
                     if let Some(id) = active_preview {
                         if matches!(
                             active_preview_state,
@@ -228,11 +221,10 @@ impl JobController {
                     // A selected job has its own lightweight progress/detail poll. Re-selecting it
                     // here would restart that poll and re-download its logs on every notification.
                 }
-                (Err(message), _, _, _, _)
-                | (_, Err(message), _, _, _)
-                | (_, _, Err(message), _, _)
-                | (_, _, _, Err(message), _)
-                | (_, _, _, _, Err(message)) => self.fail(message.to_string()),
+                (Err(message), _, _, _)
+                | (_, Err(message), _, _)
+                | (_, _, Err(message), _)
+                | (_, _, _, Err(message)) => self.fail(message.to_string()),
             }
             self.store.requests().finish_refresh();
         });

@@ -3,13 +3,15 @@ use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind, 
 use crate::http::error::CanonicalApiError;
 use axum::{
     extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{
     CatalogScanStatus, DatasetList, DatasetVersion, PlateDetail, PlateListEntry,
 };
+use sha2::{Digest, Sha256};
 
 pub(crate) fn catalog_command_error_to_api(error: CatalogCommandError) -> CanonicalApiError {
     let status = match error.kind() {
@@ -27,8 +29,107 @@ pub(crate) fn catalog_publisher(state: CatalogRouteState) -> CatalogPublisher {
 
 pub(crate) async fn list_datasets(
     State(state): State<CatalogQueryRouteState>,
+    request_headers: HeaderMap,
+) -> Result<Response, CanonicalApiError> {
+    let list = state.dataset_list()?;
+    // Hash the exact representation, including volatile scan status. A revision-only validator
+    // could otherwise return 304 while byte-visible progress fields changed.
+    let body = serde_json::to_vec(&list).map_err(|error| {
+        CanonicalApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("encode catalog response: {error}"),
+        )
+    })?;
+    let etag = catalog_etag(&body);
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).map_err(|error| {
+            CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("catalog validator is invalid: {error}"),
+            )
+        })?,
+    );
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let matches = request_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| etag_matches(value, &etag));
+    if matches {
+        Ok((StatusCode::NOT_MODIFIED, response_headers).into_response())
+    } else {
+        response_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        Ok((response_headers, body).into_response())
+    }
+}
+
+fn catalog_etag(body: &[u8]) -> String {
+    // Compression negotiates identity/gzip/zstd representations from the same semantic catalog.
+    // A weak validator deliberately spans those content codings without claiming byte identity.
+    format!("W/\"rozt-catalog-{:x}\"", Sha256::digest(body))
+}
+
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header == "*" || header.split(',').any(|candidate| candidate.trim() == etag)
+}
+
+/// Resolve the one catalog identity needed by a direct dataset URL without transferring the
+/// complete browser catalog. The full catalog remains lazy until the user opens the dataset page.
+pub(crate) async fn resolve_dataset_catalog(
+    State(state): State<CatalogQueryRouteState>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
-    state.dataset_list().map(Json).map_err(Into::into)
+    let mut list = state.dataset_list()?;
+    let route_id = dataset
+        .split_once("::")
+        .map_or(dataset.as_str(), |(_, id)| id);
+    let record_id = list
+        .records
+        .iter()
+        .find(|record| {
+            record.id.as_str() == route_id
+                || record.legacy_names.iter().any(|name| name == &dataset)
+        })
+        .map(|record| record.id.clone())
+        .or_else(|| {
+            list.entries
+                .iter()
+                .find(|entry| entry.name == dataset)
+                .map(|entry| entry.dataset_id.clone())
+        })
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "dataset not found".into()))?;
+    let source_id = list
+        .records
+        .iter()
+        .find(|record| record.id == record_id)
+        .map(|record| record.source_id.clone())
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "dataset not found".into()))?;
+    list.records.retain(|record| record.id == record_id);
+    list.entries.retain(|entry| entry.dataset_id == record_id);
+    list.sources.retain(|source| source.id == source_id);
+    list.metadata_keys.clear();
+    list.plates.clear();
+    list.partial = true;
+    Ok(Json(list))
+}
+
+#[cfg(test)]
+mod bandwidth_tests {
+    use super::{catalog_etag, etag_matches};
+
+    #[test]
+    fn catalog_revision_is_a_strong_revalidation_identity() {
+        let etag = catalog_etag(br#"{"catalogRevision":41}"#);
+        assert!(etag.starts_with("W/\"rozt-catalog-"));
+        assert!(etag_matches(&format!("\"older\", {etag}"), &etag));
+        assert!(etag_matches("*", &etag));
+        assert!(etag_matches(&etag, &etag));
+        assert_ne!(etag, catalog_etag(br#"{"catalogRevision":42}"#));
+    }
 }
 
 pub(crate) async fn refresh_collection_metadata(
