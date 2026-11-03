@@ -10,7 +10,7 @@ use crate::app::services::http_client::{delete_route, post_route};
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::job_store::JobStore;
 use crate::app::services::plate_store::PlateDomainStore;
-use crate::dataset_workspace::{DatasetAuthority, DatasetCommand};
+use crate::dataset_workspace::{CatalogAuthorityReconciliation, DatasetAuthority, DatasetCommand};
 use crate::lifecycle::ResourcePhase;
 use crate::navigation::VoxelFocus;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
@@ -649,13 +649,17 @@ impl Session {
                     .record(&key)
                     .map(|record| DatasetAuthority::from_record(origin.clone(), record))
             });
-            if let Some(authority) = replacement
-                .as_ref()
-                .filter(|authority| owner.id.authority == **authority)
-            {
-                let recovered = self.resources.recover_exact_authority(authority);
-                active_recovered |= recovered && active_catalog_key.as_ref() == Some(&key);
-                continue;
+            if let Some(candidate) = replacement.as_ref() {
+                if owner.id.authority.reconcile_catalog_candidate(candidate)
+                    == CatalogAuthorityReconciliation::RetainCurrent
+                {
+                    // Recover the authority owned by the tab, not the possibly provisional
+                    // catalogue candidate. Exact descriptor proof is monotonic within one
+                    // immutable publication.
+                    let recovered = self.resources.recover_exact_authority(&owner.id.authority);
+                    active_recovered |= recovered && active_catalog_key.as_ref() == Some(&key);
+                    continue;
+                }
             }
             if active_catalog_key.as_ref() == Some(&key) && replacement.is_some() {
                 // The active transition below tears down transport and performs a complete
@@ -711,10 +715,11 @@ impl Session {
             let current_owner = self.resources.catalog_tab(&origin, &active_key);
             if let Some(authority) = replacement.as_ref().and_then(|record| {
                 let authority = DatasetAuthority::from_record(origin.clone(), record);
-                let unchanged = current_owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.id.authority == authority);
-                (!unchanged).then_some(authority)
+                let retain_current = current_owner.as_ref().is_some_and(|owner| {
+                    owner.id.authority.reconcile_catalog_candidate(&authority)
+                        == CatalogAuthorityReconciliation::RetainCurrent
+                });
+                (!retain_current).then_some(authority)
             }) {
                 if self.activate_dataset_authority(authority) {
                     active_replaced = true;

@@ -24,7 +24,53 @@ pub struct DatasetAuthority {
     pub source_revision: String,
 }
 
+/// Monotonic result of reconciling an existing workspace owner with a catalogue candidate.
+///
+/// The catalogue is allowed to publish a provisional empty-fingerprint revision while metadata
+/// hashing catches up. That weaker candidate cannot revoke an exact authority already proved by a
+/// descriptor for the same immutable publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CatalogAuthorityReconciliation {
+    RetainCurrent,
+    ReplaceWithCandidate,
+}
+
 impl DatasetAuthority {
+    fn provisional_source_revision(&self) -> String {
+        format!("dataset-v{};", self.publication.get())
+    }
+
+    fn is_provisional(&self) -> bool {
+        self.source_revision == self.provisional_source_revision()
+    }
+
+    fn same_publication_identity(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            && self.source_id == other.source_id
+            && self.dataset_id == other.dataset_id
+            && self.publication == other.publication
+    }
+
+    /// Decide whether a later catalogue record may replace this workspace authority.
+    ///
+    /// Equality retains the owner. An exact authority also dominates a provisional record for the
+    /// same origin/source/dataset/publication. Every other difference is meaningful: in particular,
+    /// a new publication or a different exact revision replaces the current owner.
+    pub(crate) fn reconcile_catalog_candidate(
+        &self,
+        candidate: &Self,
+    ) -> CatalogAuthorityReconciliation {
+        if self == candidate
+            || (self.same_publication_identity(candidate)
+                && !self.is_provisional()
+                && candidate.is_provisional())
+        {
+            CatalogAuthorityReconciliation::RetainCurrent
+        } else {
+            CatalogAuthorityReconciliation::ReplaceWithCandidate
+        }
+    }
+
     /// Construct the one browser authority represented by a catalogue record.
     pub fn from_record(origin: String, record: &newvolim_protocol::DatasetRecord) -> Self {
         Self {
@@ -69,8 +115,8 @@ impl DatasetAuthority {
         &self,
         descriptor: &newvolim_protocol::DatasetImageDescriptor,
     ) -> Option<Self> {
-        let provisional = format!("dataset-v{};", self.publication.get());
-        if self.source_revision != provisional
+        let provisional = self.provisional_source_revision();
+        if !self.is_provisional()
             || self.dataset_id.as_str() != descriptor.dataset_id
             || self.source_id != descriptor.source_id
             || self.publication != descriptor.publication
@@ -388,5 +434,52 @@ mod tests {
         assert!(non_provisional
             .exact_authority_from_descriptor(&descriptor)
             .is_none());
+    }
+
+    #[test]
+    fn exact_workspace_owner_dominates_a_later_provisional_catalog_record() {
+        let exact = DatasetAuthority {
+            origin: "http://server-a".into(),
+            source_id: "source-a".into(),
+            dataset_id: CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+            publication: publication(7),
+            source_revision: "dataset-v7;sha256:exact".into(),
+        };
+        let provisional = DatasetAuthority {
+            source_revision: "dataset-v7;".into(),
+            ..exact.clone()
+        };
+
+        assert_eq!(
+            exact.reconcile_catalog_candidate(&provisional),
+            CatalogAuthorityReconciliation::RetainCurrent,
+            "a later provisional catalog list must not downgrade an exact active owner"
+        );
+        assert_eq!(
+            provisional.reconcile_catalog_candidate(&exact),
+            CatalogAuthorityReconciliation::ReplaceWithCandidate,
+            "an exact catalog record upgrades a provisional owner"
+        );
+
+        let different_exact = DatasetAuthority {
+            source_revision: "dataset-v7;sha256:replacement".into(),
+            ..exact.clone()
+        };
+        assert_eq!(
+            exact.reconcile_catalog_candidate(&different_exact),
+            CatalogAuthorityReconciliation::ReplaceWithCandidate,
+            "a conflicting exact revision is not hidden by monotonic provisional handling"
+        );
+
+        let new_publication = DatasetAuthority {
+            publication: publication(8),
+            source_revision: "dataset-v8;".into(),
+            ..exact
+        };
+        assert_eq!(
+            provisional.reconcile_catalog_candidate(&new_publication),
+            CatalogAuthorityReconciliation::ReplaceWithCandidate,
+            "a new publication always replaces the old owner"
+        );
     }
 }
