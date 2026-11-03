@@ -87,4 +87,9 @@ Measured against the release server before this work:
   admission accounting, and server-side refinement without redundant checkpoint transmission.
 - The release Wasm target and release server build pass. The frame-socket benchmark/parser suite
   passes all 12 protocol-v5 tests.
+- The deployed Nedal PCA query transfers 486,688 bytes as `RZEC` instead of 1,835,554 bytes as
+  row JSON (73.5% fewer bytes). A live Palace/Vulkan camera burst coalesces three requests into
+  two monotonic preview frames, and a following final request is delivered losslessly.
+- A real cache-cold Chromium run recovers from an injected first-request HTTP 503 with exactly one
+  retry; no duplicate source-plan fan-out is observed.
 

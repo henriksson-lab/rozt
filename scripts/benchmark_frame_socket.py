@@ -379,7 +379,7 @@ def receive_reply(stream: socket.socket) -> tuple[dict[str, object], bytes | Non
 
 
 def rozt_message(kind: int, flags: int, header: bytes, payload: bytes = b"") -> bytes:
-    return b"ROZT" + struct.pack("<HBBII", 4, kind, flags, len(header), len(payload)) + header + payload
+    return b"ROZT" + struct.pack("<HBBII", 5, kind, flags, len(header), len(payload)) + header + payload
 
 
 def msgpack_string(value: str) -> bytes:
