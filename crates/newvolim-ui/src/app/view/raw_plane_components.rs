@@ -28,8 +28,33 @@ extern "C" {
         height: u32,
         tiles: js_sys::Array,
     ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_namespace = ["window", "newvolimPlaneWebGl"], js_name = camera, catch)]
+    fn plane_webgl_camera(
+        canvas: &web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+        origin_x: f32,
+        origin_y: f32,
+        u_x: f32,
+        u_y: f32,
+        v_x: f32,
+        v_y: f32,
+    ) -> Result<bool, JsValue>;
     #[wasm_bindgen(js_namespace = ["window", "newvolimPlaneWebGl"], js_name = hasTexture)]
     fn plane_webgl_has_texture(canvas: &web_sys::HtmlCanvasElement, key: &str) -> bool;
+    #[wasm_bindgen(js_namespace = ["window", "newvolimPlaneWebGl"], js_name = snapshot)]
+    fn plane_webgl_snapshot(reset: bool) -> JsValue;
+}
+
+pub(super) fn renderer_diagnostics_json() -> Result<String, String> {
+    js_sys::JSON::stringify(&plane_webgl_snapshot(false))
+        .map_err(|error| {
+            error
+                .as_string()
+                .unwrap_or_else(|| "renderer diagnostics could not be serialized".to_owned())
+        })?
+        .as_string()
+        .ok_or_else(|| "renderer diagnostics did not serialize as text".to_owned())
 }
 
 #[derive(Clone)]
@@ -180,6 +205,22 @@ pub(super) fn texture_resident(canvas: &web_sys::HtmlCanvasElement, key: &str) -
     plane_webgl_has_texture(canvas, key)
 }
 
+pub(super) fn present_raw_plane_camera(
+    canvas: &web_sys::HtmlCanvasElement,
+    width: u32,
+    height: u32,
+    frame: [f32; 6],
+) -> Result<bool, String> {
+    plane_webgl_camera(
+        canvas, width, height, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+    )
+    .map_err(|error| {
+        error
+            .as_string()
+            .unwrap_or_else(|| format!("WebGL plane camera update failed: {error:?}"))
+    })
+}
+
 pub(super) fn present_raw_plane_tiles(
     canvas: &web_sys::HtmlCanvasElement,
     width: u32,
@@ -243,6 +284,19 @@ pub(super) fn present_raw_plane_tiles(
             .zip(tile.screen_frame)
         {
             set(name, &JsValue::from_f64(f64::from(value)));
+        }
+        for (name, value) in [
+            "worldOriginX",
+            "worldOriginY",
+            "worldUX",
+            "worldUY",
+            "worldVX",
+            "worldVY",
+        ]
+        .into_iter()
+        .zip(tile.world_frame)
+        {
+            set(name, &JsValue::from_f64(value));
         }
         set("black", &JsValue::from_f64(f64::from(tile.window[0])));
         set("white", &JsValue::from_f64(f64::from(tile.window[1])));

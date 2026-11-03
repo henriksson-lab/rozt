@@ -63,6 +63,7 @@ pub mod ownership;
 pub mod plane_loading;
 pub mod plane_mapping;
 pub mod plate_domain;
+pub mod plane_renderer_model;
 mod proofread_failure;
 pub mod property_ui;
 pub mod request_store;

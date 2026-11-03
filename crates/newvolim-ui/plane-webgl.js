@@ -2,6 +2,24 @@
   "use strict";
 
   const states = new WeakMap();
+  const telemetry = {
+    contextsCreated: 0,
+    contextsLost: 0,
+    draws: 0,
+    tilesSubmitted: 0,
+    textureHits: 0,
+    textureMisses: 0,
+    textureUploads: 0,
+    uploadBytes: 0,
+    evictions: 0,
+    resizes: 0,
+    hasTextureQueries: 0,
+    sceneInstalls: 0,
+    cameraUpdates: 0,
+    contexts: [],
+    frames: [],
+  };
+  const MAX_TELEMETRY_FRAMES = 240;
   // One context exists per visible pane. Plane-fragment transport keeps the working set small;
   // bounding each history prevents a 2x2 layout from reserving nearly a GiB of GPU memory.
   const MAX_TEXTURE_BYTES = 128 * 1024 * 1024;
@@ -29,6 +47,15 @@
       premultipliedAlpha: true,
     });
     if (!gl) throw new Error("ROZT requires WebGL2 for 2D image panes");
+    telemetry.contextsCreated++;
+    const debugRenderer = gl.getExtension("WEBGL_debug_renderer_info");
+    telemetry.contexts.push({
+      vendor: String(gl.getParameter(gl.VENDOR) || ""),
+      renderer: String(gl.getParameter(gl.RENDERER) || ""),
+      unmaskedVendor: debugRenderer ? String(gl.getParameter(debugRenderer.UNMASKED_VENDOR_WEBGL) || "") : null,
+      unmaskedRenderer: debugRenderer ? String(gl.getParameter(debugRenderer.UNMASKED_RENDERER_WEBGL) || "") : null,
+    });
+    if (telemetry.contexts.length > 16) telemetry.contexts.shift();
     const vertexSource = `#version 300 es
       precision highp float;
       uniform vec2 screenOrigin;
@@ -142,10 +169,14 @@
       textures: new Map(),
       textureBytes: 0,
       clock: 0,
+      lastDrawAt: null,
+      scene: [],
+      camera: null,
     };
     states.set(canvas, state);
     canvas.addEventListener("webglcontextlost", event => {
       event.preventDefault();
+      telemetry.contextsLost++;
       states.delete(canvas);
     }, { once: true });
     return state;
@@ -155,9 +186,11 @@
     const gl = state.gl;
     let cached = state.textures.get(tile.key);
     if (cached) {
+      telemetry.textureHits++;
       cached.used = ++state.clock;
       return cached.texture;
     }
+    telemetry.textureMisses++;
     // A camera-only redraw may reference the last complete level while the preferred level is
     // loading. Those textures are already resident; after context loss there is no CPU upload in
     // this lightweight redraw, so skip them until the normal data-bearing draw restores them.
@@ -182,7 +215,12 @@
     }
     const bytesPerPixel = tile.kind === "label" ? 16 : tile.kind === "intensity-u8" ? 1 : tile.kind === "intensity-u16" ? 2 : 4;
     const bytes = tile.width * tile.height * bytesPerPixel;
+    telemetry.textureUploads++;
+    telemetry.uploadBytes += bytes;
     cached = { texture, bytes, used: ++state.clock };
+    // The GPU texture and Rust decoded cache own the durable copies. Retaining the temporary
+    // JavaScript typed-array view in the scene would keep a third copy alive.
+    delete tile.data;
     state.textures.set(tile.key, cached);
     state.textureBytes += bytes;
     while (state.textureBytes > MAX_TEXTURE_BYTES && state.textures.size > 1) {
@@ -199,15 +237,20 @@
       gl.deleteTexture(oldest.texture);
       state.textureBytes -= oldest.bytes;
       state.textures.delete(oldestKey);
+      telemetry.evictions++;
     }
     return texture;
   }
 
-  function draw(canvas, width, height, tiles) {
-    const state = states.get(canvas) || createState(canvas);
+  function renderScene(canvas, width, height, state) {
+    const startedAt = performance.now();
     const gl = state.gl;
-    if (canvas.width !== width) canvas.width = width;
-    if (canvas.height !== height) canvas.height = height;
+    const tiles = state.scene;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      telemetry.resizes++;
+    }
     gl.viewport(0, 0, width, height);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -223,9 +266,22 @@
       const texture = textureFor(state, tile);
       if (!texture) continue;
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.uniform2f(program.screenOrigin, tile.originX, tile.originY);
-      gl.uniform2f(program.screenU, tile.uX, tile.uY);
-      gl.uniform2f(program.screenV, tile.vX, tile.vY);
+      if (state.camera) {
+        const c = state.camera;
+        gl.uniform2f(program.screenOrigin,
+          c[0] + c[2] * tile.worldOriginX + c[4] * tile.worldOriginY,
+          c[1] + c[3] * tile.worldOriginX + c[5] * tile.worldOriginY);
+        gl.uniform2f(program.screenU,
+          c[2] * tile.worldUX + c[4] * tile.worldUY,
+          c[3] * tile.worldUX + c[5] * tile.worldUY);
+        gl.uniform2f(program.screenV,
+          c[2] * tile.worldVX + c[4] * tile.worldVY,
+          c[3] * tile.worldVX + c[5] * tile.worldVY);
+      } else {
+        gl.uniform2f(program.screenOrigin, tile.originX, tile.originY);
+        gl.uniform2f(program.screenU, tile.uX, tile.uY);
+        gl.uniform2f(program.screenV, tile.vX, tile.vY);
+      }
       gl.uniform4f(program.uvRect, ...(tile.uvRect || [0, 0, 1, 1]));
       gl.uniform1f(program.opacity, tile.opacity);
       if (tile.kind === "label") {
@@ -237,13 +293,63 @@
       }
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
+    const finishedAt = performance.now();
+    telemetry.draws++;
+    telemetry.tilesSubmitted += tiles.length;
+    telemetry.frames.push({
+      atMs: finishedAt,
+      gapMs: state.lastDrawAt === null ? null : finishedAt - state.lastDrawAt,
+      submitCpuMs: finishedAt - startedAt,
+      width,
+      height,
+      tiles: tiles.length,
+      textures: state.textures.size,
+      textureBytes: state.textureBytes,
+    });
+    state.lastDrawAt = finishedAt;
+    if (telemetry.frames.length > MAX_TELEMETRY_FRAMES) telemetry.frames.shift();
     return { textureBytes: state.textureBytes, textures: state.textures.size };
   }
 
+  function draw(canvas, width, height, tiles) {
+    const state = states.get(canvas) || createState(canvas);
+    state.scene = tiles;
+    state.camera = null;
+    telemetry.sceneInstalls++;
+    return renderScene(canvas, width, height, state);
+  }
+
+  function camera(canvas, width, height, originX, originY, uX, uY, vX, vY) {
+    const state = states.get(canvas);
+    if (!state || state.scene.length === 0) return false;
+    telemetry.cameraUpdates++;
+    state.camera = [originX, originY, uX, uY, vX, vY];
+    // Reactive camera reconciliation already runs in the display turn. Scheduling another RAF
+    // here adds a frame and can halve cadence; the typed coordinator will eventually own command
+    // coalescing upstream, before this presentation boundary.
+    renderScene(canvas, width, height, state);
+    return true;
+  }
+
   function hasTexture(canvas, key) {
+    telemetry.hasTextureQueries++;
     const state = states.get(canvas);
     return !!state && state.textures.has(key);
   }
 
-  window.newvolimPlaneWebGl = { draw, hasTexture };
+  function snapshot(reset) {
+    const result = {
+      ...telemetry,
+      frames: telemetry.frames.map(frame => ({ ...frame })),
+    };
+    if (reset) {
+      for (const key of ["draws", "tilesSubmitted", "textureHits", "textureMisses", "textureUploads", "uploadBytes", "evictions", "resizes", "hasTextureQueries", "sceneInstalls", "cameraUpdates"]) {
+        telemetry[key] = 0;
+      }
+      telemetry.frames.length = 0;
+    }
+    return result;
+  }
+
+  window.newvolimPlaneWebGl = { draw, camera, hasTexture, snapshot };
 })();

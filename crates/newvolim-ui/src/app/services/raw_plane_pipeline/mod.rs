@@ -224,6 +224,26 @@ pub(in crate::app) fn reproject_raw_plane_tiles(
     }
 }
 
+/// Affine mapping from reference-plane voxel coordinates to backing-buffer pixels. Retained GPU
+/// scenes keep immutable world-space tile frames; warm camera motion sends only this transform.
+pub(in crate::app) fn raw_plane_camera_frame(
+    state: &RawPlaneState,
+    plane: Plane,
+    cut: u32,
+    pane_size: [u32; 2],
+) -> Option<[f32; 6]> {
+    PlaneViewport::new(
+        plane,
+        cut,
+        pane_size.map(f64::from),
+        state.shape_xyz,
+        state.spacing_xyz,
+        state.focus,
+        state.zoom,
+    )
+    .map(|viewport| viewport.project_frame([0.0, 0.0, 1.0, 0.0, 0.0, 1.0]))
+}
+
 pub(in crate::app) async fn build_raw_plane_tiles(
     state: RawPlaneState,
     plane: Plane,

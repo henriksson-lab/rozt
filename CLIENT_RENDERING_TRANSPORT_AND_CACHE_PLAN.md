@@ -1,5 +1,10 @@
 # Client rendering, transport, and cache overhaul
 
+> Corrective follow-up: `RETAINED_2D_RENDERER_REDESIGN.md` audits the current WebGL2
+> implementation and defines the retained-scene, upload-budget, shared-context, and optional typed
+> worker migration. Its findings supersede this document's claim that GPU resource sharing and the
+> zero-work warm-camera path are already complete.
+
 ## Implementation status (2026-10-25)
 
 Implemented and deployed. Interactive XY/XZ/YZ and analysis-image panes now use the shared

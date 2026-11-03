@@ -10,6 +10,9 @@ use crate::app::features::measurements::gating_view::axis_slider;
 use crate::app::features::measurements::object_ui_state::object_supports_cut;
 use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
 use crate::app::services::annotation_store::AnnotationCommand;
+use crate::app::services::browser_clipboard::{
+    write_browser_clipboard, write_legacy_browser_clipboard,
+};
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::segmentation_store::SamAreaContextMenu;
 use crate::app::view::input_policy::implicitly_inspects_lineage;
@@ -22,7 +25,9 @@ use crate::app::view::raw_plane_annotations::{
     annotation_z_fade, closest_annotation_edge, is_rectangle_annotation, move_annotation_drag,
     selected_handle,
 };
-use crate::app::view::raw_plane_components::{AnnotationDrag, AnnotationHandle};
+use crate::app::view::raw_plane_components::{
+    renderer_diagnostics_json, AnnotationDrag, AnnotationHandle,
+};
 use crate::app::view::slice_pane::{
     wheel_zoom, SlicePaneCapabilities, SlicePaneChrome, SlicePaneImageSource, SlicePaneSurface,
 };
@@ -1746,6 +1751,23 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         </button>
                         <button type="button" on:click=move |_| session.paste_view_position(Some(plane))>
                             "Paste position"
+                        </button>
+                        <button type="button" on:click=move |_| {
+                            spawn_local(async move {
+                                let result = match renderer_diagnostics_json() {
+                                    Ok(text) => match write_browser_clipboard(&text).await {
+                                        Ok(()) => Ok(()),
+                                        Err(_) => write_legacy_browser_clipboard(&text),
+                                    },
+                                    Err(message) => Err(message),
+                                };
+                                match result {
+                                    Ok(()) => session.set_ui_status("Renderer diagnostics copied"),
+                                    Err(message) => session.fail(format!("Could not copy renderer diagnostics: {message}")),
+                                }
+                            });
+                        }>
+                            "Copy renderer diagnostics"
                         </button>
                     </div>
                 </div>

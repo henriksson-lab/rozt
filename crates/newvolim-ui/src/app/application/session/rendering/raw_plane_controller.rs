@@ -4,8 +4,8 @@
 use crate::app::services::http_client::retire_source_stream;
 use crate::app::services::raw_plane_pipeline::{
     build_raw_plane_tiles, progressive_raw_plane_tiles, raw_plane_display_key,
-    reproject_raw_plane_tiles, PlaneDisplayKey, RawPlaneState, RawPlaneTile, RawTextureKey,
-    RawTextureValues,
+    raw_plane_camera_frame, reproject_raw_plane_tiles, PlaneDisplayKey, RawPlaneState, RawPlaneTile,
+    RawTextureKey, RawTextureValues,
 };
 use crate::app::services::render_store::PaneRenderSession;
 use crate::dataset_workspace::DatasetTabId;
@@ -105,16 +105,19 @@ impl RawPlaneLoadStatus {
 #[derive(Clone)]
 pub(in crate::app) struct RawPlanePresentationPort {
     present: Rc<dyn Fn(u32, u32, &[RawPlaneTile], bool) -> Result<(), String>>,
+    camera: Rc<dyn Fn(u32, u32, [f32; 6]) -> Result<bool, String>>,
     texture_resident: Rc<dyn Fn(&str) -> bool>,
 }
 
 impl RawPlanePresentationPort {
     pub(in crate::app) fn new(
         present: impl Fn(u32, u32, &[RawPlaneTile], bool) -> Result<(), String> + 'static,
+        camera: impl Fn(u32, u32, [f32; 6]) -> Result<bool, String> + 'static,
         texture_resident: impl Fn(&str) -> bool + 'static,
     ) -> Self {
         Self {
             present: Rc::new(present),
+            camera: Rc::new(camera),
             texture_resident: Rc::new(texture_resident),
         }
     }
@@ -131,6 +134,10 @@ impl RawPlanePresentationPort {
 
     fn texture_resident(&self, key: &str) -> bool {
         (self.texture_resident)(key)
+    }
+
+    fn camera(&self, width: u32, height: u32, frame: [f32; 6]) -> Result<bool, String> {
+        (self.camera)(width, height, frame)
     }
 }
 
@@ -241,6 +248,8 @@ impl RawPlaneController {
             .clone()
             .filter(|presented| identity.accepts_visual_fallback(&presented.identity))
         {
+            let retained_camera = identity.same_cut(&fallback.identity)
+                && identity.display_key == fallback.identity.display_key;
             fallback
                 .tiles
                 .retain(|tile| matches!(tile.values, RawTextureValues::Source(_)));
@@ -255,9 +264,28 @@ impl RawPlaneController {
             if identity.same_cut(&fallback.identity) {
                 reproject_raw_plane_tiles(&state, plane, cut, pane_size, &mut fallback.tiles);
             }
-            if let Err(message) =
+            let presented = if retained_camera {
+                raw_plane_camera_frame(&state, plane, cut, pane_size)
+                    .ok_or_else(|| "invalid retained plane camera".to_owned())
+                    .and_then(|frame| presentation.camera(pane_size[0], pane_size[1], frame))
+                    .and_then(|retained| {
+                        if retained {
+                            Ok(())
+                        } else {
+                            // Context restoration has no retained scene yet; rebuild it from the
+                            // authoritative decoded CPU values instead of exposing a blank pane.
+                            presentation.present(
+                                pane_size[0],
+                                pane_size[1],
+                                &fallback.tiles,
+                                true,
+                            )
+                        }
+                    })
+            } else {
                 presentation.present(pane_size[0], pane_size[1], &fallback.tiles, false)
-            {
+            };
+            if let Err(message) = presented {
                 self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
                 return;
             }
