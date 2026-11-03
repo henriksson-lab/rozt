@@ -22,6 +22,7 @@ pub const GUEST_USERNAME: &str = "guest";
 pub struct AuthStore {
     accounts: AccountStore,
     authentication: AuthenticationService,
+    login_work: LoginWorkLimiter,
     view_sessions: ViewSessionStore,
     audit_events: AuditEventStore,
     job_clears: JobClearStore,
@@ -48,6 +49,34 @@ pub struct AuthenticationService {
     session_lifetime_ms: u64,
     view_sessions: ViewSessionStore,
     login_attempts: Arc<Mutex<BoundedRateRegistry>>,
+}
+
+/// Explicit per-server authority for admitting expensive password verification work.
+///
+/// This is deliberately separate from the authentication database and rate registry: callers may
+/// construct independent server states with independent capacities, and route handlers cannot fall
+/// back to process-global admission state.
+#[derive(Clone)]
+pub(crate) struct LoginWorkLimiter {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl LoginWorkLimiter {
+    pub(crate) fn new(capacity: usize) -> Result<Self, String> {
+        if capacity == 0 {
+            return Err("login worker capacity must be nonzero".into());
+        }
+        Ok(Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
+        })
+    }
+
+    pub(crate) fn try_acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "login worker queue is full".to_owned())
+    }
 }
 
 /// In-memory browser view-scope registry used by render request isolation.
@@ -289,12 +318,16 @@ impl AuthDatabase {
 
 impl AuthStore {
     const MAX_RATE_KEYS: usize = 16_384;
+    const DEFAULT_LOGIN_WORKER_CAPACITY: usize = 4;
 
     pub fn accounts(&self) -> AccountStore {
         self.accounts.clone()
     }
     pub fn authentication(&self) -> AuthenticationService {
         self.authentication.clone()
+    }
+    pub(crate) fn login_work_limiter(&self) -> LoginWorkLimiter {
+        self.login_work.clone()
     }
     pub fn view_sessions(&self) -> ViewSessionStore {
         self.view_sessions.clone()
@@ -311,6 +344,22 @@ impl AuthStore {
         required: bool,
         secure_cookie: bool,
         session_lifetime_hours: u64,
+    ) -> Result<Self, String> {
+        Self::open_with_login_worker_capacity(
+            path,
+            required,
+            secure_cookie,
+            session_lifetime_hours,
+            Self::DEFAULT_LOGIN_WORKER_CAPACITY,
+        )
+    }
+
+    pub(crate) fn open_with_login_worker_capacity(
+        path: &Path,
+        required: bool,
+        secure_cookie: bool,
+        session_lifetime_hours: u64,
+        login_worker_capacity: usize,
     ) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -378,9 +427,11 @@ impl AuthStore {
             view_sessions: view_sessions.clone(),
             login_attempts: Arc::new(Mutex::new(BoundedRateRegistry::new(Self::MAX_RATE_KEYS))),
         };
+        let login_work = LoginWorkLimiter::new(login_worker_capacity)?;
         let store = Self {
             accounts,
             authentication,
+            login_work,
             view_sessions,
             audit_events,
             job_clears: JobClearStore(database),
@@ -1221,6 +1272,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = AuthStore::open(&root.path().join("auth.sqlite3"), required, false, 1).unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn login_work_limiters_are_configured_and_independent() {
+        assert!(LoginWorkLimiter::new(0).is_err());
+        let first = LoginWorkLimiter::new(1).unwrap();
+        let first_clone = first.clone();
+        let second = LoginWorkLimiter::new(1).unwrap();
+
+        let held = first.try_acquire().unwrap();
+        assert!(first_clone.try_acquire().is_err());
+        let independent = second.try_acquire().unwrap();
+        drop((held, independent));
+        assert!(first_clone.try_acquire().is_ok());
     }
 
     #[test]

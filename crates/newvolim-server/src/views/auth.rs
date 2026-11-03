@@ -225,18 +225,10 @@ pub(crate) async fn auth_login(
     let admission = auth
         .admit_login(&peer.ip().to_string(), &request.username)
         .map_err(|message| CanonicalApiError::new(StatusCode::TOO_MANY_REQUESTS, message))?;
-    static LOGIN_WORKERS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    let permit = LOGIN_WORKERS
-        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
-            CanonicalApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "login worker queue is full".to_owned(),
-            )
-        })?;
+    let permit = state
+        .login_work
+        .try_acquire()
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     let password = request.password;
     let issued = tokio::task::spawn_blocking(move || {
         let _permit = permit;

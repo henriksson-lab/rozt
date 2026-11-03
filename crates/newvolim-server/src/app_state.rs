@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::owner::AnnotationStore,
-    auth_store::{AuditEventStore, AuthStore, AuthenticationService},
+    auth_store::{AuditEventStore, AuthStore, AuthenticationService, LoginWorkLimiter},
     catalog::{
         application::CatalogPublisher,
         config::RegistryConfig,
@@ -174,12 +174,14 @@ impl CatalogRouteState {
 #[derive(Clone)]
 pub(super) struct AuthRouteState {
     pub(super) authentication: AuthenticationService,
+    pub(super) login_work: LoginWorkLimiter,
 }
 
 impl axum::extract::FromRef<AppState> for AuthRouteState {
     fn from_ref(state: &AppState) -> Self {
         Self {
             authentication: state.auth.authentication(),
+            login_work: state.auth.login_work_limiter(),
         }
     }
 }

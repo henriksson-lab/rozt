@@ -297,11 +297,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.allow_root.is_empty() {
         return Err("at least one --allow-root is required when serving ROZT".into());
     }
-    let auth = AuthStore::open(
+    let auth = AuthStore::open_with_login_worker_capacity(
         &auth_db,
         args.auth == AuthMode::Required,
         args.secure_cookie,
         args.session_lifetime_hours,
+        args.login_worker_capacity,
     )?;
     if auth.authentication().required() && auth.accounts().enabled_user_count()? == 0 {
         eprintln!(

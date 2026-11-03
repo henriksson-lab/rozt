@@ -47,8 +47,11 @@ impl Default for TransportRetryState {
     fn default() -> Self {
         Self {
             attempts: 0,
-            maximum_attempts: 3,
-            base_delay_ms: 25,
+            // Browser connection-pool recovery and brief server overload can outlive the old
+            // sub-200 ms budget. Five retries retain a hard bound while spanning a useful
+            // approximately three-second transient-failure window.
+            maximum_attempts: 5,
+            base_delay_ms: 100,
             jitter_seed: 0,
         }
     }
@@ -129,11 +132,16 @@ mod tests {
         let first = retry.retry_delay(FetchFailureKind::Retryable).unwrap();
         let second = retry.retry_delay(FetchFailureKind::Retryable).unwrap();
         let third = retry.retry_delay(FetchFailureKind::Retryable).unwrap();
-        assert!((25..=37).contains(&first));
-        assert!((50..=62).contains(&second));
-        assert!((100..=112).contains(&third));
+        let fourth = retry.retry_delay(FetchFailureKind::Retryable).unwrap();
+        let fifth = retry.retry_delay(FetchFailureKind::Retryable).unwrap();
+        assert!((100..=150).contains(&first));
+        assert!((200..=250).contains(&second));
+        assert!((400..=450).contains(&third));
+        assert!((800..=850).contains(&fourth));
+        assert!((1_600..=1_650).contains(&fifth));
+        assert!((3_100..=3_350).contains(&(first + second + third + fourth + fifth)));
         assert!(retry.retry_delay(FetchFailureKind::Retryable).is_none());
-        assert_eq!(retry.attempts(), 3);
+        assert_eq!(retry.attempts(), 5);
         assert_eq!(
             TransportRetryState::default().retry_delay(FetchFailureKind::Permanent),
             None

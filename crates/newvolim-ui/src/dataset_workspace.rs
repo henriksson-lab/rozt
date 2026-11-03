@@ -56,6 +56,37 @@ impl DatasetAuthority {
             && self.publication == descriptor.publication
             && self.source_revision == descriptor.source_revision
     }
+
+    /// Turn the catalogue's explicitly provisional empty-fingerprint authority into the exact
+    /// immutable authority proved by an image descriptor.
+    ///
+    /// An incremental catalogue scan publishes stable identities and publication versions before
+    /// it finishes hashing metadata. Such a record has exactly `dataset-vN;` as its source
+    /// revision. It is useful for opening the image immediately, but must never key decoded caches.
+    /// Only that one provisional representation may be upgraded. A non-empty but different
+    /// revision remains a publication conflict and must take the ordinary reconciliation path.
+    pub fn exact_authority_from_descriptor(
+        &self,
+        descriptor: &newvolim_protocol::DatasetImageDescriptor,
+    ) -> Option<Self> {
+        let provisional = format!("dataset-v{};", self.publication.get());
+        if self.source_revision != provisional
+            || self.dataset_id.as_str() != descriptor.dataset_id
+            || self.source_id != descriptor.source_id
+            || self.publication != descriptor.publication
+            || descriptor.source_revision == provisional
+            || descriptor.source_revision.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            origin: self.origin.clone(),
+            source_id: self.source_id.clone(),
+            dataset_id: self.dataset_id.clone(),
+            publication: self.publication,
+            source_revision: descriptor.source_revision.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -304,5 +335,58 @@ mod tests {
         let mut wrong_publication = descriptor;
         wrong_publication.publication = publication(8);
         assert!(!authority.matches_descriptor(&wrong_publication));
+    }
+
+    #[test]
+    fn only_matching_empty_fingerprint_authority_upgrades_to_descriptor_revision() {
+        let provisional = DatasetAuthority {
+            origin: "http://server-a".into(),
+            source_id: "source-a".into(),
+            dataset_id: CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+            publication: publication(7),
+            source_revision: "dataset-v7;".into(),
+        };
+        let descriptor = newvolim_protocol::DatasetImageDescriptor {
+            source_id: "source-a".into(),
+            dataset_id: "ds_cells".into(),
+            publication: publication(7),
+            source_revision: "dataset-v7;sha256:exact".into(),
+            voxel_shape_xyz: [1; 3],
+            pyramid_shapes_xyz: vec![[1; 3]],
+            voxel_spacing_xyz: [1.0; 3],
+            spatial_units_xyz: [None, None, None],
+            timepoint_count: 1,
+            layers: Vec::new(),
+        };
+        let exact = provisional
+            .exact_authority_from_descriptor(&descriptor)
+            .expect("the descriptor completes the provisional authority");
+        assert_eq!(exact.origin, provisional.origin);
+        assert_eq!(exact.source_revision, descriptor.source_revision);
+        assert!(exact.matches_descriptor(&descriptor));
+
+        let mut wrong_source = descriptor.clone();
+        wrong_source.source_id = "source-b".into();
+        assert!(provisional
+            .exact_authority_from_descriptor(&wrong_source)
+            .is_none());
+        let mut wrong_id = descriptor.clone();
+        wrong_id.dataset_id = "ds_other".into();
+        assert!(provisional
+            .exact_authority_from_descriptor(&wrong_id)
+            .is_none());
+        let mut wrong_publication = descriptor.clone();
+        wrong_publication.publication = publication(8);
+        assert!(provisional
+            .exact_authority_from_descriptor(&wrong_publication)
+            .is_none());
+
+        let non_provisional = DatasetAuthority {
+            source_revision: "dataset-v7;different-nonempty-revision".into(),
+            ..provisional
+        };
+        assert!(non_provisional
+            .exact_authority_from_descriptor(&descriptor)
+            .is_none());
     }
 }

@@ -41,6 +41,21 @@ impl Session {
                         .authority
                         .matches_descriptor(&descriptor)
                     {
+                        if let Some(exact_authority) = request_identity
+                            .tab_id
+                            .authority
+                            .exact_authority_from_descriptor(&descriptor)
+                        {
+                            // The catalogue publishes an empty-fingerprint authority while its
+                            // background metadata scan continues. Rotate to a fresh exact owner;
+                            // that atomically cancels this provisional request scope. Re-fetch the
+                            // descriptor under the exact authority rather than allowing data from
+                            // this old request to enter exact-authority caches.
+                            if self.activate_dataset_authority(exact_authority) {
+                                self.bootstrap_active_dataset(dataset, false);
+                            }
+                            return;
+                        }
                         self.fail("The dataset publication changed while it was opening; refresh the dataset catalogue");
                         self.rescan_datasets(false);
                         return;

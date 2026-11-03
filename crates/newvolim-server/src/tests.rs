@@ -211,6 +211,23 @@ fn non_job_dataset_paths_receive_only_dataset_coordination_capabilities() {
 }
 
 #[test]
+fn login_work_admission_is_injected_through_auth_route_state() {
+    let state = RustFacts::parse(include_str!("app_state.rs"));
+    assert!(state.struct_contains_type("AuthRouteState", "AuthenticationService"));
+    assert!(state.struct_contains_type("AuthRouteState", "LoginWorkLimiter"));
+
+    let auth_store = RustFacts::parse(include_str!("auth_store.rs"));
+    assert!(auth_store.struct_contains_type("AuthStore", "LoginWorkLimiter"));
+
+    let routes = RustFacts::parse(include_str!("views/auth.rs"));
+    assert!(routes.has_method_call("try_acquire"));
+    assert!(
+        !routes.contains_type("OnceLock"),
+        "authentication routes regained process-global login admission"
+    );
+}
+
+#[test]
 fn catalog_query_and_publication_authorities_are_separate_by_construction() {
     let query = RustFacts::parse(include_str!("catalog/service.rs"));
     assert!(query.has_struct("CatalogQuery"));

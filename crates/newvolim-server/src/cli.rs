@@ -168,6 +168,10 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 24)]
     pub(crate) session_lifetime_hours: u64,
 
+    /// Maximum concurrent password-verification workers for this server instance.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) login_worker_capacity: usize,
+
     /// SAM2.1 Hiera Tiny checkpoint. When omitted, the inspectable development predictor is used.
     #[arg(long, value_name = "FILE")]
     pub(crate) sam_checkpoint: Option<PathBuf>,
