@@ -524,6 +524,17 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(
+    RESOLVE_DATASET_CATALOG,
+    ResolveDatasetCatalog,
+    Get,
+    "/v1/datasets/{dataset}/catalog-record",
+    path_params = DatasetPath,
+    query = NoParameters,
+    body = (),
+    response = DatasetList,
+    access = AccessClass::Read
+);
+declare_route!(
     CATALOG_DIRECTORIES,
     CatalogDirectories,
     Get,
@@ -1133,6 +1144,11 @@ declare_route!(
     response = EmbeddingSample,
     access = AccessClass::Read
 );
+declare_transport_route!(CollectionsQueryEmbeddingColumnar, Post,
+        "/v1/collections/{id}/query/embedding-columnar", path_params = CollectionPath,
+        query = NoParameters, body = CollectionEmbeddingQuery, response = Vec<u8>,
+        access = AccessClass::Read, request_content = WireContentType::Json,
+        response_content = WireContentType::Binary(newvolim_protocol::EMBEDDING_COLUMNAR_CONTENT_TYPE));
 declare_route!(
     COLLECTIONS_QUERY_HISTOGRAM,
     CollectionsQueryHistogram,

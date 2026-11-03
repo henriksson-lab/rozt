@@ -117,8 +117,9 @@ pub mod analysis {
     pub use super::super::endpoints::{
         CollectionEmbeddingPath, CollectionObjectCropQuery, CollectionPath, CollectionsEmbedding,
         CollectionsGet, CollectionsList, CollectionsLookupObjects, CollectionsObjectCrop,
-        CollectionsQueryEmbedding, CollectionsQueryHistogram, CollectionsRefreshMetadata,
-        CollectionsRescan, DatasetsThumbnail, EmbeddingLimitQuery, GetPlate, ListPlates, PlatePath,
+        CollectionsQueryEmbedding, CollectionsQueryEmbeddingColumnar, CollectionsQueryHistogram,
+        CollectionsRefreshMetadata, CollectionsRescan, DatasetsThumbnail, EmbeddingLimitQuery,
+        GetPlate, ListPlates, PlatePath,
     };
 }
 

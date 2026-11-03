@@ -1,7 +1,9 @@
 //! Analysis feature operations.
 use super::AnalysisActions;
 use crate::app::core::route_store::RouteCommand;
-use crate::app::services::http_client::{get_route, post_route};
+use crate::app::services::http_client::{
+    get_route, post_route, post_route_bytes, RouteClientError,
+};
 use crate::lifecycle::RequestToken;
 use crate::request_store::{AnalysisConnectionAuthority, AnalysisQueryKey};
 use crate::workspace_route::{update_workspace_url, WorkspacePage};
@@ -342,14 +344,19 @@ impl AnalysisActions {
                         );
                         let embedding_token = self.begin_analysis_request(embedding_key.clone());
                         let target = crate::transport::core::route_target::<
-                            newvolim_api_contracts::endpoints::CollectionsQueryEmbedding,
+                            newvolim_api_contracts::endpoints::CollectionsQueryEmbeddingColumnar,
                         >(
                             &origin,
                             &newvolim_api_contracts::endpoints::CollectionPath { id: id.clone() },
                             &newvolim_protocol::NoParameters {},
                         );
                         match match target {
-                            Ok(target) => post_route(&target, &request).await,
+                            Ok(target) => {
+                                post_route_bytes(&target, &request).await.and_then(|bytes| {
+                                    newvolim_protocol::decode_embedding_sample_columnar(&bytes)
+                                        .map_err(RouteClientError::Contract)
+                                })
+                            }
                             Err(error) => Err(error.into()),
                         } {
                             Ok(sample) => {
@@ -442,7 +449,7 @@ impl AnalysisActions {
             &request,
         );
         let target = crate::transport::core::route_target::<
-            newvolim_api_contracts::endpoints::CollectionsQueryEmbedding,
+            newvolim_api_contracts::endpoints::CollectionsQueryEmbeddingColumnar,
         >(
             &origin,
             &newvolim_api_contracts::endpoints::CollectionPath {
@@ -456,7 +463,10 @@ impl AnalysisActions {
         );
         spawn_local(async move {
             match match target {
-                Ok(target) => post_route(&target, &request).await,
+                Ok(target) => post_route_bytes(&target, &request).await.and_then(|bytes| {
+                    newvolim_protocol::decode_embedding_sample_columnar(&bytes)
+                        .map_err(RouteClientError::Contract)
+                }),
                 Err(error) => Err(error.into()),
             } {
                 Ok(sample) => {

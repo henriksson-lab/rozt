@@ -84,6 +84,37 @@ pub(crate) async fn query_collection_embedding(
         .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
+pub(crate) async fn query_collection_embedding_columnar(
+    State(state): State<CollectionRouteState>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
+    Json(request): Json<newvolim_protocol::CollectionEmbeddingQuery>,
+) -> Result<BinaryRouteResponse<endpoints::CollectionsQueryEmbeddingColumnar>, CanonicalApiError> {
+    let id = path.id;
+    let catalog = state.collection_catalog()?;
+    let sample =
+        scoped_blocking(move || catalog.embedding(&newvolim_protocol::CollectionId(id), &request))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "collection query task failed".into(),
+                )
+            })?
+            .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
+            .ok_or_else(|| {
+                CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into())
+            })?;
+    let bytes = newvolim_protocol::encode_embedding_sample_columnar(&sample)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    BinaryRouteResponse::<endpoints::CollectionsQueryEmbeddingColumnar>::from_parts(
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(newvolim_protocol::EMBEDDING_COLUMNAR_CONTENT_TYPE),
+        )],
+        bytes,
+    )
+}
+
 pub(crate) async fn query_collection_histogram(
     State(state): State<CollectionRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
