@@ -6,9 +6,9 @@ use crate::lifecycle::{CancellationSource, CancellationToken, RequestToken, Reso
 use crate::resource_cache::PinGuard;
 use crate::resource_cache::{FetchClaim, ResourceCache};
 use newvolim_cache::FetchOutcome;
+use newvolim_protocol::BinaryLabelTile;
 #[cfg(target_arch = "wasm32")]
 use newvolim_protocol::OrthogonalPlane;
-use newvolim_protocol::BinaryLabelTile;
 #[cfg(any(target_arch = "wasm32", test))]
 use newvolim_protocol::PinnedDatasetVersion;
 #[cfg(target_arch = "wasm32")]
@@ -19,6 +19,45 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const HIGH_ZOOM_SUBTILE_EDGE: u32 = 128;
+
+/// Stable storage-chunk-relative transport regions. Fixed coordinates, rather than exact viewport
+/// crops, let nearby pans reuse cache entries while bounding high-zoom overfetch.
+pub(crate) fn plane_transport_crops(
+    chunk_origin: [u32; 2],
+    chunk_extent: [u32; 2],
+    visible: [u32; 4],
+    use_subtiles: bool,
+) -> Vec<Option<[u32; 4]>> {
+    if !use_subtiles {
+        return vec![None];
+    }
+    let mut crops = Vec::new();
+    let mut v = 0;
+    while v < chunk_extent[1] {
+        let height = HIGH_ZOOM_SUBTILE_EDGE.min(chunk_extent[1] - v);
+        let mut u = 0;
+        while u < chunk_extent[0] {
+            let width = HIGH_ZOOM_SUBTILE_EDGE.min(chunk_extent[0] - u);
+            let global = [
+                chunk_origin[0] + u,
+                chunk_origin[1] + v,
+                chunk_origin[0] + u + width,
+                chunk_origin[1] + v + height,
+            ];
+            if global[0] < visible[2]
+                && global[2] > visible[0]
+                && global[1] < visible[3]
+                && global[3] > visible[1]
+            {
+                crops.push(Some([u, v, width, height]));
+            }
+            u += width;
+        }
+        v += height;
+    }
+    crops
+}
 
 /// One aggregate browser cache budget shared by every dataset authority. Authority is part of
 /// each key, so sharing storage cannot alias datasets while it prevents twelve open workspaces
@@ -61,6 +100,9 @@ pub(crate) struct RawChunkKey {
     pub(crate) source: newvolim_residency::ChunkKey,
     pub(crate) plane: u8,
     pub(crate) source_cut: u32,
+    /// Fixed storage-chunk-relative `[u, v, width, height]` transport region. `None` is the
+    /// established full-plane chunk path used at normal zoom.
+    pub(crate) crop_uv: Option<[u32; 4]>,
 }
 
 #[derive(Clone)]
@@ -69,6 +111,7 @@ pub(crate) struct RawChunkRequest {
     pub(crate) source: newvolim_residency::ChunkRequest,
     pub(crate) plane: OrthogonalPlane,
     pub(crate) source_cut: u32,
+    pub(crate) crop_uv: Option<[u32; 4]>,
     pub(crate) priority: f64,
 }
 
@@ -87,6 +130,7 @@ impl RawChunkCache {
             source: newvolim_residency::ChunkCache::key(&request.source),
             plane: request.plane.index() as u8,
             source_cut: request.source_cut,
+            crop_uv: request.crop_uv,
         }
     }
 
@@ -538,5 +582,30 @@ mod tests {
         };
         assert!(!coordinator.accepts(pane, first, &"old"));
         assert!(coordinator.accepts(pane, current, &"new"));
+    }
+
+    #[test]
+    fn high_zoom_uses_stable_fixed_subtiles_instead_of_the_full_storage_chunk() {
+        let first = plane_transport_crops([0, 0], [512, 512], [130, 140, 180, 190], true);
+        assert_eq!(first, vec![Some([128, 128, 128, 128])]);
+        let nearby_pan = plane_transport_crops([0, 0], [512, 512], [150, 160, 200, 210], true);
+        assert_eq!(
+            nearby_pan, first,
+            "nearby pans must reuse the same cache key"
+        );
+        let transferred_pixels: u32 = first
+            .iter()
+            .map(|crop| crop.expect("high zoom crop")[2..].iter().product::<u32>())
+            .sum();
+        assert_eq!(transferred_pixels, 128 * 128);
+        assert!(transferred_pixels * 16 <= 512 * 512);
+    }
+
+    #[test]
+    fn normal_zoom_preserves_the_full_plane_chunk_contract() {
+        assert_eq!(
+            plane_transport_crops([512, 0], [500, 256], [0, 0, 2000, 1000], false),
+            vec![None]
+        );
     }
 }

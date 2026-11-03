@@ -104,6 +104,10 @@ pub use objects::collection::{
     LocatedObject, LocatorCoordinateSpace, ObjectLocator, ObjectRef, ObjectTableId,
     ObservationLookupRequest, COLLECTION_MANIFEST_VERSION,
 };
+pub use objects::embedding_wire::{
+    decode_embedding_sample_columnar, encode_embedding_sample_columnar,
+    EMBEDDING_COLUMNAR_CONTENT_TYPE,
+};
 pub use objects::features::{
     FeatureMetadata, LabelInspection, LabelSummary, MeasurementSummary, ObjectColumn, ObjectPoint,
     ObjectQueryResult, ObjectSummary, RegionCount, SegmentationSummary, TrashEntry,
@@ -123,7 +127,7 @@ pub use properties::{
 };
 pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, SceneChunksRequest,
-    SourceChunkScalar, SourceChunkValues, SourcePlaneChunksRequest,
+    SourceChunkScalar, SourceChunkValues, SourcePlaneChunkRegion, SourcePlaneChunksRequest,
 };
 pub use render::dataset::{
     AnnotationLayerWire, ChannelEdit, ChannelStateInput, ChannelSummary, DatasetImageDescriptor,

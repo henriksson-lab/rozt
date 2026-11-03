@@ -16,7 +16,9 @@ use std::{
 use axum::body::{Body, Bytes};
 use http_body::{Frame, SizeHint};
 use newvolim_portable::{
-    render::demand::{layer_chunk_native_plane, layer_chunk_words},
+    render::demand::{
+        layer_chunk_native_plane, layer_chunk_native_plane_regions, layer_chunk_words,
+    },
     session::{LocalSession, NativeChunkScalar},
 };
 use newvolim_protocol::{
@@ -348,6 +350,34 @@ fn transport_budget(
         .map_err(|error| error.to_string())
 }
 
+fn cropped_plane_transport_budget(
+    decoded: newvolim_portable::session::ChunkTransportBudget,
+    regions: &[newvolim_protocol::SourcePlaneChunkRegion],
+) -> Result<newvolim_portable::session::ChunkTransportBudget, String> {
+    // Decoding/cache admission remains the exact full three-dimensional storage chunks computed
+    // by LocalSession. Only the response side is replaced by the actual crop geometry, charged at
+    // the widest supported native scalar (u32/f32) plus conservative framing.
+    let response_bytes = regions.iter().try_fold(16_usize, |total, region| {
+        if region.extent_uv.contains(&0) {
+            return Err("source plane crop extent must be nonzero".to_owned());
+        }
+        let pixels = (region.extent_uv[0] as usize)
+            .checked_mul(region.extent_uv[1] as usize)
+            .ok_or_else(|| "source plane crop pixel count overflow".to_owned())?;
+        let bytes = pixels
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(8))
+            .ok_or_else(|| "source plane crop response size overflow".to_owned())?;
+        total
+            .checked_add(bytes)
+            .ok_or_else(|| "source plane crop response size overflow".to_owned())
+    })?;
+    Ok(newvolim_portable::session::ChunkTransportBudget {
+        decoded_bytes: decoded.decoded_bytes,
+        response_bytes,
+    })
+}
+
 impl ChunkScheduler {
     fn retire(
         &self,
@@ -619,7 +649,23 @@ impl SourceChunkService {
         session: &mut LocalSession,
         request: &SourcePlaneChunksRequest,
     ) -> Result<AdmittedSourceBatch<(NativeChunkScalar, Vec<Vec<u8>>)>, SourceChunkError> {
-        validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
+        let mut coordinates = match (request.chunks.is_empty(), request.regions.is_empty()) {
+            (false, true) => request.chunks.clone(),
+            (true, false) => request.regions.iter().map(|region| region.chunk).collect(),
+            _ => {
+                return Err(SourceChunkError::Invalid(
+                    "source plane request must contain exactly one of chunks or regions".into(),
+                ))
+            }
+        };
+        coordinates.sort_unstable_by_key(|chunk| chunk.0);
+        coordinates.dedup();
+        validate_chunk_count(if request.regions.is_empty() {
+            request.chunks.len()
+        } else {
+            request.regions.len()
+        })
+        .map_err(SourceChunkError::Invalid)?;
         let selector = SourceSelector::from(request);
         let batch = self
             .state
@@ -632,15 +678,19 @@ impl SourceChunkService {
             )
             .map_err(SourceChunkError::scheduler)?;
         prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
-        let lease = admit_bytes(
-            &self.state.admission,
-            transport_budget(session, &selector, &request.chunks)
-                .map_err(SourceChunkError::Invalid)?,
-        )?;
+        let budget = transport_budget(session, &selector, &coordinates)
+            .map_err(SourceChunkError::Invalid)?;
+        let budget = if request.regions.is_empty() {
+            budget
+        } else {
+            cropped_plane_transport_budget(budget, &request.regions)
+                .map_err(SourceChunkError::Invalid)?
+        };
+        let lease = admit_bytes(&self.state.admission, budget)?;
         let flights = self
             .state
             .scheduler
-            .flights(&selector, &request.chunks)
+            .flights(&selector, &coordinates)
             .map_err(SourceChunkError::Internal)?;
         let _guards = flights
             .iter()
@@ -654,30 +704,47 @@ impl SourceChunkService {
         batch.current().map_err(SourceChunkError::scheduler)?;
         let frame = request.plane.frame();
         let pool = &self.state.decode_pool;
-        let group_size = request
-            .chunks
-            .len()
-            .div_ceil(pool.current_num_threads())
-            .max(1);
+        let item_count = if request.regions.is_empty() {
+            request.chunks.len()
+        } else {
+            request.regions.len()
+        };
+        let group_size = item_count.div_ceil(pool.current_num_threads()).max(1);
         let groups = pool
             .install(|| {
-                request
-                    .chunks
-                    .par_chunks(group_size)
-                    .map(|group| {
-                        // JSON keeps the established array wire shape. This is the sole conversion into
-                        // the typed XYZ source boundary used below.
-                        layer_chunk_native_plane(
-                            session,
-                            request.layer_id,
-                            request.level,
-                            request.source_index,
-                            group,
-                            frame,
-                            request.cut,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+                if request.regions.is_empty() {
+                    request
+                        .chunks
+                        .par_chunks(group_size)
+                        .map(|group| {
+                            layer_chunk_native_plane(
+                                session,
+                                request.layer_id,
+                                request.level,
+                                request.source_index,
+                                group,
+                                frame,
+                                request.cut,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                } else {
+                    request
+                        .regions
+                        .par_chunks(group_size)
+                        .map(|group| {
+                            layer_chunk_native_plane_regions(
+                                session,
+                                request.layer_id,
+                                request.level,
+                                request.source_index,
+                                group,
+                                frame,
+                                request.cut,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                }
             })
             .map_err(SourceChunkError::Internal)?;
         let scalar = groups.first().map(|group| group.0).ok_or_else(|| {
@@ -703,7 +770,9 @@ impl SourceChunkService {
 mod tests {
     use http_body::Body as _;
     use newvolim_portable::session::ChunkTransportBudget;
-    use newvolim_protocol::{Axis3, OrthogonalPlane, RenderStreamId, SourceIdentity, Xyz};
+    use newvolim_protocol::{
+        Axis3, OrthogonalPlane, RenderStreamId, SourceIdentity, SourcePlaneChunkRegion, Xyz,
+    };
 
     use crate::render::source_chunks::BatchKey;
     use crate::render::source_chunks::ChunkScheduler;
@@ -735,6 +804,32 @@ mod tests {
         .err()
         .expect("oversized encoded source batch must be rejected");
         assert!(error.message().contains("per-request limit"));
+    }
+
+    #[test]
+    fn cropped_plane_admission_keeps_full_decode_charge_but_uses_crop_response_bytes() {
+        let budget = super::cropped_plane_transport_budget(
+            ChunkTransportBudget {
+                decoded_bytes: 32 * 1024 * 1024,
+                response_bytes: 64 * 1024 * 1024,
+            },
+            &[
+                SourcePlaneChunkRegion {
+                    chunk: Xyz::new(0, 0, 0),
+                    offset_uv: [0, 0],
+                    extent_uv: [128, 128],
+                },
+                SourcePlaneChunkRegion {
+                    chunk: Xyz::new(0, 0, 0),
+                    offset_uv: [128, 0],
+                    extent_uv: [128, 128],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(budget.decoded_bytes, 32 * 1024 * 1024);
+        assert_eq!(budget.response_bytes, 16 + 2 * (128 * 128 * 4 + 8));
+        assert!(budget.response_bytes < 1_000_000);
     }
 
     #[test]

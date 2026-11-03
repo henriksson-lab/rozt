@@ -11,7 +11,9 @@ use crate::app::services::chunk_transport::CHUNKS_PER_REQUEST;
 use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::lifecycle::CancellationToken;
-use crate::plane_loading::{RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey};
+use crate::plane_loading::{
+    plane_transport_crops, RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey,
+};
 use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
 use crate::plane_mapping::plane_tile_level;
 use crate::plane_mapping::PlaneLayerMapping;
@@ -33,6 +35,8 @@ use std::sync::Arc;
 struct ProgressivePlaneFetchPolicy {
     concurrency: usize,
 }
+
+const MAX_FULL_CHUNK_OVERFETCH: u64 = 4;
 
 impl ProgressivePlaneFetchPolicy {
     const SHARED: Self = Self { concurrency: 4 };
@@ -296,9 +300,15 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                 claim.fail(FetchFailure::permanent(message));
                 return Err(message.into());
             }
-            cancellation.check()?;
             let fetched = Arc::new(fetched);
+            // The source plan is immutable under `plan_key`. A pane reconciliation may supersede
+            // this particular subscriber while the HTTP request is in flight, but throwing the
+            // successful result away makes every replacement pane issue the identical request.
+            // Publish to the shared cache first; only then honour subscriber cancellation before
+            // using the plan. The authority comparison above prevents a stale/mismatched response
+            // from ever entering the cache.
             claim.complete(fetched.clone());
+            cancellation.check()?;
             break fetched;
         }
         match state.source_plan_cache.wait(plan_key.clone()).await {
@@ -379,49 +389,72 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         maximum[v_axis] = source_bounds[3].saturating_sub(1) / chunks[v_axis];
         maximum[cut_axis] = minimum[cut_axis];
         let counts = std::array::from_fn::<_, 3, _>(|axis| dims[axis].div_ceil(chunks[axis]));
+        let visible_area = u64::from(source_bounds[2] - source_bounds[0])
+            * u64::from(source_bounds[3] - source_bounds[1]);
+        let chunk_plane_area = u64::from(chunks[h_axis]) * u64::from(chunks[v_axis]);
+        let use_subtiles = chunk_plane_area > visible_area.saturating_mul(MAX_FULL_CHUNK_OVERFETCH)
+            && (chunks[h_axis] > crate::plane_loading::HIGH_ZOOM_SUBTILE_EDGE
+                || chunks[v_axis] > crate::plane_loading::HIGH_ZOOM_SUBTILE_EDGE);
         for z in minimum[2]..=maximum[2] {
             for y in minimum[1]..=maximum[1] {
                 for x in minimum[0]..=maximum[0] {
                     let xyz = [x, y, z];
                     let chunk_index = x + counts[0] * (y + counts[1] * z);
-                    for channel in &layer.channels {
-                        if !raw_plane_channel_enabled(&layers, layer.layer_id, channel.source_index)
-                        {
-                            continue;
-                        }
-                        let request = RawChunkRequest {
-                            source: newvolim_residency::ChunkRequest {
-                                layer_id: layer.layer_id,
-                                source: layer.source.clone(),
-                                level: layer.level,
-                                source_index: channel.source_index,
-                                scalar_encoding: layer.scalar_encoding,
-                                ordinal: channel.ordinal,
-                                chunk_index,
-                                chunk_xyz: newvolim_protocol::Xyz::from(xyz),
-                            },
-                            plane,
-                            source_cut,
-                            priority: {
-                                let center_h = f64::from(xyz[h_axis] * chunks[h_axis])
-                                    + f64::from(chunks[h_axis].min(
-                                        dims[h_axis].saturating_sub(xyz[h_axis] * chunks[h_axis]),
-                                    )) * 0.5;
-                                let center_v = f64::from(xyz[v_axis] * chunks[v_axis])
-                                    + f64::from(chunks[v_axis].min(
-                                        dims[v_axis].saturating_sub(xyz[v_axis] * chunks[v_axis]),
-                                    )) * 0.5;
-                                let source_focus = mapping.reference_to_source(focus);
-                                let focus_h = source_focus[h_axis];
-                                let focus_v = source_focus[v_axis];
-                                ((center_h - focus_h) / f64::from(chunks[h_axis].max(1))).powi(2)
-                                    + ((center_v - focus_v) / f64::from(chunks[v_axis].max(1)))
+                    let chunk_origin_h = xyz[h_axis] * chunks[h_axis];
+                    let chunk_origin_v = xyz[v_axis] * chunks[v_axis];
+                    let chunk_extent_h =
+                        chunks[h_axis].min(dims[h_axis].saturating_sub(chunk_origin_h));
+                    let chunk_extent_v =
+                        chunks[v_axis].min(dims[v_axis].saturating_sub(chunk_origin_v));
+                    let crops = plane_transport_crops(
+                        [chunk_origin_h, chunk_origin_v],
+                        [chunk_extent_h, chunk_extent_v],
+                        source_bounds,
+                        use_subtiles,
+                    );
+                    for crop_uv in crops {
+                        let [region_u, region_v, region_width, region_height] =
+                            crop_uv.unwrap_or([0, 0, chunk_extent_h, chunk_extent_v]);
+                        for channel in &layer.channels {
+                            if !raw_plane_channel_enabled(
+                                &layers,
+                                layer.layer_id,
+                                channel.source_index,
+                            ) {
+                                continue;
+                            }
+                            let request = RawChunkRequest {
+                                source: newvolim_residency::ChunkRequest {
+                                    layer_id: layer.layer_id,
+                                    source: layer.source.clone(),
+                                    level: layer.level,
+                                    source_index: channel.source_index,
+                                    scalar_encoding: layer.scalar_encoding,
+                                    ordinal: channel.ordinal,
+                                    chunk_index,
+                                    chunk_xyz: newvolim_protocol::Xyz::from(xyz),
+                                },
+                                plane,
+                                source_cut,
+                                crop_uv,
+                                priority: {
+                                    let center_h = f64::from(chunk_origin_h + region_u)
+                                        + f64::from(region_width) * 0.5;
+                                    let center_v = f64::from(chunk_origin_v + region_v)
+                                        + f64::from(region_height) * 0.5;
+                                    let source_focus = mapping.reference_to_source(focus);
+                                    let focus_h = source_focus[h_axis];
+                                    let focus_v = source_focus[v_axis];
+                                    ((center_h - focus_h) / f64::from(chunks[h_axis].max(1)))
                                         .powi(2)
-                            },
-                        };
-                        desired.push(request.clone());
-                        if !cache.contains(&request) {
-                            needed.push(request);
+                                        + ((center_v - focus_v) / f64::from(chunks[v_axis].max(1)))
+                                            .powi(2)
+                                },
+                            };
+                            desired.push(request.clone());
+                            if !cache.contains(&request) {
+                                needed.push(request);
+                            }
                         }
                     }
                 }
@@ -475,10 +508,16 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     && request.source.level == layer.level
             }) {
                 let xyz = request.source.chunk_xyz;
-                let origin = std::array::from_fn::<_, 3, _>(|axis| xyz.0[axis] * chunks[axis]);
-                let extent = std::array::from_fn::<_, 3, _>(|axis| {
+                let mut origin = std::array::from_fn::<_, 3, _>(|axis| xyz.0[axis] * chunks[axis]);
+                let mut extent = std::array::from_fn::<_, 3, _>(|axis| {
                     chunks[axis].min(dims[axis].saturating_sub(origin[axis]))
                 });
+                if let Some([u, v, region_width, region_height]) = request.crop_uv {
+                    origin[h_axis] += u;
+                    origin[v_axis] += v;
+                    extent[h_axis] = region_width;
+                    extent[v_axis] = region_height;
+                }
                 let source_point = |u: f64, v: f64| {
                     let mut point = [0.0; 3];
                     point[h_axis] = u;
@@ -973,6 +1012,13 @@ async fn fetch_source_chunk_requests(
             async move {
                 for batch in requests.chunks(CHUNKS_PER_REQUEST) {
                     cancellation.check()?;
+                    let cropped = batch[0].crop_uv.is_some();
+                    if batch
+                        .iter()
+                        .any(|request| request.crop_uv.is_some() != cropped)
+                    {
+                        return Err("source chunk batch mixes full and cropped transport".into());
+                    }
                     let body = SourcePlaneChunksRequest {
                         render_client,
                         batch_generation,
@@ -983,10 +1029,30 @@ async fn fetch_source_chunk_requests(
                         source_index,
                         plane,
                         cut,
-                        chunks: batch
-                            .iter()
-                            .map(|request| request.source.chunk_xyz)
-                            .collect(),
+                        chunks: if cropped {
+                            Vec::new()
+                        } else {
+                            batch
+                                .iter()
+                                .map(|request| request.source.chunk_xyz)
+                                .collect()
+                        },
+                        regions: if cropped {
+                            batch
+                                .iter()
+                                .map(|request| {
+                                    let [u, v, width, height] =
+                                        request.crop_uv.expect("cropped batch checked above");
+                                    newvolim_protocol::SourcePlaneChunkRegion {
+                                        chunk: request.source.chunk_xyz,
+                                        offset_uv: [u, v],
+                                        extent_uv: [width, height],
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                     };
                     let seed = (batch_generation as u32)
                         ^ layer_id as u32

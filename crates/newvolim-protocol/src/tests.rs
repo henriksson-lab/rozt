@@ -54,7 +54,11 @@ fn serialized_protocol_fields_are_pointer_width_independent() {
                                 "{}: serialized struct {} has pointer-width field {}",
                                 path.display(),
                                 item.ident,
-                                field.ident.as_ref().map(ToString::to_string).unwrap_or_else(|| "<unnamed>".into())
+                                field
+                                    .ident
+                                    .as_ref()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| "<unnamed>".into())
                             ));
                         }
                     }
@@ -65,7 +69,9 @@ fn serialized_protocol_fields_are_pointer_width_independent() {
                             if pointer_width(&field.ty) {
                                 violations.push(format!(
                                     "{}: serialized enum {}::{} has a pointer-width field",
-                                    path.display(), item.ident, variant.ident
+                                    path.display(),
+                                    item.ident,
+                                    variant.ident
                                 ));
                             }
                         }
@@ -822,11 +828,29 @@ fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
         plane: OrthogonalPlane::Xz,
         cut: 11,
         chunks: vec![Xyz::new(2, 0, 1)],
+        regions: Vec::new(),
     };
     let _ = root_export_is_canonical(request.source.clone());
     let value = serde_json::to_value(&request).unwrap();
     assert_eq!(value["source"]["sourceRevision"], "immutable");
     assert_eq!(value["plane"], "xz");
+    assert!(value.get("regions").is_none());
+
+    let cropped = SourcePlaneChunksRequest {
+        chunks: Vec::new(),
+        regions: vec![crate::SourcePlaneChunkRegion {
+            chunk: Xyz::new(2, 0, 1),
+            offset_uv: [128, 0],
+            extent_uv: [128, 96],
+        }],
+        ..request.clone()
+    };
+    let cropped_wire = serde_json::to_value(cropped).unwrap();
+    assert!(cropped_wire.get("chunks").is_none());
+    assert_eq!(
+        cropped_wire["regions"][0]["offsetUv"],
+        serde_json::json!([128, 0])
+    );
     assert_eq!(
         serde_json::from_value::<SourcePlaneChunksRequest>(value.clone()).unwrap(),
         request

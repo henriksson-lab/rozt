@@ -9,7 +9,7 @@ use super::overlays::hidden_scene_plan;
 use super::projection::palace_scalar_encoding;
 use super::rays::fixed_reference_geometry;
 use crate::session::{portable_scalar_type, LocalSession};
-use newvolim_protocol::{Axis3, PlaneFrame, Xyz};
+use newvolim_protocol::{Axis3, PlaneFrame, SourcePlaneChunkRegion, Xyz};
 use newvolim_render::LayerRenderLimits;
 use newvolim_scene::{ChannelState, ChannelWindow};
 use palace_frame::CameraControls;
@@ -437,6 +437,51 @@ pub fn layer_chunk_native_plane(
     frame: PlaneFrame,
     cut: u32,
 ) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    let regions = chunks_xyz
+        .iter()
+        .copied()
+        .map(|chunk| RequestedPlaneRegion { chunk, crop: None })
+        .collect::<Vec<_>>();
+    layer_chunk_native_plane_inner(session, layer_id, level, source_index, &regions, frame, cut)
+}
+
+/// High-zoom variant of [`layer_chunk_native_plane`] which returns only fixed regions inside each
+/// storage chunk. Decoding still uses the shared three-dimensional chunk cache, so transport
+/// cropping neither adds disk reads nor changes scientific scalar values.
+pub fn layer_chunk_native_plane_regions(
+    session: &LocalSession,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    regions: &[SourcePlaneChunkRegion],
+    frame: PlaneFrame,
+    cut: u32,
+) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    let regions = regions
+        .iter()
+        .map(|region| RequestedPlaneRegion {
+            chunk: region.chunk,
+            crop: Some((region.offset_uv, region.extent_uv)),
+        })
+        .collect::<Vec<_>>();
+    layer_chunk_native_plane_inner(session, layer_id, level, source_index, &regions, frame, cut)
+}
+
+#[derive(Clone, Copy)]
+struct RequestedPlaneRegion {
+    chunk: Xyz<u32>,
+    crop: Option<([u32; 2], [u32; 2])>,
+}
+
+fn layer_chunk_native_plane_inner(
+    session: &LocalSession,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    regions: &[RequestedPlaneRegion],
+    frame: PlaneFrame,
+    cut: u32,
+) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
     let request = session
         .local_layer_source_request_at_level(newvolim_scene::LayerId(layer_id), level, source_index)
         .map_err(|error| error.to_string())?;
@@ -450,9 +495,10 @@ pub fn layer_chunk_native_plane(
         ));
     }
     let counts = Xyz::from_fn(|axis| dimensions[axis].div_ceil(chunk_shape[axis]));
-    let chunk_indices = chunks_xyz
+    let chunk_indices = regions
         .iter()
-        .map(|chunk| {
+        .map(|region| {
+            let chunk = region.chunk;
             (chunk[Axis3::X] < counts[Axis3::X]
                 && chunk[Axis3::Y] < counts[Axis3::Y]
                 && chunk[Axis3::Z] < counts[Axis3::Z])
@@ -473,10 +519,11 @@ pub fn layer_chunk_native_plane(
         )
         .map_err(|error| error.to_string())?;
     let width = scalar.bytes();
-    let planes = chunks_xyz
+    let planes = regions
         .iter()
         .zip(chunks)
-        .map(|(chunk_xyz, bytes)| {
+        .map(|(region, bytes)| {
+            let chunk_xyz = region.chunk;
             let origin = Xyz::from_fn(|axis| chunk_xyz[axis] * chunk_shape[axis]);
             let extent = Xyz::from_fn(|axis| {
                 chunk_shape[axis].min(dimensions[axis].saturating_sub(origin[axis]))
@@ -497,12 +544,29 @@ pub fn layer_chunk_native_plane(
                     expected
                 ));
             }
+            let (offset, region_extent) = region.crop.unwrap_or((
+                [0, 0],
+                [extent[frame.horizontal], extent[frame.vertical]],
+            ));
+            if region_extent.contains(&0)
+                || offset[0]
+                    .checked_add(region_extent[0])
+                    .is_none_or(|end| end > extent[frame.horizontal])
+                || offset[1]
+                    .checked_add(region_extent[1])
+                    .is_none_or(|end| end > extent[frame.vertical])
+            {
+                return Err(format!(
+                    "plane region {offset:?}+{region_extent:?} is outside chunk {chunk_xyz:?} extent {}x{}",
+                    extent[frame.horizontal], extent[frame.vertical]
+                ));
+            }
             let local_cut = cut - origin[frame.cut];
             let mut output = Vec::with_capacity(
-                extent[frame.horizontal] as usize * extent[frame.vertical] as usize * width,
+                region_extent[0] as usize * region_extent[1] as usize * width,
             );
-            for v in 0..extent[frame.vertical] {
-                for h in 0..extent[frame.horizontal] {
+            for v in offset[1]..offset[1] + region_extent[1] {
+                for h in offset[0]..offset[0] + region_extent[0] {
                     let mut local = Xyz([0_u32; 3]);
                     local[frame.horizontal] = h;
                     local[frame.vertical] = v;

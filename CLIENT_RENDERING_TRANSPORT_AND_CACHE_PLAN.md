@@ -326,6 +326,23 @@ Migration is staged but does not leave permanent duplicate renderers:
 During migration, a feature switch may select old versus new code for development comparison,
 but production has one 2D renderer when the migration completes.
 
+### Bandwidth refinement (2026-11-03)
+
+- Normal zoom retains the compact `RZC1` full-plane storage-chunk contract. When one storage
+  chunk would overfetch the visible source rectangle by more than fourfold, the client instead
+  requests intersecting, fixed 128×128 chunk-relative transport regions. Fixed coordinates make
+  nearby pans reuse cache entries; the server crops from its decoded 3-D chunk cache, so this
+  reduces wire bytes without adding disk reads or changing scalar values.
+- A cropped request admits the unique full decoded chunks and the actual cropped response
+  separately. Repeating one storage coordinate for several transport regions cannot multiply the
+  decoded-byte charge or be mistaken for a 64 MiB full-plane response.
+- Source-plan results are immutable under their authority key. A successful response is installed
+  in the shared single-flight cache before a superseded pane subscriber exits, preventing pane
+  startup/reconciliation from repeating an identical plan request.
+- Binary label tiles use the smallest lossless v5 encoding per tile: raw `u64`, row-bounded RLE,
+  or a palette with bit-packed indices. The envelope remains strictly versioned and malformed,
+  non-canonical, or out-of-range runs/indices are rejected before texture upload.
+
 ## Verification and performance gates
 
 Testing should be proportional and batched. The implementation is not held up by exhaustive GUI

@@ -22,7 +22,23 @@ pub struct SourcePlaneChunksRequest {
     pub source_index: u32,
     pub plane: OrthogonalPlane,
     pub cut: u32,
+    /// Legacy/full-plane storage chunks. Exactly one of `chunks` and `regions` is non-empty.
+    /// Keeping the full form preserves the compact normal-zoom path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunks: Vec<Xyz<u32>>,
+    /// Fixed, storage-chunk-relative transport subtiles used only when a full chunk plane would
+    /// substantially overfetch the visible high-zoom viewport. Offsets and extents are expressed
+    /// in the requested plane's horizontal/vertical axes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<SourcePlaneChunkRegion>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourcePlaneChunkRegion {
+    pub chunk: Xyz<u32>,
+    pub offset_uv: [u32; 2],
+    pub extent_uv: [u32; 2],
 }
 
 /// Immutable full-source chunk request used by the browser residency renderer.  This lives next
