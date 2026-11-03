@@ -1,11 +1,22 @@
 //! Durable repository records and the in-memory job projection owned by the repository layer.
 
-use std::sync::{atomic::AtomicBool, Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{atomic::AtomicBool, Arc, Mutex},
+};
 
-use newvolim_protocol::{JobBatchSubmissionResult, JobLaunchDraft, JobManifest, JobSummary};
+use newvolim_protocol::{
+    JobBatchSubmissionResult, JobExecutionEvent, JobLaunchDraft, JobManifest, JobSummary,
+};
 use serde::{Deserialize, Serialize};
 
-use super::monitor::JobMonitor;
+pub(crate) struct JobMonitor {
+    pub(crate) tail: blockflow_progress::Tail,
+    pub(crate) fold: blockflow_progress::Fold,
+    pub(crate) events: VecDeque<(u64, JobExecutionEvent)>,
+    pub(crate) last_heartbeat_at_ms: Option<u64>,
+    pub(crate) external_definition: Option<String>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

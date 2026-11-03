@@ -1,7 +1,144 @@
 use super::{geometry::Geometry, plane::Plane};
-use newvolim_protocol::{AnnotationSemantic, OrthogonalPlane, PropertyBag};
+use newvolim_protocol::properties::ports::PropertySubjectAdapter;
+use newvolim_protocol::{
+    AnnotationSemantic, FinitePropertyNumber, OrthogonalPlane, PropertyAssignment, PropertyBag,
+    PropertyBagEntry, PropertyKey, PropertyPatch, PropertyPatchOperation, PropertySubject,
+    PropertyValue,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub const ANNOTATION_MEASUREMENT_NAMESPACE: &str = "measurement";
+pub const ANNOTATION_METADATA_NAMESPACE: &str = "metadata";
+
+impl PropertySubjectAdapter for Annotation {
+    fn property_subject(&self) -> PropertySubject {
+        PropertySubject::Annotation {
+            annotation_id: self.id.to_string(),
+        }
+    }
+}
+
+impl Annotation {
+    pub fn property_assignments(&self) -> Result<Vec<PropertyAssignment>, String> {
+        let mut assignments = Vec::with_capacity(
+            self.measurements.len() + self.metadata.len() + self.properties.len(),
+        );
+        for (key, value) in &self.measurements {
+            let assignment = PropertyAssignment {
+                key: PropertyKey::encode_legacy(ANNOTATION_MEASUREMENT_NAMESPACE, key)?,
+                value: PropertyValue::Number(
+                    FinitePropertyNumber::new(*value).map_err(str::to_owned)?,
+                ),
+                provenance: None,
+            };
+            assignment.validate().map_err(str::to_owned)?;
+            assignments.push(assignment);
+        }
+        for (key, value) in &self.metadata {
+            let assignment = PropertyAssignment {
+                key: PropertyKey::encode_legacy(ANNOTATION_METADATA_NAMESPACE, key)?,
+                value: PropertyValue::Text(value.clone()),
+                provenance: None,
+            };
+            assignment.validate().map_err(str::to_owned)?;
+            assignments.push(assignment);
+        }
+        self.properties.validate().map_err(str::to_owned)?;
+        for (key, entry) in self.properties.iter() {
+            if key.as_str().starts_with("measurement:") || key.as_str().starts_with("metadata:") {
+                return Err("native properties cannot use reserved legacy namespaces".into());
+            }
+            assignments.push(PropertyAssignment {
+                key: key.clone(),
+                value: entry.value.clone(),
+                provenance: entry.provenance.clone(),
+            });
+        }
+        assignments.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(assignments)
+    }
+
+    /// Apply a validated patch to this annotation. Store adapters provide revision/CAS authority.
+    pub fn apply_property_patch(&mut self, patch: &PropertyPatch) -> Result<bool, String> {
+        patch.validate().map_err(str::to_owned)?;
+        if patch.subject != self.property_subject() {
+            return Err("property patch subject does not identify this annotation".into());
+        }
+        let mut next = self.clone();
+        let mut changed = false;
+        for operation in &patch.operations {
+            match operation {
+                PropertyPatchOperation::Set { assignment } => {
+                    if let Some(decoded) = assignment
+                        .key
+                        .decode_legacy(ANNOTATION_MEASUREMENT_NAMESPACE)
+                    {
+                        let key = decoded?;
+                        let PropertyValue::Number(value) = &assignment.value else {
+                            return Err("annotation measurement properties must be numbers".into());
+                        };
+                        if assignment.provenance.is_some() {
+                            return Err(
+                                "legacy measurement properties cannot retain provenance; use a native key"
+                                    .into(),
+                            );
+                        }
+                        changed |= next.measurements.insert(key, value.get()) != Some(value.get());
+                    } else if let Some(decoded) =
+                        assignment.key.decode_legacy(ANNOTATION_METADATA_NAMESPACE)
+                    {
+                        let key = decoded?;
+                        let PropertyValue::Text(value) = &assignment.value else {
+                            return Err("annotation metadata properties must be text".into());
+                        };
+                        if assignment.provenance.is_some() {
+                            return Err(
+                                "legacy metadata properties cannot retain provenance; use a native key"
+                                    .into(),
+                            );
+                        }
+                        changed |= next.metadata.insert(key, value.clone()).as_ref() != Some(value);
+                    } else {
+                        if assignment.key.as_str().starts_with("measurement:")
+                            || assignment.key.as_str().starts_with("metadata:")
+                        {
+                            return Err("legacy annotation property key is malformed".into());
+                        }
+                        let entry = PropertyBagEntry {
+                            value: assignment.value.clone(),
+                            provenance: assignment.provenance.clone(),
+                        };
+                        changed |= next
+                            .properties
+                            .insert(assignment.key.clone(), entry.clone())
+                            .map_err(str::to_owned)?
+                            .as_ref()
+                            != Some(&entry);
+                    }
+                }
+                PropertyPatchOperation::Remove { key } => {
+                    if let Some(decoded) = key.decode_legacy(ANNOTATION_MEASUREMENT_NAMESPACE) {
+                        changed |= next.measurements.remove(&decoded?).is_some();
+                    } else if let Some(decoded) = key.decode_legacy(ANNOTATION_METADATA_NAMESPACE) {
+                        changed |= next.metadata.remove(&decoded?).is_some();
+                    } else {
+                        if key.as_str().starts_with("measurement:")
+                            || key.as_str().starts_with("metadata:")
+                        {
+                            return Err("legacy annotation property key is malformed".into());
+                        }
+                        changed |= next.properties.remove(key).is_some();
+                    }
+                }
+            }
+        }
+        if changed {
+            *self = next;
+        }
+        Ok(changed)
+    }
+}
 
 fn is_xy_plane(plane: &OrthogonalPlane) -> bool {
     *plane == OrthogonalPlane::Xy

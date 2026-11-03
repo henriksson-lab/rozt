@@ -1,6 +1,6 @@
 //! Local-process compute backend.
 
-use super::{
+use super::contracts::{
     executable_artifact, linux_process_start_ticks, now_ms, process_identity_alive,
     signal_process_if_same, BackendExit, BackendHandle, BackendLaunch, BackendState, BatchBackend,
     ComputeBackendId, ComputeBackendIdentity, LaunchedJob, LocalProcessHandle,

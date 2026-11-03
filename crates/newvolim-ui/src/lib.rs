@@ -16,6 +16,7 @@ pub mod catalog_choices;
 pub mod channel_groups;
 pub mod cube;
 pub mod dataset_workspace;
+mod job_form_capability;
 pub mod job_projection;
 pub mod job_form_adapters;
 pub mod label_presentation;

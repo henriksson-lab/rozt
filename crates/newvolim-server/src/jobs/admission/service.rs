@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::annotation_store::layer::AnnotationLayer;
 use crate::catalog::service::{CatalogAccessError, CatalogAccessErrorKind};
+use crate::jobs::admission_error::{JobAdmissionError, JobAdmissionErrorKind};
 use crate::jobs::application::compatibility::compatibility_for;
 use crate::jobs::application::context::{JobAdmissionContext, JobResolutionContext};
 use crate::jobs::definitions::model::{JobResolutionPort, ResolvedAdditionalInputs};
@@ -30,11 +31,11 @@ pub(crate) struct ResolvedJobPlan {
 }
 
 impl JobResolutionPort for JobResolutionContext {
-    fn datasets(&self) -> &crate::jobs::application::context::DatasetResolverContext {
+    fn datasets(&self) -> &dyn crate::jobs::definitions::model::DatasetResolutionPort {
         JobResolutionContext::resolver(self)
     }
 
-    fn compatibility(&self) -> &crate::jobs::application::context::JobCompatibilityContext {
+    fn compatibility(&self) -> &dyn crate::jobs::definitions::model::ResolutionAnnotationPort {
         JobResolutionContext::compatibility(self)
     }
 
@@ -63,43 +64,6 @@ impl JobResolutionPort for JobResolutionContext {
         id: &str,
     ) -> Result<newvolim_protocol::MovieProject, String> {
         JobResolutionContext::movie_project(self, owner, dataset, id)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum JobAdmissionErrorKind {
-    Invalid,
-    Conflict,
-    Unavailable,
-    Internal,
-}
-
-#[derive(Debug)]
-pub(crate) struct JobAdmissionError {
-    kind: JobAdmissionErrorKind,
-    message: String,
-}
-
-impl JobAdmissionError {
-    pub(crate) fn new(kind: JobAdmissionErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn into_parts(self) -> (JobAdmissionErrorKind, String) {
-        (self.kind, self.message)
-    }
-
-    pub(crate) fn into_message(self) -> String {
-        self.message
-    }
-}
-
-impl From<(JobAdmissionErrorKind, String)> for JobAdmissionError {
-    fn from((kind, message): (JobAdmissionErrorKind, String)) -> Self {
-        Self { kind, message }
     }
 }
 

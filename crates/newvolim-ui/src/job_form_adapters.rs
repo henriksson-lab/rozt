@@ -4,7 +4,7 @@
 //! Rendering code may choose different controls, but must not rediscover these rules with
 //! definition-id string comparisons.
 
-use crate::ui_capabilities::JobFormCapability;
+use crate::job_form_capability::JobFormCapability;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -394,25 +394,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn adapters_cover_the_capability_inventory() {
-        let registered = JOB_FORM_ADAPTERS
-            .iter()
-            .map(|adapter| adapter.capability)
-            .collect::<HashSet<_>>();
-        let inventory = crate::ui_capabilities::capabilities(
-            crate::ui_capabilities::UiCapabilityClass::JobForm,
-        )
-        .map(|entry| match entry.capability {
-            crate::ui_capabilities::UiCapability::JobForm(form) => form,
-            _ => unreachable!(),
-        })
-        .collect::<HashSet<_>>();
-        assert_eq!(registered, inventory);
-        assert!(job_form_adapter_for_definition("vendor.unknown-job").is_none());
-        assert!(job_form_adapter_for_key("unknown-form").is_none());
     }
 
     #[test]

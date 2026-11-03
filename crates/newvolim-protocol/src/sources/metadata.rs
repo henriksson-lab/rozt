@@ -3,11 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::properties::ports::{PropertySchemaSource, PropertySubjectResolver};
 use crate::{
     FinitePropertyNumber, PropertyAssignment, PropertyDefinition, PropertyKey, PropertyProvenance,
-    PropertyProvenanceSource, PropertyScope, PropertySubject, PropertySubjectKind, PropertyValue,
-    PropertyValueKind,
+    PropertyProvenanceSource, PropertySubjectKind, PropertyValue, PropertyValueKind,
 };
 
 pub const IMAGE_METADATA_SCHEMA_VERSION: u32 = 1;
@@ -439,46 +437,6 @@ impl ImageMetadataDocument {
     }
 }
 
-impl PropertySchemaSource for ImageMetadataDocument {
-    type Error = &'static str;
-
-    fn property_definitions(
-        &self,
-        _scope: &PropertyScope,
-        kind: PropertySubjectKind,
-    ) -> Result<Vec<PropertyDefinition>, Self::Error> {
-        if kind != PropertySubjectKind::Image {
-            return Ok(Vec::new());
-        }
-        self.properties
-            .iter()
-            .map(|(legacy_key, property)| {
-                let key = canonical_image_metadata_key(legacy_key)?;
-                let categories = property.category_text().into_iter().collect();
-                let definition = property.property_definition(key, categories);
-                definition.validate()?;
-                Ok(definition)
-            })
-            .collect()
-    }
-}
-
-impl PropertySubjectResolver for ImageMetadataDocument {
-    type Error = &'static str;
-
-    fn validate_property_subject(
-        &self,
-        _scope: &PropertyScope,
-        subject: &PropertySubject,
-    ) -> Result<(), Self::Error> {
-        if subject == &PropertySubject::Image {
-            Ok(())
-        } else {
-            Err("image metadata only supports the image property subject")
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetImageMetadata {
@@ -571,17 +529,6 @@ pub struct BulkImageMetadataPatchResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::properties::ports::{PropertySchemaSource, PropertySubjectResolver};
-    use crate::{DatasetId, PropertySourceId};
-
-    fn scope() -> PropertyScope {
-        PropertyScope {
-            dataset_id: DatasetId("sample".into()),
-            publication: None,
-            source_id: PropertySourceId::new("image-metadata").unwrap(),
-            source_revision: "r1".into(),
-        }
-    }
 
     #[test]
     fn legacy_wire_is_unchanged_and_projects_to_canonical_properties() {
@@ -598,20 +545,6 @@ mod tests {
         assert_eq!(assignments[0].value.kind(), PropertyValueKind::Number);
         assert_eq!(assignments[1].key.as_str(), "image:genotype");
         assert_eq!(assignments[1].value, PropertyValue::Category("WT".into()));
-
-        let definitions = document
-            .property_definitions(&scope(), PropertySubjectKind::Image)
-            .unwrap();
-        assert_eq!(definitions.len(), 2);
-        assert!(definitions
-            .iter()
-            .all(|definition| definition.validate().is_ok()));
-        assert!(document
-            .validate_property_subject(&scope(), &PropertySubject::Image)
-            .is_ok());
-        assert!(document
-            .validate_property_subject(&scope(), &PropertySubject::Track { track_id: 1 },)
-            .is_err());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use super::model::{
 };
 use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
 use crate::features::table_revision::object_table_revision;
-use crate::jobs::admission::service::{JobAdmissionError, JobAdmissionErrorKind};
+use crate::jobs::admission_error::{JobAdmissionError, JobAdmissionErrorKind};
 
 pub(crate) const STANDARD_RESOLUTION: JobResolutionCallbacks = JobResolutionCallbacks {
     hydrate: hydrate_identity,
@@ -238,7 +238,7 @@ fn hydrate_collection(
         let feature_root = port.datasets().resolve_features(&source.dataset_id.0)?;
         source.dataset_id = port
             .datasets()
-            .resolve_dataset_record(&source.dataset_id)?
+            .resolve_dataset_record(&source.dataset_id.0)?
             .0;
         let table_root = feature_root.join("tables").join(&source.table_id.0);
         let reader = ngff_object_table::TableReader::open(&table_root).map_err(|error| {
@@ -425,9 +425,9 @@ fn resolve_dataset_primary(
 ) -> Result<ResolvedPrimaryInput, JobAdmissionError> {
     request.input_dataset = port
         .datasets()
-        .resolve_dataset_record(&request.input_dataset)?
+        .resolve_dataset_record(&request.input_dataset.0)?
         .0;
-    let root = port.datasets().resolve_dataset(&request.input_dataset)?;
+    let root = port.datasets().resolve_dataset(&request.input_dataset.0)?;
     if request.input_dataset_version.is_none() {
         request.input_dataset_version = Some(
             port.datasets()

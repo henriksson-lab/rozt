@@ -371,7 +371,8 @@ pub struct PropertyScope {
 
 impl PropertyScope {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.dataset_id.as_str().is_empty() || self.dataset_id.as_str().len() > 255 {
+        let dataset_id: &str = self.dataset_id.as_ref();
+        if dataset_id.is_empty() || dataset_id.len() > 255 {
             return Err("property scope dataset ID is invalid");
         }
         if self.source_revision.is_empty()

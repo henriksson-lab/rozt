@@ -67,7 +67,7 @@ fn oblique_instance_sampling_reuses_native_chunks_with_reference_hidden() {
     assert!(after.0 > before.0);
     assert_eq!(
         session.layer_channels()[0].transform.placement,
-        newvolim_scene::RigidPlacement::IDENTITY
+        newvolim_scene::RigidPlacement::IDENTITY.into()
     );
 }
 

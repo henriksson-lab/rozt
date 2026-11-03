@@ -1,6 +1,6 @@
 //! SLURM compute backend.
 
-use super::{
+use super::contracts::{
     executable_artifact, now_ms, shell_quote, slurm_time, terminal_outcome, BackendExit,
     BackendHandle, BackendLaunch, BackendState, BatchBackend, ComputeBackendId,
     ComputeBackendIdentity, LaunchedJob, SlurmHandle,

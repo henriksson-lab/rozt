@@ -11,7 +11,6 @@ use crate::jobs::repository::lifecycle::{
     commit_projection_transition, lost_summary_from_manifest, mark_summary_lost,
     quarantine_corrupt_record, recover_projection_transition, recovery_manifest_from_summary,
 };
-use crate::jobs::repository::monitor::JobMonitor;
 use crate::jobs::repository::output_reservation::{
     canonical_reservation_record, quarantine_output_reservation, DurableOutputReservation,
     ORPHAN_GRACE_MS as OUTPUT_RESERVATION_ORPHAN_GRACE_MS,
@@ -21,6 +20,7 @@ use crate::jobs::repository::persistence::{
     write_json_atomic,
 };
 use crate::jobs::repository::policy::MANIFEST_SCHEMA_VERSION;
+use crate::jobs::repository::records::JobMonitor;
 use crate::jobs::repository::records::{PersistedJobBatch, StoredJob};
 use crate::jobs::repository::upload_lease::{release_upload_lease, try_release_upload_lease};
 use newvolim_protocol::{

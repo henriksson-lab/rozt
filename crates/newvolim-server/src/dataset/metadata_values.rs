@@ -154,41 +154,6 @@ fn blockflow_metadata_property(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn blockflow_adapter_round_trips_without_json_translation() {
-        let document = newvolim_protocol::ImageMetadataDocument {
-            schema_version: newvolim_protocol::IMAGE_METADATA_SCHEMA_VERSION,
-            properties: BTreeMap::from([
-                (
-                    "condition".into(),
-                    newvolim_protocol::ImageMetadataProperty::Categorical {
-                        value: "treated".into(),
-                        display_name: Some("Condition".into()),
-                        unit: None,
-                        description: Some("experimental condition".into()),
-                    },
-                ),
-                (
-                    "exposure".into(),
-                    newvolim_protocol::ImageMetadataProperty::Float {
-                        value: 4.5,
-                        display_name: None,
-                        unit: Some("ms".into()),
-                        description: None,
-                    },
-                ),
-            ]),
-            provenance: Some(newvolim_protocol::ImageMetadataProvenance {
-                writer: "test".into(),
-                updated_at_ms: 7,
-            }),
-        };
-        let blockflow = blockflow_metadata_document(document.clone()).unwrap();
-        let projected = crate::dataset::metadata::document::protocol_metadata_document(blockflow);
-        assert_eq!(projected, document);
-    }
 
     #[test]
     fn blockflow_adapter_rejects_unknown_schema_versions() {

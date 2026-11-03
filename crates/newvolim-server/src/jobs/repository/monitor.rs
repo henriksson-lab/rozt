@@ -1,15 +1,7 @@
 use super::legacy_result::decode_legacy_execution_event;
-use newvolim_protocol::JobExecutionEvent;
+use super::records::JobMonitor;
 use serde_json::Value;
-use std::{collections::VecDeque, path::PathBuf};
-
-pub(crate) struct JobMonitor {
-    pub(crate) tail: blockflow_progress::Tail,
-    pub(crate) fold: blockflow_progress::Fold,
-    pub(crate) events: VecDeque<(u64, JobExecutionEvent)>,
-    pub(crate) last_heartbeat_at_ms: Option<u64>,
-    pub(crate) external_definition: Option<String>,
-}
+use std::path::PathBuf;
 
 impl JobMonitor {
     pub(crate) fn new(path: PathBuf, definition_id: &str, definition_registered: bool) -> Self {

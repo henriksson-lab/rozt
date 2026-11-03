@@ -5,6 +5,7 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 use crate::dataset::imaging::XY_TILE_EDGE;
 use crate::jobs::admission::service::resolve_submission;
 use crate::jobs::application::context::{JobControlContext, JobPreviewContext, JobRetryContext};
+use crate::jobs::application::store_service::JobApplicationStore;
 use crate::server_services::scoped_blocking;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,7 +59,7 @@ pub(crate) async fn mutate_job(
     id: String,
     mutation: JobMutation,
 ) -> Result<JobSummary, OperationsError> {
-    let store = state.store().clone();
+    let store = JobApplicationStore::new(state.jobs().clone());
     let audit = state.audit().clone();
     let action = mutation.audit_action();
     let subject = id.clone();
@@ -89,8 +90,8 @@ pub(crate) async fn label_preview_summary(
     state: &JobPreviewContext,
     id: String,
 ) -> Result<JobLabelPreviewSummary, OperationsError> {
-    let (staging, input_dataset) = state
-        .store()
+    let store = JobApplicationStore::new(state.jobs().clone());
+    let (staging, input_dataset) = store
         .coordinator()
         .review_label_staging(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
@@ -126,8 +127,8 @@ pub(crate) async fn label_preview_xy_tile(
     tile_y: u32,
     query: LabelTileQuery,
 ) -> Result<Vec<u8>, OperationsError> {
-    let (staging, _) = state
-        .store()
+    let store = JobApplicationStore::new(state.jobs().clone());
+    let (staging, _) = store
         .review_label_staging(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     let features = state.features().clone();
@@ -163,8 +164,8 @@ pub(crate) async fn label_preview_plane_tile(
     tile_v: u32,
     query: LabelTileQuery,
 ) -> Result<Vec<u8>, OperationsError> {
-    let (staging, _) = state
-        .store()
+    let store = JobApplicationStore::new(state.jobs().clone());
+    let (staging, _) = store
         .review_label_staging(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     let features = state.features().clone();
@@ -239,7 +240,8 @@ pub(crate) async fn clear_job(
     actor: String,
     id: String,
 ) -> Result<(), OperationsError> {
-    let coordinator = state.store().coordinator();
+    let store = JobApplicationStore::new(state.jobs().clone());
+    let coordinator = store.coordinator();
     let clears = state.clears().clone();
     let completion = state
         .blocking_work()
@@ -254,10 +256,7 @@ pub(crate) async fn clear_job(
         .await
         .map_err(|message| OperationsError::new(OperationsErrorKind::Unavailable, message))?
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
-    state
-        .store()
-        .coordinator()
-        .finish_clear_in_background(completion);
+    store.coordinator().finish_clear_in_background(completion);
     Ok(())
 }
 
@@ -265,7 +264,8 @@ pub(crate) async fn clear_completed_jobs(
     state: &JobControlContext,
     actor: String,
 ) -> Result<Vec<String>, OperationsError> {
-    let coordinator = state.store().coordinator();
+    let store = JobApplicationStore::new(state.jobs().clone());
+    let coordinator = store.coordinator();
     let clears = state.clears().clone();
     let completion = state
         .blocking_work()
@@ -282,9 +282,6 @@ pub(crate) async fn clear_completed_jobs(
         .iter()
         .map(|detail| detail.summary.id.clone())
         .collect();
-    state
-        .store()
-        .coordinator()
-        .finish_clear_in_background(completion);
+    store.coordinator().finish_clear_in_background(completion);
     Ok(cleared)
 }

@@ -6,7 +6,8 @@ use crate::{
     jobs::application::context::JobAdmissionContext,
 };
 
-use crate::jobs::admission::service::{submit_job_impl, JobAdmissionError, JobAdmissionErrorKind};
+use crate::jobs::admission::service::submit_job_impl;
+use crate::jobs::admission_error::{JobAdmissionError, JobAdmissionErrorKind};
 
 pub(crate) async fn submit_job(
     State(state): State<JobAdmissionContext>,

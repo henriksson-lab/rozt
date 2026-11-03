@@ -361,6 +361,48 @@ pub(crate) fn validate_definition_registry() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod registry_integration_tests {
+    use super::*;
+
+    #[test]
+    fn scientific_resolution_is_selected_by_registered_definitions() {
+        validate_definition_registry().unwrap();
+        for entry in DEFINITION_REGISTRY.entries {
+            let installed = DEFINITION_REGISTRY
+                .resolution(entry.descriptor.kind.id())
+                .unwrap();
+            assert_eq!(installed.hydrate as usize, entry.resolution.hydrate as usize);
+            assert_eq!(installed.primary as usize, entry.resolution.primary as usize);
+            assert_eq!(installed.additional as usize, entry.resolution.additional as usize);
+        }
+    }
+
+    #[cfg(feature = "job-registration")]
+    #[test]
+    fn registration_definition_preserves_every_ordered_batch_input() {
+        use newvolim_protocol::{DatasetId, DatasetInputRef, InputRole};
+
+        let selected = ["fixed", "moving-a", "moving-b"]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, id)| DatasetInputRef {
+                dataset_id: DatasetId(id.into()),
+                expected_version: None,
+                role: InputRole(if ordinal == 0 { "fixed" } else { "moving" }.into()),
+                ordinal: ordinal as u32,
+            })
+            .collect::<Vec<_>>();
+        let callback = DEFINITION_REGISTRY
+            .reduce_batch_callback(BuiltinJobDefinition::RegisterMerge.id())
+            .unwrap()
+            .unwrap();
+        let (primary, payload) = callback(serde_json::json!({}), &selected).unwrap();
+        assert_eq!(primary.dataset_id.0, "fixed");
+        assert_eq!(payload["movingDatasets"], serde_json::json!(["moving-a", "moving-b"]));
+    }
+}
+
 fn canonical_payload<D: TypedJobDefinition>(value: Value) -> Result<Value, String> {
     let payload = decode_job_payload::<D>(D::KIND.id(), value)?;
     serde_json::to_value(payload).map_err(|error| error.to_string())

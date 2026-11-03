@@ -3,9 +3,9 @@ use crate::jobs::admission::store_port::AdmissionStorePort;
 use crate::jobs::repository::{
     domain::ResolvedJobInput,
     lifecycle::commit_projection_transition,
-    monitor::JobMonitor,
     persistence::{now_ms, read_json, validate_store_id, write_json_atomic},
     policy::MANIFEST_SCHEMA_VERSION,
+    records::JobMonitor,
     records::StoredJob,
     upload_lease::acquire_upload_lease,
 };

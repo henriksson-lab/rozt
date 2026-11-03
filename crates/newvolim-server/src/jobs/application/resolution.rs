@@ -77,16 +77,16 @@ pub(crate) async fn resolve_compatibility(
         .map_err(|error| {
             let (kind, message) = error.into_parts();
             let kind = match kind {
-                crate::jobs::admission::service::JobAdmissionErrorKind::Invalid => {
+                crate::jobs::admission_error::JobAdmissionErrorKind::Invalid => {
                     CompatibilityErrorKind::Invalid
                 }
-                crate::jobs::admission::service::JobAdmissionErrorKind::Conflict => {
+                crate::jobs::admission_error::JobAdmissionErrorKind::Conflict => {
                     CompatibilityErrorKind::Conflict
                 }
-                crate::jobs::admission::service::JobAdmissionErrorKind::Unavailable => {
+                crate::jobs::admission_error::JobAdmissionErrorKind::Unavailable => {
                     CompatibilityErrorKind::Unavailable
                 }
-                crate::jobs::admission::service::JobAdmissionErrorKind::Internal => {
+                crate::jobs::admission_error::JobAdmissionErrorKind::Internal => {
                     CompatibilityErrorKind::Internal
                 }
             };

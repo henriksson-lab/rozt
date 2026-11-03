@@ -276,29 +276,6 @@ mod tests {
     }
 
     #[test]
-    fn scientific_resolution_is_selected_by_registered_definitions() {
-        crate::jobs::definitions::validate_definition_registry().unwrap();
-        for entry in crate::jobs::definitions::DEFINITION_REGISTRY.entries {
-            let id = entry.descriptor.kind.id();
-            let installed = crate::jobs::definitions::DEFINITION_REGISTRY
-                .resolution(id)
-                .unwrap();
-            assert_eq!(
-                installed.hydrate as usize,
-                entry.resolution.hydrate as usize
-            );
-            assert_eq!(
-                installed.primary as usize,
-                entry.resolution.primary as usize
-            );
-            assert_eq!(
-                installed.additional as usize,
-                entry.resolution.additional as usize
-            );
-        }
-    }
-
-    #[test]
     fn admission_orchestration_has_no_scientific_definition_switch() {
         let admission = include_str!("../admission/service.rs");
         let compatibility = include_str!("../application/resolution.rs");
@@ -307,32 +284,5 @@ mod tests {
             assert!(!source.contains("SubmissionPolicy"));
             assert!(!source.contains("BuiltinJobDefinition::"));
         }
-    }
-
-    #[cfg(feature = "job-registration")]
-    #[test]
-    fn registration_definition_preserves_every_ordered_batch_input() {
-        use newvolim_protocol::{DatasetId, DatasetInputRef, InputRole};
-
-        let selected = ["fixed", "moving-a", "moving-b"]
-            .into_iter()
-            .enumerate()
-            .map(|(ordinal, id)| DatasetInputRef {
-                dataset_id: DatasetId(id.into()),
-                expected_version: None,
-                role: InputRole(if ordinal == 0 { "fixed" } else { "moving" }.into()),
-                ordinal: ordinal as u32,
-            })
-            .collect::<Vec<_>>();
-        let callback = crate::jobs::definitions::DEFINITION_REGISTRY
-            .reduce_batch_callback(BuiltinJobDefinition::RegisterMerge.id())
-            .unwrap()
-            .unwrap();
-        let (primary, payload) = callback(serde_json::json!({}), &selected).unwrap();
-        assert_eq!(primary.dataset_id.0, "fixed");
-        assert_eq!(
-            payload["movingDatasets"],
-            serde_json::json!(["moving-a", "moving-b"])
-        );
     }
 }

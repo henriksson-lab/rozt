@@ -4,7 +4,8 @@ use super::compatibility::{
     CompatibilityErrorKind,
 };
 use super::resolution::resolve_compatibility;
-use crate::jobs::admission::service::{submit_job_impl, JobAdmissionErrorKind};
+use crate::jobs::admission::service::submit_job_impl;
+use crate::jobs::admission_error::JobAdmissionErrorKind;
 use newvolim_protocol::{
     DatasetInputRef, JobBatchMode, JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary,
     JobCompatibilityRequest, JobInputSelection, JobOutputTarget, JobSubmission,

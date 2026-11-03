@@ -5,6 +5,7 @@
 //! objects.
 
 mod model;
+mod image_metadata_adapter;
 pub mod ports;
 pub use ports::PropertyMutationReceipt;
 

@@ -90,9 +90,52 @@ pub(crate) type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHin
 
 /// The read-only authority a definition may use while turning a launch request into scientific
 /// inputs.  Durable job storage, leasing, publication and cleanup are deliberately absent.
+pub(crate) trait DatasetResolutionPort: Send + Sync {
+    fn dataset_list(
+        &self,
+    ) -> Result<newvolim_protocol::DatasetList, crate::catalog::service::CatalogAccessError>;
+    fn resolve_canonical_dataset_record(
+        &self,
+        locator: &str,
+    ) -> Result<
+        (newvolim_protocol::CanonicalDatasetId, String, PathBuf),
+        crate::catalog::service::CatalogAccessError,
+    >;
+    fn resolve_dataset_record(
+        &self,
+        locator: &str,
+    ) -> Result<
+        (newvolim_protocol::DatasetId, String, PathBuf),
+        crate::catalog::service::CatalogAccessError,
+    >;
+    fn resolve_dataset(
+        &self,
+        locator: &str,
+    ) -> Result<PathBuf, crate::catalog::service::CatalogAccessError>;
+    fn resolve_features(
+        &self,
+        locator: &str,
+    ) -> Result<PathBuf, crate::catalog::service::CatalogAccessError>;
+    fn dataset_version(&self, dataset: &str) -> Result<newvolim_protocol::DatasetVersion, String>;
+    fn source_revision(&self, dataset: &str, root: &Path) -> Result<String, String>;
+    fn session_for(
+        &self,
+        dataset: &str,
+        root: &Path,
+    ) -> Result<newvolim_portable::session::LocalSession, String>;
+}
+
+pub(crate) trait ResolutionAnnotationPort: Send + Sync {
+    fn annotation_layers(
+        &self,
+        dataset: &str,
+        root: &Path,
+    ) -> Result<Vec<crate::annotation_store::layer::AnnotationLayer>, String>;
+}
+
 pub(crate) trait JobResolutionPort: Send + Sync {
-    fn datasets(&self) -> &crate::jobs::application::context::DatasetResolverContext;
-    fn compatibility(&self) -> &crate::jobs::application::context::JobCompatibilityContext;
+    fn datasets(&self) -> &dyn DatasetResolutionPort;
+    fn compatibility(&self) -> &dyn ResolutionAnnotationPort;
     fn completed_upload_root(&self, id: &str, owner: &str) -> Result<PathBuf, String>;
     fn annotation_snapshot(
         &self,
@@ -127,25 +170,25 @@ pub(crate) type HydrateSubmissionCallback =
         &dyn JobResolutionPort,
         &str,
         &mut newvolim_protocol::JobSubmission,
-    ) -> Result<(), crate::jobs::admission::service::JobAdmissionError>;
+    ) -> Result<(), crate::jobs::admission_error::JobAdmissionError>;
 pub(crate) type ResolvePrimaryInputCallback =
     fn(
         &dyn JobResolutionPort,
         &str,
         &mut newvolim_protocol::JobSubmission,
-    ) -> Result<ResolvedPrimaryInput, crate::jobs::admission::service::JobAdmissionError>;
+    ) -> Result<ResolvedPrimaryInput, crate::jobs::admission_error::JobAdmissionError>;
 pub(crate) type ResolveAdditionalInputsCallback =
     fn(
         &dyn JobResolutionPort,
         &mut newvolim_protocol::JobSubmission,
-    ) -> Result<ResolvedAdditionalInputs, crate::jobs::admission::service::JobAdmissionError>;
+    ) -> Result<ResolvedAdditionalInputs, crate::jobs::admission_error::JobAdmissionError>;
 pub(crate) type ResolveAnnotationsCallback = fn(
     &dyn JobResolutionPort,
     &newvolim_protocol::JobSubmission,
     &Path,
 ) -> Result<
     Option<Vec<crate::annotation_store::layer::AnnotationLayer>>,
-    crate::jobs::admission::service::JobAdmissionError,
+    crate::jobs::admission_error::JobAdmissionError,
 >;
 
 /// Definition-owned scientific resolution callbacks.  The generic admission service invokes

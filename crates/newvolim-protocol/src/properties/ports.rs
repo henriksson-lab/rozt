@@ -8,7 +8,6 @@ use super::{
     PropertyDefinition, PropertyPatch, PropertyQueryRequest, PropertyReadRequest, PropertyRow,
     PropertyScope, PropertySelection, PropertySubject, PropertySubjectKind,
 };
-
 pub trait PropertySubjectAdapter {
     fn property_subject(&self) -> PropertySubject;
 }

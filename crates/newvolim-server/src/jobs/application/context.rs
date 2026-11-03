@@ -19,8 +19,6 @@ use crate::{
     upload_store::UploadStore,
 };
 
-use super::store_service::JobApplicationStore;
-
 #[derive(Clone)]
 pub(crate) struct DatasetResolverContext {
     query: CatalogQuery,
@@ -101,6 +99,50 @@ impl DatasetResolverContext {
     }
 }
 
+impl crate::jobs::definitions::model::DatasetResolutionPort for DatasetResolverContext {
+    fn dataset_list(&self) -> Result<newvolim_protocol::DatasetList, CatalogAccessError> {
+        self.dataset_list()
+    }
+
+    fn resolve_canonical_dataset_record(
+        &self,
+        locator: &str,
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
+        self.resolve_canonical_dataset_record(locator)
+    }
+
+    fn resolve_dataset_record(
+        &self,
+        locator: &str,
+    ) -> Result<(newvolim_protocol::DatasetId, String, PathBuf), CatalogAccessError> {
+        self.resolve_dataset_record(locator)
+    }
+
+    fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
+        self.resolve_dataset(locator)
+    }
+
+    fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
+        self.resolve_features(locator)
+    }
+
+    fn dataset_version(&self, dataset: &str) -> Result<newvolim_protocol::DatasetVersion, String> {
+        self.dataset_version(dataset)
+    }
+
+    fn source_revision(&self, dataset: &str, root: &std::path::Path) -> Result<String, String> {
+        self.source_revision(dataset, root)
+    }
+
+    fn session_for(
+        &self,
+        dataset: &str,
+        root: &std::path::Path,
+    ) -> Result<newvolim_portable::session::LocalSession, String> {
+        self.session_for(dataset, root)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct JobCompatibilityContext {
     resolver: DatasetResolverContext,
@@ -142,6 +184,16 @@ impl JobCompatibilityContext {
     }
     pub(crate) fn definitions(&self) -> Vec<newvolim_protocol::JobDefinitionSummary> {
         self.jobs.definitions()
+    }
+}
+
+impl crate::jobs::definitions::model::ResolutionAnnotationPort for JobCompatibilityContext {
+    fn annotation_layers(
+        &self,
+        dataset: &str,
+        root: &std::path::Path,
+    ) -> Result<Vec<crate::annotation_store::layer::AnnotationLayer>, String> {
+        self.annotation_layers(dataset, root)
     }
 }
 
@@ -382,7 +434,7 @@ impl JobDraftStoreContext {
 
 #[derive(Clone)]
 pub(crate) struct JobControlContext {
-    store: JobApplicationStore,
+    jobs: JobStore,
     audit: AuditEventStore,
     clears: JobClearStore,
     blocking_work: BlockingWorkLimiter,
@@ -396,15 +448,15 @@ impl JobControlContext {
         blocking_work: BlockingWorkLimiter,
     ) -> Self {
         Self {
-            store: JobApplicationStore::new(jobs),
+            jobs,
             audit,
             clears,
             blocking_work,
         }
     }
 
-    pub(in crate::jobs::application) fn store(&self) -> &JobApplicationStore {
-        &self.store
+    pub(in crate::jobs::application) fn jobs(&self) -> &JobStore {
+        &self.jobs
     }
 
     pub(in crate::jobs::application) fn audit(&self) -> &AuditEventStore {
@@ -421,20 +473,17 @@ impl JobControlContext {
 
 #[derive(Clone)]
 pub(crate) struct JobPreviewContext {
-    store: JobApplicationStore,
+    jobs: JobStore,
     features: FeatureStore,
 }
 
 impl JobPreviewContext {
     pub(crate) fn new(jobs: JobStore, features: FeatureStore) -> Self {
-        Self {
-            store: JobApplicationStore::new(jobs),
-            features,
-        }
+        Self { jobs, features }
     }
 
-    pub(in crate::jobs::application) fn store(&self) -> &JobApplicationStore {
-        &self.store
+    pub(in crate::jobs::application) fn jobs(&self) -> &JobStore {
+        &self.jobs
     }
 
     pub(in crate::jobs::application) fn features(&self) -> &FeatureStore {

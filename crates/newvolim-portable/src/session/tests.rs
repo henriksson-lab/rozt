@@ -982,11 +982,13 @@ fn image_instance_is_bound_to_its_own_dataset_with_rigid_placement() {
     let original_source = session.layer_scene.sources.get(&second).unwrap().clone();
     let q = std::f64::consts::FRAC_1_SQRT_2;
     let pose = newvolim_scene::RigidPlacement::new([0., 0., q, q], [12., 13., 14.]).unwrap();
-    session.set_image_layer_placement(second, pose).unwrap();
+    session
+        .set_image_layer_placement(second, pose)
+        .unwrap();
     let placed = session.layer_channels()[1].clone();
     assert_eq!(placed.source_transform, authored);
     assert_eq!(placed.transform.translation, authored.translation);
-    assert_eq!(placed.transform.placement, pose);
+    assert_eq!(placed.transform.placement, pose.into());
     assert_eq!(
         session.layer_scene.sources.get(&second).unwrap(),
         &original_source
@@ -994,10 +996,10 @@ fn image_instance_is_bound_to_its_own_dataset_with_rigid_placement() {
     let level_transform = session.portable_layer_level_transform(second, 0).unwrap();
     assert_eq!(level_transform.scale, placed.transform.scale);
     assert_eq!(level_transform.translation, placed.transform.translation);
-    assert_eq!(level_transform.placement, placed.transform.placement);
+    assert_eq!(level_transform.placement, placed.transform.placement.into());
     assert_eq!(
         session.layer_channels()[0].transform.placement,
-        newvolim_scene::RigidPlacement::IDENTITY
+        newvolim_scene::RigidPlacement::IDENTITY.into()
     );
     session
         .set_image_layer_placement(second, newvolim_scene::RigidPlacement::IDENTITY)

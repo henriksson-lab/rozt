@@ -1556,7 +1556,7 @@ fn huge_shards_without_a_pyramid_are_refused_up_front_in_3d_and_2d() {
     let plan = demand_scene_plan_only(&session, request, None)
         .err()
         .unwrap();
-    assert_eq!(plan, reason);
+    assert_eq!(plan, reason.into());
 
     // A fitted 2D view crosses 48 distinct shards (6.3 GB); a zoomed-in one stays under the
     // budget. Only the plans are checked: decoding even a few such shards is slow.
