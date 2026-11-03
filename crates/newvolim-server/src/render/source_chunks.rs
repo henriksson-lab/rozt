@@ -7,11 +7,14 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use axum::body::{Body, Bytes};
+use http_body::{Frame, SizeHint};
 use newvolim_portable::{
     render::demand::{layer_chunk_native_plane, layer_chunk_words},
     session::{LocalSession, NativeChunkScalar},
@@ -226,9 +229,36 @@ pub struct AdmittedSourceBytes {
     lease: SourceByteLease,
 }
 
-enum SourceBodyState {
-    Data(AdmittedSourceBytes),
-    Lease(SourceByteLease),
+/// A one-frame response body with an exact size hint that owns its byte-admission lease until
+/// Hyper has sent or dropped the body.
+///
+/// `Body::from_stream` reports an unknown size. With Tower's compression middleware the previous
+/// two-state stream produced an empty compressed HTTP reply even though the same route succeeded
+/// without `Accept-Encoding`. This body has the same lifetime authority but the exact single-frame
+/// contract that the response actually uses.
+struct LeasedFullBody {
+    data: Option<Bytes>,
+    _lease: SourceByteLease,
+}
+
+impl http_body::Body for LeasedFullBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.get_mut().data.take().map(|data| Ok(Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.data.as_ref().map_or(0, |data| data.len() as u64))
+    }
 }
 
 impl<T> AdmittedSourceBatch<T> {
@@ -245,18 +275,10 @@ impl AdmittedSourceBytes {
     /// Hyper polls completion or drops the body. Response buffering therefore remains inside the
     /// same process-wide memory authority as decoding and encoding.
     pub fn into_body(self) -> Body {
-        let stream =
-            futures_util::stream::unfold(Some(SourceBodyState::Data(self)), |state| async move {
-                match state {
-                    Some(SourceBodyState::Data(admitted)) => Some((
-                        Ok::<Bytes, Infallible>(Bytes::from(admitted.bytes)),
-                        Some(SourceBodyState::Lease(admitted.lease)),
-                    )),
-                    Some(SourceBodyState::Lease(_lease)) => None,
-                    None => None,
-                }
-            });
-        Body::from_stream(stream)
+        Body::new(LeasedFullBody {
+            data: Some(Bytes::from(self.bytes)),
+            _lease: self.lease,
+        })
     }
 }
 
@@ -679,6 +701,7 @@ impl SourceChunkService {
 
 #[cfg(test)]
 mod tests {
+    use http_body::Body as _;
     use newvolim_portable::session::ChunkTransportBudget;
     use newvolim_protocol::{Axis3, OrthogonalPlane, RenderStreamId, SourceIdentity, Xyz};
 
@@ -749,6 +772,33 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn admitted_response_is_one_exact_frame_and_holds_its_byte_lease() {
+        let service = SourceChunkService::new(super::SourceChunkServiceConfig {
+            maximum_concurrent_bytes: 64,
+            decode_threads: 1,
+        })
+        .unwrap();
+        let lease = super::admit_bytes(
+            &service.state.admission,
+            ChunkTransportBudget {
+                decoded_bytes: 4,
+                response_bytes: 4,
+            },
+        )
+        .unwrap();
+        let body = super::AdmittedSourceBatch {
+            value: (),
+            _lease: lease,
+        }
+        .into_bytes(vec![1, 2, 3, 4])
+        .into_body();
+        assert_eq!(body.size_hint().exact(), Some(4));
+        assert_eq!(*service.state.admission.in_use.lock().unwrap(), 12);
+        drop(body);
+        assert_eq!(*service.state.admission.in_use.lock().unwrap(), 0);
     }
 
     #[test]

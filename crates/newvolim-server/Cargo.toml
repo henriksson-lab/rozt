@@ -93,6 +93,7 @@ arrow-schema = "59.2"
 anyhow = "1"
 bytes = "1"
 futures-util = "0.3"
+http-body = "1"
 blockflow = { path = "../../../blockflow", features = ["sam", "zarr"] }
 blockflow-progress = { path = "../../../blockflow/crates/blockflow-progress" }
 blockflow-embedding = { path = "../../../blockflow/crates/blockflow-embedding", optional = true }
