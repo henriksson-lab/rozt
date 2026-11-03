@@ -372,7 +372,8 @@ impl ProofreadController {
                         z: request.sample_xyz[2],
                         t: request.timepoint,
                     },
-                )?;
+                )
+                .map_err(ProofreadEditFailure::Contract)?;
                 let value = get_route(&inspect).await.ok();
                 Ok((response, value))
             }
