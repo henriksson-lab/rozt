@@ -12,10 +12,9 @@ impl Session {
         let Some(dataset) = self.identity.dataset().get() else {
             return;
         };
-        let Some(request_identity) = self.workspace_requests.identity() else {
+        let Some(mut request_identity) = self.workspace_requests.identity() else {
             return;
         };
-        let annotations = self.resources.annotations();
         let origin = self.identity.origin().get();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -33,6 +32,7 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(descriptor) => {
+                    let mut upgraded_provisional = false;
                     if !self.workspace_requests.accepts_metadata(&request_identity) {
                         return;
                     }
@@ -48,18 +48,35 @@ impl Session {
                         {
                             // The catalogue publishes an empty-fingerprint authority while its
                             // background metadata scan continues. Rotate to a fresh exact owner;
-                            // that atomically cancels this provisional request scope. Re-fetch the
-                            // descriptor under the exact authority rather than allowing data from
-                            // this old request to enter exact-authority caches.
-                            if self.activate_dataset_authority(exact_authority) {
-                                self.bootstrap_active_dataset(dataset, false);
+                            // that atomically cancels this provisional request scope. The response
+                            // itself proves the exact authority, so apply it once to the new owner
+                            // instead of fetching the same descriptor a second time.
+                            if !self.activate_dataset_authority(exact_authority) {
+                                return;
                             }
+                            self.prepare_active_dataset(dataset.clone(), false);
+                            let Some(exact_identity) = self.workspace_requests.identity() else {
+                                return;
+                            };
+                            if !exact_identity
+                                .tab_id
+                                .authority
+                                .matches_descriptor(&descriptor)
+                            {
+                                self.fail(
+                                    "The exact dataset authority did not match its descriptor",
+                                );
+                                return;
+                            }
+                            request_identity = exact_identity;
+                            upgraded_provisional = true;
+                        } else {
+                            self.fail("The dataset publication changed while it was opening; refresh the dataset catalogue");
+                            self.rescan_datasets(false);
                             return;
                         }
-                        self.fail("The dataset publication changed while it was opening; refresh the dataset catalogue");
-                        self.rescan_datasets(false);
-                        return;
                     }
+                    let annotations = self.resources.annotations();
                     let layers = descriptor.layers.clone();
                     self.constrain_layout_to_shape(descriptor.voxel_shape_xyz);
                     self.resources.workspace().geometry_loaded(
@@ -189,6 +206,9 @@ impl Session {
                         }
                     }
                     self.try_apply_pending_shared_view();
+                    if upgraded_provisional {
+                        self.bootstrap_exact_dataset_services(dataset, false);
+                    }
                 }
                 Err(message) => {
                     if self.workspace_requests.accepts_metadata(&request_identity) {

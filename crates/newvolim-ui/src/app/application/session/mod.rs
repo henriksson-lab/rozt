@@ -667,6 +667,26 @@ impl Session {
     /// Complete bootstrap for a newly activated owner. Publication reconciliation and ordinary
     /// tab opening deliberately share this exact sequence.
     pub(in crate::app) fn bootstrap_active_dataset(self, route_name: String, had_cached: bool) {
+        self.prepare_active_dataset(route_name.clone(), had_cached);
+        self.refresh_layers();
+        // A direct dataset URL starts with the catalog's deliberately weak authority while the
+        // background scan is still hashing metadata. Only the image descriptor may run under
+        // that authority: it is the proof which upgrades the tab to an exact immutable revision.
+        // Starting feature, annotation, settings and socket work here creates a thundering herd
+        // against the same cold network dataset, only to cancel every response when the exact
+        // authority replaces this owner. The descriptor completion continues bootstrap directly
+        // under the exact owner without fetching the same descriptor twice.
+        if self
+            .workspace_requests
+            .identity()
+            .is_some_and(|identity| identity.tab_id.authority.is_provisional())
+        {
+            return;
+        }
+        self.bootstrap_exact_dataset_services(route_name, had_cached);
+    }
+
+    pub(in crate::app) fn prepare_active_dataset(self, route_name: String, had_cached: bool) {
         // The first orthogonal response decides whether this dataset has a volume. Starting from
         // Grid makes a later 3D dataset predictable without speculatively rendering one now.
         if !had_cached {
@@ -697,21 +717,13 @@ impl Session {
                         .pending_shared_view()
                         .is_none(),
             ));
-        self.refresh_layers();
-        // A direct dataset URL starts with the catalog's deliberately weak authority while the
-        // background scan is still hashing metadata. Only the image descriptor may run under
-        // that authority: it is the proof which upgrades the tab to an exact immutable revision.
-        // Starting feature, annotation, settings and socket work here creates a thundering herd
-        // against the same cold network dataset, only to cancel every response when the exact
-        // authority replaces this owner. `refresh_layers` performs the upgrade and calls this
-        // method again under the exact authority.
-        if self
-            .workspace_requests
-            .identity()
-            .is_some_and(|identity| identity.tab_id.authority.is_provisional())
-        {
-            return;
-        }
+    }
+
+    pub(in crate::app) fn bootstrap_exact_dataset_services(
+        self,
+        route_name: String,
+        had_cached: bool,
+    ) {
         self.refresh_movies();
         self.refresh_bookmarks();
         self.sam_actions().refresh_sam_work_areas();
