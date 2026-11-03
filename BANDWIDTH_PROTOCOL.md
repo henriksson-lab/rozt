@@ -38,8 +38,10 @@ Measured against the release server before this work:
   negotiation. Only fingerprinted assets are immutable; `index.html`, helpers and every `/v1/`
   response retain representation-appropriate validation.
 - Compress sizable typed JSON at the typed route boundary. The catalog additionally has an exact
-  body validator. Direct dataset URLs resolve a partial one-record catalog; the complete catalog
-  hydrates once when the browser or Jobs dataset selectors need it.
+  body validator. Direct dataset URLs resolve a partial one-record catalog and its exact source
+  revision through the same cache used by image descriptors; they do not mount a provisional tab
+  or transfer the complete catalog. The complete catalog hydrates once when the browser or Jobs
+  dataset selectors need it.
 - Preserve `RZC1` native scalar fragments. Source plans and fragments are single-flight. At high
   magnification, fixed transport regions crop from the decoded server chunk cache, avoiding
   whole-512x512-plane transfer for a small visible area.
@@ -76,6 +78,9 @@ Measured against the release server before this work:
   representation with `public, max-age=31536000, immutable`; `index.html` remains `no-cache`.
 - The catalog negotiates gzip with `Vary: accept-encoding`, publishes a weak semantic ETag that is
   valid across content codings, and returns `304 Not Modified` for a matching validator.
+- A direct open requests only its exact one-record catalog before dataset bootstrap. The guarded
+  provisional fallback requests only the descriptor, then starts features, annotations, settings
+  and rendering under the exact authority; superseded cold requests are never launched.
 - All 95 release protocol tests pass, including columnar embedding byte budgets, adaptive label
   encoding selection, corrupt/version rejection, and render-envelope v5 compatibility checks.
 - Focused release tests pass for fixed high-zoom subtiles, decoded-full versus transmitted-crop
