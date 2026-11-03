@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import time
 import unittest
 
 
@@ -73,6 +74,9 @@ class InterceptionTests(unittest.TestCase):
         client = regression.DevTools.__new__(regression.DevTools)
         client.failed_request = None
         client.source_requests = []
+        client.api_requests = []
+        client.api_responses = []
+        client.started_at = time.monotonic()
         client.console_errors = []
         client.fetch_interception_disabled = False
         client.fault_mode = "http-503"
