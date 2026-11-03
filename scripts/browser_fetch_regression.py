@@ -70,6 +70,8 @@ class DevTools:
         self.next_id = 1
         self.failed_request: dict[str, object] | None = None
         self.source_requests: list[dict[str, object]] = []
+        self.api_requests: list[dict[str, object]] = []
+        self.api_responses: list[dict[str, object]] = []
         self.console_errors: list[str] = []
         self.fetch_interception_disabled = False
         self.fault_mode = fault_mode
@@ -105,6 +107,10 @@ class DevTools:
             request = params.get("request", {})
             assert isinstance(request, dict)
             url = str(request.get("url", ""))
+            if "/v1/" in url:
+                self.api_requests.append(
+                    {"url": url, "method": request.get("method")}
+                )
             if SOURCE_CHUNK_ROUTE in url:
                 headers = request.get("headers", {})
                 assert isinstance(headers, dict)
@@ -119,6 +125,15 @@ class DevTools:
                             for name, value in headers.items()
                         ),
                     }
+                )
+        elif method == "Network.responseReceived":
+            assert isinstance(params, dict)
+            response = params.get("response", {})
+            assert isinstance(response, dict)
+            url = str(response.get("url", ""))
+            if "/v1/" in url:
+                self.api_responses.append(
+                    {"url": url, "status": response.get("status")}
                 )
         elif method == "Fetch.requestPaused":
             assert isinstance(params, dict)
@@ -342,6 +357,8 @@ def run_case(
         outcome["faultMode"] = fault_mode
         outcome["failedRequest"] = client.failed_request
         outcome["sourceRequestCount"] = len(client.source_requests)
+        outcome["apiRequests"] = client.api_requests
+        outcome["apiResponses"] = client.api_responses
         outcome["consoleErrors"] = client.console_errors
         failed = client.failed_request
         outcome["failedRequestRetried"] = bool(

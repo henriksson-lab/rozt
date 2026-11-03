@@ -40,7 +40,7 @@ impl DatasetAuthority {
         format!("dataset-v{};", self.publication.get())
     }
 
-    fn is_provisional(&self) -> bool {
+    pub(crate) fn is_provisional(&self) -> bool {
         self.source_revision == self.provisional_source_revision()
     }
 
