@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use newvolim_scene::authoring::Annotation;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use super::schema::{
     DENSE_REGION, ORTHOGONAL_PLANE, PROPERTIES, ROZT_SCHEMA, SEMANTIC, STROKE_WIDTH, T_EXTENT,

@@ -81,11 +81,7 @@ impl SliceNavigationGesture {
         self.active_pointer
     }
 
-    pub(crate) fn replace_last(
-        &mut self,
-        pointer: i32,
-        client: [i32; 2],
-    ) -> Option<[i32; 2]> {
+    pub(crate) fn replace_last(&mut self, pointer: i32, client: [i32; 2]) -> Option<[i32; 2]> {
         if !self.tracks(pointer) {
             return None;
         }
@@ -118,12 +114,7 @@ impl SliceNavigationGesture {
     }
 }
 
-pub(crate) fn wheel_zoom(
-    current: f64,
-    delta_y: f64,
-    sensitivity: f64,
-    minimum: f64,
-) -> f64 {
+pub(crate) fn wheel_zoom(current: f64, delta_y: f64, sensitivity: f64, minimum: f64) -> f64 {
     if !current.is_finite() || !delta_y.is_finite() {
         return current.max(minimum);
     }
@@ -141,7 +132,11 @@ mod tests {
         assert!(analysis.iter().all(|adapter| full.contains(adapter)));
         let positions = analysis
             .iter()
-            .map(|adapter| full.iter().position(|candidate| candidate == adapter).unwrap())
+            .map(|adapter| {
+                full.iter()
+                    .position(|candidate| candidate == adapter)
+                    .unwrap()
+            })
             .collect::<Vec<_>>();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(!SlicePaneCapabilities::ANALYSIS.has(SlicePaneAdapter::Tools));

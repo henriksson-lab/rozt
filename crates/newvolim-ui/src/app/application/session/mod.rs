@@ -1,50 +1,89 @@
 //! Composition owner for one browser user session.
 
 #[cfg(feature = "ui-page-analysis")]
+#[path = "analysis/analysis_inspector_controller.rs"]
 pub(in crate::app) mod analysis_inspector_controller;
+#[path = "annotation/annotation_controller.rs"]
 mod annotation_controller;
+#[path = "annotation/annotation_editors.rs"]
 mod annotation_editors;
+#[path = "annotation/annotation_mutation_controller.rs"]
 mod annotation_mutation_controller;
+#[path = "annotation/annotation_placement.rs"]
 mod annotation_placement;
+#[path = "annotation/annotations.rs"]
 mod annotations;
 mod capabilities;
+#[path = "catalog/catalog_controller.rs"]
 pub(in crate::app) mod catalog_controller;
 mod feature_manifest_controller;
+#[path = "analysis/gating.rs"]
 mod gating;
+#[path = "lifecycle/identity_store.rs"]
 mod identity_store;
+#[path = "annotation/instance_annotations.rs"]
 mod instance_annotations;
+#[path = "annotation/instance_overlays.rs"]
 pub(in crate::app) mod instance_overlays;
+#[path = "jobs/job_controller.rs"]
 mod job_controller;
+#[path = "jobs/jobs.rs"]
 mod jobs;
+#[path = "segmentation/label_inspection_controller.rs"]
 mod label_inspection_controller;
+#[path = "segmentation/labels.rs"]
 mod labels;
+#[path = "annotation/layer_loader.rs"]
 mod layer_loader;
+#[path = "lifecycle/lifecycle.rs"]
 mod lifecycle;
+#[path = "lifecycle/lifecycle_coordinators.rs"]
 mod lifecycle_coordinators;
+#[path = "analysis/measurement_request_controller.rs"]
 mod measurement_request_controller;
+#[path = "analysis/measurements.rs"]
 mod measurements;
+#[path = "catalog/metadata_controller.rs"]
 pub(in crate::app) mod metadata_controller;
+#[path = "movie/movie_playback_controller.rs"]
 mod movie_playback_controller;
+#[path = "movie/movie_request_controller.rs"]
 mod movie_request_controller;
+#[path = "movie/movies.rs"]
 mod movies;
+#[path = "analysis/object_interaction_controller.rs"]
 mod object_interaction_controller;
+#[path = "analysis/object_query_controller.rs"]
 mod object_query_controller;
 #[cfg(feature = "ui-page-plates")]
+#[path = "analysis/plate_statistics_controller.rs"]
 pub(in crate::app) mod plate_statistics_controller;
+#[path = "segmentation/proofread.rs"]
 mod proofread;
+#[path = "segmentation/proofread_controller.rs"]
 mod proofread_controller;
+#[path = "rendering/raw_plane_controller.rs"]
 pub(in crate::app) mod raw_plane_controller;
 mod render;
+#[path = "rendering/render_lifecycle.rs"]
 mod render_lifecycle;
+#[path = "lifecycle/requests.rs"]
 mod requests;
+#[path = "lifecycle/resources.rs"]
 mod resources;
+#[path = "annotation/review_controller.rs"]
 mod review_controller;
 #[cfg(any(feature = "ui-ribbon-sam", feature = "ui-overlay-sam"))]
 mod sam;
+#[path = "rendering/scene.rs"]
 mod scene;
+#[path = "segmentation/segment_map_controller.rs"]
 mod segment_map_controller;
+#[path = "segmentation/segmentation_trash_controller.rs"]
 mod segmentation_trash_controller;
+#[path = "lifecycle/shell_controller.rs"]
 mod shell_controller;
+#[path = "rendering/surface_controller.rs"]
 pub(in crate::app) mod surface_controller;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
@@ -52,8 +91,10 @@ pub(in crate::app) mod surface_controller;
     feature = "ui-pane-tracking",
     feature = "ui-overlay-tracking"
 ))]
+#[path = "tracking/tracking.rs"]
 mod tracking;
 #[cfg(feature = "ui-pane-tracking")]
+#[path = "tracking/tracking_panel_controller.rs"]
 pub(in crate::app) mod tracking_panel_controller;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
@@ -61,10 +102,13 @@ pub(in crate::app) mod tracking_panel_controller;
     feature = "ui-pane-tracking",
     feature = "ui-overlay-tracking"
 ))]
+#[path = "tracking/tracking_request_controller.rs"]
 mod tracking_request_controller;
 #[cfg(feature = "ui-ribbon-vessel")]
+#[path = "vessel/vessel_tracing.rs"]
 mod vessel_tracing;
 #[cfg(feature = "ui-ribbon-vessel")]
+#[path = "vessel/vessel_tracing_controller.rs"]
 mod vessel_tracing_controller;
 
 use crate::app::core::camera::rotate_xyz;
@@ -620,30 +664,41 @@ impl Session {
             }
             return;
         }
-        if !self.close_preserving_tab() {
-            return;
-        }
         let mut open_datasets = self.identity.open_datasets().get_untracked();
         if !open_datasets.contains(&dataset_key) {
             open_datasets.push(dataset_key.clone());
         }
-        self.identity
-            .dispatch(SessionIdentityCommand::OpenDatasetsChanged(open_datasets));
-        save_open_datasets(&self.identity.open_datasets().get_untracked());
-        self.route
-            .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
         let authority = crate::dataset_workspace::DatasetAuthority::from_record(
             self.identity.origin().get_untracked(),
             &record,
         );
-        if !self.activate_dataset_authority(authority) {
+        // A dataset switch is one observable transition. Previously the active identity was
+        // cleared, the tab list changed, the dataset page mounted, and only then the new identity
+        // appeared. Effects reacted to those intermediate states and started/cancelled unrelated
+        // work, while the clicked tab appeared late. Batch the owner switch and publish the tab,
+        // route and active identity together after the new authority is installed.
+        let activated = batch({
+            let route_name = route_name.clone();
+            let dataset_key = dataset_key.clone();
+            move || {
+                if !self.close_preserving_tab() || !self.activate_dataset_authority(authority) {
+                    return false;
+                }
+                self.identity
+                    .dispatch(SessionIdentityCommand::DatasetActivated {
+                        route_name,
+                        key: dataset_key,
+                        open_datasets,
+                    });
+                self.route
+                    .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
+                true
+            }
+        });
+        if !activated {
             return;
         }
-        self.identity
-            .dispatch(SessionIdentityCommand::ActiveDatasetChanged {
-                route_name: route_name.clone(),
-                key: dataset_key,
-            });
+        save_open_datasets(&self.identity.open_datasets().get_untracked());
         let had_cached = self
             .resources
             .workspace()

@@ -140,15 +140,12 @@ impl RigidPlacement {
         let q = self.rotation_xyzw;
         Self::new(
             [-q[0], -q[1], -q[2], q[3]],
-            self.inverse_rotate(self.translation_xyz).map(|value| -value),
+            self.inverse_rotate(self.translation_xyz)
+                .map(|value| -value),
         )
     }
 
-    pub fn rotate_about(
-        self,
-        delta_xyzw: [f64; 4],
-        pivot: [f64; 3],
-    ) -> Result<Self, String> {
+    pub fn rotate_about(self, delta_xyzw: [f64; 4], pivot: [f64; 3]) -> Result<Self, String> {
         if pivot.iter().any(|value| !value.is_finite()) {
             return Err("rotation pivot must be finite".into());
         }

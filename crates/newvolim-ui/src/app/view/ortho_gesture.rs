@@ -117,10 +117,9 @@ impl OrthoGestureController {
         if !self.tracks(pointer) {
             return false;
         }
-        self.navigation
-            .update_value(|navigation| {
-                navigation.cancel(pointer);
-            });
+        self.navigation.update_value(|navigation| {
+            navigation.cancel(pointer);
+        });
         self.pending_click.set_value(None);
         self.annotation_drag.set_value(None);
         self.sam_pick_mode.set_value(None);

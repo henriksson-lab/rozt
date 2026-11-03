@@ -121,6 +121,29 @@ fn mount_workspace_page(page: WorkspacePage) -> AnyView {
         })
 }
 
+/// Keep the catalog mounted while another page is visible, and key every other page by identity.
+///
+/// The catalog can contain thousands of DOM nodes. Destroying that tree synchronously inside a
+/// row's click handler made the click itself take seconds on large roots and also lost expansion,
+/// selection and scroll state. Hiding it makes the navigation commit constant-time. Other pages
+/// are comparatively small and retain normal keyed lifetime semantics.
+#[component]
+fn WorkspacePageHost(session: Session) -> impl IntoView {
+    view! {
+        <div style:display=move || if session.route.page.get() == WorkspacePage::Datasets { "contents" } else { "none" }>
+            <FrontPage/>
+        </div>
+        <For
+            each=move || {
+                let page = session.route.page.get();
+                (page != WorkspacePage::Datasets).then_some(page).into_iter().collect::<Vec<_>>()
+            }
+            key=|page| *page
+            children=move |page| mount_workspace_page(page)
+        />
+    }
+}
+
 #[component]
 fn DatasetPage() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -203,6 +226,10 @@ pub fn App() -> impl IntoView {
     // the bounded recovery path for changes made by another browser while this one was hidden;
     // never keep every dataset tab alive with an unconditional polling loop.
     window_event_listener(leptos::ev::focus, move |_| {
+        // A non-preserved WebGL framebuffer is deliberately used for fast high-DPI 2D motion.
+        // Browser-tab restoration must therefore invalidate pane presentation even when the
+        // scientific state and camera are unchanged.
+        session.dispatch_ui(crate::session_shell::SessionShellCommand::LayoutChanged);
         if session.identity.dataset().get_untracked().is_some() {
             session.refresh_object_reviews();
             session.refresh_label_reviews();
@@ -492,7 +519,7 @@ pub fn App() -> impl IntoView {
                 </Show>
                 <span class="origin">{move || session.identity.origin().get()}</span>
             </nav>
-            {move || mount_workspace_page(session.route.page.get())}
+            <WorkspacePageHost session=session/>
         </div>
     }
 }

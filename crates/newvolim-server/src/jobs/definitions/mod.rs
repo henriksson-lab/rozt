@@ -372,9 +372,18 @@ mod registry_integration_tests {
             let installed = DEFINITION_REGISTRY
                 .resolution(entry.descriptor.kind.id())
                 .unwrap();
-            assert_eq!(installed.hydrate as usize, entry.resolution.hydrate as usize);
-            assert_eq!(installed.primary as usize, entry.resolution.primary as usize);
-            assert_eq!(installed.additional as usize, entry.resolution.additional as usize);
+            assert_eq!(
+                installed.hydrate as usize,
+                entry.resolution.hydrate as usize
+            );
+            assert_eq!(
+                installed.primary as usize,
+                entry.resolution.primary as usize
+            );
+            assert_eq!(
+                installed.additional as usize,
+                entry.resolution.additional as usize
+            );
         }
     }
 
@@ -399,7 +408,10 @@ mod registry_integration_tests {
             .unwrap();
         let (primary, payload) = callback(serde_json::json!({}), &selected).unwrap();
         assert_eq!(primary.dataset_id.0, "fixed");
-        assert_eq!(payload["movingDatasets"], serde_json::json!(["moving-a", "moving-b"]));
+        assert_eq!(
+            payload["movingDatasets"],
+            serde_json::json!(["moving-a", "moving-b"])
+        );
     }
 }
 

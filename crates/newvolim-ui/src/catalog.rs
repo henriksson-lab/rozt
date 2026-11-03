@@ -46,6 +46,10 @@ pub struct CatalogStore {
     pub metadata_keys: Vec<ImageMetadataKeySummary>,
     pub plates: Vec<PlateListEntry>,
     pub revision: u64,
+    record_index: HashMap<CatalogDatasetKey, usize>,
+    entry_index: HashMap<CatalogDatasetKey, usize>,
+    route_index: HashMap<String, CatalogDatasetKey>,
+    ambiguous_routes: HashSet<String>,
 }
 
 impl CatalogStore {
@@ -57,13 +61,17 @@ impl CatalogStore {
         self.entries.clear();
         self.metadata_keys.clear();
         self.plates.clear();
+        self.record_index.clear();
+        self.entry_index.clear();
+        self.route_index.clear();
+        self.ambiguous_routes.clear();
         self.revision = 0;
     }
 
     pub fn apply_list(&mut self, list: DatasetList) {
         self.partial = list.partial;
         self.hydration_in_flight = false;
-        let records = list.records.clone();
+        let records = list.records;
         let mut sources = list.sources;
         if sources.is_empty() {
             sources.push(CatalogSource {
@@ -86,11 +94,75 @@ impl CatalogStore {
         self.metadata_keys = list.metadata_keys;
         self.plates = list.plates;
         self.revision = list.catalog_revision;
+        self.rebuild_indexes();
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.record_index = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                (
+                    CatalogDatasetKey {
+                        source_id: record.source_id.clone(),
+                        dataset_id: record.id.clone(),
+                    },
+                    index,
+                )
+            })
+            .collect();
+        self.entry_index = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (CatalogDatasetKey::from_entry(entry), index))
+            .collect();
+        self.route_index.clear();
+        self.ambiguous_routes.clear();
+        let mut routes = Vec::with_capacity(self.records.len() * 2 + self.entries.len());
+        for record in &self.records {
+            let key = CatalogDatasetKey {
+                source_id: record.source_id.clone(),
+                dataset_id: record.id.clone(),
+            };
+            routes.push((record.id.as_str().to_owned(), key.clone()));
+            routes.push((key.route_token(), key));
+        }
+        routes.extend(
+            self.entries
+                .iter()
+                .map(|entry| (entry.name.clone(), CatalogDatasetKey::from_entry(entry))),
+        );
+        let mut insert_route = |route: String, key: CatalogDatasetKey| {
+            if self.ambiguous_routes.contains(&route) {
+                return;
+            }
+            if self
+                .route_index
+                .get(&route)
+                .is_some_and(|existing| existing != &key)
+            {
+                self.route_index.remove(&route);
+                self.ambiguous_routes.insert(route);
+            } else {
+                self.route_index.insert(route, key);
+            }
+        };
+        for (route, key) in routes {
+            insert_route(route, key);
+        }
     }
 
     /// Resolve a route/display name once at the catalog boundary.  All workspace state thereafter
     /// uses the opaque ID and nonzero publication, never this mutable presentation string.
     pub fn record_for_route(&self, route_name: &str) -> Option<&DatasetRecord> {
+        if !self.route_index.is_empty() || !self.records.is_empty() {
+            return self
+                .route_index
+                .get(route_name)
+                .and_then(|key| self.record(key));
+        }
         let mut canonical = self
             .records
             .iter()
@@ -109,6 +181,12 @@ impl CatalogStore {
     }
 
     pub fn key_for_route(&self, route_name: &str) -> Option<CatalogDatasetKey> {
+        if let Some(key) = self.route_index.get(route_name) {
+            return Some(key.clone());
+        }
+        if self.ambiguous_routes.contains(route_name) {
+            return None;
+        }
         if let Some((source_id, dataset_id)) = route_name.split_once("::") {
             return self
                 .entries
@@ -126,12 +204,18 @@ impl CatalogStore {
     }
 
     pub fn entry(&self, key: &CatalogDatasetKey) -> Option<&DatasetListEntry> {
+        if let Some(index) = self.entry_index.get(key) {
+            return self.entries.get(*index);
+        }
         self.entries
             .iter()
             .find(|entry| entry.source_id == key.source_id && entry.dataset_id == key.dataset_id)
     }
 
     pub fn record(&self, key: &CatalogDatasetKey) -> Option<&DatasetRecord> {
+        if let Some(index) = self.record_index.get(key) {
+            return self.records.get(*index);
+        }
         self.records
             .iter()
             .find(|record| record.source_id == key.source_id && record.id == key.dataset_id)

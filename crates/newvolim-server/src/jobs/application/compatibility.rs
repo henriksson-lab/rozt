@@ -206,8 +206,7 @@ fn resolve_dataset_bindings(
                 for requirement in &requirements.required_features {
                     use newvolim_protocol::FeatureRequirement as R;
                     if let R::AnnotationLayer { name } = requirement {
-                        match state.annotation_layers(&selected.dataset_id.0, &feature_root)
-                        {
+                        match state.annotation_layers(&selected.dataset_id.0, &feature_root) {
                             Ok(layers) => {
                                 let found = name
                                     .as_deref()

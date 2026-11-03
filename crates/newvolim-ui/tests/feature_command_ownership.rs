@@ -10,10 +10,21 @@ fn feature_command_is_only_the_six_domain_orchestration_envelope() {
         .split('}')
         .next()
         .expect("FeatureCommand body");
-    for owner in ["Label", "Proofread", "Object", "Measurement", "Tracking", "Vessel"] {
+    for owner in [
+        "Label",
+        "Proofread",
+        "Object",
+        "Measurement",
+        "Tracking",
+        "Vessel",
+    ] {
         assert!(envelope.contains(owner), "missing {owner} owner");
     }
-    assert_eq!(envelope.matches('(').count(), 6, "flat command fanout returned");
+    assert_eq!(
+        envelope.matches('(').count(),
+        6,
+        "flat command fanout returned"
+    );
     assert!(!commands.contains("FeatureDomainCommand"));
 }
 

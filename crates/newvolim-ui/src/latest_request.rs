@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn matching_ui_owners_cannot_regrow_parallel_generation_fields() {
         let browser = include_str!("app/core/request_authority.rs");
-        let session = include_str!("app/application/session/requests.rs");
+        let session = include_str!("app/application/session/lifecycle/requests.rs");
         let jobs = include_str!("app/services/job_store.rs");
         assert!(browser.contains("LatestRequestAuthority<K>"));
         assert!(session.matches("LatestRequestAuthority<").count() >= 3);

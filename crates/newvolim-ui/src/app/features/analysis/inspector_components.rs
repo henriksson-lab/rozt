@@ -9,7 +9,7 @@ use crate::app::features::analysis::model::{
 };
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::plane_viewport::PlaneViewport;
-use crate::app::services::raw_plane_pipeline::{RawLabelLayer, RawPlaneState};
+use crate::app::services::raw_plane_pipeline::{RawLabelLayer, RawPlaneContent, RawPlaneState};
 use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
 use crate::app::view::metadata_components::metadata_property_text;
 use crate::app::view::slice_pane::{
@@ -26,6 +26,7 @@ use newvolim_protocol::{
     CollectionColumnType, EmbeddingPoint, EmbeddingSample, LayerChannelSummary,
 };
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 #[component]
@@ -151,39 +152,41 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         let _ = session.shell.layout_revision().get();
         Some((
             RawPlaneState {
-                tab_id: crate::dataset_workspace::DatasetTabId {
-                    authority: authority.clone(),
-                    tab_generation: std::num::NonZeroU64::new(pane_generation.max(1))
-                        .expect("analysis pane generation is nonzero"),
-                },
-                origin: session.identity.origin().get_untracked(),
-                dataset: dataset_route.clone(),
-                canonical_dataset_id: newvolim_protocol::CanonicalDatasetId::new(
-                    descriptor.dataset_id.clone(),
-                )
-                .ok()?,
-                publication: descriptor.publication,
-                source_revision: descriptor.source_revision,
-                render_client: render::render_client()?,
-                label_content_revision: 0,
-                label_presentation_revision: 0,
-                shape_xyz: descriptor.voxel_shape_xyz,
-                pyramid_shapes_xyz: descriptor.pyramid_shapes_xyz,
-                spacing_xyz: descriptor.voxel_spacing_xyz,
-                layers: layers.get(),
-                windows: windows.get(),
+                content: Rc::new(RawPlaneContent {
+                    tab_id: crate::dataset_workspace::DatasetTabId {
+                        authority: authority.clone(),
+                        tab_generation: std::num::NonZeroU64::new(pane_generation.max(1))
+                            .expect("analysis pane generation is nonzero"),
+                    },
+                    origin: session.identity.origin().get_untracked(),
+                    dataset: dataset_route.clone(),
+                    canonical_dataset_id: newvolim_protocol::CanonicalDatasetId::new(
+                        descriptor.dataset_id.clone(),
+                    )
+                    .ok()?,
+                    publication: descriptor.publication,
+                    source_revision: descriptor.source_revision,
+                    render_client: render::render_client()?,
+                    label_content_revision: 0,
+                    label_presentation_revision: 0,
+                    shape_xyz: descriptor.voxel_shape_xyz,
+                    pyramid_shapes_xyz: descriptor.pyramid_shapes_xyz,
+                    spacing_xyz: descriptor.voxel_spacing_xyz,
+                    layers: layers.get(),
+                    windows: windows.get(),
+                    timepoint: timepoint.get(),
+                    batch_generation: pane_generation,
+                    render_stream: newvolim_protocol::RenderStreamId::analysis_pane(
+                        controller.pane_id().0,
+                    ),
+                    owner_token: Some(pane_owner.with_value(|owner| owner.token())),
+                    cache: cache.clone(),
+                    labels,
+                    label_cache: label_cache.clone(),
+                    source_plan_cache: source_plan_cache.clone(),
+                }),
                 focus: focus.get(),
                 zoom: zoom.get(),
-                timepoint: timepoint.get(),
-                batch_generation: pane_generation,
-                render_stream: newvolim_protocol::RenderStreamId::analysis_pane(
-                    controller.pane_id().0,
-                ),
-                owner_token: Some(pane_owner.with_value(|owner| owner.token())),
-                cache: cache.clone(),
-                labels,
-                label_cache: label_cache.clone(),
-                source_plan_cache: source_plan_cache.clone(),
             },
             cut.get(),
         ))
@@ -262,19 +265,20 @@ fn ImagePaneCore(
             .try_update_value(|gesture| gesture.replace_last(ev.pointer_id(), client))
             .flatten();
         if let (Some(current), Some(previous)) = (viewport(), previous) {
-            inspector.dispatch(AnalysisInspectorCommand::Focus(
-                current.focus_after_pan([
-                    f64::from(client[0] - previous[0]),
-                    f64::from(client[1] - previous[1]),
-                ]),
-            ));
+            inspector.dispatch(AnalysisInspectorCommand::Focus(current.focus_after_pan([
+                f64::from(client[0] - previous[0]),
+                f64::from(client[1] - previous[1]),
+            ])));
         }
         ev.prevent_default();
     };
     let on_wheel = move |ev: web_sys::WheelEvent| {
-        inspector.dispatch(AnalysisInspectorCommand::Zoom(
-            wheel_zoom(zoom.get_untracked(), ev.delta_y(), 0.0015, 0.05),
-        ));
+        inspector.dispatch(AnalysisInspectorCommand::Zoom(wheel_zoom(
+            zoom.get_untracked(),
+            ev.delta_y(),
+            0.0015,
+            0.05,
+        )));
         ev.prevent_default();
     };
     let scale_bar = move || {

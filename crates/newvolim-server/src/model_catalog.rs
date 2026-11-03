@@ -385,11 +385,13 @@ fn model_evaluation(
                 let artifact = |role: &str| {
                     newvolim_api_contracts::render_path::<
                         newvolim_api_contracts::domains::jobs::ModelsPreviewArtifact,
-                    >(&newvolim_api_contracts::domains::jobs::ModelArtifactPath {
-                        model_id: model.model_id.clone(),
-                        revision_id: model.revision_id.clone(),
-                        role: role.into(),
-                    })
+                    >(
+                        &newvolim_api_contracts::domains::jobs::ModelArtifactPath {
+                            model_id: model.model_id.clone(),
+                            revision_id: model.revision_id.clone(),
+                            role: role.into(),
+                        },
+                    )
                     .map_err(|error| format!("render model preview artifact route: {error}"))
                 };
                 Ok::<_, String>(ModelQualitativePreview {

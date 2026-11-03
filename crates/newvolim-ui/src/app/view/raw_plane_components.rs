@@ -3,13 +3,14 @@
 use crate::app::application::session::Session;
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::services::raw_plane_pipeline::{
-    RawLabelLayer, RawPlaneState, RawPlaneTile, RawTextureValues,
+    RawLabelLayer, RawPlaneContent, RawPlaneState, RawPlaneTile, RawTextureValues,
 };
 use crate::workspace_presentation::PaneId;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::SourceChunkValues;
 use newvolim_scene::authoring::Annotation;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 use super::input_policy::implicitly_inspects_lineage;
@@ -54,81 +55,122 @@ pub(in crate::app) fn RawPlaneCanvas(
     pane_id: PaneId,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
-    let source = Signal::derive_local(move || {
-        let dataset = session.identity.dataset().get()?;
-        let shape_xyz = session.resources.workspace().voxel_shape.get()?;
+    let (h_axis, v_axis, cut_axis) = plane.axes();
+    // Workspace focus and zoom are deliberately stored as joined values so one atomic command can
+    // update linked views. A raw reactive read of those containers, however, woke every expensive
+    // pane-source builder for an XY-only zoom. This equality-filtered projection is the boundary:
+    // downstream work runs only when this pane's two visible axes or its own zoom changed.
+    let camera = Memo::new(move |_| {
+        let focus = session.resources.workspace().focus.get();
+        let zoom = *session.resources.workspace().zoom_2d.get().get(plane);
+        ([focus[h_axis], focus[v_axis]], zoom)
+    });
+    let content = RwSignal::<Option<Rc<RawPlaneContent>>, LocalStorage>::new_local(None);
+    Effect::new(move |_| {
+        let Some(dataset) = session.identity.dataset().get() else {
+            content.set(None);
+            return;
+        };
+        let Some(shape_xyz) = session.resources.workspace().voxel_shape.get() else {
+            content.set(None);
+            return;
+        };
         let current_label_layers = session.resources.features().label_layers().get();
         let current_hovered_labels = session.resources.features().hovered_labels().get();
         let _ = session.shell.layout_revision().get();
         let batch_generation = session.resources.runtime().tile_generation().get();
-        let workspace_identity = session.resources.workspace().identity.get()?;
+        let Some(workspace_identity) = session.resources.workspace().identity.get() else {
+            content.set(None);
+            return;
+        };
         let owner = session.resources.current_tab();
         let (cache, label_cache, source_plan_cache) = session
             .resources
             .dataset_caches_or_create(owner.id.authority.clone());
         let render_stream =
             newvolim_protocol::RenderStreamId::workspace_pane(workspace_identity.token, pane_id.0);
+        let Some(render_client) = owner.render_client else {
+            content.set(None);
+            return;
+        };
+        content.set(Some(Rc::new(RawPlaneContent {
+            tab_id: owner.id.clone(),
+            origin: session.identity.origin().get(),
+            dataset,
+            canonical_dataset_id: owner.id.authority.dataset_id.clone(),
+            publication: workspace_identity.publication,
+            source_revision: session.resources.workspace().source_revision.get(),
+            render_client,
+            label_content_revision: session
+                .resources
+                .features()
+                .label_content_revision()
+                .get()
+                .value(),
+            label_presentation_revision: session
+                .resources
+                .features()
+                .label_presentation_revision()
+                .get()
+                .0,
+            shape_xyz,
+            pyramid_shapes_xyz: session.resources.workspace().pyramid_shapes_xyz.get(),
+            spacing_xyz: session.resources.workspace().voxel_spacing.get(),
+            layers: session.resources.workspace().layers.get(),
+            windows: session.resources.workspace().slice_windows.get(),
+            timepoint: session.resources.workspace().timepoint.get(),
+            batch_generation,
+            render_stream,
+            owner_token: session
+                .resources
+                .active_tab()
+                .map(|owner| owner.request_token),
+            cache,
+            labels: current_label_layers
+                .into_iter()
+                .filter(|layer| {
+                    layer.visible && label_supports_plane(layer.summary.shape_xyz, plane)
+                })
+                .map(|layer| RawLabelLayer {
+                    identity_generation: Session::identity_generation(&layer).cloned(),
+                    selected: layer.selections().map(|value| value.id).collect(),
+                    hovered: current_hovered_labels
+                        .iter()
+                        .filter(|(name, _)| name == &layer.summary.name && layer.hover_outline)
+                        .map(|(_, value)| value.id)
+                        .filter(|id| *id != 0)
+                        .collect(),
+                    summary: layer.summary.clone(),
+                    opacity: layer.opacity as f32,
+                    outline: layer.outline,
+                    isolate: layer.isolate,
+                    color_domain: layer.color_domain.clone(),
+                })
+                .collect(),
+            label_cache,
+            source_plan_cache,
+        })));
+    });
+    let source = Signal::derive_local(move || {
+        let (focus_in_plane, zoom) = camera.get();
+        let plane_cut = cut.get();
+        let content = content.get()?;
         Some((
             RawPlaneState {
-                tab_id: owner.id.clone(),
-                origin: session.identity.origin().get(),
-                dataset,
-                canonical_dataset_id: owner.id.authority.dataset_id.clone(),
-                publication: workspace_identity.publication,
-                source_revision: session.resources.workspace().source_revision.get(),
-                render_client: owner.render_client?,
-                label_content_revision: session
-                    .resources
-                    .features()
-                    .label_content_revision()
-                    .get()
-                    .value(),
-                label_presentation_revision: session
-                    .resources
-                    .features()
-                    .label_presentation_revision()
-                    .get()
-                    .0,
-                shape_xyz,
-                pyramid_shapes_xyz: session.resources.workspace().pyramid_shapes_xyz.get(),
-                spacing_xyz: session.resources.workspace().voxel_spacing.get(),
-                layers: session.resources.workspace().layers.get(),
-                windows: session.resources.workspace().slice_windows.get(),
-                focus: session.resources.workspace().focus.get(),
-                zoom: *session.resources.workspace().zoom_2d.get().get(plane),
-                timepoint: session.resources.workspace().timepoint.get(),
-                batch_generation,
-                render_stream,
-                owner_token: session
-                    .resources
-                    .active_tab()
-                    .map(|owner| owner.request_token),
-                cache,
-                labels: current_label_layers
-                    .into_iter()
-                    .filter(|layer| {
-                        layer.visible && label_supports_plane(layer.summary.shape_xyz, plane)
-                    })
-                    .map(|layer| RawLabelLayer {
-                        identity_generation: Session::identity_generation(&layer).cloned(),
-                        selected: layer.selections().map(|value| value.id).collect(),
-                        hovered: current_hovered_labels
-                            .iter()
-                            .filter(|(name, _)| name == &layer.summary.name && layer.hover_outline)
-                            .map(|(_, value)| value.id)
-                            .filter(|id| *id != 0)
-                            .collect(),
-                        summary: layer.summary.clone(),
-                        opacity: layer.opacity as f32,
-                        outline: layer.outline,
-                        isolate: layer.isolate,
-                        color_domain: layer.color_domain.clone(),
-                    })
-                    .collect(),
-                label_cache,
-                source_plan_cache,
+                content,
+                focus: {
+                    let mut focus = [0.0; 3];
+                    focus[h_axis] = focus_in_plane[0];
+                    focus[v_axis] = focus_in_plane[1];
+                    // Projection uses the visible axes; source-layer priority may additionally
+                    // transform the full point, for which the current integer slice is the right
+                    // representative coordinate.
+                    focus[cut_axis] = f64::from(plane_cut) + 0.5;
+                    focus
+                },
+                zoom,
             },
-            cut.get(),
+            plane_cut,
         ))
     });
     view! { <RawPlaneSurface plane=plane source=source/> }

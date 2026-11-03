@@ -1380,9 +1380,7 @@ impl LocalSession {
                         state.instance_id, channel.source_index
                     ))
                 })?;
-                if source_index >= layer.channels.len()
-                    || !channel_indexes.insert(source_index)
-                {
+                if source_index >= layer.channels.len() || !channel_indexes.insert(source_index) {
                     return Err(SessionError::LayerSource(format!(
                         "image instance `{}` has a duplicate or invalid channel index {}",
                         state.instance_id, channel.source_index

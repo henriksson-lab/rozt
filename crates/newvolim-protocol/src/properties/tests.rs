@@ -190,27 +190,21 @@ fn patches_reject_duplicate_keys_invalid_confidence_and_invalid_subjects() {
 
 #[test]
 fn predicates_reject_empty_reversed_and_unbounded_forms() {
-    assert!(
-        PropertyPredicate::All { predicates: vec![] }
-            .validate()
-            .is_err()
-    );
-    assert!(
-        PropertyPredicate::NumberRange {
-            key: key("measure:area"),
-            minimum: None,
-            maximum: None,
-        }
+    assert!(PropertyPredicate::All { predicates: vec![] }
         .validate()
-        .is_err()
-    );
-    assert!(
-        PropertyPredicate::NumberRange {
-            key: key("measure:area"),
-            minimum: Some(FinitePropertyNumber::new(9.0).unwrap()),
-            maximum: Some(FinitePropertyNumber::new(2.0).unwrap()),
-        }
-        .validate()
-        .is_err()
-    );
+        .is_err());
+    assert!(PropertyPredicate::NumberRange {
+        key: key("measure:area"),
+        minimum: None,
+        maximum: None,
+    }
+    .validate()
+    .is_err());
+    assert!(PropertyPredicate::NumberRange {
+        key: key("measure:area"),
+        minimum: Some(FinitePropertyNumber::new(9.0).unwrap()),
+        maximum: Some(FinitePropertyNumber::new(2.0).unwrap()),
+    }
+    .validate()
+    .is_err());
 }

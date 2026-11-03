@@ -7,6 +7,8 @@ use crate::plane_loading::{
 };
 use newvolim_protocol::{LabelSummary, LayerChannelSummary, SourceChunkValues};
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -118,6 +120,23 @@ impl RawTextureKey {
 
 #[derive(Clone)]
 pub(in crate::app) struct RawPlaneState {
+    pub(in crate::app) content: Rc<RawPlaneContent>,
+    pub(in crate::app) focus: [f64; 3],
+    pub(in crate::app) zoom: f64,
+}
+
+impl Deref for RawPlaneState {
+    type Target = RawPlaneContent;
+
+    fn deref(&self) -> &Self::Target {
+        self.content.as_ref()
+    }
+}
+
+/// Immutable scientific/cache authority shared by all camera frames for one pane. Camera motion
+/// clones only the `Rc` in `RawPlaneState`; layer, label and window collections are rebuilt only
+/// when their own reactive inputs change.
+pub(in crate::app) struct RawPlaneContent {
     pub(in crate::app) tab_id: DatasetTabId,
     pub(in crate::app) origin: String,
     pub(in crate::app) dataset: String,
@@ -132,8 +151,6 @@ pub(in crate::app) struct RawPlaneState {
     pub(in crate::app) spacing_xyz: [f64; 3],
     pub(in crate::app) layers: Vec<LayerChannelSummary>,
     pub(in crate::app) windows: HashMap<(u64, u32), [f64; 2]>,
-    pub(in crate::app) focus: [f64; 3],
-    pub(in crate::app) zoom: f64,
     pub(in crate::app) timepoint: u32,
     pub(in crate::app) batch_generation: u64,
     pub(in crate::app) render_stream: newvolim_protocol::RenderStreamId,

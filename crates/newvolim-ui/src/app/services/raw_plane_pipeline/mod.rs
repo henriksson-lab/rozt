@@ -3,7 +3,8 @@ mod model;
 
 use model::{PlaneChannelDisplayKey, PlaneLabelDisplayKey};
 pub(in crate::app) use model::{
-    PlaneDisplayKey, RawLabelLayer, RawPlaneState, RawPlaneTile, RawTextureKey, RawTextureValues,
+    PlaneDisplayKey, RawLabelLayer, RawPlaneContent, RawPlaneState, RawPlaneTile, RawTextureKey,
+    RawTextureValues,
 };
 
 use crate::app::core::plane_support::label_supports_plane;

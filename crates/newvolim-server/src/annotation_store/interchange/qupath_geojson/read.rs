@@ -6,7 +6,7 @@
 //! live beside the module rather than here: they are a claim about read *and*
 //! write together, and this half cannot make it alone.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use newvolim_scene::authoring::{Annotation, AnnotationRole, Geometry, Plane};
 use serde_json::{Map, Value};
 

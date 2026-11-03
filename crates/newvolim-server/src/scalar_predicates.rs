@@ -223,16 +223,13 @@ mod tests {
                 maximum: 6.0,
             },
         ];
-        let object = CompiledScalarPredicates::compile(
-            ranges,
-            RangeOrder::Normalize,
-            |name| match name {
+        let object =
+            CompiledScalarPredicates::compile(ranges, RangeOrder::Normalize, |name| match name {
                 "area" => Ok(0usize),
                 "signal" => Ok(1usize),
                 _ => Err("unknown object column".into()),
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         let collection = CompiledScalarPredicates::compile(
             ranges,
             RangeOrder::RejectReversed,
@@ -249,18 +246,17 @@ mod tests {
             .intersect_mask(&mut object_mask, |column, row| Ok(columns[*column][row]))
             .unwrap();
         collection
-            .intersect_mask(&mut collection_mask, |column, row| {
-                Ok(columns[*column][row])
-            })
+            .intersect_mask(
+                &mut collection_mask,
+                |column, row| Ok(columns[*column][row]),
+            )
             .unwrap();
         assert_eq!(object_mask, collection_mask);
         assert_eq!(object_mask, [true, true, false, false, false]);
         for row in 0..object_mask.len() {
             assert_eq!(
                 object_mask[row],
-                object
-                    .matches(|column| Ok(columns[*column][row]))
-                    .unwrap(),
+                object.matches(|column| Ok(columns[*column][row])).unwrap(),
                 "tracking row evaluation diverged at row {row}"
             );
         }

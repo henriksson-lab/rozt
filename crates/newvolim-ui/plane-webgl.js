@@ -21,7 +21,11 @@
       alpha: false,
       antialias: false,
       depth: false,
-      preserveDrawingBuffer: true,
+      // Preserving the back buffer forces costly framebuffer copies on high-DPI displays. At
+      // devicePixelRatio=2 this alone reduced cached panning from display cadence to about 10 FPS.
+      // The Rust view lifecycle explicitly requests a fresh presentation when focus/layout returns,
+      // so retaining an obsolete composited buffer is neither needed nor the source of truth.
+      preserveDrawingBuffer: false,
       premultipliedAlpha: true,
     });
     if (!gl) throw new Error("ROZT requires WebGL2 for 2D image panes");

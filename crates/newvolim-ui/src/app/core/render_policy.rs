@@ -2,9 +2,12 @@
 
 pub(in crate::app) const MIN_VOLUME_ZOOM: f32 = 0.25;
 const INTERACTION_SETTLE_MS: u32 = 110;
-pub(in crate::app) const INTERACTION_TARGET_MS: f64 = 75.0;
+// Keep server-rendered interaction below the point where remote input starts to feel discrete.
+// Settled frames are full-resolution and do not use this budget; this controls only replaceable
+// previews while the camera is moving.
+pub(in crate::app) const INTERACTION_TARGET_MS: f64 = 50.0;
 pub(in crate::app) const INTERACTION_SCALE_RANGE: (f64, f64) = (0.20, 0.75);
-const INTERACTION_DELIVERY_TARGET_MS: f64 = 25.0;
+const INTERACTION_DELIVERY_TARGET_MS: f64 = 16.0;
 pub(in crate::app) const VOLUME_FRAME_ENVELOPE_BYTES: usize = 16;
 const INTERACTION_SCALE_BUCKETS: [f64; 6] = [0.20, 0.25, 1.0 / 3.0, 0.50, 2.0 / 3.0, 0.75];
 

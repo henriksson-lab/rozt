@@ -1,0 +1,727 @@
+//! Headless tracking controller and asynchronous state transitions.
+//! Part of the tracking feature boundary.
+
+use std::collections::{BTreeMap, HashSet};
+
+use leptos::prelude::*;
+
+use super::Session;
+use crate::app::services::feature_store::{
+    LabelCommand, ObjectCommand, ProofreadCommand, TrackingCommand,
+};
+use crate::label_presentation::Label3dMode;
+use crate::tracking_lineage::{
+    accepts_completion as accepts_lineage_completion, LineageMutationSnapshot,
+};
+use crate::transport::tracking::PaneTrails;
+use newvolim_protocol::{
+    DetectionPoint, GateClause, LabelInspection, ObjectColumn, ObjectOverlayRequest,
+    OrthogonalPlane as Plane, PerPlane, RangeGate, ReviewOperation, TrackStat, TrackingSummary,
+    TrailOverlay,
+};
+
+use crate::tracking_state::{
+    SeriesMode, TrackScope, TrackSelection, TrackingLabelStyles, TrailSpan,
+};
+
+impl Session {
+    fn tracking_for(self, objects: &str) -> Option<TrackingSummary> {
+        self.resources
+            .features()
+            .tracking()
+            .get_untracked()
+            .into_iter()
+            .find(|set| set.detections == objects)
+    }
+
+    /// A clicked label pixel: a detections label resolves to its track, a track label is one.
+    pub(in crate::app) fn select_track_from_label(self, label: &str, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let sets = self.resources.features().tracking().get_untracked();
+        if let Some(set) = sets
+            .iter()
+            .find(|set| set.track_label.as_deref() == Some(label))
+        {
+            self.select_track(set.detections.clone(), id);
+        } else if let Some(set) = sets.iter().find(|set| set.label.as_deref() == Some(label)) {
+            self.select_track_by_detection(set.detections.clone(), id);
+        }
+    }
+
+    /// A clicked object row of a detections table.
+    pub(in crate::app) fn select_track_from_object(self, objects: &str, row: &serde_json::Value) {
+        let Some(set) = self.tracking_for(objects) else {
+            return;
+        };
+        if let Some(track) = row
+            .get("columns")
+            .and_then(|columns| columns.get(&set.track_column))
+            .and_then(serde_json::Value::as_f64)
+        {
+            self.select_track(objects.to_owned(), track as u64);
+        }
+    }
+
+    pub(in crate::app) fn select_track_by_detection(self, objects: String, id: u64) {
+        self.tracking_requests.resolve_detection(
+            objects,
+            id,
+            Callback::new(move |(objects, track)| self.select_track(objects, track)),
+        );
+    }
+
+    pub(in crate::app) fn select_track(self, objects: String, track: u64) {
+        let scope = self
+            .resources
+            .features()
+            .selected_track()
+            .get_untracked()
+            .map(|selection| selection.scope)
+            .unwrap_or_default();
+        self.resources
+            .features()
+            .dispatch_tracking(&TrackingCommand::SelectionChosen(TrackSelection {
+                objects: objects.clone(),
+                track_id: track,
+                detail: None,
+                scope,
+            }));
+        self.tracking_requests.load_track(
+            objects,
+            track,
+            Callback::new(move |command| self.commit_tracking_transition(command)),
+        );
+    }
+
+    pub(in crate::app) fn clear_track(self) {
+        let names: Vec<_> = self
+            .resources
+            .features()
+            .selected_track()
+            .get_untracked()
+            .and_then(|s| self.tracking_for(&s.objects))
+            .map(|s| s.label.into_iter().chain(s.track_label).collect())
+            .unwrap_or_default();
+        self.set_tracking_isolation(false);
+        for layer in self
+            .resources
+            .features()
+            .label_layers()
+            .get_untracked()
+            .into_iter()
+            .filter(|l| names.contains(&l.summary.name))
+        {
+            self.dispatch_proofread(ProofreadCommand::ClearSelection {
+                layer: layer.id().clone(),
+            });
+        }
+        self.commit_tracking_transition(TrackingCommand::SelectionCleared);
+    }
+
+    /// Make the selected track's detection at this timepoint the selected id of its label layer,
+    /// so outline/isolation follows the track from frame to frame.
+    pub(in crate::app) fn highlight_track_label(self) {
+        let Some(selection) = self.resources.features().selected_track().get_untracked() else {
+            return;
+        };
+        let Some(set) = self.tracking_for(&selection.objects) else {
+            return;
+        };
+        let tracks = self.scoped_tracks();
+        let t = self.resources.workspace().timepoint.get_untracked();
+        for layer in self
+            .resources
+            .features()
+            .label_layers()
+            .get_untracked()
+            .into_iter()
+            .filter(|l| {
+                set.label.as_deref() == Some(l.summary.name.as_str())
+                    || set.track_label.as_deref() == Some(l.summary.name.as_str())
+            })
+        {
+            let domain = layer.summary.identity_graph.as_ref().and_then(|g| {
+                g.domains
+                    .iter()
+                    .find(|(_, d)| d.role == "track")
+                    .map(|(k, v)| (k.clone(), v.scope))
+            });
+            let Some((domain, scope)) = domain else {
+                continue;
+            };
+            // The raw XY tile IDs and selected IDs must use the same domain.
+            self.dispatch_label(LabelCommand::SetColorDomain {
+                layer: layer.id().clone(),
+                value: Some(domain.clone()),
+            });
+            let inspections: Vec<_> = tracks
+                .iter()
+                .map(|id| LabelInspection {
+                    id: *id,
+                    name: None,
+                    acronym: None,
+                    fragment: None,
+                    segment_map_revision: None,
+                    stored_entity: None,
+                    display_entity: Some(crate::label_map_compat::EntityKey {
+                        domain: domain.clone(),
+                        id: match scope {
+                            crate::label_map_compat::IdScope::Dataset => {
+                                crate::label_map_compat::ScopedId::dataset(*id)
+                            }
+                            crate::label_map_compat::IdScope::Timepoint => {
+                                crate::label_map_compat::ScopedId::at_time(t, *id)
+                            }
+                        },
+                    }),
+                    related_entities: Default::default(),
+                })
+                .collect();
+            self.dispatch_proofread(ProofreadCommand::ClearSelection {
+                layer: layer.id().clone(),
+            });
+            for inspection in inspections {
+                self.dispatch_proofread(ProofreadCommand::Select {
+                    layer: layer.id().clone(),
+                    value: inspection,
+                    additive: true,
+                });
+            }
+        }
+        self.sync_tracking_isolation();
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::FeatureGenerationChanged,
+        );
+        self.resources.runtime().apply(
+            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
+        );
+    }
+
+    /// Everything time-dependent the tracking views own, after a timepoint change.
+    pub(in crate::app) fn on_tracking_timepoint(self) {
+        self.highlight_track_label();
+        self.reload_trails();
+        if self.resources.features().series().get_untracked().mode == SeriesMode::Population {
+            self.load_series();
+        }
+        // A gate scoped to the current frame follows the timepoint.
+        let t = self.resources.workspace().timepoint.get_untracked();
+        let changed =
+            self.resources
+                .measurements()
+                .gate_editor()
+                .with_untracked(|editor| {
+                    editor.as_ref().is_some_and(|editor| {
+                        editor.gate.all.iter().any(
+                            |clause| matches!(clause, GateClause::Frame { frame } if frame.t != t),
+                        )
+                    })
+                });
+        if changed {
+            self.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::Gate(
+                    crate::app::services::measurement_store::GateTransition::FrameAdvanced(t),
+                ),
+            );
+            self.gates.request_plot();
+        }
+    }
+
+    /// Step to the previous (`-1`) or next (`1`) timepoint at which the selected track exists,
+    /// centred on it.
+    pub(in crate::app) fn step_track(self, direction: i32) {
+        let Some(detail) = self
+            .resources
+            .features()
+            .selected_track()
+            .get_untracked()
+            .and_then(|s| s.detail)
+        else {
+            return;
+        };
+        let t = self.resources.workspace().timepoint.get_untracked();
+        let next = if direction < 0 {
+            detail.detections.iter().rev().find(|d| d.t < t)
+        } else {
+            detail.detections.iter().find(|d| d.t > t)
+        };
+        if let Some(point) = next.cloned() {
+            self.set_timepoint(point.t);
+            self.centre_on(&point);
+        }
+    }
+
+    /// Move the selection to the parent (`false`) or child (`true`). At a division, repeated
+    /// presses cycle through the children.
+    pub(in crate::app) fn jump_lineage(self, down: bool) {
+        let Some(selection) = self.resources.features().selected_track().get_untracked() else {
+            return;
+        };
+        let Some(detail) = selection.detail else {
+            return;
+        };
+        let edges = if down {
+            &detail.children
+        } else {
+            &detail.parents
+        };
+        let Some(edge) = edges.first() else {
+            return;
+        };
+        let target = edge.track;
+        let objects = selection.objects.clone();
+        self.select_track(objects.clone(), target);
+        self.tracking_requests.jump_lineage(
+            objects,
+            target,
+            down,
+            Callback::new(move |point: DetectionPoint| {
+                self.set_timepoint(point.t);
+                self.centre_on(&point);
+            }),
+        );
+    }
+
+    fn centre_on(self, point: &DetectionPoint) {
+        let z = self.resources.workspace().focus.get_untracked()[2];
+        self.centre_object([point.x, point.y, if point.z == 0.0 { z } else { point.z }]);
+    }
+
+    /// The tracks the selection's scope covers, from the loaded lineage.
+    fn scoped_tracks(self) -> Vec<u64> {
+        let Some(selection) = self.resources.features().selected_track().get_untracked() else {
+            return Vec::new();
+        };
+        let lineage = self.resources.features().track_lineage().get_untracked();
+        let in_lineage = |keep: &dyn Fn(i32) -> bool| -> Vec<u64> {
+            lineage
+                .as_ref()
+                .filter(|lineage| lineage.root == selection.track_id)
+                .map(|lineage| {
+                    lineage
+                        .tracks
+                        .iter()
+                        .filter(|t| keep(t.generation))
+                        .map(|t| t.track_id)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![selection.track_id])
+        };
+        match selection.scope {
+            TrackScope::Track => vec![selection.track_id],
+            TrackScope::Ancestors => in_lineage(&|g| g <= 0),
+            TrackScope::Descendants => in_lineage(&|g| g >= 0),
+            TrackScope::Lineage => in_lineage(&|_| true),
+        }
+    }
+
+    pub(in crate::app) fn reload_trails(self) {
+        // 3D trails travel with the marker request, so a 3D frame redraws them.
+        if self
+            .resources
+            .features()
+            .trail_settings()
+            .get_untracked()
+            .in_3d
+        {
+            self.request_volume();
+        }
+        if self
+            .resources
+            .measurements()
+            .last_plane_object_bounds()
+            .iter()
+            .all(|(_, bounds)| bounds.is_none())
+            && !self
+                .resources
+                .features()
+                .trail_settings()
+                .get_untracked()
+                .enabled
+        {
+            self.resources
+                .features()
+                .dispatch_tracking(&TrackingCommand::TrailsLoaded(PerPlane::from_fn(|_| {
+                    PaneTrails::default()
+                })));
+        }
+        if self
+            .resources
+            .features()
+            .trail_settings()
+            .get_untracked()
+            .enabled
+            && self
+                .resources
+                .measurements()
+                .last_plane_object_bounds()
+                .xy
+                .is_none()
+        {
+            if let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() {
+                let z = self.resources.workspace().crosshair.get_untracked()[2] as f64;
+                self.load_trails(
+                    Plane::Xy,
+                    [0., shape[0] as f64, 0., shape[1] as f64, z, z + 1.],
+                );
+            }
+        }
+        for (plane, bounds) in self
+            .resources
+            .measurements()
+            .last_plane_object_bounds()
+            .iter()
+        {
+            if let Some(bounds) = *bounds {
+                self.load_trails(plane, bounds);
+            }
+        }
+    }
+
+    /// The 3D trail request for an object layer, when it is a tracking result's detections and
+    /// 3D trails are on.
+    pub(in crate::app) fn trail_overlay(
+        self,
+        objects: &str,
+        pixel_ratio: f32,
+    ) -> Option<TrailOverlay> {
+        let settings = self.resources.features().trail_settings().get_untracked();
+        if !settings.in_3d {
+            return None;
+        }
+        let set = self
+            .resources
+            .features()
+            .tracking()
+            .get_untracked()
+            .into_iter()
+            .find(|set| set.detections == objects)?;
+        let only = if settings.selected_only {
+            // Selected-only with no selection in this table draws nothing.
+            let selection = self.resources.features().selected_track().get_untracked()?;
+            if selection.objects != objects {
+                return None;
+            }
+            Some(self.scoped_tracks())
+        } else {
+            None
+        };
+        let (back, forward) = settings.window();
+        Some(TrailOverlay {
+            back,
+            forward,
+            drift: settings.drift && set.has_drift,
+            width_pixels: 2.0 * pixel_ratio,
+            max_tracks: settings.max_tracks(),
+            only,
+            any_time: settings.any_time(),
+        })
+    }
+
+    /// Trails of every tracking result for `plane`'s viewport `bounds` (XYZ voxel
+    /// ranges, the cut axis a slab around the slice) at the current timepoint.
+    pub(in crate::app) fn load_trails(self, plane: Plane, bounds: [f64; 6]) {
+        self.tracking_requests.load_trails(plane, bounds);
+    }
+
+    /// The time series the panel shows, for its mode and column.
+    pub(in crate::app) fn load_series(self) {
+        self.tracking_requests.load_series();
+    }
+
+    /// Include or exclude every detection of the track the detection `id` belongs to.
+    pub(in crate::app) fn review_whole_track(
+        self,
+        objects: String,
+        id: u64,
+        operation: ReviewOperation,
+    ) {
+        self.tracking_requests.review_track(
+            objects,
+            id,
+            operation,
+            Callback::new(move |(objects, ids, operation)| {
+                self.mutate_object_review(objects, ids, operation)
+            }),
+        );
+    }
+
+    /// Scope the open gate to the current timepoint (`true`) or to every timepoint.
+    pub(in crate::app) fn set_gate_frame_scope(self, current_frame: bool) {
+        let t = self.resources.workspace().timepoint.get_untracked();
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::FrameScopeSet {
+                    current: current_frame,
+                    timepoint: t,
+                },
+            ),
+        );
+        self.gates.request_plot();
+    }
+
+    pub(in crate::app) fn add_track_gate(self, column: String, stat: String, min: f64, max: f64) {
+        let Ok(stat) = serde_json::from_value::<TrackStat>(serde_json::Value::String(stat)) else {
+            return;
+        };
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::TrackGateAdded {
+                    column,
+                    stat,
+                    min,
+                    max,
+                },
+            ),
+        );
+        self.gates.request_plot();
+    }
+}
+
+impl Session {
+    fn commit_tracking_transition(self, command: TrackingCommand) {
+        self.dispatch_tracking(command);
+    }
+
+    pub(in crate::app) fn select_lineage(self, objects: String, root: u64) {
+        self.select_track(objects, root);
+        self.set_tracking_scope(TrackScope::Lineage);
+    }
+
+    pub(in crate::app) fn set_tracking_scope(self, scope: TrackScope) {
+        self.commit_tracking_transition(TrackingCommand::ScopeChanged(scope));
+    }
+
+    pub(in crate::app) fn change_series_mode(self, mode: SeriesMode) {
+        self.commit_tracking_transition(TrackingCommand::SeriesModeChanged(mode));
+    }
+
+    pub(in crate::app) fn change_series_column(self, column: String) {
+        self.commit_tracking_transition(TrackingCommand::SeriesColumnChanged(column));
+    }
+
+    pub(in crate::app) fn set_tracking_drift_compensation(self, enabled: bool) {
+        self.commit_tracking_transition(TrackingCommand::TrailDriftCompensationChanged(enabled));
+    }
+
+    pub(in crate::app) fn set_tracking_paths(self, enabled: bool) {
+        self.commit_tracking_transition(TrackingCommand::TrailPathsVisibilityChanged(enabled));
+    }
+
+    pub(in crate::app) fn reveal_tracking_objects(self) {
+        let names: Vec<_> = self
+            .resources
+            .features()
+            .tracking()
+            .get_untracked()
+            .iter()
+            .map(|summary| summary.detections.clone())
+            .collect();
+        for layer in self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| names.contains(&layer.summary.name))
+        {
+            self.dispatch_object(ObjectCommand::SetVisible {
+                layer: layer.id().clone(),
+                value: true,
+            });
+        }
+    }
+
+    pub(in crate::app) fn set_tracking_isolation(self, enabled: bool) {
+        let enabled = enabled
+            && self
+                .resources
+                .features()
+                .selected_track()
+                .get_untracked()
+                .is_some();
+        self.commit_tracking_transition(TrackingCommand::TrailIsolationChanged(enabled));
+    }
+
+    pub(in crate::app) fn sync_tracking_isolation(self) {
+        if !self
+            .resources
+            .features()
+            .trail_settings()
+            .get_untracked()
+            .selected_only
+        {
+            if let Some(saved) = self.resources.features().tracking_label_styles() {
+                for (name, visible, isolate, all, selected) in saved {
+                    if let Some(layer) = self
+                        .resources
+                        .features()
+                        .label_layers()
+                        .get_untracked()
+                        .into_iter()
+                        .find(|l| l.summary.name == name)
+                    {
+                        let mut value = layer.clone().into_domains().2;
+                        value.visible = visible;
+                        value.isolate = isolate;
+                        value.all_3d = all;
+                        value.selected_3d = selected;
+                        self.dispatch_label(LabelCommand::PresentationChanged {
+                            layer: layer.id().clone(),
+                            value,
+                        });
+                    }
+                }
+                self.resources
+                    .features()
+                    .dispatch_tracking(&TrackingCommand::LabelStylesChanged(None));
+            }
+            return;
+        }
+        let Some(selection) = self.resources.features().selected_track().get_untracked() else {
+            return;
+        };
+        let Some(set) = self.tracking_for(&selection.objects) else {
+            return;
+        };
+        let names: Vec<_> = set
+            .label
+            .iter()
+            .chain(set.track_label.iter())
+            .cloned()
+            .collect();
+        if self.resources.features().tracking_label_styles().is_none() {
+            let saved = self
+                .resources
+                .features()
+                .label_layers()
+                .get_untracked()
+                .iter()
+                .filter(|l| names.contains(&l.summary.name))
+                .map(|l| {
+                    (
+                        l.summary.name.clone(),
+                        l.visible,
+                        l.isolate,
+                        l.all_3d,
+                        l.selected_3d,
+                    )
+                })
+                .collect();
+            self.resources
+                .features()
+                .dispatch_tracking(&TrackingCommand::LabelStylesChanged(Some(saved)));
+        }
+        for l in self
+            .resources
+            .features()
+            .label_layers()
+            .get_untracked()
+            .into_iter()
+            .filter(|l| names.contains(&l.summary.name))
+        {
+            let mut value = l.clone().into_domains().2;
+            value.isolate = true;
+            value.all_3d = Label3dMode::Hidden;
+            if set.label.as_deref() == Some(l.summary.name.as_str()) {
+                value.visible = true;
+                value.selected_3d = Label3dMode::Filled { shaded: true };
+            } else {
+                value.selected_3d = Label3dMode::Hidden;
+            }
+            self.dispatch_label(LabelCommand::PresentationChanged {
+                layer: l.id().clone(),
+                value,
+            });
+        }
+    }
+
+    pub(in crate::app) fn tracking_point_filter(
+        self,
+        objects: &str,
+        columns: &[ObjectColumn],
+    ) -> Option<(usize, HashSet<u64>)> {
+        if !self
+            .resources
+            .features()
+            .trail_settings()
+            .get_untracked()
+            .selected_only
+        {
+            return None;
+        }
+        let set = self.tracking_for(objects)?;
+        let index = columns
+            .iter()
+            .position(|c| c.name == set.track_column)
+            .unwrap_or(usize::MAX);
+        let ids = if self
+            .resources
+            .features()
+            .selected_track()
+            .get_untracked()
+            .is_some_and(|s| s.objects == objects)
+        {
+            self.scoped_tracks().into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+        Some((index, ids))
+    }
+
+    pub(in crate::app) fn restrict_tracking_overlay(
+        self,
+        request: newvolim_protocol::ObjectOverlayRequest,
+    ) -> Vec<newvolim_protocol::ObjectOverlayRequest> {
+        if !self
+            .resources
+            .features()
+            .trail_settings()
+            .get_untracked()
+            .selected_only
+        {
+            return vec![request];
+        }
+        let Some(set) = self.tracking_for(&request.name) else {
+            return vec![request];
+        };
+        if !self
+            .resources
+            .features()
+            .selected_track()
+            .get_untracked()
+            .is_some_and(|s| s.objects == request.name)
+        {
+            return Vec::new();
+        }
+        self.scoped_tracks()
+            .into_iter()
+            .map(|id| {
+                let mut r = request.clone();
+                r.selected_id = None;
+                r.trails = self.trail_overlay(
+                    &request.name,
+                    web_sys::window()
+                        .map(|window| window.device_pixel_ratio())
+                        .unwrap_or(1.0)
+                        .max(0.5) as f32,
+                );
+                let mut gate = r.gate.clone().unwrap_or_default();
+                gate.all.push(GateClause::Range {
+                    range: RangeGate {
+                        column: set.track_column.clone(),
+                        min: id as f64,
+                        max: id as f64,
+                    },
+                });
+                r.gate = Some(gate);
+                if let Some(trails) = r.trails.as_mut() {
+                    trails.only = Some(vec![id]);
+                }
+                r
+            })
+            .collect()
+    }
+}

@@ -40,10 +40,8 @@ pub(crate) fn placed_instance_overlays(
         let root = roots.get(&image.dataset_id).unwrap_or(&image_root);
         let request_count = u32::try_from(requests.len().max(1))
             .map_err(|_| "image overlay count exceeds the wire contract")?;
-        let budget = usize::try_from(
-            newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET / request_count,
-        )
-        .map_err(|_| "object marker budget exceeds this platform")?;
+        let budget = usize::try_from(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET / request_count)
+            .map_err(|_| "object marker budget exceeds this platform")?;
         let native = features.overlays().scene_markers(
             root,
             &request.objects,

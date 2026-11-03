@@ -15,9 +15,6 @@ use crate::app::services::segmentation_store::SamAreaContextMenu;
 use crate::app::view::input_policy::implicitly_inspects_lineage;
 use crate::app::view::ortho_gesture::{ClickPanGesture, OrthoGestureController};
 use crate::app::view::ortho_projection::OrthoPaneProjection;
-use crate::app::view::slice_pane::{
-    wheel_zoom, SlicePaneCapabilities, SlicePaneChrome, SlicePaneImageSource, SlicePaneSurface,
-};
 use crate::app::view::overlay_components::{
     apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,
 };
@@ -26,6 +23,9 @@ use crate::app::view::raw_plane_annotations::{
     selected_handle,
 };
 use crate::app::view::raw_plane_components::{AnnotationDrag, AnnotationHandle};
+use crate::app::view::slice_pane::{
+    wheel_zoom, SlicePaneCapabilities, SlicePaneChrome, SlicePaneImageSource, SlicePaneSurface,
+};
 use crate::app::view::workspace_components::profile_length_label;
 use crate::dataset_workspace::DatasetCommand;
 use crate::tracking_state::TrackOverlay;
@@ -231,6 +231,26 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         } else {
             Default::default()
         };
+        let has_visible_objects = measurements_enabled
+            && session
+                .resources
+                .measurements()
+                .object_layers()
+                .with(|layers| layers.iter().any(|layer| layer.visible));
+        if !has_visible_objects && trails.segments.is_empty() && trails.events.is_empty() {
+            // Overlay support being compiled is not the same as overlay content being visible.
+            // Clearing a pane-sized high-DPI 2D canvas on every camera update cost millions of
+            // pixels even for an empty overlay and throttled otherwise cached WebGL panning.
+            canvas.set_width(1);
+            canvas.set_height(1);
+            session.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::ObjectDrawCountsObserved {
+                    plane: pane_index,
+                    counts: Default::default(),
+                },
+            );
+            return;
+        }
         let selection = tracking_enabled
             .then(|| session.resources.features().selected_track().get())
             .flatten();

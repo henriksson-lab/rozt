@@ -4,8 +4,8 @@
 //! the narrow ports in [`ports`]; neither persisted data nor browser messages contain trait
 //! objects.
 
-mod model;
 mod image_metadata_adapter;
+mod model;
 pub mod ports;
 pub use ports::PropertyMutationReceipt;
 

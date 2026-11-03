@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn catalogue_request_epoch_is_owned_not_a_public_signal() {
-        let requests = RustFacts::parse(include_str!("app/application/session/requests.rs"));
+        let requests = RustFacts::parse(include_str!("app/application/session/lifecycle/requests.rs"));
         assert!(requests.struct_has_field("SessionRequestAuthority", "catalog"));
         assert!(requests.struct_field_type_contains(
             "SessionRequestAuthority",
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn persisted_optional_panes_do_not_trigger_uncompiled_work() {
-        let scene = include_str!("app/application/session/scene.rs");
+        let scene = include_str!("app/application/session/rendering/scene.rs");
         let profile_restore = scene
             .find("Some(AnalysisView::LineProfile")
             .expect("line profile snapshot adapter");
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn unavailable_pane_projection_survives_two_d_layout_constraining() {
-        let lifecycle = include_str!("app/application/session/lifecycle.rs");
+        let lifecycle = include_str!("app/application/session/lifecycle/lifecycle.rs");
         let constrain = lifecycle
             .find("fn constrain_layout_to_shape")
             .expect("2D layout constraint");
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn optional_overlay_sessions_apply_compiled_projection_before_loading() {
-        let annotations = include_str!("app/application/session/annotation_mutation_controller.rs");
+        let annotations = include_str!("app/application/session/annotation/annotation_mutation_controller.rs");
         assert!(annotations.contains("OverlayCapability::Annotations"));
         assert!(annotations.contains("OverlayCapability::Landmarks"));
         assert!(annotations.contains("layers.retain"));
@@ -584,7 +584,7 @@ mod tests {
         ));
 
         assert!(session.contains("mod layer_loader;"));
-        let layer_loader = include_str!("app/application/session/layer_loader.rs");
+        let layer_loader = include_str!("app/application/session/annotation/layer_loader.rs");
         assert!(layer_loader.contains("fn refresh_layers"));
         assert!(!sam.contains("fn refresh_layers"));
     }
@@ -636,15 +636,15 @@ mod tests {
 
         let tracking = include_str!("app/features/tracking/mod.rs");
         assert!(!tracking.contains("tracking_state as state"));
-        assert!(include_str!("app/application/session/tracking.rs")
+        assert!(include_str!("app/application/session/tracking/tracking.rs")
             .contains("use crate::tracking_state::"));
         assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/app/features/tracking/state.rs")
             .exists());
 
-        let jobs = RustFacts::parse(include_str!("app/application/session/jobs.rs"));
+        let jobs = RustFacts::parse(include_str!("app/application/session/jobs/jobs.rs"));
         let controller =
-            RustFacts::parse(include_str!("app/application/session/job_controller.rs"));
+            RustFacts::parse(include_str!("app/application/session/jobs/job_controller.rs"));
         assert!(controller.has_struct("JobController"));
         assert!(controller.has_method_call("advance_socket_generation"));
         assert!(controller.has_method_call("selected_request_matches"));
@@ -681,27 +681,27 @@ mod tests {
     fn dataset_domain_controllers_capture_authority_bound_tab_contexts() {
         let cases = [
             (
-                include_str!("app/application/session/annotation_controller.rs"),
+                include_str!("app/application/session/annotation/annotation_controller.rs"),
                 "AnnotationContextAuthority",
             ),
             (
-                include_str!("app/application/session/label_inspection_controller.rs"),
+                include_str!("app/application/session/segmentation/label_inspection_controller.rs"),
                 "LabelContextAuthority",
             ),
             (
-                include_str!("app/application/session/measurement_request_controller.rs"),
+                include_str!("app/application/session/analysis/measurement_request_controller.rs"),
                 "MeasurementContextAuthority",
             ),
             (
-                include_str!("app/application/session/object_query_controller.rs"),
+                include_str!("app/application/session/analysis/object_query_controller.rs"),
                 "MeasurementContextAuthority",
             ),
             (
-                include_str!("app/application/session/render_lifecycle.rs"),
+                include_str!("app/application/session/rendering/render_lifecycle.rs"),
                 "RenderContextAuthority",
             ),
             (
-                include_str!("app/application/session/tracking_request_controller.rs"),
+                include_str!("app/application/session/tracking/tracking_request_controller.rs"),
                 "TrackingContextAuthority",
             ),
         ];
@@ -722,19 +722,19 @@ mod tests {
         }
 
         for source in [
-            include_str!("app/application/session/annotation_mutation_controller.rs"),
+            include_str!("app/application/session/annotation/annotation_mutation_controller.rs"),
             include_str!("app/application/session/feature_manifest_controller.rs"),
-            include_str!("app/application/session/gating.rs"),
-            include_str!("app/application/session/instance_overlays.rs"),
-            include_str!("app/application/session/job_controller.rs"),
-            include_str!("app/application/session/movie_playback_controller.rs"),
-            include_str!("app/application/session/movie_request_controller.rs"),
-            include_str!("app/application/session/object_interaction_controller.rs"),
-            include_str!("app/application/session/proofread_controller.rs"),
-            include_str!("app/application/session/requests.rs"),
-            include_str!("app/application/session/review_controller.rs"),
-            include_str!("app/application/session/segment_map_controller.rs"),
-            include_str!("app/application/session/segmentation_trash_controller.rs"),
+            include_str!("app/application/session/analysis/gating.rs"),
+            include_str!("app/application/session/annotation/instance_overlays.rs"),
+            include_str!("app/application/session/jobs/job_controller.rs"),
+            include_str!("app/application/session/movie/movie_playback_controller.rs"),
+            include_str!("app/application/session/movie/movie_request_controller.rs"),
+            include_str!("app/application/session/analysis/object_interaction_controller.rs"),
+            include_str!("app/application/session/segmentation/proofread_controller.rs"),
+            include_str!("app/application/session/lifecycle/requests.rs"),
+            include_str!("app/application/session/annotation/review_controller.rs"),
+            include_str!("app/application/session/segmentation/segment_map_controller.rs"),
+            include_str!("app/application/session/segmentation/segmentation_trash_controller.rs"),
             include_str!("app/application/session/render/settings_controller.rs"),
         ] {
             let facts = RustFacts::parse(source);
@@ -744,7 +744,7 @@ mod tests {
             );
         }
 
-        let resources = RustFacts::parse(include_str!("app/application/session/resources.rs"));
+        let resources = RustFacts::parse(include_str!("app/application/session/lifecycle/resources.rs"));
         for context in [
             "AnnotationContext",
             "LabelContext",

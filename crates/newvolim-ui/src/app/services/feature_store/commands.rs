@@ -10,16 +10,14 @@ use crate::app::features::measurements::object_ui_state::{
 };
 use crate::label_presentation::{Label3dMode, MergePick};
 use crate::measurement_gate::ObjectDisplayMode;
-use crate::tracking_state::{
-    self, SeriesMode, TrackScope, TrackSelection,
-};
+use crate::tracking_state::{self, SeriesMode, TrackScope, TrackSelection};
 use crate::transport::tracking::PaneTrails;
-use newvolim_protocol::{
-    BandResponse, LabelInspection, LineageComponent, LineageResponse, ObjectPoint,
-    OrthogonalPlane, PerPlane, RegionCount, ReviewSummary, SegmentMapStatus,
-    SegmentationSummary, TrackDetail, TrackSeries, TrackingSummary, TrashEntry,
-};
 use newvolim_protocol::TraceGraphData;
+use newvolim_protocol::{
+    BandResponse, LabelInspection, LineageComponent, LineageResponse, ObjectPoint, OrthogonalPlane,
+    PerPlane, RegionCount, ReviewSummary, SegmentMapStatus, SegmentationSummary, TrackDetail,
+    TrackSeries, TrackingSummary, TrashEntry,
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::app) struct RenderInvalidation {
@@ -60,9 +58,18 @@ pub(in crate::app) struct FeatureEffects {
 
 impl FeatureEffects {
     pub(in crate::app) const PLANE: Self = Self {
-        render: RenderInvalidation { plane: true, volume: false, markers: false },
-        label: LabelInvalidation { content: false, presentation: false },
-        object: ObjectInvalidation { presentation: false },
+        render: RenderInvalidation {
+            plane: true,
+            volume: false,
+            markers: false,
+        },
+        label: LabelInvalidation {
+            content: false,
+            presentation: false,
+        },
+        object: ObjectInvalidation {
+            presentation: false,
+        },
         tracking: TrackingInvalidation {
             highlight: false,
             isolation_sync: false,
@@ -74,11 +81,19 @@ impl FeatureEffects {
         persistence: true,
     };
     pub(in crate::app) const VOLUME: Self = Self {
-        render: RenderInvalidation { plane: false, volume: true, markers: true },
+        render: RenderInvalidation {
+            plane: false,
+            volume: true,
+            markers: true,
+        },
         ..Self::PLANE
     };
     pub(in crate::app) const BOTH: Self = Self {
-        render: RenderInvalidation { plane: true, volume: true, markers: true },
+        render: RenderInvalidation {
+            plane: true,
+            volume: true,
+            markers: true,
+        },
         ..Self::PLANE
     };
 
@@ -131,58 +146,171 @@ pub(in crate::app) enum LabelCommand {
     DiscoverSegmentations(Vec<SegmentationSummary>),
     LoadSegmentationTrash(Vec<TrashEntry>),
     LoadRegionCounts(Vec<RegionCount>),
-    BeginHover { generation: u64 },
-    SetHoverPosition { generation: u64, plane: OrthogonalPlane, xyz: [u32; 3] },
-    PutHovered { layer: String, value: LabelInspection },
+    BeginHover {
+        generation: u64,
+    },
+    SetHoverPosition {
+        generation: u64,
+        plane: OrthogonalPlane,
+        xyz: [u32; 3],
+    },
+    PutHovered {
+        layer: String,
+        value: LabelInspection,
+    },
     RemoveHovered(String),
     ClearHover,
     ClearAllSelections,
-    ToggleExpanded { layer: LayerId },
-    SetVisible { layer: LayerId, value: bool },
-    SetOpacity { layer: LayerId, value: f64 },
-    SetOutline { layer: LayerId, value: bool },
-    SetHoverOutline { layer: LayerId, value: bool },
-    SetShowFragments { layer: LayerId, value: bool },
-    SetIsolate { layer: LayerId, value: bool },
-    SetToggledOnly { layer: LayerId, value: bool },
-    SetColorDomain { layer: LayerId, value: Option<crate::label_map_compat::DomainId> },
-    SetAll3dMode { layer: LayerId, value: Label3dMode },
-    SetShadeAll3d { layer: LayerId, value: bool },
-    SetSelected3dMode { layer: LayerId, value: Label3dMode },
-    SetSelected3dColor { layer: LayerId, value: Option<[u8; 3]> },
-    SetShadeSelected3d { layer: LayerId, value: bool },
-    PresentationChanged { layer: LayerId, value: LayerPresentation },
+    ToggleExpanded {
+        layer: LayerId,
+    },
+    SetVisible {
+        layer: LayerId,
+        value: bool,
+    },
+    SetOpacity {
+        layer: LayerId,
+        value: f64,
+    },
+    SetOutline {
+        layer: LayerId,
+        value: bool,
+    },
+    SetHoverOutline {
+        layer: LayerId,
+        value: bool,
+    },
+    SetShowFragments {
+        layer: LayerId,
+        value: bool,
+    },
+    SetIsolate {
+        layer: LayerId,
+        value: bool,
+    },
+    SetToggledOnly {
+        layer: LayerId,
+        value: bool,
+    },
+    SetColorDomain {
+        layer: LayerId,
+        value: Option<crate::label_map_compat::DomainId>,
+    },
+    SetAll3dMode {
+        layer: LayerId,
+        value: Label3dMode,
+    },
+    SetShadeAll3d {
+        layer: LayerId,
+        value: bool,
+    },
+    SetSelected3dMode {
+        layer: LayerId,
+        value: Label3dMode,
+    },
+    SetSelected3dColor {
+        layer: LayerId,
+        value: Option<[u8; 3]>,
+    },
+    SetShadeSelected3d {
+        layer: LayerId,
+        value: bool,
+    },
+    PresentationChanged {
+        layer: LayerId,
+        value: LayerPresentation,
+    },
 }
 
 pub(in crate::app) enum ProofreadCommand {
-    SetMergePick { layer: LayerId, value: Option<MergePick> },
-    Select { layer: LayerId, value: LabelInspection, additive: bool },
-    ClearSelection { layer: LayerId },
-    SetReview { layer: LayerId, value: Option<ReviewSummary> },
-    SetSegmentMap { layer: LayerId, value: Option<SegmentMapStatus> },
+    SetMergePick {
+        layer: LayerId,
+        value: Option<MergePick>,
+    },
+    Select {
+        layer: LayerId,
+        value: LabelInspection,
+        additive: bool,
+    },
+    ClearSelection {
+        layer: LayerId,
+    },
+    SetReview {
+        layer: LayerId,
+        value: Option<ReviewSummary>,
+    },
+    SetSegmentMap {
+        layer: LayerId,
+        value: Option<SegmentMapStatus>,
+    },
     SelectionChanged {
         layer: LayerId,
         selected: Option<LabelInspection>,
         additional: Vec<LabelInspection>,
     },
-    SetSegmentMapRevision { layer: LayerId, revision: u64 },
-    ContentChanged { layer: LayerId },
+    SetSegmentMapRevision {
+        layer: LayerId,
+        revision: u64,
+    },
+    ContentChanged {
+        layer: LayerId,
+    },
 }
 
 pub(in crate::app) enum ObjectCommand {
-    ToggleExpanded { layer: LayerId },
-    SetVisible { layer: LayerId, value: bool },
-    SetColor { layer: LayerId, value: [u8; 3] },
-    SetSize { layer: LayerId, value: f64 },
-    SetOpacity { layer: LayerId, value: f64 },
-    SetDisplayMode { layer: LayerId, value: ObjectDisplayMode },
-    SetIsolateSelected3d { layer: LayerId, value: bool },
-    SetSlab { layer: LayerId, value: f64 },
-    SetCategorical { layer: LayerId, value: bool },
-    SetColorBy { layer: LayerId, value: Option<usize>, categorical: bool },
-    SetSizeBy { layer: LayerId, value: Option<usize> },
-    SetFilter { layer: LayerId, column: usize, value: [f64; 2] },
-    PresentationChanged { layer: LayerId, value: ObjectPresentation },
+    ToggleExpanded {
+        layer: LayerId,
+    },
+    SetVisible {
+        layer: LayerId,
+        value: bool,
+    },
+    SetColor {
+        layer: LayerId,
+        value: [u8; 3],
+    },
+    SetSize {
+        layer: LayerId,
+        value: f64,
+    },
+    SetOpacity {
+        layer: LayerId,
+        value: f64,
+    },
+    SetDisplayMode {
+        layer: LayerId,
+        value: ObjectDisplayMode,
+    },
+    SetIsolateSelected3d {
+        layer: LayerId,
+        value: bool,
+    },
+    SetSlab {
+        layer: LayerId,
+        value: f64,
+    },
+    SetCategorical {
+        layer: LayerId,
+        value: bool,
+    },
+    SetColorBy {
+        layer: LayerId,
+        value: Option<usize>,
+        categorical: bool,
+    },
+    SetSizeBy {
+        layer: LayerId,
+        value: Option<usize>,
+    },
+    SetFilter {
+        layer: LayerId,
+        column: usize,
+        value: [f64; 2],
+    },
+    PresentationChanged {
+        layer: LayerId,
+        value: ObjectPresentation,
+    },
     SetPlaneData {
         layer: LayerId,
         plane: OrthogonalPlane,
@@ -191,8 +319,14 @@ pub(in crate::app) enum ObjectCommand {
         too_dense: bool,
         decimated: bool,
     },
-    SetSelection { layer: LayerId, value: Option<SelectedObjectRecord> },
-    SetReview { layer: LayerId, value: Option<ReviewSummary> },
+    SetSelection {
+        layer: LayerId,
+        value: Option<SelectedObjectRecord>,
+    },
+    SetReview {
+        layer: LayerId,
+        value: Option<ReviewSummary>,
+    },
 }
 
 pub(in crate::app) enum MeasurementPresentationCommand {
@@ -207,7 +341,10 @@ pub(in crate::app) enum TrackingCommand {
     SelectionChosen(TrackSelection),
     SelectionCleared,
     StateReset,
-    DetailLoaded { track_id: u64, detail: TrackDetail },
+    DetailLoaded {
+        track_id: u64,
+        detail: TrackDetail,
+    },
     ScopeChanged(TrackScope),
     LineageLoaded(LineageResponse),
     LoadLineageOverview(Vec<LineageComponent>),
@@ -215,12 +352,23 @@ pub(in crate::app) enum TrackingCommand {
     TrailIsolationChanged(bool),
     TrailDriftCompensationChanged(bool),
     TrailsLoaded(PerPlane<PaneTrails>),
-    BeginTrailPlane { plane: OrthogonalPlane, generation: u64, clear: bool },
-    LoadTrailPlane { plane: OrthogonalPlane, generation: u64, trails: PaneTrails },
+    BeginTrailPlane {
+        plane: OrthogonalPlane,
+        generation: u64,
+        clear: bool,
+    },
+    LoadTrailPlane {
+        plane: OrthogonalPlane,
+        generation: u64,
+        trails: PaneTrails,
+    },
     SeriesCleared,
     SeriesModeChanged(SeriesMode),
     SeriesColumnChanged(String),
-    BeginSeries { mode: SeriesMode, column: String },
+    BeginSeries {
+        mode: SeriesMode,
+        column: String,
+    },
     CompleteSeries {
         mode: SeriesMode,
         result: Result<(Vec<TrackSeries>, Option<BandResponse>), String>,
@@ -232,7 +380,10 @@ pub(in crate::app) enum VesselCommand {
     BindWorkspace(crate::vessel_workspace::TraceWorkspace),
     Invalidate,
     BeginPreview(u64),
-    CompletePreview { generation: u64, preview: Option<TraceGraphData> },
+    CompletePreview {
+        generation: u64,
+        preview: Option<TraceGraphData>,
+    },
     ClearPreview,
     LoadEdit {
         sources: Vec<[f64; 3]>,

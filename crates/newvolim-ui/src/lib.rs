@@ -16,9 +16,9 @@ pub mod catalog_choices;
 pub mod channel_groups;
 pub mod cube;
 pub mod dataset_workspace;
+pub mod job_form_adapters;
 mod job_form_capability;
 pub mod job_projection;
-pub mod job_form_adapters;
 pub mod label_presentation;
 #[cfg(target_arch = "wasm32")]
 mod label_map_compat {
@@ -54,8 +54,8 @@ mod label_map_compat {
     }
 }
 pub mod label_identity;
-pub mod lifecycle;
 pub mod latest_request;
+pub mod lifecycle;
 pub mod measurement_gate;
 pub mod navigation;
 pub mod overlay_colors;

@@ -303,5 +303,4 @@ impl FeatureDomainStore {
             trail_generation: StoredValue::new(PerPlane::from_fn(|_| 0)),
         }
     }
-
 }

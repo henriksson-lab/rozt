@@ -17,9 +17,7 @@ use crate::app::services::feature_store::{LayerId, ObjectCommand};
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::overlay_colors::hashed_color;
-use crate::property_ui::{
-    LineagePropertyCommands, PropertyColumnDescriptor, PropertyDraft,
-};
+use crate::property_ui::{LineagePropertyCommands, PropertyColumnDescriptor, PropertyDraft};
 use crate::transport::tracking::{link_kind_name, track_reason_name};
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use newvolim_protocol::{

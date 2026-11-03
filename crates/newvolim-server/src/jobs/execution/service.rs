@@ -559,7 +559,10 @@ impl JobExecution {
                 .series
                 .iter()
                 .copied()
-                .map(|index| usize::try_from(index).map_err(|_| "series index exceeds this platform".to_owned()))
+                .map(|index| {
+                    usize::try_from(index)
+                        .map_err(|_| "series index exceeds this platform".to_owned())
+                })
                 .collect::<Result<Vec<_>, String>>()?;
             let chunk_zyx = payload
                 .chunk_zyx

@@ -950,10 +950,7 @@ impl MeasurementDomainStore {
         self.effects.take()
     }
 
-    pub fn dispatch_measurement(
-        self,
-        command: &MeasurementPresentationCommand,
-    ) -> FeatureEffects {
+    pub fn dispatch_measurement(self, command: &MeasurementPresentationCommand) -> FeatureEffects {
         use MeasurementPresentationCommand::*;
         match command {
             ToggleExpanded { table } => {
@@ -1040,9 +1037,7 @@ impl MeasurementDomainStore {
                         *target.plane_too_dense.get_mut(*plane) = *too_dense;
                         *target.plane_decimated.get_mut(*plane) = *decimated;
                     }
-                    SetSelection { value, .. } => {
-                        target.selected = value.clone()
-                    }
+                    SetSelection { value, .. } => target.selected = value.clone(),
                     SetReview { value, .. } => target.review = value.clone(),
                     _ => unreachable!(),
                 });
@@ -1056,22 +1051,16 @@ impl MeasurementDomainStore {
             self.tables
                 .object_layers
                 .update_presentation(layer, |target| match command {
-                    ToggleExpanded { .. } => {
-                        target.expanded = !target.expanded
-                    }
+                    ToggleExpanded { .. } => target.expanded = !target.expanded,
                     SetVisible { value, .. } => {
                         target.visible = *value;
                     }
                     SetColor { value, .. } => target.color = *value,
                     SetSize { value, .. } => target.size = *value,
                     SetOpacity { value, .. } => target.opacity = *value,
-                    SetDisplayMode { value, .. } => {
-                        target.display_mode = *value
-                    }
+                    SetDisplayMode { value, .. } => target.display_mode = *value,
                     SetSlab { value, .. } => target.slab = *value,
-                    SetCategorical { value, .. } => {
-                        target.categorical = *value
-                    }
+                    SetCategorical { value, .. } => target.categorical = *value,
                     SetColorBy {
                         value, categorical, ..
                     } => {
@@ -1084,16 +1073,11 @@ impl MeasurementDomainStore {
                             *filter = Some(*value);
                         }
                     }
-                    PresentationChanged { value, .. } => {
-                        *target = value.clone()
-                    }
+                    PresentationChanged { value, .. } => *target = value.clone(),
                     SetIsolateSelected3d { .. } => unreachable!(),
                     SetPlaneData { .. } | SetSelection { .. } | SetReview { .. } => unreachable!(),
                 });
-            if matches!(
-                command,
-                SetVisible { value: false, .. }
-            ) {
+            if matches!(command, SetVisible { value: false, .. }) {
                 self.tables
                     .object_layers
                     .update_runtime(layer, |_manifest, target| {
@@ -1104,10 +1088,7 @@ impl MeasurementDomainStore {
                     });
             }
         }
-        if matches!(
-            command,
-            ToggleExpanded { .. } | SetPlaneData { .. }
-        ) {
+        if matches!(command, ToggleExpanded { .. } | SetPlaneData { .. }) {
             effects
         } else {
             effects.object_presentation()

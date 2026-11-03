@@ -1,0 +1,658 @@
+//! Measurement and gating feature operations.
+//! Part of the analysis and measurement feature boundary.
+use super::Session;
+use crate::app::core::workspace_request::WorkspaceRequestIdentity;
+use crate::app::features::labels::ui_state::LabelUiState;
+use crate::app::features::measurements::gating_state::gateable_columns;
+use crate::app::features::measurements::object_ui_state::selected_object_id;
+use crate::app::features::measurements::object_ui_state::typed_object_record;
+use crate::app::services::feature_store::{LayerId, ObjectCommand, ProofreadCommand};
+use crate::label_presentation::MergePick;
+use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
+use crate::ui_capabilities::PaneCapability as PanePreset;
+use crate::workspace_presentation::ViewMode;
+use leptos::prelude::*;
+use newvolim_protocol::{
+    ExportPopulation, GateDefinition, GateReviewOperation, LabelInspection,
+    OrthogonalPlane as Plane, ReviewOperation, SegmentMapStatus,
+};
+
+impl Session {
+    pub(in crate::app) fn refresh_features(self) {
+        self.feature_manifest
+            .refresh(Callback::new(move |effect| match effect {
+                super::feature_manifest_controller::FeatureManifestEffect::ResetTrackingIsolation => {
+                    self.tracking_actions().set_tracking_isolation(false)
+                }
+                super::feature_manifest_controller::FeatureManifestEffect::RefreshObjectReviews => {
+                    self.refresh_object_reviews()
+                }
+                super::feature_manifest_controller::FeatureManifestEffect::RefreshLabelReviews => {
+                    self.refresh_label_reviews()
+                }
+                super::feature_manifest_controller::FeatureManifestEffect::RefreshSegmentMaps => {
+                    self.refresh_segment_maps(false)
+                }
+                super::feature_manifest_controller::FeatureManifestEffect::RefreshSegmentationTrash => {
+                    self.refresh_segmentation_trash()
+                }
+                super::feature_manifest_controller::FeatureManifestEffect::UpdateBusy => {
+                    self.update_busy()
+                }
+                super::feature_manifest_controller::FeatureManifestEffect::ApplyPendingSharedView => {
+                    self.try_apply_pending_shared_view()
+                }
+            }));
+    }
+
+    pub(in crate::app) fn refresh_object_reviews(self) {
+        self.reviews.refresh_objects(
+            Callback::new(move |command| self.dispatch_feature(command)),
+            Callback::new(move |name| self.reload_object_layer(name)),
+        );
+    }
+
+    pub(in crate::app) fn refresh_label_reviews(self) {
+        self.reviews
+            .refresh_labels(Callback::new(move |command| self.dispatch_feature(command)));
+    }
+
+    /// Fetch every label's segment map status (`visible_only`: just the visible labels that
+    /// have a map, for the periodic multi-client refresh). The revision is part of the tile URL,
+    /// so a changed map redraws its tiles.
+    pub(in crate::app) fn refresh_segment_maps(self, visible_only: bool) {
+        self.segment_maps.refresh(
+            visible_only,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
+    }
+
+    /// Commit a response only into the workspace which issued its request.
+    ///
+    /// Keeping the authority check at the write boundary makes it impossible for an async caller
+    /// to accidentally apply a same-named label response after the active dataset has changed.
+    pub(in crate::app) fn commit_segment_map_status(
+        self,
+        identity: &WorkspaceRequestIdentity,
+        name: &str,
+        status: SegmentMapStatus,
+    ) -> bool {
+        self.segment_maps.commit(
+            identity,
+            name,
+            status,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        )
+    }
+
+    pub(in crate::app) fn identity_generation(
+        layer: &LabelUiState,
+    ) -> Option<&crate::label_map_compat::Generation> {
+        let target = layer.color_domain.as_ref().or_else(|| {
+            layer
+                .summary
+                .identity_graph
+                .as_ref()
+                .map(|graph| &graph.default_display_domain)
+        })?;
+        layer.summary.identity_generations.get(target)
+    }
+
+    pub(in crate::app) fn selection_generation(
+        layer: &LabelUiState,
+        selected: &LabelInspection,
+    ) -> Option<crate::label_map_compat::Generation> {
+        selected
+            .display_entity
+            .as_ref()
+            .and_then(|entity| layer.summary.identity_generations.get(&entity.domain))
+            .or_else(|| Self::identity_generation(layer))
+            .cloned()
+    }
+
+    /// Merge segments `a` and `b` of label `name` at the revision this client last saw.
+    pub(in crate::app) fn merge_segments(self, name: String, a: u64, b: u64) {
+        self.segment_maps.merge(
+            name,
+            a,
+            b,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
+    }
+
+    /// Undo the latest live edit of label `name`'s segment map.
+    pub(in crate::app) fn undo_segment_map(self, name: String) {
+        self.segment_maps.undo(
+            name,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
+    }
+
+    pub(in crate::app) fn mutate_label_review(
+        self,
+        name: String,
+        ids: Vec<u64>,
+        operation: ReviewOperation,
+    ) {
+        self.reviews.mutate_label(
+            name,
+            ids,
+            operation,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
+    }
+
+    pub(in crate::app) fn mutate_object_review(
+        self,
+        name: String,
+        ids: Vec<u64>,
+        operation: ReviewOperation,
+    ) {
+        self.reviews.mutate_object(
+            name,
+            ids,
+            operation,
+            Callback::new(move |command| self.dispatch_feature(command)),
+            Callback::new(move |name| self.reload_object_layer(name)),
+        );
+    }
+
+    pub(in crate::app) fn trash_segmentation(self, name: String) {
+        let contents = self.segmentation_trash.contents_description(&name);
+        if !window()
+            .confirm_with_message(&format!(
+                "Move segmentation result ‘{name}’ to this dataset's trash?\n\nThis moves {contents}."
+            ))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.segmentation_trash.trash(
+            name,
+            Callback::new(move |effect| match effect {
+                super::segmentation_trash_controller::SegmentationTrashEffect::CloseGate => {
+                    self.close_gate_editor()
+                }
+                super::segmentation_trash_controller::SegmentationTrashEffect::RefreshFeatures => {
+                    self.refresh_features()
+                }
+            }),
+        );
+    }
+
+    pub(in crate::app) fn refresh_segmentation_trash(self) {
+        self.segmentation_trash.refresh();
+    }
+
+    pub(in crate::app) fn restore_segmentation(self, id: String) {
+        self.segmentation_trash.restore(
+            id,
+            Callback::new(move |effect| match effect {
+                super::segmentation_trash_controller::SegmentationTrashEffect::RefreshFeatures => {
+                    self.refresh_features()
+                }
+                super::segmentation_trash_controller::SegmentationTrashEffect::CloseGate => {}
+            }),
+        );
+    }
+
+    pub(in crate::app) fn open_gate_editor(self, name: String) {
+        let Some(layer) = self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name)
+        else {
+            return;
+        };
+        let numeric = gateable_columns(
+            &layer,
+            &self.resources.features().tracking().get_untracked(),
+        );
+        let Some(x) = numeric.first().cloned() else {
+            self.fail("gating requires a numeric column");
+            return;
+        };
+        self.resources
+            .measurements()
+            .apply(crate::app::services::measurement_store::MeasurementCommand::GateDraftCleared);
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::Open(GateEditorState {
+                    object_name: name,
+                    plot: crate::measurement_gate::GatePlotSpec::Histogram { x },
+                    lut: MeasurementLut::default(),
+                    gate: GateDefinition::default(),
+                    response: None,
+                    loading: true,
+                    error: None,
+                }),
+            ),
+        );
+        let current_preset = self.resources.presentation().pane_preset().get_untracked();
+        if !matches!(
+            current_preset,
+            PanePreset::VolumeGate | PanePreset::TwoDGate
+        ) {
+            self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::PreviousPaneRemembered(Some(current_preset)),
+            );
+            if self
+                .resources
+                .workspace()
+                .voxel_shape
+                .get_untracked()
+                .is_some_and(|shape| shape[2] > 1)
+            {
+                self.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                        ViewMode::Grid,
+                    ),
+                );
+                self.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::PaneLayoutSelected(PanePreset::VolumeGate),
+                );
+            } else {
+                self.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::ViewSelected(
+                        ViewMode::Xy,
+                    ),
+                );
+                self.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::PaneLayoutSelected(PanePreset::TwoDGate),
+                );
+            }
+        }
+        self.relayout();
+        self.gates.request_plot();
+    }
+
+    pub(in crate::app) fn close_gate_editor(self) {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::Gate(
+                crate::app::services::measurement_store::GateTransition::Close,
+            ),
+        );
+        for layer in self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.display_mode == ObjectDisplayMode::Gated)
+        {
+            self.dispatch_object(ObjectCommand::SetDisplayMode {
+                layer: layer.id().clone(),
+                value: ObjectDisplayMode::All,
+            });
+        }
+        let fallback = if self
+            .resources
+            .workspace()
+            .voxel_shape
+            .get_untracked()
+            .is_some_and(|shape| shape[2] > 1)
+        {
+            PanePreset::VolumeReview
+        } else {
+            PanePreset::TwoDReview
+        };
+        self.set_pane_preset(
+            self.resources
+                .presentation()
+                .previous_preset()
+                .unwrap_or(fallback),
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::PreviousPaneRemembered(
+                None,
+            ),
+        );
+    }
+
+    pub(in crate::app) fn apply_gate_to_review(self, operation: GateReviewOperation) {
+        self.reviews.apply_gate(
+            operation,
+            Callback::new(move |command| self.dispatch_feature(command)),
+            Callback::new(move |name| self.reload_object_layer(name)),
+        );
+    }
+
+    pub(in crate::app) fn export_objects(self, name: String, population: ExportPopulation) {
+        self.object_interactions.export(name, population);
+    }
+
+    pub(in crate::app) fn centre_object(self, centroid: [f64; 3]) {
+        self.set_focus(centroid);
+        if self.uses_plane_tile_cache() {
+            self.resources.runtime().apply(
+                crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
+            );
+        }
+    }
+
+    pub(in crate::app) fn select_and_centre_object(
+        self,
+        name: String,
+        id: u64,
+        centroid: [f64; 3],
+    ) {
+        self.centre_object(centroid);
+        self.inspect_object_id(name, id);
+    }
+
+    pub(in crate::app) fn inspect_object_id(self, name: String, id: u64) {
+        self.object_interactions.inspect(
+            name,
+            super::object_interaction_controller::ObjectLookupRequest::Id(id),
+            Callback::new(
+                move |completion: super::object_interaction_controller::ObjectLookupCompletion| {
+                    self.store_selected_object(&completion.name, completion.item)
+                },
+            ),
+        );
+    }
+
+    /// Keep object selection in one place so every selection route updates the slice highlight
+    /// and, when requested, the isolated 3D overlay from the same typed identity.
+    pub(in crate::app) fn store_selected_object(self, name: &str, item: serde_json::Value) {
+        let Some((isolate, record)) = self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .iter()
+            .find(|layer| layer.summary.name == name)
+            .and_then(|layer| {
+                typed_object_record(&layer.summary, item)
+                    .map(|record| (layer.isolate_selected_3d, record))
+            })
+        else {
+            self.fail(format!(
+                "object inspection for {name} did not contain its declared identity"
+            ));
+            return;
+        };
+        let object_ids = self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .into_iter()
+            .map(|layer| layer.id().clone())
+            .collect::<Vec<_>>();
+        for layer in object_ids {
+            self.dispatch_object(ObjectCommand::SetSelection {
+                value: (layer.as_str() == name).then(|| record.clone()),
+                layer,
+            });
+        }
+        if !isolate {
+            self.dispatch_object(ObjectCommand::SetIsolateSelected3d {
+                layer: LayerId::new(name),
+                value: false,
+            });
+        }
+        if let Some(id) = self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .iter()
+            .find(|layer| layer.summary.name == name)
+            .and_then(selected_object_id)
+        {
+            self.set_ui_status(format!("Selected {name} · ID {id}"));
+            // A segmentation result can expose both a label image and its measurement table.
+            // Their declared identity contract means selecting either representation selects the
+            // same biological object; keep the mask editor and 3D mask highlight in sync.
+            if let Some(label) = self
+                .resources
+                .features()
+                .segmentations()
+                .get_untracked()
+                .into_iter()
+                .find(|result| result.reviewable && result.objects.as_deref() == Some(name))
+                .and_then(|result| result.label)
+            {
+                self.select_proof_segment(label, id);
+            }
+        }
+    }
+
+    pub(in crate::app) fn load_plane_objects(self, plane: Plane, bounds: [f64; 6]) {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::PlaneBoundsObserved {
+                plane,
+                bounds,
+            },
+        );
+        let tracking_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Tracking,
+            ));
+        let measurements_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Measurements,
+            ));
+        if tracking_enabled {
+            self.tracking_actions().load_trails(plane, bounds);
+        }
+        if !measurements_enabled {
+            return;
+        }
+        for name in self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| layer.summary.name)
+        {
+            self.load_object_layer(name, bounds, 140, plane);
+        }
+        // 3D markers cover the whole dataset, independent of the triggering 2D viewport.
+        let key = Some((
+            self.object_overlay_requests(),
+            self.resources
+                .measurements()
+                .object_presentation_revision()
+                .get_untracked(),
+        ));
+        if self.resources.measurements().last_overlay_key() != key {
+            self.resources.measurements().apply(
+                crate::app::services::measurement_store::MeasurementCommand::OverlayRequestChanged(
+                    key,
+                ),
+            );
+            self.request_volume();
+        }
+    }
+
+    pub(in crate::app) fn reload_object_layer(self, name: String) {
+        self.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::ObjectContentChanged,
+        );
+        for (plane, bounds) in self
+            .resources
+            .measurements()
+            .last_plane_object_bounds()
+            .iter()
+        {
+            if let Some(bounds) = *bounds {
+                self.load_object_layer(name.clone(), bounds, 0, plane);
+            }
+        }
+    }
+
+    pub(in crate::app) fn load_object_layer(
+        self,
+        name: String,
+        bounds: [f64; 6],
+        delay_ms: u32,
+        plane: Plane,
+    ) {
+        let tracking_filter = self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.visible && layer.summary.name == name)
+            .and_then(|layer| {
+                self.tracking_actions()
+                    .point_filter(&name, &layer.summary.columns)
+            });
+        self.object_queries.load(
+            name,
+            bounds,
+            delay_ms,
+            plane,
+            tracking_filter,
+            Callback::new(move |command| self.dispatch_feature(command)),
+        );
+    }
+
+    pub(in crate::app) fn inspect_features(
+        self,
+        xyz: [u32; 3],
+        plane: Plane,
+        at: [f64; 2],
+        world_per_screen: f64,
+        additive: bool,
+    ) {
+        self.label_inspection.inspect(
+            xyz,
+            plane,
+            additive,
+            Callback::new(move |(name, value)| {
+                self.apply_label_inspection(name, value, xyz, additive)
+            }),
+        );
+        let mut nearest = None::<(f64, String, usize)>;
+        for layer in self
+            .resources
+            .measurements()
+            .object_layers()
+            .get_untracked()
+            .into_iter()
+            .filter(|v| v.visible)
+        {
+            let points = layer.plane_points.get(plane);
+            let (h_axis, v_axis, _) = plane.axes();
+            for point in points {
+                let coordinates = [point.x, point.y, point.z];
+                let distance = (coordinates[h_axis] - at[0]).hypot(coordinates[v_axis] - at[1]);
+                if distance <= layer.size * world_per_screen
+                    && nearest.as_ref().is_none_or(|v| distance < v.0)
+                {
+                    if let Ok(row) = usize::try_from(point.row) {
+                        nearest = Some((distance, layer.summary.name.clone(), row));
+                    }
+                }
+            }
+        }
+        if let Some((_, name, row)) = nearest {
+            self.object_interactions.inspect(
+                name,
+                super::object_interaction_controller::ObjectLookupRequest::Row(row),
+                Callback::new(move |completion: super::object_interaction_controller::ObjectLookupCompletion| {
+                    self.tracking_actions()
+                        .select_track_from_object(&completion.name, &completion.item);
+                    self.store_selected_object(&completion.name, completion.item);
+                }),
+            );
+        }
+    }
+
+    fn apply_label_inspection(
+        self,
+        name: String,
+        value: LabelInspection,
+        xyz: [u32; 3],
+        additive: bool,
+    ) {
+        if self.proof_click(&name, &value, xyz, additive) {
+            return;
+        }
+        self.tracking_actions()
+            .select_track_from_label(&name, value.id);
+        let selected_id = value.id;
+        let is_active_proof_layer = self
+            .proofread
+            .layer()
+            .is_some_and(|layer| layer.summary.name == name);
+        let current = self
+            .resources
+            .features()
+            .label_layers()
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name);
+        let merge = current.as_ref().and_then(|layer| match layer.merge_pick {
+            Some(MergePick::Second(first)) if value.id != 0 && first != value.id => {
+                Some((first, value.id))
+            }
+            _ => None,
+        });
+        if value.id != 0 {
+            if let Some(layer) = current.as_ref() {
+                let next = match layer.merge_pick {
+                    Some(MergePick::First) => Some(MergePick::Second(value.id)),
+                    Some(MergePick::Second(first)) if first != value.id => None,
+                    other => other,
+                };
+                self.dispatch_proofread(ProofreadCommand::SetMergePick {
+                    layer: layer.id().clone(),
+                    value: next,
+                });
+            }
+        }
+        self.dispatch_proofread(ProofreadCommand::Select {
+            layer: LayerId::new(name.clone()),
+            value,
+            additive,
+        });
+        let selected_after = self
+            .resources
+            .features()
+            .label_layers()
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name)
+            .and_then(|layer| layer.selected.map(|value| value.id));
+        if let Some((a, b)) = merge {
+            self.merge_segments(name.clone(), a, b);
+        }
+        if is_active_proof_layer && merge.is_none() && additive {
+            self.sync_proof_selection_target(&name, selected_after);
+        } else if is_active_proof_layer && merge.is_none() {
+            self.select_proof_segment(name, selected_id);
+        }
+    }
+
+    pub(in crate::app) fn inspect_hovered_labels(self, plane: Plane, xyz: [u32; 3]) {
+        self.label_inspection.hover(plane, xyz);
+    }
+
+    pub(in crate::app) fn open_label_context(self, x: u32, y: u32, z: u32, client: [i32; 2]) {
+        self.label_inspection.open_context(
+            [x, y, z],
+            client,
+            Callback::new(move |(name, item): (String, serde_json::Value)| {
+                self.store_selected_object(&name, item)
+            }),
+        );
+    }
+
+    pub(in crate::app) fn clear_hovered_labels(self) {
+        self.label_inspection.clear_hover();
+    }
+
+    pub(in crate::app) fn count_regions(self, label: String, objects: String) {
+        self.label_inspection.count_regions(label, objects);
+    }
+}

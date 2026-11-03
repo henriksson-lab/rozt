@@ -104,9 +104,11 @@ impl FeatureManifestController {
                     if !tracking_enabled {
                         manifest.tracking.clear();
                     }
-                    context.features().dispatch_label(
-                        &LabelCommand::DiscoverSegmentations(manifest.segmentations.clone()),
-                    );
+                    context
+                        .features()
+                        .dispatch_label(&LabelCommand::DiscoverSegmentations(
+                            manifest.segmentations.clone(),
+                        ));
                     let tracking = manifest.tracking.clone();
                     effects.run(FeatureManifestEffect::ResetTrackingIsolation);
                     context
@@ -137,42 +139,40 @@ impl FeatureManifestController {
                                 .get(&summary.name)
                                 .is_none_or(|layer| layer.summary != *summary)
                         });
-                    context
-                        .features()
-                        .dispatch_label(&LabelCommand::Reconcile(
-                            manifest
-                                .labels
-                                .into_iter()
-                                .map(|summary| {
-                                    if let Some(mut layer) = previous.remove(&summary.name) {
-                                        layer.replace_manifest(summary);
-                                        layer
-                                    } else {
-                                        LabelUiState {
-                                            id: LayerId::new(summary.name.clone()),
-                                            summary,
-                                            selected: None,
-                                            additional_selected: Vec::new(),
-                                            review: None,
-                                            segment_map: None,
-                                            merge_pick: None,
-                                            expanded: false,
-                                            visible: false,
-                                            opacity: 0.65,
-                                            color_domain: None,
-                                            outline: false,
-                                            hover_outline: false,
-                                            show_fragments: false,
-                                            isolate: false,
-                                            all_3d: Label3dMode::Hidden,
-                                            selected_3d: Label3dMode::Filled { shaded: true },
-                                            selected_3d_color: None,
-                                            toggled_only: false,
-                                        }
+                    context.features().dispatch_label(&LabelCommand::Reconcile(
+                        manifest
+                            .labels
+                            .into_iter()
+                            .map(|summary| {
+                                if let Some(mut layer) = previous.remove(&summary.name) {
+                                    layer.replace_manifest(summary);
+                                    layer
+                                } else {
+                                    LabelUiState {
+                                        id: LayerId::new(summary.name.clone()),
+                                        summary,
+                                        selected: None,
+                                        additional_selected: Vec::new(),
+                                        review: None,
+                                        segment_map: None,
+                                        merge_pick: None,
+                                        expanded: false,
+                                        visible: false,
+                                        opacity: 0.65,
+                                        color_domain: None,
+                                        outline: false,
+                                        hover_outline: false,
+                                        show_fragments: false,
+                                        isolate: false,
+                                        all_3d: Label3dMode::Hidden,
+                                        selected_3d: Label3dMode::Filled { shaded: true },
+                                        selected_3d_color: None,
+                                        toggled_only: false,
                                     }
-                                })
-                                .collect(),
-                        ));
+                                }
+                            })
+                            .collect(),
+                    ));
                     if labels_changed {
                         context
                             .features()

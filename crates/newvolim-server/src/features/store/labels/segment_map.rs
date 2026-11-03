@@ -247,11 +247,7 @@ impl SegmentMapFeatures {
         request: LabelPaintRequest,
     ) -> Result<LabelPaintResponse, crate::features::FeatureMutationError> {
         if request.timepoint >= label.timepoints {
-            return Err(format!(
-                "timepoint {} lies outside the label",
-                request.timepoint
-            )
-            .into());
+            return Err(format!("timepoint {} lies outside the label", request.timepoint).into());
         }
         let shape = label.levels[0];
         let (plane, plane_shape) = match request.plane {

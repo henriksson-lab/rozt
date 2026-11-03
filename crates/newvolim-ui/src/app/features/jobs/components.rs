@@ -307,7 +307,8 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
             if let Some(first) = dataset_ids.first() {
                 session.refresh_annotation_snapshots(first.clone());
             }
-            if job_kind_for_definition(&draft.definition_id.0) == Some(JobFormCapability::Register) {
+            if job_kind_for_definition(&draft.definition_id.0) == Some(JobFormCapability::Register)
+            {
                 registration_moving.set(dataset_ids.iter().skip(1).cloned().collect());
                 registration_discovery.refresh(origin, dataset_ids);
             }

@@ -94,7 +94,10 @@ fn split_cuts_the_strong_membrane_and_redo_reapplies_it() {
             None,
         )
         .unwrap_err();
-    assert!(mixed.to_string().contains("belongs to segment 11"), "{mixed}");
+    assert!(
+        mixed.to_string().contains("belongs to segment 11"),
+        "{mixed}"
+    );
     let undone = store
         .segment_maps()
         .undo_segment_map(

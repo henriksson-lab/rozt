@@ -229,7 +229,10 @@ pub(super) fn decode_pyramid(value: Value) -> Result<JobResultDocument, String> 
             .into_iter()
             .flatten()
             .filter_map(Value::as_u64)
-            .map(|level| u32::try_from(level).map_err(|_| "pyramid level exceeds the wire contract".to_owned()))
+            .map(|level| {
+                u32::try_from(level)
+                    .map_err(|_| "pyramid level exceeds the wire contract".to_owned())
+            })
             .collect::<Result<Vec<_>, String>>()?,
         levels: legacy_u64(&value, "levels").unwrap_or(0),
         image_group: legacy_string(&value, "imageGroup").unwrap_or_default(),

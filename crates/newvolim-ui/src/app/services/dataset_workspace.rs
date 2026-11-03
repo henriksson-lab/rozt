@@ -295,10 +295,7 @@ impl DatasetWorkspace {
             .dispatch(DatasetCommand::SliceWindowsRestored(value));
     }
 
-    pub fn slice_windows_extended(
-        self,
-        values: impl IntoIterator<Item = ((u64, u32), [f64; 2])>,
-    ) {
+    pub fn slice_windows_extended(self, values: impl IntoIterator<Item = ((u64, u32), [f64; 2])>) {
         let mut windows = self.slice_windows.get_untracked();
         windows.extend(values);
         self.commands()

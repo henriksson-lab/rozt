@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
-use newvolim_scene::{Annotation as SceneAnnotation, authoring::Annotation};
+use newvolim_scene::{authoring::Annotation, Annotation as SceneAnnotation};
 use serde::{Deserialize, Serialize};
 
 use crate::session_store::SessionStore;

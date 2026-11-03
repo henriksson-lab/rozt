@@ -7,9 +7,9 @@
 use std::collections::HashSet;
 
 #[cfg(all(test, target_os = "linux"))]
-use std::path::{Path, PathBuf};
-#[cfg(all(test, target_os = "linux"))]
 use newvolim_protocol::JobManifest;
+#[cfg(all(test, target_os = "linux"))]
+use std::path::{Path, PathBuf};
 
 mod contracts;
 pub use contracts::*;
