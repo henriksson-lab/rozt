@@ -149,6 +149,21 @@ impl CatalogQuery {
             .map(|(_, _, root)| root)
     }
 
+    /// Resolve the exact immutable source revision through the same session-owned cache used by
+    /// image descriptors. A direct dataset URL can therefore create one exact browser owner
+    /// without first mounting a provisional owner and then replacing all of its signals.
+    pub(crate) fn resolve_source_revision(
+        &self,
+        locator: impl AsRef<str>,
+    ) -> Result<String, CatalogAccessError> {
+        let (id, name, root) = self.resolve_canonical_dataset_record(locator)?;
+        self.sessions
+            .revision_for(id.as_str(), &root)
+            .map_err(|error| {
+                CatalogAccessError::internal(format!("resolve source revision for {name}: {error}"))
+            })
+    }
+
     pub(crate) fn resolve_features(
         &self,
         locator: impl AsRef<str>,

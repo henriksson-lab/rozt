@@ -68,6 +68,7 @@ class DevTools:
             url, timeout=30, suppress_origin=True, enable_multithread=False
         )
         self.next_id = 1
+        self.started_at = time.monotonic()
         self.failed_request: dict[str, object] | None = None
         self.source_requests: list[dict[str, object]] = []
         self.api_requests: list[dict[str, object]] = []
@@ -109,7 +110,11 @@ class DevTools:
             url = str(request.get("url", ""))
             if "/v1/" in url:
                 self.api_requests.append(
-                    {"url": url, "method": request.get("method")}
+                    {
+                        "url": url,
+                        "method": request.get("method"),
+                        "atMs": (time.monotonic() - self.started_at) * 1000,
+                    }
                 )
             if SOURCE_CHUNK_ROUTE in url:
                 headers = request.get("headers", {})
@@ -133,7 +138,11 @@ class DevTools:
             url = str(response.get("url", ""))
             if "/v1/" in url:
                 self.api_responses.append(
-                    {"url": url, "status": response.get("status")}
+                    {
+                        "url": url,
+                        "status": response.get("status"),
+                        "atMs": (time.monotonic() - self.started_at) * 1000,
+                    }
                 )
         elif method == "Fetch.requestPaused":
             assert isinstance(params, dict)
@@ -247,6 +256,11 @@ new Promise(resolve => {
         terminal: terminal ? (terminal.textContent || '').trim() : null,
         canvasCount: canvases.length,
         canvasSizes: canvases.map(canvas => [canvas.width, canvas.height]),
+        canvasRects: canvases.map(canvas => {
+          const rect = canvas.getBoundingClientRect();
+          return [rect.x, rect.y, rect.width, rect.height];
+        }),
+        viewport: [innerWidth, innerHeight, devicePixelRatio],
         visibleStatuses: statuses.map(node => (node.textContent || '').trim()),
         recordedStatuses: state.statuses,
         windowErrors: state.errors,

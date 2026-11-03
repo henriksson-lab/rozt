@@ -111,6 +111,35 @@ pub(crate) async fn resolve_dataset_catalog(
     list.records.retain(|record| record.id == record_id);
     list.entries.retain(|entry| entry.dataset_id == record_id);
     list.sources.retain(|source| source.id == source_id);
+    if list
+        .records
+        .first()
+        .is_some_and(|record| record.fingerprint.is_empty())
+    {
+        let revision_state = state.clone();
+        let revision_dataset = dataset.clone();
+        let source_revision = tokio::task::spawn_blocking(move || {
+            revision_state.resolve_source_revision(&revision_dataset)
+        })
+        .await
+        .map_err(|error| {
+            CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("source revision task failed: {error}"),
+            )
+        })??;
+        let record = list.records.first_mut().expect("record retained above");
+        let prefix = format!("dataset-v{};", record.publication_version.get());
+        record.fingerprint = source_revision
+            .strip_prefix(&prefix)
+            .ok_or_else(|| {
+                CanonicalApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "source revision does not match its publication version".into(),
+                )
+            })?
+            .to_owned();
+    }
     list.metadata_keys.clear();
     list.plates.clear();
     list.partial = true;
