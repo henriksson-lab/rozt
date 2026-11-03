@@ -567,10 +567,12 @@ their deltas and source-graph opens to the complete volume/label/world content-r
 opt-in release allocation benchmark reads those counters around a warm camera. The socket owner now
 retains one active interactive render and exactly one newest pending pose, replacing intermediate
 pending poses rather than aborting every useful frame. Palace core/frame and server release checks
-pass; the hardware warm-counter gate and live 60-camera presentation gate remain unchecked until
-their release runs complete. The deterministic release scheduler regression passes for a sixty-pose
-burst: it presents request 1, coalesces requests 2--59, presents request 60, then presents the
-newest settled request 61 in strictly increasing order.
+pass. The deterministic release scheduler regression passes for a sixty-pose burst: it presents
+request 1, coalesces requests 2--59, presents request 60, then presents the newest settled request
+61 in strictly increasing order. A live release run against the deployed Palace Vulkan server also
+passed `--require-burst-cadence` for 60 interactive cameras followed by the newest full-resolution
+settled frame. The opt-in hardware warm-counter gate also passes: camera-only rendering performs
+zero scene/plan/overlay allocations, zero metadata reads, and zero immutable-content uploads.
 
 ### Hot-path ownership/API target
 

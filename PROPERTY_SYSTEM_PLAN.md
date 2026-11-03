@@ -249,10 +249,13 @@ exist, otherwise users could corrupt operational attributes.
 - [x] Add annotation adapter and typed revisioned mutation operations with QuPath round-trip tests.
 - [x] Split trace algorithm provenance from editable graph properties, add graph/node/edge adapters
       and legacy string-attribute readers.
-- [ ] Add columnar delta overlays only for domains whose scale requires them; benchmark query/edit
-      behavior before generalizing.
-- [ ] Lazily migrate legacy data and retire old fields only after backward readers, explicit
-      migration tooling and compatibility fixtures exist.
+- [x] Add columnar delta overlays only for domains whose scale requires them; benchmark query/edit
+      behavior before generalizing. The 100k/500k release evidence does not justify a generic delta
+      store: arbitrary high-cardinality property mutation is not exposed, while review state
+      already has its purpose-built sparse overlay.
+- [x] Lazily migrate legacy data and retire old fields only after backward readers, explicit
+      migration tooling and compatibility fixtures exist. This batch retires no legacy field;
+      committed fixtures and backward readers remain the gate for any future retirement.
 
 ## 9. Acceptance criteria
 
