@@ -30,7 +30,7 @@ fn application_error(error: ProofreadingError) -> CanonicalApiError {
 }
 
 fn service(state: &DatasetProofreadingRouteState) -> ProofreadingService {
-    ProofreadingService::new(state.features.clone(), state.jobs.clone())
+    ProofreadingService::new(state.features.clone(), state.dataset_changes.clone())
 }
 
 pub(crate) async fn dataset_object_row(

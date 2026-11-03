@@ -175,6 +175,42 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
 }
 
 #[test]
+fn non_job_dataset_paths_receive_only_dataset_coordination_capabilities() {
+    let context = RustFacts::parse(include_str!("dataset/context.rs"));
+    for owner in [
+        "DatasetLabelRouteState",
+        "DatasetGatingRouteState",
+        "DatasetProofreadingRouteState",
+        "DatasetSessionRouteState",
+    ] {
+        assert!(
+            !context.struct_contains_type(owner, "JobStore"),
+            "{owner} regained the complete JobStore"
+        );
+    }
+    assert!(context.struct_contains_type("DatasetLabelRouteState", "DatasetReadLeaseService"));
+    assert!(context.struct_contains_type("DatasetSessionRouteState", "DatasetReadLeaseService"));
+    assert!(context.struct_contains_type("DatasetGatingRouteState", "DatasetChangePublisher"));
+    assert!(context.struct_contains_type("DatasetProofreadingRouteState", "DatasetChangePublisher"));
+
+    let render = RustFacts::parse(include_str!("render/admission.rs"));
+    assert!(!render.struct_contains_type("RenderRouteState", "JobStore"));
+    assert!(render.struct_contains_type("RenderRouteState", "DatasetReadLeaseService"));
+
+    let proofreading = RustFacts::parse(include_str!("dataset/proofreading/application.rs"));
+    assert!(!proofreading.struct_contains_type("ProofreadingService", "JobStore"));
+    assert!(proofreading.struct_contains_type("ProofreadingService", "DatasetChangePublisher"));
+
+    let job_store = RustFacts::parse(include_str!("jobs/store/owner.rs"));
+    for forbidden in ["acquire_dataset_reads", "publish_dataset_change"] {
+        assert!(
+            !job_store.has_impl_method("JobStore", forbidden),
+            "JobStore regained broad non-job capability {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn catalog_query_and_publication_authorities_are_separate_by_construction() {
     let query = RustFacts::parse(include_str!("catalog/service.rs"));
     assert!(query.has_struct("CatalogQuery"));

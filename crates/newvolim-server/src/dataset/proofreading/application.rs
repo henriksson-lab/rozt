@@ -1,7 +1,8 @@
 //! Typed proofreading use cases. HTTP extraction and status mapping live in `routes`.
 
 use crate::{
-    features::store::FeatureStore, jobs::store::owner::JobStore, server_services::scoped_blocking,
+    features::store::FeatureStore, jobs::dataset_capabilities::DatasetChangePublisher,
+    server_services::scoped_blocking,
 };
 use newvolim_protocol as features;
 use std::path::PathBuf;
@@ -71,12 +72,15 @@ impl ProofreadingError {
 #[derive(Clone)]
 pub(super) struct ProofreadingService {
     features: FeatureStore,
-    jobs: JobStore,
+    dataset_changes: DatasetChangePublisher,
 }
 
 impl ProofreadingService {
-    pub(super) fn new(features: FeatureStore, jobs: JobStore) -> Self {
-        Self { features, jobs }
+    pub(super) fn new(features: FeatureStore, dataset_changes: DatasetChangePublisher) -> Self {
+        Self {
+            features,
+            dataset_changes,
+        }
     }
 
     async fn run<T, F>(
@@ -389,11 +393,10 @@ impl ProofreadingService {
         kind: features::DatasetChangeKind,
         layer: String,
     ) {
-        self.jobs
-            .publish_dataset_change(features::DatasetChangeEvent {
-                dataset_id,
-                kind,
-                layer: Some(layer),
-            });
+        self.dataset_changes.publish(features::DatasetChangeEvent {
+            dataset_id,
+            kind,
+            layer: Some(layer),
+        });
     }
 }

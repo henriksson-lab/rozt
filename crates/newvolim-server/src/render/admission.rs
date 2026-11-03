@@ -17,7 +17,7 @@ use crate::{
         service::{CatalogAccessError, CatalogQuery},
     },
     features::store::FeatureStore,
-    jobs::store::owner::JobStore,
+    jobs::dataset_capabilities::DatasetReadLeaseService,
     render::{
         dispatcher::model::{FrameAdmission, FrameJob, RenderDispatchCommand, SessionId},
         frame::model::{
@@ -93,7 +93,7 @@ pub(crate) struct RenderRouteState {
     pub(super) sessions: SessionStore,
     pub(super) annotations: AnnotationStore,
     pub(super) features: FeatureStore,
-    pub(super) jobs: JobStore,
+    pub(super) dataset_reads: DatasetReadLeaseService,
     pub(super) render_queue: mpsc::Sender<RenderDispatchCommand>,
     pub(super) next_session_id: Arc<AtomicU64>,
 }
@@ -249,8 +249,8 @@ pub(crate) async fn enqueue_render_work(
     let root = state.resolve_dataset(&request.dataset)?;
     let feature_root = state.resolve_features(&request.dataset)?;
     let mut dataset_read_leases = state
-        .jobs
-        .acquire_dataset_reads([newvolim_protocol::DatasetId(request.dataset.clone())])
+        .dataset_reads
+        .acquire([newvolim_protocol::DatasetId(request.dataset.clone())])
         .await
         .map_err(|message| {
             RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message)
@@ -285,7 +285,7 @@ pub(crate) async fn enqueue_render_work(
             .filter(|dataset| dataset.0 != request.dataset)
             .collect::<Vec<_>>()
     };
-    dataset_read_leases.extend(state.jobs.acquire_dataset_reads(additional).await.map_err(
+    dataset_read_leases.extend(state.dataset_reads.acquire(additional).await.map_err(
         |message| RenderAdmissionError::new(RenderAdmissionErrorKind::Unavailable, message),
     )?);
     if let Some(expected) = expected_sources {

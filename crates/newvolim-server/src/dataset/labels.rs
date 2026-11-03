@@ -70,8 +70,8 @@ pub(crate) async fn dataset_label_plane_ids(
         ));
     }
     let _dataset_read_lease = state
-        .jobs
-        .acquire_dataset_reads([newvolim_protocol::DatasetId(route_id.as_str().to_owned())])
+        .dataset_reads
+        .acquire([newvolim_protocol::DatasetId(route_id.as_str().to_owned())])
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     let actual_source = state

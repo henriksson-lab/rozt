@@ -65,8 +65,8 @@ pub(crate) async fn browser_scene_plan(
     let root = state.resolver.resolve_dataset(&dataset)?;
     let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
-        .jobs
-        .acquire_dataset_reads(expected_authorities.iter().map(|authority| {
+        .dataset_reads
+        .acquire(expected_authorities.iter().map(|authority| {
             newvolim_protocol::DatasetId(authority.source.dataset_id.as_str().to_owned())
         }))
         .await
@@ -90,8 +90,8 @@ pub(crate) async fn browser_source_plan(
     let root = state.resolver.resolve_dataset(&dataset)?;
     let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
-        .jobs
-        .acquire_dataset_reads(expected_authorities.iter().map(|authority| {
+        .dataset_reads
+        .acquire(expected_authorities.iter().map(|authority| {
             newvolim_protocol::DatasetId(authority.source.dataset_id.as_str().to_owned())
         }))
         .await
@@ -121,8 +121,8 @@ pub(crate) async fn browser_scene_chunks(
 ) -> Result<BinaryRouteResponse<endpoints::PortableChunks>, CanonicalApiError> {
     let root = state.resolver.resolve_dataset(&dataset)?;
     let _dataset_read_leases = state
-        .jobs
-        .acquire_dataset_reads([
+        .dataset_reads
+        .acquire([
             newvolim_protocol::DatasetId(dataset.clone()),
             newvolim_protocol::DatasetId(body.source.dataset_id.as_str().to_owned()),
         ])
@@ -152,8 +152,8 @@ pub(crate) async fn browser_source_chunks(
 ) -> Result<BinaryRouteResponse<endpoints::PortableSourceChunks>, CanonicalApiError> {
     let root = state.resolver.resolve_dataset(&dataset)?;
     let _dataset_read_leases = state
-        .jobs
-        .acquire_dataset_reads([
+        .dataset_reads
+        .acquire([
             newvolim_protocol::DatasetId(dataset.clone()),
             newvolim_protocol::DatasetId(body.source.dataset_id.as_str().to_owned()),
         ])

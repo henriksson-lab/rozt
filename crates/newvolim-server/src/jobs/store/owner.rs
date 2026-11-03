@@ -10,7 +10,7 @@ use crate::batch_backend::SlurmBackend;
 use crate::batch_backend::{
     executable_artifact, BatchBackend, ComputeBackendId, ComputeBackendRegistry,
 };
-use crate::jobs::admission::leases::DatasetLeaseGuard;
+use crate::jobs::dataset_capabilities::{DatasetChangePublisher, DatasetReadLeaseService};
 use crate::jobs::definitions::model::{
     DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
     JobImplementationPolicy, JobResourcePolicy,
@@ -23,8 +23,7 @@ use crate::jobs::repository::{
 };
 use crate::session_store::ScientificSessionProvider;
 use newvolim_protocol::{
-    DatasetId, JobArtifact, JobDefinitionSummary, JobOutputRootSummary, JobProjectionEvent,
-    JobResources,
+    JobArtifact, JobDefinitionSummary, JobOutputRootSummary, JobProjectionEvent, JobResources,
 };
 use std::{
     collections::HashMap,
@@ -48,17 +47,14 @@ impl JobStore {
         self.repository.root()
     }
 
-    /// Viewer/source reads participate in the same dataset lease graph as batch jobs. The owned
-    /// guards are intentionally transferable into render jobs and HTTP bodies so publication
-    /// cannot mutate an input while an admitted reader still consumes it.
-    pub(crate) async fn acquire_dataset_reads(
-        &self,
-        datasets: impl IntoIterator<Item = DatasetId>,
-    ) -> Result<Vec<DatasetLeaseGuard>, String> {
-        self.admission_resources
-            .dataset_leases
-            .acquire_reads(datasets)
-            .await
+    /// Give non-job readers only the lease authority they require.
+    pub(crate) fn dataset_read_leases(&self) -> DatasetReadLeaseService {
+        DatasetReadLeaseService::new(self.admission_resources.dataset_leases.clone())
+    }
+
+    /// Give dataset mutation paths only the change-notification authority they require.
+    pub(crate) fn dataset_changes(&self) -> DatasetChangePublisher {
+        DatasetChangePublisher::new(self.repository.clone())
     }
     pub(crate) fn open_with_registry(
         definition_registry: &'static DefinitionRegistry,
@@ -326,10 +322,6 @@ impl JobStore {
 
     pub(crate) fn notify(&self) {
         self.repository.notify()
-    }
-
-    pub fn publish_dataset_change(&self, change: newvolim_protocol::DatasetChangeEvent) {
-        self.repository.publish_dataset_change(change)
     }
 
     pub fn definitions(&self) -> Vec<JobDefinitionSummary> {

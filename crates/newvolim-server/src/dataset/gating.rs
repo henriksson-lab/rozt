@@ -117,8 +117,8 @@ pub(crate) async fn mutate_dataset_object_review_from_gate(
         CanonicalApiError::from((status, error.into_message()))
     })?;
     state
-        .jobs
-        .publish_dataset_change(newvolim_protocol::DatasetChangeEvent {
+        .dataset_changes
+        .publish(newvolim_protocol::DatasetChangeEvent {
             dataset_id,
             kind: newvolim_protocol::DatasetChangeKind::ObjectReview,
             layer: Some(changed_layer),

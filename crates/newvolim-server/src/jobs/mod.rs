@@ -3,6 +3,7 @@ pub(crate) mod application;
 pub(crate) mod cleanup;
 pub(crate) mod coordinator;
 mod coordinator_store_port;
+pub(crate) mod dataset_capabilities;
 pub(crate) mod definitions;
 pub(crate) mod execution;
 pub(crate) mod execution_contract;

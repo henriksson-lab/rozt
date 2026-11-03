@@ -13,7 +13,7 @@ use crate::{
         service::{CatalogAccessError, CatalogQuery},
     },
     features::store::FeatureStore,
-    jobs::store::owner::JobStore,
+    jobs::dataset_capabilities::{DatasetChangePublisher, DatasetReadLeaseService},
     render::source_chunks::SourceChunkService,
     session_store::SessionStore,
 };
@@ -66,7 +66,7 @@ pub(crate) struct DatasetFeatureRouteState {
 pub(crate) struct DatasetLabelRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
-    pub(super) jobs: JobStore,
+    pub(super) dataset_reads: DatasetReadLeaseService,
 }
 
 impl axum::extract::FromRef<AppState> for DatasetLabelRouteState {
@@ -74,7 +74,7 @@ impl axum::extract::FromRef<AppState> for DatasetLabelRouteState {
         Self {
             resolver: DatasetResolver::from_app(state),
             features: state.features.clone(),
-            jobs: state.jobs.clone(),
+            dataset_reads: state.jobs.dataset_read_leases(),
         }
     }
 }
@@ -83,7 +83,7 @@ impl axum::extract::FromRef<AppState> for DatasetLabelRouteState {
 pub(crate) struct DatasetGatingRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
-    pub(super) jobs: JobStore,
+    pub(super) dataset_changes: DatasetChangePublisher,
 }
 
 impl axum::extract::FromRef<AppState> for DatasetGatingRouteState {
@@ -91,7 +91,7 @@ impl axum::extract::FromRef<AppState> for DatasetGatingRouteState {
         Self {
             resolver: DatasetResolver::from_app(state),
             features: state.features.clone(),
-            jobs: state.jobs.clone(),
+            dataset_changes: state.jobs.dataset_changes(),
         }
     }
 }
@@ -139,7 +139,7 @@ impl axum::extract::FromRef<AppState> for DatasetImageGroupRouteState {
 pub(crate) struct DatasetProofreadingRouteState {
     pub(super) resolver: DatasetResolver,
     pub(super) features: FeatureStore,
-    pub(super) jobs: JobStore,
+    pub(super) dataset_changes: DatasetChangePublisher,
 }
 
 impl axum::extract::FromRef<AppState> for DatasetProofreadingRouteState {
@@ -147,7 +147,7 @@ impl axum::extract::FromRef<AppState> for DatasetProofreadingRouteState {
         Self {
             resolver: DatasetResolver::from_app(state),
             features: state.features.clone(),
-            jobs: state.jobs.clone(),
+            dataset_changes: state.jobs.dataset_changes(),
         }
     }
 }
@@ -155,7 +155,7 @@ impl axum::extract::FromRef<AppState> for DatasetProofreadingRouteState {
 #[derive(Clone)]
 pub(crate) struct DatasetSessionRouteState {
     pub(super) resolver: DatasetResolver,
-    pub(super) jobs: JobStore,
+    pub(super) dataset_reads: DatasetReadLeaseService,
     pub(super) source_chunks: SourceChunkService,
 }
 
@@ -163,7 +163,7 @@ impl axum::extract::FromRef<AppState> for DatasetSessionRouteState {
     fn from_ref(state: &AppState) -> Self {
         Self {
             resolver: DatasetResolver::from_app(state),
-            jobs: state.jobs.clone(),
+            dataset_reads: state.jobs.dataset_read_leases(),
             source_chunks: state.source_chunks.clone(),
         }
     }

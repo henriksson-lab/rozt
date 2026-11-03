@@ -44,7 +44,7 @@ impl axum::extract::FromRef<crate::app_state::AppState> for RenderRouteState {
             sessions: state.sessions.clone(),
             annotations: state.annotations.clone(),
             features: state.features.clone(),
-            jobs: state.jobs.clone(),
+            dataset_reads: state.jobs.dataset_read_leases(),
             render_queue: state.render_queue.clone(),
             next_session_id: state.next_session_id.clone(),
         }
