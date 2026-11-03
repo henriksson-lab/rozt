@@ -726,12 +726,17 @@ impl JobRepository {
         let mut next = job.summary.clone();
         let result = mutate(job, &mut next)?;
         if next == job.summary {
+            // A preceding durable transition may have committed while its projection publication
+            // failed. Re-publish even a no-op retry so the snapshot can catch up instead of
+            // remaining stale forever.
+            drop(jobs);
+            self.notify().map_err(|error| error.to_string())?;
             return Ok(result);
         }
         commit_projection_transition(&self.root(), &next, phase, message, actor)?;
         job.summary = next;
         drop(jobs);
-        self.notify();
+        self.notify().map_err(|error| error.to_string())?;
         Ok(result)
     }
 

@@ -25,7 +25,7 @@ pub(crate) trait PublicationPort {
     ) -> Result<R, String>;
     fn complete_failed_attempt(&self, id: &str, message: String) -> Result<(), String>;
     fn release_output_reservation(&self, id: &str) -> Result<(), String>;
-    fn notify(&self);
+    fn notify(&self) -> Result<(), String>;
     fn publication_sender(&self) -> &broadcast::Sender<DatasetPublication>;
 }
 
@@ -179,7 +179,7 @@ impl JobPublication {
             remove_file_durable(&finalization_path)
                 .map_err(|error| format!("remove publication finalization record: {error}"))?;
         }
-        store.notify();
+        store.notify()?;
         Ok(())
     }
 

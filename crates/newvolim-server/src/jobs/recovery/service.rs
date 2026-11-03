@@ -575,7 +575,7 @@ impl JobRecovery {
             }
         }
         store.start_output_reservation_reaper();
-        store.notify();
+        store.notify()?;
         Ok(())
     }
 
@@ -773,7 +773,7 @@ impl JobRecovery {
             .map_err(|error| format!("remove incomplete batch {}: {error}", path.display()))?;
         sync_directory(&store.root().join("launch-batches"))?;
         sync_directory(store.root())?;
-        store.notify();
+        store.notify()?;
         Ok(())
     }
 
@@ -1028,7 +1028,7 @@ impl JobRecovery {
         mark_summary_lost(&store.root(), &mut next, message)?;
         job.summary = next;
         drop(jobs);
-        store.notify();
+        store.notify()?;
         Ok(())
     }
 }

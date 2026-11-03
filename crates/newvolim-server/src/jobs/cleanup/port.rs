@@ -92,7 +92,7 @@ pub(crate) trait CleanupPort: Clone + Send + Sync + 'static {
         message: &str,
     ) -> Result<(), String>;
     fn detail(&self, id: &str) -> Result<JobDetail, String>;
-    fn notify(&self);
+    fn notify(&self) -> Result<(), String>;
     fn backend_for_handle(&self, handle: &BackendHandle) -> Result<Arc<dyn BatchBackend>, String>;
     fn backend_supports_pause(&self, manifest: &JobManifest) -> Result<bool, String>;
     fn notify_dataset_changed(&self, dataset: &DatasetId, root: &Path) -> Result<(), String>;

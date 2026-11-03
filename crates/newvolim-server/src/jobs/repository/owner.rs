@@ -4,6 +4,7 @@ use super::persistence::write_json_atomic;
 use super::records::StoredJob;
 use crate::jobs::definitions::registry::DefinitionRegistry;
 use crate::jobs::repository::legacy_result::LegacyDefinitionAuthority;
+use crate::versioned_document::next_durable_revision;
 use newvolim_protocol::{JobId, JobProjectionEvent, JobSummary};
 use std::{
     collections::HashMap,
@@ -14,6 +15,25 @@ use std::{
     },
 };
 use tokio::sync::broadcast;
+
+#[derive(Debug)]
+pub(crate) enum ProjectionPublicationError {
+    LockPoisoned(&'static str),
+    RevisionExhausted,
+    Persist(String),
+}
+
+impl std::fmt::Display for ProjectionPublicationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LockPoisoned(owner) => write!(formatter, "{owner} lock was poisoned"),
+            Self::RevisionExhausted => formatter.write_str("projection revision is exhausted"),
+            Self::Persist(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ProjectionPublicationError {}
 
 /// Definition capabilities used by durable repository projections and compatibility decoding.
 /// The repository receives this authority from composition instead of discovering the global
@@ -121,25 +141,23 @@ impl JobRepository {
         self.notification_revision.load(Ordering::Acquire)
     }
 
-    pub(crate) fn notify(&self) {
-        let Ok(_notification_guard) = self.notification_lock.lock() else {
-            return;
-        };
-        let revision = self.notification_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        if write_json_atomic(&self.root().join("projection-revision.json"), &revision).is_err() {
-            self.notification_revision.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
-        let Ok(current) = self.lock().map(|jobs| {
-            jobs.iter()
-                .map(|(id, job)| (id.clone(), self.projected_summary(job.summary.clone())))
-                .collect::<HashMap<_, _>>()
-        }) else {
-            return;
-        };
-        let Ok(mut previous) = self.projection_snapshot.lock() else {
-            return;
-        };
+    pub(crate) fn notify(&self) -> Result<(), ProjectionPublicationError> {
+        let _notification_guard = self
+            .notification_lock
+            .lock()
+            .map_err(|_| ProjectionPublicationError::LockPoisoned("projection notification"))?;
+        let current = self
+            .lock()
+            .map_err(|_| ProjectionPublicationError::LockPoisoned("job repository"))
+            .map(|jobs| {
+                jobs.iter()
+                    .map(|(id, job)| (id.clone(), self.projected_summary(job.summary.clone())))
+                    .collect::<HashMap<_, _>>()
+            })?;
+        let mut previous = self
+            .projection_snapshot
+            .lock()
+            .map_err(|_| ProjectionPublicationError::LockPoisoned("projection snapshot"))?;
         let mut upserts = current
             .iter()
             .filter(|(id, summary)| previous.get(*id) != Some(*summary))
@@ -153,6 +171,12 @@ impl JobRepository {
             .map(JobId)
             .collect::<Vec<_>>();
         removals.sort_by(|left, right| left.0.cmp(&right.0));
+        let revision = next_durable_revision(self.notification_revision.load(Ordering::Acquire))
+            .map_err(|_| ProjectionPublicationError::RevisionExhausted)?;
+        write_json_atomic(&self.root().join("projection-revision.json"), &revision)
+            .map_err(ProjectionPublicationError::Persist)?;
+        self.notification_revision
+            .store(revision, Ordering::Release);
         *previous = current;
         let _ = self.projection_events.send(JobProjectionEvent {
             revision,
@@ -160,22 +184,72 @@ impl JobRepository {
             removals,
             dataset_changes: Vec::new(),
         });
+        Ok(())
     }
 
-    pub(crate) fn publish_dataset_change(&self, change: newvolim_protocol::DatasetChangeEvent) {
-        let Ok(_notification_guard) = self.notification_lock.lock() else {
-            return;
-        };
-        let revision = self.notification_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        if write_json_atomic(&self.root().join("projection-revision.json"), &revision).is_err() {
-            self.notification_revision.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
+    pub(crate) fn publish_dataset_change(
+        &self,
+        change: newvolim_protocol::DatasetChangeEvent,
+    ) -> Result<(), ProjectionPublicationError> {
+        let _notification_guard = self
+            .notification_lock
+            .lock()
+            .map_err(|_| ProjectionPublicationError::LockPoisoned("projection notification"))?;
+        let revision = next_durable_revision(self.notification_revision.load(Ordering::Acquire))
+            .map_err(|_| ProjectionPublicationError::RevisionExhausted)?;
+        write_json_atomic(&self.root().join("projection-revision.json"), &revision)
+            .map_err(ProjectionPublicationError::Persist)?;
+        self.notification_revision
+            .store(revision, Ordering::Release);
         let _ = self.projection_events.send(JobProjectionEvent {
             revision,
             upserts: Vec::new(),
             removals: Vec::new(),
             dataset_changes: vec![change],
         });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static EMPTY_DEFINITIONS: DefinitionRegistry = DefinitionRegistry { entries: &[] };
+
+    fn repository(root: PathBuf, revision: u64) -> JobRepository {
+        let (events, _) = broadcast::channel(4);
+        JobRepository::new(
+            RepositoryDefinitionAuthority::new(&EMPTY_DEFINITIONS),
+            root,
+            revision,
+            events,
+        )
+    }
+
+    #[test]
+    fn projection_revision_exhaustion_is_explicit_and_does_not_wrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let repository = repository(temp.path().to_owned(), u64::MAX);
+        assert!(matches!(
+            repository.notify(),
+            Err(ProjectionPublicationError::RevisionExhausted)
+        ));
+        assert_eq!(repository.notification_revision(), u64::MAX);
+    }
+
+    #[test]
+    fn projection_persist_failure_does_not_publish_or_advance_memory() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocker = temp.path().join("not-a-directory");
+        std::fs::write(&blocker, b"block projection directory creation").unwrap();
+        let repository = repository(blocker.join("jobs"), 41);
+        let mut events = repository.subscribe_projection();
+        assert!(matches!(
+            repository.notify(),
+            Err(ProjectionPublicationError::Persist(_))
+        ));
+        assert_eq!(repository.notification_revision(), 41);
+        assert!(events.try_recv().is_err());
     }
 }

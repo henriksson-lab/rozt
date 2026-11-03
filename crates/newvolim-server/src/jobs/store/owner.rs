@@ -320,8 +320,8 @@ impl JobStore {
         self.repository.job_projection()
     }
 
-    pub(crate) fn notify(&self) {
-        self.repository.notify()
+    pub(crate) fn notify(&self) -> Result<(), String> {
+        self.repository.notify().map_err(|error| error.to_string())
     }
 
     pub fn definitions(&self) -> Vec<JobDefinitionSummary> {

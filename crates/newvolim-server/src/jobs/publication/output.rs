@@ -465,7 +465,7 @@ impl<'a, P: OutputPublicationPort> JobOutputPublication<'a, P> {
                 *summary = next;
                 Ok(())
             })?;
-            self.0.notify();
+            self.0.notify()?;
             return Ok(());
         }
         let awaiting_publication = resolved.separate_output.is_some();
@@ -551,7 +551,7 @@ impl<'a, P: OutputPublicationPort> JobOutputPublication<'a, P> {
         if let Some(publication) = publication {
             JobPublication::notify_publication(self.0, publication);
         }
-        self.0.notify();
+        self.0.notify()?;
         Ok(())
     }
 

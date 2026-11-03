@@ -172,8 +172,8 @@ impl PublicationPort for JobStore {
         JobOutputPublication::new(self).release_output_reservation(id)
     }
 
-    fn notify(&self) {
-        self.repository.notify()
+    fn notify(&self) -> Result<(), String> {
+        self.repository.notify().map_err(|error| error.to_string())
     }
 
     fn publication_sender(&self) -> &broadcast::Sender<DatasetPublication> {

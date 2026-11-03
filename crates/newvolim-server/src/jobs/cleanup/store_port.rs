@@ -167,8 +167,8 @@ impl CleanupPort for JobStore {
         self.repository.detail(id)
     }
 
-    fn notify(&self) {
-        self.repository.notify()
+    fn notify(&self) -> Result<(), String> {
+        self.repository.notify().map_err(|error| error.to_string())
     }
 
     fn backend_for_handle(&self, handle: &BackendHandle) -> Result<Arc<dyn BatchBackend>, String> {

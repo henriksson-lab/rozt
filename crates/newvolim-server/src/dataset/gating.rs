@@ -122,7 +122,13 @@ pub(crate) async fn mutate_dataset_object_review_from_gate(
             dataset_id,
             kind: newvolim_protocol::DatasetChangeKind::ObjectReview,
             layer: Some(changed_layer),
-        });
+        })
+        .map_err(|error| {
+            CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("publish dataset change: {error}"),
+            )
+        })?;
     Ok(Json(summary))
 }
 

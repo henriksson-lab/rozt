@@ -378,7 +378,10 @@ impl JobAdmissionScheduler {
         if launch {
             self.port.spawn_run(id, resolved_input);
         }
-        self.port.repository().notify();
+        self.port
+            .repository()
+            .notify()
+            .map_err(|error| error.to_string())?;
         Ok(summary)
     }
 

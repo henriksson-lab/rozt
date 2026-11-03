@@ -28,7 +28,7 @@ pub(crate) trait RecoveryPort: Clone + Send + Sync + 'static {
     fn lock_jobs(&self) -> Result<MutexGuard<'_, HashMap<String, StoredJob>>, String>;
     fn lock_batch_admission(&self) -> Result<File, String>;
     fn detail(&self, id: &str) -> Result<JobDetail, String>;
-    fn notify(&self);
+    fn notify(&self) -> Result<(), String>;
 
     fn backend_for_handle(&self, handle: &BackendHandle) -> Result<Arc<dyn BatchBackend>, String>;
     fn backend_is_embedded(&self, manifest: &JobManifest) -> bool;

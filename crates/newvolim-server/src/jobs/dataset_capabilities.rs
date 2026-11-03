@@ -5,7 +5,7 @@
 
 use super::{
     admission::leases::{DatasetLeaseGuard, DatasetLeaseManager},
-    repository::owner::JobRepository,
+    repository::owner::{JobRepository, ProjectionPublicationError},
 };
 use newvolim_protocol::{DatasetChangeEvent, DatasetId};
 
@@ -39,7 +39,10 @@ impl DatasetChangePublisher {
         Self { repository }
     }
 
-    pub(crate) fn publish(&self, change: DatasetChangeEvent) {
-        self.repository.publish_dataset_change(change);
+    pub(crate) fn publish(
+        &self,
+        change: DatasetChangeEvent,
+    ) -> Result<(), ProjectionPublicationError> {
+        self.repository.publish_dataset_change(change)
     }
 }

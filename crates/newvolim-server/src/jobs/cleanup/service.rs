@@ -297,7 +297,7 @@ impl JobCleanup {
         if let Some(publication) = publication {
             store.notify_publication(publication);
         }
-        store.notify();
+        store.notify()?;
         Ok(summary)
     }
 
@@ -706,7 +706,7 @@ impl JobCleanup {
             jobs.remove(&detail.summary.id);
         }
         drop(jobs);
-        store.notify();
+        store.notify()?;
         Ok((
             clear_intent.id,
             cleared,

@@ -48,6 +48,14 @@ impl ProofreadingError {
         }
     }
 
+    fn publication_failed(error: impl std::fmt::Display) -> Self {
+        Self {
+            kind: ProofreadingErrorKind::TaskFailed,
+            message: format!("dataset change publication failed: {error}"),
+            current_revision: None,
+        }
+    }
+
     fn mutation(error: crate::features::FeatureMutationError) -> Self {
         let current_revision = error.current_revision();
         let kind = match (error.kind(), current_revision) {
@@ -198,7 +206,7 @@ impl ProofreadingService {
             dataset_id,
             features::DatasetChangeKind::LabelReview,
             event_label,
-        );
+        )?;
         Ok(summary)
     }
 
@@ -231,7 +239,7 @@ impl ProofreadingService {
             .run_mutation(task, operation)
             .await?
             .map_err(ProofreadingError::mutation)?;
-        self.publish_change(dataset_id, features::DatasetChangeKind::SegmentMap, label);
+        self.publish_change(dataset_id, features::DatasetChangeKind::SegmentMap, label)?;
         Ok(result)
     }
 
@@ -383,7 +391,7 @@ impl ProofreadingService {
             dataset_id,
             features::DatasetChangeKind::ObjectReview,
             event_layer,
-        );
+        )?;
         Ok(summary)
     }
 
@@ -392,11 +400,13 @@ impl ProofreadingService {
         dataset_id: features::CanonicalDatasetId,
         kind: features::DatasetChangeKind,
         layer: String,
-    ) {
-        self.dataset_changes.publish(features::DatasetChangeEvent {
-            dataset_id,
-            kind,
-            layer: Some(layer),
-        });
+    ) -> Result<(), ProofreadingError> {
+        self.dataset_changes
+            .publish(features::DatasetChangeEvent {
+                dataset_id,
+                kind,
+                layer: Some(layer),
+            })
+            .map_err(ProofreadingError::publication_failed)
     }
 }
