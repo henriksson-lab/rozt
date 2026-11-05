@@ -1,7 +1,6 @@
 //! Dataset-scoped editable annotation storage.
 
 mod anndata;
-mod binding_cache;
 pub(crate) mod interchange;
 pub(crate) mod layer;
 pub(crate) mod model;
@@ -574,11 +573,12 @@ mod tests {
     #[test]
     fn annotation_edits_advance_revision_and_invalidate_display_bindings() {
         let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
         let store = AnnotationStore::default();
         assert_eq!(store.revision("sample", root.path()).unwrap(), 0);
 
-        store.cache_binding(b"recipe-0".to_vec(), Arc::new(Vec::new()));
-        assert!(store.cached_binding(b"recipe-0").is_some());
+        store.cache_prepared_binding(b"recipe-0".to_vec(), LocalSession::default());
+        assert!(store.cached_prepared_binding(b"recipe-0").is_some());
         let layer = store
             .create(
                 "sample",
@@ -590,9 +590,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.revision("sample", root.path()).unwrap(), 1);
-        assert!(store.cached_binding(b"recipe-0").is_none());
+        assert!(store.cached_prepared_binding(b"recipe-0").is_none());
 
-        store.cache_binding(b"recipe-1".to_vec(), Arc::new(Vec::new()));
+        store.cache_prepared_binding(b"recipe-1".to_vec(), LocalSession::default());
         store
             .edit("sample", root.path(), layer.id, |layer| {
                 layer.visible = false;
@@ -600,7 +600,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.revision("sample", root.path()).unwrap(), 2);
-        assert!(store.cached_binding(b"recipe-1").is_none());
+        assert!(store.cached_prepared_binding(b"recipe-1").is_none());
     }
 
     #[test]

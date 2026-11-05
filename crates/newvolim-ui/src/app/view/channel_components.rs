@@ -281,6 +281,32 @@ pub(in crate::app) fn ChannelRow(layer_id: u64, channel: ChannelSummary) -> impl
             .copied()
             .unwrap_or([channel.window_start, channel.window_end]),
     );
+    // A keyed channel row survives saved-view restoration. Keep its editable controls
+    // synchronized with the authoritative workspace rather than the initial prop snapshot.
+    Effect::new(move |_| {
+        let current = session.resources.workspace().layers.with(|layers| {
+            layers
+                .iter()
+                .find(|layer| layer.layer_id == layer_id)
+                .and_then(|layer| {
+                    layer
+                        .channels
+                        .iter()
+                        .find(|channel| channel.source_index == index)
+                })
+                .cloned()
+        });
+        if let Some(current) = current {
+            state.set(current.to_input());
+            let window = session
+                .resources
+                .workspace()
+                .slice_windows
+                .with(|windows| windows.get(&(layer_id, index)).copied())
+                .unwrap_or([current.window_start, current.window_end]);
+            slice_window.set(window);
+        }
+    });
     // Use the conventional integer range enclosing the current window. Keeping 255 and 65535
     // exact matters: doubling a padded endpoint put a dtype-wide window halfway along its track.
     let bound = {

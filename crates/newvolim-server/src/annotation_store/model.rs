@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
-use newvolim_scene::{authoring::Annotation, Annotation as SceneAnnotation};
+use newvolim_scene::authoring::Annotation;
 use serde::{Deserialize, Serialize};
 
 use crate::session_store::SessionStore;
@@ -128,13 +128,6 @@ pub(super) fn validate_landmark_coordinate_system(
     }
     Ok(())
 }
-
-pub(crate) type AnnotationDisplayItem = (
-    SceneAnnotation,
-    bool,
-    Option<bool>,
-    newvolim_protocol::ImageAnnotationOwner,
-);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct AnnotationDatasetKey {

@@ -484,6 +484,9 @@ impl Session {
             match outcome {
                 Ok(summary) => {
                     render.apply(
+                        crate::app::services::render_store::RenderCommand::BrowserRequestPresented,
+                    );
+                    render.apply(
                         crate::app::services::render_store::RenderCommand::LifecyclePresenting(
                             lifecycle_token,
                             presentation_key.clone(),
@@ -498,6 +501,12 @@ impl Session {
                 }
                 Err(error) if error.kind() == BrowserRenderFailureKind::Unrenderable => {
                     let message = error.message().to_owned();
+                    render.apply(
+                        crate::app::services::render_store::RenderCommand::BrowserRequestFailed {
+                            unrenderable: true,
+                            message: message.clone(),
+                        },
+                    );
                     render.apply(
                         crate::app::services::render_store::RenderCommand::LifecycleFailed(
                             lifecycle_token,
@@ -515,6 +524,12 @@ impl Session {
                 }
                 Err(error) => {
                     let message = error.to_string();
+                    self.resources.render().apply(
+                        crate::app::services::render_store::RenderCommand::BrowserRequestFailed {
+                            unrenderable: false,
+                            message: message.clone(),
+                        },
+                    );
                     self.resources.render().apply(
                         crate::app::services::render_store::RenderCommand::LifecycleFailed(
                             lifecycle_token,
@@ -538,10 +553,14 @@ impl Session {
         });
     }
 
-    /// Repaint the last valid compressed server frame after a viewer canvas is remounted. A fresh
-    /// request is still sent by the caller; decode generations ensure that whichever completes
-    /// last cannot overwrite a newer accepted reply.
+    /// Repaint a retained image after remount, requesting new work only if its final camera,
+    /// scene or extent differs. Decode ordering preserves monotonic presentation.
     pub(in crate::app) fn repaint_cached_volume_frame(self) {
+        // A live server image/decode owns the next presentation. A later cache replay must
+        // not supersede it merely because a layout effect ran between receipt and drawing.
+        if self.active_volume_request_id().is_some() {
+            return;
+        }
         // Browser rendering owns a different canvas and redraw lifecycle. A server frame may
         // remain cached after changing renderer, but must never be painted over that canvas.
         if self.resources.presentation().renderer().get_untracked() != Renderer::Server {
@@ -560,9 +579,11 @@ impl Session {
             None,
             js_sys::Date::now(),
             0.0,
-            newvolim_protocol::FrameProgress::Final,
+            frame.progress,
             0,
         );
+        // Exact final cached extents are a no-op; previews or resized targets still need work.
+        self.request_volume();
     }
 
     pub(in crate::app) fn present_binary_volume_frame(
@@ -597,14 +618,25 @@ impl Session {
             self.resources.render(),
             self.resources.measurements(),
             self.shell,
-            BinaryPresentationPort::new(move || {
-                self.render_lifecycle
-                    .presentation_key(self.current_scientific_scene())
-            }),
+            BinaryPresentationPort::new(
+                move || {
+                    (self.resources.presentation().renderer().get_untracked() == Renderer::Server)
+                        .then(|| {
+                            self.render_lifecycle
+                                .presentation_key(self.current_scientific_scene())
+                        })
+                },
+                move || {
+                    self.update_busy();
+                    if self.resources.render().invalidation().volume_dirty() {
+                        self.request_volume();
+                    }
+                },
+            ),
         );
     }
 
-    pub(in crate::app) fn handle_binary_volume_frame(self, frame: BinaryVolumeFrame) {
+    pub(in crate::app) fn handle_binary_volume_frame(self, mut frame: BinaryVolumeFrame) {
         let received_ms = js_sys::Date::now();
         let transport_bytes = (frame.color.len()
             + frame.depth.as_ref().map_or(0, Vec::len)
@@ -676,23 +708,41 @@ impl Session {
                 };
                 self.resources.render().apply(transition);
             }
-            if !server_refining {
-                self.resources.render().apply(
-                    crate::app::services::render_store::RenderCommand::RequestTrackingFinished,
-                );
-            }
         }
         let presentation_key = self
             .render_lifecycle
             .presentation_key(self.current_scientific_scene());
-        if request_start
+        let Some(frame_key) = request_start
             .as_ref()
-            .is_none_or(|start| start.presentation_key != presentation_key)
-        {
+            .map(|start| start.presentation_key.clone())
+        else {
             self.update_busy();
-            self.request_volume();
+            return;
+        };
+        if !frame_key.same_scene(&presentation_key) {
+            self.update_busy();
+            if latest_request {
+                self.resources
+                    .render()
+                    .apply(RenderCommand::RequestTrackingFinished);
+                self.resources
+                    .render()
+                    .apply(RenderCommand::VolumeInvalidated);
+                self.request_volume();
+            }
             return;
         }
+        // A background scene/focus update can retire the last requested key without a newer
+        // camera already in flight. Recover once at completion of the newest request, never
+        // once per obsolete response during an ongoing drag.
+        if latest_request && frame_key != presentation_key {
+            self.resources
+                .render()
+                .apply(RenderCommand::VolumeInvalidated);
+        }
+        // A camera frame remains useful while a newer camera is pending. Keep its actual
+        // key so it can never masquerade as completion of the newest camera request.
+        let presentation_key = frame_key;
         let markers = frame.objects_shown.zip(frame.objects_total);
         let first_frame_for_key = self
             .resources
@@ -710,8 +760,15 @@ impl Session {
         // preview: that caused an abrupt frame-rate cliff exactly when input first exceeded the
         // renderer's service rate. Refinement checkpoints are still held after the first image.
         if should_present_server_volume_frame(frame.progress, first_frame_for_key) {
+            let status = server_frame_status(
+                &frame,
+                &sample,
+                markers,
+                self.resources.render().interaction().telemetry(),
+                &self.resources.render().interaction().transport(),
+            );
             self.present_binary_volume_frame(
-                Arc::from(frame.color.clone()),
+                Arc::from(std::mem::take(&mut frame.color)),
                 frame.codec,
                 frame.width,
                 frame.height,
@@ -723,13 +780,7 @@ impl Session {
                 frame.progress,
                 transport_bytes,
             );
-            self.shell.status(server_frame_status(
-                &frame,
-                &sample,
-                markers,
-                self.resources.render().interaction().telemetry(),
-                &self.resources.render().interaction().transport(),
-            ));
+            self.shell.status(status);
         } else {
             self.resources
                 .render()
@@ -747,9 +798,6 @@ impl Session {
                 ));
         }
         self.update_busy();
-        if latest_request && self.resources.render().invalidation().volume_dirty() {
-            self.request_volume();
-        }
     }
 
     pub(in crate::app) fn handle_reply(self, reply: SocketReply) {
@@ -763,12 +811,6 @@ impl Session {
                 message,
                 code,
             } => {
-                if code.as_deref() == Some("superseded") {
-                    self.resources.render().apply(
-                        crate::app::services::render_store::RenderCommand::SupersededFrameObserved,
-                    );
-                    return;
-                }
                 let start = self
                     .resources
                     .render()
@@ -778,6 +820,34 @@ impl Session {
                         request_id == Some(start.request_id)
                             && self.active_volume_request_id() == Some(start.request_id)
                     });
+                if code.as_deref() == Some("superseded") {
+                    self.resources
+                        .render()
+                        .apply(RenderCommand::SupersededFrameObserved);
+                    if start.is_none() {
+                        return;
+                    }
+                    // A rejected current request cannot deliver the frame which retires it.
+                    // Restore the intended source stack instead of retaining a permanently
+                    // busy lifecycle or resending stale numeric layer IDs indefinitely.
+                    if self
+                        .resources
+                        .render()
+                        .transport()
+                        .source_recovery_attempts()
+                        < 2
+                    {
+                        let snapshot = self.current_viewer_snapshot();
+                        self.resources
+                            .render()
+                            .apply(RenderCommand::VolumeSourcesRejected);
+                        self.update_busy();
+                        if !self.movie_requests.comparison_pending() {
+                            self.reconcile_viewer_snapshot_images(snapshot);
+                        }
+                        return;
+                    }
+                }
                 let volume = start.is_some();
                 if volume {
                     let start = start.as_ref().expect("volume request was matched");

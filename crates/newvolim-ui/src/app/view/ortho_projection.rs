@@ -55,7 +55,7 @@ impl OrthoPaneProjection {
 
     pub(in crate::app) fn object_query_bounds(self, slab: f64) -> [f64; 6] {
         let (horizontal, vertical, cut_axis) = self.viewport.axes();
-        let visible = self.viewport.visible_bounds();
+        let visible = self.viewport.unclipped_bounds();
         let mut bounds = [0.0; 6];
         bounds[2 * horizontal] = visible[0];
         bounds[2 * horizontal + 1] = visible[2];

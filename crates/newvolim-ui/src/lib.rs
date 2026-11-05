@@ -14,6 +14,7 @@ pub mod annotation_domain;
 pub mod catalog;
 pub mod catalog_choices;
 pub mod channel_groups;
+pub(crate) mod client_cache_budget;
 pub mod cube;
 pub mod dataset_workspace;
 pub mod job_form_adapters;
@@ -62,13 +63,15 @@ pub mod overlay_colors;
 pub mod ownership;
 pub mod plane_loading;
 pub mod plane_mapping;
-pub mod plate_domain;
+mod plane_reslice;
 pub mod plane_renderer_model;
+pub mod plate_domain;
 mod proofread_failure;
 pub mod property_ui;
 pub mod request_store;
 pub mod resource_cache;
 pub mod scene_requests;
+mod source_batching;
 pub mod segmentation_state;
 pub mod session_shell;
 pub(crate) mod slice_pane_model;
@@ -76,6 +79,7 @@ pub mod tracking_lineage;
 pub mod tracking_state;
 pub mod ui_capabilities;
 pub mod vessel_workspace;
+mod volume_presentation;
 pub mod workspace_presentation;
 pub mod workspace_route;
 
@@ -85,10 +89,17 @@ mod rust_semantic;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
+#[cfg(target_arch = "wasm32")]
+mod source_decode_worker;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn mount() {
+    // The same generated module is imported by the dedicated decode worker.  A worker has no
+    // Window/Document and must expose compute exports without attempting to mount Leptos.
+    if web_sys::window().is_none() {
+        return;
+    }
     std::panic::set_hook(Box::new(|info| {
         web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&info.to_string()));
     }));

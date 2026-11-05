@@ -58,6 +58,7 @@ pub(crate) fn prepare_demand_scene_inner(
     include_rays: bool,
     limits: LayerRenderLimits,
 ) -> Result<PreparedDemandScene, String> {
+    let _profile = super::super::profile::Span::new("prepare_scene", request.width, request.height);
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {
         focus_xyz: request.focus_xyz,
@@ -132,43 +133,51 @@ pub(crate) fn prepare_demand_scene_inner(
             .fold(f32::NEG_INFINITY, f32::max)
     });
     let (reference_transform, reference_dimensions) = fixed_reference_geometry(session)?;
-    let rays = if include_rays {
-        portable_demand_world_rays(
-            reference_dimensions,
-            size,
-            controls,
-            reference_transform,
-            scene_minimum,
-            scene_maximum,
-        )?
-    } else {
-        Vec::new()
-    };
-    let surface_events = if include_rays {
-        let root = session
-            .dataset_root()
-            .ok_or_else(|| "open a local OME-Zarr dataset before rendering".to_owned())?;
-        let physical_surfaces = palace_annotation_primitives(session, &root, size, controls)?
-            .into_iter()
-            .filter(|primitive| {
-                primitive.kind() == palace_core::gpu::ProjectedPrimitiveKind::Triangle
-                    && primitive.annotation_id() > (1_u32 << 31)
-            })
-            .collect::<Vec<_>>();
-        if physical_surfaces.is_empty() {
-            // An empty event table is the scene contract's compact "no surfaces" form. Building
-            // and then cloning one `None` per pixel cost several MiB on every ordinary frame.
-            Vec::new()
+    let rays = {
+        let _profile =
+            super::super::profile::Span::new("camera_rays", request.width, request.height);
+        if include_rays {
+            portable_demand_world_rays(
+                reference_dimensions,
+                size,
+                controls,
+                reference_transform,
+                scene_minimum,
+                scene_maximum,
+            )?
         } else {
-            palace_core::gpu::projected_triangle_surface_events(
-                size.width,
-                size.height,
-                &physical_surfaces,
-            )
-            .ok_or("physical surface projection exceeds the frame extent")?
+            Vec::new()
         }
-    } else {
-        Vec::new()
+    };
+    let surface_events = {
+        let _profile =
+            super::super::profile::Span::new("surface_events", request.width, request.height);
+        if include_rays {
+            let root = session
+                .dataset_root()
+                .ok_or_else(|| "open a local OME-Zarr dataset before rendering".to_owned())?;
+            let physical_surfaces = palace_annotation_primitives(session, &root, size, controls)?
+                .into_iter()
+                .filter(|primitive| {
+                    primitive.kind() == palace_core::gpu::ProjectedPrimitiveKind::Triangle
+                        && primitive.annotation_id() > (1_u32 << 31)
+                })
+                .collect::<Vec<_>>();
+            if physical_surfaces.is_empty() {
+                // An empty event table is the scene contract's compact "no surfaces" form. Building
+                // and then cloning one `None` per pixel cost several MiB on every ordinary frame.
+                Vec::new()
+            } else {
+                palace_core::gpu::projected_triangle_surface_events(
+                    size.width,
+                    size.height,
+                    &physical_surfaces,
+                )
+                .ok_or("physical surface projection exceeds the frame extent")?
+            }
+        } else {
+            Vec::new()
+        }
     };
     let nominal_step = layers
         .iter()

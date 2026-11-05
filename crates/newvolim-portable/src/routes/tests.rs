@@ -1344,6 +1344,41 @@ fn coarsen_levels_steps_every_layer_that_can_and_stops_at_the_coarsest() {
     assert_eq!(coarsen_levels(&[], &[]), None);
 }
 
+#[test]
+fn combined_source_page_overflow_retries_existing_pyramids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+        chunked_two_level_store(dir.path(), [(128, 128, 192), (64, 64, 96)], [1, 32, 64, 64]);
+    let mut session = LocalSession::default();
+    session.open_local_omezarr(&root).unwrap();
+    session.prepare_default_portable_image_layer().unwrap();
+    session
+        .add_portable_image_layer_instance(&root, "copy".into(), "r1".into(), "comparison".into())
+        .unwrap();
+    assert_eq!(demand_scene_level_counts(&session).unwrap(), vec![2, 2]);
+    let request = NativePortableDrawRequest {
+        origin_xyz: [0; 3],
+        extent_xyz: [1; 3],
+        width: 16,
+        height: 12,
+        orbit_x: 0,
+        orbit_y: 0,
+        zoom: 0.5,
+        focus_xyz: None,
+        orientation: None,
+    };
+    let error =
+        crate::render::demand_runtime::execute::full_level_scene_inputs(&session, request, &[0, 0])
+            .unwrap_err();
+    assert!(
+        error.is_resource_bound(),
+        "combined overflow must retain its retryable kind: {error}"
+    );
+    let (_, _, _, levels) =
+        crate::render::demand::full_level_scene_inputs_fitting(&session, request).unwrap();
+    assert_eq!(levels, vec![1, 1]);
+}
+
 /// A two-level store whose level zero needs more than the four static pages while level
 /// one fits: 1 channel, 512×512×40 uint16 (10.5 M words, 40 MiB) over 256×256×20 (5 MiB).
 fn oversized_two_level_store(dir: &std::path::Path) -> std::path::PathBuf {

@@ -784,7 +784,13 @@ impl Session {
         self.sam_actions().refresh_sam_work_areas();
         self.refresh_features();
         self.refresh_annotations();
-        if !had_cached {
+        if !had_cached
+            && self
+                .resources
+                .presentation()
+                .pending_shared_view()
+                .is_none()
+        {
             self.refresh_settings();
         }
         self.open_socket();
@@ -1023,6 +1029,9 @@ impl Session {
     }
 
     pub fn request_volume(self) {
+        if self.movie_requests.comparison_pending() {
+            return;
+        }
         if !self
             .resources
             .active_tab()
@@ -1042,6 +1051,16 @@ impl Session {
         {
             return;
         }
+        // Do not enter a render lifecycle until source authority is installed. A scene with
+        // zero sources is rejected by the server and cannot yield the frame which retires it.
+        let sources = match crate::transport::render::layer_source_authorities(
+            &self.resources.workspace().layers.get_untracked(),
+            self.resources.workspace().timepoint.get_untracked(),
+        ) {
+            Ok(sources) if !sources.is_empty() => sources,
+            Ok(_) => return,
+            Err(message) => return self.fail(message),
+        };
         // The server's storage assessment already says no route can draw this; trying the
         // browser, then each server route, only takes minutes to fail.
         let unrenderable = self
@@ -1075,27 +1094,27 @@ impl Session {
         if unrenderable.is_some() {
             return;
         }
-        if self.resources.presentation().renderer().get_untracked() == Renderer::Browser {
-            return self.render_in_browser(dataset);
-        }
-        let interactive = self.resources.render().presentation().preview();
-        let in_flight_interactive = self
+        // A detached/hidden pane has no render target. Do not turn transient zero layout
+        // into a completed 1x1 camera image; the pane mount/layout effect retries dirty work.
+        if self
             .resources
             .render()
-            .transport()
-            .request_start()
-            .filter(|request| self.active_volume_request_id() == Some(request.request_id))
-            .is_some_and(|request| request.interactive);
-        if self.active_volume_request_id().is_some()
-            && !self.volume_lifecycle_refining()
-            && !interactive
-            && !in_flight_interactive
+            .nodes()
+            .volume_pane()
+            .get_untracked()
+            .is_none_or(|pane| {
+                !pane.is_connected() || pane.client_width() <= 1 || pane.client_height() <= 1
+            })
         {
             self.resources
                 .render()
                 .apply(RenderCommand::VolumeInvalidated);
             return;
         }
+        if self.resources.presentation().renderer().get_untracked() == Renderer::Browser {
+            return self.render_in_browser(dataset);
+        }
+        let interactive = self.resources.render().presentation().preview();
         let profile_key = self.volume_interaction_profile_key();
         let profile = self
             .resources
@@ -1166,6 +1185,75 @@ impl Session {
         let presentation_key = self
             .render_lifecycle
             .presentation_key(self.current_scientific_scene());
+        // Coalesce identical demand while the final image is rendering or decoding. A layout
+        // notification is not a new invalidation; differing source/camera/extent still queues work.
+        if !interactive
+            && self
+                .resources
+                .render()
+                .transport()
+                .request_start()
+                .is_some_and(|start| {
+                    !start.interactive
+                        && self.active_volume_request_id() == Some(start.request_id)
+                        && !start.owner_token.cancelled()
+                        && start.presentation_key.matches_target(
+                            &presentation_key,
+                            start.output_size,
+                            [width, height],
+                        )
+                })
+        {
+            self.resources
+                .render()
+                .apply(RenderCommand::VolumeDemandSatisfied);
+            return;
+        }
+        let in_flight_interactive = self
+            .resources
+            .render()
+            .transport()
+            .request_start()
+            .filter(|request| self.active_volume_request_id() == Some(request.request_id))
+            .is_some_and(|request| request.interactive);
+        if self.active_volume_request_id().is_some()
+            && !self.volume_lifecycle_refining()
+            && !interactive
+            && !in_flight_interactive
+        {
+            self.resources
+                .render()
+                .apply(RenderCommand::VolumeInvalidated);
+            return;
+        }
+        let cached = self.resources.render().presentation().cached_frame();
+        if !interactive
+            && cached.as_ref().is_some_and(|frame| {
+                frame.presentation_key.reusable_final_for(
+                    &presentation_key,
+                    [frame.width, frame.height],
+                    [width, height],
+                    frame.progress,
+                    frame.codec,
+                )
+            })
+        {
+            self.resources
+                .render()
+                .apply(RenderCommand::VolumeDemandSatisfied);
+            self.resources
+                .render()
+                .apply(RenderCommand::SettledInputStarted);
+            return;
+        }
+        // A useful image of this immutable scene is already visible while the camera settles.
+        // Refine to final without reading back/encoding/transferring a discarded high-res preview.
+        let interaction_preview_available = self
+            .resources
+            .render()
+            .interaction()
+            .input_started_ms()
+            .is_some();
         let preview_already_presented = self
             .resources
             .render()
@@ -1173,7 +1261,10 @@ impl Session {
             .presented_key()
             .get_untracked()
             .as_ref()
-            == Some(&presentation_key);
+            .is_some_and(|shown| {
+                shown == &presentation_key
+                    || (interaction_preview_available && shown.same_scene(&presentation_key))
+            });
         let started_ms = js_sys::Date::now();
         let input_started_ms = self
             .resources
@@ -1203,6 +1294,7 @@ impl Session {
                 lifecycle_token,
                 owner_token,
                 presentation_key: presentation_key.clone(),
+                output_size: [width, height],
                 input_started_ms,
                 started_ms,
                 interactive,
@@ -1221,11 +1313,6 @@ impl Session {
             scene.camera.focus_xyz = [0.0; 3];
             scene.camera.zoom = 1.0;
         }
-        let sources = crate::transport::render::layer_source_authorities(
-            &self.resources.workspace().layers.get_untracked(),
-            self.resources.workspace().timepoint.get_untracked(),
-        )
-        .unwrap_or_default();
         let scene = VolumeScene {
             wire_version: newvolim_protocol::VOLUME_SCENE_VERSION,
             sources,
@@ -1343,15 +1430,15 @@ impl Session {
         let next_focus = clamped.center().into_array();
         let clamped = clamped.into_array();
         let moved = self.resources.workspace().focus.get_untracked() != next_focus;
+        let crosshair_moved = self.resources.workspace().crosshair.get_untracked() != clamped;
         self.resources
             .workspace()
             .commands()
-            .dispatch(DatasetCommand::FocusMoved(next_focus));
-        if clamped != self.resources.workspace().crosshair.get_untracked() {
-            self.resources
-                .workspace()
-                .commands()
-                .dispatch(DatasetCommand::CrosshairMoved(clamped));
+            .dispatch(DatasetCommand::NavigationMoved {
+                focus: next_focus,
+                crosshair: clamped,
+            });
+        if crosshair_moved {
             self.show_cached_sam_propagation_slice(clamped[2]);
             if !self.uses_plane_tile_cache() {}
         }
@@ -1377,15 +1464,15 @@ impl Session {
         let crosshair = clamped.containing_voxel(shape).into_array();
         let clamped = clamped.into_array();
         let moved = self.resources.workspace().focus.get_untracked() != clamped;
+        let crosshair_moved = self.resources.workspace().crosshair.get_untracked() != crosshair;
         self.resources
             .workspace()
             .commands()
-            .dispatch(DatasetCommand::FocusMoved(clamped));
-        if crosshair != self.resources.workspace().crosshair.get_untracked() {
-            self.resources
-                .workspace()
-                .commands()
-                .dispatch(DatasetCommand::CrosshairMoved(crosshair));
+            .dispatch(DatasetCommand::NavigationMoved {
+                focus: clamped,
+                crosshair,
+            });
+        if crosshair_moved {
             self.show_cached_sam_propagation_slice(crosshair[2]);
             if !self.uses_plane_tile_cache() {}
         }
@@ -1604,9 +1691,6 @@ impl Session {
         self.resources
             .workspace()
             .slice_window_changed((layer_id, channel), window);
-        self.resources
-            .runtime()
-            .apply(DatasetRuntimeCommand::TilesInvalidated);
         self.sam_actions().queue_sam_work_area_save();
         // The same transfer function drives slices and volumes. Persist it through the normal
         // channel edit path so the server renderer and browser scene planner see the same LUT.

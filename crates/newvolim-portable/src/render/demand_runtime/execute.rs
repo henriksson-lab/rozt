@@ -45,7 +45,11 @@ pub fn demand_driven_scene_camera_draw_with_rays(
     // Choose each layer's level from the camera before touching any chunk. Level selection is a
     // per-frame decision and must not mutate the session: the source array and its physical
     // transform are pure functions of the dataset metadata and the level index.
-    let mut levels = demand_scene_levels_fitting(session, size, controls)?;
+    let mut levels = {
+        let _profile =
+            super::super::profile::Span::new("choose_levels", request.width, request.height);
+        demand_scene_levels_fitting(session, size, controls)?
+    };
     // The camera's level can need more chunks than the four static pages hold — a large pane
     // over a large volume. Rather than hand the frame to Vulkan, step every layer that still
     // has a coarser level one level up and try again; the frame is then as fine as the pages
@@ -223,11 +227,19 @@ pub(crate) fn demand_scene_feedback_at_levels(
     ),
     PortableRenderFailure,
 > {
+    // Reject an impossible level before expanding/validating its full-sized ray table.
+    // None preserves the original exact full-ray path when nominal sampling is uncertain.
+    let preflight = sparse_feedback_preflight(session, request, levels)?;
+    if preflight == Some(true) {
+        return Err(PortableRenderFailure::resource_bound(format!(
+            "{DEMAND_EXCEEDS_PAGE_BOUND}: sampled rays alone exceed four pages"
+        )));
+    }
     let mut scene = prepare_demand_scene(session, request, levels)?;
     // Probe a subset of the exact full-size rays before paying for a full feedback pass. If
     // these rays alone need more than four pages, the full pass cannot fit either. A probe
     // that fits changes nothing: the ordinary full-size feedback still decides the frame.
-    if sparse_feedback_exceeds_page_bound(session, &scene)? {
+    if preflight.is_none() && sparse_feedback_exceeds_page_bound(session, &scene)? {
         return Err(PortableRenderFailure::resource_bound(format!(
             "{DEMAND_EXCEEDS_PAGE_BOUND}: sampled rays alone exceed four pages"
         )));
@@ -235,7 +247,21 @@ pub(crate) fn demand_scene_feedback_at_levels(
     let mut pass = 0_usize;
     while pass <= DEMAND_SCENE_MAX_ITERATIONS {
         pass += 1;
-        let (input, table) = assemble_demand_scene(session, &scene)?;
+        let (input, table) = match assemble_demand_scene(session, &scene) {
+            Ok(assembled) => assembled,
+            Err(error) if error.is_resource_bound() && scene.cache_seeded => {
+                // A cached union may exceed the combined budget even when every channel
+                // remains individually admissible. Rediscover the current camera's demand
+                // before lowering resolution; cache history must not choose image quality.
+                for (_, _, _, residency) in &mut scene.loops {
+                    residency.reset();
+                }
+                scene.cache_seeded = false;
+                pass = 0;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let requests = palace_demand_scene_feedback_on_adapter(session, &input, &table)
             .ok_or("demand-driven scene render needs an eligible WGPU adapter")?;
 
@@ -302,10 +328,97 @@ pub(crate) fn demand_scene_feedback_at_levels(
     Err("demand-driven scene exceeded its iteration budget".into())
 }
 
+/// Fast preflight is permitted only when all full-frame rays must retain the nominal step.
+/// The admitted directions have length 1 +/- 1e-4. A 1% diagonal allowance covers that bound
+/// and f32 clipping error when the common origin is within eight scene diagonals. Extreme
+/// coordinate offsets and near sample-limit cases retain the existing full-ray calculation.
+fn nominal_step_is_unclamped(
+    step: f32,
+    minimum: [f32; 3],
+    maximum: [f32; 3],
+    origin: [f32; 3],
+) -> bool {
+    let diagonal = minimum
+        .iter()
+        .zip(maximum)
+        .map(|(lo, hi)| (f64::from(hi) - f64::from(*lo)).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let largest_coordinate = origin
+        .iter()
+        .chain(&minimum)
+        .chain(&maximum)
+        .map(|v| f64::from(*v).abs())
+        .fold(0.0_f64, f64::max);
+    diagonal.is_finite()
+        && diagonal > 0.
+        && largest_coordinate <= 8. * diagonal
+        && diagonal * 1.01
+            < f64::from(step)
+                * palace_core::gpu::PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f64
+}
+
+fn sparse_feedback_preflight(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    levels: &[u32],
+) -> Result<Option<bool>, PortableRenderFailure> {
+    const STRIDE: u32 = 8;
+    let _profile =
+        super::super::profile::Span::new("sparse_preflight", request.width, request.height);
+    let mut scene = super::prepare::prepare_demand_scene_inner(
+        session,
+        request,
+        levels,
+        false,
+        LayerRenderLimits::new(4, 4),
+    )?;
+    let minimum = std::array::from_fn(|axis| {
+        scene
+            .layers
+            .iter()
+            .map(|l| l.minimum[axis])
+            .fold(f32::INFINITY, f32::min)
+    });
+    let maximum = std::array::from_fn(|axis| {
+        scene
+            .layers
+            .iter()
+            .map(|l| l.maximum[axis])
+            .fold(f32::NEG_INFINITY, f32::max)
+    });
+    let (transform, dimensions) = super::super::rays::fixed_reference_geometry(session)?;
+    let controls = CameraControls {
+        focus_xyz: request.focus_xyz,
+        orientation: request.orientation,
+        orbit_delta: [request.orbit_x, request.orbit_y],
+        zoom: request.zoom,
+    };
+    let rays = super::super::rays::portable_demand_world_rays_strided(
+        dimensions, scene.size, controls, transform, minimum, maximum, STRIDE,
+    )?;
+    let Some(first) = rays.first() else {
+        return Ok(None);
+    };
+    if !nominal_step_is_unclamped(scene.step, minimum, maximum, first.origin()) {
+        return Ok(None);
+    }
+    scene.size = FrameSize::new(
+        scene.size.width.div_ceil(STRIDE),
+        scene.size.height.div_ceil(STRIDE),
+    )
+    .map_err(|e| e.to_string())?;
+    scene.rays = rays;
+    let (input, table) = assemble_demand_scene(session, &scene)?;
+    let requests = palace_demand_scene_feedback_on_adapter(session, &input, &table)
+        .ok_or("sparse feedback needs an eligible WGPU adapter")?;
+    sparse_requests_exceed_page_bound(&scene, requests).map(Some)
+}
+
 fn sparse_feedback_exceeds_page_bound(
     session: &LocalSession,
     scene: &PreparedDemandScene,
-) -> Result<bool, String> {
+) -> Result<bool, PortableRenderFailure> {
     const STRIDE: u32 = 8;
     let (input, table) = assemble_demand_scene(session, scene)?;
     let width = scene.size.width.div_ceil(STRIDE);
@@ -328,6 +441,13 @@ fn sparse_feedback_exceeds_page_bound(
     .ok_or("sparse feedback scene is not admitted")?;
     let requests = palace_demand_scene_feedback_on_adapter(session, &sampled, &table)
         .ok_or("sparse feedback needs an eligible WGPU adapter")?;
+    sparse_requests_exceed_page_bound(scene, requests)
+}
+
+fn sparse_requests_exceed_page_bound(
+    scene: &PreparedDemandScene,
+    requests: Vec<u32>,
+) -> Result<bool, PortableRenderFailure> {
     let keys: Vec<_> = requests
         .into_iter()
         .filter(|word| *word != u32::MAX)
@@ -375,6 +495,8 @@ pub fn full_level_scene_inputs(
     ),
     PortableRenderFailure,
 > {
+    let _profile =
+        super::super::profile::Span::new("full_level_inputs", request.width, request.height);
     let mut scene = prepare_demand_scene(session, request, levels)?;
     for (layer_index, _, tag, residency) in scene.loops.iter_mut() {
         // `prepare_demand_scene` may seed an exact recent working set so camera-local demand can
@@ -541,4 +663,107 @@ pub fn demand_scene_layer_level(
     let selected = palace_core::gpu::select_portable_level(&spacings, &[direction], footprint, 1.0)
         .ok_or_else(|| "demand-driven level selection rejected its input".to_owned())?;
     u32::try_from(selected).map_err(|_| "selected level does not fit the wire contract".to_owned())
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    #[test]
+    fn nominal_preflight_falls_back_for_long_rays_and_large_coordinate_offsets() {
+        assert!(nominal_step_is_unclamped(
+            1.,
+            [-100.; 3],
+            [100.; 3],
+            [0., 0., 1000.]
+        ));
+        assert!(!nominal_step_is_unclamped(
+            0.001,
+            [-100.; 3],
+            [100.; 3],
+            [0., 0., 1000.]
+        ));
+        assert!(!nominal_step_is_unclamped(
+            1.,
+            [1e9, 0., 0.],
+            [1e9 + 1024., 100., 100.],
+            [1e9, 0., 0.]
+        ));
+        assert!(!nominal_step_is_unclamped(1., [0.; 3], [0.; 3], [0.; 3]));
+        let limit = palace_core::gpu::PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32;
+        assert!(!nominal_step_is_unclamped(
+            100.001 / limit,
+            [0., 0., 0.],
+            [100., 0., 0.],
+            [0.; 3]
+        ));
+    }
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn early_preflight_matches_the_original_full_ray_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("anisotropic.zarr");
+        crate::session::write_placement_test_store(&root, 2, 3, [0.7, 1.2, 2.1]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let mut verified = 0;
+        for zoom in [0.25, 0.5, 1.] {
+            let request = NativePortableDrawRequest {
+                focus_xyz: None,
+                orientation: Some([0., -0.24740396, 0., 0.9689124]),
+                origin_xyz: [0; 3],
+                extent_xyz: [1; 3],
+                width: 65,
+                height: 49,
+                orbit_x: 0,
+                orbit_y: 0,
+                zoom,
+            };
+            let size = FrameSize::new(request.width, request.height).unwrap();
+            let controls = CameraControls {
+                orientation: request.orientation,
+                zoom,
+                ..CameraControls::default()
+            };
+            let levels = demand_scene_levels_fitting(&session, size, controls).unwrap();
+            let full = prepare_demand_scene(&session, request, &levels).unwrap();
+            if let Some(early) = sparse_feedback_preflight(&session, request, &levels).unwrap() {
+                assert_eq!(
+                    early,
+                    sparse_feedback_exceeds_page_bound(&session, &full).unwrap()
+                );
+                verified += 1;
+            }
+            // Compare final colour and physical depth against direct full-level rendering,
+            // which does not use either sparse preflight path.
+            let (input, table, reference_rays) =
+                full_level_scene_inputs(&session, request, &levels).unwrap();
+            let (reference, _, missing) =
+                palace_annotated_scene_on_adapter(&session, request, &input, Some(&table)).unwrap();
+            assert!(missing.iter().all(|v| *v == u32::MAX));
+            let (actual, actual_rays) =
+                demand_scene_feedback_at_levels(&session, request, &levels).unwrap();
+            assert_eq!(actual.rgba, reference.rgba);
+            assert_eq!(
+                actual
+                    .first_opacity_distance
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                reference
+                    .first_opacity_distance
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                actual_rays.iter().map(|v| v.words()).collect::<Vec<_>>(),
+                reference_rays.iter().map(|v| v.words()).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            verified > 0,
+            "the fixture must exercise the fast path, not just its fallback"
+        );
+    }
 }

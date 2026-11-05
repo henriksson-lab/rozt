@@ -1,5 +1,9 @@
 //! Headless render lifecycle ownership, separate from scientific dataset state.
 
+use crate::volume_presentation::{
+    DecodeTicket, FrameAdmissionOrder, FramePresentationOrder, FrameRequestHistory,
+};
+
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::lifecycle::{CancellationToken, RequestToken, ResourceLifecycle};
@@ -28,6 +32,7 @@ pub(in crate::app) struct CachedVolumeFrame {
     pub(in crate::app) height: u32,
     pub(in crate::app) presentation_key: VolumePresentationKey,
     pub(in crate::app) markers: Option<(u64, u64)>,
+    pub(in crate::app) progress: newvolim_protocol::FrameProgress,
 }
 
 pub(in crate::app) enum VolumeFramePresentation {
@@ -42,6 +47,7 @@ pub(in crate::app) struct VolumeRequestStart {
     pub(in crate::app) lifecycle_token: RequestToken,
     pub(in crate::app) owner_token: CancellationToken,
     pub(in crate::app) presentation_key: VolumePresentationKey,
+    pub(in crate::app) output_size: [u32; 2],
     pub(in crate::app) input_started_ms: f64,
     pub(in crate::app) started_ms: f64,
     pub(in crate::app) interactive: bool,
@@ -162,9 +168,11 @@ pub(in crate::app) struct VolumeTransportState {
     generation: StoredValue<u64>,
     next_request: StoredValue<u64>,
     request_start: StoredValue<Option<VolumeRequestStart>, LocalStorage>,
-    last_presented_request: StoredValue<u64>,
+    request_history: StoredValue<FrameRequestHistory<VolumeRequestStart>, LocalStorage>,
+    frame_admission: StoredValue<FrameAdmissionOrder>,
     wire_scene: StoredValue<Option<(u64, newvolim_protocol::VolumeScene)>>,
     next_scene_revision: StoredValue<u64>,
+    source_recovery_attempts: StoredValue<u8>,
 }
 
 impl VolumeTransportState {
@@ -176,9 +184,11 @@ impl VolumeTransportState {
             generation: StoredValue::new(0),
             next_request: StoredValue::new(1),
             request_start: StoredValue::new_local(None),
-            last_presented_request: StoredValue::new(0),
+            request_history: StoredValue::new_local(FrameRequestHistory::default()),
+            frame_admission: StoredValue::new(FrameAdmissionOrder::default()),
             wire_scene: StoredValue::new(None),
             next_scene_revision: StoredValue::new(1),
+            source_recovery_attempts: StoredValue::new(0),
         }
     }
 
@@ -196,7 +206,10 @@ impl VolumeTransportState {
     pub(in crate::app) fn begin_session(self) -> u64 {
         let next = self.generation.get_value().wrapping_add(1);
         self.generation.set_value(next);
-        self.last_presented_request.set_value(0);
+        self.frame_admission
+            .set_value(FrameAdmissionOrder::default());
+        self.request_history
+            .update_value(FrameRequestHistory::clear);
         self.wire_scene.set_value(None);
         next
     }
@@ -229,8 +242,26 @@ impl VolumeTransportState {
     pub(in crate::app) fn request_start(self) -> Option<VolumeRequestStart> {
         self.request_start.get_value()
     }
-    pub(in crate::app) fn last_presented_request(self) -> u64 {
-        self.last_presented_request.get_value()
+    pub(in crate::app) fn admit_frame(
+        self,
+        id: u64,
+        progress: newvolim_protocol::FrameProgress,
+    ) -> bool {
+        let mut accepted = false;
+        self.frame_admission
+            .update_value(|order| accepted = order.admit(id, progress));
+        accepted
+    }
+    pub(in crate::app) fn request_for_frame(self, id: u64) -> Option<VolumeRequestStart> {
+        self.request_history
+            .with_value(|history| history.get(id).cloned())
+    }
+    pub(in crate::app) fn source_recovery_attempts(self) -> u8 {
+        self.source_recovery_attempts.get_value()
+    }
+    pub(in crate::app) fn wire_scene_revision(self) -> Option<u64> {
+        self.wire_scene
+            .with_value(|scene| scene.as_ref().map(|(revision, _)| *revision))
     }
     pub(in crate::app) fn wire_scene(self) -> Option<(u64, newvolim_protocol::VolumeScene)> {
         self.wire_scene.get_value()
@@ -241,7 +272,7 @@ impl VolumeTransportState {
 pub(in crate::app) struct VolumePresentationState {
     presented_key: RwSignal<Option<VolumePresentationKey>>,
     cached_frame: StoredValue<Option<CachedVolumeFrame>>,
-    decode_generation: StoredValue<u64>,
+    decode_order: StoredValue<FramePresentationOrder>,
     preview: StoredValue<bool>,
     preview_generation: StoredValue<u64>,
     interactive_raf_pending: StoredValue<bool>,
@@ -252,20 +283,30 @@ impl VolumePresentationState {
         Self {
             presented_key: RwSignal::new(None),
             cached_frame: StoredValue::new(None),
-            decode_generation: StoredValue::new(0),
+            decode_order: StoredValue::new(FramePresentationOrder::default()),
             preview: StoredValue::new(false),
             preview_generation: StoredValue::new(0),
             interactive_raf_pending: StoredValue::new(false),
         }
     }
 
-    pub(in crate::app) fn begin_decode(self) -> u64 {
-        let generation = self.decode_generation.get_value().wrapping_add(1);
-        self.decode_generation.set_value(generation);
-        generation
+    pub(in crate::app) fn begin_decode(self) -> DecodeTicket {
+        let mut ticket = None;
+        self.decode_order
+            .update_value(|order| ticket = Some(order.begin()));
+        ticket.expect("live decode owner")
+    }
+
+    pub(in crate::app) fn accept_decode(self, ticket: DecodeTicket) -> bool {
+        let mut accepted = false;
+        self.decode_order
+            .update_value(|order| accepted = order.commit(ticket));
+        accepted
     }
 
     pub(in crate::app) fn cancel_async(self) {
+        self.decode_order
+            .update_value(FramePresentationOrder::reset);
         self.preview_generation
             .update_value(|value| *value = value.wrapping_add(1));
         self.preview.set_value(false);
@@ -276,9 +317,6 @@ impl VolumePresentationState {
     }
     pub(in crate::app) fn cached_frame(self) -> Option<CachedVolumeFrame> {
         self.cached_frame.get_value()
-    }
-    pub(in crate::app) fn decode_generation(self) -> u64 {
-        self.decode_generation.get_value()
     }
     pub(in crate::app) fn preview(self) -> bool {
         self.preview.get_value()
@@ -458,6 +496,19 @@ pub(in crate::app) struct RenderStore {
     interaction: InteractionTelemetry,
     nodes: PresentationNodes,
     chunk_cache: StoredValue<Option<newvolim_residency::ChunkCache>>,
+    browser_status: RwSignal<BrowserRendererStatus>,
+}
+
+/// Durable, typed account of the browser-volume path. The generic resource lifecycle is replaced
+/// immediately by the server fallback after a WebGPU failure, so it cannot explain why the
+/// renderer changed. This status deliberately survives that fallback until the next browser
+/// attempt or dataset authority reset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::app) enum BrowserRendererStatus {
+    Idle,
+    Requested,
+    Presented,
+    Failed { unrenderable: bool, message: String },
 }
 
 /// Exhaustive lifecycle transitions accepted by the render owner.  Callers describe an event;
@@ -471,6 +522,7 @@ pub(in crate::app) enum RenderCommand {
     SocketAttached(Rc<RefCell<Socket>>),
     SocketDetached,
     SocketSceneCleared,
+    VolumeSourcesRejected,
     SocketSceneInstalled(u64, newvolim_protocol::VolumeScene),
     LifecycleReset,
     LifecyclePresenting(RequestToken, VolumePresentationKey),
@@ -479,12 +531,18 @@ pub(in crate::app) enum RenderCommand {
     BrowserInvalidated,
     BrowserRequestStarted(RequestToken, VolumePresentationKey),
     BrowserRequestFinished,
+    BrowserRequestPresented,
+    BrowserRequestFailed {
+        unrenderable: bool,
+        message: String,
+    },
     VolumeInvalidated,
     VolumeRefreshRequested,
     VolumeSchedulingStarted,
+    VolumeDemandSatisfied,
     RequestTrackingStarted(VolumeRequestStart),
     RequestTrackingFinished,
-    PresentedRequestAdvanced(u64),
+    FrameAdmissionReset,
     PresentedKeyChanged(Option<VolumePresentationKey>),
     CachedFrameChanged(Option<CachedVolumeFrame>),
     FramePresentedAt(f64),
@@ -531,6 +589,9 @@ impl RenderStore {
     pub(in crate::app) fn chunk_cache(self) -> Option<newvolim_residency::ChunkCache> {
         self.chunk_cache.get_value()
     }
+    pub(in crate::app) fn browser_status(self) -> ReadSignal<BrowserRendererStatus> {
+        self.browser_status.read_only()
+    }
 
     pub(in crate::app) fn begin_interactive_preview(self, now_ms: f64) -> u64 {
         let generation = self
@@ -551,6 +612,32 @@ impl RenderStore {
             .update_value(|value| *value = value.wrapping_add(1));
     }
 
+    /// Keep a received frame owned until decode/presentation finishes. Releasing at receipt
+    /// lets layout effects manufacture another full-resolution request during image decoding.
+    pub(in crate::app) fn finish_frame_decode(
+        self,
+        start: Option<&VolumeRequestStart>,
+        progress: newvolim_protocol::FrameProgress,
+    ) -> bool {
+        let Some(start) = start else {
+            return false;
+        };
+        if progress == newvolim_protocol::FrameProgress::Refining
+            || self
+                .transport
+                .request_start()
+                .is_none_or(|latest| latest.request_id != start.request_id)
+            || !self
+                .transport
+                .lifecycle()
+                .accepts(start.lifecycle_token, &start.presentation_key)
+        {
+            return false;
+        }
+        self.apply(RenderCommand::RequestTrackingFinished);
+        true
+    }
+
     pub(in crate::app) fn apply(self, command: RenderCommand) {
         match command {
             RenderCommand::SettingsQueued(v) => self.invalidation.settings_dirty.set_value(Some(v)),
@@ -565,6 +652,17 @@ impl RenderStore {
             RenderCommand::SocketAttached(v) => self.transport.socket.set_value(Some(v)),
             RenderCommand::SocketDetached => self.transport.socket.set_value(None),
             RenderCommand::SocketSceneCleared => self.transport.wire_scene.set_value(None),
+            RenderCommand::VolumeSourcesRejected => {
+                self.transport
+                    .lifecycle
+                    .update_value(ResourceLifecycle::reset);
+                self.transport.request_start.set_value(None);
+                self.transport.wire_scene.set_value(None);
+                self.invalidation.volume_dirty.set_value(true);
+                self.transport
+                    .source_recovery_attempts
+                    .update_value(|attempts| *attempts = attempts.saturating_add(1));
+            }
             RenderCommand::SocketSceneInstalled(revision, scene) => {
                 self.transport.wire_scene.set_value(Some((revision, scene)))
             }
@@ -574,7 +672,9 @@ impl RenderStore {
                 .update_value(ResourceLifecycle::reset),
             RenderCommand::LifecyclePresenting(token, key) => {
                 self.transport.lifecycle.update_value(|v| {
-                    v.presenting(token, &key);
+                    if v.presenting(token, &key) {
+                        self.transport.source_recovery_attempts.set_value(0);
+                    }
                 });
             }
             RenderCommand::LifecycleRefining(token, key) => {
@@ -591,23 +691,40 @@ impl RenderStore {
             RenderCommand::BrowserRequestStarted(token, key) => {
                 self.transport.browser_request.set_value(Some((token, key)));
                 self.invalidation.browser_dirty.set_value(false);
+                self.browser_status.set(BrowserRendererStatus::Requested);
             }
             RenderCommand::BrowserRequestFinished => self.transport.browser_request.set_value(None),
+            RenderCommand::BrowserRequestPresented => {
+                self.browser_status.set(BrowserRendererStatus::Presented)
+            }
+            RenderCommand::BrowserRequestFailed {
+                unrenderable,
+                message,
+            } => self.browser_status.set(BrowserRendererStatus::Failed {
+                unrenderable,
+                message,
+            }),
             RenderCommand::VolumeInvalidated => self.invalidation.volume_dirty.set_value(true),
-            RenderCommand::VolumeRefreshRequested => self
-                .invalidation
-                .volume_refresh_revision
-                .update(|revision| *revision = revision.wrapping_add(1)),
-            RenderCommand::VolumeSchedulingStarted => {
+            RenderCommand::VolumeRefreshRequested => {
+                self.invalidation.volume_dirty.set_value(true);
+                self.invalidation
+                    .volume_refresh_revision
+                    .update(|revision| *revision = revision.wrapping_add(1));
+            }
+            RenderCommand::VolumeSchedulingStarted | RenderCommand::VolumeDemandSatisfied => {
                 self.invalidation.volume_dirty.set_value(false)
             }
             RenderCommand::RequestTrackingStarted(v) => {
+                self.transport
+                    .request_history
+                    .update_value(|history| history.insert(v.request_id, v.clone()));
                 self.transport.request_start.set_value(Some(v))
             }
             RenderCommand::RequestTrackingFinished => self.transport.request_start.set_value(None),
-            RenderCommand::PresentedRequestAdvanced(v) => {
-                self.transport.last_presented_request.set_value(v)
-            }
+            RenderCommand::FrameAdmissionReset => self
+                .transport
+                .frame_admission
+                .set_value(FrameAdmissionOrder::default()),
             RenderCommand::PresentedKeyChanged(v) => self.presentation.presented_key.set(v),
             RenderCommand::CachedFrameChanged(v) => self.presentation.cached_frame.set_value(v),
             RenderCommand::FramePresentedAt(v) => {
@@ -681,6 +798,7 @@ impl RenderStore {
             chunk_cache: StoredValue::new(Some(newvolim_residency::ChunkCache::new(
                 CHUNK_CACHE_WORDS,
             ))),
+            browser_status: RwSignal::new(BrowserRendererStatus::Idle),
         }
     }
 
@@ -700,12 +818,17 @@ impl RenderStore {
             .lifecycle
             .update_value(ResourceLifecycle::reset);
         self.presentation
-            .decode_generation
-            .update_value(|generation| *generation = generation.wrapping_add(1));
+            .decode_order
+            .update_value(FramePresentationOrder::reset);
+        self.transport
+            .request_history
+            .update_value(FrameRequestHistory::clear);
         self.presentation
             .preview_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
+        self.transport.source_recovery_attempts.set_value(0);
         self.transport.browser_request.set_value(None);
+        self.browser_status.set(BrowserRendererStatus::Idle);
         self.invalidation.volume_dirty.set_value(false);
         self.invalidation.volume_refresh_revision.set(0);
         self.invalidation.ortho_dirty.set_value(false);

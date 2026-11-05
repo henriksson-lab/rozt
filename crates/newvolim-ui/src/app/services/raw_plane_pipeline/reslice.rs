@@ -1,0 +1,284 @@
+//! Oblique scalar tiles from the existing authority-bound 3D chunk cache.
+//! This service owns no stores or presentation. The ordinary thin-plane path is unchanged.
+use super::*;
+use crate::plane_loading::{PlaneSampleId, ResliceSampleId};
+use crate::plane_reslice::ResliceGrid;
+use newvolim_residency::{ChunkCache, ChunkRequest};
+use std::collections::HashSet;
+
+const EDGE: u32 = 64;
+const MAX_TILES: usize = 4096;
+const FETCH_BATCH: usize = 16;
+
+struct TileWork {
+    key: RawChunkKey,
+    cached: Option<Arc<newvolim_protocol::SourceChunkValues>>,
+    grid: ResliceGrid,
+    shape: [u32; 3],
+    chunk: [u32; 3],
+    encoding: u32,
+    requests: Vec<ChunkRequest>,
+    world_frame: [f64; 6],
+    window: [f32; 2],
+    color: [f32; 3],
+    opacity: f32,
+    inverted: bool,
+}
+
+fn cached_words(cache: &ChunkCache, work: &TileWork) -> Option<HashMap<[u32; 3], Arc<[u32]>>> {
+    work.requests
+        .iter()
+        .map(|request| cache.get(request).map(|words| (request.chunk_xyz.0, words)))
+        .collect()
+}
+
+fn sample(work: &TileWork, words: &HashMap<[u32; 3], Arc<[u32]>>) -> Vec<f32> {
+    work.grid.sample(work.shape, |p| {
+        let block = std::array::from_fn::<_, 3, _>(|d| p[d] / work.chunk[d]);
+        let local = std::array::from_fn::<_, 3, _>(|d| p[d] % work.chunk[d]);
+        let extent = std::array::from_fn::<_, 3, _>(|d| {
+            work.chunk[d].min(work.shape[d] - block[d] * work.chunk[d])
+        });
+        let index = local[0] as usize
+            + extent[0] as usize * (local[1] as usize + extent[1] as usize * local[2] as usize);
+        let word = *words.get(&block)?.get(index)?;
+        Some(if work.encoding == 1 {
+            f32::from_bits(word) as f64
+        } else {
+            word as f64
+        })
+    })
+}
+
+pub(super) async fn build(
+    state: &RawPlaneState,
+    plan: &newvolim_residency::SourcePlan,
+    plane: Plane,
+    cut: u32,
+    level: usize,
+    viewport: PlaneViewport,
+    fetch_missing: bool,
+    fetch_limit: Option<usize>,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<RawPlaneTile>, bool), String> {
+    let blocks = state
+        .cache
+        .full_block_cache()
+        .ok_or("oblique plane has no shared source cache")?;
+    let reference = state
+        .layers
+        .iter()
+        .find(|l| l.layer_id == 0)
+        .ok_or("reference image absent")?;
+    let (h, v, c) = plane.axes();
+    let reference_level = state
+        .pyramid_shapes_xyz
+        .get(level)
+        .unwrap_or(&state.shape_xyz);
+    let step = [
+        state.shape_xyz[h] as f64 / reference_level[h].max(1) as f64,
+        state.shape_xyz[v] as f64 / reference_level[v].max(1) as f64,
+    ];
+    let bounds = viewport.unclipped_bounds();
+    let tile_span = [EDGE as f64 * step[0], EDGE as f64 * step[1]];
+    let u0 = (bounds[0] / tile_span[0]).floor() as i32;
+    let v0 = (bounds[1] / tile_span[1]).floor() as i32;
+    let u1 = (bounds[2] / tile_span[0]).ceil() as i32;
+    let v1 = (bounds[3] / tile_span[1]).ceil() as i32;
+    if (u1 as i64 - u0 as i64).max(0) * (v1 as i64 - v0 as i64).max(0) > MAX_TILES as i64 {
+        return Err("oblique view exceeds its tile budget".into());
+    }
+    let mut works = Vec::new();
+    let mut needed = Vec::new();
+    let mut seen = HashSet::new();
+    let mut coordinates = (v0..v1)
+        .flat_map(|y| (u0..u1).map(move |x| (x, y)))
+        .collect::<Vec<_>>();
+    coordinates.sort_by_key(|&(x, y)| {
+        let distance = |x: i32, y: i32| {
+            ((x as f64 + 0.5) * tile_span[0] - state.focus[h])
+                .hypot((y as f64 + 0.5) * tile_span[1] - state.focus[v])
+        };
+        // The second key is stable when two tiles have identical focus distance.
+        (distance(x, y).to_bits(), x, y)
+    });
+    for layer in &plan.layers {
+        let Some(display_layer) = state
+            .layers
+            .iter()
+            .find(|l| l.layer_id == layer.layer_id && l.visible)
+        else {
+            continue;
+        };
+        let mapping = PlaneLayerMapping::new(reference.transform, layer.voxel_to_world)
+            .ok_or("singular image calibration")?;
+        if layer.chunk_shape_xyz.contains(&0) {
+            return Err("invalid storage chunk geometry".into());
+        }
+        for &(x, y) in &coordinates {
+            cancellation.check()?;
+            let world_frame = [
+                x as f64 * tile_span[0],
+                y as f64 * tile_span[1],
+                tile_span[0],
+                0.,
+                0.,
+                tile_span[1],
+            ];
+            let mut p = [0.; 3];
+            p[h] = world_frame[0] + step[0] * 0.5;
+            p[v] = world_frame[1] + step[1] * 0.5;
+            p[c] = cut as f64 + 0.5;
+            let mapped = mapping.reference_to_source(p);
+            let mut pu = p;
+            pu[h] += step[0];
+            let mut pv = p;
+            pv[v] += step[1];
+            let mu = mapping.reference_to_source(pu);
+            let mv = mapping.reference_to_source(pv);
+            let grid = ResliceGrid {
+                origin: mapped.map(|q| q - 0.5),
+                horizontal: std::array::from_fn(|d| mu[d] - mapped[d]),
+                vertical: std::array::from_fn(|d| mv[d] - mapped[d]),
+                size: [EDGE; 2],
+            };
+            let chunks = grid.touched_chunks(layer.dimensions_xyz, layer.chunk_shape_xyz)?;
+            // Empty neighborhoods produce transparent NaN tiles. Retaining them records
+            // coverage of empty viewport regions without imposing primary-image bounds.
+            for channel in &layer.channels {
+                let Some(display) = display_layer
+                    .channels
+                    .iter()
+                    .find(|d| d.enabled && d.source_index as u32 == channel.source_index)
+                else {
+                    continue;
+                };
+                if works.len() >= MAX_TILES {
+                    return Err("oblique view exceeds its scalar tile budget".into());
+                }
+                let key = PlaneSampleId::Reslice(ResliceSampleId {
+                    authority: state.tab_id.authority.clone(),
+                    source: layer.source.clone(),
+                    level: layer.level,
+                    source_index: channel.source_index,
+                    grid: grid.identity(),
+                });
+                let cached = state.cache.0.borrow_mut().get_cloned(&key);
+                let mut requests = Vec::new();
+                if cached.is_none() {
+                    let counts = std::array::from_fn::<_, 3, _>(|d| {
+                        layer.dimensions_xyz[d].div_ceil(layer.chunk_shape_xyz[d])
+                    });
+                    for &xyz in &chunks {
+                        let index = xyz[0] as u64
+                            + counts[0] as u64 * (xyz[1] as u64 + counts[1] as u64 * xyz[2] as u64);
+                        let request = ChunkRequest {
+                            layer_id: layer.layer_id,
+                            source: layer.source.clone(),
+                            level: layer.level,
+                            source_index: channel.source_index,
+                            scalar_encoding: layer.scalar_encoding,
+                            ordinal: channel.ordinal,
+                            chunk_index: u32::try_from(index)
+                                .map_err(|_| "chunk index exceeds u32")?,
+                            chunk_xyz: newvolim_protocol::Xyz::from(xyz),
+                        };
+                        if !blocks.contains(&request) && seen.insert(ChunkCache::key(&request)) {
+                            needed.push(request.clone());
+                        }
+                        requests.push(request);
+                    }
+                }
+                let window = state
+                    .windows
+                    .get(&(layer.layer_id, display.source_index))
+                    .copied()
+                    .unwrap_or([display.window_start, display.window_end]);
+                works.push(TileWork {
+                    key,
+                    cached,
+                    grid,
+                    shape: layer.dimensions_xyz,
+                    chunk: layer.chunk_shape_xyz,
+                    encoding: layer.scalar_encoding,
+                    requests,
+                    world_frame,
+                    window: window.map(|q| q as f32),
+                    color: display.color_srgb.map(|q| q as f32 / 255.),
+                    opacity: display.opacity,
+                    inverted: display.inverted,
+                });
+            }
+        }
+    }
+    if fetch_missing && !needed.is_empty() {
+        let count = fetch_limit
+            .unwrap_or(FETCH_BATCH)
+            .min(FETCH_BATCH)
+            .min(needed.len());
+        crate::app::services::chunk_transport::fetch_cached_chunks(
+            &state.origin,
+            &state.dataset,
+            &blocks,
+            &needed[..count],
+            state.batch_generation,
+            state.render_client,
+            state.render_stream,
+            cancellation,
+        )
+        .await?;
+    }
+    let mut output = Vec::new();
+    let mut complete = true;
+    for (i, work) in works.into_iter().enumerate() {
+        if i % 16 == 15 {
+            gloo_timers::future::TimeoutFuture::new(0).await;
+        }
+        cancellation.check()?;
+        let cached = work
+            .cached
+            .clone()
+            .or_else(|| state.cache.0.borrow_mut().get_cloned(&work.key));
+        let values = if let Some(values) = cached {
+            values
+        } else {
+            let Some(words) = cached_words(&blocks, &work) else {
+                complete = false;
+                continue;
+            };
+            let values = Arc::new(newvolim_protocol::SourceChunkValues::F32(sample(
+                &work, &words,
+            )));
+            state
+                .cache
+                .0
+                .borrow_mut()
+                .preload(work.key.clone(), values.clone());
+            values
+        };
+        output.push(RawPlaneTile {
+            key: RawTextureKey::Source {
+                chunk: work.key,
+                local_cut: 0,
+            },
+            values: RawTextureValues::Source(values),
+            width: EDGE,
+            height: EDGE,
+            world_frame: work.world_frame,
+            screen_frame: viewport.project_frame(work.world_frame),
+            window: work.window,
+            color: work.color,
+            opacity: work.opacity,
+            inverted: work.inverted,
+            uv_rect: [0., 0., 1., 1.],
+            outline: false,
+            label_presentation: None,
+        });
+    }
+    // Retain the prior semantic front until the replacement is complete; never show holes
+    // caused by partially decoded interpolation neighborhoods.
+    if !complete {
+        output.clear();
+    }
+    Ok((output, complete))
+}

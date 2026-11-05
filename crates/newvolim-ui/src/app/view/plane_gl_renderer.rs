@@ -1,0 +1,2717 @@
+//! Typed Rust ownership of one retained WebGL2 plane surface.
+
+use super::plane_gl_overlay::{OverlayDrawStats, PlaneOverlayGpu, PlaneOverlayPrograms};
+use super::plane_overlay_scene::PlaneOverlayScene;
+use crate::app::services::raw_plane_pipeline::{
+    RawLabelPresentation, RawLabelPresentationKey, RawPlaneSceneTag, RawPlaneTile, RawTextureKey,
+    RawTextureValues,
+};
+use crate::workspace_presentation::{
+    PaneContent, PaneId, PaneSurface, PaneSurfaceBackend, PaneSurfaceRect, WorkspaceSurfaceLayout,
+};
+use js_sys::{Array, Float32Array, Int32Array, Object, Uint16Array, Uint32Array, Uint8Array};
+use leptos::prelude::*;
+use newvolim_protocol::SourceChunkValues;
+use serde::Serialize;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+use web_sys::{
+    Element, HtmlCanvasElement, ResizeObserver, WebGl2RenderingContext as Gl, WebGlBuffer,
+    WebGlProgram, WebGlQuery, WebGlShader, WebGlSync, WebGlTexture, WebGlUniformLocation,
+    WebGlVertexArrayObject,
+};
+
+const MAX_TEXTURE_ARRAY_BANK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TELEMETRY_FRAMES: usize = 240;
+const MAX_UPLOAD_BYTES_PER_FRAME: usize = 8 * 1024 * 1024;
+const MAX_UPLOAD_ITEMS_PER_FRAME: usize = 16;
+const MAX_INSTANCES_PER_DRAW: usize = 128;
+
+const VERTEX_SHADER: &str = r#"#version 300 es
+precision highp float;
+uniform mat3x2 cameraFrame; uniform vec2 viewport;
+layout(location=0) in vec2 worldOrigin; layout(location=1) in vec2 worldU;
+layout(location=2) in vec2 worldV; layout(location=3) in vec4 instanceUvRect;
+layout(location=4) in float instanceTextureLayer;
+const vec2 points[4] = vec2[4](vec2(0.,0.),vec2(1.,0.),vec2(0.,1.),vec2(1.,1.));
+out vec2 uv; flat out int textureLayer;
+void main() { vec2 p=points[gl_VertexID]; uv=mix(instanceUvRect.xy,instanceUvRect.zw,p);
+  textureLayer=int(instanceTextureLayer+.5);
+  vec2 origin=cameraFrame[0]+cameraFrame[1]*worldOrigin.x+cameraFrame[2]*worldOrigin.y;
+  vec2 u=cameraFrame[1]*worldU.x+cameraFrame[2]*worldU.y;
+  vec2 v=cameraFrame[1]*worldV.x+cameraFrame[2]*worldV.y;
+  vec2 pixel=origin+u*p.x+v*p.y;
+  gl_Position=vec4(pixel.x/viewport.x*2.-1.,1.-pixel.y/viewport.y*2.,0.,1.); }
+"#;
+
+const FLOAT_SHADER: &str = r#"#version 300 es
+precision highp float; precision highp sampler2DArray; uniform sampler2DArray source; uniform vec2 windowRange;
+uniform vec3 channelColor; uniform float opacity; uniform bool inverted;
+in vec2 uv; flat in int textureLayer; out vec4 outputColor;
+void main(){ float raw=texture(source,vec3(uv,float(textureLayer))).r; if(isnan(raw)||isinf(raw))discard; float span=max(abs(windowRange.y-windowRange.x),1e-20);
+ float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
+ float alpha=value*opacity; outputColor=vec4(channelColor*alpha,alpha); }
+"#;
+
+const UINT_SHADER: &str = r#"#version 300 es
+precision highp float; precision highp usampler2DArray; uniform usampler2DArray source;
+uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted;
+in vec2 uv; flat in int textureLayer; out vec4 outputColor;
+void main(){ float raw=float(texture(source,vec3(uv,float(textureLayer))).r); float span=max(abs(windowRange.y-windowRange.x),1e-20);
+ float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
+ float alpha=value*opacity; outputColor=vec4(channelColor*alpha,alpha); }
+"#;
+
+const LABEL_SHADER: &str = r#"#version 300 es
+precision highp float; precision highp usampler2DArray; uniform usampler2DArray source;
+uniform highp usampler2D labelPresentation; uniform ivec2 presentationSize;
+uniform int presentationCount; uniform bool isolate; uniform float opacity; uniform bool outline;
+in vec2 uv; flat in int textureLayer; out vec4 outputColor;
+bool sameId(uvec2 a,uvec2 b){return all(equal(a,b));}
+bool lessId(uvec2 a,uvec2 b){return a.y<b.y||(a.y==b.y&&a.x<b.x);}
+uint presentationFlags(uvec2 id){int lo=0;int hi=presentationCount;
+ for(int step=0;step<32;step++){if(lo>=hi)break;int mid=lo+(hi-lo)/2;
+  ivec2 at=ivec2(mid%presentationSize.x,mid/presentationSize.x);
+  uvec4 item=texelFetch(labelPresentation,at,0);uvec2 found=item.xy;
+  if(sameId(found,id))return item.z;if(lessId(found,id))lo=mid+1;else hi=mid;}
+ return 0u;}
+vec3 identityColor(uvec2 id){uint h=id.x^(id.y*2246822519u); h^=h>>16;h*=2246822519u;
+ h^=h>>13;h*=3266489917u;h^=h>>16;
+ return vec3(float((h>>0)&255u),float((h>>8)&255u),float((h>>16)&255u))/255.*.72+.28;}
+void main(){ivec3 size=textureSize(source,0);ivec2 at=clamp(ivec2(uv*vec2(size.xy)),ivec2(0),size.xy-1);
+ uvec4 value=texelFetch(source,ivec3(at,textureLayer),0);uvec2 id=value.xy;if(id.x==0u&&id.y==0u)discard;
+ bool boundary=false;bool thick=false;for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){
+  if(x==0&&y==0)continue;uvec2 other=texelFetch(source,ivec3(clamp(at+ivec2(x,y),ivec2(0),size.xy-1),textureLayer),0).xy;
+  bool different=!sameId(id,other);thick=thick||different;if(abs(x)<=1&&abs(y)<=1)boundary=boundary||different;}
+ uint flags=presentationFlags(id);bool selected=(flags&1u)!=0u;bool hovered=(flags&2u)!=0u;
+ if(isolate&&!selected)discard;
+ vec3 color=selected&&thick?vec3(1.):hovered&&boundary?vec3(1.,.85,.15):identityColor(id);
+ float alpha=(outline&&!boundary&&!selected)?0.0:opacity;outputColor=vec4(color*alpha,alpha);}
+"#;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TextureKind {
+    Float,
+    Uint,
+    Label,
+}
+
+#[derive(Clone)]
+struct RetainedTile {
+    key: RawTextureKey,
+    kind: TextureKind,
+    world_frame: [f64; 6],
+    screen_frame: [f32; 6],
+    window: [f32; 2],
+    color: [f32; 3],
+    opacity: f32,
+    inverted: bool,
+    uv_rect: [f32; 4],
+    outline: bool,
+    label_presentation: Option<RawLabelPresentationKey>,
+}
+
+impl From<&RawPlaneTile> for RetainedTile {
+    fn from(tile: &RawPlaneTile) -> Self {
+        let kind = match &tile.values {
+            RawTextureValues::Source(values) => match values.as_ref() {
+                SourceChunkValues::F32(_) => TextureKind::Float,
+                _ => TextureKind::Uint,
+            },
+            RawTextureValues::Label(_) => TextureKind::Label,
+        };
+        Self {
+            key: tile.key.clone(),
+            kind,
+            world_frame: tile.world_frame,
+            screen_frame: tile.screen_frame,
+            window: tile.window,
+            color: tile.color,
+            opacity: tile.opacity,
+            inverted: tile.inverted,
+            uv_rect: tile.uv_rect,
+            outline: tile.outline,
+            label_presentation: tile
+                .label_presentation
+                .as_ref()
+                .map(|presentation| presentation.key.clone()),
+        }
+    }
+}
+
+impl RetainedTile {
+    fn same_resource_geometry(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.kind == other.kind
+            && self.world_frame == other.world_frame
+            && self.uv_rect == other.uv_rect
+    }
+
+    fn apply_display(&mut self, other: Self) {
+        self.screen_frame = other.screen_frame;
+        self.window = other.window;
+        self.color = other.color;
+        self.opacity = other.opacity;
+        self.inverted = other.inverted;
+        self.outline = other.outline;
+        self.label_presentation = other.label_presentation;
+    }
+}
+
+struct Program {
+    value: WebGlProgram,
+    camera_frame: Option<WebGlUniformLocation>,
+    viewport: Option<WebGlUniformLocation>,
+    window_range: Option<WebGlUniformLocation>,
+    channel_color: Option<WebGlUniformLocation>,
+    opacity: Option<WebGlUniformLocation>,
+    inverted: Option<WebGlUniformLocation>,
+    outline: Option<WebGlUniformLocation>,
+    label_presentation: Option<WebGlUniformLocation>,
+    presentation_size: Option<WebGlUniformLocation>,
+    presentation_count: Option<WebGlUniformLocation>,
+    isolate: Option<WebGlUniformLocation>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TextureStorageKind {
+    U8,
+    U16,
+    U32,
+    F32,
+    Label,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct TextureArrayClass {
+    kind: TextureStorageKind,
+    width: u32,
+    height: u32,
+}
+
+struct TextureArrayBank {
+    value: WebGlTexture,
+    class: TextureArrayClass,
+    free_layers: Vec<u32>,
+    live_layers: usize,
+    bytes: usize,
+}
+
+struct ResidentTexture {
+    bank: u64,
+    layer: u32,
+    uv_scale: [f32; 2],
+    used: u64,
+}
+
+struct ResidentLabelPresentation {
+    value: WebGlTexture,
+    size: [i32; 2],
+    count: i32,
+    isolate: bool,
+    bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameTelemetry {
+    gap_ms: Option<f64>,
+    submit_cpu_ms: f64,
+    layout_cpu_ms: f64,
+    upload_cpu_ms: f64,
+    input_to_present_ms: Option<f64>,
+    width: u32,
+    height: u32,
+    tiles: usize,
+    textures: usize,
+    texture_bytes: usize,
+    label_presentation_bytes: usize,
+    overlay_bytes: usize,
+    gpu_bytes: usize,
+    full_redraw: bool,
+    redrawn_panes: Vec<RedrawnPaneTelemetry>,
+    presented_scenes: Vec<PresentedSceneTelemetry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedrawnPaneTelemetry {
+    pane: String,
+    tiles: usize,
+    batches: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PresentedSceneTelemetry {
+    pane: String,
+    semantic: RawPlaneSceneTag,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextTelemetry {
+    vendor: String,
+    renderer: String,
+    unmasked_vendor: Option<String>,
+    unmasked_renderer: Option<String>,
+    max_viewport_dims: [u32; 2],
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RendererTelemetry {
+    contexts_created: u64,
+    contexts_lost: u64,
+    draws: u64,
+    tiles_submitted: u64,
+    instanced_draw_calls: u64,
+    instances_submitted: u64,
+    max_instances_per_draw: usize,
+    texture_hits: u64,
+    texture_misses: u64,
+    texture_uploads: u64,
+    upload_bytes: u64,
+    evictions: u64,
+    resource_reuploads: u64,
+    explained_resource_reuploads: u64,
+    unexplained_resource_reuploads: u64,
+    resizes: u64,
+    upload_budget_yields: u64,
+    scene_installs: u64,
+    display_updates: u64,
+    camera_updates: u64,
+    layout_revision: u64,
+    layout_panes: usize,
+    layout_webgl2_panes: usize,
+    layout_volume_panes: usize,
+    gpu_disjoint_samples: u64,
+    outstanding_upload_bytes: u64,
+    overlay_scene_installs: u64,
+    overlay_upload_bytes: u64,
+    overlay_draw_calls: u64,
+    overlay_primitives: u64,
+    overlay_points: u64,
+    overlay_segments: u64,
+    /// Legacy Canvas2D overlays cleared pane-sized buffers. Retained WebGL overlays have no such
+    /// operation; keeping the counter explicit makes that invariant browser-auditable.
+    overlay_full_pane_clears: u64,
+    gpu_bytes_high_water: usize,
+    gpu_budget_bytes: usize,
+    gpu_pressure_events: u64,
+    contexts: VecDeque<ContextTelemetry>,
+    frames: VecDeque<FrameTelemetry>,
+    gpu_samples_ms: VecDeque<f64>,
+    upload_fence_samples_ms: VecDeque<f64>,
+}
+
+thread_local! {
+    static TELEMETRY: RefCell<RendererTelemetry> = RefCell::new(RendererTelemetry::default());
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PlaneSurfaceKey {
+    Pane(PaneId),
+    Ephemeral(u64),
+}
+
+impl PlaneSurfaceKey {
+    fn diagnostic_name(self) -> String {
+        match self {
+            Self::Pane(id) => format!("pane:{}", id.0),
+            Self::Ephemeral(id) => format!("ephemeral:{id}"),
+        }
+    }
+}
+
+struct LayoutAnchor {
+    token: u64,
+    content: PaneContent,
+    backend: PaneSurfaceBackend,
+    element: Element,
+}
+
+struct SurfaceAnchor {
+    token: u64,
+    content: PaneContent,
+    element: Element,
+}
+
+pub(super) fn diagnostics_json() -> Result<String, String> {
+    TELEMETRY.with(|telemetry| {
+        serde_json::to_string(&*telemetry.borrow())
+            .map_err(|error| format!("renderer diagnostics could not be serialized: {error}"))
+    })
+}
+
+struct MountedCanvas {
+    canvas: HtmlCanvasElement,
+    context_lost: Closure<dyn FnMut(web_sys::Event)>,
+    context_restored: Closure<dyn FnMut(web_sys::Event)>,
+    window_resize: Closure<dyn FnMut(web_sys::Event)>,
+    resize_observer: ResizeObserver,
+    _resize_observer_callback: Closure<dyn FnMut(Array, ResizeObserver)>,
+}
+
+#[derive(Clone)]
+struct RetainedPaneInput {
+    extent: [u32; 2],
+    tiles: Vec<RawPlaneTile>,
+    camera: Option<[f32; 6]>,
+    semantic: RawPlaneSceneTag,
+}
+
+struct WorkspaceGlState {
+    mounted: Option<MountedCanvas>,
+    renderer: Option<PlaneGlRenderer>,
+    frame_scheduled: bool,
+    /// A browser context-restoration event has occurred but the first replacement context has
+    /// not yet been constructed successfully. Some ANGLE implementations dispatch `restored`
+    /// one animation frame before `getContext` is usable; retry only this bounded lifecycle state
+    /// instead of leaving a scientifically blank canvas or spinning after unrelated failures.
+    context_recovery_pending: bool,
+    context_lost: bool,
+    layout_anchors: HashMap<PaneId, LayoutAnchor>,
+    surface_anchors: HashMap<PlaneSurfaceKey, SurfaceAnchor>,
+    retained: HashMap<PlaneSurfaceKey, RetainedPaneInput>,
+    overlays: HashMap<PaneId, PlaneOverlayScene>,
+    cpu_tiles: HashMap<RawTextureKey, RawPlaneTile>,
+    pending_input_at: Option<f64>,
+    published_layout: Option<WorkspaceSurfaceLayout>,
+    renderer_layouts: Vec<(PlaneSurfaceKey, [i32; 4])>,
+    layout_extent: [u32; 2],
+    layout_dirty: bool,
+    layout_revision: u64,
+}
+
+/// One GPU authority for every compatible 2D pane in a viewer workspace. Pane components retain
+/// only typed handles and DOM anchors; this object alone owns the WebGL context and texture cache.
+#[derive(Clone)]
+pub(in crate::app) struct PlaneGlWorkspace {
+    state: Rc<RefCell<WorkspaceGlState>>,
+    next_surface: Rc<Cell<u64>>,
+    layout: RwSignal<Option<WorkspaceSurfaceLayout>, LocalStorage>,
+}
+
+impl PlaneGlWorkspace {
+    pub(in crate::app) fn new() -> Self {
+        Self {
+            state: Rc::new(RefCell::new(WorkspaceGlState {
+                mounted: None,
+                renderer: None,
+                frame_scheduled: false,
+                context_recovery_pending: false,
+                context_lost: false,
+                layout_anchors: HashMap::new(),
+                surface_anchors: HashMap::new(),
+                retained: HashMap::new(),
+                overlays: HashMap::new(),
+                cpu_tiles: HashMap::new(),
+                pending_input_at: None,
+                published_layout: None,
+                renderer_layouts: Vec::new(),
+                layout_extent: [1, 1],
+                layout_dirty: true,
+                layout_revision: 0,
+            })),
+            next_surface: Rc::new(Cell::new(1)),
+            layout: RwSignal::new_local(None),
+        }
+    }
+
+    pub(super) fn attach_canvas(&self, canvas: HtmlCanvasElement) {
+        let weak = Rc::downgrade(&self.state);
+        let context_lost = Closure::wrap(Box::new(move |event: web_sys::Event| {
+            event.prevent_default();
+            let reduced_budget = crate::client_cache_budget::report_gpu_pressure();
+            if let Some(state) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                state.renderer = None;
+                state.context_recovery_pending = true;
+                state.context_lost = true;
+            }
+            TELEMETRY.with(|value| {
+                let mut value = value.borrow_mut();
+                value.contexts_lost += 1;
+                value.gpu_pressure_events += 1;
+                value.gpu_budget_bytes = reduced_budget;
+            });
+        }) as Box<dyn FnMut(_)>);
+        canvas
+            .add_event_listener_with_callback(
+                "webglcontextlost",
+                context_lost.as_ref().unchecked_ref(),
+            )
+            .expect("canvas accepts WebGL context-loss listener");
+        let workspace = self.clone();
+        let context_restored = Closure::wrap(Box::new(move |_event: web_sys::Event| {
+            let mut state = workspace.state.borrow_mut();
+            state.renderer = None;
+            state.context_recovery_pending = true;
+            state.context_lost = false;
+            drop(state);
+            workspace.schedule_frame();
+        }) as Box<dyn FnMut(_)>);
+        canvas
+            .add_event_listener_with_callback(
+                "webglcontextrestored",
+                context_restored.as_ref().unchecked_ref(),
+            )
+            .expect("canvas accepts WebGL context-restored listener");
+        let workspace = self.clone();
+        let window_resize = Closure::wrap(Box::new(move |_event: web_sys::Event| {
+            workspace.state.borrow_mut().layout_dirty = true;
+            workspace.schedule_frame();
+        }) as Box<dyn FnMut(_)>);
+        if let Some(window) = web_sys::window() {
+            let _ = window
+                .add_event_listener_with_callback("resize", window_resize.as_ref().unchecked_ref());
+        }
+        let weak_state: Weak<RefCell<WorkspaceGlState>> = Rc::downgrade(&self.state);
+        let weak_next = Rc::downgrade(&self.next_surface);
+        let layout = self.layout;
+        let resize_observer_callback =
+            Closure::wrap(Box::new(move |_entries: Array, _observer: ResizeObserver| {
+                let (Some(state), Some(next_surface)) = (weak_state.upgrade(), weak_next.upgrade())
+                else {
+                    return;
+                };
+                state.borrow_mut().layout_dirty = true;
+                PlaneGlWorkspace {
+                    state,
+                    next_surface,
+                    layout,
+                }
+                .schedule_frame();
+            }) as Box<dyn FnMut(_, _)>);
+        let resize_observer =
+            ResizeObserver::new(resize_observer_callback.as_ref().unchecked_ref())
+                .expect("browser provides ResizeObserver for retained pane layout");
+        let mut state = self.state.borrow_mut();
+        state.renderer = None;
+        state.layout_dirty = true;
+        state.mounted = Some(MountedCanvas {
+            canvas,
+            context_lost,
+            context_restored,
+            window_resize,
+            resize_observer,
+            _resize_observer_callback: resize_observer_callback,
+        });
+        drop(state);
+        self.refresh_resize_observer();
+        self.schedule_frame();
+    }
+
+    pub(super) fn detach_canvas(&self) {
+        let mut state = self.state.borrow_mut();
+        if let Some(mounted) = state.mounted.take() {
+            mounted.resize_observer.disconnect();
+            let _ = mounted.canvas.remove_event_listener_with_callback(
+                "webglcontextlost",
+                mounted.context_lost.as_ref().unchecked_ref(),
+            );
+            let _ = mounted.canvas.remove_event_listener_with_callback(
+                "webglcontextrestored",
+                mounted.context_restored.as_ref().unchecked_ref(),
+            );
+            if let Some(window) = web_sys::window() {
+                let _ = window.remove_event_listener_with_callback(
+                    "resize",
+                    mounted.window_resize.as_ref().unchecked_ref(),
+                );
+            }
+        }
+        state.renderer = None;
+        state.frame_scheduled = false;
+        state.context_recovery_pending = false;
+    }
+
+    fn refresh_resize_observer(&self) {
+        let mut state = self.state.borrow_mut();
+        state.layout_dirty = true;
+        let Some(mounted) = state.mounted.as_ref() else {
+            return;
+        };
+        mounted.resize_observer.disconnect();
+        mounted.resize_observer.observe(&mounted.canvas);
+        for anchor in state.layout_anchors.values() {
+            mounted.resize_observer.observe(&anchor.element);
+        }
+        for anchor in state.surface_anchors.values() {
+            mounted.resize_observer.observe(&anchor.element);
+        }
+    }
+
+    fn allocate_surface(
+        &self,
+        pane_id: Option<PaneId>,
+        content: PaneContent,
+        anchor: Element,
+    ) -> PlaneGlSurface {
+        let token = self.next_surface.get();
+        self.next_surface.set(token.wrapping_add(1).max(1));
+        let id = pane_id.map_or(PlaneSurfaceKey::Ephemeral(token), PlaneSurfaceKey::Pane);
+        self.state.borrow_mut().surface_anchors.insert(
+            id,
+            SurfaceAnchor {
+                token,
+                content,
+                element: anchor,
+            },
+        );
+        self.refresh_resize_observer();
+        self.schedule_frame();
+        PlaneGlSurface {
+            workspace: self.clone(),
+            id,
+            token,
+        }
+    }
+
+    pub(super) fn register_pane_anchor(
+        &self,
+        pane_id: PaneId,
+        content: PaneContent,
+        backend: PaneSurfaceBackend,
+        element: Element,
+    ) -> PlaneLayoutRegistration {
+        let token = self.next_surface.get();
+        self.next_surface.set(token.wrapping_add(1).max(1));
+        self.state.borrow_mut().layout_anchors.insert(
+            pane_id,
+            LayoutAnchor {
+                token,
+                content,
+                backend,
+                element,
+            },
+        );
+        self.refresh_resize_observer();
+        self.schedule_frame();
+        PlaneLayoutRegistration {
+            workspace: self.clone(),
+            pane_id,
+            token,
+        }
+    }
+
+    /// Last atomically published pane/backend/rectangle snapshot. Overlay and volume producers can
+    /// use this by `PaneId`; they never need to infer compositor coordinates independently.
+    pub(in crate::app) fn layout_snapshot(&self) -> Option<WorkspaceSurfaceLayout> {
+        self.layout.get_untracked()
+    }
+
+    pub(in crate::app) fn layout_signal(
+        &self,
+    ) -> ReadSignal<Option<WorkspaceSurfaceLayout>, LocalStorage> {
+        self.layout.read_only()
+    }
+
+    /// Replace the semantic object/track scene for one pane. The scene is camera-independent and
+    /// remains in CPU authority for context recovery; pan and zoom never call this method.
+    pub(in crate::app) fn set_overlay(&self, pane_id: PaneId, scene: Option<PlaneOverlayScene>) {
+        let result = {
+            let mut state = self.state.borrow_mut();
+            match scene {
+                Some(scene) if !scene.is_empty() => {
+                    state.overlays.insert(pane_id, scene);
+                }
+                _ => {
+                    state.overlays.remove(&pane_id);
+                }
+            }
+            let scene = state.overlays.get(&pane_id).cloned();
+            state
+                .renderer
+                .as_mut()
+                .map(|renderer| {
+                    renderer.set_overlay(PlaneSurfaceKey::Pane(pane_id), scene.as_ref())
+                })
+                .transpose()
+        };
+        if let Err(message) = result {
+            web_sys::console::error_1(&JsValue::from_str(&message));
+        }
+        self.schedule_frame();
+    }
+
+    /// Context loss suspends GPU submission, while CPU scenes and camera state stay current.
+    /// Do not turn a recoverable browser lifecycle event into a terminal pane-load failure.
+    fn context_is_lost(&self) -> bool {
+        let state = self.state.borrow();
+        state.context_lost
+            || state
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.gl.is_context_lost())
+    }
+
+    fn scene_submission_deferred(&self) -> bool {
+        let state = self.state.borrow();
+        state.context_lost
+            || (state.context_recovery_pending && state.renderer.is_none())
+            || state
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.gl.is_context_lost())
+    }
+
+    fn with_renderer<T>(
+        &self,
+        operation: impl FnOnce(&mut PlaneGlRenderer) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut state = self.state.borrow_mut();
+        if state
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.gl.is_context_lost())
+        {
+            state.renderer = None;
+            TELEMETRY.with(|value| value.borrow_mut().contexts_lost += 1);
+        }
+        if state.renderer.is_none() {
+            let canvas = state
+                .mounted
+                .as_ref()
+                .map(|mounted| mounted.canvas.clone())
+                .ok_or_else(|| "workspace WebGL canvas is not mounted".to_owned())?;
+            let mut renderer = PlaneGlRenderer::new(&canvas)?;
+            // A replacement WebGL context has no viewport/layout state. Scene replay alone is
+            // insufficient because newly installed panes begin with zero-sized rectangles.
+            // Force the normal atomic layout path in this same frame before drawing recovered
+            // scientific pixels.
+            state.layout_dirty = true;
+            for (surface, retained) in &state.retained {
+                let recovered = retained
+                    .tiles
+                    .iter()
+                    .map(|tile| {
+                        if matches!(tile.values, RawTextureValues::Label(None)) {
+                            let mut recovered = tile.clone();
+                            if let Some(scientific) = state.cpu_tiles.get(&tile.key) {
+                                // Context recovery needs immutable IDs, while the current retained
+                                // tile remains authoritative for selection/hover/isolate styling.
+                                recovered.values = scientific.values.clone();
+                            }
+                            recovered
+                        } else {
+                            tile.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                renderer.install_scene(
+                    *surface,
+                    retained.extent,
+                    &recovered,
+                    &retained.semantic,
+                    true,
+                )?;
+                if let Some(camera) = retained.camera {
+                    renderer.camera(*surface, retained.extent, camera)?;
+                }
+            }
+            for (pane_id, scene) in &state.overlays {
+                renderer.set_overlay(PlaneSurfaceKey::Pane(*pane_id), Some(scene))?;
+            }
+            state.renderer = Some(renderer);
+        }
+        operation(state.renderer.as_mut().expect("renderer initialized"))
+    }
+
+    fn schedule_frame(&self) {
+        let should_schedule = {
+            let mut state = self.state.borrow_mut();
+            if state.frame_scheduled {
+                false
+            } else {
+                state.frame_scheduled = true;
+                true
+            }
+        };
+        if !should_schedule {
+            return;
+        }
+        let workspace = self.clone();
+        let callback = Closure::once_into_js(move || workspace.run_frame());
+        let requested = web_sys::window().and_then(|window| {
+            window
+                .request_animation_frame(callback.unchecked_ref())
+                .ok()
+        });
+        if requested.is_none() {
+            self.state.borrow_mut().frame_scheduled = false;
+        }
+    }
+
+    fn run_frame(&self) {
+        let frame_started = now();
+        // Consume the RAF admission before touching WebGL. A callback can run while the context is
+        // lost; if renderer reconstruction then fails while `frame_scheduled` stays true, the
+        // subsequent `webglcontextrestored` event cannot enqueue recovery and the canvas remains
+        // blank forever. The browser still owns at most one callback: a restored event that arrives
+        // before this callback simply lets this callback perform the reconstruction.
+        self.state.borrow_mut().frame_scheduled = false;
+        if self.context_is_lost() {
+            return;
+        }
+        if let Err(message) = self.with_renderer(|_| Ok(())) {
+            web_sys::console::error_1(&JsValue::from_str(&message));
+            if self.state.borrow().context_recovery_pending {
+                self.schedule_frame();
+            }
+            return;
+        }
+        let mut layout_to_publish = None;
+        let continue_uploading = {
+            let mut state = self.state.borrow_mut();
+            let Some(mounted) = state.mounted.as_ref() else {
+                return;
+            };
+            let canvas = mounted.canvas.clone();
+            if state.layout_dirty {
+                let canvas_rect = canvas.get_bounding_client_rect();
+                let dpr = web_sys::window()
+                    .map_or(1.0, |window| window.device_pixel_ratio())
+                    .max(1.0);
+                let extent = [
+                    (canvas_rect.width().max(1.0) * dpr).round() as u32,
+                    (canvas_rect.height().max(1.0) * dpr).round() as u32,
+                ];
+                let mut measured_panes = state
+                    .layout_anchors
+                    .iter()
+                    .map(|(pane_id, registered)| {
+                        let element = state
+                            .surface_anchors
+                            .get(&PlaneSurfaceKey::Pane(*pane_id))
+                            .map_or(&registered.element, |surface| &surface.element);
+                        PaneSurface {
+                            id: *pane_id,
+                            content: registered.content,
+                            backend: registered.backend,
+                            rect: measured_surface_rect(element, &canvas_rect, dpr, extent),
+                            z_order: u16::from(pane_id.0),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                measured_panes.extend(state.surface_anchors.iter().filter_map(
+                    |(key, registered)| match key {
+                        PlaneSurfaceKey::Pane(pane_id)
+                            if !state.layout_anchors.contains_key(pane_id) =>
+                        {
+                            Some(PaneSurface {
+                                id: *pane_id,
+                                content: registered.content,
+                                backend: PaneSurfaceBackend::SharedWebGl2dViewport,
+                                rect: measured_surface_rect(
+                                    &registered.element,
+                                    &canvas_rect,
+                                    dpr,
+                                    extent,
+                                ),
+                                z_order: u16::from(pane_id.0),
+                            })
+                        }
+                        _ => None,
+                    },
+                ));
+                measured_panes.sort_by_key(|pane| pane.id.0);
+                let next_revision = state.layout_revision.wrapping_add(1).max(1);
+                let candidate =
+                    WorkspaceSurfaceLayout::from_measured(next_revision, extent, measured_panes);
+                if let Ok(candidate) = candidate {
+                    if state
+                        .published_layout
+                        .as_ref()
+                        .is_none_or(|published| !published.same_presentation(&candidate))
+                    {
+                        state.layout_revision = candidate.revision;
+                        state.published_layout = Some(candidate.clone());
+                        layout_to_publish = Some(candidate);
+                        TELEMETRY.with(|telemetry| {
+                            let mut telemetry = telemetry.borrow_mut();
+                            let layout = state
+                                .published_layout
+                                .as_ref()
+                                .expect("published layout was just stored");
+                            telemetry.layout_revision = layout.revision;
+                            telemetry.layout_panes = layout.panes.len();
+                            telemetry.layout_webgl2_panes = layout
+                                .panes
+                                .iter()
+                                .filter(|pane| {
+                                    pane.backend == PaneSurfaceBackend::SharedWebGl2dViewport
+                                })
+                                .count();
+                            telemetry.layout_volume_panes = layout
+                                .panes
+                                .iter()
+                                .filter(|pane| {
+                                    matches!(
+                                        pane.backend,
+                                        PaneSurfaceBackend::ServerVolumeFrame
+                                            | PaneSurfaceBackend::BrowserWebGpuVolume
+                                    )
+                                })
+                                .count();
+                        });
+                    }
+                }
+                let mut layouts = state
+                    .published_layout
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|layout| layout.panes.iter())
+                    .filter(|pane| pane.backend == PaneSurfaceBackend::SharedWebGl2dViewport)
+                    .map(|pane| {
+                        (
+                            PlaneSurfaceKey::Pane(pane.id),
+                            surface_rect_array(pane.rect),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let laid_out = layouts.iter().map(|(key, _)| *key).collect::<HashSet<_>>();
+                layouts.extend(
+                    state
+                        .surface_anchors
+                        .iter()
+                        .filter_map(|(key, registered)| {
+                            (!laid_out.contains(key)).then(|| {
+                                let rect = measured_surface_rect(
+                                    &registered.element,
+                                    &canvas_rect,
+                                    dpr,
+                                    extent,
+                                );
+                                (*key, surface_rect_array(rect))
+                            })
+                        }),
+                );
+                state.renderer_layouts = layouts;
+                state.layout_extent = extent;
+                state.layout_dirty = false;
+                if canvas.width() != extent[0] || canvas.height() != extent[1] {
+                    canvas.set_width(extent[0]);
+                    canvas.set_height(extent[1]);
+                    TELEMETRY.with(|value| value.borrow_mut().resizes += 1);
+                }
+            }
+            let extent = state.layout_extent;
+            let input_at = state.pending_input_at.take();
+            let recovering_context = state.context_recovery_pending;
+            let WorkspaceGlState {
+                renderer,
+                renderer_layouts,
+                ..
+            } = &mut *state;
+            let Some(renderer) = renderer.as_mut() else {
+                return;
+            };
+            let layout_cpu_ms = now() - frame_started;
+            let upload_started = now();
+            let result = renderer.set_layout(extent, renderer_layouts).and_then(|_| {
+                renderer.poll_gpu_telemetry();
+                let uploaded_bytes = renderer.drain_uploads()?;
+                renderer.track_upload_fence(uploaded_bytes);
+                let upload_cpu_ms = now() - upload_started;
+                renderer.render(
+                    layout_cpu_ms,
+                    upload_cpu_ms,
+                    input_at.map(|started| now() - started),
+                )
+            });
+            if let Err(message) = result {
+                web_sys::console::error_1(&JsValue::from_str(&message));
+                false
+            } else {
+                let continue_uploading = !renderer.pending_uploads.is_empty();
+                if recovering_context && !continue_uploading {
+                    // A restored WebGL framebuffer can already be readable through readPixels
+                    // while Chromium still composites the pre-loss surface. Finish this one
+                    // exceptional presentation and recreate the compositor attachment without
+                    // resizing or replacing the scientific framebuffer. The follow-up full draw
+                    // occurs after the canvas is visible again.
+                    renderer.gl.finish();
+                    state.context_recovery_pending = false;
+                    let _ = canvas.set_attribute("style", "visibility:hidden");
+                    let callback_canvas = canvas.clone();
+                    let workspace = self.clone();
+                    let callback = Closure::once_into_js(move || {
+                        let _ = callback_canvas.remove_attribute("style");
+                        if let Some(renderer) = workspace.state.borrow_mut().renderer.as_mut() {
+                            renderer.full_redraw = true;
+                        }
+                        workspace.schedule_frame();
+                    });
+                    if web_sys::window()
+                        .and_then(|window| {
+                            window
+                                .request_animation_frame(callback.unchecked_ref())
+                                .ok()
+                        })
+                        .is_none()
+                    {
+                        let _ = canvas.remove_attribute("style");
+                    }
+                }
+                continue_uploading
+            }
+        };
+        if let Some(layout) = layout_to_publish {
+            self.layout.set(Some(layout));
+        }
+        if continue_uploading {
+            self.schedule_frame();
+        }
+    }
+}
+
+fn measured_surface_rect(
+    element: &Element,
+    workspace: &web_sys::DomRect,
+    dpr: f64,
+    extent: [u32; 2],
+) -> PaneSurfaceRect {
+    let rect = element.get_bounding_client_rect();
+    let left = ((rect.left() - workspace.left()) * dpr)
+        .round()
+        .clamp(0.0, f64::from(extent[0])) as u32;
+    let top = ((rect.top() - workspace.top()) * dpr)
+        .round()
+        .clamp(0.0, f64::from(extent[1])) as u32;
+    let right = ((rect.right() - workspace.left()) * dpr)
+        .round()
+        .clamp(f64::from(left), f64::from(extent[0])) as u32;
+    let bottom = ((rect.bottom() - workspace.top()) * dpr)
+        .round()
+        .clamp(f64::from(top), f64::from(extent[1])) as u32;
+    PaneSurfaceRect {
+        left,
+        top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    }
+}
+
+fn surface_rect_array(rect: PaneSurfaceRect) -> [i32; 4] {
+    [
+        rect.left as i32,
+        rect.top as i32,
+        rect.width as i32,
+        rect.height as i32,
+    ]
+}
+
+#[component]
+pub(in crate::app) fn PlaneGlWorkspaceCanvas(workspace: PlaneGlWorkspace) -> impl IntoView {
+    let workspace = StoredValue::<PlaneGlWorkspace, LocalStorage>::new_local(workspace);
+    let canvas = NodeRef::<leptos::html::Canvas>::new();
+    let attached = StoredValue::new_local(false);
+    Effect::new(move |_| {
+        if attached.get_value() {
+            return;
+        }
+        let Some(canvas) = canvas.get() else {
+            return;
+        };
+        workspace.with_value(|workspace| workspace.attach_canvas(canvas));
+        attached.set_value(true);
+    });
+    on_cleanup(move || workspace.with_value(PlaneGlWorkspace::detach_canvas));
+    view! { <canvas class="plane-workspace-canvas" node_ref=canvas></canvas> }
+}
+
+pub(super) struct PlaneLayoutRegistration {
+    workspace: PlaneGlWorkspace,
+    pane_id: PaneId,
+    token: u64,
+}
+
+impl Drop for PlaneLayoutRegistration {
+    fn drop(&mut self) {
+        let mut state = self.workspace.state.borrow_mut();
+        let current = state
+            .layout_anchors
+            .get(&self.pane_id)
+            .is_some_and(|registered| registered.token == self.token);
+        if current {
+            state.layout_anchors.remove(&self.pane_id);
+        }
+        drop(state);
+        self.workspace.refresh_resize_observer();
+        self.workspace.schedule_frame();
+    }
+}
+
+/// Component-lifetime handle for one viewport in the shared workspace compositor.
+pub(super) struct PlaneGlSurface {
+    workspace: PlaneGlWorkspace,
+    id: PlaneSurfaceKey,
+    token: u64,
+}
+
+impl PlaneGlSurface {
+    fn owns_surface(&self, state: &WorkspaceGlState) -> bool {
+        state
+            .surface_anchors
+            .get(&self.id)
+            .is_some_and(|anchor| anchor.token == self.token)
+    }
+
+    pub(super) fn new(
+        workspace: PlaneGlWorkspace,
+        pane_id: Option<PaneId>,
+        plane: newvolim_protocol::OrthogonalPlane,
+        anchor: Element,
+    ) -> Self {
+        workspace.allocate_surface(pane_id, PaneContent::Slice(plane), anchor)
+    }
+
+    pub(super) fn install_scene(
+        &self,
+        width: u32,
+        height: u32,
+        tiles: &[RawPlaneTile],
+        semantic: &RawPlaneSceneTag,
+        upload: bool,
+    ) -> Result<(), String> {
+        {
+            let mut state = self.workspace.state.borrow_mut();
+            if !self.owns_surface(&state) {
+                return Ok(());
+            }
+            for tile in tiles {
+                if !matches!(tile.values, RawTextureValues::Label(None)) {
+                    state.cpu_tiles.insert(tile.key.clone(), tile.clone());
+                }
+            }
+            state.retained.insert(
+                self.id,
+                RetainedPaneInput {
+                    extent: [width, height],
+                    tiles: tiles.to_vec(),
+                    camera: None,
+                    semantic: semantic.clone(),
+                },
+            );
+            let protected = state
+                .retained
+                .values()
+                .flat_map(|pane| pane.tiles.iter().map(|tile| tile.key.clone()))
+                .collect::<HashSet<_>>();
+            state.cpu_tiles.retain(|key, _| protected.contains(key));
+        }
+        let overlay = match self.id {
+            PlaneSurfaceKey::Pane(pane_id) => self
+                .workspace
+                .state
+                .borrow()
+                .overlays
+                .get(&pane_id)
+                .cloned(),
+            PlaneSurfaceKey::Ephemeral(_) => None,
+        };
+        if self.workspace.scene_submission_deferred() {
+            return Ok(());
+        }
+        self.workspace.with_renderer(|renderer| {
+            renderer.install_scene(self.id, [width, height], tiles, semantic, upload)?;
+            if renderer
+                .panes
+                .get(&self.id)
+                .is_some_and(|pane| pane.overlay.is_none())
+            {
+                renderer.set_overlay(self.id, overlay.as_ref())?;
+            }
+            Ok(())
+        })?;
+        self.workspace.schedule_frame();
+        Ok(())
+    }
+
+    pub(super) fn camera(&self, width: u32, height: u32, frame: [f32; 6]) -> Result<bool, String> {
+        let mut state = self.workspace.state.borrow_mut();
+        if !self.owns_surface(&state) {
+            return Ok(false);
+        }
+        if let Some(retained) = state.retained.get_mut(&self.id) {
+            retained.extent = [width, height];
+            retained.camera = Some(frame);
+        }
+        state.pending_input_at.get_or_insert_with(now);
+        drop(state);
+        if self.workspace.scene_submission_deferred() {
+            return Ok(true);
+        }
+        let updated = self
+            .workspace
+            .with_renderer(|renderer| renderer.camera(self.id, [width, height], frame))?;
+        if updated {
+            self.workspace.schedule_frame();
+        }
+        Ok(updated)
+    }
+
+    pub(super) fn has_texture(&self, key: &RawTextureKey) -> bool {
+        let state = self.workspace.state.borrow();
+        self.owns_surface(&state)
+            && state.renderer.as_ref().is_some_and(|renderer| {
+                !renderer.gl.is_context_lost() && renderer.textures.contains_key(key)
+            })
+    }
+}
+
+impl Drop for PlaneGlSurface {
+    fn drop(&mut self) {
+        let mut state = self.workspace.state.borrow_mut();
+        // A replacement component may already own this stable pane ID. Its scene and
+        // anchor must survive disposal of the previous component or its async producer.
+        if !self.owns_surface(&state) {
+            return;
+        }
+        state.surface_anchors.remove(&self.id);
+        state.retained.remove(&self.id);
+        let protected = state
+            .retained
+            .values()
+            .flat_map(|pane| pane.tiles.iter().map(|tile| tile.key.clone()))
+            .collect::<HashSet<_>>();
+        state.cpu_tiles.retain(|key, _| protected.contains(key));
+        drop(state);
+        self.workspace.refresh_resize_observer();
+        let _ = self.workspace.with_renderer(|renderer| {
+            renderer.retire(self.id);
+            Ok(())
+        });
+        self.workspace.schedule_frame();
+    }
+}
+
+struct PaneRenderState {
+    rect: [i32; 4],
+    extent: [u32; 2],
+    scene: Vec<RetainedTile>,
+    camera: Option<[f32; 6]>,
+    semantic: RawPlaneSceneTag,
+    overlay: Option<PlaneOverlayGpu>,
+    draw_batches: Vec<RetainedDrawBatch>,
+    draw_plan_dirty: bool,
+}
+
+struct RetainedDrawBatch {
+    bank: u64,
+    style_group: usize,
+    style_index: usize,
+    instances: i32,
+    buffer: WebGlBuffer,
+    vertex_array: WebGlVertexArrayObject,
+    bytes: usize,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum BatchStyleKey {
+    Source {
+        source: newvolim_protocol::SourceIdentity,
+        level: u32,
+        source_index: u32,
+        kind: TextureKind,
+        window: [u32; 2],
+        color: [u32; 3],
+        opacity: u32,
+        inverted: bool,
+    },
+    Label {
+        label: String,
+        level: u32,
+        content_revision: String,
+        presentation: Option<RawLabelPresentationKey>,
+        opacity: u32,
+        outline: bool,
+    },
+}
+
+struct PendingUploadFence {
+    value: WebGlSync,
+    started_at: f64,
+    bytes: usize,
+}
+
+struct PlaneGlRenderer {
+    gl: Gl,
+    float_program: Program,
+    uint_program: Program,
+    label_program: Program,
+    overlay_programs: PlaneOverlayPrograms,
+    textures: HashMap<RawTextureKey, ResidentTexture>,
+    texture_banks: HashMap<u64, TextureArrayBank>,
+    banks_by_class: HashMap<TextureArrayClass, Vec<u64>>,
+    next_bank_id: u64,
+    /// Per-context audit history. A key absent from `textures` may be uploaded again only after
+    /// its eviction was recorded here. Context reconstruction creates a fresh renderer/history.
+    uploaded_texture_keys: HashSet<RawTextureKey>,
+    evicted_texture_keys: HashSet<RawTextureKey>,
+    label_presentations: HashMap<RawLabelPresentationKey, ResidentLabelPresentation>,
+    texture_bytes: usize,
+    clock: u64,
+    panes: HashMap<PlaneSurfaceKey, PaneRenderState>,
+    last_draw_at: Option<f64>,
+    extent: [u32; 2],
+    pending_uploads: VecDeque<RawPlaneTile>,
+    queued_uploads: HashSet<RawTextureKey>,
+    max_viewport_dims: [u32; 2],
+    max_texture_size: i32,
+    max_array_layers: u32,
+    gpu_timer_supported: bool,
+    gpu_budget_bytes: usize,
+    pending_gpu_queries: VecDeque<WebGlQuery>,
+    pending_upload_fences: VecDeque<PendingUploadFence>,
+    dirty_panes: HashSet<PlaneSurfaceKey>,
+    full_redraw: bool,
+}
+
+impl PlaneGlRenderer {
+    fn new(canvas: &HtmlCanvasElement) -> Result<Self, String> {
+        let gpu_budget_bytes = crate::client_cache_budget::gpu_budget_bytes();
+        let options = Object::new();
+        for (name, value) in [
+            ("alpha", true),
+            ("antialias", false),
+            ("depth", false),
+            // This is a retained multi-viewport compositor. Preserving the framebuffer lets a
+            // camera update redraw its one dirty scissor rectangle without resubmitting every
+            // unchanged pane. Context loss remains explicitly recoverable from retained scenes.
+            ("preserveDrawingBuffer", true),
+            ("premultipliedAlpha", true),
+        ] {
+            js_sys::Reflect::set(
+                &options,
+                &JsValue::from_str(name),
+                &JsValue::from_bool(value),
+            )
+            .map_err(js_error)?;
+        }
+        let gl = canvas
+            .get_context_with_context_options("webgl2", &options)
+            .map_err(js_error)?
+            .ok_or_else(|| "ROZT requires WebGL2 for 2D image panes".to_owned())?
+            .dyn_into::<Gl>()
+            .map_err(|error| js_error(error.into()))?;
+        let debug_renderer = gl
+            .get_extension("WEBGL_debug_renderer_info")
+            .ok()
+            .flatten()
+            .is_some();
+        let gpu_timer_supported = gl
+            .get_extension("EXT_disjoint_timer_query_webgl2")
+            .ok()
+            .flatten()
+            .is_some();
+        let max_viewport = gl.get_parameter(Gl::MAX_VIEWPORT_DIMS).map_err(js_error)?;
+        let max_viewport = Int32Array::new(&max_viewport);
+        let max_viewport_dims = [
+            max_viewport.get_index(0).max(0) as u32,
+            max_viewport.get_index(1).max(0) as u32,
+        ];
+        let max_texture_size = gl
+            .get_parameter(Gl::MAX_TEXTURE_SIZE)
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(4096.0)
+            .max(1.0) as i32;
+        let max_array_layers = gl
+            .get_parameter(Gl::MAX_ARRAY_TEXTURE_LAYERS)
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(256.0)
+            .max(1.0) as u32;
+        let context = ContextTelemetry {
+            vendor: gl_string(&gl, Gl::VENDOR),
+            renderer: gl_string(&gl, Gl::RENDERER),
+            unmasked_vendor: debug_renderer.then(|| gl_string(&gl, 0x9245)),
+            unmasked_renderer: debug_renderer.then(|| gl_string(&gl, 0x9246)),
+            max_viewport_dims,
+        };
+        let float_program = Program::new(&gl, FLOAT_SHADER, false)?;
+        let uint_program = Program::new(&gl, UINT_SHADER, false)?;
+        let label_program = Program::new(&gl, LABEL_SHADER, true)?;
+        let overlay_programs = PlaneOverlayPrograms::new(&gl)?;
+        TELEMETRY.with(|value| {
+            let mut value = value.borrow_mut();
+            value.contexts_created += 1;
+            value.gpu_budget_bytes = gpu_budget_bytes;
+            value.contexts.push_back(context);
+            if value.contexts.len() > 16 {
+                value.contexts.pop_front();
+            }
+        });
+        Ok(Self {
+            gl,
+            float_program,
+            uint_program,
+            label_program,
+            overlay_programs,
+            textures: HashMap::new(),
+            texture_banks: HashMap::new(),
+            banks_by_class: HashMap::new(),
+            next_bank_id: 1,
+            uploaded_texture_keys: HashSet::new(),
+            evicted_texture_keys: HashSet::new(),
+            label_presentations: HashMap::new(),
+            texture_bytes: 0,
+            clock: 0,
+            panes: HashMap::new(),
+            last_draw_at: None,
+            extent: [0, 0],
+            pending_uploads: VecDeque::new(),
+            queued_uploads: HashSet::new(),
+            max_viewport_dims,
+            max_texture_size,
+            max_array_layers,
+            gpu_timer_supported,
+            gpu_budget_bytes,
+            pending_gpu_queries: VecDeque::new(),
+            pending_upload_fences: VecDeque::new(),
+            dirty_panes: HashSet::new(),
+            full_redraw: true,
+        })
+    }
+
+    fn label_presentation_bytes(&self) -> usize {
+        self.label_presentations
+            .values()
+            .map(|resource| resource.bytes)
+            .sum()
+    }
+
+    fn overlay_bytes(&self) -> usize {
+        self.panes
+            .values()
+            .filter_map(|pane| pane.overlay.as_ref())
+            .map(PlaneOverlayGpu::byte_len)
+            .sum()
+    }
+
+    fn instance_bytes(&self) -> usize {
+        self.panes
+            .values()
+            .flat_map(|pane| pane.draw_batches.iter())
+            .map(|batch| batch.bytes)
+            .sum()
+    }
+
+    fn gpu_bytes(&self) -> usize {
+        self.texture_bytes
+            .saturating_add(self.label_presentation_bytes())
+            .saturating_add(self.overlay_bytes())
+            .saturating_add(self.instance_bytes())
+    }
+
+    fn record_gpu_high_water(&self) {
+        let bytes = self.gpu_bytes();
+        TELEMETRY.with(|telemetry| {
+            let mut telemetry = telemetry.borrow_mut();
+            telemetry.gpu_bytes_high_water = telemetry.gpu_bytes_high_water.max(bytes);
+        });
+    }
+
+    fn install_scene(
+        &mut self,
+        surface: PlaneSurfaceKey,
+        pane_extent: [u32; 2],
+        tiles: &[RawPlaneTile],
+        semantic: &RawPlaneSceneTag,
+        upload: bool,
+    ) -> Result<bool, String> {
+        for presentation in tiles
+            .iter()
+            .filter_map(|tile| tile.label_presentation.as_ref())
+        {
+            if !self.label_presentations.contains_key(&presentation.key) {
+                let resource = self.upload_label_presentation(presentation)?;
+                self.label_presentations
+                    .insert(presentation.key.clone(), resource);
+                self.record_gpu_high_water();
+            }
+        }
+        let next_scene = tiles.iter().map(RetainedTile::from).collect::<Vec<_>>();
+        if let Some(pane) = self.panes.get_mut(&surface) {
+            let same_retained_scene = pane.camera.is_some()
+                && pane.semantic == *semantic
+                && pane.scene.len() == next_scene.len()
+                && pane
+                    .scene
+                    .iter()
+                    .zip(&next_scene)
+                    .all(|(current, next)| current.same_resource_geometry(next));
+            if same_retained_scene {
+                pane.extent = pane_extent;
+                for (current, next) in pane.scene.iter_mut().zip(next_scene) {
+                    current.apply_display(next);
+                }
+                pane.draw_plan_dirty = true;
+                TELEMETRY.with(|value| value.borrow_mut().display_updates += 1);
+                self.dirty_panes.insert(surface);
+                self.evict_unused_label_presentations();
+                return Ok(!self.pending_uploads.is_empty());
+            }
+        }
+        let mut previous = self.panes.remove(&surface);
+        let old_rect = previous.as_ref().map_or([0, 0, 0, 0], |pane| pane.rect);
+        let camera = previous
+            .as_ref()
+            .and_then(|pane| pane.camera)
+            .or_else(|| tiles.iter().find_map(camera_from_tile));
+        if let Some(pane) = previous.as_mut() {
+            for batch in pane.draw_batches.drain(..) {
+                self.gl.delete_buffer(Some(&batch.buffer));
+                self.gl.delete_vertex_array(Some(&batch.vertex_array));
+            }
+        }
+        let overlay = previous.and_then(|pane| pane.overlay);
+        self.panes.insert(
+            surface,
+            PaneRenderState {
+                rect: old_rect,
+                extent: pane_extent,
+                scene: next_scene,
+                camera,
+                semantic: semantic.clone(),
+                overlay,
+                draw_batches: Vec::new(),
+                draw_plan_dirty: true,
+            },
+        );
+        self.dirty_panes.insert(surface);
+        if upload {
+            for tile in tiles {
+                let has_values = !matches!(tile.values, RawTextureValues::Label(None));
+                if has_values
+                    && !self.textures.contains_key(&tile.key)
+                    && self.queued_uploads.insert(tile.key.clone())
+                {
+                    self.pending_uploads.push_back(tile.clone());
+                }
+            }
+        }
+        let current = self.protected_keys();
+        self.pending_uploads
+            .retain(|tile| current.contains(&tile.key));
+        self.queued_uploads.retain(|key| current.contains(key));
+        TELEMETRY.with(|value| value.borrow_mut().scene_installs += 1);
+        self.evict_unused();
+        self.evict_unused_label_presentations();
+        Ok(!self.pending_uploads.is_empty())
+    }
+
+    fn set_overlay(
+        &mut self,
+        surface: PlaneSurfaceKey,
+        scene: Option<&PlaneOverlayScene>,
+    ) -> Result<(), String> {
+        let Some(_) = self.panes.get(&surface) else {
+            // The semantic producer may run before the image surface mounts. Workspace CPU state
+            // retains it and context/surface installation replays it later.
+            return Ok(());
+        };
+        if let Some(scene) = scene {
+            let previous = self
+                .panes
+                .get(&surface)
+                .and_then(|pane| pane.overlay.as_ref())
+                .map_or(0, PlaneOverlayGpu::byte_len);
+            let next = PlaneOverlayGpu::scene_byte_len(scene);
+            self.admit_auxiliary_bytes(next.saturating_sub(previous))?;
+        }
+        let pane = self
+            .panes
+            .get_mut(&surface)
+            .expect("pane existence checked above");
+        pane.overlay = if let Some(scene) = scene {
+            let mut overlay = pane.overlay.take().unwrap_or_default();
+            let bytes = match overlay.upload(&self.gl, scene) {
+                Ok(bytes) => bytes,
+                Err(message) => {
+                    pane.overlay = Some(overlay);
+                    return Err(message);
+                }
+            };
+            TELEMETRY.with(|telemetry| {
+                let mut telemetry = telemetry.borrow_mut();
+                telemetry.overlay_scene_installs += 1;
+                telemetry.overlay_upload_bytes =
+                    telemetry.overlay_upload_bytes.saturating_add(bytes as u64);
+            });
+            Some(overlay)
+        } else {
+            if let Some(mut overlay) = pane.overlay.take() {
+                overlay.delete(&self.gl);
+            }
+            None
+        };
+        self.dirty_panes.insert(surface);
+        self.record_gpu_high_water();
+        Ok(())
+    }
+
+    fn camera(
+        &mut self,
+        surface: PlaneSurfaceKey,
+        pane_extent: [u32; 2],
+        frame: [f32; 6],
+    ) -> Result<bool, String> {
+        let Some(pane) = self.panes.get_mut(&surface) else {
+            return Ok(false);
+        };
+        pane.extent = pane_extent;
+        pane.camera = Some(frame);
+        self.dirty_panes.insert(surface);
+        TELEMETRY.with(|value| value.borrow_mut().camera_updates += 1);
+        Ok(true)
+    }
+
+    fn set_layout(
+        &mut self,
+        extent: [u32; 2],
+        layouts: &[(PlaneSurfaceKey, [i32; 4])],
+    ) -> Result<(), String> {
+        if extent[0] > self.max_viewport_dims[0] || extent[1] > self.max_viewport_dims[1] {
+            return Err(format!(
+                "workspace backing extent {}x{} exceeds WebGL MAX_VIEWPORT_DIMS {}x{}",
+                extent[0], extent[1], self.max_viewport_dims[0], self.max_viewport_dims[1]
+            ));
+        }
+        let extent_changed = self.extent != extent;
+        self.extent = extent;
+        // Backend/layout transitions are atomic. A pane omitted from this revision must stop
+        // drawing immediately; retaining its last rectangle would leak 2D pixels beneath a newly
+        // assigned WebGPU/server-volume or DOM pane until component cleanup happened to run.
+        let old_layout = self
+            .panes
+            .iter()
+            .map(|(surface, pane)| (*surface, pane.rect))
+            .collect::<HashMap<_, _>>();
+        for pane in self.panes.values_mut() {
+            pane.rect = [0, 0, 0, 0];
+        }
+        for (surface, rect) in layouts {
+            if let Some(pane) = self.panes.get_mut(surface) {
+                pane.rect = *rect;
+                pane.extent = [rect[2].max(1) as u32, rect[3].max(1) as u32];
+            }
+        }
+        let layout_changed = self
+            .panes
+            .iter()
+            .any(|(surface, pane)| old_layout.get(surface).copied() != Some(pane.rect));
+        if extent_changed || layout_changed {
+            self.full_redraw = true;
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self, surface: PlaneSurfaceKey) {
+        if let Some(mut pane) = self.panes.remove(&surface) {
+            for batch in pane.draw_batches.drain(..) {
+                self.gl.delete_buffer(Some(&batch.buffer));
+                self.gl.delete_vertex_array(Some(&batch.vertex_array));
+            }
+            if let Some(mut overlay) = pane.overlay.take() {
+                overlay.delete(&self.gl);
+            }
+        }
+        self.dirty_panes.remove(&surface);
+        self.full_redraw = true;
+        let protected = self.protected_keys();
+        self.pending_uploads
+            .retain(|tile| protected.contains(&tile.key));
+        self.queued_uploads.retain(|key| protected.contains(key));
+        self.evict_unused();
+        self.evict_unused_label_presentations();
+    }
+
+    fn protected_keys(&self) -> HashSet<RawTextureKey> {
+        self.panes
+            .values()
+            .flat_map(|pane| pane.scene.iter().map(|tile| tile.key.clone()))
+            .collect()
+    }
+
+    fn drain_uploads(&mut self) -> Result<usize, String> {
+        let mut admitted_bytes = 0usize;
+        let mut admitted_items = 0usize;
+        while let Some(tile) = self.pending_uploads.front() {
+            let bytes = texture_bytes(tile);
+            let over_items = admitted_items >= MAX_UPLOAD_ITEMS_PER_FRAME;
+            let over_bytes = admitted_bytes.saturating_add(bytes) > MAX_UPLOAD_BYTES_PER_FRAME;
+            if admitted_items > 0 && (over_items || over_bytes) {
+                break;
+            }
+            if admitted_items == 0 && MAX_UPLOAD_ITEMS_PER_FRAME == 0 {
+                break;
+            }
+            let tile = self.pending_uploads.pop_front().expect("front existed");
+            self.queued_uploads.remove(&tile.key);
+            if !self.textures.contains_key(&tile.key) {
+                self.upload(&tile)?;
+            }
+            admitted_bytes = admitted_bytes.saturating_add(bytes);
+            admitted_items += 1;
+        }
+        if !self.pending_uploads.is_empty() {
+            TELEMETRY.with(|value| value.borrow_mut().upload_budget_yields += 1);
+        }
+        Ok(admitted_bytes)
+    }
+
+    fn upload(&mut self, tile: &RawPlaneTile) -> Result<(), String> {
+        let byte_len = texture_bytes(tile);
+        let reupload = self.uploaded_texture_keys.contains(&tile.key);
+        let explained_reupload = reupload && self.evicted_texture_keys.remove(&tile.key);
+        self.gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
+        let (storage_kind, internal, format, value_type) = match &tile.values {
+            RawTextureValues::Source(values) => match values.as_ref() {
+                SourceChunkValues::U8(_) => (
+                    TextureStorageKind::U8,
+                    Gl::R8UI,
+                    Gl::RED_INTEGER,
+                    Gl::UNSIGNED_BYTE,
+                ),
+                SourceChunkValues::U16(_) => (
+                    TextureStorageKind::U16,
+                    Gl::R16UI,
+                    Gl::RED_INTEGER,
+                    Gl::UNSIGNED_SHORT,
+                ),
+                SourceChunkValues::U32(_) => (
+                    TextureStorageKind::U32,
+                    Gl::R32UI,
+                    Gl::RED_INTEGER,
+                    Gl::UNSIGNED_INT,
+                ),
+                SourceChunkValues::F32(_) => {
+                    (TextureStorageKind::F32, Gl::R32F, Gl::RED, Gl::FLOAT)
+                }
+            },
+            RawTextureValues::Label(Some(_)) => (
+                TextureStorageKind::Label,
+                Gl::RG32UI,
+                Gl::RG_INTEGER,
+                Gl::UNSIGNED_INT,
+            ),
+            RawTextureValues::Label(None) => return Ok(()),
+        };
+        let bank_width = if storage_kind == TextureStorageKind::Label {
+            tile.width
+        } else {
+            tile.width.saturating_add(127) / 128 * 128
+        };
+        let bank_height = if storage_kind == TextureStorageKind::Label {
+            tile.height
+        } else {
+            tile.height.saturating_add(127) / 128 * 128
+        };
+        let class = TextureArrayClass {
+            kind: storage_kind,
+            width: bank_width.max(1),
+            height: bank_height.max(1),
+        };
+        let pixels = (tile.width as usize)
+            .saturating_mul(tile.height as usize)
+            .max(1);
+        let bytes_per_pixel = byte_len / pixels;
+        let layer_bytes = (class.width as usize)
+            .saturating_mul(class.height as usize)
+            .saturating_mul(bytes_per_pixel);
+        let (bank_id, layer) = self.allocate_array_layer(class, internal, layer_bytes)?;
+        let texture = &self
+            .texture_banks
+            .get(&bank_id)
+            .expect("allocated bank exists")
+            .value;
+        self.gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(texture));
+        match &tile.values {
+            RawTextureValues::Source(values) => match values.as_ref() {
+                SourceChunkValues::U8(values) => unsafe {
+                    let view = Uint8Array::view(values);
+                    self.upload_array_view(tile, layer, format, value_type, view.unchecked_ref())?;
+                },
+                SourceChunkValues::U16(values) => unsafe {
+                    let view = Uint16Array::view(values);
+                    self.upload_array_view(tile, layer, format, value_type, view.unchecked_ref())?;
+                },
+                SourceChunkValues::U32(values) => unsafe {
+                    let view = Uint32Array::view(values);
+                    self.upload_array_view(tile, layer, format, value_type, view.unchecked_ref())?;
+                },
+                SourceChunkValues::F32(values) => unsafe {
+                    let view = Float32Array::view(values);
+                    self.upload_array_view(tile, layer, format, value_type, view.unchecked_ref())?;
+                },
+            },
+            RawTextureValues::Label(Some(values)) => unsafe {
+                let view = Uint32Array::view(values);
+                self.upload_array_view(tile, layer, format, value_type, view.unchecked_ref())?;
+            },
+            RawTextureValues::Label(None) => unreachable!(),
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.textures.insert(
+            tile.key.clone(),
+            ResidentTexture {
+                bank: bank_id,
+                layer,
+                uv_scale: [
+                    tile.width as f32 / class.width as f32,
+                    tile.height as f32 / class.height as f32,
+                ],
+                used: self.clock,
+            },
+        );
+        for (surface, pane) in &mut self.panes {
+            if pane.scene.iter().any(|item| item.key == tile.key) {
+                pane.draw_plan_dirty = true;
+                self.dirty_panes.insert(*surface);
+            }
+        }
+        self.uploaded_texture_keys.insert(tile.key.clone());
+        self.record_gpu_high_water();
+        TELEMETRY.with(|value| {
+            let mut value = value.borrow_mut();
+            value.texture_uploads += 1;
+            value.upload_bytes = value.upload_bytes.saturating_add(byte_len as u64);
+            if reupload {
+                value.resource_reuploads += 1;
+                if explained_reupload {
+                    value.explained_resource_reuploads += 1;
+                } else {
+                    value.unexplained_resource_reuploads += 1;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn upload_label_presentation(
+        &mut self,
+        presentation: &RawLabelPresentation,
+    ) -> Result<ResidentLabelPresentation, String> {
+        let mut flags = HashMap::<u64, u32>::new();
+        for id in presentation.selected.iter().copied() {
+            *flags.entry(id).or_default() |= 1;
+        }
+        for id in presentation.hovered.iter().copied() {
+            *flags.entry(id).or_default() |= 2;
+        }
+        let mut entries = flags.into_iter().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        if entries.len() > i32::MAX as usize {
+            return Err("label presentation lookup exceeds WebGL indexing limits".to_owned());
+        }
+        let count = entries.len() as i32;
+        let width = (count.max(1)).min(self.max_texture_size);
+        let height = (count.max(1) + width - 1) / width;
+        if height > self.max_texture_size {
+            return Err(format!(
+                "label presentation requires {count} identities, above the WebGL lookup capacity"
+            ));
+        }
+        let byte_len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4)
+            .saturating_mul(std::mem::size_of::<u32>());
+        self.admit_auxiliary_bytes(byte_len)?;
+        let mut words = vec![0_u32; (width * height * 4) as usize];
+        for (index, (id, entry_flags)) in entries.into_iter().enumerate() {
+            words[index * 4] = id as u32;
+            words[index * 4 + 1] = (id >> 32) as u32;
+            words[index * 4 + 2] = entry_flags;
+        }
+        let texture = self
+            .gl
+            .create_texture()
+            .ok_or_else(|| "WebGL could not allocate a label presentation texture".to_owned())?;
+        self.gl.bind_texture(Gl::TEXTURE_2D, Some(&texture));
+        self.gl
+            .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::NEAREST as i32);
+        self.gl
+            .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::NEAREST as i32);
+        self.gl
+            .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
+        self.gl
+            .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
+        self.gl
+            .tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA32UI, width, height);
+        unsafe {
+            let view = Uint32Array::view(&words);
+            self.gl
+                .tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_opt_array_buffer_view(
+                    Gl::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    Gl::RGBA_INTEGER,
+                    Gl::UNSIGNED_INT,
+                    Some(view.unchecked_ref()),
+                )
+                .map_err(js_error)?;
+        }
+        Ok(ResidentLabelPresentation {
+            value: texture,
+            size: [width, height],
+            count,
+            isolate: presentation.isolate,
+            bytes: byte_len,
+        })
+    }
+
+    fn admit_auxiliary_bytes(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes > self.gpu_budget_bytes {
+            return Err(format!(
+                "retained plane auxiliary resource requires {bytes} bytes, above the {}-byte GPU budget",
+                self.gpu_budget_bytes
+            ));
+        }
+        let protected = self.protected_keys();
+        while self.gpu_bytes().saturating_add(bytes) > self.gpu_budget_bytes {
+            let Some(key) = self
+                .textures
+                .iter()
+                .filter(|(key, _)| !protected.contains(*key))
+                .min_by_key(|(_, texture)| texture.used)
+                .map(|(key, _)| key.clone())
+            else {
+                return Err(format!(
+                    "retained plane scene exceeds the {}-byte aggregate GPU budget",
+                    self.gpu_budget_bytes
+                ));
+            };
+            self.evict(&key);
+        }
+        Ok(())
+    }
+
+    fn evict_unused_label_presentations(&mut self) {
+        let protected = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.scene.iter())
+            .filter_map(|tile| tile.label_presentation.as_ref())
+            .collect::<HashSet<_>>();
+        self.label_presentations.retain(|key, resource| {
+            if protected.contains(key) {
+                true
+            } else {
+                self.gl.delete_texture(Some(&resource.value));
+                false
+            }
+        });
+    }
+
+    fn allocate_array_layer(
+        &mut self,
+        class: TextureArrayClass,
+        internal: u32,
+        layer_bytes: usize,
+    ) -> Result<(u64, u32), String> {
+        if let Some(bank_id) = self
+            .banks_by_class
+            .get(&class)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|bank_id| {
+                self.texture_banks
+                    .get(bank_id)
+                    .is_some_and(|bank| !bank.free_layers.is_empty())
+            })
+        {
+            let bank = self
+                .texture_banks
+                .get_mut(&bank_id)
+                .expect("indexed array bank exists");
+            let layer = bank
+                .free_layers
+                .pop()
+                .expect("bank advertised a free layer");
+            bank.live_layers += 1;
+            return Ok((bank_id, layer));
+        }
+        // First reserve the one layer required for correctness. Bank capacity is then expanded
+        // only into genuinely free budget, so a nearly-full protected scene cannot fail merely
+        // because the batching allocator preferred a larger bank.
+        self.admit_auxiliary_bytes(layer_bytes)?;
+        // Admission may have evicted an unprotected layer from a compatible bank. Reuse that
+        // slot instead of allocating reserved array capacity that is no longer necessary.
+        if let Some(bank_id) = self
+            .banks_by_class
+            .get(&class)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|bank_id| {
+                self.texture_banks
+                    .get(bank_id)
+                    .is_some_and(|bank| !bank.free_layers.is_empty())
+            })
+        {
+            let bank = self
+                .texture_banks
+                .get_mut(&bank_id)
+                .expect("indexed array bank exists");
+            let layer = bank
+                .free_layers
+                .pop()
+                .expect("bank advertised a free layer");
+            bank.live_layers += 1;
+            return Ok((bank_id, layer));
+        }
+        let free_layers_by_budget = self
+            .gpu_budget_bytes
+            .saturating_sub(self.gpu_bytes())
+            .checked_div(layer_bytes.max(1))
+            .unwrap_or(0)
+            .max(1) as u32;
+        let capacity = self
+            .max_array_layers
+            .min(MAX_INSTANCES_PER_DRAW as u32)
+            .min((MAX_TEXTURE_ARRAY_BANK_BYTES / layer_bytes.max(1)).max(1) as u32)
+            .min(free_layers_by_budget)
+            .max(1);
+        let bank_bytes = layer_bytes.saturating_mul(capacity as usize);
+        let texture = self
+            .gl
+            .create_texture()
+            .ok_or_else(|| "WebGL could not allocate a plane texture-array bank".to_owned())?;
+        self.gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&texture));
+        for parameter in [Gl::TEXTURE_MIN_FILTER, Gl::TEXTURE_MAG_FILTER] {
+            self.gl
+                .tex_parameteri(Gl::TEXTURE_2D_ARRAY, parameter, Gl::NEAREST as i32);
+        }
+        for parameter in [Gl::TEXTURE_WRAP_S, Gl::TEXTURE_WRAP_T] {
+            self.gl
+                .tex_parameteri(Gl::TEXTURE_2D_ARRAY, parameter, Gl::CLAMP_TO_EDGE as i32);
+        }
+        self.gl.tex_storage_3d(
+            Gl::TEXTURE_2D_ARRAY,
+            1,
+            internal,
+            class.width as i32,
+            class.height as i32,
+            capacity as i32,
+        );
+        let bank_id = self.next_bank_id;
+        self.next_bank_id = self.next_bank_id.wrapping_add(1).max(1);
+        let mut free_layers = (0..capacity).rev().collect::<Vec<_>>();
+        let layer = free_layers.pop().expect("new bank has at least one layer");
+        self.texture_banks.insert(
+            bank_id,
+            TextureArrayBank {
+                value: texture,
+                class,
+                free_layers,
+                live_layers: 1,
+                bytes: bank_bytes,
+            },
+        );
+        self.banks_by_class.entry(class).or_default().push(bank_id);
+        self.texture_bytes = self.texture_bytes.saturating_add(bank_bytes);
+        Ok((bank_id, layer))
+    }
+
+    fn evict(&mut self, key: &RawTextureKey) {
+        if let Some(texture) = self.textures.remove(key) {
+            let mut empty = false;
+            if let Some(bank) = self.texture_banks.get_mut(&texture.bank) {
+                bank.free_layers.push(texture.layer);
+                bank.live_layers = bank.live_layers.saturating_sub(1);
+                empty = bank.live_layers == 0;
+            }
+            if empty {
+                if let Some(bank) = self.texture_banks.remove(&texture.bank) {
+                    self.gl.delete_texture(Some(&bank.value));
+                    self.texture_bytes = self.texture_bytes.saturating_sub(bank.bytes);
+                    if let Some(ids) = self.banks_by_class.get_mut(&bank.class) {
+                        ids.retain(|id| *id != texture.bank);
+                        if ids.is_empty() {
+                            self.banks_by_class.remove(&bank.class);
+                        }
+                    }
+                }
+            }
+            self.evicted_texture_keys.insert(key.clone());
+            TELEMETRY.with(|value| value.borrow_mut().evictions += 1);
+        }
+    }
+
+    fn upload_array_view(
+        &self,
+        tile: &RawPlaneTile,
+        layer: u32,
+        format: u32,
+        value_type: u32,
+        view: &Object,
+    ) -> Result<(), String> {
+        self.gl
+            .tex_sub_image_3d_with_opt_array_buffer_view(
+                Gl::TEXTURE_2D_ARRAY,
+                0,
+                0,
+                0,
+                layer as i32,
+                tile.width as i32,
+                tile.height as i32,
+                1,
+                format,
+                value_type,
+                Some(view),
+            )
+            .map_err(js_error)
+    }
+
+    fn evict_unused(&mut self) {
+        if self.gpu_bytes() <= self.gpu_budget_bytes {
+            return;
+        }
+        let protected = self.protected_keys();
+        while self.gpu_bytes() > self.gpu_budget_bytes {
+            let Some(key) = self
+                .textures
+                .iter()
+                .filter(|(key, _)| !protected.contains(*key))
+                .min_by_key(|(_, texture)| texture.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.evict(&key);
+        }
+    }
+
+    fn poll_gpu_telemetry(&mut self) {
+        while let Some(query) = self.pending_gpu_queries.front() {
+            let available = self
+                .gl
+                .get_query_parameter(query, Gl::QUERY_RESULT_AVAILABLE)
+                .as_bool()
+                .unwrap_or(false);
+            if !available {
+                break;
+            }
+            let query = self
+                .pending_gpu_queries
+                .pop_front()
+                .expect("front query existed");
+            let disjoint = self
+                .gl
+                .get_parameter(0x8fbb)
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let elapsed_ms = self
+                .gl
+                .get_query_parameter(&query, Gl::QUERY_RESULT)
+                .as_f64()
+                .map(|nanoseconds| nanoseconds / 1_000_000.0);
+            self.gl.delete_query(Some(&query));
+            TELEMETRY.with(|telemetry| {
+                let mut telemetry = telemetry.borrow_mut();
+                if disjoint {
+                    telemetry.gpu_disjoint_samples += 1;
+                } else if let Some(elapsed_ms) = elapsed_ms {
+                    telemetry.gpu_samples_ms.push_back(elapsed_ms);
+                    if telemetry.gpu_samples_ms.len() > MAX_TELEMETRY_FRAMES {
+                        telemetry.gpu_samples_ms.pop_front();
+                    }
+                }
+            });
+        }
+        while let Some(fence) = self.pending_upload_fences.front() {
+            let status = self.gl.client_wait_sync_with_u32(&fence.value, 0, 0);
+            if status != Gl::ALREADY_SIGNALED && status != Gl::CONDITION_SATISFIED {
+                break;
+            }
+            let fence = self
+                .pending_upload_fences
+                .pop_front()
+                .expect("front fence existed");
+            self.gl.delete_sync(Some(&fence.value));
+            let elapsed_ms = now() - fence.started_at;
+            TELEMETRY.with(|telemetry| {
+                let mut telemetry = telemetry.borrow_mut();
+                telemetry.outstanding_upload_bytes = telemetry
+                    .outstanding_upload_bytes
+                    .saturating_sub(fence.bytes as u64);
+                telemetry.upload_fence_samples_ms.push_back(elapsed_ms);
+                if telemetry.upload_fence_samples_ms.len() > MAX_TELEMETRY_FRAMES {
+                    telemetry.upload_fence_samples_ms.pop_front();
+                }
+            });
+        }
+    }
+
+    fn track_upload_fence(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let Some(value) = self.gl.fence_sync(Gl::SYNC_GPU_COMMANDS_COMPLETE, 0) else {
+            return;
+        };
+        self.gl.flush();
+        self.pending_upload_fences.push_back(PendingUploadFence {
+            value,
+            started_at: now(),
+            bytes,
+        });
+        TELEMETRY.with(|telemetry| {
+            let mut telemetry = telemetry.borrow_mut();
+            telemetry.outstanding_upload_bytes = telemetry
+                .outstanding_upload_bytes
+                .saturating_add(bytes as u64);
+        });
+    }
+
+    fn render(
+        &mut self,
+        layout_cpu_ms: f64,
+        upload_cpu_ms: f64,
+        input_to_present_ms: Option<f64>,
+    ) -> Result<(), String> {
+        let started = now();
+        let gpu_query = self
+            .gpu_timer_supported
+            .then(|| self.gl.create_query())
+            .flatten();
+        if let Some(query) = gpu_query.as_ref() {
+            self.gl.begin_query(0x88bf, query);
+        }
+        let [width, height] = self.extent;
+        self.gl.viewport(0, 0, width as i32, height as i32);
+        let full_redraw = self.full_redraw;
+        if full_redraw {
+            self.gl.disable(Gl::SCISSOR_TEST);
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear(Gl::COLOR_BUFFER_BIT);
+        }
+        self.gl.enable(Gl::SCISSOR_TEST);
+        self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+        self.gl.enable(Gl::BLEND);
+        self.gl.blend_equation(Gl::FUNC_ADD);
+        self.gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
+        let mut tile_count = 0usize;
+        let mut instanced_draw_calls = 0_u64;
+        let mut max_instances_per_draw = 0usize;
+        let mut texture_hits = 0_u64;
+        let mut texture_misses = 0_u64;
+        let mut overlay_stats = OverlayDrawStats::default();
+        let mut redrawn_panes = Vec::new();
+        let dirty_draw_plans = self
+            .panes
+            .iter()
+            .filter_map(|(surface, pane)| pane.draw_plan_dirty.then_some(*surface))
+            .collect::<Vec<_>>();
+        for surface in dirty_draw_plans {
+            if let Some(pane) = self.panes.get_mut(&surface) {
+                for batch in pane.draw_batches.drain(..) {
+                    self.gl.delete_buffer(Some(&batch.buffer));
+                    self.gl.delete_vertex_array(Some(&batch.vertex_array));
+                }
+            }
+            let required = self
+                .panes
+                .get(&surface)
+                .map_or(0, |pane| pane.scene.len().saturating_mul(11 * 4));
+            self.admit_auxiliary_bytes(required)?;
+            let pane = self
+                .panes
+                .get_mut(&surface)
+                .expect("dirty pane remains present");
+            pane.draw_batches = build_draw_batches(&self.gl, &pane.scene, &self.textures)?;
+            pane.draw_plan_dirty = false;
+        }
+        self.record_gpu_high_water();
+        for (surface, pane) in &self.panes {
+            if !full_redraw && !self.dirty_panes.contains(surface) {
+                continue;
+            }
+            let [left, top, pane_width, pane_height] = pane.rect;
+            if pane_width <= 0 || pane_height <= 0 {
+                continue;
+            }
+            let gl_top = height as i32 - top - pane_height;
+            self.gl.viewport(left, gl_top, pane_width, pane_height);
+            self.gl.scissor(left, gl_top, pane_width, pane_height);
+            self.gl.clear(Gl::COLOR_BUFFER_BIT);
+            self.gl.active_texture(Gl::TEXTURE0);
+            // The retained plan contains exactly the resident scene entries. Derive cache
+            // telemetry from it instead of re-hashing every (often string-bearing) texture key
+            // on every camera frame.
+            let resident_tiles = pane
+                .draw_batches
+                .iter()
+                .map(|batch| batch.instances as usize)
+                .sum::<usize>();
+            texture_misses += pane.scene.len().saturating_sub(resident_tiles) as u64;
+            tile_count += pane.scene.len();
+            redrawn_panes.push(RedrawnPaneTelemetry {
+                pane: surface.diagnostic_name(),
+                tiles: pane.scene.len(),
+                batches: pane.draw_batches.len(),
+            });
+            let mut active_program = None;
+            let mut active_bank = None;
+            let mut active_style_group = None;
+            for batch in &pane.draw_batches {
+                let count = batch.instances as usize;
+                let tile = &pane.scene[batch.style_index];
+                let bank_id = batch.bank;
+                texture_hits += count as u64;
+                let program = match tile.kind {
+                    TextureKind::Float => &self.float_program,
+                    TextureKind::Uint => &self.uint_program,
+                    TextureKind::Label => &self.label_program,
+                };
+                if active_program != Some(tile.kind) {
+                    self.gl.use_program(Some(&program.value));
+                    self.gl.uniform2f(
+                        program.viewport.as_ref(),
+                        pane.extent[0] as f32,
+                        pane.extent[1] as f32,
+                    );
+                    let camera = pane.camera.unwrap_or([0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+                    self.gl.uniform_matrix3x2fv_with_f32_array(
+                        program.camera_frame.as_ref(),
+                        false,
+                        &camera,
+                    );
+                    active_program = Some(tile.kind);
+                }
+                if active_bank != Some(bank_id) {
+                    let bank = self
+                        .texture_banks
+                        .get(&bank_id)
+                        .expect("resident bank exists");
+                    self.gl
+                        .bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&bank.value));
+                    active_bank = Some(bank_id);
+                }
+                self.gl.bind_vertex_array(Some(&batch.vertex_array));
+                if tile.kind == TextureKind::Label && active_style_group != Some(batch.style_group)
+                {
+                    let Some(presentation_key) = tile.label_presentation.as_ref() else {
+                        continue;
+                    };
+                    let Some(presentation) = self.label_presentations.get(presentation_key) else {
+                        continue;
+                    };
+                    self.gl.uniform1f(program.opacity.as_ref(), tile.opacity);
+                    self.gl.active_texture(Gl::TEXTURE1);
+                    self.gl
+                        .bind_texture(Gl::TEXTURE_2D, Some(&presentation.value));
+                    self.gl.uniform1i(program.label_presentation.as_ref(), 1);
+                    self.gl.uniform2i(
+                        program.presentation_size.as_ref(),
+                        presentation.size[0],
+                        presentation.size[1],
+                    );
+                    self.gl
+                        .uniform1i(program.presentation_count.as_ref(), presentation.count);
+                    self.gl
+                        .uniform1i(program.isolate.as_ref(), i32::from(presentation.isolate));
+                    self.gl.active_texture(Gl::TEXTURE0);
+                    self.gl
+                        .uniform1i(program.outline.as_ref(), i32::from(tile.outline));
+                } else if tile.kind != TextureKind::Label
+                    && active_style_group != Some(batch.style_group)
+                {
+                    self.gl.uniform2f(
+                        program.window_range.as_ref(),
+                        tile.window[0],
+                        tile.window[1],
+                    );
+                    self.gl.uniform3f(
+                        program.channel_color.as_ref(),
+                        tile.color[0],
+                        tile.color[1],
+                        tile.color[2],
+                    );
+                    self.gl.uniform1f(program.opacity.as_ref(), tile.opacity);
+                    self.gl
+                        .uniform1i(program.inverted.as_ref(), i32::from(tile.inverted));
+                }
+                active_style_group = Some(batch.style_group);
+                self.gl
+                    .draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, batch.instances);
+                instanced_draw_calls += 1;
+                max_instances_per_draw = max_instances_per_draw.max(count);
+            }
+            self.gl.bind_vertex_array(None);
+            if let (Some(camera), Some(overlay)) = (pane.camera, pane.overlay.as_ref()) {
+                let stats = overlay.draw(&self.gl, &self.overlay_programs, camera, pane.extent);
+                overlay_stats.draw_calls =
+                    overlay_stats.draw_calls.saturating_add(stats.draw_calls);
+                overlay_stats.primitives =
+                    overlay_stats.primitives.saturating_add(stats.primitives);
+                overlay_stats.points = overlay_stats.points.saturating_add(stats.points);
+                overlay_stats.segments = overlay_stats.segments.saturating_add(stats.segments);
+            }
+        }
+        self.gl.disable(Gl::SCISSOR_TEST);
+        self.dirty_panes.clear();
+        self.full_redraw = false;
+        if gpu_query.is_some() {
+            self.gl.end_query(0x88bf);
+        }
+        if let Some(query) = gpu_query {
+            self.pending_gpu_queries.push_back(query);
+        }
+        let finished = now();
+        let gap = self.last_draw_at.map(|previous| finished - previous);
+        self.last_draw_at = Some(finished);
+        let mut presented_scenes = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.rect[2] > 0 && pane.rect[3] > 0)
+            .map(|(surface, pane)| PresentedSceneTelemetry {
+                pane: surface.diagnostic_name(),
+                semantic: pane.semantic.clone(),
+            })
+            .collect::<Vec<_>>();
+        presented_scenes.sort_by(|left, right| left.pane.cmp(&right.pane));
+        let label_presentation_bytes = self.label_presentation_bytes();
+        let overlay_bytes = self.overlay_bytes();
+        let instance_bytes = self.instance_bytes();
+        let gpu_bytes = self
+            .texture_bytes
+            .saturating_add(label_presentation_bytes)
+            .saturating_add(overlay_bytes)
+            .saturating_add(instance_bytes);
+        TELEMETRY.with(|value| {
+            let mut value = value.borrow_mut();
+            value.draws += 1;
+            value.texture_hits = value.texture_hits.saturating_add(texture_hits);
+            value.texture_misses = value.texture_misses.saturating_add(texture_misses);
+            value.tiles_submitted = value.tiles_submitted.saturating_add(tile_count as u64);
+            value.instanced_draw_calls = value
+                .instanced_draw_calls
+                .saturating_add(instanced_draw_calls);
+            value.instances_submitted = value.instances_submitted.saturating_add(tile_count as u64);
+            value.max_instances_per_draw = value.max_instances_per_draw.max(max_instances_per_draw);
+            value.overlay_draw_calls = value
+                .overlay_draw_calls
+                .saturating_add(overlay_stats.draw_calls);
+            value.overlay_primitives = value
+                .overlay_primitives
+                .saturating_add(overlay_stats.primitives);
+            value.overlay_points = value.overlay_points.saturating_add(overlay_stats.points);
+            value.overlay_segments = value
+                .overlay_segments
+                .saturating_add(overlay_stats.segments);
+            value.frames.push_back(FrameTelemetry {
+                gap_ms: gap,
+                submit_cpu_ms: finished - started,
+                layout_cpu_ms,
+                upload_cpu_ms,
+                input_to_present_ms,
+                width,
+                height,
+                tiles: tile_count,
+                textures: self.textures.len(),
+                texture_bytes: self.texture_bytes,
+                label_presentation_bytes,
+                overlay_bytes,
+                gpu_bytes,
+                full_redraw,
+                redrawn_panes,
+                presented_scenes,
+            });
+            if value.frames.len() > MAX_TELEMETRY_FRAMES {
+                value.frames.pop_front();
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Recover the plane-voxel-to-screen camera from a tile's immutable world frame and its admitted
+/// screen frame. Initial scenes therefore give retained overlays the exact camera before the
+/// first gesture; later camera commands replace it directly.
+fn camera_from_tile(tile: &RawPlaneTile) -> Option<[f32; 6]> {
+    let world = tile.world_frame;
+    let screen = tile.screen_frame.map(f64::from);
+    let determinant = world[2] * world[5] - world[3] * world[4];
+    if !determinant.is_finite() || determinant.abs() <= 1.0e-12 {
+        return None;
+    }
+    let x_column = [
+        (screen[2] * world[5] - screen[4] * world[3]) / determinant,
+        (screen[3] * world[5] - screen[5] * world[3]) / determinant,
+    ];
+    let y_column = [
+        (-screen[2] * world[4] + screen[4] * world[2]) / determinant,
+        (-screen[3] * world[4] + screen[5] * world[2]) / determinant,
+    ];
+    let camera = [
+        screen[0] - x_column[0] * world[0] - y_column[0] * world[1],
+        screen[1] - x_column[1] * world[0] - y_column[1] * world[1],
+        x_column[0],
+        x_column[1],
+        y_column[0],
+        y_column[1],
+    ];
+    camera
+        .iter()
+        .all(|value| value.is_finite())
+        .then(|| camera.map(|value| value as f32))
+}
+
+fn batch_style_key(tile: &RetainedTile) -> BatchStyleKey {
+    match tile.kind {
+        TextureKind::Float | TextureKind::Uint => BatchStyleKey::Source {
+            source: match &tile.key {
+                RawTextureKey::Source { chunk, .. } => chunk.source_identity().clone(),
+                RawTextureKey::Label { .. } => unreachable!("source tile has source identity"),
+            },
+            level: match &tile.key {
+                RawTextureKey::Source { chunk, .. } => chunk.level(),
+                RawTextureKey::Label { .. } => unreachable!("source tile has source level"),
+            },
+            source_index: match &tile.key {
+                RawTextureKey::Source { chunk, .. } => chunk.source_index(),
+                RawTextureKey::Label { .. } => unreachable!("source tile has source index"),
+            },
+            kind: tile.kind,
+            window: tile.window.map(f32::to_bits),
+            color: tile.color.map(f32::to_bits),
+            opacity: tile.opacity.to_bits(),
+            inverted: tile.inverted,
+        },
+        TextureKind::Label => BatchStyleKey::Label {
+            label: match &tile.key {
+                RawTextureKey::Label { tile } => tile.label.clone(),
+                RawTextureKey::Source { .. } => unreachable!("label tile has label identity"),
+            },
+            level: match &tile.key {
+                RawTextureKey::Label { tile } => tile.level,
+                RawTextureKey::Source { .. } => unreachable!("label tile has label level"),
+            },
+            content_revision: match &tile.key {
+                RawTextureKey::Label { tile } => tile.content_revision.clone(),
+                RawTextureKey::Source { .. } => unreachable!("label tile has content revision"),
+            },
+            presentation: tile.label_presentation.clone(),
+            opacity: tile.opacity.to_bits(),
+            outline: tile.outline,
+        },
+    }
+}
+
+fn build_draw_batches(
+    gl: &Gl,
+    scene: &[RetainedTile],
+    textures: &HashMap<RawTextureKey, ResidentTexture>,
+) -> Result<Vec<RetainedDrawBatch>, String> {
+    let mut styles = Vec::<BatchStyleKey>::new();
+    for tile in scene {
+        let style = batch_style_key(tile);
+        if !styles.contains(&style) {
+            styles.push(style);
+        }
+    }
+    let mut batches = Vec::new();
+    for (style_group, style) in styles.into_iter().enumerate() {
+        let mut banks = Vec::<u64>::new();
+        for tile in scene.iter().filter(|tile| batch_style_key(tile) == style) {
+            let Some(resident) = textures.get(&tile.key) else {
+                continue;
+            };
+            if !banks.contains(&resident.bank) {
+                banks.push(resident.bank);
+            }
+        }
+        for bank in banks {
+            let mut indices = Vec::with_capacity(MAX_INSTANCES_PER_DRAW);
+            for (index, tile) in scene.iter().enumerate() {
+                if batch_style_key(tile) != style
+                    || textures.get(&tile.key).map(|texture| texture.bank) != Some(bank)
+                {
+                    continue;
+                }
+                indices.push(index);
+                if indices.len() == MAX_INSTANCES_PER_DRAW {
+                    batches.push(upload_draw_batch(
+                        gl,
+                        scene,
+                        textures,
+                        bank,
+                        style_group,
+                        &indices,
+                    )?);
+                    indices = Vec::with_capacity(MAX_INSTANCES_PER_DRAW);
+                }
+            }
+            if !indices.is_empty() {
+                batches.push(upload_draw_batch(
+                    gl,
+                    scene,
+                    textures,
+                    bank,
+                    style_group,
+                    &indices,
+                )?);
+            }
+        }
+    }
+    Ok(batches)
+}
+
+fn upload_draw_batch(
+    gl: &Gl,
+    scene: &[RetainedTile],
+    textures: &HashMap<RawTextureKey, ResidentTexture>,
+    bank: u64,
+    style_group: usize,
+    indices: &[usize],
+) -> Result<RetainedDrawBatch, String> {
+    const WORDS_PER_INSTANCE: usize = 11;
+    const STRIDE: i32 = (WORDS_PER_INSTANCE * std::mem::size_of::<f32>()) as i32;
+    let mut words = Vec::<f32>::with_capacity(indices.len() * WORDS_PER_INSTANCE);
+    for index in indices.iter().copied() {
+        let tile = &scene[index];
+        let resident = textures
+            .get(&tile.key)
+            .expect("planned texture remains resident");
+        words.extend(tile.world_frame.map(|value| value as f32));
+        words.extend([
+            tile.uv_rect[0] * resident.uv_scale[0],
+            tile.uv_rect[1] * resident.uv_scale[1],
+            tile.uv_rect[2] * resident.uv_scale[0],
+            tile.uv_rect[3] * resident.uv_scale[1],
+            resident.layer as f32,
+        ]);
+    }
+    let buffer = gl
+        .create_buffer()
+        .ok_or_else(|| "WebGL could not allocate a retained tile-instance buffer".to_owned())?;
+    let vertex_array = gl
+        .create_vertex_array()
+        .ok_or_else(|| "WebGL could not allocate a retained tile vertex array".to_owned())?;
+    gl.bind_vertex_array(Some(&vertex_array));
+    gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&buffer));
+    unsafe {
+        let view = Float32Array::view(&words);
+        gl.buffer_data_with_array_buffer_view(
+            Gl::ARRAY_BUFFER,
+            view.unchecked_ref(),
+            Gl::STATIC_DRAW,
+        );
+    }
+    for (location, size, offset) in [(0, 2, 0), (1, 2, 8), (2, 2, 16), (3, 4, 24), (4, 1, 40)] {
+        gl.enable_vertex_attrib_array(location);
+        gl.vertex_attrib_pointer_with_i32(location, size, Gl::FLOAT, false, STRIDE, offset);
+        gl.vertex_attrib_divisor(location, 1);
+    }
+    gl.bind_vertex_array(None);
+    Ok(RetainedDrawBatch {
+        bank,
+        style_group,
+        style_index: indices[0],
+        instances: indices.len() as i32,
+        buffer,
+        vertex_array,
+        bytes: words.len() * std::mem::size_of::<f32>(),
+    })
+}
+
+fn texture_bytes(tile: &RawPlaneTile) -> usize {
+    let bytes_per_pixel = match &tile.values {
+        RawTextureValues::Source(values) => match values.as_ref() {
+            SourceChunkValues::U8(_) => 1,
+            SourceChunkValues::U16(_) => 2,
+            SourceChunkValues::U32(_) | SourceChunkValues::F32(_) => 4,
+        },
+        RawTextureValues::Label(_) => 8,
+    };
+    tile.width as usize * tile.height as usize * bytes_per_pixel
+}
+
+impl Program {
+    fn new(gl: &Gl, fragment_source: &str, label: bool) -> Result<Self, String> {
+        let vertex = compile_shader(gl, Gl::VERTEX_SHADER, VERTEX_SHADER)?;
+        let fragment = compile_shader(gl, Gl::FRAGMENT_SHADER, fragment_source)?;
+        let value = gl
+            .create_program()
+            .ok_or_else(|| "WebGL could not allocate a shader program".to_owned())?;
+        gl.attach_shader(&value, &vertex);
+        gl.attach_shader(&value, &fragment);
+        gl.link_program(&value);
+        if !gl
+            .get_program_parameter(&value, Gl::LINK_STATUS)
+            .as_bool()
+            .unwrap_or(false)
+        {
+            return Err(gl
+                .get_program_info_log(&value)
+                .unwrap_or_else(|| "WebGL program link failed".to_owned()));
+        }
+        gl.delete_shader(Some(&vertex));
+        gl.delete_shader(Some(&fragment));
+        let uniform = |name| gl.get_uniform_location(&value, name);
+        Ok(Self {
+            camera_frame: uniform("cameraFrame"),
+            viewport: uniform("viewport"),
+            window_range: (!label).then(|| uniform("windowRange")).flatten(),
+            channel_color: (!label).then(|| uniform("channelColor")).flatten(),
+            opacity: uniform("opacity"),
+            inverted: (!label).then(|| uniform("inverted")).flatten(),
+            outline: label.then(|| uniform("outline")).flatten(),
+            label_presentation: label.then(|| uniform("labelPresentation")).flatten(),
+            presentation_size: label.then(|| uniform("presentationSize")).flatten(),
+            presentation_count: label.then(|| uniform("presentationCount")).flatten(),
+            isolate: label.then(|| uniform("isolate")).flatten(),
+            value,
+        })
+    }
+}
+
+fn compile_shader(gl: &Gl, kind: u32, source: &str) -> Result<WebGlShader, String> {
+    let shader = gl
+        .create_shader(kind)
+        .ok_or_else(|| "WebGL could not allocate a shader".to_owned())?;
+    gl.shader_source(&shader, source);
+    gl.compile_shader(&shader);
+    if gl
+        .get_shader_parameter(&shader, Gl::COMPILE_STATUS)
+        .as_bool()
+        .unwrap_or(false)
+    {
+        Ok(shader)
+    } else {
+        Err(gl
+            .get_shader_info_log(&shader)
+            .unwrap_or_else(|| "WebGL shader compilation failed".to_owned()))
+    }
+}
+
+fn now() -> f64 {
+    web_sys::window()
+        .and_then(|window| window.performance())
+        .map_or(0.0, |performance| performance.now())
+}
+
+fn gl_string(gl: &Gl, parameter: u32) -> String {
+    gl.get_parameter(parameter)
+        .ok()
+        .and_then(|value| value.as_string())
+        .unwrap_or_default()
+}
+
+fn js_error(error: JsValue) -> String {
+    error
+        .as_string()
+        .unwrap_or_else(|| format!("browser graphics error: {error:?}"))
+}

@@ -4,14 +4,23 @@
 use crate::app::services::feature_store::{LabelContentRevision, LabelPresentationRevision};
 use newvolim_protocol::CanonicalDatasetId;
 
+pub(in crate::app) type VolumePresentationKey =
+    crate::volume_presentation::FramePresentationKey<VolumeSceneKey, VolumeCameraKey>;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::app) struct VolumePresentationKey {
-    pub dataset: Option<String>,
-    pub source_revision: String,
-    pub workspace_token: u64,
+pub(in crate::app) struct VolumeCameraKey {
     pub orientation: [u32; 4],
     pub focus: [u64; 3],
     pub zoom: u32,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(in crate::app) struct VolumeSceneKey {
+    pub refresh_revision: u64,
+    pub display_recipe: std::sync::Arc<str>,
+    pub dataset: Option<String>,
+    pub source_revision: String,
+    pub workspace_token: u64,
     pub projection: u8,
     pub timepoint: u32,
     pub depth_scale: u32,

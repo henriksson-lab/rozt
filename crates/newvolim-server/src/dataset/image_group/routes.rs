@@ -140,13 +140,18 @@ pub(crate) async fn restore_image_comparison(
             StatusCode::BAD_REQUEST,
             "comparison has no primary image".into(),
         ))?;
-    if primary.dataset_id != dataset {
+    // The route and saved primary may use different names for the same source.
+    // Resolve both at the catalog boundary before checking comparison ownership.
+    let (dataset_id, _, root) = state.resolver.resolve_canonical_dataset_record(&dataset)?;
+    let (primary_id, _, _) = state
+        .resolver
+        .resolve_canonical_dataset_record(&primary.dataset_id)?;
+    if primary_id != dataset_id {
         return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "comparison primary dataset does not match".into(),
         )));
     }
-    let root = state.resolver.resolve_dataset(&dataset)?;
     let mut sources = HashMap::new();
     for image in &snapshot.image_instances {
         let source = state.resolver.resolve_dataset(&image.dataset_id)?;

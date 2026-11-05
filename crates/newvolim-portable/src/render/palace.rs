@@ -13,6 +13,7 @@ pub(crate) fn prepare_palace_scene_overlay(
     use newvolim_render::overlay::SceneOverlayPassKind as RenderKind;
     use palace_core::gpu::scene_overlay::{SceneOverlayKind, SceneOverlayPacket, SceneOverlayPass};
 
+    let _profile = super::profile::Span::new("marker_fragments", width, height);
     let fragments =
         newvolim_render::overlay::prepare_scene_overlay_fragments(width, height, camera, set)?;
     let pixels = fragments

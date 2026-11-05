@@ -19,8 +19,10 @@ use crate::app::view::input_policy::implicitly_inspects_lineage;
 use crate::app::view::ortho_gesture::{ClickPanGesture, OrthoGestureController};
 use crate::app::view::ortho_projection::OrthoPaneProjection;
 use crate::app::view::overlay_components::{
-    apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,
+    apply_sam_preview_corrections, draw_sam_mask_preview, sam_mask_value_at,
 };
+use crate::app::view::plane_gl_renderer::PlaneGlWorkspace;
+use crate::app::view::plane_overlay_scene::build_plane_overlay_scene;
 use crate::app::view::raw_plane_annotations::{
     annotation_z_fade, closest_annotation_edge, is_rectangle_annotation, move_annotation_drag,
     selected_handle,
@@ -72,7 +74,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     ));
     let pane_index = plane.index();
     let node_ref = *session.resources.render().nodes().ortho_panes().get(plane);
-    let object_canvas = NodeRef::<leptos::html::Canvas>::new();
+    let plane_workspace =
+        expect_context::<StoredValue<PlaneGlWorkspace, LocalStorage>>().get_value();
     let sam_preview_canvas = NodeRef::<leptos::html::Canvas>::new();
     let hidden = move || {
         !session
@@ -84,8 +87,6 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     };
     let render_cut =
         RwSignal::new(session.resources.workspace().crosshair.get_untracked()[plane.axes().2]);
-    let render_cut_revision = StoredValue::new(0_u64);
-    let render_cut_deadline_ms = StoredValue::new(0.0_f64);
     // The pane size and independent pixels-per-voxel scales at zoom 1. Using the NGFF spacing
     // here keeps anisotropic side views physically registered instead of treating Z as square.
     let projection = move || -> Option<OrthoPaneProjection> {
@@ -118,33 +119,21 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         let units = session.resources.workspace().spatial_units.get();
         viewport()?.scale_bar(&units)
     };
-    // Crosshair motion in either of the other panes changes this pane's semantic slice. Starting
-    // an HTTP image request for every pointer event floods the browser and server with work that
-    // cannot commit. Placement still follows `focus` immediately. Cut selection uses a
-    // leading-and-trailing throttle: the first slider step is visible immediately, continuous
-    // motion is bounded, and the final value is never lost.
+    // Crosshair is the sole cut authority. Acquisition throttling belongs to the raw-plane
+    // controller's explicit interaction lifecycle; sampling it again here created a second state
+    // machine that could commit an intermediate linked-plane cut after a returning pan.
+    let overlay_workspace = plane_workspace.clone();
     Effect::new(move |_| {
         let wanted = session.resources.workspace().crosshair.get()[plane.axes().2];
-        if wanted == render_cut.get_untracked() {
+        if session.resources.workspace().plane_interaction_active.get() {
+            // Linked panes retain their admitted semantic slice while a pointer gesture is in
+            // flight. Their crosshair still moves immediately; the final cut is committed when
+            // interaction becomes false, avoiding a full stale-cut redraw on every input sample.
             return;
         }
-        let revision = render_cut_revision.get_value().wrapping_add(1);
-        render_cut_revision.set_value(revision);
-        let now = js_sys::Date::now();
-        let deadline = render_cut_deadline_ms.get_value();
-        if now >= deadline {
+        if wanted != render_cut.get_untracked() {
             render_cut.set(wanted);
-            render_cut_deadline_ms.set_value(now + 75.0);
-            return;
         }
-        let delay_ms = (deadline - now).ceil().clamp(1.0, 75.0) as u32;
-        spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(delay_ms).await;
-            if render_cut_revision.get_value() == revision {
-                render_cut.set(wanted);
-                render_cut_deadline_ms.set_value(js_sys::Date::now() + 75.0);
-            }
-        });
     });
     let plane_position = move || {
         let axis = plane.axes().2;
@@ -214,14 +203,16 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         session.load_plane_objects(plane, projection.object_query_bounds(slab));
     });
     Effect::new(move |_| {
-        let _ = session.shell.layout_revision().get();
-        let Some(viewport) = viewport() else { return };
-        let Some(canvas) = object_canvas.get() else {
-            return;
-        };
-        if !measurements_enabled && !tracking_enabled {
-            canvas.set_width(1);
-            canvas.set_height(1);
+        // Object and track primitives are retained in plane-voxel coordinates. Camera and layout
+        // changes are presentation-only and deliberately absent from this effect; the shared
+        // compositor applies its current camera while drawing the retained buffers.
+        let _ = session
+            .resources
+            .measurements()
+            .object_presentation_revision()
+            .get();
+        if (!measurements_enabled && !tracking_enabled) || hidden() {
+            overlay_workspace.set_overlay(pane_id, None);
             return;
         }
         let gate = measurements_enabled
@@ -243,11 +234,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .object_layers()
                 .with(|layers| layers.iter().any(|layer| layer.visible));
         if !has_visible_objects && trails.segments.is_empty() && trails.events.is_empty() {
-            // Overlay support being compiled is not the same as overlay content being visible.
-            // Clearing a pane-sized high-DPI 2D canvas on every camera update cost millions of
-            // pixels even for an empty overlay and throttled otherwise cached WebGL panning.
-            canvas.set_width(1);
-            canvas.set_height(1);
+            overlay_workspace.set_overlay(pane_id, None);
             session.resources.measurements().apply(
                 crate::app::services::measurement_store::MeasurementCommand::ObjectDrawCountsObserved {
                     plane: pane_index,
@@ -274,23 +261,36 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 .as_ref()
                 .map(|selection| (selection.objects.as_str(), &highlight_ids)),
         };
-        let counts = if measurements_enabled {
+        let scene = if measurements_enabled {
             session
                 .resources
                 .measurements()
                 .object_layers()
                 .with(|layers| {
-                    draw_object_overlay(&canvas, layers, viewport, gate.as_ref(), &overlay)
+                    build_plane_overlay_scene(
+                        layers,
+                        plane,
+                        render_cut.get(),
+                        gate.as_ref(),
+                        &overlay,
+                    )
                 })
         } else {
-            draw_object_overlay(&canvas, &[], viewport, None, &overlay)
+            build_plane_overlay_scene(&[], plane, render_cut.get(), None, &overlay)
         };
+        let counts = scene.layer_counts();
+        overlay_workspace.set_overlay(pane_id, Some(scene));
         session.resources.measurements().apply(
             crate::app::services::measurement_store::MeasurementCommand::ObjectDrawCountsObserved {
                 plane: pane_index,
                 counts,
             },
         );
+    });
+    let cleanup_workspace =
+        StoredValue::<PlaneGlWorkspace, LocalStorage>::new_local(plane_workspace.clone());
+    on_cleanup(move || {
+        cleanup_workspace.with_value(|workspace| workspace.set_overlay(pane_id, None))
     });
     Effect::new(move |_| {
         let Some(canvas) = sam_preview_canvas.get() else {
@@ -391,6 +391,14 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             return;
         }
         gestures.begin_pointer(ev.pointer_id());
+        session
+            .resources
+            .workspace()
+            .commands()
+            .dispatch(DatasetCommand::PlaneInteractionChanged(true));
+        if let Some(input_viewport) = viewport() {
+            gestures.set_pan_reference([ev.client_x(), ev.client_y()], input_viewport);
+        }
         if implicitly_inspects_lineage(
             session
                 .resources
@@ -880,22 +888,30 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             return;
         }
         let (x, y) = (ev.client_x(), ev.client_y());
-        let Some([lx, ly]) = gestures.replace_last([x, y]) else {
-            return;
-        };
         if ev.buttons() & 1 == 0 {
             return;
         }
-        let Some(viewport) = viewport() else {
+        let Some(focus) = gestures.pan_focus([x, y]) else {
             return;
         };
-        let focus = viewport.focus_after_pan([(x - lx) as f64, (y - ly) as f64]);
         session.set_focus(focus);
     };
     let on_up = move |ev: web_sys::PointerEvent| {
+        // Browser input delivery may coalesce the final pointer-move with pointer-up. Commit the
+        // release coordinate from the immutable gesture origin before ending interaction mode so
+        // acquisition observes the user's final camera, never an arbitrary intermediate sample.
+        // A click maps back to the original focus, so this is neutral for selection tools.
+        if let Some(focus) = gestures.pan_focus([ev.client_x(), ev.client_y()]) {
+            session.set_focus(focus);
+        }
         let Some(finished) = gestures.finish(ev.pointer_id()) else {
             return;
         };
+        session
+            .resources
+            .workspace()
+            .commands()
+            .dispatch(DatasetCommand::PlaneInteractionChanged(false));
         ev.prevent_default();
         if let Some(pending) = finished.click {
             if !finished.was_panning {
@@ -1151,6 +1167,11 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         if !gestures.cancel(ev.pointer_id()) {
             return;
         }
+        session
+            .resources
+            .workspace()
+            .commands()
+            .dispatch(DatasetCommand::PlaneInteractionChanged(false));
         if !matches!(
             session.resources.annotations().tool.get_untracked(),
             AnnotationTool::Polygon | AnnotationTool::Polyline | AnnotationTool::SamPolygon
@@ -1430,8 +1451,6 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     content_bounds: Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h])),
                 }
             />
-            <canvas class="object-overlay" node_ref=object_canvas></canvas>
-
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
                 if !sam_enabled {
                     return "display:none".to_owned();

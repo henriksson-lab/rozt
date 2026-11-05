@@ -1656,6 +1656,11 @@ impl LocalSession {
         &self.annotation_scene.overlays
     }
 
+    /// Semantic projections which intentionally do not enter the expanded scene-object list.
+    pub fn authored_annotation_primitives(&self) -> &AnnotationPrimitiveBatch {
+        &self.annotation_scene.authored_overlays
+    }
+
     pub fn world_graph_annotations(&self) -> Option<&palace_frame::NativeWorldAnnotationPacket> {
         self.annotation_scene.native_world.as_ref()
     }
@@ -2073,7 +2078,16 @@ impl LocalSession {
             Option<bool>,
             newvolim_protocol::ImageAnnotationOwner,
         )>,
+        primitives: super::InstanceAnnotationPrimitives,
     ) -> Result<(), SessionError> {
+        let (primitive_batch, primitive_owners) = primitives.into_parts();
+        if primitive_batch.spans().iter().any(|span| {
+            span.annotation_id().0 < items.len() as u64 || span.annotation_id().0 >= (1u64 << 31)
+        }) {
+            return Err(SessionError::Annotation(
+                "placed primitive IDs overlap scene annotations".into(),
+            ));
+        }
         let mut next_annotations = self
             .annotation_scene
             .scene
@@ -2116,10 +2130,17 @@ impl LocalSession {
             .replace_annotations(next_annotations)
             .map_err(|e| SessionError::Annotation(e.to_string()))?;
         self.annotation_scene.landmark_ids = Arc::new(landmarks);
+        for span in primitive_batch.spans() {
+            let id = span.annotation_id();
+            let owner = &primitive_owners[&id];
+            sources.insert(id, owner.annotation_id);
+            graph_modes.insert(id, span.draw_through_volume());
+        }
+        owners.extend(primitive_owners);
         self.annotation_scene.graph_volume_modes = Arc::new(graph_modes);
         self.annotation_scene.source_ids = Arc::new(sources);
         self.annotation_scene.instance_owners = Arc::new(owners);
-        self.annotation_scene.authored_overlays = Arc::new(AnnotationPrimitiveBatch::default());
+        self.annotation_scene.authored_overlays = Arc::new(primitive_batch);
         self.refresh_annotation_overlays();
         Ok(())
     }

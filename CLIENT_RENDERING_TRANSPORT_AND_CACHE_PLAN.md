@@ -1,18 +1,20 @@
 # Client rendering, transport, and cache overhaul
 
-> Corrective follow-up: `RETAINED_2D_RENDERER_REDESIGN.md` audits the current WebGL2
-> implementation and defines the retained-scene, upload-budget, shared-context, and optional typed
-> worker migration. Its findings supersede this document's claim that GPU resource sharing and the
-> zero-work warm-camera path are already complete.
+> Corrective follow-up: `RETAINED_2D_RENDERER_REDESIGN.md` records the retained-scene,
+> upload-budget, shared-context, and optional typed-worker redesign which replaced the earlier
+> immediate-mode implementation. `RETAINED_2D_RENDERER_ACCEPTANCE.md` is the current evidence
+> ledger; this document continues to own the end-to-end transport/cache architecture.
 
-## Implementation status (2026-10-25)
+## Implementation status (2026-11-04)
 
-Implemented and deployed. Interactive XY/XZ/YZ and analysis-image panes now use the shared
-raw-data WebGL2 renderer; display recipes are shader state rather than server-rendered image
-URLs. Source chunks use the bounded, revision-aware `ChunkCache`, including in-flight request
-deduplication, LRU eviction, visible-resource pinning, and telemetry, and browser 3D consumes the
-same decoded cache. Raw label tiles preserve 64-bit identities and are composited by the same
-renderer with transparent background ID zero, outlines, hover, and selection state.
+Implemented and deployed. Interactive XY/XZ/YZ panes use one retained Rust/WebGL2 workspace
+compositor, scheduler, upload queue and GPU residency authority; analysis-image panes use the same
+typed surface and renderer stack in their analysis workspace. Display recipes are shader state
+rather than server-rendered image URLs. Source chunks use the bounded, revision-aware
+`ChunkCache`, including in-flight request deduplication, LRU eviction, visible-resource pinning,
+and telemetry, and browser 3D consumes the same decoded cache. Raw label tiles preserve 64-bit
+identities and are composited by the same renderer with transparent background ID zero, outlines,
+hover, and selection state. High-volume object and track primitives are retained GPU buffers.
 
 Server 3D now installs immutable scene revisions and sends small typed camera messages plus
 binary frame responses on the WebSocket. Variable scene control data uses named MessagePack in
@@ -87,7 +89,6 @@ strings, extra copies, and contractual duplication.
 6. A missing replacement never clears the last correct presentation. Progressive updates may
    reveal only data belonging to the current semantic generation.
 7. One immutable source identity cannot refer to different bytes. Dataset replacement creates a
-   new source revision and therefore new cache keys.
 8. High-frequency binary messages are defined once in the shared Rust protocol crate and tested
    with golden byte sequences. Native and WASM code do not maintain hand-written parallel field
    names.
@@ -298,11 +299,21 @@ dataset state, duplicate a source request, or leave a cache claim permanently in
 
 ### WebGL ownership
 
-Use one renderer-owned WebGL2 context where practical so panes share texture resources. Each pane
-has a render target and camera state, not an independent source cache. Context loss is handled by
-discarding GPU resources and rebuilding them from the authoritative CPU cache; it is not handled
-by switching to another renderer. If WebGL2 is unavailable, show a clear unsupported-browser
-message.
+The alternatives, costs, and reversal criteria are evaluated in
+`RETAINED_2D_RENDERER_REDESIGN.md` under “Evaluated alternatives and decision.” In particular,
+this does not mean one canvas for every renderer.
+
+Use one retained WebGL2 canvas/context for every compatible 2D pane in a viewer workspace,
+coordinated by one typed renderer service and one frame scheduler. Pane rectangles are typed
+viewport/scissor state published by the atomic workspace layout; DOM pane elements remain input and
+chrome surfaces. Panes share decoded CPU and GPU resource authority, so an identical immutable
+resource is uploaded only once. Browser WebGPU 3D remains a separate canvas under the same layout
+authority because WebGL2 and WebGPU cannot share one canvas without a copying bridge.
+
+Each pane has camera and semantic front/building state, not an independent source cache. Context
+loss discards the workspace GPU cache and rebuilds it once from authoritative decoded CPU resources.
+If WebGL2 is unavailable, show a clear unsupported-browser message rather than adding a second
+renderer path.
 
 ## Removal and migration
 

@@ -27,3 +27,4 @@ pub(in crate::app) mod raw_plane_pipeline;
 pub(in crate::app) mod render_store;
 pub(in crate::app) mod segmentation_store;
 pub(in crate::app) mod socket;
+pub(in crate::app) mod source_decode_worker;

@@ -3,7 +3,8 @@
 
 use super::resources::RenderContextAuthority;
 use crate::app::core::render_identity::{
-    VolumeChannelProfileKey, VolumePresentationKey, VolumeProfileKey,
+    VolumeCameraKey, VolumeChannelProfileKey, VolumePresentationKey, VolumeProfileKey,
+    VolumeSceneKey,
 };
 use crate::workspace_presentation::Renderer;
 use leptos::prelude::{GetUntracked, ReadSignal};
@@ -75,33 +76,43 @@ impl RenderLifecycleController {
         let context = self.contexts.capture();
         let identity = context.workspace().identity.get_untracked();
         VolumePresentationKey {
-            dataset: self.dataset.get_untracked(),
-            source_revision: context.workspace().source_revision.get_untracked(),
-            workspace_token: identity.as_ref().map_or(0, |identity| identity.token),
-            orientation: scene.camera.orientation.map(f32::to_bits),
-            focus: scene.camera.focus_xyz.map(f64::to_bits),
-            zoom: scene.camera.zoom.to_bits(),
-            projection: match scene.camera.projection {
-                newvolim_protocol::MovieProjection::Orthographic => 0,
-                newvolim_protocol::MovieProjection::Perspective => 1,
+            camera: VolumeCameraKey {
+                orientation: scene.camera.orientation.map(f32::to_bits),
+                focus: self.effective_focus().map(f64::to_bits),
+                zoom: scene.camera.zoom.to_bits(),
             },
-            timepoint: scene.timepoint,
-            depth_scale: scene.depth_scale.to_bits(),
-            tile_revision: context.runtime().tile_generation().get_untracked(),
-            label_content_revision: context.features().label_content_revision().get_untracked(),
-            label_presentation_revision: context
-                .features()
-                .label_presentation_revision()
-                .get_untracked(),
-            object_presentation_revision: context
-                .measurements()
-                .object_presentation_revision()
-                .get_untracked(),
-            image_volume_visible: context
-                .presentation()
-                .image_volume_visible()
-                .get_untracked(),
-            instance_overlay_revision: context.placement().overlay_revision().get_untracked(),
+            scene: VolumeSceneKey {
+                refresh_revision: context
+                    .render()
+                    .invalidation()
+                    .volume_refresh_revision()
+                    .get_untracked(),
+                display_recipe: crate::volume_presentation::display_recipe_key(&scene),
+                dataset: self.dataset.get_untracked(),
+                source_revision: context.workspace().source_revision.get_untracked(),
+                workspace_token: identity.as_ref().map_or(0, |identity| identity.token),
+                projection: match scene.camera.projection {
+                    newvolim_protocol::MovieProjection::Orthographic => 0,
+                    newvolim_protocol::MovieProjection::Perspective => 1,
+                },
+                timepoint: scene.timepoint,
+                depth_scale: scene.depth_scale.to_bits(),
+                tile_revision: context.runtime().tile_generation().get_untracked(),
+                label_content_revision: context.features().label_content_revision().get_untracked(),
+                label_presentation_revision: context
+                    .features()
+                    .label_presentation_revision()
+                    .get_untracked(),
+                object_presentation_revision: context
+                    .measurements()
+                    .object_presentation_revision()
+                    .get_untracked(),
+                image_volume_visible: context
+                    .presentation()
+                    .image_volume_visible()
+                    .get_untracked(),
+                instance_overlay_revision: context.placement().overlay_revision().get_untracked(),
+            },
         }
     }
 

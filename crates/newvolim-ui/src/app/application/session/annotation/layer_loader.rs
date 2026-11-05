@@ -93,14 +93,11 @@ impl Session {
                         let center = descriptor
                             .voxel_shape_xyz
                             .map(|extent| (f64::from(extent.saturating_sub(1))) * 0.5);
-                        self.resources
-                            .workspace()
-                            .commands()
-                            .dispatch(DatasetCommand::FocusMoved(center));
                         self.resources.workspace().commands().dispatch(
-                            DatasetCommand::CrosshairMoved(
-                                center.map(|value| value.floor() as u32),
-                            ),
+                            DatasetCommand::NavigationMoved {
+                                focus: center,
+                                crosshair: center.map(|value| value.floor() as u32),
+                            },
                         );
                         self.resources
                             .workspace()

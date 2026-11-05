@@ -7,6 +7,7 @@ use crate::app::services::browser_geometry::{
     css_display_size, physical_size, VOLUME_WHEEL_ZOOM_FACTOR,
 };
 use crate::app::view::overlay_components::sam_mask_svg_path;
+use crate::app::view::plane_gl_renderer::PlaneGlWorkspace;
 use crate::app::view::sidebar_components::BuildPyramidAction;
 use crate::app::view::workspace_components::{
     format_gate_axis_value, measurement_lut_color, measurement_lut_gradient,
@@ -16,7 +17,7 @@ use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode
 use crate::plane_mapping::{depth_scale_from_slider, slider_from_depth_scale};
 use crate::tracking_state::is_identity_column;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
-use crate::workspace_presentation::Renderer;
+use crate::workspace_presentation::{PaneId, Renderer};
 use leptos::prelude::*;
 use newvolim_protocol::{
     GateClause, GatePlotKind, GatePlotResponse, GateReviewOperation, ObjectPoint,
@@ -362,8 +363,10 @@ pub(in crate::app) fn GatePanel() -> impl IntoView {
 }
 
 #[component]
-pub(in crate::app) fn VolumePane() -> impl IntoView {
+pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
     let session = expect_context::<Session>();
+    let workspace = expect_context::<StoredValue<PlaneGlWorkspace, LocalStorage>>().get_value();
+    let surface_layout = workspace.layout_signal();
     let hidden = move || {
         !session
             .resources
@@ -387,13 +390,13 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
         let renderer = session.resources.presentation().renderer().get();
         let _ = session.resources.workspace().layers.get();
         let _ = session.shell.layout_revision().get();
-        let canvas_mounted = session
+        let mounted_canvas = session
             .resources
             .render()
             .nodes()
             .volume_server_canvas()
-            .get()
-            .is_some();
+            .get();
+        let canvas_mounted = mounted_canvas.is_some();
         if dataset.is_none() || !shows_volume || renderer != Renderer::Server || !canvas_mounted {
             return;
         }
@@ -409,6 +412,9 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
                 .get_untracked()
                 .as_ref()
                 == Some(&wanted)
+                && mounted_canvas.as_ref().is_some_and(|canvas| {
+                    canvas.get_attribute("data-volume-presented").as_deref() == Some("true")
+                })
             {
                 return;
             }
@@ -531,6 +537,10 @@ pub(in crate::app) fn VolumePane() -> impl IntoView {
     view! {
         <div
             class="pane volume"
+            data-layout-revision=move || surface_layout.get().map(|layout| layout.revision.to_string()).unwrap_or_default()
+            data-surface-backend=move || surface_layout.get().and_then(|layout| layout.pane(pane_id).map(|pane| format!("{:?}", pane.backend))).unwrap_or_default()
+            data-surface-rect=move || surface_layout.get().and_then(|layout| layout.pane(pane_id).map(|pane| format!("{},{},{},{}", pane.rect.left, pane.rect.top, pane.rect.width, pane.rect.height))).unwrap_or_default()
+            data-browser-render-status=move || format!("{:?}", session.resources.render().browser_status().get())
             class:panning=move || panning.get()
             class:movie-framing=move || session.resources.presentation().movie().get().is_some()
             class:hidden-pane=hidden

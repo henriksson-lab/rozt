@@ -99,13 +99,10 @@ impl Session {
             self.resources
                 .workspace()
                 .commands()
-                .dispatch(DatasetCommand::FocusMoved(focus.into_array()));
-            self.resources
-                .workspace()
-                .commands()
-                .dispatch(DatasetCommand::CrosshairMoved(
-                    focus.containing_voxel(shape).into_array(),
-                ));
+                .dispatch(DatasetCommand::NavigationMoved {
+                    focus: focus.into_array(),
+                    crosshair: focus.containing_voxel(shape).into_array(),
+                });
         }
         self.resources
             .workspace()
@@ -329,7 +326,6 @@ impl Session {
             );
         let annotation_mutations =
             super::annotation_mutation_controller::AnnotationMutationController::new(
-                dataset,
                 resources.annotation_contexts(),
                 workspace_requests,
                 annotations,

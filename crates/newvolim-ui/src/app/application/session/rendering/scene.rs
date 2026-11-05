@@ -336,20 +336,17 @@ impl Session {
         self.resources
             .workspace()
             .commands()
-            .dispatch(DatasetCommand::FocusMoved(scene.camera.focus_xyz));
+            .dispatch(DatasetCommand::NavigationMoved {
+                focus: scene.camera.focus_xyz,
+                crosshair: scene
+                    .camera
+                    .focus_xyz
+                    .map(|value| value.max(0.0).floor() as u32),
+            });
         // Explicit saved focus must survive the first image-shape response.
         self.resources.runtime().apply(
             crate::app::services::dataset_tab_session::DatasetRuntimeCommand::NavigationSeeded,
         );
-        self.resources
-            .workspace()
-            .commands()
-            .dispatch(DatasetCommand::CrosshairMoved(
-                scene
-                    .camera
-                    .focus_xyz
-                    .map(|value| value.max(0.0).floor() as u32),
-            ));
         self.resources.runtime().apply(
             crate::app::services::dataset_tab_session::DatasetRuntimeCommand::DepthScaleChanged(
                 scene.depth_scale,
@@ -1089,7 +1086,13 @@ impl Session {
         let Some(shared) = self.resources.presentation().pending_shared_view() else {
             return;
         };
-        if self.identity.dataset().get_untracked().as_deref() != Some(shared.dataset_id.as_str()) {
+        // Routes may be a presentation alias, a bare canonical ID, or a source-qualified
+        // token. Shared-view ownership belongs to the canonical catalog key, not that string.
+        let shared_key = self
+            .identity
+            .catalog()
+            .with_untracked(|catalog| catalog.key_for_route(&shared.dataset_id));
+        if shared_key.is_none() || shared_key != self.identity.dataset_key().get_untracked() {
             return;
         }
         self.resources.presentation().apply(

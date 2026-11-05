@@ -15,29 +15,28 @@ impl BinaryFrameAdmission {
         frame: &BinaryVolumeFrame,
     ) -> Option<AdmittedBinaryFrame> {
         let request_id = frame.request_id;
-        let expected_scene = render
-            .transport()
-            .wire_scene()
-            .map(|(revision, _)| revision);
-        let request_start = render
+        let expected_scene = render.transport().wire_scene_revision();
+        let request_start = render.transport().request_for_frame(request_id);
+        let latest_request = render
             .transport()
             .request_start()
-            .filter(|start| start.request_id == request_id);
-        let latest_request = request_start.as_ref().is_some_and(|start| {
-            !start.owner_token.cancelled()
-                && render
-                    .transport()
-                    .lifecycle()
-                    .accepts(start.lifecycle_token, &start.presentation_key)
-        });
-        if frame.view_generation != request_id
+            .as_ref()
+            .is_some_and(|start| {
+                start.request_id == request_id
+                    && !start.owner_token.cancelled()
+                    && render
+                        .transport()
+                        .lifecycle()
+                        .accepts(start.lifecycle_token, &start.presentation_key)
+            });
+        if request_start.is_none()
+            || frame.view_generation != request_id
             || expected_scene != Some(frame.scene_revision)
-            || request_id <= render.transport().last_presented_request()
+            || !render.transport().admit_frame(request_id, frame.progress)
         {
             render.apply(RenderCommand::SupersededFrameObserved);
             return None;
         }
-        render.apply(RenderCommand::PresentedRequestAdvanced(request_id));
         Some(AdmittedBinaryFrame {
             request_start,
             latest_request,

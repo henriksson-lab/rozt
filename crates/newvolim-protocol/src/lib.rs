@@ -128,6 +128,8 @@ pub use properties::{
 pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, SceneChunksRequest,
     SourceChunkScalar, SourceChunkValues, SourcePlaneChunkRegion, SourcePlaneChunksRequest,
+    MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
+    SOURCE_CHUNK_BUDGET_HEADER_BYTES, SOURCE_CHUNK_BUDGET_RECORD_BYTES,
 };
 pub use render::dataset::{
     AnnotationLayerWire, ChannelEdit, ChannelStateInput, ChannelSummary, DatasetImageDescriptor,

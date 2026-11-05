@@ -5,6 +5,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Admission contract shared by server validation and client batch planning.
+pub const MAX_SOURCE_CHUNKS_PER_REQUEST: usize = 256;
+pub const MAX_SOURCE_CHUNK_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
+/// Conservative framing charge used by both source chunk routes, not the scalar payload alone.
+pub const SOURCE_CHUNK_BUDGET_HEADER_BYTES: usize = 16;
+pub const SOURCE_CHUNK_BUDGET_RECORD_BYTES: usize = 8;
+
 /// One immutable source-plane request shared by browser and server. Unknown fields are rejected:
 /// cache identity fields may never be lost through a permissive JSON spelling mismatch.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

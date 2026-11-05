@@ -15,3 +15,5 @@ pub mod projector;
 pub mod rays;
 pub mod slices;
 pub mod transfer;
+
+pub(crate) mod profile;

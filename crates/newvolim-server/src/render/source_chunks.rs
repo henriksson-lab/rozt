@@ -26,9 +26,9 @@ use newvolim_protocol::{
 };
 use rayon::prelude::*;
 
-pub const MAX_CHUNKS_PER_REQUEST: usize = 256;
-const MAX_DECODED_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
-const MAX_RESPONSE_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
+pub const MAX_CHUNKS_PER_REQUEST: usize = newvolim_protocol::MAX_SOURCE_CHUNKS_PER_REQUEST;
+const MAX_DECODED_BYTES_PER_REQUEST: usize = newvolim_protocol::MAX_SOURCE_CHUNK_BYTES_PER_REQUEST;
+const MAX_RESPONSE_BYTES_PER_REQUEST: usize = newvolim_protocol::MAX_SOURCE_CHUNK_BYTES_PER_REQUEST;
 const MAX_CONCURRENT_SOURCE_BYTES: usize = 512 * 1024 * 1024;
 const SUPERSEDED_BATCH: &str = "superseded source chunk batch";
 const LATEST_BATCH_LIMIT: usize = 4_096;
@@ -357,21 +357,26 @@ fn cropped_plane_transport_budget(
     // Decoding/cache admission remains the exact full three-dimensional storage chunks computed
     // by LocalSession. Only the response side is replaced by the actual crop geometry, charged at
     // the widest supported native scalar (u32/f32) plus conservative framing.
-    let response_bytes = regions.iter().try_fold(16_usize, |total, region| {
-        if region.extent_uv.contains(&0) {
-            return Err("source plane crop extent must be nonzero".to_owned());
-        }
-        let pixels = (region.extent_uv[0] as usize)
-            .checked_mul(region.extent_uv[1] as usize)
-            .ok_or_else(|| "source plane crop pixel count overflow".to_owned())?;
-        let bytes = pixels
-            .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(8))
-            .ok_or_else(|| "source plane crop response size overflow".to_owned())?;
-        total
-            .checked_add(bytes)
-            .ok_or_else(|| "source plane crop response size overflow".to_owned())
-    })?;
+    let response_bytes = regions.iter().try_fold(
+        newvolim_protocol::SOURCE_CHUNK_BUDGET_HEADER_BYTES,
+        |total, region| {
+            if region.extent_uv.contains(&0) {
+                return Err("source plane crop extent must be nonzero".to_owned());
+            }
+            let pixels = (region.extent_uv[0] as usize)
+                .checked_mul(region.extent_uv[1] as usize)
+                .ok_or_else(|| "source plane crop pixel count overflow".to_owned())?;
+            let bytes = pixels
+                .checked_mul(4)
+                .and_then(|bytes| {
+                    bytes.checked_add(newvolim_protocol::SOURCE_CHUNK_BUDGET_RECORD_BYTES)
+                })
+                .ok_or_else(|| "source plane crop response size overflow".to_owned())?;
+            total
+                .checked_add(bytes)
+                .ok_or_else(|| "source plane crop response size overflow".to_owned())
+        },
+    )?;
     Ok(newvolim_portable::session::ChunkTransportBudget {
         decoded_bytes: decoded.decoded_bytes,
         response_bytes,

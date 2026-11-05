@@ -44,12 +44,10 @@ fn prepared_graph_binding_shares_all_revision_geometry_and_metadata() {
     )
     .unwrap();
     prepared
-        .set_instance_annotation_display(vec![(
-            graph,
-            false,
-            Some(false),
-            test_annotation_owner(91),
-        )])
+        .set_instance_annotation_display(
+            vec![(graph, false, Some(false), test_annotation_owner(91))],
+            InstanceAnnotationPrimitives::default(),
+        )
         .unwrap();
     let packet = prepared.world_graph_annotations().unwrap();
     assert_eq!(packet.primitive_count, 1);
@@ -97,6 +95,57 @@ fn prepared_graph_binding_shares_all_revision_geometry_and_metadata() {
         frame.world_graph_annotations().unwrap().cache_id,
         packet.cache_id
     );
+}
+
+#[test]
+fn placed_graph_batch_retains_source_owner_and_cached_geometry() {
+    use newvolim_render::{AnnotationPrimitiveBatchBuilder, OverlayStyle};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("graph.zarr");
+    write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
+    let mut session = LocalSession::default();
+    session.open_local_omezarr(&root).unwrap();
+    let geometry = AnnotationGeometry::Polyline(vec![[1., 2., 1.], [5., 4., 2.]]);
+    let id = AnnotationId(0);
+    let mut batch = AnnotationPrimitiveBatchBuilder::default();
+    batch
+        .append_source(
+            id,
+            [&geometry],
+            [20, 220, 240],
+            1.,
+            false,
+            true,
+            OverlayStyle::new(1., 0.25).unwrap(),
+        )
+        .unwrap();
+    let batch = batch.finish();
+    assert!(InstanceAnnotationPrimitives::new(batch.clone(), Default::default()).is_err());
+    let primitives =
+        InstanceAnnotationPrimitives::new(batch, [(id, test_annotation_owner(91))].into()).unwrap();
+    session
+        .set_instance_annotation_display(vec![], primitives)
+        .unwrap();
+    assert_eq!(session.source_annotation_id(id), Some(91));
+    assert_eq!(session.graph_volume_mode(id), Some(false));
+    assert_eq!(
+        session.authored_annotation_primitives().primitives().len(),
+        1
+    );
+    let packet = session.portable_world_annotations().unwrap();
+    assert_eq!(packet.primitive_count(), 1);
+    let mut frame = LocalSession::default();
+    frame.open_local_omezarr(&root).unwrap();
+    frame.install_prepared_annotation_binding(&session);
+    assert!(Arc::ptr_eq(
+        frame.portable_world_annotations().unwrap().words(),
+        packet.words()
+    ));
+    frame
+        .set_instance_annotation_display(vec![], InstanceAnnotationPrimitives::default())
+        .unwrap();
+    assert!(frame.authored_annotation_primitives().spans().is_empty());
+    assert!(frame.source_annotation_id(id).is_none());
 }
 
 #[test]

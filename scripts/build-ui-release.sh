@@ -4,6 +4,12 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 ui_root="$repo_root/crates/newvolim-ui"
 
+# Trunk shares its staging directory within a checkout. Serialize publication so
+# concurrent developers cannot remove another build's in-progress asset bundle.
+mkdir -p "$repo_root/target"
+exec 9>"$repo_root/target/rozt-ui-release.lock"
+flock 9
+
 command -v trunk >/dev/null || { echo "trunk is required" >&2; exit 1; }
 command -v brotli >/dev/null || { echo "brotli is required" >&2; exit 1; }
 command -v gzip >/dev/null || { echo "gzip is required" >&2; exit 1; }

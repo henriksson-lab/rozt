@@ -466,6 +466,87 @@ where
         })
 }
 
+/// Binary route response without the eager browser `ArrayBuffer` -> Rust `Vec<u8>` copy.
+///
+/// Large scientific replies can transfer this buffer to a decode worker.  Keeping the typed
+/// route validation here ensures the worker is a compute boundary, not a second HTTP authority.
+pub(in crate::app) async fn post_route_array_buffer<R>(
+    target: &crate::transport::core::RouteTarget<R>,
+    body: &R::Body,
+) -> Result<js_sys::ArrayBuffer, RouteClientError<R::Error>>
+where
+    R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>
+        + newvolim_api_contracts::PostRouteContract,
+    R::Query: serde::Serialize,
+    R::Body: serde::Serialize,
+    R::Error: serde::de::DeserializeOwned,
+{
+    let url = target.as_str();
+    let request = mutation_request(gloo_net::http::Request::post(url))
+        .json(body)
+        .map_err(|error| transport_error("POST", url, error))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| transport_error("POST", url, error))?;
+    let status = response.status();
+    if !response.ok() {
+        let text = response
+            .text()
+            .await
+            .map_err(|error| RouteClientError::Decode {
+                method: "POST",
+                url: url.to_owned(),
+                status,
+                message: error.to_string(),
+            })?;
+        let problem =
+            serde_json::from_str::<R::Error>(&text).map_err(|error| RouteClientError::Decode {
+                method: "POST",
+                url: url.to_owned(),
+                status,
+                message: format!("invalid error response: {error}"),
+            })?;
+        return Err(RouteClientError::Status {
+            method: "POST",
+            url: url.to_owned(),
+            status,
+            problem,
+        });
+    }
+    validate_response_content::<R::Error>(
+        "POST",
+        url,
+        status,
+        R::RESPONSE_CONTENT,
+        response.headers().get("content-type"),
+    )?;
+    let response: web_sys::Response = response.into();
+    let promise = response
+        .array_buffer()
+        .map_err(|error| RouteClientError::Decode {
+            method: "POST",
+            url: url.to_owned(),
+            status,
+            message: js_error(error),
+        })?;
+    wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(|error| RouteClientError::Decode {
+            method: "POST",
+            url: url.to_owned(),
+            status,
+            message: js_error(error),
+        })?
+        .dyn_into::<js_sys::ArrayBuffer>()
+        .map_err(|_| RouteClientError::Decode {
+            method: "POST",
+            url: url.to_owned(),
+            status,
+            message: "binary response did not resolve to an ArrayBuffer".to_owned(),
+        })
+}
+
 pub(in crate::app) async fn get_route_bytes<R>(
     target: &crate::transport::core::RouteTarget<R>,
 ) -> Result<Vec<u8>, RouteClientError<R::Error>>

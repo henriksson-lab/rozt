@@ -1,3 +1,4 @@
+use super::super::error::PortableRenderFailure;
 use super::super::geometry::{scene_to_source_rows, source_layer_world_box};
 use super::super::projection::palace_scalar_encoding;
 use super::prepare::{demand_scene_layer_pages, PreparedDemandScene};
@@ -10,11 +11,24 @@ pub fn assemble_demand_scene(
         palace_core::gpu::PortableDvrSceneFrameInput,
         palace_core::gpu::PortablePageTable,
     ),
-    String,
+    PortableRenderFailure,
 > {
+    let _profile =
+        super::super::profile::Span::new("assemble_pages", scene.size.width, scene.size.height);
+    // Per-channel plans can each fit while their combined static bindings do not.
+    // Preserve ResourceBound here so the caller retries the existing coarser levels.
+    let required_pages: usize = scene
+        .loops
+        .iter()
+        .map(|(_, _, _, residency)| residency.plan().page_owners().len())
+        .sum();
+    if required_pages > palace_core::gpu::PortableDvrPageFrameInput::MAX_PAGES {
+        return Err(PortableRenderFailure::resource_bound(format!(
+            "demand-driven scene needs {required_pages} static pages, beyond the portable bound"
+        )));
+    }
     let mut table = palace_core::gpu::PortablePageTable::new(4_096, 16)
         .ok_or("demand-driven residency map could not be built")?;
-    let mut bound_pages = 0_usize;
     let mut scene_layers = Vec::with_capacity(scene.layers.len());
     let mut loop_index = 0_usize;
     for layer in &scene.layers {
@@ -71,12 +85,6 @@ pub fn assemble_demand_scene(
                         .set_scalar_range(key, minimum, maximum)
                         .ok_or("planned chunk range has no residency entry")?;
                 }
-            }
-            bound_pages += pages.len();
-            if bound_pages > palace_core::gpu::PortableDvrPageFrameInput::MAX_PAGES {
-                return Err(format!(
-                    "demand-driven scene needs {bound_pages} static pages, beyond the portable bound"
-                ));
             }
             let volume = palace_core::gpu::PortableDvrVolumeLevel::new_demand_resident(
                 layer.dimensions,

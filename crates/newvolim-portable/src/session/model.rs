@@ -19,6 +19,8 @@ pub struct LocalSession {
 }
 
 mod annotation_scene;
+mod instance_annotation_primitives;
+pub use instance_annotation_primitives::InstanceAnnotationPrimitives;
 mod chunk_runtime;
 mod dataset_source;
 mod error;

@@ -148,6 +148,7 @@ pub struct PolicyMetrics {
     pub pinned: usize,
     pub in_flight: usize,
     pub evictions: u64,
+    pub budget: usize,
 }
 
 #[derive(Debug)]
@@ -244,6 +245,18 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
         self.evict_to_budget()
     }
 
+    /// Change the admission ceiling and return every now-evicted key. Growing is allocation-free;
+    /// shrinking uses the same LRU and pin rules as ordinary admission, so a caller cannot create
+    /// a second, subtly different memory-pressure path.
+    pub fn set_budget(&mut self, budget: usize) -> Vec<K> {
+        self.budget = budget;
+        self.evict_to_budget()
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
     fn evict_to_budget(&mut self) -> Vec<K> {
         let mut evicted = Vec::new();
         let mut skipped = 0;
@@ -280,6 +293,7 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
             pinned: self.pins.len(),
             in_flight: self.in_flight.len(),
             evictions: self.evictions,
+            budget: self.budget,
         }
     }
 
@@ -348,6 +362,19 @@ mod tests {
         assert_eq!(policy.metrics().weight, 5);
         assert_eq!(policy.unpin(&"visible"), vec!["visible"]);
         assert_eq!(policy.metrics().weight, 0);
+    }
+
+    #[test]
+    fn resizing_uses_the_same_lru_and_pin_contract() {
+        let mut policy = BoundedCachePolicy::new(12);
+        policy.preload("old", 4);
+        policy.preload("visible", 4);
+        policy.pin("visible");
+        policy.preload("new", 4);
+        assert_eq!(policy.set_budget(6), vec!["old", "new"]);
+        assert!(policy.contains(&"visible"));
+        assert_eq!(policy.metrics().weight, 4);
+        assert_eq!(policy.budget(), 6);
     }
 
     #[test]

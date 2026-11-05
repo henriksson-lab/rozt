@@ -106,7 +106,7 @@ mod tests {
             "volume_request_start",
             "volume_input_started_ms",
             "volume_last_presented_ms",
-            "volume_last_presented_request",
+            "volume_frame_admission",
             "volume_superseded_frames",
             "volume_interactive_scale",
             "volume_interaction_telemetry",
@@ -115,7 +115,7 @@ mod tests {
             "next_volume_scene_revision",
             "volume_presented_key",
             "volume_cached_frame",
-            "volume_decode_generation",
+            "volume_decode_order",
             "volume_preview",
             "volume_preview_generation",
             "volume_interactive_raf_pending",
@@ -364,7 +364,9 @@ mod tests {
 
     #[test]
     fn catalogue_request_epoch_is_owned_not_a_public_signal() {
-        let requests = RustFacts::parse(include_str!("app/application/session/lifecycle/requests.rs"));
+        let requests = RustFacts::parse(include_str!(
+            "app/application/session/lifecycle/requests.rs"
+        ));
         assert!(requests.struct_has_field("SessionRequestAuthority", "catalog"));
         assert!(requests.struct_field_type_contains(
             "SessionRequestAuthority",
@@ -481,7 +483,8 @@ mod tests {
 
     #[test]
     fn optional_overlay_sessions_apply_compiled_projection_before_loading() {
-        let annotations = include_str!("app/application/session/annotation/annotation_mutation_controller.rs");
+        let annotations =
+            include_str!("app/application/session/annotation/annotation_mutation_controller.rs");
         assert!(annotations.contains("OverlayCapability::Annotations"));
         assert!(annotations.contains("OverlayCapability::Landmarks"));
         assert!(annotations.contains("layers.retain"));
@@ -546,10 +549,10 @@ mod tests {
 
         let session = include_str!("app/application/session/mod.rs");
         assert!(session.contains(
-            "#[cfg(feature = \"ui-page-analysis\")]\npub(in crate::app) mod analysis_inspector_controller;"
+            "#[cfg(feature = \"ui-page-analysis\")]\n#[path = \"analysis/analysis_inspector_controller.rs\"]\npub(in crate::app) mod analysis_inspector_controller;"
         ));
         assert!(session.contains(
-            "#[cfg(feature = \"ui-page-plates\")]\npub(in crate::app) mod plate_statistics_controller;"
+            "#[cfg(feature = \"ui-page-plates\")]\n#[path = \"analysis/plate_statistics_controller.rs\"]\npub(in crate::app) mod plate_statistics_controller;"
         ));
 
         let analysis = include_str!("app/features/analysis/mod.rs");
@@ -580,7 +583,7 @@ mod tests {
         assert!(!tracking.contains("controller"));
         assert!(!tracking.contains("unavailable"));
         assert!(session.contains(
-            "#[cfg(feature = \"ui-pane-tracking\")]\npub(in crate::app) mod tracking_panel_controller;"
+            "#[cfg(feature = \"ui-pane-tracking\")]\n#[path = \"tracking/tracking_panel_controller.rs\"]\npub(in crate::app) mod tracking_panel_controller;"
         ));
 
         assert!(session.contains("mod layer_loader;"));
@@ -643,8 +646,9 @@ mod tests {
             .exists());
 
         let jobs = RustFacts::parse(include_str!("app/application/session/jobs/jobs.rs"));
-        let controller =
-            RustFacts::parse(include_str!("app/application/session/jobs/job_controller.rs"));
+        let controller = RustFacts::parse(include_str!(
+            "app/application/session/jobs/job_controller.rs"
+        ));
         assert!(controller.has_struct("JobController"));
         assert!(controller.has_method_call("advance_socket_generation"));
         assert!(controller.has_method_call("selected_request_matches"));
@@ -744,7 +748,9 @@ mod tests {
             );
         }
 
-        let resources = RustFacts::parse(include_str!("app/application/session/lifecycle/resources.rs"));
+        let resources = RustFacts::parse(include_str!(
+            "app/application/session/lifecycle/resources.rs"
+        ));
         for context in [
             "AnnotationContext",
             "LabelContext",

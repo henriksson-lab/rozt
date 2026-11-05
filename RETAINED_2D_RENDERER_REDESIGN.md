@@ -137,23 +137,46 @@ work, but cannot trigger an unbounded upload burst.
 
 ### Context ownership and pane sharing
 
-WebGL resources cannot be shared between ordinary independent contexts. Nevertheless, the chosen
-architecture keeps one retained WebGL2 context/canvas per visible 2D pane, coordinated by one
-renderer service and one frame scheduler. The decoded CPU cache remains shared; GPU residency is
-explicitly keyed by `(context, tile resource)`.
+Use one retained WebGL2 context and one workspace-sized canvas for every compatible 2D pane in a
+viewer workspace. Each pane is a typed viewport/scissor rectangle with its own camera and semantic
+front/building scene. DOM pane elements remain the input and chrome surfaces; their measured
+rectangles are published atomically to the compositor. The canvas is not a replacement for the DOM
+layout and does not infer layout independently.
 
-This is a deliberate choice, not merely a migration state. A giant workspace canvas would couple
-rendering to DOM layout, clipping, z-order, maximum framebuffer dimensions, and whole-workspace
-context loss. Orthogonal plane fragments normally contain different scalar values, so XY/XZ/YZ
-would gain little texture sharing. Multiple same-plane views can cause duplicate uploads, but that
-cost is measurable and bounded per context; it does not justify imposing the giant-canvas layout
-model before it is shown to dominate.
+#### Evaluated alternatives and decision
 
-The renderer service still centralizes programs, policies, typed commands, telemetry, scheduling,
-and CPU resource authority. Each pane has its own camera and semantic front/back scene. Hidden tabs
-retain CPU cache authority but do not pin all GPU resources. A later shared 2D context is permitted
-only if real multi-pane traces show duplicate GPU uploads are a material bottleneck and a prototype
-improves end-to-end behavior without weakening layout correctness.
+This boundary was selected after comparing three designs; it is not based on an assumption that
+fewer canvases are intrinsically faster.
+
+| Design | Advantages | Costs / correctness risks | Decision |
+| --- | --- | --- | --- |
+| One WebGL2 canvas and context per 2D pane | Natural DOM stacking, pane-sized backing buffers, and context loss isolated to one pane. | WebGL contexts cannot share textures, buffers, or programs. The same resource may be uploaded more than once, upload budgets and eviction decisions diverge, several RAF producers compete, and the browser must composite several GPU surfaces. | Rejected for the production path. It recreates independent cache and scheduling authorities. |
+| One workspace WebGL2 compositor for compatible 2D panes | One scheduler, program set, texture cache, upload queue, and GPU budget; exact clipping through viewport/scissor; duplicate 2D resources can be resident once. | Context loss affects all 2D panes; pane rectangles must be published atomically; a mixed 2D/3D layout allocates a transparent backing region behind the 3D pane; the full workspace must fit `MAX_VIEWPORT_DIMS`. | Selected. These costs have bounded, testable mitigations and do not split scientific state authority. |
+| One canvas for both 2D and 3D | In principle, one browser-composited GPU surface. | The browser 3D renderer uses WebGPU, and WebGL2 and WebGPU cannot render through one canvas/context. Combining them requires GPU/CPU copying or rewriting both renderers against one API. Server-frame uploads would also compete with scientific tile uploads. | Rejected. Keep the rendering surfaces separate under one typed layout authority. |
+
+The ROZT workspace is normally a tiled, non-overlapping rectangle. In a 2D-only layout its backing
+area is approximately the sum of the old pane backing areas. In a mixed layout the shared canvas
+also has a transparent region behind the 3D pane; for a 2x2 layout with one equally sized 3D pane,
+that is about one third more 2D backing area than three pane canvases. This is a real cost, not
+assumed away. It is accepted because the framebuffer is cheap relative to duplicated scientific
+textures and because it preserves one residency authority; telemetry must still verify that claim on
+the benchmark matrix.
+
+Viewports and scissor tests provide exact clipping. One context provides one scheduler, one set of
+programs and buffers, one texture residency authority, one upload queue, and no duplicate upload
+when the same resource is visible in more than one 2D pane. It also eliminates cross-context
+admission and context-count failure modes.
+
+The tradeoff is that context loss affects every 2D pane in that workspace. That is acceptable and
+simpler to recover correctly: immutable decoded CPU resources remain authoritative and rebuild one
+GPU cache once. Hidden workspaces release their compositor GPU residency but retain bounded shared
+CPU cache authority. Startup validates the framebuffer extent against `MAX_VIEWPORT_DIMS` and
+reports a typed unsupported-layout error rather than silently creating per-pane fallback contexts.
+
+Revisit the decision only with measurements showing that the shared backing surface or atomic
+layout work is the limiting cost on supported hardware. The comparison must keep the same retained
+scene, upload budget, DPR, visible panes, overlays, and cache state; otherwise it is not an
+architecture comparison. A permanent second production renderer is not the benchmark mechanism.
 
 ### One workspace layout and mixed 2D/3D surfaces
 
@@ -163,15 +186,15 @@ routing. Backends consume the same atomic layout revision:
 
 ```rust
 enum PaneSurfaceBackend {
-    SharedWebGl2d,
+    SharedWebGl2dViewport,
     ServerVolumeFrame,
     BrowserWebGpuVolume,
 }
 ```
 
-Each 2D pane's WebGL2 surface renders its intensity planes, label passes, object buffers, tracks,
-and other retained overlays under the same camera. DOM elements provide pane chrome and pointer
-targets without owning bulk scientific pixels.
+The workspace WebGL2 surface renders each 2D pane's intensity planes, label passes, object buffers,
+tracks, and other retained overlays under that pane's camera and scissor. DOM elements provide pane
+chrome, measurement anchors, and pointer targets without owning bulk scientific pixels.
 
 A browser-rendered 3D pane cannot safely share that canvas: WebGL2 and WebGPU contexts cannot draw
 through one canvas, and copying a WebGPU result through CPU/ImageBitmap into WebGL would add the
@@ -186,8 +209,10 @@ uploads cannot interfere with 2D texture admission. A future all-WebGPU composit
 one device for 2D and browser 3D, but WebGPU availability and the required WebGL2 baseline make
 that a separate evidence-driven migration rather than a prerequisite.
 
-Thus the unification boundary is one layout authority, one renderer service, one scheduler, and
-shared typed CPU resources—not one oversized canvas or a copying bridge between GPU APIs.
+Thus the unification boundary is one layout authority, one WebGL2 canvas for compatible 2D panes,
+one renderer service, one scheduler, and shared typed CPU resources. Server-frame and browser
+WebGPU 3D remain separate surfaces governed by that layout; there is no copying bridge between GPU
+APIs.
 
 ### Semantic front/back state
 
@@ -301,12 +326,12 @@ transform and are proven cheap.
 
 - Introduce the atomic `WorkspaceSurfaceLayout` used by WebGL2, server-frame, and WebGPU pane
   backends so mixed 2D/3D layouts cannot drift or overlap incorrectly.
-- Keep independent retained pane contexts under one scheduler and make duplicate per-context GPU
-  residency explicit in telemetry and budgets.
+- Replace independent pane contexts with one workspace WebGL2 compositor. Publish each 2D pane as a
+  typed viewport/scissor rectangle and keep one texture residency and upload authority.
 - Move labels and high-volume object/track geometry into retained GPU passes.
 - Preserve independent pane cameras, semantic revisions, and clipping.
-- Prototype a shared 2D compositor only if measured duplicate uploads dominate; adopt it only when
-  it wins the same correctness, layout, and end-to-end performance gates.
+- Keep browser WebGPU 3D on a separate surface driven by the same atomic layout revision; do not
+  introduce a GPU-to-CPU copying bridge between WebGPU and WebGL2.
 
 ### Stage 5 — transport copies and workers
 

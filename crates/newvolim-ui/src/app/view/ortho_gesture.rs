@@ -2,6 +2,7 @@
 
 use super::raw_plane_components::AnnotationDrag;
 use super::slice_pane::SliceNavigationGesture;
+use crate::app::services::plane_viewport::PlaneViewport;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::{GetValue, RwSignal, Set, SetValue, StoredValue, UpdateValue};
 
@@ -23,6 +24,10 @@ pub(in crate::app) struct OrthoGestureController {
     sam_pick_mode: StoredValue<Option<newvolim_protocol::SamMaskMode>>,
     sam_brush_cursor: RwSignal<Option<[f64; 2]>>,
     proof_paint_cursor: RwSignal<Option<[f64; 2]>>,
+    /// Immutable camera authority for a pointer gesture. Deriving every move from the gesture
+    /// origin makes a returning drag restore the exact focus bits; incrementally adding and
+    /// subtracting voxel deltas accumulated enough floating-point drift to cross tile boundaries.
+    pan_reference: StoredValue<Option<([i32; 2], PlaneViewport)>>,
 }
 
 pub(in crate::app) struct FinishedPointerGesture {
@@ -39,12 +44,25 @@ impl OrthoGestureController {
             sam_pick_mode: StoredValue::new(None),
             sam_brush_cursor: RwSignal::new(None),
             proof_paint_cursor: RwSignal::new(None),
+            pan_reference: StoredValue::new(None),
         }
     }
 
     pub(in crate::app) fn begin_pointer(self, pointer: i32) {
         self.navigation
             .update_value(|navigation| navigation.begin_pointer(pointer));
+    }
+
+    pub(in crate::app) fn set_pan_reference(self, client: [i32; 2], viewport: PlaneViewport) {
+        self.pan_reference.set_value(Some((client, viewport)));
+    }
+
+    pub(in crate::app) fn pan_focus(self, client: [i32; 2]) -> Option<[f64; 3]> {
+        let (origin, viewport) = self.pan_reference.get_value()?;
+        Some(viewport.focus_after_pan([
+            f64::from(client[0] - origin[0]),
+            f64::from(client[1] - origin[1]),
+        ]))
     }
 
     pub(in crate::app) fn tracks(self, pointer: i32) -> bool {
@@ -110,6 +128,7 @@ impl OrthoGestureController {
             was_panning,
         };
         self.pending_click.set_value(None);
+        self.pan_reference.set_value(None);
         Some(result)
     }
 
@@ -123,6 +142,7 @@ impl OrthoGestureController {
         self.pending_click.set_value(None);
         self.annotation_drag.set_value(None);
         self.sam_pick_mode.set_value(None);
+        self.pan_reference.set_value(None);
         true
     }
 

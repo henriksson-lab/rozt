@@ -12,12 +12,14 @@ use std::{
     rc::{Rc, Weak},
 };
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResourceCacheMetrics {
     pub entries: usize,
     pub bytes: usize,
     pub in_flight: usize,
     pub pinned: usize,
+    pub budget: usize,
 }
 
 pub struct ResourceCache<K, V> {
@@ -209,6 +211,12 @@ where
         }
     }
 
+    pub fn set_budget(&mut self, budget: usize) {
+        for evicted in self.policy.set_budget(budget) {
+            self.entries.remove(&evicted);
+        }
+    }
+
     pub fn metrics(&self) -> ResourceCacheMetrics {
         let metrics = self.policy.metrics();
         ResourceCacheMetrics {
@@ -216,6 +224,7 @@ where
             bytes: metrics.weight,
             in_flight: metrics.in_flight,
             pinned: metrics.pinned,
+            budget: metrics.budget,
         }
     }
 

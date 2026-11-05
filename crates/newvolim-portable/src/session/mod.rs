@@ -13,6 +13,7 @@ mod orchestration;
 
 pub use chunks::DatasetPixels;
 pub use model::{
+    InstanceAnnotationPrimitives,
     DepthScale, LocalSession, PalaceNativeScalarChannel, PalacePhysicalRay, SessionError,
     SessionSummary, PORTABLE_DEVICE_ACQUISITIONS,
 };

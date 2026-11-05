@@ -64,6 +64,83 @@ mod tests {
     };
 
     #[test]
+    fn mapped_primitive_spans_preserve_style_and_roll_back_failed_placement() {
+        let geometry = AnnotationGeometry::Polyline(vec![[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]]);
+        let mut source = AnnotationPrimitiveBatchBuilder::default();
+        source
+            .append_source(
+                AnnotationId(8),
+                [&geometry],
+                [10, 20, 30],
+                0.8,
+                true,
+                true,
+                OverlayStyle::new(1., 0.25).unwrap(),
+            )
+            .unwrap();
+        let source = source.finish();
+        let span = source.spans()[0];
+        let mut placed = AnnotationPrimitiveBatchBuilder::default();
+        placed
+            .append_mapped_span(
+                &source,
+                span,
+                AnnotationId(42),
+                |[x, y, z]| [-y + 10., x + 20., z + 30.],
+                Some([90, 80, 70]),
+                0.5,
+            )
+            .unwrap();
+        assert!(placed
+            .append_mapped_span(
+                &source,
+                span,
+                AnnotationId(43),
+                |p| if p[0] > 5. { [f64::NAN; 3] } else { p },
+                None,
+                1.
+            )
+            .is_err());
+        assert!(placed
+            .append_mapped_span(
+                &AnnotationPrimitiveBatch::default(),
+                span,
+                AnnotationId(44),
+                |p| p,
+                None,
+                1.
+            )
+            .is_err());
+        let placed = placed.finish();
+        assert_eq!(placed.spans().len(), 1);
+        assert_eq!(placed.primitives().len(), source.primitives().len());
+        assert_eq!(placed.spans()[0].annotation_id(), AnnotationId(42));
+        assert_eq!(placed.spans()[0].opacity(), 0.4);
+        assert!(placed.spans()[0].draw_through_volume());
+        match (placed.primitives()[0], source.primitives()[0]) {
+            (
+                OverlayPrimitive::Segment {
+                    start,
+                    end,
+                    radius,
+                    color_srgb,
+                },
+                OverlayPrimitive::Segment {
+                    radius: original_radius,
+                    ..
+                },
+            ) => {
+                assert_eq!(start, [8., 21., 33.]);
+                assert_eq!(end, [5., 24., 36.]);
+                assert_eq!(radius, original_radius);
+                assert_eq!(color_srgb, [90, 80, 70]);
+            }
+            _ => panic!("expected vessel segments"),
+        }
+        assert_eq!(source.spans()[0].annotation_id(), AnnotationId(8));
+    }
+
+    #[test]
     fn composition_plan_requires_exactly_one_declared_owner() {
         let semantic = CompositionSemantic::MaskVolumes;
         assert_eq!(

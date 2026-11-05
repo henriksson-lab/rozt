@@ -193,9 +193,12 @@ pub(crate) enum DatasetCommand {
         pyramid_shapes_xyz: Vec<[u32; 3]>,
     },
     TimeAxisLoaded(u32),
-    FocusMoved([f64; 3]),
-    CrosshairMoved([u32; 3]),
+    NavigationMoved {
+        focus: [f64; 3],
+        crosshair: [u32; 3],
+    },
     TimepointSelected(u32),
+    PlaneInteractionChanged(bool),
     PlaneZoomChanged {
         plane: OrthogonalPlane,
         zoom: f64,

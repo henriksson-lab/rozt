@@ -123,9 +123,7 @@ impl FrameSocketController {
             render.apply(crate::app::services::render_store::RenderCommand::BrowserRequestFinished);
             render
                 .apply(crate::app::services::render_store::RenderCommand::RequestTrackingFinished);
-            render.apply(
-                crate::app::services::render_store::RenderCommand::PresentedRequestAdvanced(0),
-            );
+            render.apply(crate::app::services::render_store::RenderCommand::FrameAdmissionReset);
             if !requests.accepts(&close_identity) {
                 return;
             }

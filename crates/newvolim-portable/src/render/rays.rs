@@ -142,6 +142,42 @@ pub fn portable_demand_world_rays(
     demand_world_ray_rows(basis, size, transform, minimum, maximum, 0, size.height)
 }
 
+/// Exact strided subset of the full frame's rays. Pixel centres and camera aspect use
+/// the original extent; rendering a smaller camera would produce different rays.
+pub(crate) fn portable_demand_world_rays_strided(
+    dimensions_xyz: [u32; 3],
+    size: FrameSize,
+    controls: CameraControls,
+    transform: newvolim_scene::LayerTransform,
+    minimum: [f32; 3],
+    maximum: [f32; 3],
+    stride: u32,
+) -> Result<Vec<palace_core::gpu::PortableRayInterval>, String> {
+    if stride == 0 {
+        return Err("ray sampling stride must be nonzero".into());
+    }
+    let basis = palace_frame::camera_ray_basis_for_geometry(
+        [dimensions_xyz[2], dimensions_xyz[1], dimensions_xyz[0]],
+        [
+            transform.scale[2].abs() as f32,
+            transform.scale[1].abs() as f32,
+            transform.scale[0].abs() as f32,
+        ],
+        controls,
+    )
+    .map_err(|error| error.to_string())?;
+    // Keep the established dense ray generator unchanged. Generate only sampled scanlines
+    // and retain their exact strided pixels; this also preserves its floating-point path.
+    let mut rays = Vec::with_capacity(
+        size.width.div_ceil(stride) as usize * size.height.div_ceil(stride) as usize,
+    );
+    for y in (0..size.height).step_by(stride as usize) {
+        let row = demand_world_ray_rows(basis, size, transform, minimum, maximum, y, y + 1)?;
+        rays.extend(row.into_iter().step_by(stride as usize));
+    }
+    Ok(rays)
+}
+
 fn demand_world_ray_rows(
     basis: palace_frame::CameraRayBasis,
     size: FrameSize,
@@ -336,4 +372,57 @@ pub fn portable_scene_world_rays(
                 .map_err(|error| error.to_string())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod strided_tests {
+    use super::*;
+    #[test]
+    fn strided_rays_are_exact_full_frame_pixels_including_parallel_and_edge_rows() {
+        let dimensions = [41, 65, 33];
+        let transform =
+            newvolim_scene::LayerTransform::new([1.3, 2.1, 0.7], [100., -25., 42.]).unwrap();
+        let (minimum, maximum) =
+            super::super::geometry::layer_world_box(transform, [0; 3], dimensions);
+        for (width, height) in [(65, 51), (320, 241)] {
+            let size = FrameSize::new(width, height).unwrap();
+            for controls in [
+                CameraControls::default(),
+                CameraControls {
+                    orientation: Some([0., -0.24740396, 0., 0.9689124]),
+                    zoom: 0.5,
+                    focus_xyz: Some([0.3, 0.7, 0.4]),
+                    ..CameraControls::default()
+                },
+            ] {
+                let full = portable_demand_world_rays(
+                    dimensions, size, controls, transform, minimum, maximum,
+                )
+                .unwrap();
+                for stride in [1, 8, 17] {
+                    let sparse = portable_demand_world_rays_strided(
+                        dimensions, size, controls, transform, minimum, maximum, stride,
+                    )
+                    .unwrap();
+                    let expected: Vec<_> = (0..height)
+                        .step_by(stride as usize)
+                        .flat_map(|y| {
+                            (0..width)
+                                .step_by(stride as usize)
+                                .map(move |x| (y * width + x) as usize)
+                        })
+                        .map(|i| full[i].words())
+                        .collect();
+                    assert_eq!(
+                        sparse.iter().map(|r| r.words()).collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+                assert!(portable_demand_world_rays_strided(
+                    dimensions, size, controls, transform, minimum, maximum, 0
+                )
+                .is_err());
+            }
+        }
+    }
 }

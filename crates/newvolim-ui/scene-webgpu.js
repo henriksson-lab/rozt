@@ -6,6 +6,48 @@
 window.newvolimSceneWebGpu = (function () {
   let gpu = null; // { adapter, device, pipeline, buffers, buffersBusy }
 
+  // Chrome 104 shipped WebGPU behind a flag with an older Tint WGSL reader. Keep Palace's
+  // canonical, current WGSL as the first choice and translate only the two syntax differences
+  // diagnosed on that reader if compilation fails. This can go away once the oldest supported
+  // browser accepts module-scope `const` and does not lex `x-1u` as a negative unsigned literal.
+  function legacyTintShader(code) {
+    return code
+      .replace(/^const (EMPTY|LOCATION_WORD_BITS|LOCATION_MAX_WORD):/gm, "let $1:")
+      .replace(/([A-Za-z0-9_)\]])-([0-9]+u)\b/g, "$1 - $2")
+      .replace(/\bvec3u\b/g, "vec3<u32>")
+      .replace(/\bvec3f\b/g, "vec3<f32>")
+      .replace(/\bvec4f\b/g, "vec4<f32>");
+  }
+
+  async function compileScenePipeline(gpuDevice, code, label) {
+    gpuDevice.pushErrorScope("validation");
+    let pipeline = null;
+    let caught = null;
+    try {
+      const module = gpuDevice.createShaderModule({ label, code });
+      if (typeof module.getCompilationInfo === "function") {
+        const compilation = await module.getCompilationInfo();
+        const errors = compilation.messages.filter(message => message.type === "error");
+        if (errors.length) {
+          caught = new Error(errors.map(message =>
+            `WGSL ${message.lineNum}:${message.linePos}: ${message.message}`
+          ).join("\n"));
+        }
+      }
+      if (!caught) {
+        pipeline = await gpuDevice.createComputePipelineAsync({
+          label: "scene pipeline",
+          layout: "auto",
+          compute: { module, entryPoint: "main" },
+        });
+      }
+    } catch (error) {
+      caught = error;
+    }
+    const validation = await gpuDevice.popErrorScope();
+    return { pipeline, error: validation || caught };
+  }
+
   async function adapter() {
     if (gpu && gpu.adapter) return gpu.adapter;
     if (!navigator.gpu) throw new Error("WebGPU is unavailable in this browser");
@@ -24,6 +66,7 @@ window.newvolimSceneWebGpu = (function () {
         if (gpu === owner && owner.device === created) {
           owner.device = null;
           owner.pipeline = null;
+          owner.presentPipeline = null;
           owner.buffers = null;
         }
       });
@@ -71,8 +114,22 @@ window.newvolimSceneWebGpu = (function () {
       gpuDevice.queue.writeBuffer(uniform, 0, params);
       const requests = storage("requests", "scene requests", new Uint32Array(requestCapacity).fill(0xffffffff), true);
       if (!owner.pipeline) {
-        const module = gpuDevice.createShaderModule({ label: "scene shader", code: window.newvolimSceneWebGpu.shader });
-        owner.pipeline = await gpuDevice.createComputePipelineAsync({ label: "scene pipeline", layout: "auto", compute: { module, entryPoint: "main" } });
+        const shader = window.newvolimSceneWebGpu.shader;
+        let compiled = await compileScenePipeline(gpuDevice, shader, "scene shader");
+        if (compiled.error) {
+          const legacyShader = legacyTintShader(shader);
+          if (legacyShader !== shader) {
+            const legacy = await compileScenePipeline(gpuDevice, legacyShader, "scene shader (legacy Tint)");
+            if (!legacy.error) compiled = legacy;
+            else {
+              const modernMessage = compiled.error.message || String(compiled.error);
+              const legacyMessage = legacy.error.message || String(legacy.error);
+              throw new Error(`WebGPU shader compilation failed. Current WGSL: ${modernMessage}\nLegacy Tint: ${legacyMessage}`);
+            }
+          }
+        }
+        if (compiled.error) throw new Error(compiled.error.message || String(compiled.error));
+        owner.pipeline = compiled.pipeline;
       }
       const pipeline = owner.pipeline;
       const outputReadback = buffer("outputReadback", "scene output readback", outputWords * 4, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
@@ -131,17 +188,39 @@ window.newvolimSceneWebGpu = (function () {
     context.configure({ device: gpuDevice, format, alphaMode: "opaque" });
     const texture = gpuDevice.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     gpuDevice.queue.writeTexture({ texture }, rgba, { bytesPerRow: width * 4 }, [width, height]);
-    const module = gpuDevice.createShaderModule({ code: `
-      @group(0) @binding(0) var frame: texture_2d<f32>;
-      @vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-        var positions = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-        return vec4f(positions[index], 0.0, 1.0);
+    if (!gpu.presentPipeline) {
+      gpuDevice.pushErrorScope("validation");
+      let pipeline = null;
+      let caught = null;
+      try {
+        const module = gpuDevice.createShaderModule({ code: `
+          @group(0) @binding(0) var frame: texture_2d<f32>;
+          @vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+            var positions = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+            return vec4<f32>(positions[index], 0.0, 1.0);
+          }
+          @fragment fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+            let texel = textureLoad(frame, vec2<i32>(position.xy), 0);
+            return vec4<f32>(texel.rgb, 1.0);
+          }` });
+        pipeline = await gpuDevice.createRenderPipelineAsync({
+          layout: "auto",
+          vertex: { module, entryPoint: "vertex" },
+          fragment: { module, entryPoint: "fragment", targets: [{ format }] },
+          primitive: { topology: "triangle-list" },
+        });
+      } catch (error) {
+        caught = error;
       }
-      @fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
-        let texel = textureLoad(frame, vec2u(position.xy), 0);
-        return vec4f(texel.rgb, 1.0);
-      }` });
-    const pipeline = gpuDevice.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "vertex" }, fragment: { module, entryPoint: "fragment", targets: [{ format }] }, primitive: { topology: "triangle-list" } });
+      const validation = await gpuDevice.popErrorScope();
+      if (validation || caught) {
+        texture.destroy();
+        const error = validation || caught;
+        throw new Error(`WebGPU presentation pipeline failed: ${error.message || String(error)}`);
+      }
+      gpu.presentPipeline = pipeline;
+    }
+    const pipeline = gpu.presentPipeline;
     const bindings = gpuDevice.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: texture.createView() }] });
     const encoder = gpuDevice.createCommandEncoder();
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });

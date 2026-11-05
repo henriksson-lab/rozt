@@ -95,6 +95,13 @@ impl PlaneViewport {
         focus
     }
 
+    /// Camera-visible reference coordinates, including placed images outside the primary array.
+    pub(in crate::app) fn unclipped_bounds(self) -> [f64; 4] {
+        let lo = self.screen_to_voxel([0., 0.]);
+        let hi = self.screen_to_voxel(self.pane_size);
+        [lo[0], lo[1], hi[0], hi[1]]
+    }
+
     pub(in crate::app) fn visible_bounds(self) -> [f64; 4] {
         let (h, v, _) = self.axes();
         let lo = self.screen_to_voxel([0.0, 0.0]);

@@ -11,6 +11,22 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Semantic identity of one admitted plane scene. Presentation recipes and camera state are
+/// intentionally absent. Keeping this tag beside the retained scene lets diagnostics and the
+/// renderer reject accidental source/cut/level mixing without reverse-engineering semantics from
+/// whatever subset of tiles happens to be resident.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::app) struct RawPlaneSceneTag {
+    pub(in crate::app) dataset_id: String,
+    pub(in crate::app) publication: u64,
+    pub(in crate::app) source_revision: String,
+    pub(in crate::app) plane: String,
+    pub(in crate::app) timepoint: u32,
+    pub(in crate::app) cut: u32,
+    pub(in crate::app) level: usize,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::app) struct PlaneDisplayKey {
     pub(in crate::app) channels: Vec<PlaneChannelDisplayKey>,
@@ -30,6 +46,18 @@ impl PlaneDisplayKey {
                 .iter()
                 .zip(&other.channels)
                 .all(|(left, right)| left.same_content(right))
+    }
+
+    /// Whether immutable label IDs remain valid. Selection, hover, isolation, opacity and outline
+    /// are presentation resources and must never invalidate scientific tile textures.
+    pub(in crate::app) fn same_label_content(&self, other: &Self) -> bool {
+        self.labels.len() == other.labels.len()
+            && self
+                .labels
+                .iter()
+                .zip(&other.labels)
+                .all(|(left, right)| left.same_content(right))
+            && self.label_content_revision == other.label_content_revision
     }
 }
 
@@ -69,6 +97,9 @@ impl PlaneChannelDisplayKey {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::app) struct PlaneLabelDisplayKey {
     pub(super) name: String,
+    pub(super) content_revision: String,
+    pub(super) shape_xyz: [u32; 3],
+    pub(super) levels: Vec<[u32; 3]>,
     pub(super) opacity: u32,
     pub(super) outline: bool,
     pub(super) isolate: bool,
@@ -76,6 +107,32 @@ pub(in crate::app) struct PlaneLabelDisplayKey {
     pub(super) hovered: Vec<u64>,
     pub(super) color_domain: Option<crate::label_map_compat::DomainId>,
     pub(super) identity_generation: Vec<(String, u64)>,
+}
+
+impl PlaneLabelDisplayKey {
+    fn same_content(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.content_revision == other.content_revision
+            && self.shape_xyz == other.shape_xyz
+            && self.levels == other.levels
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(in crate::app) struct RawLabelPresentationKey {
+    pub(in crate::app) tab_id: DatasetTabId,
+    pub(in crate::app) label: String,
+    pub(in crate::app) revision: u64,
+}
+
+/// Mutable label styling kept separate from immutable label-ID tile payloads. One compact lookup
+/// is shared by every visible tile of a label layer and can be replaced without uploading IDs.
+#[derive(Clone)]
+pub(in crate::app) struct RawLabelPresentation {
+    pub(in crate::app) key: RawLabelPresentationKey,
+    pub(in crate::app) selected: Arc<[u64]>,
+    pub(in crate::app) hovered: Arc<[u64]>,
+    pub(in crate::app) isolate: bool,
 }
 
 #[derive(Clone)]
@@ -98,24 +155,13 @@ pub(in crate::app) struct RawPlaneTile {
     pub(in crate::app) inverted: bool,
     pub(in crate::app) uv_rect: [f32; 4],
     pub(in crate::app) outline: bool,
+    pub(in crate::app) label_presentation: Option<RawLabelPresentation>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::app) enum RawTextureKey {
-    Source {
-        chunk: RawChunkKey,
-        local_cut: u32,
-    },
-    Label {
-        tile: RawLabelTileKey,
-        presentation_revision: u64,
-    },
-}
-
-impl RawTextureKey {
-    pub(in crate::app) fn webgl_key(&self) -> String {
-        format!("{self:?}")
-    }
+    Source { chunk: RawChunkKey, local_cut: u32 },
+    Label { tile: RawLabelTileKey },
 }
 
 #[derive(Clone)]
@@ -153,6 +199,7 @@ pub(in crate::app) struct RawPlaneContent {
     pub(in crate::app) windows: HashMap<(u64, u32), [f64; 2]>,
     pub(in crate::app) timepoint: u32,
     pub(in crate::app) batch_generation: u64,
+    pub(in crate::app) interaction_active: bool,
     pub(in crate::app) render_stream: newvolim_protocol::RenderStreamId,
     pub(in crate::app) owner_token: Option<CancellationToken>,
     pub(in crate::app) cache: RawChunkCache,
@@ -215,6 +262,39 @@ mod tests {
         changed.label_content_revision += 1;
         changed.label_presentation_revision += 1;
         assert!(original.same_intensity_content(&changed));
+    }
+
+    #[test]
+    fn label_content_ignores_presentation_but_rejects_content_revision() {
+        let mut original = display_key();
+        original.labels.push(PlaneLabelDisplayKey {
+            name: "cells".into(),
+            content_revision: "labels-r3".into(),
+            shape_xyz: [64, 64, 1],
+            levels: vec![[64, 64, 1]],
+            opacity: 1.0_f32.to_bits(),
+            outline: false,
+            isolate: false,
+            selected: Vec::new(),
+            hovered: Vec::new(),
+            color_domain: None,
+            identity_generation: Vec::new(),
+        });
+        let mut changed = original.clone();
+        assert!(original.same_label_content(&changed));
+        changed.label_presentation_revision += 1;
+        changed.labels[0].opacity = 0.25_f32.to_bits();
+        changed.labels[0].outline = true;
+        changed.labels[0].isolate = true;
+        changed.labels[0].selected = vec![7, 11];
+        changed.labels[0].hovered = vec![13];
+        assert!(original.same_label_content(&changed));
+        changed = original.clone();
+        changed.label_content_revision += 1;
+        assert!(!original.same_label_content(&changed));
+        changed = original.clone();
+        changed.labels[0].content_revision = "labels-r4".into();
+        assert!(!original.same_label_content(&changed));
     }
 
     #[test]

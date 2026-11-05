@@ -458,6 +458,7 @@ pub fn execute_scene_route_frame_for_display_with_markers_and_extensions(
     plan: &newvolim_render::planner::PlannedRender,
     extensions: &newvolim_render::RenderExtensions,
 ) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
+    let _profile = super::profile::Span::new("route", request.width, request.height);
     let registry = extensions.renderers();
     let descriptor = registry
         .by_backend(plan.backend)
@@ -843,7 +844,9 @@ fn execute_scene_route_backend_planned(
     adapter: &PortableRendererAdapter,
 ) -> Result<RouteFrame, RouteBackendFailure> {
     let renderer = adapter.renderer;
-    let packet = if adapter.execution == newvolim_render::RendererExecution::PortableDemand {
+    let packet = if adapter.execution == newvolim_render::RendererExecution::PortableDemand
+        || renderer == RouteRenderer::Palace
+    {
         None
     } else {
         Some(
@@ -894,17 +897,34 @@ fn execute_palace_scene(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     include_pick_rays: bool,
-    packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
+    _packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
 ) -> Result<RouteFrame, RouteBackendFailure> {
     let renderer = RouteRenderer::Palace;
     let fail = |message: String| RouteBackendFailure::internal(renderer, message);
-    let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
-    let scene = palace_dvr_scene_from_native_camera(packet).map_err(fail)?;
+    // A scene fallback must represent every visible source. The scalar chunk-region
+    // request is only an admission probe; rendering it as the full scene can silently
+    // omit tissue after camera rotation. Reuse full-level admission and its coarsening
+    // policy, with immutable world annotations composed by the adapter exactly once.
+    let (scene, table, rays, _) = super::demand::full_level_scene_inputs_fitting(session, request)
+        .map_err(|failure| RouteBackendFailure::from_failure(renderer, failure))?;
     let (attachments, _, _) =
-        palace_annotated_scene_on_adapter(session, request, &scene, None).map_err(fail)?;
+        palace_annotated_scene_on_adapter(session, request, &scene, Some(&table)).map_err(fail)?;
+    let rays = if include_pick_rays {
+        rays.iter()
+            .map(|ray| {
+                newvolim_render::PickRay::new(
+                    ray.origin().map(f64::from),
+                    ray.direction().map(f64::from),
+                )
+                .map_err(|error| fail(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     Ok(RouteFrame {
         attachments,
-        rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
+        rays,
         renderer,
     })
 }

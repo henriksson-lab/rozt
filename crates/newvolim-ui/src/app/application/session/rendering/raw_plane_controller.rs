@@ -2,18 +2,23 @@
 //! Part of the rendering feature boundary.
 
 use crate::app::services::http_client::retire_source_stream;
+use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::raw_plane_pipeline::{
-    build_raw_plane_tiles, progressive_raw_plane_tiles, raw_plane_display_key,
-    raw_plane_camera_frame, reproject_raw_plane_tiles, PlaneDisplayKey, RawPlaneState, RawPlaneTile,
-    RawTextureKey, RawTextureValues,
+    build_raw_plane_tiles, progressive_raw_plane_tiles, raw_plane_camera_frame,
+    raw_plane_display_key, reproject_raw_plane_tiles, restyle_raw_plane_label_tiles,
+    PlaneDisplayKey, RawPlaneSceneTag, RawPlaneState, RawPlaneTile, RawTextureKey,
+    RawTextureValues,
 };
 use crate::app::services::render_store::PaneRenderSession;
 use crate::dataset_workspace::DatasetTabId;
 use crate::plane_loading::RawChunkKey;
+use crate::plane_mapping::plane_tile_level_hysteretic;
+use crate::plane_renderer_model::SemanticFrontBuilding;
 use crate::resource_cache::PinGuard;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{OrthogonalPlane as Plane, SourceChunkValues};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -21,12 +26,11 @@ use std::sync::Arc;
 /// period. Pointer motion otherwise replaces three pane epochs at display refresh rate and turns
 /// useful shared-cache work into cancellation churn.
 const PLANE_FETCH_SETTLE_MS: u32 = 75;
-/// Give the browser one paint with the resident image before walking source plans and cache keys.
-/// A superseding gesture cancels this work, so continuous motion remains a presentation-only
-/// path instead of rebuilding every tile descriptor six times per linked 2x2 frame.
-const PLANE_CACHE_RECONCILE_MS: u32 = 20;
 const RAW_FIRST_BATCH_CHUNKS: usize = 4;
 const RAW_BULK_BATCH_CHUNKS: usize = 64;
+/// A semantic replacement remains off-screen until most requested intensity resources are ready.
+/// This prevents a new cut/level from replacing a useful front scene with a sparse black frame.
+const SEMANTIC_SCENE_SWAP_COVERAGE: f64 = 0.70;
 
 #[derive(Clone, PartialEq, Eq)]
 struct RawPlaneIdentity {
@@ -40,13 +44,27 @@ struct RawPlaneIdentity {
     cut: u32,
     focus_in_plane: [u64; 2],
     zoom: u64,
+    level: usize,
     pane_size: [u32; 2],
     batch_generation: u64,
     render_client: newvolim_protocol::RenderClientId,
+    interaction_active: bool,
     display_key: PlaneDisplayKey,
 }
 
 impl RawPlaneIdentity {
+    fn scene_tag(&self) -> RawPlaneSceneTag {
+        RawPlaneSceneTag {
+            dataset_id: self.tab_id.authority.dataset_id.to_string(),
+            publication: self.publication.get(),
+            source_revision: self.source_revision.clone(),
+            plane: self.plane.label().to_ascii_lowercase(),
+            timepoint: self.timepoint,
+            cut: self.cut,
+            level: self.level,
+        }
+    }
+
     /// Only an identical semantic plane may remain under a progressive redraw. Camera focus and
     /// zoom are intentionally absent: their existing world-space tiles can be reprojected. Label
     /// and LUT presentation are also absent from content compatibility; labels are rebuilt and
@@ -67,12 +85,233 @@ impl RawPlaneIdentity {
     fn same_cut(&self, previous: &Self) -> bool {
         self.cut == previous.cut
     }
+
+    fn accepts_label_fallback(&self, previous: &Self) -> bool {
+        self.same_cut(previous) && self.display_key.same_label_content(&previous.display_key)
+    }
 }
+
+/// Acquisition semantics only. Camera, backing extent, LUTs, and label presentation do not make
+/// intensity pixels a different plane; cut/time/source/level or source geometry do. Keeping this
+/// separate from `RawPlaneIdentity` prevents camera-only requests from becoming fake semantic
+/// replacements in the front/building reducer.
+#[derive(Clone)]
+struct RawPlaneSemantic(RawPlaneIdentity);
+
+impl PartialEq for RawPlaneSemantic {
+    fn eq(&self, other: &Self) -> bool {
+        let left = &self.0;
+        let right = &other.0;
+        left.tab_id == right.tab_id
+            && left.origin == right.origin
+            && left.dataset == right.dataset
+            && left.publication == right.publication
+            && left.source_revision == right.source_revision
+            && left.plane == right.plane
+            && left.timepoint == right.timepoint
+            && left.cut == right.cut
+            && left.level == right.level
+            && left.display_key.same_intensity_content(&right.display_key)
+    }
+}
+
+impl Eq for RawPlaneSemantic {}
 
 #[derive(Clone)]
 struct PresentedRawPlane {
     identity: RawPlaneIdentity,
     tiles: Vec<RawPlaneTile>,
+    /// True only when every intensity and visible-label resource for `identity` was admitted.
+    /// Geometric intensity coverage alone must not suppress unfinished label refinement.
+    complete: bool,
+}
+
+fn raw_plane_coverage(
+    exact_tiles: &[RawPlaneTile],
+    desired: &[crate::plane_loading::RawChunkRequest],
+    pane_size: [u32; 2],
+) -> f64 {
+    if desired.is_empty() {
+        return if exact_tiles.is_empty() { 0.0 } else { 1.0 };
+    }
+    let available = exact_tiles
+        .iter()
+        .filter(|tile| matches!(tile.key, RawTextureKey::Source { .. }))
+        .map(|tile| &tile.key)
+        .collect::<HashSet<_>>()
+        .len()
+        .min(desired.len());
+    let count_coverage = coverage_fraction(available, desired.len());
+
+    // Chunk count alone can admit a scene whose missing chunk is the one under the focus, which
+    // looks like a black flash despite nominal 70% coverage. Require the pane centre to be covered
+    // for every desired source pass. Completion still admits legitimate edge/outside-image views.
+    let desired_passes = desired
+        .iter()
+        .map(|request| (request.source.source.clone(), request.source.source_index))
+        .collect::<HashSet<_>>();
+    let centre = [pane_size[0] as f32 * 0.5, pane_size[1] as f32 * 0.5];
+    let covered_passes = exact_tiles
+        .iter()
+        .filter_map(|tile| {
+            if !frame_contains_screen_point(tile.screen_frame, centre) {
+                return None;
+            }
+            let RawTextureKey::Source { chunk, .. } = &tile.key else {
+                return None;
+            };
+            Some((chunk.source_identity().clone(), chunk.source_index()))
+        })
+        .collect::<HashSet<_>>();
+    if desired_passes.is_subset(&covered_passes) {
+        count_coverage
+    } else {
+        0.0
+    }
+}
+
+fn frame_contains_screen_point(frame: [f32; 6], point: [f32; 2]) -> bool {
+    let dx = point[0] - frame[0];
+    let dy = point[1] - frame[1];
+    let determinant = frame[2] * frame[5] - frame[3] * frame[4];
+    if determinant.abs() <= f32::EPSILON {
+        return false;
+    }
+    let u = (dx * frame[5] - dy * frame[4]) / determinant;
+    let v = (frame[2] * dy - frame[3] * dx) / determinant;
+    (-1.0e-4..=1.0001).contains(&u) && (-1.0e-4..=1.0001).contains(&v)
+}
+
+/// Whether immutable source tiles already cover the visible image rectangle in the new viewport.
+/// Pane corners are deliberately not the authority: a fitted image is commonly letterboxed, and
+/// requiring tiles in that empty area made every tiny camera gesture rebuild a tile plan.
+fn retained_tiles_cover_viewport(tiles: &[RawPlaneTile], viewport: PlaneViewport) -> bool {
+    let passes = tiles
+        .iter()
+        .filter_map(|tile| match &tile.key {
+            RawTextureKey::Source { chunk, .. } => {
+                Some((chunk.source_identity().clone(), chunk.source_index()))
+            }
+            RawTextureKey::Label { .. } => None,
+        })
+        .collect::<HashSet<_>>();
+    if passes.is_empty() {
+        return false;
+    }
+    let derived_or_comparison = passes.len() > 1
+        || tiles.iter().any(|tile| {
+            matches!(
+                &tile.key,
+                RawTextureKey::Source {
+                    chunk: crate::plane_loading::PlaneSampleId::Reslice(_),
+                    ..
+                }
+            )
+        });
+    let visible = if derived_or_comparison {
+        viewport.unclipped_bounds()
+    } else {
+        viewport.visible_bounds()
+    };
+    if visible[2] <= visible[0] || visible[3] <= visible[1] {
+        return true;
+    }
+    passes.into_iter().all(|pass| {
+        let rectangles = tiles
+            .iter()
+            .filter_map(|tile| {
+                let same_pass = match &tile.key {
+                    RawTextureKey::Source { chunk, .. } => {
+                        (chunk.source_identity().clone(), chunk.source_index()) == pass
+                    }
+                    RawTextureKey::Label { .. } => false,
+                };
+                same_pass.then(|| world_frame_bounds(tile.world_frame))
+            })
+            .collect::<Vec<_>>();
+        rectangles_cover(rectangles.as_slice(), visible)
+    })
+}
+
+fn world_frame_bounds(frame: [f64; 6]) -> [f64; 4] {
+    let corners = [
+        [frame[0], frame[1]],
+        [frame[0] + frame[2], frame[1] + frame[3]],
+        [frame[0] + frame[4], frame[1] + frame[5]],
+        [
+            frame[0] + frame[2] + frame[4],
+            frame[1] + frame[3] + frame[5],
+        ],
+    ];
+    corners.iter().fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |mut bounds, point| {
+            bounds[0] = bounds[0].min(point[0]);
+            bounds[1] = bounds[1].min(point[1]);
+            bounds[2] = bounds[2].max(point[0]);
+            bounds[3] = bounds[3].max(point[1]);
+            bounds
+        },
+    )
+}
+
+/// Exact union coverage for axis-aligned plane-tile rectangles. Plane chunks are axis-aligned in
+/// level-zero voxel coordinates; checking every y slab catches gaps that a point-sampling
+/// heuristic can miss.
+fn rectangles_cover(rectangles: &[[f64; 4]], target: [f64; 4]) -> bool {
+    const EPSILON: f64 = 1.0e-6;
+    let mut y_edges = vec![target[1], target[3]];
+    for rectangle in rectangles {
+        let lo = rectangle[1].max(target[1]);
+        let hi = rectangle[3].min(target[3]);
+        if hi > lo {
+            y_edges.extend([lo, hi]);
+        }
+    }
+    y_edges.sort_by(f64::total_cmp);
+    y_edges.dedup_by(|left, right| (*left - *right).abs() <= EPSILON);
+    y_edges.windows(2).all(|slab| {
+        let [slab_lo, slab_hi] = [slab[0], slab[1]];
+        if slab_hi - slab_lo <= EPSILON {
+            return true;
+        }
+        let mut intervals = rectangles
+            .iter()
+            .filter(|rectangle| {
+                rectangle[1] <= slab_lo + EPSILON && rectangle[3] >= slab_hi - EPSILON
+            })
+            .filter_map(|rectangle| {
+                let lo = rectangle[0].max(target[0]);
+                let hi = rectangle[2].min(target[2]);
+                (hi > lo).then_some([lo, hi])
+            })
+            .collect::<Vec<_>>();
+        intervals.sort_by(|left, right| left[0].total_cmp(&right[0]));
+        let mut covered_to = target[0];
+        for interval in intervals {
+            if interval[0] > covered_to + EPSILON {
+                return false;
+            }
+            covered_to = covered_to.max(interval[1]);
+            if covered_to >= target[2] - EPSILON {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn coverage_fraction(available: usize, desired: usize) -> f64 {
+    if desired == 0 {
+        f64::from(available > 0)
+    } else {
+        available.min(desired) as f64 / desired as f64
+    }
 }
 
 /// Presentation status is deliberately separate from the framebuffer. Loading and failures are
@@ -104,16 +343,17 @@ impl RawPlaneLoadStatus {
 
 #[derive(Clone)]
 pub(in crate::app) struct RawPlanePresentationPort {
-    present: Rc<dyn Fn(u32, u32, &[RawPlaneTile], bool) -> Result<(), String>>,
+    present: Rc<dyn Fn(u32, u32, &[RawPlaneTile], &RawPlaneSceneTag, bool) -> Result<(), String>>,
     camera: Rc<dyn Fn(u32, u32, [f32; 6]) -> Result<bool, String>>,
-    texture_resident: Rc<dyn Fn(&str) -> bool>,
+    texture_resident: Rc<dyn Fn(&RawTextureKey) -> bool>,
 }
 
 impl RawPlanePresentationPort {
     pub(in crate::app) fn new(
-        present: impl Fn(u32, u32, &[RawPlaneTile], bool) -> Result<(), String> + 'static,
+        present: impl Fn(u32, u32, &[RawPlaneTile], &RawPlaneSceneTag, bool) -> Result<(), String>
+            + 'static,
         camera: impl Fn(u32, u32, [f32; 6]) -> Result<bool, String> + 'static,
-        texture_resident: impl Fn(&str) -> bool + 'static,
+        texture_resident: impl Fn(&RawTextureKey) -> bool + 'static,
     ) -> Self {
         Self {
             present: Rc::new(present),
@@ -127,12 +367,13 @@ impl RawPlanePresentationPort {
         width: u32,
         height: u32,
         tiles: &[RawPlaneTile],
+        semantic: &RawPlaneSceneTag,
         upload: bool,
     ) -> Result<(), String> {
-        (self.present)(width, height, tiles, upload)
+        (self.present)(width, height, tiles, semantic, upload)
     }
 
-    fn texture_resident(&self, key: &str) -> bool {
+    fn texture_resident(&self, key: &RawTextureKey) -> bool {
         (self.texture_resident)(key)
     }
 
@@ -166,12 +407,14 @@ pub(in crate::app) struct RawPlaneController {
     /// and shared-focus signals wake every pane when one member changes; this identity prevents
     /// unchanged panes from turning that notification into cache scans and transport epochs.
     last_input: StoredValue<Option<RawPlaneIdentity>, LocalStorage>,
+    semantic_scene: StoredValue<SemanticFrontBuilding<RawPlaneSemantic>, LocalStorage>,
     active_stream: StoredValue<
         Option<(
             String,
             String,
             newvolim_protocol::RenderClientId,
             newvolim_protocol::RenderStreamId,
+            u64,
         )>,
         LocalStorage,
     >,
@@ -185,6 +428,7 @@ impl RawPlaneController {
             pinned: StoredValue::new_local(Vec::new()),
             last_exact: StoredValue::new_local(None),
             last_input: StoredValue::new_local(None),
+            semantic_scene: StoredValue::new_local(SemanticFrontBuilding::default()),
             active_stream: StoredValue::new_local(None),
             status: RwSignal::new(None),
         }
@@ -218,6 +462,22 @@ impl RawPlaneController {
     ) {
         self.activate_stream(&state);
         let (h_axis, v_axis, _) = plane.axes();
+        let previous = self.last_exact.get_value();
+        let previous_level = previous.as_ref().and_then(|presented| {
+            (presented.identity.tab_id == state.tab_id
+                && presented.identity.source_revision == state.source_revision
+                && presented.identity.plane == plane)
+                .then_some(presented.identity.level)
+        });
+        let level = plane_tile_level_hysteretic(
+            plane,
+            state.shape_xyz,
+            &state.pyramid_shapes_xyz,
+            pane_size,
+            state.zoom,
+            state.spacing_xyz,
+            previous_level,
+        );
         let identity = RawPlaneIdentity {
             tab_id: state.tab_id.clone(),
             origin: state.origin.clone(),
@@ -229,34 +489,52 @@ impl RawPlaneController {
             cut,
             focus_in_plane: [state.focus[h_axis].to_bits(), state.focus[v_axis].to_bits()],
             zoom: state.zoom.to_bits(),
+            level,
             pane_size,
             batch_generation: state.batch_generation,
             render_client: state.render_client,
+            interaction_active: state.interaction_active,
             display_key: raw_plane_display_key(&state),
         };
         if self.last_input.get_value().as_ref() == Some(&identity) {
             return;
         }
+        let desired_scene_tag = identity.scene_tag();
         self.last_input.set_value(Some(identity.clone()));
-        let previous = self.last_exact.get_value();
+        let semantic = RawPlaneSemantic(identity.clone());
         let same_cut_fallback = previous.as_ref().is_some_and(|presented| {
             identity.accepts_visual_fallback(&presented.identity)
                 && identity.same_cut(&presented.identity)
         });
+        let mut holding_front = self.desire_semantic_scene(semantic.clone());
         let mut progressive_fallback = None;
         if let Some(mut fallback) = previous
             .clone()
             .filter(|presented| identity.accepts_visual_fallback(&presented.identity))
         {
+            // A compatible front may be reprojected immediately, including across pyramid
+            // levels, but only an exact semantic match proves that refinement is already done.
+            // Conflating those two facts made a coarse front suppress the finer-level request
+            // after zooming: it covered the pane geometrically, so the controller returned even
+            // though `identity.level` had changed.
+            let fallback_is_desired_semantic =
+                RawPlaneSemantic(fallback.identity.clone()) == semantic;
+            let fallback_is_exact_viewport = fallback_is_desired_semantic
+                && identity.focus_in_plane == fallback.identity.focus_in_plane
+                && identity.zoom == fallback.identity.zoom
+                && identity.pane_size == fallback.identity.pane_size;
+            let fallback_scene_tag = fallback.identity.scene_tag();
+            let labels_remain_valid = identity.accepts_label_fallback(&fallback.identity);
             let retained_camera = identity.same_cut(&fallback.identity)
                 && identity.display_key == fallback.identity.display_key;
-            fallback
-                .tiles
-                .retain(|tile| matches!(tile.values, RawTextureValues::Source(_)));
+            fallback.tiles.retain(|tile| {
+                matches!(tile.values, RawTextureValues::Source(_)) || labels_remain_valid
+            });
             crate::app::services::raw_plane_pipeline::restyle_raw_plane_intensity_tiles(
                 &state,
                 &mut fallback.tiles,
             );
+            restyle_raw_plane_label_tiles(&state, &mut fallback.tiles);
             // Camera-only changes keep the same semantic slice, so its world-space tiles can be
             // reprojected exactly. When another linked pane changes this pane's cut, retain the
             // old pixels only as an explicitly stale placeholder until the first exact tile is
@@ -278,42 +556,100 @@ impl RawPlaneController {
                                 pane_size[0],
                                 pane_size[1],
                                 &fallback.tiles,
+                                &fallback_scene_tag,
                                 true,
                             )
                         }
                     })
             } else {
-                presentation.present(pane_size[0], pane_size[1], &fallback.tiles, false)
+                presentation.present(
+                    pane_size[0],
+                    pane_size[1],
+                    &fallback.tiles,
+                    &fallback_scene_tag,
+                    false,
+                )
             };
             if let Err(message) = presented {
+                self.fail_semantic_scene(&semantic);
                 self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
                 return;
             }
-            if !fallback.tiles.is_empty() {
-                progressive_fallback = Some(fallback.tiles);
+            // Camera and display-only edits are both complete when the exact semantic resources
+            // already cover the visible image. A LUT edit may reinstall per-tile uniforms, but it
+            // must not rebuild the source plan or refetch/upload immutable scientific values.
+            // Label content is a separate immutable resource domain: showing a new label cannot
+            // be declared complete merely because intensity tiles cover the viewport.
+            let retained_covers_pane = fallback_is_desired_semantic
+                && labels_remain_valid
+                && fallback.complete
+                && !fallback.tiles.is_empty()
+                && (fallback_is_exact_viewport
+                    || PlaneViewport::new(
+                        plane,
+                        cut,
+                        pane_size.map(f64::from),
+                        state.shape_xyz,
+                        state.spacing_xyz,
+                        state.focus,
+                        state.zoom,
+                    )
+                    .is_some_and(|viewport| {
+                        retained_tiles_cover_viewport(&fallback.tiles, viewport)
+                    }));
+            // Coarse/fine resources from the same slice are compatible progressive coverage.
+            // Pixels from a different cut are only a stale admitted front; putting them inside
+            // the new scene would create a mixed-cut framebuffer and then falsely tag it as the
+            // requested cut.
+            if !fallback.tiles.is_empty() && same_cut_fallback {
+                progressive_fallback = Some(fallback.tiles.clone());
+            }
+            if fallback_is_desired_semantic {
+                self.presented_semantic_scene(&semantic);
+                holding_front = false;
+            }
+            if retained_covers_pane {
+                self.last_exact.set_value(Some(PresentedRawPlane {
+                    identity,
+                    tiles: fallback.tiles,
+                    complete: true,
+                }));
+                self.status.set(None);
+                return;
             }
             self.status.set(Some(RawPlaneLoadStatus::Updating));
         } else {
-            // A different cut, timepoint, dataset publication, plane or display recipe is not a
-            // legal fallback. Clear it explicitly so a fast annotation overlay cannot appear over
-            // stale pixels while the new semantic plane is loading.
-            if previous.is_some() {
-                if let Err(message) = presentation.present(pane_size[0], pane_size[1], &[], false) {
-                    self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
-                    return;
-                }
-            }
-            self.status.set(Some(RawPlaneLoadStatus::Loading));
+            // A different cut/time/source cannot contribute pixels to the new semantic scene, but
+            // it remains the admitted front while the replacement builds. It is never mixed into
+            // the replacement and the loading badge makes its temporary staleness explicit.
+            self.status.set(Some(if holding_front {
+                RawPlaneLoadStatus::Updating
+            } else {
+                RawPlaneLoadStatus::Loading
+            }));
         }
         let has_fallback = progressive_fallback.is_some();
+        let has_visible_front = has_fallback || holding_front;
+        if state.interaction_active && has_visible_front {
+            // The retained scene accepted the current camera above. Pointer motion is not an
+            // acquisition command: waiting for pointer-up avoids planning/fetching resources that
+            // are stale before they arrive, while presentation continues at display cadence.
+            self.status.set(None);
+            return;
+        }
+        let semantic_swap_coverage = if same_cut_fallback {
+            SEMANTIC_SCENE_SWAP_COVERAGE
+        } else {
+            1.0
+        };
         let token = self.pane_session.request(identity.clone(), "webgl-plane");
         let cancellation = self.pane_session.begin();
         spawn_local(async move {
             let draw_cache = state.cache.clone();
-            let resident = |key: &str| presentation.texture_resident(key);
+            let resident = |key: &RawTextureKey| presentation.texture_resident(key);
             let retrying = || {
                 if self.pane_session.accepts(token, &identity) {
-                    self.status.set(Some(if has_fallback {
+                    self.status.set(Some(if has_visible_front {
                         RawPlaneLoadStatus::UpdatingRetrying
                     } else {
                         RawPlaneLoadStatus::LoadingRetrying
@@ -321,7 +657,12 @@ impl RawPlaneController {
                 }
             };
             if has_fallback && same_cut_fallback {
-                gloo_timers::future::TimeoutFuture::new(PLANE_CACHE_RECONCILE_MS).await;
+                // Keep continuous pointer input presentation-only. Cache reconciliation still
+                // walks the complete source plan and allocates tile descriptors, so beginning it
+                // after a shorter, separate delay made fast pans contend with WebGL presentation
+                // even when every needed byte was resident. One quiet-period boundary now owns
+                // all acquisition work.
+                gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
                 if !self.pane_session.accepts(token, &identity) {
                     return;
                 }
@@ -331,6 +672,7 @@ impl RawPlaneController {
                 plane,
                 cut,
                 pane_size,
+                identity.level,
                 &resident,
                 false,
                 None,
@@ -342,8 +684,9 @@ impl RawPlaneController {
                 Ok((width, height, tiles, desired, complete))
                     if self.pane_session.accepts(token, &identity) && complete =>
                 {
-                    match presentation.present(width, height, &tiles, true) {
+                    match presentation.present(width, height, &tiles, &desired_scene_tag, true) {
                         Ok(_) => {
+                            self.presented_semantic_scene(&semantic);
                             self.accept_complete(
                                 token,
                                 identity.clone(),
@@ -357,12 +700,20 @@ impl RawPlaneController {
                     return;
                 }
                 Ok((_, _, _, _, true)) => return,
-                Ok((width, height, tiles, _, false)) => {
+                Ok((width, height, tiles, desired, false)) => {
                     let draw_tiles =
                         progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, false);
-                    if !draw_tiles.is_empty() {
-                        if let Err(message) = presentation.present(width, height, &draw_tiles, true)
-                        {
+                    let replacement_admitted =
+                        raw_plane_coverage(&tiles, &desired, pane_size) >= semantic_swap_coverage;
+                    let can_swap = self.can_present_semantic_scene(&semantic, replacement_admitted);
+                    if can_swap && !draw_tiles.is_empty() {
+                        if let Err(message) = presentation.present(
+                            width,
+                            height,
+                            &draw_tiles,
+                            &desired_scene_tag,
+                            true,
+                        ) {
                             self.fail(token, &identity, message);
                             return;
                         }
@@ -373,7 +724,9 @@ impl RawPlaneController {
                             &draw_tiles,
                             &draw_cache,
                         );
+                        self.presented_semantic_scene(&semantic);
                         progressive_fallback = Some(draw_tiles);
+                        holding_front = false;
                     }
                 }
                 Err(message) => {
@@ -386,14 +739,9 @@ impl RawPlaneController {
             if !self.pane_session.accepts(token, &identity) {
                 return;
             }
-            gloo_timers::future::TimeoutFuture::new(
-                PLANE_FETCH_SETTLE_MS.saturating_sub(if has_fallback && same_cut_fallback {
-                    PLANE_CACHE_RECONCILE_MS
-                } else {
-                    0
-                }),
-            )
-            .await;
+            if !(has_fallback && same_cut_fallback) {
+                gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
+            }
             if !self.pane_session.accepts(token, &identity) {
                 return;
             }
@@ -404,6 +752,7 @@ impl RawPlaneController {
                     plane,
                     cut,
                     pane_size,
+                    identity.level,
                     &resident,
                     true,
                     Some(batch_chunks),
@@ -423,10 +772,25 @@ impl RawPlaneController {
                 };
                 let draw_tiles =
                     progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
-                if let Err(message) = presentation.present(width, height, &draw_tiles, true) {
+                if holding_front
+                    && !complete
+                    && !self.can_present_semantic_scene(
+                        &semantic,
+                        raw_plane_coverage(&tiles, &desired, pane_size) >= semantic_swap_coverage,
+                    )
+                {
+                    batch_chunks = RAW_BULK_BATCH_CHUNKS;
+                    gloo_timers::future::TimeoutFuture::new(0).await;
+                    continue;
+                }
+                if let Err(message) =
+                    presentation.present(width, height, &draw_tiles, &desired_scene_tag, true)
+                {
                     self.fail(token, &identity, message);
                     return;
                 }
+                self.presented_semantic_scene(&semantic);
+                holding_front = false;
                 if complete || !draw_tiles.is_empty() {
                     self.status.set(None);
                 }
@@ -447,14 +811,29 @@ impl RawPlaneController {
         token: crate::lifecycle::RequestToken,
         identity: RawPlaneIdentity,
         tiles: Vec<RawPlaneTile>,
-        desired: Vec<crate::plane_loading::RawChunkRequest>,
+        _desired: Vec<crate::plane_loading::RawChunkRequest>,
         cache: &crate::plane_loading::RawChunkCache,
     ) {
         self.last_exact.set_value(Some(PresentedRawPlane {
             identity: identity.clone(),
             tiles,
+            complete: true,
         }));
-        let next_pins = desired.iter().map(|request| cache.pin(request)).collect();
+        let next_pins = self.last_exact.with_value(|scene| {
+            scene
+                .as_ref()
+                .map(|scene| {
+                    scene
+                        .tiles
+                        .iter()
+                        .filter_map(|tile| match &tile.key {
+                            RawTextureKey::Source { chunk, .. } => Some(cache.pin_key(chunk)),
+                            RawTextureKey::Label { .. } => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
         let _ = self.pinned.try_update_value(|current| *current = next_pins);
         self.status.set(None);
         self.pane_session.presenting(token, &identity);
@@ -478,6 +857,7 @@ impl RawPlaneController {
             self.last_exact.set_value(Some(PresentedRawPlane {
                 identity: identity.clone(),
                 tiles: exact_tiles,
+                complete: false,
             }));
         }
         let next_pins = presented_tiles
@@ -499,7 +879,37 @@ impl RawPlaneController {
         message: String,
     ) {
         self.pane_session.fail(token, identity, message.clone());
+        self.fail_semantic_scene(&RawPlaneSemantic(identity.clone()));
         self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
+    }
+
+    fn desire_semantic_scene(self, semantic: RawPlaneSemantic) -> bool {
+        let mut state = self.semantic_scene.get_value();
+        let holding = state.desire(semantic);
+        self.semantic_scene.set_value(state);
+        holding
+    }
+
+    fn can_present_semantic_scene(
+        self,
+        semantic: &RawPlaneSemantic,
+        replacement_admitted: bool,
+    ) -> bool {
+        self.semantic_scene
+            .get_value()
+            .can_present(semantic, replacement_admitted)
+    }
+
+    fn presented_semantic_scene(self, semantic: &RawPlaneSemantic) {
+        let mut state = self.semantic_scene.get_value();
+        state.presented(semantic);
+        self.semantic_scene.set_value(state);
+    }
+
+    fn fail_semantic_scene(self, semantic: &RawPlaneSemantic) {
+        let mut state = self.semantic_scene.get_value();
+        state.failed(semantic);
+        self.semantic_scene.set_value(state);
     }
 
     fn activate_stream(self, state: &RawPlaneState) {
@@ -508,6 +918,7 @@ impl RawPlaneController {
             state.dataset.clone(),
             state.render_client,
             state.render_stream,
+            state.batch_generation,
         );
         if self.active_stream.get_value().as_ref() != Some(&stream) {
             self.retire_active_stream();
@@ -526,13 +937,24 @@ impl RawPlaneController {
         self.suspend();
         self.pinned.update_value(Vec::clear);
         self.last_exact.set_value(None);
+        self.semantic_scene
+            .update_value(SemanticFrontBuilding::clear);
     }
 
     fn retire_active_stream(self) {
-        if let Some((origin, dataset, render_client, stream)) = self.active_stream.get_value() {
+        if let Some((origin, dataset, render_client, stream, generation)) =
+            self.active_stream.get_value()
+        {
             self.active_stream.set_value(None);
             spawn_local(async move {
-                let _ = retire_source_stream(&origin, &dataset, render_client, stream, None).await;
+                let _ = retire_source_stream(
+                    &origin,
+                    &dataset,
+                    render_client,
+                    stream,
+                    Some(generation),
+                )
+                .await;
             });
         }
     }
@@ -542,7 +964,9 @@ impl RawPlaneController {
 mod tests {
     use super::*;
     use crate::dataset_workspace::DatasetAuthority;
+    use crate::plane_loading::{PlaneFragmentId, StoredBlockSourceId};
     use std::num::NonZeroU64;
+    use std::sync::Arc;
 
     fn identity() -> RawPlaneIdentity {
         let publication = newvolim_protocol::PinnedDatasetVersion::new(
@@ -571,15 +995,62 @@ mod tests {
             cut: 12,
             focus_in_plane: [0.0_f64.to_bits(), 0.0_f64.to_bits()],
             zoom: 1.0_f64.to_bits(),
+            level: 0,
             pane_size: [512, 512],
             batch_generation: 1,
             render_client: newvolim_protocol::RenderClientId::new(1),
+            interaction_active: false,
             display_key: PlaneDisplayKey {
                 channels: Vec::new(),
                 labels: Vec::new(),
                 label_content_revision: 4,
                 label_presentation_revision: 5,
             },
+        }
+    }
+
+    fn source_tile(frame: [f32; 6], source_index: u32) -> RawPlaneTile {
+        let identity = identity();
+        let authority = identity.tab_id.authority.clone();
+        RawPlaneTile {
+            key: RawTextureKey::Source {
+                chunk: PlaneFragmentId {
+                    authority: authority.clone(),
+                    source: StoredBlockSourceId {
+                        source: newvolim_protocol::SourceIdentity {
+                            dataset_id: authority.dataset_id,
+                            publication: authority.publication,
+                            source_revision: authority.source_revision,
+                            layer_instance: "primary".into(),
+                            timepoint: 0,
+                        },
+                        level: 0,
+                        source_index,
+                        scalar_encoding: 8,
+                        chunk_index: 0,
+                    },
+                    plane: Plane::Xy as u8,
+                    source_cut: 12,
+                    crop_uv: None,
+                }
+                .into(),
+                local_cut: 0,
+            },
+            values: RawTextureValues::Source(Arc::new(SourceChunkValues::U8(Arc::from(vec![
+                0_u8;
+                4
+            ])))),
+            width: 2,
+            height: 2,
+            world_frame: frame.map(f64::from),
+            screen_frame: frame,
+            window: [0.0, 255.0],
+            color: [1.0; 3],
+            opacity: 1.0,
+            inverted: false,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            outline: false,
+            label_presentation: None,
         }
     }
 
@@ -614,5 +1085,91 @@ mod tests {
             current.accepts_visual_fallback(&different),
             "label presentation changes must retain immutable intensity pixels"
         );
+        assert!(current.accepts_label_fallback(&current));
+        assert!(
+            current.accepts_label_fallback(&different),
+            "presentation-only changes retain and restyle immutable label IDs"
+        );
+        different = current.clone();
+        different.cut += 1;
+        assert!(!current.accepts_label_fallback(&different));
+    }
+
+    #[test]
+    fn semantic_scene_swap_uses_bounded_current_coverage() {
+        assert_eq!(coverage_fraction(0, 10), 0.0);
+        assert_eq!(coverage_fraction(7, 10), SEMANTIC_SCENE_SWAP_COVERAGE);
+        assert_eq!(coverage_fraction(20, 10), 1.0);
+        assert_eq!(coverage_fraction(1, 0), 1.0);
+        assert!(frame_contains_screen_point(
+            [10.0, 20.0, 100.0, 0.0, 0.0, 80.0],
+            [60.0, 60.0]
+        ));
+        assert!(!frame_contains_screen_point(
+            [10.0, 20.0, 100.0, 0.0, 0.0, 80.0],
+            [160.0, 60.0]
+        ));
+    }
+
+    #[test]
+    fn warm_camera_reuses_only_when_every_source_pass_covers_visible_image() {
+        let viewport = PlaneViewport::new(
+            Plane::Xy,
+            0,
+            [512.0, 512.0],
+            [512, 512, 1],
+            [1.0; 3],
+            [256.0, 256.0, 0.0],
+            1.0,
+        )
+        .unwrap();
+        let covering = [0.0, 0.0, 512.0, 0.0, 0.0, 512.0];
+        assert!(retained_tiles_cover_viewport(
+            &[source_tile(covering, 0)],
+            viewport
+        ));
+        assert!(retained_tiles_cover_viewport(
+            &[source_tile(covering, 0), source_tile(covering, 1)],
+            viewport
+        ));
+
+        let left_half = [0.0, 0.0, 256.0, 0.0, 0.0, 512.0];
+        assert!(!retained_tiles_cover_viewport(
+            &[source_tile(left_half, 0)],
+            viewport
+        ));
+        assert!(!retained_tiles_cover_viewport(
+            &[source_tile(covering, 0), source_tile(left_half, 1)],
+            viewport
+        ));
+        assert!(!retained_tiles_cover_viewport(&[], viewport));
+
+        let top_left = [0.0, 0.0, 256.0, 0.0, 0.0, 256.0];
+        let top_right = [256.0, 0.0, 256.0, 0.0, 0.0, 256.0];
+        let bottom = [0.0, 256.0, 512.0, 0.0, 0.0, 256.0];
+        assert!(retained_tiles_cover_viewport(
+            &[
+                source_tile(top_left, 0),
+                source_tile(top_right, 0),
+                source_tile(bottom, 0),
+            ],
+            viewport
+        ));
+
+        let letterboxed = PlaneViewport::new(
+            Plane::Xy,
+            0,
+            [512.0, 512.0],
+            [512, 256, 1],
+            [1.0; 3],
+            [256.0, 128.0, 0.0],
+            1.0,
+        )
+        .unwrap();
+        let image = [0.0, 0.0, 512.0, 0.0, 0.0, 256.0];
+        assert!(retained_tiles_cover_viewport(
+            &[source_tile(image, 0)],
+            letterboxed
+        ));
     }
 }

@@ -12,6 +12,7 @@ use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::raw_plane_pipeline::{RawLabelLayer, RawPlaneContent, RawPlaneState};
 use crate::app::view::channel_components::{ChannelColorPicker, ContrastRange};
 use crate::app::view::metadata_components::metadata_property_text;
+use crate::app::view::plane_gl_renderer::{PlaneGlWorkspace, PlaneGlWorkspaceCanvas};
 use crate::app::view::slice_pane::{
     wheel_zoom, SliceNavigationGesture, SlicePaneCapabilities, SlicePaneChrome,
     SlicePaneImageSource, SlicePaneSurface,
@@ -99,6 +100,7 @@ fn AnalysisChannelRow(
 fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
     let session = expect_context::<Session>();
     let plane = controller.plane();
+    let pane_id = controller.pane_id();
     let image = controller.image();
     let descriptor = image.descriptor();
     let dataset_route = image.dataset_route();
@@ -176,9 +178,8 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                     windows: windows.get(),
                     timepoint: timepoint.get(),
                     batch_generation: pane_generation,
-                    render_stream: newvolim_protocol::RenderStreamId::analysis_pane(
-                        controller.pane_id().0,
-                    ),
+                    interaction_active: false,
+                    render_stream: newvolim_protocol::RenderStreamId::analysis_pane(pane_id.0),
                     owner_token: Some(pane_owner.with_value(|owner| owner.token())),
                     cache: cache.clone(),
                     labels,
@@ -191,7 +192,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
             cut.get(),
         ))
     });
-    view! { <SlicePaneSurface plane=plane source=SlicePaneImageSource::Raw { source }/> }
+    view! { <SlicePaneSurface plane=plane source=SlicePaneImageSource::Raw { pane_id, source }/> }
 }
 
 #[component]
@@ -200,6 +201,10 @@ fn ImagePaneCore(
     inspector: AnalysisInspectorController,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
+    let plane_workspace = PlaneGlWorkspace::new();
+    provide_context(StoredValue::<PlaneGlWorkspace, LocalStorage>::new_local(
+        plane_workspace.clone(),
+    ));
     let pane_id = controller.pane_id();
     let image_controller = controller.clone();
     let image = controller.image();
@@ -291,6 +296,7 @@ fn ImagePaneCore(
             on:pointerup=move |ev| { navigation.update_value(|gesture| { gesture.finish(ev.pointer_id()); }); }
             on:pointercancel=move |ev| { navigation.update_value(|gesture| { gesture.cancel(ev.pointer_id()); }); }
             on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default() on:wheel=on_wheel>
+            <PlaneGlWorkspaceCanvas workspace=plane_workspace/>
             <AnalysisRawPlaneCanvas controller=image_controller/>
             <SlicePaneChrome
                 plane=Plane::Xy

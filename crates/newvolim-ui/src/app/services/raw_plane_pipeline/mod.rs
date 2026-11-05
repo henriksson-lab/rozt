@@ -1,23 +1,26 @@
 //! Shared raw-plane planning, cache, and transport pipeline.
 mod model;
+mod reslice;
 
 use model::{PlaneChannelDisplayKey, PlaneLabelDisplayKey};
 pub(in crate::app) use model::{
-    PlaneDisplayKey, RawLabelLayer, RawPlaneContent, RawPlaneState, RawPlaneTile, RawTextureKey,
-    RawTextureValues,
+    PlaneDisplayKey, RawLabelLayer, RawLabelPresentation, RawLabelPresentationKey, RawPlaneContent,
+    RawPlaneSceneTag, RawPlaneState, RawPlaneTile, RawTextureKey, RawTextureValues,
 };
 
 use crate::app::core::plane_support::label_supports_plane;
-use crate::app::services::chunk_transport::CHUNKS_PER_REQUEST;
-use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
+use crate::app::services::http_client::{get_route_bytes, post_route, post_route_array_buffer};
 use crate::app::services::plane_viewport::PlaneViewport;
+use crate::app::services::source_decode_worker::{
+    decode_in_worker, worker_decode_enabled, SourceDecodeAuthority, WORKER_MIN_WIRE_BYTES,
+};
 use crate::lifecycle::CancellationToken;
 use crate::plane_loading::{
-    plane_transport_crops, RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey,
+    plane_transport_crops, DecodedResource, RawChunkCache, RawChunkKey, RawChunkRequest,
+    SourcePlanKey,
 };
 use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
-use crate::plane_mapping::plane_tile_level;
-use crate::plane_mapping::PlaneLayerMapping;
+use crate::plane_mapping::{pyramid_level_matching_reference, PlaneLayerMapping};
 use crate::transport::render::raw_plane_channel_enabled;
 use crate::transport::retry::TransportRetryState;
 use futures::StreamExt;
@@ -25,10 +28,159 @@ use newvolim_cache::{FetchFailure, FetchFailureKind, FetchOutcome};
 use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{SourcePlaneChunksRequest, TileDisplayRecipe};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+
+const MAX_DECODE_TELEMETRY_SAMPLES: usize = 240;
+const WORKER_DECODE_THRESHOLD_MS: f64 = 4.0;
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::app) struct RawPlaneTransportDiagnostics {
+    plan_builds: u64,
+    tile_descriptor_allocations: u64,
+    replies: u64,
+    wire_bytes: u64,
+    browser_to_wasm_copy_bytes: u64,
+    scalar_copy_bytes: u64,
+    decoded_chunks: u64,
+    decode_over_4ms: u64,
+    worker_decodes: u64,
+    worker_wire_bytes: u64,
+    max_worker_wall_ms: f64,
+    worker_wall_ms: VecDeque<f64>,
+    max_decode_ms: f64,
+    decode_ms: VecDeque<f64>,
+}
+
+impl Default for RawPlaneTransportDiagnostics {
+    fn default() -> Self {
+        Self {
+            plan_builds: 0,
+            tile_descriptor_allocations: 0,
+            replies: 0,
+            wire_bytes: 0,
+            browser_to_wasm_copy_bytes: 0,
+            scalar_copy_bytes: 0,
+            decoded_chunks: 0,
+            decode_over_4ms: 0,
+            worker_decodes: 0,
+            worker_wire_bytes: 0,
+            max_worker_wall_ms: 0.0,
+            worker_wall_ms: VecDeque::new(),
+            max_decode_ms: 0.0,
+            decode_ms: VecDeque::new(),
+        }
+    }
+}
+
+impl RawPlaneTransportDiagnostics {
+    fn record_plan(&mut self) {
+        self.plan_builds = self.plan_builds.saturating_add(1);
+    }
+
+    fn record_tile_descriptors(&mut self, count: usize) {
+        self.tile_descriptor_allocations = self
+            .tile_descriptor_allocations
+            .saturating_add(count as u64);
+    }
+
+    fn record_decode(
+        &mut self,
+        wire_bytes: usize,
+        decoded_bytes: usize,
+        decoded_chunks: usize,
+        elapsed_ms: f64,
+        worker: bool,
+    ) {
+        self.replies = self.replies.saturating_add(1);
+        self.wire_bytes = self.wire_bytes.saturating_add(wire_bytes as u64);
+        // The synchronous path copies the wire ArrayBuffer into Wasm before RZC1 makes aligned
+        // scalar vectors. The worker path transfers the wire buffer and copies only the final
+        // typed scalar arrays into UI-thread Wasm memory.
+        let ui_thread_copy = if worker { decoded_bytes } else { wire_bytes };
+        self.browser_to_wasm_copy_bytes = self
+            .browser_to_wasm_copy_bytes
+            .saturating_add(ui_thread_copy as u64);
+        self.scalar_copy_bytes = self.scalar_copy_bytes.saturating_add(decoded_bytes as u64);
+        self.decoded_chunks = self.decoded_chunks.saturating_add(decoded_chunks as u64);
+        if worker {
+            self.worker_decodes = self.worker_decodes.saturating_add(1);
+            self.worker_wire_bytes = self.worker_wire_bytes.saturating_add(wire_bytes as u64);
+            self.max_worker_wall_ms = self.max_worker_wall_ms.max(elapsed_ms);
+            self.worker_wall_ms.push_back(elapsed_ms);
+            if self.worker_wall_ms.len() > MAX_DECODE_TELEMETRY_SAMPLES {
+                self.worker_wall_ms.pop_front();
+            }
+        } else {
+            if elapsed_ms > WORKER_DECODE_THRESHOLD_MS {
+                self.decode_over_4ms = self.decode_over_4ms.saturating_add(1);
+            }
+            self.max_decode_ms = self.max_decode_ms.max(elapsed_ms);
+            self.decode_ms.push_back(elapsed_ms);
+            if self.decode_ms.len() > MAX_DECODE_TELEMETRY_SAMPLES {
+                self.decode_ms.pop_front();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TRANSPORT_DIAGNOSTICS: RefCell<RawPlaneTransportDiagnostics> =
+        RefCell::new(RawPlaneTransportDiagnostics::default());
+    static DECODE_AUTHORITY_NONCE: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_decode_authority_nonce() -> u64 {
+    DECODE_AUTHORITY_NONCE.with(|nonce| {
+        let current = nonce.get();
+        nonce.set(current.wrapping_add(1).max(1));
+        current
+    })
+}
+
+pub(in crate::app) fn raw_plane_transport_diagnostics() -> RawPlaneTransportDiagnostics {
+    TRANSPORT_DIAGNOSTICS.with(|diagnostics| diagnostics.borrow().clone())
+}
+
+fn record_source_decode(
+    wire_bytes: usize,
+    chunks: &[newvolim_protocol::SourceChunkValues],
+    elapsed_ms: f64,
+    worker: bool,
+) {
+    let decoded_bytes = chunks
+        .iter()
+        .map(newvolim_protocol::SourceChunkValues::byte_len)
+        .sum::<usize>();
+    TRANSPORT_DIAGNOSTICS.with(|diagnostics| {
+        diagnostics.borrow_mut().record_decode(
+            wire_bytes,
+            decoded_bytes,
+            chunks.len(),
+            elapsed_ms,
+            worker,
+        );
+    });
+}
+
+fn decode_clock_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return web_sys::window()
+            .and_then(|window| window.performance())
+            .map_or(0.0, |performance| performance.now());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static STARTED: OnceLock<Instant> = OnceLock::new();
+        STARTED.get_or_init(Instant::now).elapsed().as_secs_f64() * 1_000.0
+    }
+}
 
 /// Shared centre-first policy for intensity chunks and label tiles. Payload planning/decoding
 /// remains format-specific; batching and concurrency do not.
@@ -91,6 +243,9 @@ pub(in crate::app) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDispl
             hovered.sort_unstable();
             PlaneLabelDisplayKey {
                 name: layer.summary.name.clone(),
+                content_revision: layer.summary.content_revision.clone(),
+                shape_xyz: layer.summary.shape_xyz,
+                levels: layer.summary.levels.clone(),
                 opacity: layer.opacity.to_bits(),
                 outline: layer.outline,
                 isolate: layer.isolate,
@@ -153,7 +308,7 @@ pub(in crate::app) fn progressive_raw_plane_tiles(
     // levels keep their stable fallback/preferred order.
     intensity.sort_by(|left, right| {
         let level = |tile: &RawPlaneTile| match &tile.key {
-            RawTextureKey::Source { chunk, .. } => chunk.source.level,
+            RawTextureKey::Source { chunk, .. } => chunk.level(),
             RawTextureKey::Label { .. } => 0,
         };
         level(right).cmp(&level(left))
@@ -164,8 +319,7 @@ pub(in crate::app) fn progressive_raw_plane_tiles(
 }
 
 /// Reapply the current browser-side LUT to reusable intensity tiles. Geometry and immutable
-/// source values stay untouched; labels are excluded by callers because selection/hover state
-/// has its own presentation lifecycle.
+/// source values stay untouched; labels have a parallel presentation-only restyle path below.
 pub(in crate::app) fn restyle_raw_plane_intensity_tiles(
     state: &RawPlaneState,
     tiles: &mut [RawPlaneTile],
@@ -175,17 +329,17 @@ pub(in crate::app) fn restyle_raw_plane_intensity_tiles(
             continue;
         };
         let Some(layer) = state.layers.iter().find(|layer| {
-            layer.dataset_id == chunk.source.source.dataset_id.as_str()
-                && layer.publication == chunk.source.source.publication
-                && layer.source_revision == chunk.source.source.source_revision
-                && layer.instance_id == chunk.source.source.layer_instance
+            layer.dataset_id == chunk.source_identity().dataset_id.as_str()
+                && layer.publication == chunk.source_identity().publication
+                && layer.source_revision == chunk.source_identity().source_revision
+                && layer.instance_id == chunk.source_identity().layer_instance
         }) else {
             continue;
         };
         let Some(channel) = layer
             .channels
             .iter()
-            .find(|channel| channel.source_index == chunk.source.source_index)
+            .find(|channel| channel.source_index == chunk.source_index())
         else {
             continue;
         };
@@ -198,6 +352,46 @@ pub(in crate::app) fn restyle_raw_plane_intensity_tiles(
         tile.color = channel.color_srgb.map(|value| f32::from(value) / 255.0);
         tile.opacity = channel.opacity;
         tile.inverted = channel.inverted;
+    }
+}
+
+fn raw_label_presentation(state: &RawPlaneState, layer: &RawLabelLayer) -> RawLabelPresentation {
+    let mut selected = layer.selected.iter().copied().collect::<Vec<_>>();
+    selected.sort_unstable();
+    let mut hovered = layer.hovered.iter().copied().collect::<Vec<_>>();
+    hovered.sort_unstable();
+    RawLabelPresentation {
+        key: RawLabelPresentationKey {
+            tab_id: state.tab_id.clone(),
+            label: layer.summary.name.clone(),
+            revision: state.label_presentation_revision,
+        },
+        selected: selected.into(),
+        hovered: hovered.into(),
+        isolate: layer.isolate,
+    }
+}
+
+/// Replace only mutable label style/identity lookup state. The immutable tile key and ID words
+/// remain untouched, so selection, hover, isolation, opacity and outline cannot trigger uploads.
+pub(in crate::app) fn restyle_raw_plane_label_tiles(
+    state: &RawPlaneState,
+    tiles: &mut [RawPlaneTile],
+) {
+    for tile in tiles {
+        let RawTextureKey::Label { tile: key } = &tile.key else {
+            continue;
+        };
+        let Some(layer) = state
+            .labels
+            .iter()
+            .find(|layer| layer.summary.name == key.label)
+        else {
+            continue;
+        };
+        tile.opacity = layer.opacity;
+        tile.outline = layer.outline;
+        tile.label_presentation = Some(raw_label_presentation(state, layer));
     }
 }
 
@@ -249,20 +443,21 @@ pub(in crate::app) async fn build_raw_plane_tiles(
     plane: Plane,
     cut: u32,
     pane_size: [u32; 2],
-    texture_resident: &dyn Fn(&str) -> bool,
+    level: usize,
+    texture_resident: &dyn Fn(&RawTextureKey) -> bool,
     fetch_missing: bool,
     fetch_limit: Option<usize>,
     cancellation: &CancellationToken,
     on_retry: &dyn Fn(),
 ) -> Result<(u32, u32, Vec<RawPlaneTile>, Vec<RawChunkRequest>, bool), String> {
+    TRANSPORT_DIAGNOSTICS.with(|diagnostics| diagnostics.borrow_mut().record_plan());
     cancellation.check()?;
     if let Some(owner) = state.owner_token.as_ref() {
         owner.check()?;
     }
     let dataset = state.dataset.clone();
     let shape0 = state.shape_xyz;
-    let pyramid = state.pyramid_shapes_xyz.clone();
-    if pyramid.is_empty() {
+    if state.pyramid_shapes_xyz.is_empty() {
         return Err("image pyramid metadata is not loaded".into());
     }
     let [width, height] = pane_size;
@@ -277,15 +472,6 @@ pub(in crate::app) async fn build_raw_plane_tiles(
     if visible.is_empty() {
         return Ok((width, height, Vec::new(), Vec::new(), true));
     }
-    let zoom = state.zoom;
-    let level = plane_tile_level(
-        plane,
-        shape0,
-        &pyramid,
-        [width, height],
-        zoom,
-        state.spacing_xyz,
-    );
     let levels = visible
         .iter()
         .map(|layer| {
@@ -416,10 +602,10 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         shape0,
         state.spacing_xyz,
         focus,
-        zoom,
+        state.zoom,
     )
     .ok_or("invalid plane viewport")?;
-    let world_bounds = viewport.visible_bounds();
+    let world_bounds = viewport.unclipped_bounds();
     let cache = state.cache.clone();
     let reference_transform = layers
         .iter()
@@ -435,9 +621,42 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         };
         let mapping = PlaneLayerMapping::new(reference_transform, layer.voxel_to_world)
             .ok_or_else(|| format!("image {} has a singular calibration", display_layer.name))?;
-        let (source_bounds, source_cut) = mapping
-            .source_plane_bounds(plane, world_bounds, f64::from(cut) + 0.5)
-            .map_err(|message| format!("image {}: {message}", display_layer.name))?;
+        let mapped = mapping.source_plane_bounds(plane, world_bounds, f64::from(cut) + 0.5);
+        let (source_bounds, source_cut) = match mapped {
+            Ok(mapped) => mapped,
+            Err(_) => {
+                let (mut tiles, complete) = reslice::build(
+                    &state,
+                    &plan,
+                    plane,
+                    cut,
+                    level,
+                    viewport,
+                    fetch_missing,
+                    fetch_limit,
+                    cancellation,
+                )
+                .await?;
+                if !complete {
+                    return Ok((width, height, Vec::new(), Vec::new(), false));
+                }
+                let (labels, labels_complete) = build_raw_label_tiles(
+                    &state,
+                    plane,
+                    cut,
+                    level,
+                    viewport,
+                    fetch_missing,
+                    fetch_limit,
+                    texture_resident,
+                    cancellation,
+                    on_retry,
+                )
+                .await?;
+                tiles.extend(labels);
+                return Ok((width, height, tiles, Vec::new(), labels_complete));
+            }
+        };
         mappings.insert(layer.layer_id, (mapping, source_bounds, source_cut));
     }
     let mut desired = Vec::<RawChunkRequest>::new();
@@ -516,6 +735,13 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                                     chunk_index,
                                     chunk_xyz: newvolim_protocol::Xyz::from(xyz),
                                 },
+                                chunk_origin_xyz: std::array::from_fn(|axis| {
+                                    xyz[axis] * chunks[axis]
+                                }),
+                                chunk_extent_xyz: std::array::from_fn(|axis| {
+                                    chunks[axis]
+                                        .min(dims[axis].saturating_sub(xyz[axis] * chunks[axis]))
+                                }),
                                 plane,
                                 source_cut,
                                 crop_uv,
@@ -650,7 +876,11 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                 if outside {
                     continue;
                 }
-                let Some(source_values) = cache.get(&request) else {
+                let Some(DecodedResource::PlaneFragment {
+                    id: fragment_id,
+                    values: source_values,
+                }) = cache.get_resource(&request)
+                else {
                     continue;
                 };
                 let chunk_index = request.source.chunk_index;
@@ -669,7 +899,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     .unwrap_or([display.window_start, display.window_end]);
                 output.push(RawPlaneTile {
                     key: RawTextureKey::Source {
-                        chunk: cache.key(&request),
+                        chunk: fragment_id.into(),
                         local_cut,
                     },
                     values,
@@ -683,6 +913,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     inverted: display.inverted,
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
                     outline: false,
+                    label_presentation: None,
                 });
             }
         }
@@ -691,6 +922,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         &state,
         plane,
         cut,
+        level,
         viewport,
         fetch_missing,
         fetch_limit,
@@ -700,6 +932,11 @@ pub(in crate::app) async fn build_raw_plane_tiles(
     )
     .await?;
     output.extend(label_tiles);
+    TRANSPORT_DIAGNOSTICS.with(|diagnostics| {
+        diagnostics
+            .borrow_mut()
+            .record_tile_descriptors(output.len());
+    });
     let intensity_complete = desired.iter().all(|request| cache.contains(request));
     Ok((
         width,
@@ -714,16 +951,16 @@ async fn build_raw_label_tiles(
     state: &RawPlaneState,
     plane: Plane,
     cut: u32,
+    reference_level: usize,
     viewport: PlaneViewport,
     fetch_missing: bool,
     fetch_limit: Option<usize>,
-    texture_resident: &dyn Fn(&str) -> bool,
+    texture_resident: &dyn Fn(&RawTextureKey) -> bool,
     cancellation: &CancellationToken,
     on_retry: &dyn Fn(),
 ) -> Result<(Vec<RawPlaneTile>, bool), String> {
     cancellation.check()?;
     const EDGE: u32 = 512;
-    let pane_size = viewport.pane_size.map(|n| n as u32);
     let focus = viewport.focus_xyz;
     let world_bounds = viewport.visible_bounds();
     let (h_axis, v_axis, _) = plane.axes();
@@ -741,19 +978,22 @@ async fn build_raw_label_tiles(
     }
 
     let mut planned = Vec::new();
+    // The outer planner rejects an empty intensity pyramid. Clamp defensively so an old
+    // controller identity cannot index past refreshed metadata while its generation is retired.
+    let reference_level_shape = state.pyramid_shapes_xyz
+        [reference_level.min(state.pyramid_shapes_xyz.len().saturating_sub(1))];
     for (layer_index, layer) in state.labels.iter().enumerate() {
         cancellation.check()?;
         if !label_supports_plane(layer.summary.shape_xyz, plane) || layer.summary.levels.is_empty()
         {
             continue;
         }
-        let level = plane_tile_level(
+        let level = pyramid_level_matching_reference(
             plane,
+            state.shape_xyz,
+            reference_level_shape,
             layer.summary.shape_xyz,
             &layer.summary.levels,
-            pane_size,
-            state.zoom,
-            state.spacing_xyz,
         );
         let level_shape = layer.summary.levels[level];
         let source_bounds = [
@@ -962,28 +1202,18 @@ async fn build_raw_label_tiles(
         let layer = &state.labels[planned.layer];
         let texture_key = RawTextureKey::Label {
             tile: planned.key.clone(),
-            presentation_revision: state.label_presentation_revision,
         };
-        let words = if texture_resident(&texture_key.webgl_key()) {
+        let words = if texture_resident(&texture_key) {
             None
         } else {
-            let mut words = Vec::with_capacity(tile.ids.len() * 4);
+            let mut words = Vec::with_capacity(tile.ids.len() * 2);
             for id in &tile.ids {
-                let visible_id = if layer.isolate && !layer.selected.contains(id) {
-                    0
-                } else {
-                    *id
-                };
-                words.push(visible_id as u32);
-                words.push((visible_id >> 32) as u32);
-                words.push(
-                    u32::from(layer.selected.contains(id))
-                        | (u32::from(layer.hovered.contains(id)) << 1),
-                );
-                words.push(0);
+                words.push(*id as u32);
+                words.push((*id >> 32) as u32);
             }
             Some(words.into())
         };
+        let label_presentation = raw_label_presentation(state, layer);
         let source_x = planned.tile_u * EDGE;
         let source_y = planned.tile_v * EDGE;
         let base_h0 = f64::from(source_x) * f64::from(state.shape_xyz[h_axis])
@@ -1033,6 +1263,7 @@ async fn build_raw_label_tiles(
                 (tile.interior_y + tile.interior_height) as f32 / th,
             ],
             outline: layer.outline,
+            label_presentation: Some(label_presentation),
         });
     }
     Ok((output, complete))
@@ -1094,7 +1325,11 @@ async fn fetch_source_chunk_requests(
             let owner_claims = owner_claims.clone();
             let cancellation = cancellation.clone();
             async move {
-                for batch in requests.chunks(CHUNKS_PER_REQUEST) {
+                let ranges = crate::source_batching::source_batch_ranges(
+                    requests.iter().map(|request| request.chunk_extent_xyz),
+                )?;
+                for range in ranges {
+                    let batch = &requests[range];
                     cancellation.check()?;
                     let cropped = batch[0].crop_uv.is_some();
                     if batch
@@ -1144,9 +1379,9 @@ async fn fetch_source_chunk_requests(
                         ^ source_index.rotate_left(11)
                         ^ batch[0].source.chunk_index;
                     let mut retry = TransportRetryState::with_jitter_seed(seed);
-                    let bytes = loop {
-                        match post_route_bytes(&target, &body).await {
-                            Ok(bytes) => break bytes,
+                    let buffer = loop {
+                        match post_route_array_buffer(&target, &body).await {
+                            Ok(buffer) => break buffer,
                             Err(error) => {
                                 let failure = error.fetch_failure();
                                 match retry.retry_delay(failure.kind) {
@@ -1181,7 +1416,27 @@ async fn fetch_source_chunk_requests(
                             }
                         }
                     };
-                    let chunks = match source_chunks_from_le_bytes(&bytes, batch.len()) {
+                    let wire_bytes = buffer.byte_length() as usize;
+                    let decode_started = decode_clock_ms();
+                    let use_worker = wire_bytes >= WORKER_MIN_WIRE_BYTES && worker_decode_enabled();
+                    let decoded = if use_worker {
+                        let request = serde_json::to_string(&body)
+                            .map_err(|error| format!("source decode authority failed: {error}"))?;
+                        decode_in_worker(
+                            buffer,
+                            SourceDecodeAuthority {
+                                nonce: next_decode_authority_nonce(),
+                                expected_chunks: batch.len(),
+                                request,
+                            },
+                        )
+                        .await
+                        .map(|(chunks, _)| chunks)
+                    } else {
+                        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                        source_chunks_from_le_bytes(&bytes, batch.len())
+                    };
+                    let chunks = match decoded {
                         Ok(chunks) => chunks,
                         Err(message) => {
                             let failure = FetchFailure::permanent(message.clone());
@@ -1194,6 +1449,12 @@ async fn fetch_source_chunk_requests(
                             return Err(message);
                         }
                     };
+                    record_source_decode(
+                        wire_bytes,
+                        &chunks,
+                        decode_clock_ms() - decode_started,
+                        use_worker,
+                    );
                     for (request, values) in batch.iter().zip(chunks) {
                         let key = cache.key(request);
                         let claim = owner_claims
@@ -1257,4 +1518,34 @@ async fn fetch_source_chunk_requests(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RawPlaneTransportDiagnostics, MAX_DECODE_TELEMETRY_SAMPLES, WORKER_DECODE_THRESHOLD_MS,
+    };
+
+    #[test]
+    fn transport_diagnostics_bound_samples_and_account_for_known_copies() {
+        let mut diagnostics = RawPlaneTransportDiagnostics::default();
+        let replies = MAX_DECODE_TELEMETRY_SAMPLES + 17;
+        for reply in 0..replies {
+            let elapsed_ms = if reply % 2 == 0 {
+                WORKER_DECODE_THRESHOLD_MS + 0.25
+            } else {
+                WORKER_DECODE_THRESHOLD_MS
+            };
+            diagnostics.record_decode(128, 96, 3, elapsed_ms, false);
+        }
+
+        assert_eq!(diagnostics.replies, replies as u64);
+        assert_eq!(diagnostics.wire_bytes, replies as u64 * 128);
+        assert_eq!(diagnostics.browser_to_wasm_copy_bytes, replies as u64 * 128);
+        assert_eq!(diagnostics.scalar_copy_bytes, replies as u64 * 96);
+        assert_eq!(diagnostics.decoded_chunks, replies as u64 * 3);
+        assert_eq!(diagnostics.decode_over_4ms, replies.div_ceil(2) as u64);
+        assert_eq!(diagnostics.max_decode_ms, WORKER_DECODE_THRESHOLD_MS + 0.25);
+        assert_eq!(diagnostics.decode_ms.len(), MAX_DECODE_TELEMETRY_SAMPLES);
+    }
 }

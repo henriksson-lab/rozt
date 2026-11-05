@@ -18,13 +18,18 @@ use wasm_bindgen::prelude::*;
 
 #[derive(Clone)]
 pub(super) struct BinaryPresentationPort {
-    current_key: Rc<dyn Fn() -> VolumePresentationKey>,
+    current_key: Rc<dyn Fn() -> Option<VolumePresentationKey>>,
+    completed: Rc<dyn Fn()>,
 }
 
 impl BinaryPresentationPort {
-    pub(super) fn new(current_key: impl Fn() -> VolumePresentationKey + 'static) -> Self {
+    pub(super) fn new(
+        current_key: impl Fn() -> Option<VolumePresentationKey> + 'static,
+        completed: impl Fn() + 'static,
+    ) -> Self {
         Self {
             current_key: Rc::new(current_key),
+            completed: Rc::new(completed),
         }
     }
 }
@@ -60,6 +65,12 @@ impl BinaryFramePresenter {
             return;
         };
         let generation = render.presentation().begin_decode();
+        let socket_authority = request.request_start.as_ref().map(|_| {
+            (
+                render.transport().generation(),
+                render.transport().wire_scene_revision(),
+            )
+        });
         let frame = CachedVolumeFrame {
             color: request.color,
             codec: request.codec,
@@ -67,6 +78,7 @@ impl BinaryFramePresenter {
             height: request.height,
             presentation_key: request.presentation_key,
             markers: request.markers,
+            progress: request.progress,
         };
         spawn_local(async move {
             let encoded = js_sys::Uint8Array::from(frame.color.as_ref());
@@ -97,38 +109,70 @@ impl BinaryFramePresenter {
                 }
                 let decoded_ms = js_sys::Date::now();
                 if !requests.accepts(&identity)
-                    || render.presentation().decode_generation() != generation
-                    || (port.current_key)() != frame.presentation_key
-                    || request.request_start.as_ref().is_some_and(|start| {
-                        start.owner_token.cancelled()
-                            || !render
-                                .transport()
-                                .lifecycle()
-                                .accepts(start.lifecycle_token, &start.presentation_key)
+                    || socket_authority.is_some_and(|authority| {
+                        authority
+                            != (
+                                render.transport().generation(),
+                                render.transport().wire_scene_revision(),
+                            )
                     })
+                    || !(port.current_key)()
+                        .as_ref()
+                        .is_some_and(|key| key.same_scene(&frame.presentation_key))
+                    || request
+                        .request_start
+                        .as_ref()
+                        .is_some_and(|start| start.owner_token.cancelled())
                 {
                     bitmap.close();
                     return Ok::<VolumeFramePresentation, String>(
                         VolumeFramePresentation::Superseded,
                     );
                 }
+                // Decode completion is monotonic, not latest-start-wins: a newer decode
+                // starting must not starve a completed useful frame during continuous motion.
+                if !render.presentation().accept_decode(generation) {
+                    bitmap.close();
+                    return Ok(VolumeFramePresentation::Superseded);
+                }
                 let Some(canvas) = render.nodes().volume_server_canvas().get_untracked() else {
                     bitmap.close();
                     return Ok(VolumeFramePresentation::CanvasPending);
                 };
+                if !canvas.is_connected()
+                    || canvas.client_width() <= 1
+                    || canvas.client_height() <= 1
+                {
+                    bitmap.close();
+                    return Ok(VolumeFramePresentation::CanvasPending);
+                }
                 let context = canvas
                     .get_context("2d")
                     .map_err(js_error)?
                     .ok_or("server volume canvas has no 2D context")?
                     .dyn_into::<web_sys::CanvasRenderingContext2d>()
                     .map_err(|error| js_error(error.into()))?;
-                canvas.set_width(frame.width);
-                canvas.set_height(frame.height);
+                if canvas.width() != frame.width {
+                    canvas.set_width(frame.width);
+                }
+                if canvas.height() != frame.height {
+                    canvas.set_height(frame.height);
+                }
                 let draw_started_ms = js_sys::Date::now();
+                // Each attachment is a complete RGBA frame, not another translucent layer.
+                // Preserve the canvas allocation while replacing transparent pixels as well.
+                context
+                    .set_global_composite_operation("copy")
+                    .map_err(js_error)?;
                 context
                     .draw_image_with_image_bitmap(&bitmap, 0.0, 0.0)
                     .map_err(js_error)?;
                 bitmap.close();
+                if canvas.get_attribute("data-volume-presented").as_deref() != Some("true") {
+                    canvas
+                        .set_attribute("data-volume-presented", "true")
+                        .map_err(js_error)?;
+                }
                 Ok(VolumeFramePresentation::Drawn {
                     decode_ms: (decoded_ms - decode_started_ms).max(0.0),
                     draw_ms: (js_sys::Date::now() - draw_started_ms).max(0.0),
@@ -257,6 +301,11 @@ impl BinaryFramePresenter {
                         ));
                     }
                 }
+            }
+            if requests.accepts(&identity)
+                && render.finish_frame_decode(request.request_start.as_ref(), request.progress)
+            {
+                (port.completed)();
             }
         });
     }

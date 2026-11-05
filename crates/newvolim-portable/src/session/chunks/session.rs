@@ -222,7 +222,7 @@ impl ChunkSessionView<'_> {
         let mut decoded_bytes = 0_usize;
         // Both binary chunk routes carry a fixed envelope plus a per-chunk length record. Charge
         // a conservative common framing bound in addition to the widest scalar representation.
-        let mut response_bytes = 16_usize;
+        let mut response_bytes = newvolim_protocol::SOURCE_CHUNK_BUDGET_HEADER_BYTES;
         for coordinate in chunks_xyz {
             let address = plan
                 .chunks
@@ -269,7 +269,9 @@ impl ChunkSessionView<'_> {
                 .checked_add(
                     spatial_scalars
                         .checked_mul(4)
-                        .and_then(|bytes| bytes.checked_add(8))
+                        .and_then(|bytes| {
+                            bytes.checked_add(newvolim_protocol::SOURCE_CHUNK_BUDGET_RECORD_BYTES)
+                        })
                         .ok_or_else(|| {
                             SessionError::LayerSource("source response byte size overflow".into())
                         })?,

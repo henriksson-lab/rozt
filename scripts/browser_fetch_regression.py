@@ -70,6 +70,12 @@ class DevTools:
         self.next_id = 1
         self.started_at = time.monotonic()
         self.failed_request: dict[str, object] | None = None
+        # Acceptance-only deterministic slow-refinement hook. When armed, the request following
+        # the injected fault remains paused at the source-chunk route until the harness samples
+        # the admitted front and explicitly releases it. Other API traffic is unaffected.
+        self.hold_retry_after_fault = False
+        self.held_retry_request: dict[str, object] | None = None
+        self.held_retry_request_id: str | None = None
         self.source_requests: list[dict[str, object]] = []
         self.api_requests: list[dict[str, object]] = []
         self.api_responses: list[dict[str, object]] = []
@@ -204,12 +210,27 @@ class DevTools:
                     # reset connection in the poisoned pool.  CDP preserves command order: fail
                     # exactly the first request, then stop intercepting while Network keeps
                     # observing the semantic retry.
-                    self.send("Fetch.disable")
-                    self.fetch_interception_disabled = True
+                    if not self.hold_retry_after_fault:
+                        self.send("Fetch.disable")
+                        self.fetch_interception_disabled = True
+                    return
+                if self.hold_retry_after_fault and self.held_retry_request_id is None:
+                    self.held_retry_request = recorded
+                    self.held_retry_request_id = request_id
                     return
             self.send("Fetch.continueRequest", {"requestId": request_id})
         elif method in ("Runtime.exceptionThrown", "Log.entryAdded"):
             self.console_errors.append(json.dumps(params, sort_keys=True))
+
+    def release_held_retry(self) -> bool:
+        request_id = self.held_retry_request_id
+        if request_id is None:
+            return False
+        self.send("Fetch.continueRequest", {"requestId": request_id})
+        self.send("Fetch.disable")
+        self.fetch_interception_disabled = True
+        self.held_retry_request_id = None
+        return True
 
 
 OBSERVER_SOURCE = r"""
@@ -239,14 +260,15 @@ new Promise(resolve => {
   const deadline = performance.now() + TIMEOUT_MS;
   const inspect = () => {
     const state = globalThis.__roztFetchRegression || {statuses: [], errors: []};
-    const canvases = [...document.querySelectorAll('.raw-plane-canvas')];
+    const canvases = [...document.querySelectorAll('.plane-workspace-canvas')];
+    const anchors = [...document.querySelectorAll('.raw-plane-anchor')];
     const statuses = [...document.querySelectorAll('.raw-plane-status')];
     const terminal = statuses.find(node => node.classList.contains('raw-plane-error'));
     const initialLoadObserved = state.statuses.length > 0;
-    // Two-dimensional datasets intentionally mount only XY; volume datasets mount more panes.
-    // A pane is settled when at least one requested canvas has drawable storage and no raw-plane
-    // status remains. The source-request assertion below prevents unrelated canvases from passing.
-    const complete = initialLoadObserved && canvases.length >= 1 &&
+    // One workspace compositor owns every 2D pane. A request is settled when that canvas has
+    // drawable storage, at least one typed pane anchor is registered, and no plane status remains.
+    // The source-request assertion below prevents an unrelated workspace canvas from passing.
+    const complete = initialLoadObserved && canvases.length >= 1 && anchors.length >= 1 &&
       canvases.every(canvas => canvas.width > 0 && canvas.height > 0) &&
       statuses.length === 0;
     if (terminal || complete || performance.now() >= deadline) {
@@ -255,9 +277,14 @@ new Promise(resolve => {
         timedOut: !terminal && !complete,
         terminal: terminal ? (terminal.textContent || '').trim() : null,
         canvasCount: canvases.length,
+        anchorCount: anchors.length,
         canvasSizes: canvases.map(canvas => [canvas.width, canvas.height]),
         canvasRects: canvases.map(canvas => {
           const rect = canvas.getBoundingClientRect();
+          return [rect.x, rect.y, rect.width, rect.height];
+        }),
+        anchorRects: anchors.map(anchor => {
+          const rect = anchor.getBoundingClientRect();
           return [rect.x, rect.y, rect.width, rect.height];
         }),
         viewport: [innerWidth, innerHeight, devicePixelRatio],
@@ -276,7 +303,12 @@ new Promise(resolve => {
 
 
 @contextlib.contextmanager
-def chromium_case(executable: str, fault_mode: str = "none"):
+def chromium_case(
+    executable: str,
+    fault_mode: str = "none",
+    *,
+    extra_args: tuple[str, ...] = (),
+):
     with tempfile.TemporaryDirectory(
         prefix="rozt-browser-regression-", ignore_cleanup_errors=True
     ) as profile, tempfile.TemporaryFile(mode="w+") as stderr_log:
@@ -290,6 +322,7 @@ def chromium_case(executable: str, fault_mode: str = "none"):
                 f"--user-data-dir={profile}",
                 "--no-first-run",
                 "--no-default-browser-check",
+                *extra_args,
                 "about:blank",
             ],
             stdout=subprocess.DEVNULL,

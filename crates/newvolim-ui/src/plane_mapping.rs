@@ -226,6 +226,159 @@ mod tests {
             .source_plane_bounds(OrthogonalPlane::Xy, [0.0, 0.0, 10.0, 10.0], 2.0)
             .is_err());
     }
+
+    #[test]
+    fn pyramid_level_hysteresis_prevents_boundary_thrashing() {
+        let levels = [[4096, 4096, 1], [2048, 2048, 1], [1024, 1024, 1]];
+        let shape = levels[0];
+        let viewport = [512, 512];
+        assert_eq!(
+            plane_tile_level_hysteretic(
+                OrthogonalPlane::Xy,
+                shape,
+                &levels,
+                viewport,
+                2.01,
+                [1.0; 3],
+                Some(2),
+            ),
+            2,
+            "a tiny zoom across the boundary retains the resident coarse level"
+        );
+        assert_eq!(
+            plane_tile_level_hysteretic(
+                OrthogonalPlane::Xy,
+                shape,
+                &levels,
+                viewport,
+                2.4,
+                [1.0; 3],
+                Some(2),
+            ),
+            1,
+            "sufficient undersampling admits the finer level"
+        );
+        assert_eq!(
+            plane_tile_level_hysteretic(
+                OrthogonalPlane::Xy,
+                shape,
+                &levels,
+                viewport,
+                1.95,
+                [1.0; 3],
+                Some(1),
+            ),
+            1,
+            "zooming back across the same boundary does not immediately oscillate"
+        );
+        assert_eq!(
+            plane_tile_level_hysteretic(
+                OrthogonalPlane::Xy,
+                shape,
+                &levels,
+                viewport,
+                1.6,
+                [1.0; 3],
+                Some(1),
+            ),
+            2,
+            "enough coarse-level headroom eventually admits the coarser level"
+        );
+    }
+
+    #[test]
+    fn colocated_pyramids_follow_the_admitted_intensity_level() {
+        let levels = [[4096, 4096, 64], [2048, 2048, 32], [1024, 1024, 16]];
+        for (reference_level, reference_shape) in levels.iter().copied().enumerate() {
+            assert_eq!(
+                pyramid_level_matching_reference(
+                    OrthogonalPlane::Xy,
+                    levels[0],
+                    reference_shape,
+                    levels[0],
+                    &levels,
+                ),
+                reference_level
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_label_pyramid_never_transitions_coarser_than_intensity() {
+        let intensity = [[4096, 4096, 64], [2048, 2048, 32], [1024, 1024, 16]];
+        let labels = [[4096, 4096, 64], [1024, 1024, 16]];
+        assert_eq!(
+            pyramid_level_matching_reference(
+                OrthogonalPlane::Xy,
+                intensity[0],
+                intensity[1],
+                labels[0],
+                &labels,
+            ),
+            0,
+            "a quarter-resolution label level is too coarse for half-resolution intensity"
+        );
+        assert_eq!(
+            pyramid_level_matching_reference(
+                OrthogonalPlane::Xy,
+                intensity[0],
+                intensity[2],
+                labels[0],
+                &labels,
+            ),
+            1,
+            "the label changes exactly when the admitted intensity reaches that density"
+        );
+    }
+
+    #[test]
+    fn matching_reference_respects_both_visible_axes() {
+        let reference_shape0 = [4096, 2048, 64];
+        let reference_level = [1024, 1024, 64];
+        let label_shape0 = [2048, 2048, 64];
+        let label_levels = [
+            [2048, 2048, 64],
+            [1024, 1024, 64],
+            [512, 1024, 64],
+            [512, 512, 64],
+        ];
+        assert_eq!(
+            pyramid_level_matching_reference(
+                OrthogonalPlane::Xy,
+                reference_shape0,
+                reference_level,
+                label_shape0,
+                &label_levels,
+            ),
+            2,
+            "the final level is rejected because it undersamples the vertical axis"
+        );
+    }
+
+    #[test]
+    fn intensity_hysteresis_is_the_single_label_transition_clock() {
+        let intensity = [[4096, 4096, 1], [2048, 2048, 1], [1024, 1024, 1]];
+        let labels = [[4096, 4096, 1], [1024, 1024, 1]];
+        let label_level = |zoom| {
+            let admitted = plane_tile_level_hysteretic(
+                OrthogonalPlane::Xy,
+                intensity[0],
+                &intensity,
+                [512, 512],
+                zoom,
+                [1.0; 3],
+                Some(2),
+            );
+            pyramid_level_matching_reference(
+                OrthogonalPlane::Xy,
+                intensity[0],
+                intensity[admitted],
+                labels[0],
+                &labels,
+            )
+        };
+        assert_eq!(label_level(2.01), label_level(2.08));
+    }
 }
 
 pub fn adaptive_plane_tile_edge(source_to_physical_scale: [f64; 2]) -> u32 {
@@ -279,6 +432,27 @@ pub fn plane_tile_level(
     zoom: f64,
     spacing_xyz: [f64; 3],
 ) -> usize {
+    plane_tile_level_hysteretic(
+        plane,
+        shape0,
+        levels,
+        physical_size,
+        zoom,
+        spacing_xyz,
+        None,
+    )
+}
+
+pub fn plane_tile_level_hysteretic(
+    plane: OrthogonalPlane,
+    shape0: [u32; 3],
+    levels: &[[u32; 3]],
+    physical_size: [u32; 2],
+    zoom: f64,
+    spacing_xyz: [f64; 3],
+    previous: Option<usize>,
+) -> usize {
+    const MARGIN: f64 = 1.15;
     let (h_axis, v_axis, _) = plane.axes();
     let projected_extent = [
         shape0[h_axis].max(1) as f64 * spacing_xyz[h_axis].max(f64::EPSILON),
@@ -290,13 +464,72 @@ pub fn plane_tile_level(
         projected_extent[0] * physical_fit * zoom,
         projected_extent[1] * physical_fit * zoom,
     ];
-    levels
+    let ideal = levels
         .iter()
         .enumerate()
         .filter(|(_, shape)| {
             shape[h_axis] as f64 >= required[0] && shape[v_axis] as f64 >= required[1]
         })
         .map(|(index, _)| index)
+        .last()
+        .unwrap_or(0);
+    let Some(previous) = previous.filter(|level| *level < levels.len()) else {
+        return ideal;
+    };
+    if ideal == previous {
+        return ideal;
+    }
+    let capacity = |level: usize| {
+        (levels[level][h_axis] as f64 / required[0].max(f64::EPSILON))
+            .min(levels[level][v_axis] as f64 / required[1].max(f64::EPSILON))
+    };
+    if ideal < previous {
+        // Zooming in: tolerate slight undersampling to avoid oscillation, but never indefinitely.
+        if capacity(previous) <= 1.0 / MARGIN {
+            ideal
+        } else {
+            previous
+        }
+    } else if capacity(ideal) >= MARGIN {
+        // Zooming out: require useful headroom before replacing finer resident pixels.
+        ideal
+    } else {
+        previous
+    }
+}
+
+/// Choose a level in `target_levels` that matches an already-admitted reference-pyramid level.
+///
+/// The reference level is selected with camera hysteresis by the plane controller. Deriving every
+/// colocated label level from that admitted level gives intensity and labels one transition clock:
+/// a tiny zoom change cannot independently move the labels to another pyramid level. Pyramids do
+/// not need the same number of levels. The selected target is the coarsest level that is at least
+/// as dense as the reference along both displayed axes, so labels never become blurrier than the
+/// intensity image solely because their pyramid has different level spacing.
+pub fn pyramid_level_matching_reference(
+    plane: OrthogonalPlane,
+    reference_shape0: [u32; 3],
+    reference_level_shape: [u32; 3],
+    target_shape0: [u32; 3],
+    target_levels: &[[u32; 3]],
+) -> usize {
+    let (h_axis, v_axis, _) = plane.axes();
+    let density = |shape: [u32; 3], shape0: [u32; 3], axis: usize| {
+        f64::from(shape[axis]) / f64::from(shape0[axis].max(1))
+    };
+    let reference_density = [
+        density(reference_level_shape, reference_shape0, h_axis),
+        density(reference_level_shape, reference_shape0, v_axis),
+    ];
+
+    target_levels
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| {
+            density(**shape, target_shape0, h_axis) + f64::EPSILON >= reference_density[0]
+                && density(**shape, target_shape0, v_axis) + f64::EPSILON >= reference_density[1]
+        })
+        .map(|(level, _)| level)
         .last()
         .unwrap_or(0)
 }

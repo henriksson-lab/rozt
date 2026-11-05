@@ -16,7 +16,7 @@ use crate::server_services::scoped_blocking;
 use crate::versioned_document::next_durable_revision;
 use newvolim_protocol::{CatalogScanMode, CatalogScanStatus, DatasetVersion};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -156,35 +156,28 @@ pub(crate) async fn rescan_datasets_impl(
                     .map(|fingerprint| (name.clone(), fingerprint))
             })
             .collect::<HashMap<_, _>>();
-        let feature_root = |name: &str,
-                            dataset_map: &HashMap<String, PathBuf>,
-                            overlay_map: &HashMap<String, PathBuf>| {
-            overlay_map
-                .get(name)
-                .or_else(|| dataset_map.get(name))
-                .cloned()
-        };
         let mut changed_roots = HashSet::new();
         let mut changed_datasets = Vec::new();
-        for name in old_datasets
+        let old_publications = publication_signatures(&old_datasets, &old_catalog.fingerprints);
+        let new_publications = publication_signatures(&datasets, &fingerprints);
+        for identity in old_publications
             .keys()
-            .chain(datasets.keys())
+            .chain(new_publications.keys())
             .collect::<HashSet<_>>()
         {
-            let old = feature_root(name, &old_datasets, &old_overlays);
-            let new = feature_root(name, &datasets, &overlays);
-            if dataset_publication_changed(
-                name,
-                &old_datasets,
-                &datasets,
-                &old_catalog.fingerprints,
-                &fingerprints,
-            ) {
-                changed_roots.extend(old);
-                changed_roots.extend(new);
-                if let Some(root) = old_datasets.get(name).or_else(|| datasets.get(name)) {
-                    changed_datasets.push((name.clone(), root.clone()));
-                }
+            let old = old_publications.get(identity);
+            let new = new_publications.get(identity);
+            if old == new {
+                continue;
+            }
+            let roots = old
+                .into_iter()
+                .chain(new)
+                .flat_map(|signatures| signatures.iter().map(|(root, _)| root.clone()))
+                .collect::<Vec<_>>();
+            changed_roots.extend(roots.iter().cloned());
+            if let Some(root) = roots.first() {
+                changed_datasets.push((identity.clone(), root.clone()));
             }
         }
         let revision = next_durable_revision(scan_state.catalog_scan.status().catalog_revision)
@@ -259,6 +252,28 @@ pub(crate) async fn rescan_datasets_impl(
     result
 }
 
+/// Catalog names are presentation aliases, not scientific publication identities. A recursive
+/// scan may add/remove/rename aliases for one OME-Zarr root; comparing by alias caused the same
+/// stable dataset to be evicted and version-bumped hundreds of times during one scan. Grouping by
+/// the on-disk canonical ID makes alias-only catalog changes cache-neutral while path or metadata
+/// changes still produce exactly one publication transition.
+fn publication_signatures(
+    datasets: &HashMap<String, PathBuf>,
+    fingerprints: &HashMap<String, String>,
+) -> HashMap<String, BTreeSet<(PathBuf, Option<String>)>> {
+    let mut grouped = HashMap::<String, BTreeSet<(PathBuf, Option<String>)>>::new();
+    for (name, root) in datasets {
+        let identity = crate::dataset_identity::stable_dataset_id(root)
+            .map(|identity| identity.to_string())
+            .unwrap_or_else(|_| format!("legacy:{name}"));
+        grouped.entry(identity).or_default().insert((
+            root.canonicalize().unwrap_or_else(|_| root.clone()),
+            fingerprints.get(name).cloned(),
+        ));
+    }
+    grouped
+}
+
 pub(crate) fn dataset_publication_changed(
     name: &str,
     old_datasets: &HashMap<String, PathBuf>,
@@ -268,4 +283,31 @@ pub(crate) fn dataset_publication_changed(
 ) -> bool {
     old_datasets.get(name) != new_datasets.get(name)
         || old_fingerprints.get(name) != new_fingerprints.get(name)
+}
+
+#[cfg(test)]
+mod publication_signature_tests {
+    use super::publication_signatures;
+    use std::collections::HashMap;
+
+    #[test]
+    fn alias_only_catalog_changes_preserve_the_scientific_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let dataset = directory.path().join("image.ome.zarr");
+        std::fs::create_dir(&dataset).unwrap();
+        let old = HashMap::from([("old-name".to_owned(), dataset.clone())]);
+        let new = HashMap::from([
+            ("new-name".to_owned(), dataset.clone()),
+            ("second-alias".to_owned(), dataset),
+        ]);
+        let old_fingerprints = HashMap::from([("old-name".to_owned(), "sha256:x".to_owned())]);
+        let new_fingerprints = HashMap::from([
+            ("new-name".to_owned(), "sha256:x".to_owned()),
+            ("second-alias".to_owned(), "sha256:x".to_owned()),
+        ]);
+        assert_eq!(
+            publication_signatures(&old, &old_fingerprints),
+            publication_signatures(&new, &new_fingerprints)
+        );
+    }
 }

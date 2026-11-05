@@ -232,6 +232,87 @@ impl AnnotationPrimitiveBatchBuilder {
             }));
     }
 
+    /// Rebind one immutable source span at revision-binding time, without reconstructing
+    /// authored annotations or allocating one scene object per primitive.
+    pub fn append_mapped_span(
+        &mut self,
+        batch: &AnnotationPrimitiveBatch,
+        span: AnnotationPrimitiveSpan,
+        annotation_id: AnnotationId,
+        map: impl Fn(PhysicalVec3) -> PhysicalVec3,
+        color_override: Option<[u8; 3]>,
+        opacity_scale: f32,
+    ) -> Result<(), AnnotationProjectionError> {
+        if !opacity_scale.is_finite() || !(0.0..=1.0).contains(&opacity_scale) {
+            return Err(AnnotationProjectionError::InvalidOpacity(opacity_scale));
+        }
+        let primitives = batch
+            .primitives_for(span)
+            .ok_or(AnnotationProjectionError::InvalidPrimitiveSpan)?;
+        let start = self.primitives.len();
+        let point = |p| {
+            let q: PhysicalVec3 = map(p);
+            if q.iter().all(|v| v.is_finite()) {
+                Ok(q)
+            } else {
+                Err(AnnotationProjectionError::ProjectionUnavailable(q))
+            }
+        };
+        for primitive in primitives {
+            let mapped = (|| {
+                Ok(match *primitive {
+                    OverlayPrimitive::Point {
+                        center,
+                        radius,
+                        color_srgb,
+                    } => OverlayPrimitive::Point {
+                        center: point(center)?,
+                        radius,
+                        color_srgb: color_override.unwrap_or(color_srgb),
+                    },
+                    OverlayPrimitive::Segment {
+                        start,
+                        end,
+                        radius,
+                        color_srgb,
+                    } => OverlayPrimitive::Segment {
+                        start: point(start)?,
+                        end: point(end)?,
+                        radius,
+                        color_srgb: color_override.unwrap_or(color_srgb),
+                    },
+                    OverlayPrimitive::Triangle {
+                        vertices: [a, b, c],
+                        color_srgb,
+                    } => OverlayPrimitive::Triangle {
+                        vertices: [point(a)?, point(b)?, point(c)?],
+                        color_srgb: color_override.unwrap_or(color_srgb),
+                    },
+                })
+            })();
+            match mapped {
+                Ok(value) => self.primitives.push(value),
+                Err(error) => {
+                    self.primitives.truncate(start);
+                    return Err(error);
+                }
+            }
+        }
+        if self.primitives.len() > start {
+            self.spans.push(AnnotationPrimitiveSpan {
+                batch_id: 0,
+                annotation_id,
+                range: PrimitiveRange {
+                    start,
+                    end: self.primitives.len(),
+                },
+                opacity: span.opacity * opacity_scale,
+                draw_through_volume: span.draw_through_volume,
+            });
+        }
+        Ok(())
+    }
+
     pub fn finish(mut self) -> AnnotationPrimitiveBatch {
         let batch_id = NEXT_ANNOTATION_BATCH_ID.fetch_add(1, Ordering::Relaxed);
         for span in &mut self.spans {
@@ -1137,6 +1218,7 @@ pub enum OverlayError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AnnotationProjectionError {
+    InvalidOpacity(f32),
     InvalidPrimitiveSpan,
     InvalidAnnotationId(AnnotationId),
     InvalidRadius(f32),
@@ -1192,6 +1274,7 @@ impl std::error::Error for OverlayError {}
 impl fmt::Display for AnnotationProjectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidOpacity(value) => write!(formatter, "invalid annotation opacity {value}"),
             Self::InvalidPrimitiveSpan => {
                 write!(
                     formatter,

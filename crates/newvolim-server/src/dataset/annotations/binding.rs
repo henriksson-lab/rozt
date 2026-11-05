@@ -1,9 +1,13 @@
 use crate::{annotation_store::owner::AnnotationStore, session_store::SessionStore};
+use newvolim_portable::session::InstanceAnnotationPrimitives;
 use newvolim_portable::session::LocalSession;
+use newvolim_render::{
+    AnnotationPrimitiveBatch, AnnotationPrimitiveBatchBuilder, AnnotationPrimitiveSpan,
+};
+use newvolim_scene::{AnnotationId, LayerTransform};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
     time::Instant,
 };
 
@@ -63,26 +67,8 @@ pub(crate) fn bind_instance_annotations(
         session.install_prepared_annotation_binding(&prepared);
         return Ok(());
     }
-    if let Some(display) = annotations.cached_binding(&binding_key) {
-        // The common image-only interaction must not clone and rebuild the complete Scene just
-        // to install an already-known empty annotation list. Registered physical surfaces use
-        // the high ID namespace and are intentionally ignored by this check.
-        if display.is_empty()
-            && session
-                .annotations()
-                .iter()
-                .all(|annotation| annotation.id.0 >= (1_u64 << 31))
-        {
-            return Ok(());
-        }
-        session
-            .set_instance_annotation_display(display.as_ref().clone())
-            .map_err(|error| error.to_string())?;
-        annotations.cache_prepared_binding(binding_key, session.clone());
-        return Ok(());
-    }
-
     let mut display = Vec::new();
+    let mut primitive_sources = Vec::new();
     for image in images {
         if !image.visible {
             continue;
@@ -153,6 +139,34 @@ pub(crate) fn bind_instance_annotations(
                 .filter(|annotation| annotation.effective_color().is_none())
                 .map(|annotation| annotation.id)
                 .collect::<HashSet<_>>();
+            let layer_opacity = scene_layers
+                .and_then(|states| states.iter().find(|state| state.stable_key == key))
+                .map_or(1., |state| state.opacity);
+            let batch = native.authored_annotation_primitives();
+            for span in batch.spans() {
+                let source_id = native
+                    .source_annotation_id(span.annotation_id())
+                    .ok_or("primitive source has no authored annotation owner")?;
+                primitive_sources.push(PendingPrimitiveSource {
+                    batch: batch.clone(),
+                    span: *span,
+                    source: scene_layer_transform(source_transform),
+                    target: scene_layer_transform(image.transform),
+                    color: implicit_color_ids
+                        .contains(&source_id)
+                        .then_some(fallback_color)
+                        .flatten(),
+                    opacity: layer_opacity,
+                    owner: newvolim_protocol::ImageAnnotationOwner {
+                        instance_id: image.instance_id.clone(),
+                        image_layer_id: image.layer_id,
+                        dataset_id: image.dataset_id.clone(),
+                        source_revision: image.source_revision.clone(),
+                        annotation_layer_id: layer.id,
+                        annotation_id: source_id,
+                    },
+                });
+            }
             for original in native
                 .annotations()
                 .iter()
@@ -199,9 +213,9 @@ pub(crate) fn bind_instance_annotations(
             );
         }
     }
-    let display = Arc::new(display);
-    annotations.cache_binding(binding_key.clone(), display.clone());
     if display.is_empty()
+        && primitive_sources.is_empty()
+        && session.authored_annotation_primitives().spans().is_empty()
         && session
             .annotations()
             .iter()
@@ -210,19 +224,51 @@ pub(crate) fn bind_instance_annotations(
         return Ok(());
     }
     let install_started = Instant::now();
+    let mut batch = AnnotationPrimitiveBatchBuilder::with_source_capacity(primitive_sources.len());
+    let mut owners = HashMap::new();
+    let display_count = display.len();
+    for (index, pending) in primitive_sources.into_iter().enumerate() {
+        let id = AnnotationId((display_count + index) as u64);
+        batch
+            .append_mapped_span(
+                &pending.batch,
+                pending.span,
+                id,
+                |point| {
+                    pending
+                        .target
+                        .voxel_to_world(pending.source.world_to_voxel(point))
+                },
+                pending.color,
+                pending.opacity,
+            )
+            .map_err(|error| error.to_string())?;
+        owners.insert(id, pending.owner);
+    }
+    let primitives = InstanceAnnotationPrimitives::new(batch.finish(), owners)?;
     session
-        .set_instance_annotation_display(display.as_ref().clone())
+        .set_instance_annotation_display(display, primitives)
         .map_err(|e| e.to_string())?;
     let install_ms = install_started.elapsed().as_secs_f64() * 1_000.0;
     let total_ms = binding_started.elapsed().as_secs_f64() * 1_000.0;
     if total_ms >= 100.0 {
         eprintln!(
             "annotation cold binding complete revisions={revisions_ms:.1}ms install={install_ms:.1}ms total={total_ms:.1}ms annotations={}",
-            display.len()
+            display_count
         );
     }
     annotations.cache_prepared_binding(binding_key, session.clone());
     Ok(())
+}
+
+struct PendingPrimitiveSource {
+    batch: AnnotationPrimitiveBatch,
+    span: AnnotationPrimitiveSpan,
+    source: LayerTransform,
+    target: LayerTransform,
+    color: Option<[u8; 3]>,
+    opacity: f32,
+    owner: newvolim_protocol::ImageAnnotationOwner,
 }
 
 #[cfg(test)]

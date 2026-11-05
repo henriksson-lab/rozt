@@ -742,6 +742,9 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     let rb = state.sessions.revision_for("B", &b).unwrap();
     let pose = newvolim_protocol::RigidPlacement::new([0.5; 4], [7., 8., 9.]).unwrap();
     let mut snapshot:newvolim_protocol::ViewerSnapshot=serde_json::from_value(serde_json::json!({"schemaVersion":2,"scene":{"camera":{"orientation":[0,0,0,1],"focusXyz":[4,4,2],"zoom":1,"projection":"orthographic"},"timepoint":0,"channels":[],"layers":[]},"imageInstances":[{"instanceId":"primary","datasetId":"A","sourceRevision":ra,"visible":true,"translationXyz":[0,0,0],"placement":newvolim_protocol::RigidPlacement::IDENTITY},{"instanceId":"moving","datasetId":"B","sourceRevision":rb,"visible":true,"translationXyz":[0,0,0],"placement":pose}]})).unwrap();
+    // Browser routes keep a display alias while saved instances carry canonical IDs.
+    snapshot.image_instances[0].dataset_id =
+        dataset_identity::stable_dataset_id(&a).unwrap().to_string();
     let restored = restore_image_comparison(
         State(DatasetImageGroupRouteState::from_ref(&state)),
         AxumPath(endpoints::DatasetPath {

@@ -76,6 +76,8 @@ pub(in crate::app) struct MovieRequestController {
     movie_list: RequestLane,
     movie_open: RequestLane,
     movie_mutation: RequestLane,
+    comparison_restore: RequestLane,
+    comparison_pending: StoredValue<bool>,
 }
 
 impl MovieRequestController {
@@ -94,6 +96,8 @@ impl MovieRequestController {
             movie_list: RequestLane::new(),
             movie_open: RequestLane::new(),
             movie_mutation: RequestLane::new(),
+            comparison_restore: RequestLane::new(),
+            comparison_pending: StoredValue::new(false),
         }
     }
 
@@ -544,6 +548,10 @@ impl MovieRequestController {
         });
     }
 
+    pub(in crate::app) fn comparison_pending(self) -> bool {
+        self.comparison_pending.get_value()
+    }
+
     pub(in crate::app) fn restore_comparison(
         self,
         snapshot: ViewerSnapshot,
@@ -554,6 +562,8 @@ impl MovieRequestController {
         let Some(context) = self.requests.context() else {
             return;
         };
+        let token = self.comparison_restore.begin();
+        self.comparison_pending.set_value(true);
         let target = dataset_route::<newvolim_api_contracts::endpoints::DisplayComparisonRestore>(
             context.origin(),
             context.dataset(),
@@ -565,8 +575,11 @@ impl MovieRequestController {
                     .map_err(|error| error.to_string()),
                 Err(error) => Err(error),
             };
-            if context.accepts() {
-                done.run(result);
+            if self.comparison_restore.accepts(token) {
+                self.comparison_pending.set_value(false);
+                if context.accepts() {
+                    done.run(result);
+                }
             }
         });
     }

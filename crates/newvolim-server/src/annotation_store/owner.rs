@@ -16,12 +16,11 @@ use crate::{session_store::SessionStore, versioned_document::next_durable_revisi
 
 use super::{
     anndata,
-    binding_cache::AnnotationBindingCache,
     interchange::qupath_geojson,
     layer::AnnotationLayer,
     model::{
         validate_annotation, validate_landmark_coordinate_system, AnnotationDatasetKey,
-        AnnotationDisplayItem, MAX_ANNOTATION_BYTES,
+        MAX_ANNOTATION_BYTES,
     },
     persistence::{
         atomic_write_file, load_dataset, safe_name, with_retained_annotation_group,
@@ -71,7 +70,6 @@ impl std::fmt::Display for AnnotationPropertyMutationError {
 #[derive(Clone, Default)]
 pub struct AnnotationStore {
     pub(super) datasets: Arc<Mutex<HashMap<AnnotationDatasetKey, AnnotationDataset>>>,
-    pub(super) bindings: Arc<Mutex<AnnotationBindingCache>>,
     pub(super) prepared_bindings: Arc<Mutex<HashMap<Vec<u8>, LocalSession>>>,
     pub(super) authority: SessionStore,
 }
@@ -116,10 +114,6 @@ impl AnnotationStore {
             .lock()
             .map_err(|_| "annotation store lock poisoned".to_owned())?
             .retain(|key, _| !canonical.contains(&key.canonical_root));
-        self.bindings
-            .lock()
-            .map_err(|_| "annotation binding cache lock poisoned".to_owned())?
-            .clear();
         self.prepared_bindings
             .lock()
             .map_err(|_| "prepared annotation cache lock poisoned".to_owned())?
@@ -139,9 +133,6 @@ impl AnnotationStore {
                 next_durable_revision(state.revision).map_err(|error| error.to_string())?;
             Ok(result)
         })?;
-        if let Ok(mut bindings) = self.bindings.lock() {
-            bindings.clear();
-        }
         if let Ok(mut bindings) = self.prepared_bindings.lock() {
             bindings.clear();
         }
@@ -152,23 +143,13 @@ impl AnnotationStore {
         self.with_dataset(dataset, root, |state| Ok(state.revision))
     }
 
-    pub(crate) fn cached_binding(&self, key: &[u8]) -> Option<Arc<Vec<AnnotationDisplayItem>>> {
-        self.bindings.lock().ok()?.get(key)
-    }
-
-    pub(crate) fn cache_binding(&self, key: Vec<u8>, value: Arc<Vec<AnnotationDisplayItem>>) {
-        if let Ok(mut bindings) = self.bindings.lock() {
-            bindings.insert(key, value);
-        }
-    }
-
     pub(crate) fn cached_prepared_binding(&self, key: &[u8]) -> Option<LocalSession> {
         self.prepared_bindings.lock().ok()?.get(key).cloned()
     }
 
     pub(crate) fn cache_prepared_binding(&self, key: Vec<u8>, value: LocalSession) {
         if let Ok(mut bindings) = self.prepared_bindings.lock() {
-            // The ordinary display cache has the same small working-set intent. Avoid retaining
+            // Avoid retaining
             // full scene recipes for an unbounded sequence of movie visibility combinations.
             if bindings.len() >= 32 && !bindings.contains_key(&key) {
                 bindings.clear();
@@ -325,9 +306,6 @@ impl AnnotationStore {
         })
         .map_err(AnnotationPropertyMutationError::Invalid)??;
         if receipt.changed {
-            if let Ok(mut bindings) = self.bindings.lock() {
-                bindings.clear();
-            }
             if let Ok(mut bindings) = self.prepared_bindings.lock() {
                 bindings.clear();
             }

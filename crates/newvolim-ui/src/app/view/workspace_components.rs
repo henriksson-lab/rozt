@@ -1,6 +1,7 @@
 //! Workspace composition views.
 
 use super::ortho_components::OrthoPaneLeaf;
+use super::plane_gl_renderer::{PlaneGlWorkspace, PlaneGlWorkspaceCanvas};
 use crate::app::application::session::Session;
 #[cfg(feature = "ui-pane-gating")]
 use crate::app::features::measurements::gating_view::GatePanel;
@@ -20,7 +21,9 @@ use crate::overlay_colors::color_hex;
 use crate::plane_mapping::normalize_profile_channels;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::ui_capabilities::{capability, PaneCapability, UiCapability};
-use crate::workspace_presentation::{PaneContent, PaneLayout, PaneSplitId, SplitAxis};
+use crate::workspace_presentation::{
+    PaneContent, PaneId, PaneLayout, PaneSplitId, PaneSurfaceBackend, Renderer, SplitAxis,
+};
 use leptos::prelude::*;
 use newvolim_protocol::{LineProfile as LineProfileResponse, ProfileSample, ReviewOperation};
 use wasm_bindgen::prelude::*;
@@ -136,21 +139,68 @@ fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
     }
 }
 
-fn pane_layout_view(layout: PaneLayout) -> AnyView {
-    match layout {
-        PaneLayout::Leaf { id, content } => {
-            let content = if let Some(pane) = pane_content_capability(content) {
-                let spec = capability(UiCapability::Pane(pane));
-                if !spec.compiled() {
-                    unavailable_pane_view(spec.id, "not included in this build")
-                } else {
-                    pane_content_view(id, content)
-                }
-            } else {
-                pane_content_view(id, content)
-            };
-            view! { <div class="pane-leaf" data-pane-id=id.0>{content}</div> }.into_any()
+fn pane_backend(content: PaneContent, renderer: Renderer) -> PaneSurfaceBackend {
+    match content {
+        PaneContent::Slice(_) => PaneSurfaceBackend::SharedWebGl2dViewport,
+        PaneContent::Volume3D if renderer == Renderer::Browser => {
+            PaneSurfaceBackend::BrowserWebGpuVolume
         }
+        PaneContent::Volume3D => PaneSurfaceBackend::ServerVolumeFrame,
+        _ => PaneSurfaceBackend::DomPanel,
+    }
+}
+
+#[component]
+fn PaneSurfaceLeaf(
+    workspace: PlaneGlWorkspace,
+    id: PaneId,
+    content: PaneContent,
+    backend: PaneSurfaceBackend,
+) -> impl IntoView {
+    let anchor = NodeRef::<leptos::html::Div>::new();
+    let registration = StoredValue::<
+        Option<super::plane_gl_renderer::PlaneLayoutRegistration>,
+        LocalStorage,
+    >::new_local(None);
+    let workspace = StoredValue::<PlaneGlWorkspace, LocalStorage>::new_local(workspace);
+    Effect::new(move |_| {
+        if registration.with_value(Option::is_some) {
+            return;
+        }
+        let Some(element) = anchor.get() else {
+            return;
+        };
+        registration.set_value(Some(workspace.with_value(|workspace| {
+            workspace.register_pane_anchor(id, content, backend, element.into())
+        })));
+    });
+    on_cleanup(move || registration.set_value(None));
+    let body = if let Some(pane) = pane_content_capability(content) {
+        let spec = capability(UiCapability::Pane(pane));
+        if !spec.compiled() {
+            unavailable_pane_view(spec.id, "not included in this build")
+        } else {
+            pane_content_view(id, content)
+        }
+    } else {
+        pane_content_view(id, content)
+    };
+    view! {
+        <div class="pane-leaf" data-pane-id=id.0 data-pane-backend=format!("{backend:?}") node_ref=anchor>
+            {body}
+        </div>
+    }
+}
+
+fn pane_layout_view(
+    layout: PaneLayout,
+    renderer: Renderer,
+    workspace: PlaneGlWorkspace,
+) -> AnyView {
+    match layout {
+        PaneLayout::Leaf { id, content } => view! {
+            <PaneSurfaceLeaf workspace=workspace id=id content=content backend=pane_backend(content, renderer)/>
+        }.into_any(),
         PaneLayout::Split {
             id,
             axis,
@@ -158,8 +208,8 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
             first,
             second,
         } => {
-            let first = pane_layout_view(*first);
-            let second = pane_layout_view(*second);
+            let first = pane_layout_view(*first, renderer, workspace.clone());
+            let second = pane_layout_view(*second, renderer, workspace);
             view! {
                 <div class="pane-split" class:vertical=axis==SplitAxis::Vertical style=format!("--split-ratio:{}%",ratio*100.0)>
                     <div class="pane-split-child first">{first}</div>
@@ -174,7 +224,7 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
 fn pane_content_view(id: crate::workspace_presentation::PaneId, content: PaneContent) -> AnyView {
     match content {
         PaneContent::Slice(plane) => view! { <OrthoPaneLeaf plane=plane pane_id=id/> }.into_any(),
-        PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),
+        PaneContent::Volume3D => view! { <VolumePane pane_id=id/> }.into_any(),
         PaneContent::Empty => {
             view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }
                 .into_any()
@@ -202,6 +252,12 @@ fn pane_content_view(id: crate::workspace_presentation::PaneId, content: PaneCon
 #[component]
 pub(in crate::app) fn ViewerShell() -> impl IntoView {
     let session = expect_context::<Session>();
+    let plane_workspace = PlaneGlWorkspace::new();
+    provide_context(StoredValue::<PlaneGlWorkspace, LocalStorage>::new_local(
+        plane_workspace.clone(),
+    ));
+    let layout_workspace =
+        StoredValue::<PlaneGlWorkspace, LocalStorage>::new_local(plane_workspace.clone());
     let is_2d = move || {
         session
             .resources
@@ -219,6 +275,7 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                 <div
                     class="viewer-area"
                 >
+                    <PlaneGlWorkspaceCanvas workspace=plane_workspace/>
                     <div class="pane-layout">{move||{
                         if let Some(saved) = session.resources.presentation().unavailable_pane().get() {
                             let reason = match crate::ui_capabilities::project_persisted(saved.clone()) {
@@ -227,7 +284,11 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                             };
                             unavailable_pane_view(&saved.id, &reason)
                         } else {
-                            pane_layout_view(session.pane_layout())
+                            pane_layout_view(
+                                session.pane_layout(),
+                                session.resources.presentation().renderer().get(),
+                                layout_workspace.get_value(),
+                            )
                         }
                     }}</div>
                     <ObjectContextMenuView/>

@@ -1,25 +1,31 @@
 //! Canvas adapter for the shared progressive raw-plane controller.
 
-use super::raw_plane_components::{
-    present_raw_plane_camera, present_raw_plane_tiles, texture_resident,
-};
+use super::plane_gl_renderer::{PlaneGlSurface, PlaneGlWorkspace};
 use crate::app::application::session::raw_plane_controller::{
     RawPlaneCommand, RawPlaneController, RawPlanePresentationPort,
 };
 use crate::app::services::browser_geometry::physical_size;
 use crate::app::services::raw_plane_pipeline::RawPlaneState;
+use crate::workspace_presentation::PaneId;
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
+use std::rc::Rc;
 
 #[component]
 pub(in crate::app) fn RawPlaneSurface(
     plane: Plane,
     source: Signal<Option<(RawPlaneState, u32)>, LocalStorage>,
+    #[prop(optional)] pane_id: Option<PaneId>,
 ) -> impl IntoView {
-    let canvas = NodeRef::<leptos::html::Canvas>::new();
+    let anchor = NodeRef::<leptos::html::Div>::new();
+    let workspace = expect_context::<StoredValue<PlaneGlWorkspace, LocalStorage>>().get_value();
     let controller = RawPlaneController::new();
+    let renderer = StoredValue::<Option<Rc<PlaneGlSurface>>, LocalStorage>::new_local(None);
     let status = controller.status();
-    on_cleanup(move || controller.dispatch(RawPlaneCommand::Retire));
+    on_cleanup(move || {
+        controller.dispatch(RawPlaneCommand::Retire);
+        renderer.set_value(None);
+    });
     // Canvas presentation is itself rendering work. A normal `Effect` runs in a deferred task;
     // under continuous pointer input that added roughly 40 ms between an accepted camera and the
     // WebGL call. Retain a render effect so its first/subsequent reconciliation stays on the UI
@@ -29,7 +35,7 @@ pub(in crate::app) fn RawPlaneSurface(
             controller.dispatch(RawPlaneCommand::Suspend);
             return;
         };
-        let Some(canvas_element) = canvas.get() else {
+        let Some(anchor_element) = anchor.get() else {
             return;
         };
         // Leptos already deduplicates reactive writes before running this effect. Scheduling a
@@ -40,18 +46,26 @@ pub(in crate::app) fn RawPlaneSurface(
         // WebGL canvas reallocates its drawing buffer and can perturb level selection. Camera
         // motion must only change camera state; the retained renderer migration makes that path
         // cheap without changing this extent.
-        let (width, height) = physical_size(&canvas_element.clone().into());
-        let present_canvas = canvas_element.clone();
-        let camera_canvas = canvas_element.clone();
-        let resident_canvas = canvas_element;
+        let (width, height) = physical_size(&anchor_element.clone().into());
+        let retained = renderer.get_value().unwrap_or_else(|| {
+            let retained = Rc::new(PlaneGlSurface::new(
+                workspace.clone(),
+                pane_id,
+                plane,
+                anchor_element.into(),
+            ));
+            renderer.set_value(Some(retained.clone()));
+            retained
+        });
+        let present_renderer = retained.clone();
+        let camera_renderer = retained.clone();
+        let resident_renderer = retained;
         let presentation = RawPlanePresentationPort::new(
-            move |width, height, tiles, upload| {
-                present_raw_plane_tiles(&present_canvas, width, height, tiles, upload)
+            move |width, height, tiles, semantic, upload| {
+                present_renderer.install_scene(width, height, tiles, semantic, upload)
             },
-            move |width, height, frame| {
-                present_raw_plane_camera(&camera_canvas, width, height, frame)
-            },
-            move |key| texture_resident(&resident_canvas, key),
+            move |width, height, frame| camera_renderer.camera(width, height, frame),
+            move |key| resident_renderer.has_texture(key),
         );
         controller.dispatch(RawPlaneCommand::Render {
             state,
@@ -62,7 +76,7 @@ pub(in crate::app) fn RawPlaneSurface(
         });
     }));
     view! {
-        <canvas class="raw-plane-canvas" node_ref=canvas></canvas>
+        <div class="raw-plane-anchor" data-plane=plane.label() node_ref=anchor></div>
         {move || status.get().map(|current| view! {
             <div
                 class="raw-plane-status"

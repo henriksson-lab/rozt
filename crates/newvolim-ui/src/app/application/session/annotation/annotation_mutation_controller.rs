@@ -14,9 +14,7 @@ use crate::app::services::http_client::{
 use crate::overlay_colors::assign_distinct_colors;
 use crate::transport::annotations::AnnotationLayer;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
-use leptos::prelude::{
-    request_animation_frame, Callable, Callback, GetUntracked, ReadSignal, UnsyncCallback,
-};
+use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked, UnsyncCallback};
 use leptos::task::spawn_local;
 use newvolim_protocol::{
     AnnotationLayerCreateRequest, AnnotationLayerKind, Axis3, LandmarkCoordinateSpace,
@@ -27,7 +25,6 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct AnnotationMutationController {
-    dataset: ReadSignal<Option<String>>,
     contexts: AnnotationContextAuthority,
     requests: WorkspaceRequestController,
     annotations: AnnotationController,
@@ -36,14 +33,12 @@ pub(in crate::app) struct AnnotationMutationController {
 
 impl AnnotationMutationController {
     pub(in crate::app) fn new(
-        dataset: ReadSignal<Option<String>>,
         contexts: AnnotationContextAuthority,
         requests: WorkspaceRequestController,
         annotations: AnnotationController,
         shell: SessionShellController,
     ) -> Self {
         Self {
-            dataset,
             contexts,
             requests,
             annotations,
@@ -61,7 +56,14 @@ impl AnnotationMutationController {
             .into_iter()
             .find(|layer| layer.instance_id == instance)
             .map(|layer| layer.dataset_id)
-            .or_else(|| self.dataset.get_untracked())
+            // Metadata may resolve the primary route alias while this request is in flight.
+            // Use the pinned owner's ID from the start, so that resolution does not change
+            // the selected source and silently discard a valid annotation completion.
+            .or_else(|| {
+                self.requests
+                    .identity()
+                    .map(|identity| identity.tab_id.authority.dataset_id.as_str().to_owned())
+            })
     }
 
     fn set_layer(

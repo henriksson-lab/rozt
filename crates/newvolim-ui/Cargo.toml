@@ -76,8 +76,9 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
   "AbortController", "AbortSignal", "BeforeUnloadEvent", "BinaryType", "Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "CloseEvent", "console", "Document", "DomRect", "Element", "ErrorEvent", "Event", "File", "FileList",
   "History", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlDocument", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "ImageBitmap", "ImageData", "KeyboardEvent", "Location", "Node",
-  "MessageEvent", "MouseEvent", "PointerEvent", "Storage", "Url", "WebSocket", "WheelEvent", "Window",
+  "MessageEvent", "MouseEvent", "Performance", "PointerEvent", "ResizeObserver", "Response", "Storage", "Url", "WebGl2RenderingContext", "WebGlBuffer", "WebGlProgram", "WebGlQuery", "WebGlShader", "WebGlSync", "WebGlTexture", "WebGlUniformLocation", "WebGlVertexArrayObject", "WebSocket", "WheelEvent", "Window", "Worker",
 ] }
 
 [dev-dependencies]
+newvolim-residency = { path = "../newvolim-residency" }
 syn = { version = "2", features = ["full", "visit"] }

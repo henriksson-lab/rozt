@@ -44,7 +44,7 @@ pub fn native_portable_scene_camera_draw_for_session(
     let scene = session
         .native_portable_scene_page_admission(descriptors, &plans, &loaded)
         .map_err(|error| error.to_string())?;
-    let annotations = project_session_annotation_words(&session, &root, size, controls)?;
+    let annotations = project_session_annotation_words(session, &root, size, controls)?;
     let draw = newvolim_render::NativePortableSceneDrawInput::new(
         scene.clone(),
         [size.width, size.height],

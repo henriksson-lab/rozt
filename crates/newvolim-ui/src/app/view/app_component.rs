@@ -16,6 +16,7 @@ use crate::app::features::plates::components::PlatesPage;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
+use crate::dataset_workspace::DatasetTabId;
 use crate::ui_capabilities::{
     capability, compiled_capabilities, ToolCapability as AnnotationTool, UiCapability,
     UiCapabilityClass,
@@ -149,46 +150,69 @@ fn DatasetPage() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
         <Show when=move || session.identity.dataset().get().is_some() fallback=move || view! { <FrontPage/> }>
-            <div class="app-container" class:probing=move || !session.resources.runtime().layout_ready().get()>
-                <ViewerShell/>
-                <button
-                    class="panel-toggle"
-                    class:collapsed=move || !session.shell.panel_open_projection().get()
-                    title="Show or hide the layer panel"
-                    on:click=move |_| session.dispatch_ui(crate::session_shell::SessionShellCommand::TogglePanel)
-                >
-                    {move || if session.shell.panel_open_projection().get() { "»" } else { "«" }}
-                </button>
-                <Sidebar/>
-                <Show when=move || !session.resources.runtime().layout_ready().get()>
-                    <div class="dataset-loading">
-                        <Show when=move || !dataset_refused(session) fallback=|| view! {
-                            <span class="refused-title">"This dataset cannot be displayed as stored."</span>
-                        }>
-                            <span class="busy">"●"</span>
-                            <span>{move || session.shell.status_projection().get()}</span>
-                        </Show>
-                        <Show when=move || session.shell.error_projection().get().is_some()>
-                            <span class="error">{move || session.shell.error_projection().get().unwrap_or_default()}</span>
-                        </Show>
-                        {move || {
-                            let shown = session.shell.error_projection().get().unwrap_or_default();
-                            session.resources.workspace().layers.get().into_iter()
-                                .filter_map(|layer| layer.storage?.three_d_error)
-                                .filter(|error| *error != shown)
-                                .map(|error| view! { <span class="error">{error}</span> })
-                                .collect_view()
-                        }}
-                        <Show when=move || dataset_refused(session)>
-                            {move || session.identity.dataset().get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
-                            <button class="plain-button" on:click=move |_| {
-                                if let Some(key) = session.identity.dataset_key().get_untracked() { session.close_tab(key); }
-                            }>"Close dataset"</button>
-                        </Show>
-                    </div>
-                </Show>
-            </div>
+            <For
+                each=move || {
+                    // The signal is the reactive notification; the registry projection is the
+                    // exact scientific owner identity. Components below this boundary capture
+                    // concrete per-tab stores and must never survive an owner switch.
+                    let _ = session.identity.dataset_key().get();
+                    session
+                        .resources
+                        .active_tab()
+                        .map(|projection| projection.id)
+                        .into_iter()
+                        .collect::<Vec<DatasetTabId>>()
+                }
+                key=|tab| tab.clone()
+                children=move |_tab| view! { <DatasetWorkspaceInstance/> }
+            />
         </Show>
+    }
+}
+
+#[component]
+fn DatasetWorkspaceInstance() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <div class="app-container" class:probing=move || !session.resources.runtime().layout_ready().get()>
+            <ViewerShell/>
+            <button
+                class="panel-toggle"
+                class:collapsed=move || !session.shell.panel_open_projection().get()
+                title="Show or hide the layer panel"
+                on:click=move |_| session.dispatch_ui(crate::session_shell::SessionShellCommand::TogglePanel)
+            >
+                {move || if session.shell.panel_open_projection().get() { "»" } else { "«" }}
+            </button>
+            <Sidebar/>
+            <Show when=move || !session.resources.runtime().layout_ready().get()>
+                <div class="dataset-loading">
+                    <Show when=move || !dataset_refused(session) fallback=|| view! {
+                        <span class="refused-title">"This dataset cannot be displayed as stored."</span>
+                    }>
+                        <span class="busy">"●"</span>
+                        <span>{move || session.shell.status_projection().get()}</span>
+                    </Show>
+                    <Show when=move || session.shell.error_projection().get().is_some()>
+                        <span class="error">{move || session.shell.error_projection().get().unwrap_or_default()}</span>
+                    </Show>
+                    {move || {
+                        let shown = session.shell.error_projection().get().unwrap_or_default();
+                        session.resources.workspace().layers.get().into_iter()
+                            .filter_map(|layer| layer.storage?.three_d_error)
+                            .filter(|error| *error != shown)
+                            .map(|error| view! { <span class="error">{error}</span> })
+                            .collect_view()
+                    }}
+                    <Show when=move || dataset_refused(session)>
+                        {move || session.identity.dataset().get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                        <button class="plain-button" on:click=move |_| {
+                            if let Some(key) = session.identity.dataset_key().get_untracked() { session.close_tab(key); }
+                        }>"Close dataset"</button>
+                    </Show>
+                </div>
+            </Show>
+        </div>
     }
 }
 

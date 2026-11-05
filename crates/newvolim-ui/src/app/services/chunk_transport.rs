@@ -10,7 +10,8 @@ use newvolim_protocol::SceneChunksRequest;
 use newvolim_residency::{ChunkFetchClaim, ChunkRequest};
 use std::collections::HashMap;
 
-pub(in crate::app) const CHUNKS_PER_REQUEST: usize = 256;
+pub(in crate::app) const CHUNKS_PER_REQUEST: usize =
+    newvolim_protocol::MAX_SOURCE_CHUNKS_PER_REQUEST;
 const CONCURRENT_SOURCE_GROUPS: usize = 4;
 
 type ChunkRoute = newvolim_api_contracts::endpoints::PortableChunks;
@@ -107,6 +108,32 @@ pub(in crate::app) async fn fetch_chunks(
 ) -> Result<(), String> {
     cancellation.check()?;
     let cache = client.cache();
+    fetch_cached_chunks(
+        origin,
+        dataset,
+        cache,
+        missing,
+        batch_generation,
+        render_client,
+        render_stream,
+        cancellation,
+    )
+    .await
+}
+
+/// Source transport shared by browser 3D and oblique 2D reslicing. The caller supplies the
+/// existing authority-bound cache; no pane allocates its own store or in-flight registry.
+pub(in crate::app) async fn fetch_cached_chunks(
+    origin: &str,
+    dataset: &str,
+    cache: &newvolim_residency::ChunkCache,
+    missing: &[ChunkRequest],
+    batch_generation: u64,
+    render_client: newvolim_protocol::RenderClientId,
+    render_stream: newvolim_protocol::RenderStreamId,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    cancellation.check()?;
     let mut owners = Vec::new();
     let mut waiters = Vec::new();
     for request in missing {

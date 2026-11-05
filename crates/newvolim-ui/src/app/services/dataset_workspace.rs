@@ -54,6 +54,8 @@ pub(in crate::app) struct DatasetWorkspace {
     write_focus: WriteSignal<[f64; 3]>,
     pub zoom_2d: ReadSignal<PerPlane<f64>>,
     write_zoom_2d: WriteSignal<PerPlane<f64>>,
+    pub plane_interaction_active: ReadSignal<bool>,
+    write_plane_interaction_active: WriteSignal<bool>,
     pub pyramid_shapes_xyz: ReadSignal<Vec<[u32; 3]>>,
     write_pyramid_shapes_xyz: WriteSignal<Vec<[u32; 3]>>,
     pub slice_windows: ReadSignal<HashMap<(u64, u32), [f64; 2]>>,
@@ -97,6 +99,7 @@ impl DatasetWorkspace {
         let (crosshair, write_crosshair) = signal([0; 3]);
         let (focus, write_focus) = signal([0.0; 3]);
         let (zoom_2d, write_zoom_2d) = signal(PerPlane::from_fn(|_| 1.0));
+        let (plane_interaction_active, write_plane_interaction_active) = signal(false);
         let (pyramid_shapes_xyz, write_pyramid_shapes_xyz) = signal(Vec::new());
         let (slice_windows, write_slice_windows) = signal(HashMap::new());
         let (volume_channel_exclusions, write_volume_channel_exclusions) = signal(HashSet::new());
@@ -125,6 +128,8 @@ impl DatasetWorkspace {
             write_focus,
             zoom_2d,
             write_zoom_2d,
+            plane_interaction_active,
+            write_plane_interaction_active,
             pyramid_shapes_xyz,
             write_pyramid_shapes_xyz,
             slice_windows,
@@ -188,9 +193,17 @@ impl DatasetWorkspace {
                 self.write_pyramid_shapes_xyz.set(pyramid_shapes_xyz);
             }
             DatasetCommand::TimeAxisLoaded(value) => self.write_timepoint_count.set(value.max(1)),
-            DatasetCommand::FocusMoved(value) => self.write_focus.set(value),
-            DatasetCommand::CrosshairMoved(value) => self.write_crosshair.set(value),
+            DatasetCommand::NavigationMoved { focus, crosshair } => {
+                // Focus and its containing voxel are one navigation fact. Keeping them in one
+                // command prevents concurrent startup/view restoration from interleaving two
+                // half-updates and presenting a slice that disagrees with the retained camera.
+                self.write_focus.set(focus);
+                self.write_crosshair.set(crosshair);
+            }
             DatasetCommand::TimepointSelected(value) => self.write_timepoint.set(value),
+            DatasetCommand::PlaneInteractionChanged(active) => {
+                self.write_plane_interaction_active.set(active);
+            }
             DatasetCommand::PlaneZoomChanged { plane, zoom } => self
                 .write_zoom_2d
                 .update(|values| *values.get_mut(plane) = zoom),

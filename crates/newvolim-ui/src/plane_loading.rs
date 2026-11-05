@@ -2,24 +2,112 @@
 
 use crate::dataset_workspace::DatasetAuthority;
 use crate::lifecycle::{CancellationSource, CancellationToken, RequestToken, ResourceLifecycle};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::resource_cache::PinGuard;
 use crate::resource_cache::{FetchClaim, ResourceCache};
 use newvolim_cache::FetchOutcome;
-use newvolim_protocol::BinaryLabelTile;
 #[cfg(target_arch = "wasm32")]
+use newvolim_protocol::LayerChannelSummary;
+#[cfg(any(target_arch = "wasm32", test))]
 use newvolim_protocol::OrthogonalPlane;
 #[cfg(any(target_arch = "wasm32", test))]
 use newvolim_protocol::PinnedDatasetVersion;
-#[cfg(target_arch = "wasm32")]
-use newvolim_protocol::{LayerChannelSummary, SourceChunkValues};
+use newvolim_protocol::{BinaryLabelTile, SourceChunkValues};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::rc::Weak;
 use std::sync::Arc;
 
 pub(crate) const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const HIGH_ZOOM_SUBTILE_EDGE: u32 = 128;
+
+/// Immutable identity of one complete storage block before any plane is extracted from it.
+///
+/// The dataset authority is deliberately retained in addition to the source identity carried by
+/// the residency key: two configured origins may expose byte-identical source metadata without
+/// granting either origin authority over the other's cache entry.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct StoredBlockSourceId {
+    pub(crate) source: newvolim_protocol::SourceIdentity,
+    pub(crate) level: u32,
+    pub(crate) source_index: u32,
+    pub(crate) scalar_encoding: u32,
+    pub(crate) chunk_index: u32,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl From<newvolim_residency::ChunkKey> for StoredBlockSourceId {
+    fn from(value: newvolim_residency::ChunkKey) -> Self {
+        Self {
+            source: value.source,
+            level: value.level,
+            source_index: value.source_index,
+            scalar_encoding: value.scalar_encoding,
+            chunk_index: value.chunk_index,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct StoredBlockId {
+    pub(crate) authority: DatasetAuthority,
+    pub(crate) source: StoredBlockSourceId,
+}
+
+/// Immutable identity of a decoded two-dimensional fragment derived from one storage block.
+/// Display recipes are absent so LUT, opacity, and camera changes always reuse the same values.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct PlaneFragmentId {
+    pub(crate) authority: DatasetAuthority,
+    pub(crate) source: StoredBlockSourceId,
+    pub(crate) plane: u8,
+    pub(crate) source_cut: u32,
+    /// Stable block-relative `[u, v, width, height]`; `None` denotes the complete block plane.
+    pub(crate) crop_uv: Option<[u32; 4]>,
+}
+
+impl PlaneFragmentId {
+    pub(crate) fn stored_block(&self) -> StoredBlockId {
+        StoredBlockId {
+            authority: self.authority.clone(),
+            source: self.source.clone(),
+        }
+    }
+}
+
+/// A decoded cache payload together with the exact spatial identity of the bytes it contains.
+/// Full blocks use the residency renderer's canonical packed words; plane fragments retain their
+/// scalar type so the WebGL upload path does not widen them.
+#[derive(Clone, Debug)]
+pub(crate) enum DecodedResource {
+    StoredBlock {
+        id: StoredBlockId,
+        words: Arc<[u32]>,
+    },
+    PlaneFragment {
+        id: PlaneFragmentId,
+        values: Arc<SourceChunkValues>,
+    },
+}
+
+impl DecodedResource {
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::StoredBlock { words, .. } => {
+                words.len().saturating_mul(std::mem::size_of::<u32>())
+            }
+            Self::PlaneFragment { values, .. } => values.byte_len(),
+        }
+    }
+
+    pub(crate) fn stored_block(&self) -> StoredBlockId {
+        match self {
+            Self::StoredBlock { id, .. } => id.clone(),
+            Self::PlaneFragment { id, .. } => id.stored_block(),
+        }
+    }
+}
 
 /// Stable storage-chunk-relative transport regions. Fixed coordinates, rather than exact viewport
 /// crops, let nearby pans reuse cache entries while bounding high-zoom overfetch.
@@ -67,18 +155,121 @@ pub(crate) fn plane_transport_crops(
 pub(crate) struct SharedPlaneCaches {
     raw: Rc<RefCell<ResourceCache<RawChunkKey, Arc<SourceChunkValues>>>>,
     labels: Rc<RefCell<ResourceCache<RawLabelTileKey, Arc<BinaryLabelTile>>>>,
+    budget: Rc<SharedDecodedBudget>,
+}
+
+/// One aggregate decoded-byte authority for typed image and label stores. Rebalancing delegates
+/// eviction to `ResourceCache`, retaining its LRU and visible-pin correctness rules.
+struct SharedDecodedBudget {
+    total: usize,
+    raw: Weak<RefCell<ResourceCache<RawChunkKey, Arc<SourceChunkValues>>>>,
+    labels: Weak<RefCell<ResourceCache<RawLabelTileKey, Arc<BinaryLabelTile>>>>,
+}
+
+impl SharedDecodedBudget {
+    fn rebalance(&self) {
+        let (Some(raw), Some(labels)) = (self.raw.upgrade(), self.labels.upgrade()) else {
+            return;
+        };
+        let raw_bytes = raw.borrow().metrics().bytes;
+        let label_bytes = labels.borrow().metrics().bytes;
+        let floor = (self.total / 8).min(64 * 1024 * 1024);
+        let distributable = self.total.saturating_sub(floor.saturating_mul(2));
+        let raw_need = raw_bytes
+            .saturating_add(raw_bytes / 2)
+            .saturating_sub(floor);
+        let label_need = label_bytes
+            .saturating_add(label_bytes / 2)
+            .saturating_sub(floor);
+        let combined_need = raw_need.saturating_add(label_need);
+        let (raw_extra, label_extra) = if combined_need <= distributable {
+            let spare = distributable - combined_need;
+            (
+                raw_need.saturating_add(spare * 3 / 4),
+                label_need.saturating_add(spare - spare * 3 / 4),
+            )
+        } else if combined_need == 0 {
+            (distributable * 3 / 4, distributable / 4)
+        } else {
+            let raw = distributable.saturating_mul(raw_need) / combined_need;
+            (raw, distributable - raw)
+        };
+        raw.borrow_mut().set_budget(floor.saturating_add(raw_extra));
+        labels
+            .borrow_mut()
+            .set_budget(floor.saturating_add(label_extra));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+type SharedRawCache = Rc<RefCell<ResourceCache<RawChunkKey, Arc<SourceChunkValues>>>>;
+#[cfg(target_arch = "wasm32")]
+type SharedLabelCache = Rc<RefCell<ResourceCache<RawLabelTileKey, Arc<BinaryLabelTile>>>>;
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static SHARED_CACHE_AUTHORITIES: RefCell<Option<(
+        Weak<RefCell<ResourceCache<RawChunkKey, Arc<SourceChunkValues>>>>,
+        Weak<RefCell<ResourceCache<RawLabelTileKey, Arc<BinaryLabelTile>>>>,
+    )>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SharedPlaneCacheMetrics {
+    pub(crate) raw: crate::resource_cache::ResourceCacheMetrics,
+    pub(crate) labels: crate::resource_cache::ResourceCacheMetrics,
+    pub(crate) total_bytes: usize,
+    pub(crate) decoded_budget: usize,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn shared_plane_cache_metrics() -> SharedPlaneCacheMetrics {
+    SHARED_CACHE_AUTHORITIES.with(|authorities| {
+        let Some((raw, labels)) = authorities.borrow().as_ref().cloned() else {
+            return SharedPlaneCacheMetrics::default();
+        };
+        let raw = raw
+            .upgrade()
+            .map(|cache| cache.borrow().metrics())
+            .unwrap_or_default();
+        let labels = labels
+            .upgrade()
+            .map(|cache| cache.borrow().metrics())
+            .unwrap_or_default();
+        SharedPlaneCacheMetrics {
+            raw,
+            labels,
+            total_bytes: raw.bytes.saturating_add(labels.bytes),
+            decoded_budget: raw.budget.saturating_add(labels.budget),
+        }
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
 impl SharedPlaneCaches {
-    pub(crate) fn new(raw_bytes: usize, label_bytes: usize) -> Self {
+    pub(crate) fn new(_raw_bytes: usize, _label_bytes: usize) -> Self {
+        let total = crate::client_cache_budget::initial_client_cache_budgets().decoded_bytes;
+        let raw: SharedRawCache = Rc::new(RefCell::new(ResourceCache::new(total, |values| {
+            values.byte_len()
+        })));
+        let labels: SharedLabelCache = Rc::new(RefCell::new(ResourceCache::new(total, |tile| {
+            tile.ids.len() * 8
+        })));
+        let budget = Rc::new(SharedDecodedBudget {
+            total,
+            raw: Rc::downgrade(&raw),
+            labels: Rc::downgrade(&labels),
+        });
+        budget.rebalance();
+        SHARED_CACHE_AUTHORITIES.with(|authorities| {
+            *authorities.borrow_mut() = Some((Rc::downgrade(&raw), Rc::downgrade(&labels)));
+        });
         Self {
-            raw: Rc::new(RefCell::new(ResourceCache::new(raw_bytes, |values| {
-                values.byte_len()
-            }))),
-            labels: Rc::new(RefCell::new(ResourceCache::new(label_bytes, |tile| {
-                tile.ids.len() * 8
-            }))),
+            raw,
+            labels,
+            budget,
         }
     }
 
@@ -87,28 +278,63 @@ impl SharedPlaneCaches {
         authority: DatasetAuthority,
     ) -> (RawChunkCache, RawLabelTileCache) {
         (
-            RawChunkCache(self.raw.clone(), authority),
-            RawLabelTileCache(self.labels.clone()),
+            RawChunkCache(self.raw.clone(), authority, None, Some(self.budget.clone())),
+            RawLabelTileCache(self.labels.clone(), Some(self.budget.clone())),
         )
     }
 }
 
+/// A derived plane is not a fragment of any single storage block. Its geometry, source and
+/// authority are explicit; no synthetic chunk coordinate or mutable camera is used as identity.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[cfg(target_arch = "wasm32")]
-pub(crate) struct RawChunkKey {
-    pub(crate) authority: DatasetAuthority,
-    pub(crate) source: newvolim_residency::ChunkKey,
-    pub(crate) plane: u8,
-    pub(crate) source_cut: u32,
-    /// Fixed storage-chunk-relative `[u, v, width, height]` transport region. `None` is the
-    /// established full-plane chunk path used at normal zoom.
-    pub(crate) crop_uv: Option<[u32; 4]>,
+pub(crate) struct ResliceSampleId {
+    pub authority: DatasetAuthority,
+    pub source: newvolim_protocol::SourceIdentity,
+    pub level: u32,
+    pub source_index: u32,
+    pub grid: crate::plane_reslice::ResliceGridIdentity,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum PlaneSampleId {
+    Native(PlaneFragmentId),
+    Reslice(ResliceSampleId),
+}
+impl From<PlaneFragmentId> for PlaneSampleId {
+    fn from(value: PlaneFragmentId) -> Self {
+        Self::Native(value)
+    }
+}
+impl PlaneSampleId {
+    pub fn source_identity(&self) -> &newvolim_protocol::SourceIdentity {
+        match self {
+            Self::Native(v) => &v.source.source,
+            Self::Reslice(v) => &v.source,
+        }
+    }
+    pub fn level(&self) -> u32 {
+        match self {
+            Self::Native(v) => v.source.level,
+            Self::Reslice(v) => v.level,
+        }
+    }
+    pub fn source_index(&self) -> u32 {
+        match self {
+            Self::Native(v) => v.source.source_index,
+            Self::Reslice(v) => v.source_index,
+        }
+    }
+}
+pub(crate) type RawChunkKey = PlaneSampleId;
+
 #[derive(Clone)]
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) struct RawChunkRequest {
     pub(crate) source: newvolim_residency::ChunkRequest,
+    /// Exact logical storage-block geometry. Edge chunks are smaller than the array's nominal
+    /// chunk shape, so local projection must use these extents rather than infer padding.
+    pub(crate) chunk_origin_xyz: [u32; 3],
+    pub(crate) chunk_extent_xyz: [u32; 3],
     pub(crate) plane: OrthogonalPlane,
     pub(crate) source_cut: u32,
     pub(crate) crop_uv: Option<[u32; 4]>,
@@ -116,29 +342,86 @@ pub(crate) struct RawChunkRequest {
 }
 
 #[derive(Clone)]
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) struct RawChunkCache(
     pub(crate) Rc<RefCell<ResourceCache<RawChunkKey, Arc<SourceChunkValues>>>>,
     DatasetAuthority,
+    Option<newvolim_residency::ChunkCache>,
+    Option<Rc<SharedDecodedBudget>>,
 );
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 impl RawChunkCache {
+    pub(crate) fn full_block_cache(&self) -> Option<newvolim_residency::ChunkCache> {
+        self.2.clone()
+    }
+    fn rebalance(&self) {
+        if let Some(budget) = &self.3 {
+            budget.rebalance();
+        }
+    }
+
+    /// Add the current tab's existing full-block cache as a read-through source. This never
+    /// initiates a full-block fetch: 2D retains its thin-fragment transport policy and only reuses
+    /// bytes which browser 3D has already admitted under the identical source identity.
+    pub(crate) fn with_full_blocks(
+        mut self,
+        full_blocks: Option<newvolim_residency::ChunkCache>,
+    ) -> Self {
+        self.2 = full_blocks;
+        self
+    }
+
     pub(crate) fn key(&self, request: &RawChunkRequest) -> RawChunkKey {
-        RawChunkKey {
+        PlaneFragmentId {
             authority: self.1.clone(),
-            source: newvolim_residency::ChunkCache::key(&request.source),
+            source: newvolim_residency::ChunkCache::key(&request.source).into(),
             plane: request.plane.index() as u8,
             source_cut: request.source_cut,
             crop_uv: request.crop_uv,
         }
+        .into()
     }
 
     pub(crate) fn get(&self, request: &RawChunkRequest) -> Option<Arc<SourceChunkValues>> {
-        self.0.borrow_mut().get_cloned(&self.key(request))
+        self.rebalance();
+        let key = self.key(request);
+        {
+            let mut fragments = self.0.borrow_mut();
+            if let Some(values) = fragments.get_cloned(&key) {
+                return Some(values);
+            }
+            // A remote fragment owner already paid the transport cost and will notify its
+            // waiters. Do not install a derived value behind that claim or split its lifecycle.
+            if fragments.is_in_flight(&key) {
+                return None;
+            }
+        }
+        let words = self.2.as_ref()?.get(&request.source)?;
+        let values = Arc::new(project_stored_block(request, &words).ok()?);
+        let mut fragments = self.0.borrow_mut();
+        // Browser WASM is single-threaded here, but retain an atomic final check so the cache
+        // contract remains correct if another synchronous caller populated the key meanwhile.
+        if let Some(existing) = fragments.get_cloned(&key) {
+            return Some(existing);
+        }
+        if fragments.is_in_flight(&key) {
+            return None;
+        }
+        fragments.preload(key.clone(), values);
+        fragments.get_cloned(&key)
+    }
+
+    pub(crate) fn get_resource(&self, request: &RawChunkRequest) -> Option<DecodedResource> {
+        let PlaneSampleId::Native(id) = self.key(request) else {
+            unreachable!("native requests produce native fragment identities");
+        };
+        self.get(request)
+            .map(|values| DecodedResource::PlaneFragment { id, values })
     }
 
     pub(crate) fn contains(&self, request: &RawChunkRequest) -> bool {
+        self.rebalance();
         self.0.borrow().contains(&self.key(request))
     }
 
@@ -146,6 +429,7 @@ impl RawChunkCache {
         &self,
         request: &RawChunkRequest,
     ) -> Option<FetchClaim<RawChunkKey, Arc<SourceChunkValues>>> {
+        self.rebalance();
         ResourceCache::claim_shared(&self.0, self.key(request))
     }
 
@@ -157,6 +441,7 @@ impl RawChunkCache {
         &self,
         request: &RawChunkRequest,
     ) -> PinGuard<RawChunkKey, Arc<SourceChunkValues>> {
+        self.rebalance();
         ResourceCache::pin_shared(&self.0, self.key(request))
     }
 
@@ -167,7 +452,87 @@ impl RawChunkCache {
         &self,
         key: &RawChunkKey,
     ) -> PinGuard<RawChunkKey, Arc<SourceChunkValues>> {
+        self.rebalance();
         ResourceCache::pin_shared(&self.0, key.clone())
+    }
+}
+
+/// Extract one native-width plane fragment from a canonical full storage block. Canonical full
+/// blocks contain one `u32` word per logical voxel: unsigned sources store their value and float32
+/// sources store IEEE bits. Iteration is always `v` outer / `u` inner, matching the plane route and
+/// WebGL texture layout for XY, XZ and YZ.
+#[cfg(any(target_arch = "wasm32", test))]
+fn project_stored_block(
+    request: &RawChunkRequest,
+    words: &[u32],
+) -> Result<SourceChunkValues, String> {
+    let expected = request
+        .chunk_extent_xyz
+        .iter()
+        .try_fold(1_usize, |product, &extent| {
+            product.checked_mul(extent as usize)
+        })
+        .ok_or_else(|| "storage-block extent overflows this browser".to_owned())?;
+    if words.len() != expected {
+        return Err(format!(
+            "stored block {} has {} words, expected {expected}",
+            request.source.chunk_index,
+            words.len()
+        ));
+    }
+    let (h_axis, v_axis, cut_axis) = request.plane.axes();
+    let local_cut = request
+        .source_cut
+        .checked_sub(request.chunk_origin_xyz[cut_axis])
+        .filter(|&cut| cut < request.chunk_extent_xyz[cut_axis])
+        .ok_or_else(|| {
+            format!(
+                "plane cut {} is outside stored block {}",
+                request.source_cut, request.source.chunk_index
+            )
+        })?;
+    let [offset_u, offset_v, width, height] = request.crop_uv.unwrap_or([
+        0,
+        0,
+        request.chunk_extent_xyz[h_axis],
+        request.chunk_extent_xyz[v_axis],
+    ]);
+    if width == 0
+        || height == 0
+        || offset_u.saturating_add(width) > request.chunk_extent_xyz[h_axis]
+        || offset_v.saturating_add(height) > request.chunk_extent_xyz[v_axis]
+    {
+        return Err(format!(
+            "plane crop {:?} is outside stored block {}",
+            [offset_u, offset_v, width, height],
+            request.source.chunk_index
+        ));
+    }
+    let output_len = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "plane fragment extent overflows this browser".to_owned())?;
+    let mut projected = Vec::with_capacity(output_len);
+    let [extent_x, extent_y, _] = request.chunk_extent_xyz;
+    for v in offset_v..offset_v + height {
+        for u in offset_u..offset_u + width {
+            let mut xyz = [0_u32; 3];
+            xyz[h_axis] = u;
+            xyz[v_axis] = v;
+            xyz[cut_axis] = local_cut;
+            let index = xyz[0] as usize
+                + extent_x as usize * (xyz[1] as usize + extent_y as usize * xyz[2] as usize);
+            projected.push(words[index]);
+        }
+    }
+    match request.source.scalar_encoding {
+        0 => Ok(SourceChunkValues::U32(projected)),
+        1 => Ok(SourceChunkValues::F32(
+            projected.into_iter().map(f32::from_bits).collect(),
+        )),
+        encoding => Err(format!(
+            "stored block {} has unsupported scalar encoding {encoding}",
+            request.source.chunk_index
+        )),
     }
 }
 
@@ -270,6 +635,7 @@ impl RawSourcePlanCache {
 #[derive(Clone)]
 pub(crate) struct RawLabelTileCache(
     pub(crate) Rc<RefCell<ResourceCache<RawLabelTileKey, Arc<BinaryLabelTile>>>>,
+    Option<Rc<SharedDecodedBudget>>,
 );
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -290,15 +656,25 @@ pub(crate) struct RawLabelTileKey {
 
 impl Default for RawLabelTileCache {
     fn default() -> Self {
-        Self(Rc::new(RefCell::new(ResourceCache::new(
-            LABEL_TILE_CACHE_BYTES,
-            |tile| tile.ids.len() * 8,
-        ))))
+        Self(
+            Rc::new(RefCell::new(ResourceCache::new(
+                LABEL_TILE_CACHE_BYTES,
+                |tile| tile.ids.len() * 8,
+            ))),
+            None,
+        )
     }
 }
 
 impl RawLabelTileCache {
+    fn rebalance(&self) {
+        if let Some(budget) = &self.1 {
+            budget.rebalance();
+        }
+    }
+
     pub(crate) fn get(&self, key: &RawLabelTileKey) -> Option<Arc<BinaryLabelTile>> {
+        self.rebalance();
         self.0.borrow_mut().get_cloned(key)
     }
 
@@ -306,6 +682,7 @@ impl RawLabelTileCache {
         &self,
         key: &RawLabelTileKey,
     ) -> Option<FetchClaim<RawLabelTileKey, Arc<BinaryLabelTile>>> {
+        self.rebalance();
         ResourceCache::claim_shared(&self.0, key.clone())
     }
 
@@ -507,6 +884,37 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
 
+    #[test]
+    fn aggregate_decoded_budget_moves_unused_label_capacity_to_images() {
+        let raw = Rc::new(RefCell::new(ResourceCache::new(
+            100,
+            |values: &Arc<SourceChunkValues>| values.byte_len(),
+        )));
+        let labels = Rc::new(RefCell::new(ResourceCache::new(
+            100,
+            |tile: &Arc<BinaryLabelTile>| tile.ids.len() * 8,
+        )));
+        let budget = SharedDecodedBudget {
+            total: 100,
+            raw: Rc::downgrade(&raw),
+            labels: Rc::downgrade(&labels),
+        };
+        budget.rebalance();
+        let initial_raw_budget = raw.borrow().metrics().budget;
+        assert_eq!(initial_raw_budget + labels.borrow().metrics().budget, 100);
+
+        raw.borrow_mut().preload(
+            plane_fragment_id().into(),
+            Arc::new(SourceChunkValues::U32(vec![0; 15])),
+        );
+        budget.rebalance();
+        assert!(raw.borrow().metrics().budget > initial_raw_budget);
+        assert_eq!(
+            raw.borrow().metrics().budget + labels.borrow().metrics().budget,
+            100
+        );
+    }
+
     fn label_key(source_id: &str) -> RawLabelTileKey {
         RawLabelTileKey {
             authority: DatasetAuthority {
@@ -525,6 +933,62 @@ mod tests {
             timepoint: 0,
             content_revision: "labels-r1".into(),
             label_revision: 1,
+        }
+    }
+
+    fn plane_fragment_id() -> PlaneFragmentId {
+        let authority = label_key("source-one").authority;
+        PlaneFragmentId {
+            authority: authority.clone(),
+            source: StoredBlockSourceId {
+                source: newvolim_protocol::SourceIdentity {
+                    dataset_id: authority.dataset_id.clone(),
+                    publication: authority.publication,
+                    source_revision: authority.source_revision.clone(),
+                    layer_instance: "base".into(),
+                    timepoint: 3,
+                },
+                level: 2,
+                source_index: 1,
+                scalar_encoding: 16,
+                chunk_index: 17,
+            },
+            plane: 1,
+            source_cut: 42,
+            crop_uv: Some([128, 0, 128, 128]),
+        }
+    }
+
+    fn block_request(
+        plane: OrthogonalPlane,
+        cut: u32,
+        crop_uv: Option<[u32; 4]>,
+        scalar_encoding: u32,
+    ) -> RawChunkRequest {
+        let authority = label_key("source-one").authority;
+        RawChunkRequest {
+            source: newvolim_residency::ChunkRequest {
+                layer_id: 1,
+                source: newvolim_protocol::SourceIdentity {
+                    dataset_id: authority.dataset_id,
+                    publication: authority.publication,
+                    source_revision: authority.source_revision,
+                    layer_instance: "base".into(),
+                    timepoint: 0,
+                },
+                level: 0,
+                source_index: 0,
+                scalar_encoding,
+                ordinal: 0,
+                chunk_index: 9,
+                chunk_xyz: newvolim_protocol::Xyz::from([0, 0, 0]),
+            },
+            chunk_origin_xyz: [10, 20, 30],
+            chunk_extent_xyz: [3, 2, 2],
+            plane,
+            source_cut: cut,
+            crop_uv,
+            priority: 0.0,
         }
     }
 
@@ -617,5 +1081,125 @@ mod tests {
             plane_transport_crops([512, 0], [500, 256], [0, 0, 2000, 1000], false),
             vec![None]
         );
+    }
+
+    #[test]
+    fn full_blocks_and_plane_fragments_share_one_storage_identity() {
+        let fragment = plane_fragment_id();
+        let block = fragment.stored_block();
+        let plane = DecodedResource::PlaneFragment {
+            id: fragment,
+            values: Arc::new(SourceChunkValues::U16(vec![2, 4, 8])),
+        };
+        let full = DecodedResource::StoredBlock {
+            id: block.clone(),
+            words: Arc::from([11_u32, 12, 13, 14]),
+        };
+        assert_eq!(plane.stored_block(), block);
+        assert_eq!(full.stored_block(), block);
+        assert_eq!(plane.byte_len(), 6);
+        assert_eq!(full.byte_len(), 16);
+    }
+
+    #[test]
+    fn full_block_projection_preserves_all_plane_axis_orders_and_crops() {
+        // value = x + 10*y + 100*z in a logical 3×2×2 edge block.
+        let words = (0..2)
+            .flat_map(|z| (0..2).flat_map(move |y| (0..3).map(move |x| x + 10 * y + 100 * z)))
+            .collect::<Vec<_>>();
+        let cases = [
+            (
+                OrthogonalPlane::Xy,
+                31,
+                None,
+                vec![100, 101, 102, 110, 111, 112],
+            ),
+            (
+                OrthogonalPlane::Xz,
+                21,
+                None,
+                vec![10, 11, 12, 110, 111, 112],
+            ),
+            (OrthogonalPlane::Yz, 12, None, vec![2, 12, 102, 112]),
+            (
+                OrthogonalPlane::Xy,
+                30,
+                Some([1, 0, 2, 2]),
+                vec![1, 2, 11, 12],
+            ),
+        ];
+        for (plane, cut, crop, expected) in cases {
+            let values = project_stored_block(&block_request(plane, cut, crop, 0), &words)
+                .expect("valid projection");
+            let SourceChunkValues::U32(values) = values else {
+                panic!("unsigned full blocks project to u32 fragments")
+            };
+            assert_eq!(values, expected, "{plane:?}");
+        }
+    }
+
+    #[test]
+    fn full_block_projection_preserves_float_bits_and_rejects_bad_geometry() {
+        let words = (0..12)
+            .map(|value| (value as f32 + 0.25).to_bits())
+            .collect::<Vec<_>>();
+        let request = block_request(OrthogonalPlane::Yz, 11, Some([0, 0, 2, 2]), 1);
+        let SourceChunkValues::F32(values) = project_stored_block(&request, &words).unwrap() else {
+            panic!("float full blocks project to float fragments")
+        };
+        assert_eq!(values, vec![1.25, 4.25, 7.25, 10.25]);
+
+        let mut outside = request.clone();
+        outside.crop_uv = Some([1, 1, 2, 2]);
+        assert!(project_stored_block(&outside, &words).is_err());
+        assert!(project_stored_block(&request, &words[..11]).is_err());
+    }
+
+    #[test]
+    fn resident_full_blocks_feed_the_bounded_fragment_cache_without_a_fetch_claim() {
+        let authority = label_key("source-one").authority;
+        let fragments = Rc::new(RefCell::new(ResourceCache::new(
+            48,
+            |values: &Arc<SourceChunkValues>| values.byte_len(),
+        )));
+        let full_blocks = newvolim_residency::ChunkCache::new(24);
+        let cache = RawChunkCache(
+            fragments.clone(),
+            authority,
+            Some(full_blocks.clone()),
+            None,
+        );
+        let words = (0..12).collect::<Vec<_>>();
+
+        let request = block_request(OrthogonalPlane::Xy, 30, None, 0);
+        full_blocks.preload(&request.source, words.clone());
+        let Some(DecodedResource::PlaneFragment {
+            values: first_values,
+            ..
+        }) = cache.get_resource(&request)
+        else {
+            panic!("resident full block must provide a plane fragment resource")
+        };
+        let SourceChunkValues::U32(values) = first_values.as_ref() else {
+            panic!("unsigned full block must project to a u32 fragment")
+        };
+        assert_eq!(values, &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(fragments.borrow().metrics().entries, 1);
+        assert_eq!(fragments.borrow().metrics().bytes, 24);
+        assert_eq!(fragments.borrow().metrics().in_flight, 0);
+        assert_eq!(full_blocks.telemetry().in_flight, 0);
+
+        // A second derived plane is admitted through the same fragment authority and remains
+        // subject to its byte budget. No parallel unaccounted derived-value cache is introduced.
+        let second = block_request(OrthogonalPlane::Xz, 20, None, 0);
+        let second_values = cache.get(&second);
+        let SourceChunkValues::U32(values) = second_values.as_deref().unwrap() else {
+            panic!("second projection must remain locally derivable")
+        };
+        assert_eq!(values, &[0, 1, 2, 6, 7, 8]);
+        let metrics = fragments.borrow().metrics();
+        assert_eq!(metrics.entries, 2);
+        assert_eq!(metrics.bytes, 48);
+        assert_eq!(metrics.in_flight, 0);
     }
 }
