@@ -42,6 +42,11 @@ impl Session {
                 super::feature_manifest_controller::FeatureManifestEffect::ApplyPendingSharedView => {
                     self.try_apply_pending_shared_view()
                 }
+                super::feature_manifest_controller::FeatureManifestEffect::AbortPendingSharedView => {
+                    self.resources.presentation().apply(
+                        crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(None),
+                    );
+                }
             }));
     }
 

@@ -88,8 +88,9 @@ pub use jobs::runtime::{
     UploadFileStatus, UploadSessionSummary,
 };
 pub use labels::contracts::{
-    LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
-    LabelTileQuery, ReviewMutation, ReviewOperation,
+    LabelLayerCreateRequest, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse,
+    LabelPaintTarget, LabelSurfacePaintRequest, LabelSurfacePaintTarget, LabelTileQuery,
+    ReviewMutation, ReviewOperation,
 };
 pub use objects::collection::{
     BoundsColumnNames, BuildCollectionJobPayload, CanonicalDatasetId, ChannelDisplayRecipe,

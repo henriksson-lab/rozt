@@ -73,19 +73,24 @@ impl PhysicalObjectStore {
         for item in &document.annotations {
             item.geometry.validate().map_err(|e| e.to_string())?;
             item.validate().map_err(|error| error.to_string())?;
-            let AnnotationGeometry::TriangleMesh {
-                triangles,
-                wireframe,
-                ..
-            } = &item.geometry
-            else {
-                return Err("physical object documents currently accept TriangleMesh only".into());
+            let primitive_count = match &item.geometry {
+                AnnotationGeometry::TriangleMesh {
+                    triangles,
+                    wireframe,
+                    ..
+                } => triangles.len() * if *wireframe { 3 } else { 1 },
+                AnnotationGeometry::MeshAsset(_) => 0,
+                _ => {
+                    return Err(
+                        "physical object documents accept TriangleMesh or MeshAsset only".into(),
+                    )
+                }
             };
             if item.label.len() > 4096 {
                 return Err("physical object label exceeds limit".into());
             }
             if item.visible {
-                primitives += triangles.len() * if *wireframe { 3 } else { 1 };
+                primitives += primitive_count;
             }
         }
         if primitives > MAX_PRIMITIVES {
@@ -171,6 +176,19 @@ impl PhysicalObjectStore {
         session: &LocalSession,
         document: PhysicalObjectDocument,
     ) -> Result<PhysicalObjectDocument, String> {
+        self.merge_validated(root, session, document, |_| Ok(()))
+    }
+
+    /// Merge only after the complete assigned-ID document passes backend-specific validation.
+    /// This is the commit boundary for external mesh assets: missing bytes, stale hashes, or an
+    /// unsupported GLB cannot leave a durable annotation record behind.
+    pub fn merge_validated(
+        &self,
+        root: &Path,
+        session: &LocalSession,
+        document: PhysicalObjectDocument,
+        validate_assets: impl FnOnce(&[newvolim_scene::Annotation]) -> Result<(), String>,
+    ) -> Result<PhysicalObjectDocument, String> {
         let key = Self::key(root)?;
         Self::validate(&document, &key, session)?;
         let mut values = self
@@ -187,6 +205,7 @@ impl PhysicalObjectStore {
             stored.document.annotations.push(item);
         }
         Self::validate(&stored.document, &key, session)?;
+        validate_assets(&stored.document.annotations)?;
         self.commit(key, stored, &mut values)
     }
     pub fn clear(
@@ -266,9 +285,21 @@ impl PhysicalObjectStore {
             item.visible = visible
         }
         if let Some(value) = edit.wireframe {
-            if let AnnotationGeometry::TriangleMesh { wireframe, .. } = &mut item.geometry {
-                *wireframe = value
+            match &mut item.geometry {
+                AnnotationGeometry::TriangleMesh { wireframe, .. } => *wireframe = value,
+                AnnotationGeometry::MeshAsset(asset) => asset.wireframe = value,
+                _ => {}
             }
+        }
+        if let AnnotationGeometry::MeshAsset(asset) = &mut item.geometry {
+            if let Some(value) = edit.smooth_shading {
+                asset.smooth_shading = value;
+            }
+            if let Some(value) = edit.two_sided {
+                asset.two_sided = value;
+            }
+        } else if edit.smooth_shading.is_some() || edit.two_sided.is_some() {
+            return Err("shading and two-sided edits require a MeshAsset surface".into());
         }
         Self::validate(&stored.document, &key, session)?;
         self.commit(key, stored, &mut values)
@@ -306,6 +337,51 @@ mod tests {
             )
             .unwrap()],
         }
+    }
+    fn mesh_document(root: &Path) -> PhysicalObjectDocument {
+        PhysicalObjectDocument {
+            format_version: 2,
+            dataset_root: root.canonicalize().unwrap().display().to_string(),
+            coordinate_units: "micrometer".into(),
+            annotations: vec![newvolim_scene::Annotation::new(
+                AnnotationId(0),
+                "cell surface",
+                AnnotationGeometry::MeshAsset(newvolim_scene::MeshAsset {
+                    path: "annotations/cell.glb".into(),
+                    content_sha256: "a".repeat(64),
+                    physical_units_per_asset_unit: 1.0,
+                    placement: newvolim_scene::RigidPlacement::IDENTITY,
+                    smooth_shading: true,
+                    two_sided: false,
+                    wireframe: false,
+                }),
+                [51, 230, 255],
+            )
+            .unwrap()],
+        }
+    }
+
+    #[test]
+    fn external_mesh_is_a_persisted_annotation_independent_of_asset_backend() {
+        let data = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let session = test_fixture(data.path());
+        let store = PhysicalObjectStore::with_root(Some(state.path().to_owned()));
+        let saved = store
+            .merge(data.path(), &session, mesh_document(data.path()))
+            .unwrap();
+        assert_eq!(saved.annotations[0].id.0, ID_BASE);
+        // The annotation store persists the typed reference. Geometry bytes remain in the
+        // dataset backend and are deliberately not copied into review-state JSON.
+        let restored = PhysicalObjectStore::with_root(Some(state.path().to_owned()))
+            .list(data.path(), &session)
+            .unwrap();
+        assert_eq!(restored, saved);
+        let AnnotationGeometry::MeshAsset(asset) = &restored.annotations[0].geometry else {
+            panic!("external mesh annotation changed geometry kind");
+        };
+        assert_eq!(asset.path, "annotations/cell.glb");
+        assert_eq!(asset.content_sha256, "a".repeat(64));
     }
     #[test]
     fn physical_surfaces_persist_merge_and_survive_qupath_refresh() {

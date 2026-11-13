@@ -38,13 +38,16 @@ impl<S: Eq, C: Eq> FramePresentationKey<S, C> {
     }
 }
 
-/// Complete display identity, excluding only the independently keyed camera pose. Keep the
-/// serialized recipe rather than a digest so cache correctness does not depend on hash collisions.
+/// Volume display identity, excluding the independently keyed camera and 2D slice navigation.
+/// Keep the serialized recipe rather than a digest so correctness does not depend on collisions.
 pub(crate) fn display_recipe_key(scene: &newvolim_protocol::SceneSnapshot) -> std::sync::Arc<str> {
     let mut recipe = scene.clone();
     recipe.camera.orientation = [0.0, 0.0, 0.0, 1.0];
     recipe.camera.focus_xyz = [0.0; 3];
     recipe.camera.zoom = 1.0;
+    // Slices belong to the orthogonal panes. The 3D renderer receives its camera
+    // focus separately, and changing slice positions does not change volume content.
+    recipe.slices_xyz = [0.0; 3];
     serde_json::to_string(&recipe)
         .expect("typed scientific scene serializes")
         .into()
@@ -214,6 +217,7 @@ mod tests {
         let original = display_recipe_key(&scene);
         scene.camera.focus_xyz = [3.0, 4.0, 5.0];
         scene.camera.zoom = 2.0;
+        scene.slices_xyz = [30.0, 40.0, 50.0];
         assert_eq!(original, display_recipe_key(&scene));
         scene.channels[0].volume_enabled = false;
         assert_ne!(original, display_recipe_key(&scene));

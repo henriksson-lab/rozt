@@ -80,6 +80,29 @@ impl<S: Clone + Eq> SemanticFrontBuilding<S> {
     }
 }
 
+/// Reserve texture-array slots only for distinct currently missing scene resources.
+/// Edge and halo tiles often have a unique size: reserving a full batching bank
+/// for each such class can exhaust the GPU budget while useful pixels are tiny.
+/// One legal oversized layer is allowed, but never beyond aggregate free bytes.
+pub(crate) fn texture_bank_capacity(
+    layer_bytes: usize,
+    missing_scene_layers: usize,
+    free_gpu_bytes: usize,
+    maximum_bank_bytes: usize,
+    maximum_array_layers: u32,
+    maximum_draw_instances: usize,
+) -> Option<u32> {
+    if layer_bytes == 0 || missing_scene_layers == 0 || free_gpu_bytes < layer_bytes {
+        return None;
+    }
+    let capacity = missing_scene_layers
+        .min(free_gpu_bytes / layer_bytes)
+        .min((maximum_bank_bytes / layer_bytes).max(1))
+        .min(maximum_array_layers as usize)
+        .min(maximum_draw_instances);
+    (capacity > 0).then_some(capacity as u32)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UploadBudget {
     pub bytes: usize,
@@ -137,6 +160,43 @@ impl UploadQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn texture_banks_do_not_reserve_unused_halo_and_edge_layers() {
+        let mib = 1024 * 1024;
+        // Exact production label-halo class: only one tile, not 113 slots.
+        assert_eq!(
+            texture_bank_capacity(36 * 513 * 8, 1, 128 * mib, 16 * mib, 256, 128),
+            Some(1)
+        );
+        assert_eq!(
+            texture_bank_capacity(514 * 514 * 8, 2, 128 * mib, 16 * mib, 256, 128),
+            Some(2)
+        );
+        // Ordinary dense classes still batch; both aggregate and hardware caps apply.
+        assert_eq!(
+            texture_bank_capacity(128 * 128 * 2, 475, 128 * mib, 16 * mib, 256, 128),
+            Some(128)
+        );
+        assert_eq!(
+            texture_bank_capacity(mib, 10, 3 * mib, 16 * mib, 256, 128),
+            Some(3)
+        );
+        assert_eq!(
+            texture_bank_capacity(mib, 10, 32 * mib, 16 * mib, 4, 128),
+            Some(4)
+        );
+        assert_eq!(
+            texture_bank_capacity(20 * mib, 2, 32 * mib, 16 * mib, 256, 128),
+            Some(1)
+        );
+        assert_eq!(
+            texture_bank_capacity(2 * mib, 1, mib, 16 * mib, 256, 128),
+            None
+        );
+        assert_eq!(texture_bank_capacity(0, 1, mib, 16 * mib, 256, 128), None);
+        assert_eq!(texture_bank_capacity(1, 0, mib, 16 * mib, 256, 128), None);
+        assert_eq!(texture_bank_capacity(1, 1, mib, 16 * mib, 0, 128), None);
+    }
 
     #[test]
     fn replacement_cannot_displace_front_before_admission() {

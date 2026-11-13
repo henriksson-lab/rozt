@@ -365,6 +365,33 @@ pub(in crate::app) fn GatePanel() -> impl IntoView {
 #[component]
 pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
     let session = expect_context::<Session>();
+    // DOM nodes are owned by this mount. Publishing local NodeRefs replaces any detached node
+    // retained by the previous workspace page and gives presentation effects a real remount
+    // signal. A process-lifetime NodeRef cannot represent repeated conditional mounts safely.
+    let volume_pane = NodeRef::<leptos::html::Div>::new();
+    let volume_canvas = NodeRef::<leptos::html::Canvas>::new();
+    let volume_server_canvas = NodeRef::<leptos::html::Canvas>::new();
+    Effect::new(move |_| {
+        session
+            .resources
+            .render()
+            .nodes()
+            .publish_volume_pane(volume_pane.get());
+    });
+    Effect::new(move |_| {
+        session
+            .resources
+            .render()
+            .nodes()
+            .publish_volume_canvas(volume_canvas.get());
+    });
+    Effect::new(move |_| {
+        session
+            .resources
+            .render()
+            .nodes()
+            .publish_volume_server_canvas(volume_server_canvas.get());
+    });
     let workspace = expect_context::<StoredValue<PlaneGlWorkspace, LocalStorage>>().get_value();
     let surface_layout = workspace.layout_signal();
     let hidden = move || {
@@ -544,15 +571,16 @@ pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
             class:panning=move || panning.get()
             class:movie-framing=move || session.resources.presentation().movie().get().is_some()
             class:hidden-pane=hidden
-            node_ref=session.resources.render().nodes().volume_pane()
+            node_ref=volume_pane
             on:pointerdown=on_down
             on:pointermove=on_move
             on:pointerup=on_up
             on:pointercancel=on_cancel
             on:wheel=on_wheel
         >
-            <canvas class="pane-canvas" node_ref=session.resources.render().nodes().volume_canvas() hidden=move || session.resources.presentation().renderer().get() != Renderer::Browser || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
-            <canvas class="pane-canvas" node_ref=session.resources.render().nodes().volume_server_canvas() hidden=move || session.resources.presentation().renderer().get() != Renderer::Server || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
+            <crate::app::features::labels::surface_paint_view::SurfacePaintInteraction session=session/>
+            <canvas class="pane-canvas" node_ref=volume_canvas hidden=move || session.resources.presentation().renderer().get() != Renderer::Browser || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
+            <canvas class="pane-canvas" node_ref=volume_server_canvas hidden=move || session.resources.presentation().renderer().get() != Renderer::Server || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
             {move || match (session.resources.presentation().renderer().get(), session.resources.render().presentation().presented_key().get()) {
                 _ if session.resources.runtime().volume_unrenderable().get().is_some() => view! {
                     <div class="pane-empty pane-unrenderable">
@@ -627,6 +655,11 @@ pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
                         <input type="checkbox" prop:checked=move || session.resources.presentation().volume_center_locked().get()
                             on:change=move |ev| session.set_volume_center_locked(event_target_checked(&ev))/>
                         " Lock center to other views"
+                    </label>
+                    <label title="Reverse the vertical direction used when dragging to rotate the 3D view">
+                        <input type="checkbox" prop:checked=move || session.resources.presentation().vertical_orbit_inverted().get()
+                            on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::VerticalOrbitInversionChanged(event_target_checked(&ev)))/>
+                        " Invert vertical orbit"
                     </label>
                     <label title="Show intensity image volumes while retaining segmentation and object overlays">
                         <input type="checkbox" prop:checked=move || session.resources.presentation().image_volume_visible().get()

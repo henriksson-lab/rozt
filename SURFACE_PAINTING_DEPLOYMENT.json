@@ -1,0 +1,1701 @@
+{
+  "stamp": "20261108T094844Z",
+  "backup": "/husky/henriksson/for_imaging_ulf_stitch/rozt/deployment_backups/surface-paint-20261108T094844Z",
+  "oldPid": 1079098,
+  "stateSource": "/tmp/rozt-state",
+  "durableState": "/home/mahogny/.local/state/rozt/teresa-review-state",
+  "uiBundle": "/data/henriksson/github/claude/newvolim/target/teresa-ui-20261108T094844Z",
+  "port9877Pid": 3059053,
+  "phase": "deployed-local-durable-and-browser-verified",
+  "oldArgs": [
+    "target/release/newvolim-server",
+    "--bind",
+    "0.0.0.0:9876",
+    "--allow-root",
+    "/husky/otherdataset/teresa",
+    "--catalog-source",
+    "teresa=/husky/otherdataset/teresa",
+    "--page-dir",
+    "crates/newvolim-ui/dist",
+    "--state-dir",
+    "/tmp/rozt-state",
+    "--job-dir",
+    "/tmp/rozt-jobs",
+    "--job-output-root",
+    "teresa=/husky/otherdataset/teresa",
+    "--job-cpus-per-node",
+    "8",
+    "--job-max-memory-per-node",
+    "34359738368",
+    "--palace-cpu-cache-bytes",
+    "4294967296",
+    "--palace-gpu-cache-bytes",
+    "4294967296",
+    "--palace-device",
+    "0",
+    "--bead-job-executable",
+    "/data/henriksson/github/claude/newvolim/../blockflow/target/release/bead-layer-distance",
+    "--sam1-checkpoint",
+    "/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt"
+  ],
+  "oldBinarySha256": "0b806512660867f50ea9800aab97d014037112eb94dc96a3170c9897b781a48a",
+  "oldSharedUi": {
+    "index.html": {
+      "kind": "file",
+      "bytes": 1118,
+      "sha256": "1ef2ccc75370fe61e8039b2a891022cacecdabd51478be60a1c343630de57c26"
+    },
+    "newvolim-ui-492581701a610c12.js": {
+      "kind": "file",
+      "bytes": 89731,
+      "sha256": "323123fda02cbe76161d664064d857b12593d212179bc4d0431ffc99491fa3d0"
+    },
+    "newvolim-ui-492581701a610c12.js.br": {
+      "kind": "file",
+      "bytes": 13258,
+      "sha256": "2bd8b92087f9486531b060019a9ac3db519ef4648ec66f57fce90fe32806bc2d"
+    },
+    "newvolim-ui-492581701a610c12.js.gz": {
+      "kind": "file",
+      "bytes": 13737,
+      "sha256": "941ea1f5cd4c87c09b891dde64a2d28c3d20c052857e46c3355d68e9afaa2408"
+    },
+    "newvolim-ui-492581701a610c12_bg.wasm": {
+      "kind": "file",
+      "bytes": 69411884,
+      "sha256": "cbd3904bc6f9210035f8838fe70d6233138607c432a73ee9f642903b45ae2638"
+    },
+    "newvolim-ui-492581701a610c12_bg.wasm.br": {
+      "kind": "file",
+      "bytes": 3771638,
+      "sha256": "ed497daf597fbb37905dd33c307efab714f03614c467e0dd920f727ed7f63474"
+    },
+    "newvolim-ui-492581701a610c12_bg.wasm.gz": {
+      "kind": "file",
+      "bytes": 6432734,
+      "sha256": "7bf73712afb287e23ddf6a843d9a4d664126cefb54d1817d9d33dec34bc9aeb3"
+    },
+    "newvolim-ui-5e2ff45f0e33c3ae.js": {
+      "kind": "file",
+      "bytes": 89731,
+      "sha256": "afb91132d62b5b0db1430123861bef9676e4d5b8d2ba548198ff141fe57e4418"
+    },
+    "newvolim-ui-5e2ff45f0e33c3ae.js.br": {
+      "kind": "file",
+      "bytes": 13260,
+      "sha256": "8eab70185b2af81a73633e29730b974b747d1724ef80e73c371384b9547f9add"
+    },
+    "newvolim-ui-5e2ff45f0e33c3ae.js.gz": {
+      "kind": "file",
+      "bytes": 13738,
+      "sha256": "176036983e7f5292acffc254354f4229b0134d36f545bc4291ca069ebfa061ab"
+    },
+    "newvolim-ui-5e2ff45f0e33c3ae_bg.wasm": {
+      "kind": "file",
+      "bytes": 69627487,
+      "sha256": "8b88446209af5d787ab03f26173c6302099271ef1582ab915fb9c89bf1202dd5"
+    },
+    "newvolim-ui-5e2ff45f0e33c3ae_bg.wasm.br": {
+      "kind": "file",
+      "bytes": 3772771,
+      "sha256": "6e804d44727d9ccc9d8ef126bef6f4bb87a8bc6ab8546498342d991edfdf04b5"
+    },
+    "newvolim-ui-5e2ff45f0e33c3ae_bg.wasm.gz": {
+      "kind": "file",
+      "bytes": 6434059,
+      "sha256": "d60337fc76a2e5f1d9437b2cbb54f93525f2ba9263575e7544854bd84b0dcadb"
+    },
+    "newvolim-ui-88ba102681e7c5a3.js": {
+      "kind": "file",
+      "bytes": 89731,
+      "sha256": "323123fda02cbe76161d664064d857b12593d212179bc4d0431ffc99491fa3d0"
+    },
+    "newvolim-ui-88ba102681e7c5a3.js.br": {
+      "kind": "file",
+      "bytes": 13258,
+      "sha256": "2bd8b92087f9486531b060019a9ac3db519ef4648ec66f57fce90fe32806bc2d"
+    },
+    "newvolim-ui-88ba102681e7c5a3.js.gz": {
+      "kind": "file",
+      "bytes": 13737,
+      "sha256": "941ea1f5cd4c87c09b891dde64a2d28c3d20c052857e46c3355d68e9afaa2408"
+    },
+    "newvolim-ui-88ba102681e7c5a3_bg.wasm": {
+      "kind": "file",
+      "bytes": 69136557,
+      "sha256": "6cf2599cd5d1a2d0a15bfffcf8b93adf79d38fa12432daabc2afaa1e4d9bd26b"
+    },
+    "newvolim-ui-88ba102681e7c5a3_bg.wasm.br": {
+      "kind": "file",
+      "bytes": 3770769,
+      "sha256": "5f3f2d45554a21d625aa17a8a4cff92eaa7f2f910cfc3b59b06550209d23ae1f"
+    },
+    "newvolim-ui-88ba102681e7c5a3_bg.wasm.gz": {
+      "kind": "file",
+      "bytes": 6430420,
+      "sha256": "0fe38ef1f72337aabbcdf1e6186f5f4fed8a9632c86c5e59d9a617f0194e165c"
+    },
+    "scene-webgpu.js": {
+      "kind": "file",
+      "bytes": 11854,
+      "sha256": "cd5ac10e79fa0108e2ce4364ce475a2240b2c1d8271bcc0587f9f420747b26bf"
+    },
+    "source-decode-worker.js": {
+      "kind": "file",
+      "bytes": 1276,
+      "sha256": "2020f263d99752d89bedb98b8fed170bba30d7baadd7bd9c11f21a81e28edfb5"
+    },
+    "style-aafe70b9448b5235.css": {
+      "kind": "file",
+      "bytes": 93949,
+      "sha256": "a71615f4cdd1b8119652fd7ebd031f6a4208e27d368d59ee0f574233e757e29a"
+    },
+    "style-aafe70b9448b5235.css.br": {
+      "kind": "file",
+      "bytes": 16554,
+      "sha256": "b78476ae7f28dc08dae889a6bdf3c0615b07151d580c8f4026ea067c06d53533"
+    },
+    "style-aafe70b9448b5235.css.gz": {
+      "kind": "file",
+      "bytes": 16887,
+      "sha256": "ccb3688c4f6714f2d3c323bfe0ea20d6b8ff298871588a89291435a9a13de54e"
+    }
+  },
+  "oldCurrentUiLink": null,
+  "newBinarySha256": "96928e299613e9d93d7f58b2636780854e65f4482c6640c3cac454c340ae6029",
+  "gitHead": "a23b6bed8ea64288736dfeb5ca908d9319c2aa99",
+  "palaceGitHead": "e4e840d7a30126505242330403f3bd45f6194b04",
+  "newUi": {
+    "index.html": {
+      "kind": "file",
+      "bytes": 1118,
+      "sha256": "8a55e8524aab653437017acd154033745dc6b8610662a495f08a7c6cbd53fa61"
+    },
+    "newvolim-ui-e6c5958abb6d3d16.js": {
+      "kind": "file",
+      "bytes": 89913,
+      "sha256": "178e886069957db4aa5bbd4c3e8f64e131a383fd94e599b6ba54ba1dc8f2a037"
+    },
+    "newvolim-ui-e6c5958abb6d3d16.js.br": {
+      "kind": "file",
+      "bytes": 13279,
+      "sha256": "d075b5d2b5c5c2d140cb89c194b993d1d5c6a9c15dd288ec96c1a9deeda0b848"
+    },
+    "newvolim-ui-e6c5958abb6d3d16.js.gz": {
+      "kind": "file",
+      "bytes": 13756,
+      "sha256": "b1d37fa1473e7074163e1a693e0278cbca7216922aecb389a71ce2692ffe04c3"
+    },
+    "newvolim-ui-e6c5958abb6d3d16_bg.wasm": {
+      "kind": "file",
+      "bytes": 72167720,
+      "sha256": "a0ca5daf94a9b0603e64034367df1630842bfeab41e9f35693192977f7642b6f"
+    },
+    "newvolim-ui-e6c5958abb6d3d16_bg.wasm.br": {
+      "kind": "file",
+      "bytes": 3832490,
+      "sha256": "58d1d866c7bec1884eb46dd6f7dea6bb81c9571a99a6319c5a1b773fa4995015"
+    },
+    "newvolim-ui-e6c5958abb6d3d16_bg.wasm.gz": {
+      "kind": "file",
+      "bytes": 6578914,
+      "sha256": "05b94d3e4ab3570d7159a04fb02c823c369bb70c503f563a5ea096d40106f780"
+    },
+    "scene-webgpu.js": {
+      "kind": "file",
+      "bytes": 11854,
+      "sha256": "cd5ac10e79fa0108e2ce4364ce475a2240b2c1d8271bcc0587f9f420747b26bf"
+    },
+    "source-decode-worker.js": {
+      "kind": "file",
+      "bytes": 1276,
+      "sha256": "2020f263d99752d89bedb98b8fed170bba30d7baadd7bd9c11f21a81e28edfb5"
+    },
+    "style-aafe70b9448b5235.css": {
+      "kind": "file",
+      "bytes": 93949,
+      "sha256": "a71615f4cdd1b8119652fd7ebd031f6a4208e27d368d59ee0f574233e757e29a"
+    },
+    "style-aafe70b9448b5235.css.br": {
+      "kind": "file",
+      "bytes": 16554,
+      "sha256": "b78476ae7f28dc08dae889a6bdf3c0615b07151d580c8f4026ea067c06d53533"
+    },
+    "style-aafe70b9448b5235.css.gz": {
+      "kind": "file",
+      "bytes": 16887,
+      "sha256": "ccb3688c4f6714f2d3c323bfe0ea20d6b8ff298871588a89291435a9a13de54e"
+    }
+  },
+  "recoveredOpenFiles": [
+    {
+      "relative": "sam-work-areas/index.sqlite3",
+      "mode": 420,
+      "bytes": 16384,
+      "sha256": "fb40bb2317ddb2d4bc5be1e1a1aa015d98872d71e5d6f42ccc4b859fbab19791"
+    },
+    {
+      "relative": "sam-work-areas/index.sqlite3-wal",
+      "mode": 420,
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "rawRecoveryManifest": {
+    "sam-work-areas": {
+      "kind": "directory"
+    },
+    "sam-work-areas/index.sqlite3": {
+      "kind": "file",
+      "bytes": 16384,
+      "sha256": "fb40bb2317ddb2d4bc5be1e1a1aa015d98872d71e5d6f42ccc4b859fbab19791"
+    },
+    "sam-work-areas/index.sqlite3-shm": {
+      "kind": "file",
+      "bytes": 32768,
+      "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+    },
+    "sam-work-areas/index.sqlite3-wal": {
+      "kind": "file",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "recoveryChecks": [
+    {
+      "database": "sam-work-areas/index.sqlite3",
+      "quickCheck": "ok",
+      "integrityCheck": "ok",
+      "checkpoint": [
+        0,
+        0,
+        0
+      ],
+      "tableCounts": {
+        "work_areas": 0
+      },
+      "postReplayIntegrity": "ok"
+    }
+  ],
+  "stateBefore": {
+    "108be522c44d7042": {
+      "kind": "directory"
+    },
+    "108be522c44d7042/lineage-annotations": {
+      "kind": "directory"
+    },
+    "108be622c44d71f5": {
+      "kind": "directory"
+    },
+    "108be622c44d71f5/lineage-annotations": {
+      "kind": "directory"
+    },
+    "108be722c44d73a8": {
+      "kind": "directory"
+    },
+    "108be722c44d73a8/lineage-annotations": {
+      "kind": "directory"
+    },
+    "108be822c44d755b": {
+      "kind": "directory"
+    },
+    "108be822c44d755b/lineage-annotations": {
+      "kind": "directory"
+    },
+    "108bea22c44d78c1": {
+      "kind": "directory"
+    },
+    "108bea22c44d78c1/lineage-annotations": {
+      "kind": "directory"
+    },
+    "108beb22c44d7a74": {
+      "kind": "directory"
+    },
+    "108beb22c44d7a74/lineage-annotations": {
+      "kind": "directory"
+    },
+    "108bec22c44d7c27": {
+      "kind": "directory"
+    },
+    "108bec22c44d7c27/lineage-annotations": {
+      "kind": "directory"
+    },
+    "108bed22c44d7dda": {
+      "kind": "directory"
+    },
+    "108bed22c44d7dda/lineage-annotations": {
+      "kind": "directory"
+    },
+    "300379112bb4c9e0": {
+      "kind": "directory"
+    },
+    "300379112bb4c9e0/lineage-annotations": {
+      "kind": "directory"
+    },
+    "30037a112bb4cb93": {
+      "kind": "directory"
+    },
+    "30037a112bb4cb93/lineage-annotations": {
+      "kind": "directory"
+    },
+    "30037b112bb4cd46": {
+      "kind": "directory"
+    },
+    "30037b112bb4cd46/lineage-annotations": {
+      "kind": "directory"
+    },
+    "30037c112bb4cef9": {
+      "kind": "directory"
+    },
+    "30037c112bb4cef9/lineage-annotations": {
+      "kind": "directory"
+    },
+    "30037d112bb4d0ac": {
+      "kind": "directory"
+    },
+    "30037d112bb4d0ac/lineage-annotations": {
+      "kind": "directory"
+    },
+    "30037f112bb4d412": {
+      "kind": "directory"
+    },
+    "30037f112bb4d412/lineage-annotations": {
+      "kind": "directory"
+    },
+    "300380112bb4d5c5": {
+      "kind": "directory"
+    },
+    "300380112bb4d5c5/lineage-annotations": {
+      "kind": "directory"
+    },
+    "300385112bb4de44": {
+      "kind": "directory"
+    },
+    "300385112bb4de44/lineage-annotations": {
+      "kind": "directory"
+    },
+    "300386112bb4dff7": {
+      "kind": "directory"
+    },
+    "300386112bb4dff7/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306df7d68d1dec06": {
+      "kind": "directory"
+    },
+    "306df7d68d1dec06/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306df8d68d1dedb9": {
+      "kind": "directory"
+    },
+    "306df8d68d1dedb9/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306dfdd68d1df638": {
+      "kind": "directory"
+    },
+    "306dfdd68d1df638/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306dfed68d1df7eb": {
+      "kind": "directory"
+    },
+    "306dfed68d1df7eb/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306e00d68d1dfb51": {
+      "kind": "directory"
+    },
+    "306e00d68d1dfb51/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306e01d68d1dfd04": {
+      "kind": "directory"
+    },
+    "306e01d68d1dfd04/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306e02d68d1dfeb7": {
+      "kind": "directory"
+    },
+    "306e02d68d1dfeb7/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306e03d68d1e006a": {
+      "kind": "directory"
+    },
+    "306e03d68d1e006a/lineage-annotations": {
+      "kind": "directory"
+    },
+    "306e04d68d1e021d": {
+      "kind": "directory"
+    },
+    "306e04d68d1e021d/lineage-annotations": {
+      "kind": "directory"
+    },
+    "4cfe34d8f5cca18f": {
+      "kind": "directory"
+    },
+    "4cfe34d8f5cca18f/lineage-annotations": {
+      "kind": "directory"
+    },
+    "4f195ab67b04a43e": {
+      "kind": "directory"
+    },
+    "4f195ab67b04a43e/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e6e9d9bd9c370": {
+      "kind": "directory"
+    },
+    "508e6e9d9bd9c370/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e6f9d9bd9c523": {
+      "kind": "directory"
+    },
+    "508e6f9d9bd9c523/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e709d9bd9c6d6": {
+      "kind": "directory"
+    },
+    "508e709d9bd9c6d6/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e729d9bd9ca3c": {
+      "kind": "directory"
+    },
+    "508e729d9bd9ca3c/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e739d9bd9cbef": {
+      "kind": "directory"
+    },
+    "508e739d9bd9cbef/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e749d9bd9cda2": {
+      "kind": "directory"
+    },
+    "508e749d9bd9cda2/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e759d9bd9cf55": {
+      "kind": "directory"
+    },
+    "508e759d9bd9cf55/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e789d9bd9d46e": {
+      "kind": "directory"
+    },
+    "508e789d9bd9d46e/lineage-annotations": {
+      "kind": "directory"
+    },
+    "508e799d9bd9d621": {
+      "kind": "directory"
+    },
+    "508e799d9bd9d621/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99529d69c4613": {
+      "kind": "directory"
+    },
+    "74b99529d69c4613/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99629d69c47c6": {
+      "kind": "directory"
+    },
+    "74b99629d69c47c6/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99729d69c4979": {
+      "kind": "directory"
+    },
+    "74b99729d69c4979/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99829d69c4b2c": {
+      "kind": "directory"
+    },
+    "74b99829d69c4b2c/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99929d69c4cdf": {
+      "kind": "directory"
+    },
+    "74b99929d69c4cdf/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99a29d69c4e92": {
+      "kind": "directory"
+    },
+    "74b99a29d69c4e92/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99b29d69c5045": {
+      "kind": "directory"
+    },
+    "74b99b29d69c5045/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99c29d69c51f8": {
+      "kind": "directory"
+    },
+    "74b99c29d69c51f8/lineage-annotations": {
+      "kind": "directory"
+    },
+    "74b99d29d69c53ab": {
+      "kind": "directory"
+    },
+    "74b99d29d69c53ab/lineage-annotations": {
+      "kind": "directory"
+    },
+    "a47c891a8b7c2941": {
+      "kind": "directory"
+    },
+    "a47c891a8b7c2941/lineage-annotations": {
+      "kind": "directory"
+    },
+    "a47c8a1a8b7c2af4": {
+      "kind": "directory"
+    },
+    "a47c8a1a8b7c2af4/lineage-annotations": {
+      "kind": "directory"
+    },
+    "b4f2b3a4ae5725e0": {
+      "kind": "directory"
+    },
+    "b4f2b3a4ae5725e0/lineage-annotations": {
+      "kind": "directory"
+    },
+    "b4f2b5a4ae572946": {
+      "kind": "directory"
+    },
+    "b4f2b5a4ae572946/lineage-annotations": {
+      "kind": "directory"
+    },
+    "b4f2b6a4ae572af9": {
+      "kind": "directory"
+    },
+    "b4f2b6a4ae572af9/lineage-annotations": {
+      "kind": "directory"
+    },
+    "b4f2b9a4ae573012": {
+      "kind": "directory"
+    },
+    "b4f2b9a4ae573012/lineage-annotations": {
+      "kind": "directory"
+    },
+    "b4f2baa4ae5731c5": {
+      "kind": "directory"
+    },
+    "b4f2baa4ae5731c5/lineage-annotations": {
+      "kind": "directory"
+    },
+    "b4f2bfa4ae573a44": {
+      "kind": "directory"
+    },
+    "b4f2bfa4ae573a44/lineage-annotations": {
+      "kind": "directory"
+    },
+    "b4f2c0a4ae573bf7": {
+      "kind": "directory"
+    },
+    "b4f2c0a4ae573bf7/lineage-annotations": {
+      "kind": "directory"
+    },
+    "catalog.sqlite3": {
+      "kind": "file",
+      "bytes": 3129344,
+      "sha256": "2c9a15b6035f8f137cd25bdafbc37d4431b4dcb1baed8185cb96be6090b37c8e"
+    },
+    "catalog.sqlite3-shm": {
+      "kind": "file",
+      "bytes": 32768,
+      "sha256": "058e083cd2f9e60c4decb156728ca1b3cf1719e77df75641092350718bb77db9"
+    },
+    "catalog.sqlite3-wal": {
+      "kind": "file",
+      "bytes": 5034672,
+      "sha256": "8bc4ca1d8bd934140f21f6d79b0e57e28ad7aecf5acac4f26d27556d3753f4a2"
+    },
+    "collections.sqlite3": {
+      "kind": "file",
+      "bytes": 118784,
+      "sha256": "99a63347964fb93f4deda04969a8cf8dd968ab4ea1f09341ac24f5486db3948c"
+    },
+    "dataset-versions.json": {
+      "kind": "file",
+      "bytes": 98045,
+      "sha256": "b01269622d17c0822ac7c3d104dd4c6005f0a6a5e6037747bd9d37cff18f8b10"
+    },
+    "dataset-versions.lock": {
+      "kind": "file",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "e7d037ce68997e25": {
+      "kind": "directory"
+    },
+    "e7d037ce68997e25/lineage-annotations": {
+      "kind": "directory"
+    },
+    "sam-work-areas": {
+      "kind": "directory"
+    },
+    "sam-work-areas/index.sqlite3": {
+      "kind": "file",
+      "bytes": 16384,
+      "sha256": "fb40bb2317ddb2d4bc5be1e1a1aa015d98872d71e5d6f42ccc4b859fbab19791"
+    },
+    "sam-work-areas/index.sqlite3-shm": {
+      "kind": "file",
+      "bytes": 32768,
+      "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+    },
+    "sam-work-areas/index.sqlite3-wal": {
+      "kind": "file",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "uploads": {
+      "kind": "directory"
+    },
+    "uploads/7b407580-6fa5-45e7-8546-405e690a07d4": {
+      "kind": "directory"
+    },
+    "uploads/7b407580-6fa5-45e7-8546-405e690a07d4/data": {
+      "kind": "directory"
+    },
+    "uploads/b3ca760c-6bb2-4306-81b8-b47a4a84c113": {
+      "kind": "directory"
+    },
+    "uploads/b3ca760c-6bb2-4306-81b8-b47a4a84c113/data": {
+      "kind": "directory"
+    },
+    "uploads/edbd4a4d-59a9-40f5-85f3-4de8ca911109": {
+      "kind": "directory"
+    },
+    "uploads/edbd4a4d-59a9-40f5-85f3-4de8ca911109/data": {
+      "kind": "directory"
+    },
+    "uploads/fe180bd2-af37-4248-a241-58ed49f55a20": {
+      "kind": "directory"
+    },
+    "uploads/fe180bd2-af37-4248-a241-58ed49f55a20/data": {
+      "kind": "directory"
+    },
+    "views": {
+      "kind": "directory"
+    },
+    "views/shares": {
+      "kind": "directory"
+    },
+    "views/shares/sv_0195cb50dfb943c583e1ac646ad9991c.json": {
+      "kind": "file",
+      "bytes": 4922,
+      "sha256": "2840e42d17bcab1a9b320a25757ca40de35bc9cf34a0cf51e5e8cae75ead21be"
+    },
+    "views/shares/sv_022ddef7609146f9804508aef0788a3d.json": {
+      "kind": "file",
+      "bytes": 3657,
+      "sha256": "3ae3c6912849ab543ba248041204ead959e37237811336ef62db970175bc07f1"
+    },
+    "views/shares/sv_0aff54bf70d34b92a25e4267448142c9.json": {
+      "kind": "file",
+      "bytes": 3653,
+      "sha256": "989b8e654282ea88ab6b191c2daecb1c8bbc2a8675e3ad7e37b168d0c2ec1fd2"
+    },
+    "views/shares/sv_10d87dcd528f4f22ac54c166997e57f6.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "a5c7de2e438d0764946ad2f4e365ef7ae4e7b5675b3a0ac4c499c413ab21a4c0"
+    },
+    "views/shares/sv_12779d0393f44ab5895a42762fd64e55.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "0b2427e230a96a2e90bb3a683cb98b84127fb31b1a3ccd73f5043b724d4a96e5"
+    },
+    "views/shares/sv_183f4f43b02e40d0bb885e7597f78fa0.json": {
+      "kind": "file",
+      "bytes": 4938,
+      "sha256": "2dcea053b24f69aa3846145c04df616f9ab2966560eea7651b545501b0c4e1e5"
+    },
+    "views/shares/sv_21c60b0605544a3b9d32081a056248fb.json": {
+      "kind": "file",
+      "bytes": 4896,
+      "sha256": "7abfa43ce87cc1803b350e6e240fe00e728c2dd6815d3b25d2913d45cff43f15"
+    },
+    "views/shares/sv_2a08b21a81844fcd924ea0c1e6dd9b81.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "a56cfcc2143d924be214dbd39f9602bd2a78b3314716663f31d0fcf94e0c25dc"
+    },
+    "views/shares/sv_2ea476c40057417c9bd10a54a7bc0b08.json": {
+      "kind": "file",
+      "bytes": 3651,
+      "sha256": "9dbb27080a3fb93da36a0c93a345e3164b90076a1c8b75f74e2fd510e95035eb"
+    },
+    "views/shares/sv_33e45a3f33804e35bd7f6dbb77785f7e.json": {
+      "kind": "file",
+      "bytes": 4909,
+      "sha256": "0ced20fecb1db5c3863208796b4b58d883b399af8bb9653a97b49bfa19bfe7da"
+    },
+    "views/shares/sv_40bbd8f5d80e4ef7958ad847f8263208.json": {
+      "kind": "file",
+      "bytes": 4908,
+      "sha256": "999ddcfd39a389bb59e1086936eabd2becdffb0d59f6276aeb217410ebf3f63a"
+    },
+    "views/shares/sv_45e0062e7b2342069458452b9b0fd117.json": {
+      "kind": "file",
+      "bytes": 4897,
+      "sha256": "ea691f0f6a75e84a515d21061ccfd518da815656cf8b9163a0f85a3a8b743e6c"
+    },
+    "views/shares/sv_4b13f3633d9b4c1ea1a3bfbb623fe67a.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "a6846526b84c38401a184171f8e01fb4eb7390de8709ba41762b270c57896783"
+    },
+    "views/shares/sv_50ea9001b9a14082bac8ea30ba830179.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "db453cb2f73b9a79ec285397447314a7f41573948825ee90b60ade6ec34fac2e"
+    },
+    "views/shares/sv_547aa893d9d04dee9830f13bd5fb1785.json": {
+      "kind": "file",
+      "bytes": 3666,
+      "sha256": "54a6d2539978bea9f920c37fd4c92eea5495d419d0e9c69ecba27ef559654c2d"
+    },
+    "views/shares/sv_6147b7d4fb9c4506b3dd236720d6e0a1.json": {
+      "kind": "file",
+      "bytes": 3665,
+      "sha256": "1279fe07e9f90e34325569dbfe411cce6603557bef921f4150f564246df8d28e"
+    },
+    "views/shares/sv_643d838546bf47abad976ab768e2ff1c.json": {
+      "kind": "file",
+      "bytes": 3666,
+      "sha256": "356418e9cacbd8dcb525d01dbed9246bad4edb0d26ec807fefb0bd1799e6c72f"
+    },
+    "views/shares/sv_6d8352f65484486c98e2446ac1c3fa5d.json": {
+      "kind": "file",
+      "bytes": 6979,
+      "sha256": "c0c395083d6aace26fe316311e6df89409c8c4ac3e974febf57d8d9f3f387562"
+    },
+    "views/shares/sv_7aaba37e8655485fb36e549b560a48be.json": {
+      "kind": "file",
+      "bytes": 3666,
+      "sha256": "faa76fbd19a087cf1693530ef19d68e766c3cbdf01a4c6656489fff1332eb013"
+    },
+    "views/shares/sv_7b7ce493cef843ad9905eaff499dd0dd.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "5aac378351fc11f99711c3ba1fdf813fd3411318eee731bc18e59fab13b6c1fe"
+    },
+    "views/shares/sv_82cf8019474d42349ea0e14b0953077c.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "59a4c7b2c83ed7715390e38d63d21e23bd1c24c0a4d00140ebf579577c33d9e8"
+    },
+    "views/shares/sv_85eec5098e8f43fbb303ec42d71ebb45.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "2233799ebed2c720a6daecf13b2a2ee6394e1c6ec7dfd429cc0f2bfc2590298a"
+    },
+    "views/shares/sv_8a7c522e22d8435cb019b86bad912177.json": {
+      "kind": "file",
+      "bytes": 3667,
+      "sha256": "1f617070655b87450d93cb536aae9a9320244a8edac7893b8d351578f18893fa"
+    },
+    "views/shares/sv_9e347ed307c345ecadadf0fc862b6ce1.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "6c5858aaf1bfdf08f1cc611535f153b137ec5c820ef395f06e7865ca98856adb"
+    },
+    "views/shares/sv_a06015936e9c4abfb9d504829b0b378e.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "0f4b387825fd31f578899eb9105dd22fe9f2bf584c693ccc6d3342d9de34e034"
+    },
+    "views/shares/sv_b05f40f7d2874c3d9bfe05b133ee0690.json": {
+      "kind": "file",
+      "bytes": 4958,
+      "sha256": "6fb11ba71a79226b831f214cd0e650d457d0838ea7829a16ed9502edf72b3609"
+    },
+    "views/shares/sv_c7924e8114ec4cca83b07c16345cf468.json": {
+      "kind": "file",
+      "bytes": 3682,
+      "sha256": "1d04feb82292a8519ea0e04231a89f07c1377afebab63b51af6717bcee0da847"
+    },
+    "views/shares/sv_ccef7277a4d04b898f6b697297617548.json": {
+      "kind": "file",
+      "bytes": 3666,
+      "sha256": "39067a65bace068d9783cb61a988b17b9323bad1638e60683dc810805e68d190"
+    },
+    "views/shares/sv_d6fce861563149679a0efc5ca2d8a624.json": {
+      "kind": "file",
+      "bytes": 6994,
+      "sha256": "7c7069d9d3634dabaf0b3c7ec76499bc1156e8bcf46536367c3caddbb73d3ed4"
+    },
+    "views/shares/sv_db97e2377d8648adaa75ab911ed734fb.json": {
+      "kind": "file",
+      "bytes": 3650,
+      "sha256": "b11606465678388d0130e24912efab19ad431a523a7ae3a5c8d568b8c8c2fff5"
+    },
+    "views/shares/sv_e1249b1b6a734d8dafda42f65eb11eb8.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "62781ea5dcf55e162fb4e19416148b04ce9e7e1258343beff92400d32b954724"
+    },
+    "views/shares/sv_e16981830c244a68a52120046b5d5054.json": {
+      "kind": "file",
+      "bytes": 4898,
+      "sha256": "08ee7a9f9876688737812cc107778dd9e92361b9c5983b2e4fdb7fcee8b73b26"
+    },
+    "views/shares/sv_e2f599b2703f426f893ce1aa69076fb1.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "ea5a050fd4bd60f290fe835dc59649bfa69d199fe2ed8ff53bd3e4579cb389ca"
+    },
+    "views/shares/sv_e70c3ad05fac4831ab0440cd77d0e234.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "6b7d021259928bfaab9b538cc34c03c8d7e8e69b3897f8bdaefc919a6ca0daf0"
+    },
+    "views/shares/sv_fcc271dc4a6c4698a20b5df6628a7db5.json": {
+      "kind": "file",
+      "bytes": 12169,
+      "sha256": "70fcfd615c726e1d9b9f2ce122209006e3cb833c2d7c57cba4523b9baa02b08b"
+    }
+  },
+  "stateFileCount": 44,
+  "stateBytes": 8726719,
+  "oldTmpStateBackup": "/tmp/rozt-state.pre-durable-20261108T094844Z",
+  "newPid": 2314623,
+  "servedIndexSha256": "8a55e8524aab653437017acd154033745dc6b8610662a495f08a7c6cbd53fa61",
+  "newArgs": [
+    "target/release/newvolim-server",
+    "--bind",
+    "0.0.0.0:9876",
+    "--allow-root",
+    "/husky/otherdataset/teresa",
+    "--catalog-source",
+    "teresa=/husky/otherdataset/teresa",
+    "--page-dir",
+    "/data/henriksson/github/claude/newvolim/target/teresa-ui-current",
+    "--state-dir",
+    "/home/mahogny/.local/state/rozt/teresa-review-state",
+    "--job-dir",
+    "/tmp/rozt-jobs",
+    "--job-output-root",
+    "teresa=/husky/otherdataset/teresa",
+    "--job-cpus-per-node",
+    "8",
+    "--job-max-memory-per-node",
+    "34359738368",
+    "--palace-cpu-cache-bytes",
+    "4294967296",
+    "--palace-gpu-cache-bytes",
+    "4294967296",
+    "--palace-device",
+    "0",
+    "--bead-job-executable",
+    "/data/henriksson/github/claude/newvolim/../blockflow/target/release/bead-layer-distance",
+    "--sam1-checkpoint",
+    "/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt"
+  ],
+  "recoveryReopenedChecks": "passed",
+  "localStateMigration": {
+    "stamp": "20261108T095714Z",
+    "from": "/husky/henriksson/for_imaging_ulf_stitch/rozt/teresa-review-state",
+    "to": "/home/mahogny/.local/state/rozt/teresa-review-state",
+    "filesystem": "ext4",
+    "backup": "/husky/henriksson/for_imaging_ulf_stitch/rozt/deployment_backups/surface-paint-local-state-20261108T095714Z",
+    "phase": "local-durable-restart-verified",
+    "oldArgs": [
+      "target/release/newvolim-server",
+      "--bind",
+      "0.0.0.0:9876",
+      "--allow-root",
+      "/husky/otherdataset/teresa",
+      "--catalog-source",
+      "teresa=/husky/otherdataset/teresa",
+      "--page-dir",
+      "/data/henriksson/github/claude/newvolim/target/teresa-ui-current",
+      "--state-dir",
+      "/husky/henriksson/for_imaging_ulf_stitch/rozt/teresa-review-state",
+      "--job-dir",
+      "/tmp/rozt-jobs",
+      "--job-output-root",
+      "teresa=/husky/otherdataset/teresa",
+      "--job-cpus-per-node",
+      "8",
+      "--job-max-memory-per-node",
+      "34359738368",
+      "--palace-cpu-cache-bytes",
+      "4294967296",
+      "--palace-gpu-cache-bytes",
+      "4294967296",
+      "--palace-device",
+      "0",
+      "--bead-job-executable",
+      "/data/henriksson/github/claude/newvolim/../blockflow/target/release/bead-layer-distance",
+      "--sam1-checkpoint",
+      "/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt"
+    ],
+    "sourceManifest": {
+      "108be522c44d7042": {
+        "kind": "directory"
+      },
+      "108be522c44d7042/lineage-annotations": {
+        "kind": "directory"
+      },
+      "108be622c44d71f5": {
+        "kind": "directory"
+      },
+      "108be622c44d71f5/lineage-annotations": {
+        "kind": "directory"
+      },
+      "108be722c44d73a8": {
+        "kind": "directory"
+      },
+      "108be722c44d73a8/lineage-annotations": {
+        "kind": "directory"
+      },
+      "108be822c44d755b": {
+        "kind": "directory"
+      },
+      "108be822c44d755b/lineage-annotations": {
+        "kind": "directory"
+      },
+      "108bea22c44d78c1": {
+        "kind": "directory"
+      },
+      "108bea22c44d78c1/lineage-annotations": {
+        "kind": "directory"
+      },
+      "108beb22c44d7a74": {
+        "kind": "directory"
+      },
+      "108beb22c44d7a74/lineage-annotations": {
+        "kind": "directory"
+      },
+      "108bec22c44d7c27": {
+        "kind": "directory"
+      },
+      "108bec22c44d7c27/lineage-annotations": {
+        "kind": "directory"
+      },
+      "108bed22c44d7dda": {
+        "kind": "directory"
+      },
+      "108bed22c44d7dda/lineage-annotations": {
+        "kind": "directory"
+      },
+      "300379112bb4c9e0": {
+        "kind": "directory"
+      },
+      "300379112bb4c9e0/lineage-annotations": {
+        "kind": "directory"
+      },
+      "30037a112bb4cb93": {
+        "kind": "directory"
+      },
+      "30037a112bb4cb93/lineage-annotations": {
+        "kind": "directory"
+      },
+      "30037b112bb4cd46": {
+        "kind": "directory"
+      },
+      "30037b112bb4cd46/lineage-annotations": {
+        "kind": "directory"
+      },
+      "30037c112bb4cef9": {
+        "kind": "directory"
+      },
+      "30037c112bb4cef9/lineage-annotations": {
+        "kind": "directory"
+      },
+      "30037d112bb4d0ac": {
+        "kind": "directory"
+      },
+      "30037d112bb4d0ac/lineage-annotations": {
+        "kind": "directory"
+      },
+      "30037f112bb4d412": {
+        "kind": "directory"
+      },
+      "30037f112bb4d412/lineage-annotations": {
+        "kind": "directory"
+      },
+      "300380112bb4d5c5": {
+        "kind": "directory"
+      },
+      "300380112bb4d5c5/lineage-annotations": {
+        "kind": "directory"
+      },
+      "300385112bb4de44": {
+        "kind": "directory"
+      },
+      "300385112bb4de44/lineage-annotations": {
+        "kind": "directory"
+      },
+      "300386112bb4dff7": {
+        "kind": "directory"
+      },
+      "300386112bb4dff7/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306df7d68d1dec06": {
+        "kind": "directory"
+      },
+      "306df7d68d1dec06/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306df8d68d1dedb9": {
+        "kind": "directory"
+      },
+      "306df8d68d1dedb9/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306dfdd68d1df638": {
+        "kind": "directory"
+      },
+      "306dfdd68d1df638/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306dfed68d1df7eb": {
+        "kind": "directory"
+      },
+      "306dfed68d1df7eb/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306e00d68d1dfb51": {
+        "kind": "directory"
+      },
+      "306e00d68d1dfb51/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306e01d68d1dfd04": {
+        "kind": "directory"
+      },
+      "306e01d68d1dfd04/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306e02d68d1dfeb7": {
+        "kind": "directory"
+      },
+      "306e02d68d1dfeb7/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306e03d68d1e006a": {
+        "kind": "directory"
+      },
+      "306e03d68d1e006a/lineage-annotations": {
+        "kind": "directory"
+      },
+      "306e04d68d1e021d": {
+        "kind": "directory"
+      },
+      "306e04d68d1e021d/lineage-annotations": {
+        "kind": "directory"
+      },
+      "4cfe34d8f5cca18f": {
+        "kind": "directory"
+      },
+      "4cfe34d8f5cca18f/lineage-annotations": {
+        "kind": "directory"
+      },
+      "4f195ab67b04a43e": {
+        "kind": "directory"
+      },
+      "4f195ab67b04a43e/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e6e9d9bd9c370": {
+        "kind": "directory"
+      },
+      "508e6e9d9bd9c370/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e6f9d9bd9c523": {
+        "kind": "directory"
+      },
+      "508e6f9d9bd9c523/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e709d9bd9c6d6": {
+        "kind": "directory"
+      },
+      "508e709d9bd9c6d6/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e729d9bd9ca3c": {
+        "kind": "directory"
+      },
+      "508e729d9bd9ca3c/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e739d9bd9cbef": {
+        "kind": "directory"
+      },
+      "508e739d9bd9cbef/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e749d9bd9cda2": {
+        "kind": "directory"
+      },
+      "508e749d9bd9cda2/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e759d9bd9cf55": {
+        "kind": "directory"
+      },
+      "508e759d9bd9cf55/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e789d9bd9d46e": {
+        "kind": "directory"
+      },
+      "508e789d9bd9d46e/lineage-annotations": {
+        "kind": "directory"
+      },
+      "508e799d9bd9d621": {
+        "kind": "directory"
+      },
+      "508e799d9bd9d621/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99529d69c4613": {
+        "kind": "directory"
+      },
+      "74b99529d69c4613/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99629d69c47c6": {
+        "kind": "directory"
+      },
+      "74b99629d69c47c6/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99729d69c4979": {
+        "kind": "directory"
+      },
+      "74b99729d69c4979/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99829d69c4b2c": {
+        "kind": "directory"
+      },
+      "74b99829d69c4b2c/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99929d69c4cdf": {
+        "kind": "directory"
+      },
+      "74b99929d69c4cdf/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99a29d69c4e92": {
+        "kind": "directory"
+      },
+      "74b99a29d69c4e92/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99b29d69c5045": {
+        "kind": "directory"
+      },
+      "74b99b29d69c5045/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99c29d69c51f8": {
+        "kind": "directory"
+      },
+      "74b99c29d69c51f8/lineage-annotations": {
+        "kind": "directory"
+      },
+      "74b99d29d69c53ab": {
+        "kind": "directory"
+      },
+      "74b99d29d69c53ab/lineage-annotations": {
+        "kind": "directory"
+      },
+      "a47c891a8b7c2941": {
+        "kind": "directory"
+      },
+      "a47c891a8b7c2941/lineage-annotations": {
+        "kind": "directory"
+      },
+      "a47c8a1a8b7c2af4": {
+        "kind": "directory"
+      },
+      "a47c8a1a8b7c2af4/lineage-annotations": {
+        "kind": "directory"
+      },
+      "annotation-snapshots": {
+        "kind": "directory"
+      },
+      "b4f2b3a4ae5725e0": {
+        "kind": "directory"
+      },
+      "b4f2b3a4ae5725e0/lineage-annotations": {
+        "kind": "directory"
+      },
+      "b4f2b5a4ae572946": {
+        "kind": "directory"
+      },
+      "b4f2b5a4ae572946/lineage-annotations": {
+        "kind": "directory"
+      },
+      "b4f2b6a4ae572af9": {
+        "kind": "directory"
+      },
+      "b4f2b6a4ae572af9/lineage-annotations": {
+        "kind": "directory"
+      },
+      "b4f2b9a4ae573012": {
+        "kind": "directory"
+      },
+      "b4f2b9a4ae573012/lineage-annotations": {
+        "kind": "directory"
+      },
+      "b4f2baa4ae5731c5": {
+        "kind": "directory"
+      },
+      "b4f2baa4ae5731c5/lineage-annotations": {
+        "kind": "directory"
+      },
+      "b4f2bfa4ae573a44": {
+        "kind": "directory"
+      },
+      "b4f2bfa4ae573a44/lineage-annotations": {
+        "kind": "directory"
+      },
+      "b4f2c0a4ae573bf7": {
+        "kind": "directory"
+      },
+      "b4f2c0a4ae573bf7/lineage-annotations": {
+        "kind": "directory"
+      },
+      "catalog.sqlite3": {
+        "kind": "file",
+        "bytes": 3129344,
+        "sha256": "2c9a15b6035f8f137cd25bdafbc37d4431b4dcb1baed8185cb96be6090b37c8e"
+      },
+      "catalog.sqlite3-shm": {
+        "kind": "file",
+        "bytes": 32768,
+        "sha256": "e04e477c3b351f966e98499621633da4cdf55dc39a6da5a092c8726da463b606"
+      },
+      "catalog.sqlite3-wal": {
+        "kind": "file",
+        "bytes": 5034672,
+        "sha256": "db77b0c7cb9a64c8ea63418c771297a04399363f2ad2a1fec1de81ca6c31ca56"
+      },
+      "collections.sqlite3": {
+        "kind": "file",
+        "bytes": 118784,
+        "sha256": "b11a892dc87af97555dee645f82a2778595c77764883fef64d399c2c2ae5a949"
+      },
+      "dataset-versions.json": {
+        "kind": "file",
+        "bytes": 98045,
+        "sha256": "c6b2923a5fa69ee7744e25202a505bcfbf05aad15f3595e1e5a73fc0530af7bb"
+      },
+      "dataset-versions.lock": {
+        "kind": "file",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "e7d037ce68997e25": {
+        "kind": "directory"
+      },
+      "e7d037ce68997e25/lineage-annotations": {
+        "kind": "directory"
+      },
+      "model-digests.json": {
+        "kind": "file",
+        "bytes": 281,
+        "sha256": "6e1c025f808ef31367b1462623296b80342f9c9e05b6b98607340aecfe0c9c54"
+      },
+      "movies": {
+        "kind": "directory"
+      },
+      "sam-work-areas": {
+        "kind": "directory"
+      },
+      "sam-work-areas/index.sqlite3": {
+        "kind": "file",
+        "bytes": 16384,
+        "sha256": "fb40bb2317ddb2d4bc5be1e1a1aa015d98872d71e5d6f42ccc4b859fbab19791"
+      },
+      "sam-work-areas/index.sqlite3-shm": {
+        "kind": "file",
+        "bytes": 32768,
+        "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+      },
+      "sam-work-areas/index.sqlite3-wal": {
+        "kind": "file",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "uploads": {
+        "kind": "directory"
+      },
+      "uploads/quarantine": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/7b407580-6fa5-45e7-8546-405e690a07d4.corrupt.1794131386969": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/7b407580-6fa5-45e7-8546-405e690a07d4.corrupt.1794131386969/data": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/b3ca760c-6bb2-4306-81b8-b47a4a84c113.corrupt.1794131386970": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/b3ca760c-6bb2-4306-81b8-b47a4a84c113.corrupt.1794131386970/data": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/edbd4a4d-59a9-40f5-85f3-4de8ca911109.corrupt.1794131386970": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/edbd4a4d-59a9-40f5-85f3-4de8ca911109.corrupt.1794131386970/data": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/fe180bd2-af37-4248-a241-58ed49f55a20.corrupt.1794131386971": {
+        "kind": "directory"
+      },
+      "uploads/quarantine/fe180bd2-af37-4248-a241-58ed49f55a20.corrupt.1794131386971/data": {
+        "kind": "directory"
+      },
+      "views": {
+        "kind": "directory"
+      },
+      "views/bookmarks": {
+        "kind": "directory"
+      },
+      "views/shares": {
+        "kind": "directory"
+      },
+      "views/shares/sv_0195cb50dfb943c583e1ac646ad9991c.json": {
+        "kind": "file",
+        "bytes": 4922,
+        "sha256": "2840e42d17bcab1a9b320a25757ca40de35bc9cf34a0cf51e5e8cae75ead21be"
+      },
+      "views/shares/sv_022ddef7609146f9804508aef0788a3d.json": {
+        "kind": "file",
+        "bytes": 3657,
+        "sha256": "3ae3c6912849ab543ba248041204ead959e37237811336ef62db970175bc07f1"
+      },
+      "views/shares/sv_0aff54bf70d34b92a25e4267448142c9.json": {
+        "kind": "file",
+        "bytes": 3653,
+        "sha256": "989b8e654282ea88ab6b191c2daecb1c8bbc2a8675e3ad7e37b168d0c2ec1fd2"
+      },
+      "views/shares/sv_10d87dcd528f4f22ac54c166997e57f6.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "a5c7de2e438d0764946ad2f4e365ef7ae4e7b5675b3a0ac4c499c413ab21a4c0"
+      },
+      "views/shares/sv_12779d0393f44ab5895a42762fd64e55.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "0b2427e230a96a2e90bb3a683cb98b84127fb31b1a3ccd73f5043b724d4a96e5"
+      },
+      "views/shares/sv_183f4f43b02e40d0bb885e7597f78fa0.json": {
+        "kind": "file",
+        "bytes": 4938,
+        "sha256": "2dcea053b24f69aa3846145c04df616f9ab2966560eea7651b545501b0c4e1e5"
+      },
+      "views/shares/sv_21c60b0605544a3b9d32081a056248fb.json": {
+        "kind": "file",
+        "bytes": 4896,
+        "sha256": "7abfa43ce87cc1803b350e6e240fe00e728c2dd6815d3b25d2913d45cff43f15"
+      },
+      "views/shares/sv_2a08b21a81844fcd924ea0c1e6dd9b81.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "a56cfcc2143d924be214dbd39f9602bd2a78b3314716663f31d0fcf94e0c25dc"
+      },
+      "views/shares/sv_2ea476c40057417c9bd10a54a7bc0b08.json": {
+        "kind": "file",
+        "bytes": 3651,
+        "sha256": "9dbb27080a3fb93da36a0c93a345e3164b90076a1c8b75f74e2fd510e95035eb"
+      },
+      "views/shares/sv_33e45a3f33804e35bd7f6dbb77785f7e.json": {
+        "kind": "file",
+        "bytes": 4909,
+        "sha256": "0ced20fecb1db5c3863208796b4b58d883b399af8bb9653a97b49bfa19bfe7da"
+      },
+      "views/shares/sv_40bbd8f5d80e4ef7958ad847f8263208.json": {
+        "kind": "file",
+        "bytes": 4908,
+        "sha256": "999ddcfd39a389bb59e1086936eabd2becdffb0d59f6276aeb217410ebf3f63a"
+      },
+      "views/shares/sv_45e0062e7b2342069458452b9b0fd117.json": {
+        "kind": "file",
+        "bytes": 4897,
+        "sha256": "ea691f0f6a75e84a515d21061ccfd518da815656cf8b9163a0f85a3a8b743e6c"
+      },
+      "views/shares/sv_4b13f3633d9b4c1ea1a3bfbb623fe67a.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "a6846526b84c38401a184171f8e01fb4eb7390de8709ba41762b270c57896783"
+      },
+      "views/shares/sv_50ea9001b9a14082bac8ea30ba830179.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "db453cb2f73b9a79ec285397447314a7f41573948825ee90b60ade6ec34fac2e"
+      },
+      "views/shares/sv_547aa893d9d04dee9830f13bd5fb1785.json": {
+        "kind": "file",
+        "bytes": 3666,
+        "sha256": "54a6d2539978bea9f920c37fd4c92eea5495d419d0e9c69ecba27ef559654c2d"
+      },
+      "views/shares/sv_6147b7d4fb9c4506b3dd236720d6e0a1.json": {
+        "kind": "file",
+        "bytes": 3665,
+        "sha256": "1279fe07e9f90e34325569dbfe411cce6603557bef921f4150f564246df8d28e"
+      },
+      "views/shares/sv_643d838546bf47abad976ab768e2ff1c.json": {
+        "kind": "file",
+        "bytes": 3666,
+        "sha256": "356418e9cacbd8dcb525d01dbed9246bad4edb0d26ec807fefb0bd1799e6c72f"
+      },
+      "views/shares/sv_6d8352f65484486c98e2446ac1c3fa5d.json": {
+        "kind": "file",
+        "bytes": 6979,
+        "sha256": "c0c395083d6aace26fe316311e6df89409c8c4ac3e974febf57d8d9f3f387562"
+      },
+      "views/shares/sv_7aaba37e8655485fb36e549b560a48be.json": {
+        "kind": "file",
+        "bytes": 3666,
+        "sha256": "faa76fbd19a087cf1693530ef19d68e766c3cbdf01a4c6656489fff1332eb013"
+      },
+      "views/shares/sv_7b7ce493cef843ad9905eaff499dd0dd.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "5aac378351fc11f99711c3ba1fdf813fd3411318eee731bc18e59fab13b6c1fe"
+      },
+      "views/shares/sv_82cf8019474d42349ea0e14b0953077c.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "59a4c7b2c83ed7715390e38d63d21e23bd1c24c0a4d00140ebf579577c33d9e8"
+      },
+      "views/shares/sv_85eec5098e8f43fbb303ec42d71ebb45.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "2233799ebed2c720a6daecf13b2a2ee6394e1c6ec7dfd429cc0f2bfc2590298a"
+      },
+      "views/shares/sv_8a7c522e22d8435cb019b86bad912177.json": {
+        "kind": "file",
+        "bytes": 3667,
+        "sha256": "1f617070655b87450d93cb536aae9a9320244a8edac7893b8d351578f18893fa"
+      },
+      "views/shares/sv_9e347ed307c345ecadadf0fc862b6ce1.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "6c5858aaf1bfdf08f1cc611535f153b137ec5c820ef395f06e7865ca98856adb"
+      },
+      "views/shares/sv_a06015936e9c4abfb9d504829b0b378e.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "0f4b387825fd31f578899eb9105dd22fe9f2bf584c693ccc6d3342d9de34e034"
+      },
+      "views/shares/sv_b05f40f7d2874c3d9bfe05b133ee0690.json": {
+        "kind": "file",
+        "bytes": 4958,
+        "sha256": "6fb11ba71a79226b831f214cd0e650d457d0838ea7829a16ed9502edf72b3609"
+      },
+      "views/shares/sv_c7924e8114ec4cca83b07c16345cf468.json": {
+        "kind": "file",
+        "bytes": 3682,
+        "sha256": "1d04feb82292a8519ea0e04231a89f07c1377afebab63b51af6717bcee0da847"
+      },
+      "views/shares/sv_ccef7277a4d04b898f6b697297617548.json": {
+        "kind": "file",
+        "bytes": 3666,
+        "sha256": "39067a65bace068d9783cb61a988b17b9323bad1638e60683dc810805e68d190"
+      },
+      "views/shares/sv_d6fce861563149679a0efc5ca2d8a624.json": {
+        "kind": "file",
+        "bytes": 6994,
+        "sha256": "7c7069d9d3634dabaf0b3c7ec76499bc1156e8bcf46536367c3caddbb73d3ed4"
+      },
+      "views/shares/sv_db97e2377d8648adaa75ab911ed734fb.json": {
+        "kind": "file",
+        "bytes": 3650,
+        "sha256": "b11606465678388d0130e24912efab19ad431a523a7ae3a5c8d568b8c8c2fff5"
+      },
+      "views/shares/sv_e1249b1b6a734d8dafda42f65eb11eb8.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "62781ea5dcf55e162fb4e19416148b04ce9e7e1258343beff92400d32b954724"
+      },
+      "views/shares/sv_e16981830c244a68a52120046b5d5054.json": {
+        "kind": "file",
+        "bytes": 4898,
+        "sha256": "08ee7a9f9876688737812cc107778dd9e92361b9c5983b2e4fdb7fcee8b73b26"
+      },
+      "views/shares/sv_e2f599b2703f426f893ce1aa69076fb1.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "ea5a050fd4bd60f290fe835dc59649bfa69d199fe2ed8ff53bd3e4579cb389ca"
+      },
+      "views/shares/sv_e70c3ad05fac4831ab0440cd77d0e234.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "6b7d021259928bfaab9b538cc34c03c8d7e8e69b3897f8bdaefc919a6ca0daf0"
+      },
+      "views/shares/sv_fcc271dc4a6c4698a20b5df6628a7db5.json": {
+        "kind": "file",
+        "bytes": 12169,
+        "sha256": "70fcfd615c726e1d9b9f2ce122209006e3cb833c2d7c57cba4523b9baa02b08b"
+      }
+    },
+    "databaseChecks": [
+      {
+        "database": "catalog.sqlite3",
+        "quickCheck": "ok",
+        "integrityCheck": "ok",
+        "tableCounts": {
+          "catalog_schema": 1,
+          "catalog_subtrees": 26,
+          "catalog_metadata": 1196,
+          "catalog_snapshot": 1
+        },
+        "checkpoint": [
+          0,
+          302,
+          302
+        ],
+        "afterRestartCounts": {
+          "catalog_schema": 1,
+          "catalog_subtrees": 26,
+          "catalog_metadata": 1196,
+          "catalog_snapshot": 1
+        }
+      },
+      {
+        "database": "collections.sqlite3",
+        "quickCheck": "ok",
+        "integrityCheck": "ok",
+        "tableCounts": {
+          "collections": 8
+        },
+        "checkpoint": [
+          0,
+          -1,
+          -1
+        ],
+        "afterRestartCounts": {
+          "collections": 8
+        }
+      },
+      {
+        "database": "sam-work-areas/index.sqlite3",
+        "quickCheck": "ok",
+        "integrityCheck": "ok",
+        "tableCounts": {
+          "work_areas": 0
+        },
+        "checkpoint": [
+          0,
+          0,
+          0
+        ],
+        "afterRestartCounts": {
+          "work_areas": 0
+        }
+      }
+    ],
+    "validatedCopy": "/home/mahogny/.local/state/rozt/.teresa-review-state-validation-20261108T095714Z",
+    "fileCount": 45,
+    "bytes": 8727000,
+    "newPid": 2314623,
+    "newArgs": [
+      "target/release/newvolim-server",
+      "--bind",
+      "0.0.0.0:9876",
+      "--allow-root",
+      "/husky/otherdataset/teresa",
+      "--catalog-source",
+      "teresa=/husky/otherdataset/teresa",
+      "--page-dir",
+      "/data/henriksson/github/claude/newvolim/target/teresa-ui-current",
+      "--state-dir",
+      "/home/mahogny/.local/state/rozt/teresa-review-state",
+      "--job-dir",
+      "/tmp/rozt-jobs",
+      "--job-output-root",
+      "teresa=/husky/otherdataset/teresa",
+      "--job-cpus-per-node",
+      "8",
+      "--job-max-memory-per-node",
+      "34359738368",
+      "--palace-cpu-cache-bytes",
+      "4294967296",
+      "--palace-gpu-cache-bytes",
+      "4294967296",
+      "--palace-device",
+      "0",
+      "--bead-job-executable",
+      "/data/henriksson/github/claude/newvolim/../blockflow/target/release/bead-layer-distance",
+      "--sam1-checkpoint",
+      "/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt"
+    ]
+  },
+  "servedReviewAcceptance": {
+    "summary": "/husky/henriksson/for_imaging_ulf_stitch/rozt/acceptance/published-surface-views-20261108/summary.json",
+    "passedCases": 8,
+    "reviewViews": "SURFACE_REVIEW_URLS.json",
+    "missingFill0Probes": [
+      {
+        "sample": "5a",
+        "label": "weak_source_sides_v1",
+        "absentChunk": "/husky/otherdataset/teresa/ahlgren/stitched/cut_surface_factorized_5a_v1.ome.zarr/labels/weak_source_sides_v1/0/c/0/0/0",
+        "xyz": [
+          32,
+          32,
+          16
+        ],
+        "servedId": 0
+      },
+      {
+        "sample": "6a",
+        "label": "weak_source_sides_v1",
+        "absentChunk": "/husky/otherdataset/teresa/ahlgren/stitched/cut_surface_factorized_6a_v1.ome.zarr/labels/weak_source_sides_v1/0/c/0/0/0",
+        "xyz": [
+          32,
+          32,
+          16
+        ],
+        "servedId": 0
+      },
+      {
+        "sample": "6a",
+        "label": "weak_mechanical_sides_v1",
+        "absentChunk": "/husky/otherdataset/teresa/ahlgren/stitched/cut_surface_factorized_6a_v1.ome.zarr/labels/weak_mechanical_sides_v1/0/c/0/0/0",
+        "xyz": [
+          32,
+          32,
+          16
+        ],
+        "servedId": 0
+      }
+    ],
+    "brushControls": {
+      "url": "http://127.0.0.1:9876/?dataset=teresa%3A%3Ads_cf5df9c3a4a85fe4ab41441e3f1200ab86d8da36966e8c9fd79debe9640dfd35",
+      "paint3dPresent": true,
+      "newLayerPresent": true,
+      "parametersInitiallyHidden": true,
+      "noAnnotationWrites": true,
+      "consoleErrors": []
+    },
+    "publishedAnnotationWrites": false
+  }
+}

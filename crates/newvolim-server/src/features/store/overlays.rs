@@ -381,6 +381,11 @@ impl OverlayFeatures {
                 }
             }
         }
+        // Newly authored layers and fully erased selections have no renderable support.
+        // Do not pass an inverted occupied box or empty palette to native mask upload.
+        if occupied_max_xyz == [0; 3] {
+            return Ok(());
+        }
         let scale_xyz = [
             label.levels[0][0] as f64 / shape[0].max(1) as f64,
             label.levels[0][1] as f64 / shape[1].max(1) as f64,
@@ -651,5 +656,53 @@ impl OverlayFeatures {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod surface_annotation_tests {
+    use super::*;
+    use crate::features::store::FeatureStore;
+
+    #[test]
+    fn empty_authored_layer_has_no_native_mask_payload() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("image.ome.zarr");
+        std::fs::create_dir_all(root.join("0")).unwrap();
+        std::fs::write(root.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        std::fs::write(root.join(".zattrs"), r#"{"multiscales":[{"axes":[{"name":"z","type":"space"},{"name":"y","type":"space"},{"name":"x","type":"space"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[3,2,4]}]}]}]}"#).unwrap();
+        std::fs::write(root.join("0/.zarray"), r#"{"zarr_format":2,"shape":[3,4,5],"chunks":[3,4,5],"dtype":"|u1","compressor":null,"fill_value":0,"order":"C","filters":null}"#).unwrap();
+        let store = FeatureStore::with_state_root(Some(temporary.path().join("state")));
+        store
+            .create_authored_label(
+                &root,
+                "paint",
+                &crate::features::store::AuthoredLabelSource {
+                    locator: newvolim_protocol::CanonicalDatasetId::new("empty-layer-test".into())
+                        .unwrap(),
+                    revision: "test-source-v1".into(),
+                },
+            )
+            .unwrap();
+        let request = SelectedLabel3dRequest {
+            name: "paint".into(),
+            all: true,
+            selections: vec![],
+            color_domain: None,
+            shaded: false,
+            opacity: 1.0,
+            surface_only: false,
+            exclude_volume_boundary: false,
+            t: 0,
+            segment_map_revision: Some(0),
+        };
+        let markers = store
+            .overlays()
+            .scene_markers(&root, &[], &[request], [4., 2., 3.], 100)
+            .unwrap();
+        assert!(
+            markers.masks.is_empty(),
+            "empty annotations must not allocate native mask resources"
+        );
     }
 }

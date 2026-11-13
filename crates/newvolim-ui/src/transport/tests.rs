@@ -446,6 +446,13 @@ mod tests {
     }
 
     #[test]
+    fn vertical_orbit_defaults_to_direct_manipulation_and_can_be_inverted() {
+        assert_eq!(vertical_orbit_drag(12, false), -12);
+        assert_eq!(vertical_orbit_drag(12, true), 12);
+        assert_eq!(vertical_orbit_drag(i32::MIN, false), i32::MAX);
+    }
+
+    #[test]
     fn camera_roll_composes_around_local_optical_axis_and_stays_normalized() {
         let identity = [0.0, 0.0, 0.0, 1.0];
         let quarter = roll_orientation(identity, std::f32::consts::FRAC_PI_2);

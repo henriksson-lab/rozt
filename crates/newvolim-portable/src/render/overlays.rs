@@ -291,7 +291,7 @@ fn visit_projected_annotation_spans(
     };
     let extent = PhysicalExtent::new(size.width, size.height).map_err(|error| error.to_string())?;
     for span in batch.spans() {
-        if !include_graphs && session.graph_volume_mode(span.annotation_id()).is_some() {
+        if !include_graphs && session.uses_native_world_annotations(span.annotation_id()) {
             continue;
         }
         scratch.records.clear();
@@ -486,11 +486,31 @@ pub fn pick_local_dataset_annotation(
         .distances()
         .get(index)
         .ok_or_else(|| "annotation-pick pixel is outside the paired depth attachment".to_owned())?;
-    depth_aware_annotation_batch_pick(
+    let maximum = f64::from(palace_distance) * physical_ray.physical_distance_per_palace_unit;
+    let sparse = depth_aware_annotation_batch_pick(
         session.annotation_primitives(),
         physical_ray.ray,
-        f64::from(palace_distance) * physical_ray.physical_distance_per_palace_unit,
-    )
+        maximum,
+    )?;
+    let mesh = session
+        .pick_world_mesh_annotation(physical_ray.ray, maximum)
+        .map_err(|error| error.to_string())?
+        .map(|hit| AnnotationPickPayload {
+            annotation_id: hit.annotation_id.0,
+            distance: hit.distance,
+        });
+    Ok(match (sparse, mesh) {
+        (Some(left), Some(right)) => Some(
+            if left.distance < right.distance
+                || (left.distance == right.distance && left.annotation_id < right.annotation_id)
+            {
+                left
+            } else {
+                right
+            },
+        ),
+        (left, right) => left.or(right),
+    })
 }
 
 /// Derive ephemeral slice-marker coordinates from the physical, persisted annotations. A

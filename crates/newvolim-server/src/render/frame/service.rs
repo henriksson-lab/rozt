@@ -131,7 +131,14 @@ fn render_volume_frame_with_prepared_native(
         #[cfg(feature = "renderer-native")]
         let native_request = prepared_native.or_else(|| palace_native_scalar_request(session));
         #[cfg(feature = "renderer-native")]
-        let native_available = palace_native.is_some() && native_request.is_some();
+        // The native Palace scene API currently has no retained indexed-mesh input. Admitting it
+        // would silently render the volume without MeshAsset annotations because those are
+        // intentionally absent from the sparse projected-primitive lane. The portable Palace
+        // path owns the fused retained mesh compositor, so mesh presence is a hard capability
+        // boundary rather than a best-effort overlay fallback.
+        let native_available = palace_native.is_some()
+            && native_request.is_some()
+            && session.portable_world_mesh().is_none();
         #[cfg(not(feature = "renderer-native"))]
         let native_available = false;
         let rebuilt_plan;
@@ -220,7 +227,11 @@ fn render_volume_frame_with_prepared_native(
         // exact translucent ordering the default turned every graph-bearing dataset into a
         // multi-second CPU preparation path even when the graph was modest.
         #[cfg(feature = "renderer-native")]
-        let native_admitted = render_plan.attempt(RenderBackend::PalaceNativeScene);
+        let native_admitted = session
+            .portable_world_mesh()
+            .is_none()
+            .then(|| render_plan.attempt(RenderBackend::PalaceNativeScene))
+            .flatten();
         #[cfg(feature = "renderer-native")]
         if let (Some(service), Some(native), Some(plan)) =
             (palace_native, native_request, native_admitted)
@@ -336,6 +347,7 @@ fn render_volume_frame_with_prepared_native(
                     ProgressiveFramePolicy {
                         frame_duration,
                         read_depth,
+                        preview_only: render_intent == VolumeRenderIntent::Interactive,
                     },
                 )
             };
@@ -479,11 +491,6 @@ fn render_volume_frame_with_prepared_native(
                     root.display()
                 ),
             }
-        } else if palace_native.is_some() {
-            eprintln!(
-                "Palace native route capability check declined {}",
-                root.display()
-            );
         }
         #[cfg(not(feature = "renderer-portable"))]
         return Err(

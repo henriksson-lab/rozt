@@ -231,6 +231,41 @@ impl DenseLabelEdits {
 
     /// Commit exact level-zero values. `base` is the immutable source value at each voxel; equal
     /// values remove an override. One call is one undo step.
+    /// Allocate only in a namespace disjoint from immutable source IDs; retain IDs from
+    /// undo history so a newly authored object never silently reuses a retired identity.
+    pub(super) fn fresh_id(
+        &self,
+        state_dataset_dir: Option<PathBuf>,
+        label: &LabelLayer,
+        expected: u64,
+        minimum: u64,
+    ) -> Result<u64, crate::features::FeatureMutationError> {
+        let path = Self::path(state_dataset_dir, label)
+            .map_err(crate::features::FeatureMutationError::invalid)?;
+        self.with_loaded(path, |loaded| {
+            if loaded.disk.revision != expected {
+                return Err(crate::features::FeatureMutationError::revision_conflict(
+                    expected,
+                    loaded.disk.revision,
+                ));
+            }
+            let mut maximum = minimum.saturating_sub(1);
+            for (_, v) in &loaded.disk.overrides {
+                maximum = maximum.max(v.id);
+            }
+            for tx in &loaded.disk.history {
+                for change in &tx.changes {
+                    maximum = maximum
+                        .max(change.before.map_or(0, |v| v.id))
+                        .max(change.after.map_or(0, |v| v.id));
+                }
+            }
+            maximum.checked_add(1).ok_or_else(|| {
+                crate::features::FeatureMutationError::invalid("label identity space exhausted")
+            })
+        })
+    }
+
     pub(super) fn commit(
         &self,
         state_dataset_dir: Option<PathBuf>,

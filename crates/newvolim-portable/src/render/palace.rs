@@ -57,19 +57,34 @@ pub(super) fn palace_annotated_scene_on_adapter(
         .portable_recorder()
         .ok_or("scene presentation needs an eligible WGPU adapter")?;
     #[cfg(feature = "gpu-runtime")]
-    let vectors = session
+    let mesh = session.portable_world_mesh();
+    #[cfg(feature = "gpu-runtime")]
+    // The Palace overlay recorder carries indexed meshes alongside the world-annotation
+    // packet.  A mesh is an independent annotation kind: it must not disappear merely because
+    // sparse-vector fusion is disabled for this session.  Supply the recorder's empty packet
+    // whenever a mesh is present and no enabled sparse packet exists.
+    let enabled_vectors = session
         .portable_world_annotations()
-        .filter(|_| session.portable_annotation_fusion_enabled())
+        .filter(|_| session.portable_annotation_fusion_enabled());
+    #[cfg(feature = "gpu-runtime")]
+    let empty_vectors = (mesh.is_some() && enabled_vectors.is_none()).then(|| {
+        palace_core::gpu::world_annotation::WorldAnnotationPacket::new(1, std::sync::Arc::from([]))
+            .expect("empty world packet is valid")
+    });
+    #[cfg(feature = "gpu-runtime")]
+    let vectors = enabled_vectors
+        .or(empty_vectors.as_ref())
         .map(|p| Ok::<_, String>((p, portable_world_camera(session, request)?, table.is_some())))
         .transpose()?;
     #[cfg(feature = "gpu-runtime")]
-    if vectors.is_some() || session.prepared_scene_overlay().is_some() {
+    if vectors.is_some() || mesh.is_some() || session.prepared_scene_overlay().is_some() {
         recorder.record_dvr_scene_with_overlays(
             scene,
             table,
             4096,
             16,
             vectors,
+            mesh,
             session.prepared_scene_overlay(),
         )
     } else {

@@ -458,30 +458,44 @@ impl InteractionTelemetry {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct PresentationNodes {
-    volume_canvas: NodeRef<leptos::html::Canvas>,
-    volume_server_canvas: NodeRef<leptos::html::Canvas>,
-    volume_pane: NodeRef<leptos::html::Div>,
+    volume_canvas: RwSignal<Option<web_sys::HtmlCanvasElement>>,
+    volume_server_canvas: RwSignal<Option<web_sys::HtmlCanvasElement>>,
+    volume_pane: RwSignal<Option<web_sys::HtmlDivElement>>,
     ortho_panes: PerPlane<NodeRef<leptos::html::Div>>,
 }
 
 impl PresentationNodes {
     fn new() -> Self {
         Self {
-            volume_canvas: NodeRef::new(),
-            volume_server_canvas: NodeRef::new(),
-            volume_pane: NodeRef::new(),
+            volume_canvas: RwSignal::new(None),
+            volume_server_canvas: RwSignal::new(None),
+            volume_pane: RwSignal::new(None),
             ortho_panes: PerPlane::from_fn(|_| NodeRef::new()),
         }
     }
 
-    pub(in crate::app) fn volume_canvas(self) -> NodeRef<leptos::html::Canvas> {
-        self.volume_canvas
+    pub(in crate::app) fn volume_canvas(self) -> ReadSignal<Option<web_sys::HtmlCanvasElement>> {
+        self.volume_canvas.read_only()
     }
-    pub(in crate::app) fn volume_server_canvas(self) -> NodeRef<leptos::html::Canvas> {
-        self.volume_server_canvas
+    pub(in crate::app) fn volume_server_canvas(
+        self,
+    ) -> ReadSignal<Option<web_sys::HtmlCanvasElement>> {
+        self.volume_server_canvas.read_only()
     }
-    pub(in crate::app) fn volume_pane(self) -> NodeRef<leptos::html::Div> {
-        self.volume_pane
+    pub(in crate::app) fn volume_pane(self) -> ReadSignal<Option<web_sys::HtmlDivElement>> {
+        self.volume_pane.read_only()
+    }
+    pub(in crate::app) fn publish_volume_canvas(self, canvas: Option<web_sys::HtmlCanvasElement>) {
+        self.volume_canvas.set(canvas);
+    }
+    pub(in crate::app) fn publish_volume_server_canvas(
+        self,
+        canvas: Option<web_sys::HtmlCanvasElement>,
+    ) {
+        self.volume_server_canvas.set(canvas);
+    }
+    pub(in crate::app) fn publish_volume_pane(self, pane: Option<web_sys::HtmlDivElement>) {
+        self.volume_pane.set(pane);
     }
     pub(in crate::app) fn ortho_panes(self) -> PerPlane<NodeRef<leptos::html::Div>> {
         self.ortho_panes
@@ -497,6 +511,7 @@ pub(in crate::app) struct RenderStore {
     nodes: PresentationNodes,
     chunk_cache: StoredValue<Option<newvolim_residency::ChunkCache>>,
     browser_status: RwSignal<BrowserRendererStatus>,
+    browser_presented_key: RwSignal<Option<VolumePresentationKey>>,
 }
 
 /// Durable, typed account of the browser-volume path. The generic resource lifecycle is replaced
@@ -531,7 +546,7 @@ pub(in crate::app) enum RenderCommand {
     BrowserInvalidated,
     BrowserRequestStarted(RequestToken, VolumePresentationKey),
     BrowserRequestFinished,
-    BrowserRequestPresented,
+    BrowserRequestPresented(VolumePresentationKey),
     BrowserRequestFailed {
         unrenderable: bool,
         message: String,
@@ -543,6 +558,10 @@ pub(in crate::app) enum RenderCommand {
     RequestTrackingStarted(VolumeRequestStart),
     RequestTrackingFinished,
     FrameAdmissionReset,
+    /// A newly mounted canvas is a fresh presentation target. Retain the cached scientific frame,
+    /// but retire request/decode ownership tied to the detached target so cache replay and a new
+    /// request cannot deadlock behind an orphaned refinement.
+    PresentationTargetRemounted,
     PresentedKeyChanged(Option<VolumePresentationKey>),
     CachedFrameChanged(Option<CachedVolumeFrame>),
     FramePresentedAt(f64),
@@ -588,6 +607,9 @@ impl RenderStore {
     }
     pub(in crate::app) fn chunk_cache(self) -> Option<newvolim_residency::ChunkCache> {
         self.chunk_cache.get_value()
+    }
+    pub(in crate::app) fn browser_presented_key(self) -> ReadSignal<Option<VolumePresentationKey>> {
+        self.browser_presented_key.read_only()
     }
     pub(in crate::app) fn browser_status(self) -> ReadSignal<BrowserRendererStatus> {
         self.browser_status.read_only()
@@ -694,7 +716,8 @@ impl RenderStore {
                 self.browser_status.set(BrowserRendererStatus::Requested);
             }
             RenderCommand::BrowserRequestFinished => self.transport.browser_request.set_value(None),
-            RenderCommand::BrowserRequestPresented => {
+            RenderCommand::BrowserRequestPresented(key) => {
+                self.browser_presented_key.set(Some(key));
                 self.browser_status.set(BrowserRendererStatus::Presented)
             }
             RenderCommand::BrowserRequestFailed {
@@ -725,6 +748,17 @@ impl RenderStore {
                 .transport
                 .frame_admission
                 .set_value(FrameAdmissionOrder::default()),
+            RenderCommand::PresentationTargetRemounted => {
+                self.transport
+                    .lifecycle
+                    .update_value(ResourceLifecycle::reset);
+                self.transport.request_start.set_value(None);
+                self.presentation
+                    .decode_order
+                    .update_value(FramePresentationOrder::reset);
+                self.presentation.presented_key.set(None);
+                self.invalidation.volume_dirty.set_value(true);
+            }
             RenderCommand::PresentedKeyChanged(v) => self.presentation.presented_key.set(v),
             RenderCommand::CachedFrameChanged(v) => self.presentation.cached_frame.set_value(v),
             RenderCommand::FramePresentedAt(v) => {
@@ -799,6 +833,7 @@ impl RenderStore {
                 CHUNK_CACHE_WORDS,
             ))),
             browser_status: RwSignal::new(BrowserRendererStatus::Idle),
+            browser_presented_key: RwSignal::new(None),
         }
     }
 
@@ -829,6 +864,7 @@ impl RenderStore {
         self.transport.source_recovery_attempts.set_value(0);
         self.transport.browser_request.set_value(None);
         self.browser_status.set(BrowserRendererStatus::Idle);
+        self.browser_presented_key.set(None);
         self.invalidation.volume_dirty.set_value(false);
         self.invalidation.volume_refresh_revision.set(0);
         self.invalidation.ortho_dirty.set_value(false);

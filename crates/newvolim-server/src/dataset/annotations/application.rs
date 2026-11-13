@@ -355,9 +355,22 @@ impl AnnotationApplication {
         session: &LocalSession,
         document: PhysicalObjectDocument,
     ) -> Result<PhysicalObjectDocument, AnnotationError> {
+        let policy = newvolim_io::LocalSourcePolicy::new([root.to_owned()])
+            .map_err(|error| AnnotationError::bad_request(error.to_string()))?;
+        let source = newvolim_io::LocalZarrStore::open(
+            &policy,
+            root,
+            newvolim_scene::MeshAsset::MAX_ASSET_BYTES,
+        )
+        .map_err(|error| AnnotationError::bad_request(error.to_string()))?;
+        let mut candidate = session.clone();
         self.sessions
             .physical_objects
-            .merge(root, session, document)
+            .merge_validated(root, session, document, move |annotations| {
+                candidate
+                    .set_registered_surfaces_from_source(annotations.to_vec(), &source)
+                    .map_err(|error| error.to_string())
+            })
             .map_err(AnnotationError::bad_request)
     }
 

@@ -12,7 +12,7 @@ use newvolim_protocol::{
     SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
 };
 impl Session {
-    fn proof_failed(self, name: &str, action: &str, failure: ProofreadEditFailure) {
+    pub(super) fn proof_failed(self, name: &str, action: &str, failure: ProofreadEditFailure) {
         let revision_conflict = failure.current_revision();
         let text = failure.message(action);
         self.proofread.message(text.clone());
@@ -179,7 +179,7 @@ impl Session {
             // Calling `select_proof_segment` here would apply its intentional replace semantics.
             ProofTool::Select if additive => return false,
             ProofTool::Select => self.select_proof_segment(name.to_owned(), id),
-            ProofTool::Paint => return false,
+            ProofTool::Paint | ProofTool::SurfacePaint => return false,
             ProofTool::Merge => {
                 if id == 0 {
                     return true;

@@ -102,6 +102,7 @@ enum TextureKind {
 struct RetainedTile {
     key: RawTextureKey,
     kind: TextureKind,
+    array_class: TextureArrayClass,
     world_frame: [f64; 6],
     screen_frame: [f32; 6],
     window: [f32; 2],
@@ -125,6 +126,7 @@ impl From<&RawPlaneTile> for RetainedTile {
         Self {
             key: tile.key.clone(),
             kind,
+            array_class: texture_array_class(tile),
             world_frame: tile.world_frame,
             screen_frame: tile.screen_frame,
             window: tile.window,
@@ -145,6 +147,7 @@ impl RetainedTile {
     fn same_resource_geometry(&self, other: &Self) -> bool {
         self.key == other.key
             && self.kind == other.kind
+            && self.array_class == other.array_class
             && self.world_frame == other.world_frame
             && self.uv_rect == other.uv_rect
     }
@@ -755,6 +758,12 @@ impl PlaneGlWorkspace {
         // before this callback simply lets this callback perform the reconstruction.
         self.state.borrow_mut().frame_scheduled = false;
         if self.context_is_lost() {
+            return;
+        }
+        // A queued callback may outlive the page subtree which owned its canvas. Unmount is an
+        // ordinary workspace lifecycle transition, not a renderer failure; retained CPU state is
+        // replayed when attach_canvas schedules the next frame.
+        if self.state.borrow().mounted.is_none() {
             return;
         }
         if let Err(message) = self.with_renderer(|_| Ok(())) {
@@ -1703,21 +1712,8 @@ impl PlaneGlRenderer {
             ),
             RawTextureValues::Label(None) => return Ok(()),
         };
-        let bank_width = if storage_kind == TextureStorageKind::Label {
-            tile.width
-        } else {
-            tile.width.saturating_add(127) / 128 * 128
-        };
-        let bank_height = if storage_kind == TextureStorageKind::Label {
-            tile.height
-        } else {
-            tile.height.saturating_add(127) / 128 * 128
-        };
-        let class = TextureArrayClass {
-            kind: storage_kind,
-            width: bank_width.max(1),
-            height: bank_height.max(1),
-        };
+        let class = texture_array_class(tile);
+        debug_assert_eq!(class.kind, storage_kind);
         let pixels = (tile.width as usize)
             .saturating_mul(tile.height as usize)
             .max(1);
@@ -1970,18 +1966,26 @@ impl PlaneGlRenderer {
             bank.live_layers += 1;
             return Ok((bank_id, layer));
         }
-        let free_layers_by_budget = self
-            .gpu_budget_bytes
-            .saturating_sub(self.gpu_bytes())
-            .checked_div(layer_bytes.max(1))
-            .unwrap_or(0)
-            .max(1) as u32;
-        let capacity = self
-            .max_array_layers
-            .min(MAX_INSTANCES_PER_DRAW as u32)
-            .min((MAX_TEXTURE_ARRAY_BANK_BYTES / layer_bytes.max(1)).max(1) as u32)
-            .min(free_layers_by_budget)
-            .max(1);
+        // Count identities, not tile instances: the same immutable texture may
+        // appear in multiple panes. Include this upload even though it has just
+        // been popped from the pending queue; it remains in the retained scene.
+        let missing_scene_layers = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.scene.iter())
+            .filter(|tile| tile.array_class == class && !self.textures.contains_key(&tile.key))
+            .map(|tile| &tile.key)
+            .collect::<HashSet<_>>()
+            .len();
+        let capacity = crate::plane_renderer_model::texture_bank_capacity(
+            layer_bytes,
+            missing_scene_layers,
+            self.gpu_budget_bytes.saturating_sub(self.gpu_bytes()),
+            MAX_TEXTURE_ARRAY_BANK_BYTES,
+            self.max_array_layers,
+            MAX_INSTANCES_PER_DRAW,
+        )
+        .ok_or_else(|| "no texture-array capacity for the current scene resource".to_owned())?;
         let bank_bytes = layer_bytes.saturating_mul(capacity as usize);
         let texture = self
             .gl
@@ -2625,6 +2629,30 @@ fn upload_draw_batch(
         vertex_array,
         bytes: words.len() * std::mem::size_of::<f32>(),
     })
+}
+
+fn texture_array_class(tile: &RawPlaneTile) -> TextureArrayClass {
+    let kind = match &tile.values {
+        RawTextureValues::Source(values) => match values.as_ref() {
+            SourceChunkValues::U8(_) => TextureStorageKind::U8,
+            SourceChunkValues::U16(_) => TextureStorageKind::U16,
+            SourceChunkValues::U32(_) => TextureStorageKind::U32,
+            SourceChunkValues::F32(_) => TextureStorageKind::F32,
+        },
+        RawTextureValues::Label(_) => TextureStorageKind::Label,
+    };
+    let dimension = |value: u32| {
+        if kind == TextureStorageKind::Label {
+            value.max(1)
+        } else {
+            (value.saturating_add(127) / 128 * 128).max(1)
+        }
+    };
+    TextureArrayClass {
+        kind,
+        width: dimension(tile.width),
+        height: dimension(tile.height),
+    }
 }
 
 fn texture_bytes(tile: &RawPlaneTile) -> usize {

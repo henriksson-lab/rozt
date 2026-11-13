@@ -4566,3 +4566,95 @@ use render_invariants::support::fixture_box_crossing;
 use render_invariants::support::place_on_ray;
 #[cfg(test)]
 use render_invariants::support::roomiest_pixel;
+
+/// Same real sources, camera, selected LOD, sample step and WGPU shader; only ray
+/// input representation changes. Runs separately from the live native-route test.
+#[test]
+#[ignore = "release measurement on local Ahlgren sources and hardware adapter"]
+fn measure_real_ahlgren_compact_camera() {
+    let root = Path::new("/husky/otherdataset/teresa/ahlgren/stitched");
+    let mut session = LocalSession::default();
+    session
+        .open_local_omezarr(&root.join("ahlgren_5a_tissue_v5_hard_up.ome.zarr"))
+        .unwrap();
+    session.prepare_default_portable_image_layer().unwrap();
+    let moving = session
+        .add_portable_image_layer_with_identity(
+            &root.join("ahlgren_6a_tissue_v5_hard_down.ome.zarr"),
+            "ds_4c18446c00f9abacc329fa388a5d2f63699cc50233b8f07a6203e7b4db4dc792".into(),
+            "ray-comparison-v1".into(),
+        )
+        .unwrap();
+    session
+        .set_image_layer_placement(
+            moving,
+            newvolim_scene::RigidPlacement::new(
+                [0., 0., -0.8064275542547348, 0.5913329009438991],
+                [-309.30277739561905, 31741.077181999823, 3265.586763139591],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let request = NativePortableDrawRequest {
+        width: 1640,
+        height: 1034,
+        orbit_x: 30,
+        orbit_y: 15,
+        zoom: 1.,
+        focus_xyz: None,
+        orientation: None,
+        origin_xyz: [0; 3],
+        extent_xyz: [1; 3],
+    };
+    let mut reference: Option<palace_core::gpu::PortableFrameAttachments> = None;
+    let previous = std::env::var_os("ROZT_EXPLICIT_SCENE_RAYS");
+    for (trial, explicit) in [true, false, true, false, true, false]
+        .into_iter()
+        .enumerate()
+    {
+        if explicit {
+            std::env::set_var("ROZT_EXPLICIT_SCENE_RAYS", "1");
+        } else {
+            std::env::remove_var("ROZT_EXPLICIT_SCENE_RAYS");
+        }
+        let started = std::time::Instant::now();
+        let (input, table, _, levels) = full_level_scene_inputs_fitting(&session, request).unwrap();
+        let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
+        let packet = input.to_gpu_input_without_page_words().unwrap();
+        let ray_words = packet.rays.len();
+        if !explicit {
+            assert_eq!(ray_words, 32);
+        }
+        let started = std::time::Instant::now();
+        let (frame, _, misses) = palace_demand_scene_on_adapter(&session, &input, &table).unwrap();
+        let render_ms = started.elapsed().as_secs_f64() * 1000.;
+        assert!(misses.iter().all(|word| *word == u32::MAX));
+        let mut changed = 0;
+        let mut maximum = 0;
+        let mut sum = 0_u64;
+        if let Some(reference) = &reference {
+            for (a, b) in frame
+                .rgba
+                .chunks_exact(4)
+                .zip(reference.rgba.chunks_exact(4))
+            {
+                let differences: [u8; 4] = std::array::from_fn(|axis| a[axis].abs_diff(b[axis]));
+                changed += usize::from(differences.iter().any(|d| *d > 0));
+                maximum = maximum.max(*differences.iter().max().unwrap());
+                sum += differences.iter().map(|d| u64::from(*d)).sum::<u64>();
+            }
+            assert!(
+                (changed as f64) / (1640. * 1034.) < 0.001,
+                "ray input changed too many scientific pixels: {changed}"
+            );
+        } else {
+            reference = Some(frame);
+        }
+        println!("CAMERA_MEASURE trial={trial} explicit={explicit} levels={levels:?} prepare_ms={prepare_ms:.3} render_ms={render_ms:.3} ray_words={ray_words} changed_pixels={changed} max_rgba_delta={maximum} sum_abs_delta={sum}");
+    }
+    if let Some(previous) = previous {
+        std::env::set_var("ROZT_EXPLICIT_SCENE_RAYS", previous);
+    } else {
+        std::env::remove_var("ROZT_EXPLICIT_SCENE_RAYS");
+    }
+}

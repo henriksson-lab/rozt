@@ -124,7 +124,7 @@ pub fn assemble_demand_scene(
                 .ok_or("demand-driven scene layer is invalid")?,
         );
     }
-    let input = palace_core::gpu::PortableDvrSceneFrameInput::new(
+    let input = palace_core::gpu::PortableDvrSceneFrameInput::with_ray_table(
         scene.size.width,
         scene.size.height,
         scene_layers,

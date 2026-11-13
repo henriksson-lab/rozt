@@ -74,6 +74,7 @@ impl FeatureCatalog {
             return Ok(found.clone());
         }
         let mut loaded = discover(root)?;
+        self.load_authored_labels(root, &mut loaded)?;
         self.apply_tracking_identity_overlays(root, &mut loaded)?;
         let loaded = Arc::new(loaded);
         *state = Some(loaded.clone());

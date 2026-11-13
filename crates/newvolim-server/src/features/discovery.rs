@@ -224,7 +224,7 @@ fn declared_domain(base: &str, role: &str) -> DomainId {
 
 /// Turn the current segment-map and tracking contracts into one typed graph without rewriting the
 /// dataset. Explicit identity-graph metadata always wins.
-fn attach_identity_graphs(out: &mut DatasetFeatures) {
+pub(super) fn attach_identity_graphs(out: &mut DatasetFeatures) {
     for label in &mut out.labels {
         if label.identity_graph.is_some() {
             continue;
@@ -663,7 +663,7 @@ pub(crate) fn overlay_source(root: &Path) -> Option<PathBuf> {
 }
 
 /// Where a dataset's pixels and their metadata live: an overlay's source, else `root`.
-fn image_root(root: &Path) -> PathBuf {
+pub(super) fn image_root(root: &Path) -> PathBuf {
     overlay_source(root).unwrap_or_else(|| root.to_owned())
 }
 
@@ -779,7 +779,7 @@ fn table_identity_hint(group: &Path) -> Option<String> {
         })
 }
 
-fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
+pub(super) fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
     let metadata = read_dataset_metadata(root).map_err(|e| e.to_string())?;
     let scale = metadata
         .multiscales
@@ -1019,6 +1019,16 @@ pub(super) fn measurement_color(value: f64) -> [u8; 4] {
         255,
     ]
 }
+/// Resolve the standardized image-label object for OME-Zarr 0.5 and 0.4.
+/// Keep colors and properties on the same metadata namespace.
+fn image_label_metadata(json: &serde_json::Value) -> Option<&serde_json::Value> {
+    let attrs = json.get("attributes").unwrap_or(json);
+    attrs
+        .get("ome")
+        .and_then(|ome| ome.get("image-label"))
+        .or_else(|| attrs.get("image-label"))
+}
+
 fn read_label_colors(root: &Path) -> HashMap<u64, [u8; 4]> {
     let path = if root.join("zarr.json").is_file() {
         root.join("zarr.json")
@@ -1031,10 +1041,8 @@ fn read_label_colors(root: &Path) -> HashMap<u64, [u8; 4]> {
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return HashMap::new();
     };
-    let attrs = json.get("attributes").unwrap_or(&json);
-    let colors = attrs
-        .pointer("/image-label/colors")
-        .or_else(|| attrs.pointer("/image-label/colormap"));
+    let colors = image_label_metadata(&json)
+        .and_then(|label| label.get("colors").or_else(|| label.get("colormap")));
     let mut out = HashMap::new();
     if let Some(rows) = colors.and_then(|v| v.as_array()) {
         for row in rows {
@@ -1088,8 +1096,8 @@ fn read_label_properties(root: &Path) -> HashMap<u64, AtlasEntry> {
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return HashMap::new();
     };
-    let attrs = json.get("attributes").unwrap_or(&json);
-    let Some(properties) = attrs.pointer("/image-label/properties") else {
+    let Some(properties) = image_label_metadata(&json).and_then(|label| label.get("properties"))
+    else {
         return HashMap::new();
     };
     let mut out = HashMap::new();
@@ -1135,4 +1143,49 @@ fn read_label_properties(root: &Path) -> HashMap<u64, AtlasEntry> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod image_label_metadata_tests {
+    use super::{read_label_colors, read_label_properties};
+    use serde_json::json;
+
+    #[test]
+    fn ome05_label_colors_and_properties_share_the_standard_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        let label = json!({"colors":[{"label-value":1,"rgba":[255,150,0,255]}],
+            "properties":[{"label-value":1,"name":"retained vessel wall"}]});
+        // Exercise both actual storage layouts, including conflicting legacy
+        // fields: a 0.5 label must use its canonical OME metadata consistently.
+        for metadata in [
+            json!({"zarr_format":3,"node_type":"group","attributes":{
+                "ome":{"version":"0.5","image-label":label.clone()},
+                "image-label":{"colors":[[1,0,0,0,255]],"properties":[{"label-value":1,"name":"wrong namespace"}]}}}),
+            json!({"image-label":label}),
+        ] {
+            let path = if metadata.get("zarr_format").is_some() {
+                "zarr.json"
+            } else {
+                ".zattrs"
+            };
+            std::fs::write(
+                root.path().join(path),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                read_label_colors(root.path()).get(&1),
+                Some(&[255, 150, 0, 255])
+            );
+            assert_eq!(
+                read_label_properties(root.path())
+                    .get(&1)
+                    .unwrap()
+                    .name
+                    .as_deref(),
+                Some("retained vessel wall")
+            );
+            std::fs::remove_file(root.path().join(path)).unwrap();
+        }
+    }
 }

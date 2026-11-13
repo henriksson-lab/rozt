@@ -177,7 +177,7 @@ pub fn Ribbon() -> impl IntoView {
             .is_some_and(|shape| shape[2] == 1)
     };
     let has_tracking = move || !session.resources.features().tracking().get().is_empty();
-    let has_labels = move || !session.resources.features().label_layers().get().is_empty();
+    let has_labels = move || session.identity.dataset().get().is_some();
     // A tab that disappears (no tracking result any more) falls back to View.
     Effect::new(move |_| {
         if tab.get() == RibbonTab::Tracking && !has_tracking() {

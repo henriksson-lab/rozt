@@ -394,6 +394,18 @@ pub(in crate::app) enum RawPlaneCommand {
     Retire,
 }
 
+#[derive(Clone)]
+struct ActiveSourceStream {
+    request: (
+        String,
+        String,
+        newvolim_protocol::RenderClientId,
+        newvolim_protocol::RenderStreamId,
+        u64,
+    ),
+    generation: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::app) struct RawPlaneController {
     pane_session: PaneRenderSession<RawPlaneIdentity>,
@@ -408,16 +420,7 @@ pub(in crate::app) struct RawPlaneController {
     /// unchanged panes from turning that notification into cache scans and transport epochs.
     last_input: StoredValue<Option<RawPlaneIdentity>, LocalStorage>,
     semantic_scene: StoredValue<SemanticFrontBuilding<RawPlaneSemantic>, LocalStorage>,
-    active_stream: StoredValue<
-        Option<(
-            String,
-            String,
-            newvolim_protocol::RenderClientId,
-            newvolim_protocol::RenderStreamId,
-            u64,
-        )>,
-        LocalStorage,
-    >,
+    active_stream: StoredValue<Option<ActiveSourceStream>, LocalStorage>,
     status: RwSignal<Option<RawPlaneLoadStatus>>,
 }
 
@@ -460,7 +463,13 @@ impl RawPlaneController {
         pane_size: [u32; 2],
         presentation: RawPlanePresentationPort,
     ) {
-        self.activate_stream(&state);
+        let transport_generation = match self.activate_stream(&state) {
+            Ok(generation) => generation,
+            Err(message) => {
+                self.status.set(Some(RawPlaneLoadStatus::Failed(message)));
+                return;
+            }
+        };
         let (h_axis, v_axis, _) = plane.axes();
         let previous = self.last_exact.get_value();
         let previous_level = previous.as_ref().and_then(|presented| {
@@ -676,6 +685,7 @@ impl RawPlaneController {
                 &resident,
                 false,
                 None,
+                transport_generation,
                 &cancellation,
                 &retrying,
             )
@@ -756,6 +766,7 @@ impl RawPlaneController {
                     &resident,
                     true,
                     Some(batch_chunks),
+                    transport_generation,
                     &cancellation,
                     &retrying,
                 )
@@ -912,18 +923,26 @@ impl RawPlaneController {
         self.semantic_scene.set_value(state);
     }
 
-    fn activate_stream(self, state: &RawPlaneState) {
-        let stream = (
+    fn activate_stream(self, state: &RawPlaneState) -> Result<u64, String> {
+        let request = (
             state.origin.clone(),
             state.dataset.clone(),
             state.render_client,
             state.render_stream,
             state.batch_generation,
         );
-        if self.active_stream.get_value().as_ref() != Some(&stream) {
-            self.retire_active_stream();
-            self.active_stream.set_value(Some(stream));
+        if let Some(active) = self.active_stream.get_value() {
+            if active.request == request {
+                return Ok(active.generation);
+            }
         }
+        self.retire_active_stream();
+        let generation = crate::plane_loading::issue_source_generation(state.batch_generation)?;
+        self.active_stream.set_value(Some(ActiveSourceStream {
+            request,
+            generation,
+        }));
+        Ok(generation)
     }
 
     fn suspend(self) {
@@ -942,17 +961,16 @@ impl RawPlaneController {
     }
 
     fn retire_active_stream(self) {
-        if let Some((origin, dataset, render_client, stream, generation)) =
-            self.active_stream.get_value()
-        {
+        if let Some(active) = self.active_stream.get_value() {
             self.active_stream.set_value(None);
+            let (origin, dataset, render_client, stream, _) = active.request;
             spawn_local(async move {
                 let _ = retire_source_stream(
                     &origin,
                     &dataset,
                     render_client,
                     stream,
-                    Some(generation),
+                    Some(active.generation),
                 )
                 .await;
             });

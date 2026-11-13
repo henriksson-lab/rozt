@@ -4,12 +4,22 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
+# Review labels/history are valuable training data; keep them outside temporary storage.
+review_state_base=${XDG_STATE_HOME:-"$HOME/.local/state"}
+review_state_dir=${ROZT_STATE_DIR:-"$review_state_base/rozt/teresa-review-state"}
+# A versioned Teresa bundle keeps another service sharing dist on its own UI/backend pair.
+default_page_dir="$repo_root/crates/newvolim-ui/dist"
+if [[ -f "$repo_root/target/teresa-ui-current/index.html" ]]; then
+  default_page_dir="$repo_root/target/teresa-ui-current"
+fi
+page_dir=${ROZT_PAGE_DIR:-"$default_page_dir"}
+
 server_args=(
   --bind 0.0.0.0:9876 \
   --allow-root /husky/otherdataset/teresa \
   --catalog-source teresa=/husky/otherdataset/teresa \
-  --page-dir crates/newvolim-ui/dist \
-  --state-dir /tmp/rozt-state \
+  --page-dir "$page_dir" \
+  --state-dir "$review_state_dir" \
   --job-dir /tmp/rozt-jobs \
   --job-output-root teresa=/husky/otherdataset/teresa \
   --job-cpus-per-node 8 \

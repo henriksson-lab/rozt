@@ -35,6 +35,24 @@ fn saved_grid_split_ratio() -> [f64; 2] {
     })
 }
 
+fn saved_vertical_orbit_inverted() -> bool {
+    window()
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|storage| storage.get_item("rozt.invertVerticalOrbit").ok().flatten())
+        .is_some_and(|value| value == "true" || value == "1")
+}
+
+fn persist_vertical_orbit_inverted(inverted: bool) {
+    if let Ok(Some(storage)) = window().local_storage() {
+        let _ = storage.set_item(
+            "rozt.invertVerticalOrbit",
+            if inverted { "true" } else { "false" },
+        );
+    }
+}
+
 pub(in crate::app) fn encode_pane_preset(
     preset: PanePreset,
     mode: ViewMode,
@@ -82,6 +100,7 @@ pub(in crate::app) enum PresentationCommand {
     CenteredZoomChanged(bool),
     VolumeFocusChanged([f64; 3]),
     VolumeCenterLockChanged(bool),
+    VerticalOrbitInversionChanged(bool),
     ImageVolumeVisibilityChanged(bool),
     InteractiveCompressionChanged(bool),
     RendererSelected(Renderer),
@@ -113,6 +132,7 @@ pub(in crate::app) struct PresentationDomainStore {
     centered_2d_zoom: RwSignal<bool>,
     volume_focus: RwSignal<[f64; 3]>,
     volume_center_locked: RwSignal<bool>,
+    vertical_orbit_inverted: RwSignal<bool>,
     image_volume_visible: RwSignal<bool>,
     lossy_interactive_volume: RwSignal<bool>,
     renderer: RwSignal<Renderer>,
@@ -135,7 +155,7 @@ macro_rules! read_signal { ($($name:ident : $ty:ty),+ $(,)?) => {$(pub(in crate:
 
 impl PresentationDomainStore {
     read_signal!(camera: Camera, view_mode: ViewMode, pane_preset: PanePreset, unavailable_pane: Option<PersistedUiCapability>, analysis_split_ratio: f64,
-        grid_split_ratio: [f64; 2], centered_2d_zoom: bool, volume_focus: [f64; 3], volume_center_locked: bool,
+        grid_split_ratio: [f64; 2], centered_2d_zoom: bool, volume_focus: [f64; 3], volume_center_locked: bool, vertical_orbit_inverted: bool,
         image_volume_visible: bool, lossy_interactive_volume: bool, renderer: Renderer, movies: Vec<MovieProjectSummary>,
         bookmarks: Vec<BookmarkSummary>, shared_views: Vec<SharedViewSummary>, active_bookmark: Option<Bookmark>,
         movie: Option<MovieProject>, movie_time: f64, movie_playing: bool, movie_frame_scene: Option<SceneSnapshot>,
@@ -175,6 +195,10 @@ impl PresentationDomainStore {
             PresentationCommand::CenteredZoomChanged(v) => self.centered_2d_zoom.set(v),
             PresentationCommand::VolumeFocusChanged(v) => self.volume_focus.set(v),
             PresentationCommand::VolumeCenterLockChanged(v) => self.volume_center_locked.set(v),
+            PresentationCommand::VerticalOrbitInversionChanged(v) => {
+                self.vertical_orbit_inverted.set(v);
+                persist_vertical_orbit_inverted(v);
+            }
             PresentationCommand::ImageVolumeVisibilityChanged(v) => {
                 self.image_volume_visible.set(v)
             }
@@ -221,6 +245,7 @@ impl PresentationDomainStore {
             centered_2d_zoom: RwSignal::new(true),
             volume_focus: RwSignal::new([0.0; 3]),
             volume_center_locked: RwSignal::new(true),
+            vertical_orbit_inverted: RwSignal::new(saved_vertical_orbit_inverted()),
             image_volume_visible: RwSignal::new(true),
             // This enables the adaptive controller, not unconditional loss. It sends one lossy
             // trial only on a delivery-bound link and falls back when encode cost is not repaid.

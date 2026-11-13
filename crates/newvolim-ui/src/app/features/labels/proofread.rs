@@ -43,6 +43,8 @@ pub enum ProofTool {
     Select,
     /// Sample a segment on pointer-down and paint that frozen identity for the whole drag.
     Paint,
+    /// Paint the frontmost visible image isosurface in the 3D pane.
+    SurfacePaint,
     /// Click segment A, then segment B.
     Merge,
     /// Place seed points of part A and part B inside one segment, then Apply.
@@ -56,6 +58,7 @@ impl ProofTool {
         match self {
             Self::Select => "Select",
             Self::Paint => "Paint",
+            Self::SurfacePaint => "Paint 3D",
             Self::Merge => "Merge",
             Self::Split => "Split",
             Self::Detach => "Detach",
@@ -68,6 +71,7 @@ impl ProofTool {
             Self::Paint => {
                 "Pick an object and paint its identity; start on background to erase (B)"
             }
+            Self::SurfacePaint => "Paint the visible isosurface; Alt-drag orbits, Shift-drag pans",
             Self::Merge => "Merge: click segment A, then segment B (M)",
             Self::Split => {
                 "Split: click seeds of part A and part B inside one segment, then Apply or Enter; Esc cancels"
@@ -80,9 +84,37 @@ impl ProofTool {
         match self {
             Self::Select => "v",
             Self::Paint => "b",
+            Self::SurfacePaint => "",
             Self::Merge => "m",
             Self::Split => "s",
             Self::Detach => "d",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SurfacePaintMode {
+    #[default]
+    NewObject,
+    Selected,
+    Sample,
+    Erase,
+}
+impl SurfacePaintMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NewObject => "new",
+            Self::Selected => "selected",
+            Self::Sample => "sample",
+            Self::Erase => "erase",
+        }
+    }
+    pub fn from_key(value: &str) -> Self {
+        match value {
+            "selected" => Self::Selected,
+            "sample" => Self::Sample,
+            "erase" => Self::Erase,
+            _ => Self::NewObject,
         }
     }
 }
@@ -117,6 +149,7 @@ pub struct ProofreadState {
     /// Continue painting the selected object even when a stroke starts on background.
     pub paint_lock_target: bool,
     pub paint_conflict: LabelPaintConflictPolicy,
+    pub surface_paint_mode: SurfacePaintMode,
 }
 
 impl Default for ProofreadState {
@@ -135,6 +168,7 @@ impl Default for ProofreadState {
             paint_diameter: 24.0,
             paint_lock_target: false,
             paint_conflict: LabelPaintConflictPolicy::Overwrite,
+            surface_paint_mode: SurfacePaintMode::NewObject,
         }
     }
 }
@@ -196,7 +230,7 @@ pub fn ProofreadTab() -> impl IntoView {
         view! {
             <button class="tool-button" title=tool.title() aria-label=tool.label()
                 disabled=move || session.readonly() && tool != ProofTool::Select
-                    || (!matches!(tool, ProofTool::Select | ProofTool::Paint) && !can_edit_map())
+                    || (!matches!(tool, ProofTool::Select | ProofTool::Paint | ProofTool::SurfacePaint) && !can_edit_map())
                     || (tool == ProofTool::Split && !can_split())
                 class:active=move || state.with(|s| s.tool == Some(tool))
                     && session.resources.annotations().tool.get() == AnnotationTool::Select
@@ -207,6 +241,7 @@ pub fn ProofreadTab() -> impl IntoView {
         }
     };
     view! {
+        <crate::app::features::labels::surface_paint_view::NewPaintLayerControl session=session/>
         <Show when=move || { layers().len() > 1 }>
             <RibbonGroupView label="Layer">
                 <select aria-label="Label layer" on:change=move |ev| {
@@ -228,7 +263,7 @@ pub fn ProofreadTab() -> impl IntoView {
             </RibbonGroupView>
         </Show>
         <RibbonGroupView label="Tools">
-            {[ProofTool::Select, ProofTool::Paint, ProofTool::Merge, ProofTool::Split, ProofTool::Detach]
+            {[ProofTool::Select, ProofTool::Paint, ProofTool::SurfacePaint, ProofTool::Merge, ProofTool::Split, ProofTool::Detach]
                 .into_iter().map(tool_button).collect_view()}
         </RibbonGroupView>
         <Show when=move || state.with(|s| s.tool == Some(ProofTool::Paint))>
@@ -259,6 +294,9 @@ pub fn ProofreadTab() -> impl IntoView {
                     <option value="preserve" prop:selected=move || state.with(|s| s.paint_conflict == LabelPaintConflictPolicy::PreserveExisting)>"Protect objects"</option>
                 </select>
             </RibbonGroupView>
+        </Show>
+        <Show when=move || state.with(|s| s.tool == Some(ProofTool::SurfacePaint))>
+            <crate::app::features::labels::surface_paint_view::SurfaceBrushControls session=session/>
         </Show>
         <Show when=move || state.with(|s| s.tool == Some(ProofTool::Split))>
             <RibbonGroupView label="Split">
@@ -292,7 +330,7 @@ pub fn ProofreadTab() -> impl IntoView {
                 {move || {
                     match active_selection() {
                         Some((layer, id)) => format!("{} · ID {id}", layer.summary.name),
-                        None => "no label layer".into(),
+                        None => "no selection".into(),
                     }
                 }}
             </div>

@@ -28,6 +28,8 @@ impl Default for FeatureStore {
 pub(super) mod catalog;
 use catalog::FeatureCatalog;
 
+mod authored_labels;
+pub(crate) use authored_labels::AuthoredLabelSource;
 mod cache;
 
 pub(super) mod labels;

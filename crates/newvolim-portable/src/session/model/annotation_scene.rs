@@ -27,6 +27,11 @@ pub(in crate::session) struct AnnotationSceneState {
     pub(in crate::session) native_world: Option<palace_frame::NativeWorldAnnotationPacket>,
     pub(in crate::session) portable_world:
         Option<palace_core::gpu::world_annotation::WorldAnnotationPacket>,
+    pub(in crate::session) portable_mesh:
+        Option<palace_core::gpu::world_mesh::IndexedWorldMeshPacket>,
+    /// Geometry-only acceleration structure paired with `portable_mesh`. Display-only style
+    /// edits replace the packet's tiny style table without rebuilding this immutable index.
+    pub(in crate::session) mesh_pick: Option<Arc<super::mesh_assets::IndexedWorldMeshPickIndex>>,
     pub(in crate::session) defer_portable_fusion: bool,
     pub(in crate::session) prepared_overlay:
         Option<Arc<palace_core::gpu::scene_overlay::SceneOverlayPacket>>,
@@ -65,6 +70,7 @@ impl AnnotationSceneState {
             }
             // A mesh has topology, not a single perimeter: avoid joining vertices into a false 2D polygon.
             AnnotationGeometry::TriangleMesh { .. } => return Ok(Vec::new()),
+            AnnotationGeometry::MeshAsset(_) => return Ok(Vec::new()),
             AnnotationGeometry::Rectangle { center, half_axes } => {
                 let [first, second] = *half_axes;
                 vec![
@@ -116,12 +122,12 @@ impl AnnotationSceneState {
             )
         })?;
         let document = AnnotationDocument {
-            format_version: if self
-                .scene
-                .annotations()
-                .iter()
-                .any(|a| matches!(a.geometry, AnnotationGeometry::TriangleMesh { .. }))
-            {
+            format_version: if self.scene.annotations().iter().any(|a| {
+                matches!(
+                    a.geometry,
+                    AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_)
+                )
+            }) {
                 ANNOTATION_DOCUMENT_VERSION
             } else {
                 1
@@ -190,10 +196,12 @@ impl AnnotationSceneState {
                 "annotation document belongs to a different dataset root".into(),
             ));
         }
-        let has_mesh = document
-            .annotations
-            .iter()
-            .any(|a| matches!(a.geometry, AnnotationGeometry::TriangleMesh { .. }));
+        let has_mesh = document.annotations.iter().any(|a| {
+            matches!(
+                a.geometry,
+                AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_)
+            )
+        });
         if has_mesh
             && (document.format_version < 2
                 || document.coordinate_units.is_none()

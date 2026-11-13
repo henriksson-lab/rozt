@@ -447,6 +447,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
     texture_resident: &dyn Fn(&RawTextureKey) -> bool,
     fetch_missing: bool,
     fetch_limit: Option<usize>,
+    transport_generation: u64,
     cancellation: &CancellationToken,
     on_retry: &dyn Fn(),
 ) -> Result<(u32, u32, Vec<RawPlaneTile>, Vec<RawChunkRequest>, bool), String> {
@@ -634,6 +635,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     viewport,
                     fetch_missing,
                     fetch_limit,
+                    transport_generation,
                     cancellation,
                 )
                 .await?;
@@ -777,7 +779,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
             &dataset,
             &cache,
             &needed[..count],
-            state.batch_generation,
+            transport_generation,
             state.render_client,
             state.render_stream,
             cancellation,

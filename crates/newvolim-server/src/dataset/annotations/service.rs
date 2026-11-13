@@ -11,7 +11,7 @@ use crate::{
 use newvolim_portable::{
     render::{
         model::NativePortableDrawRequest, overlays::project_session_annotation_words,
-        payload::planned_scene_route_frame,
+        payload::planned_scene_route_frame_for_picking_with_extensions,
     },
     session::LocalSession,
 };
@@ -112,30 +112,13 @@ pub(super) fn pick_surface(
     let mut nearest = None;
     let mut failures = Vec::new();
     for target in &request.targets {
-        let mut candidate = session.clone();
-        if let Err(error) = candidate.retain_isosurface_target(
-            LayerId(target.layer_id),
-            usize::try_from(target.channel).map_err(|_| {
-                AnnotationError::bad_request("isosurface channel index exceeds this platform")
-            })?,
-            target.isosurface_value,
-        ) {
-            failures.push(error.to_string());
-            continue;
-        }
-        let markers = MarkerSet::default();
-        let (plan, mut frame) =
-            match planned_scene_route_frame(&candidate, draw, &markers, true, false) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    failures.push(error.to_string());
-                    continue;
-                }
-            };
-        let composition = plan.composition_for(&frame.backend_composition);
-        finish_composition(&composition, &mut frame.backend_composition).map_err(|error| {
-            AnnotationError::Unprocessable(format!("composition receipt failed: {error:?}"))
-        })?;
+        let frame = match render_surface_target(&session, *target, draw) {
+            Ok(frame) => frame,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
         let Some(&distance) = frame.attachments.first_opacity_distance.get(index) else {
             failures.push("renderer omitted the selected pixel depth".into());
             continue;
@@ -181,4 +164,32 @@ pub(super) fn pick_surface(
         channel: target.channel,
         isosurface_value: target.isosurface_value,
     })
+}
+
+/// One shared depth-render path for landmark picking and visible-surface editing.
+/// Retaining a target changes scientific visibility, never the supplied camera controls.
+pub(crate) fn render_surface_target(
+    session: &LocalSession,
+    target: newvolim_protocol::LandmarkSurfaceTarget,
+    draw: NativePortableDrawRequest,
+) -> Result<newvolim_portable::render::model::ExecutedRenderReceipt, String> {
+    let mut candidate = session.clone();
+    candidate
+        .retain_isosurface_target(
+            LayerId(target.layer_id),
+            target.channel as usize,
+            target.isosurface_value,
+        )
+        .map_err(|e| e.to_string())?;
+    let (plan, mut frame) = planned_scene_route_frame_for_picking_with_extensions(
+        &candidate,
+        draw,
+        &MarkerSet::default(),
+        false,
+        newvolim_render::RenderExtensions::builtin(),
+    )?;
+    let composition = plan.composition_for(&frame.backend_composition);
+    finish_composition(&composition, &mut frame.backend_composition)
+        .map_err(|e| format!("surface composition failed: {e:?}"))?;
+    Ok(frame)
 }

@@ -776,6 +776,11 @@ impl Session {
     }
 
     pub(in crate::app) fn apply_viewer_snapshot(self, snapshot: ViewerSnapshot) {
+        let finishes_shared_view = self
+            .resources
+            .presentation()
+            .pending_shared_view()
+            .is_some_and(|shared| shared.snapshot == snapshot);
         if !snapshot.image_instances.is_empty()
             && !self.viewer_snapshot_images_match(&snapshot.image_instances)
         {
@@ -1030,6 +1035,15 @@ impl Session {
         self.shell.status(format!(
             "Applied shared view ({applied_channels} channel settings){suffix}"
         ));
+        if finishes_shared_view {
+            // Keep staging authoritative through peer restoration and every layout write.
+            self.resources.presentation().apply(
+                crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(
+                    None,
+                ),
+            );
+            self.request_volume(); // A completed 3D snapshot may now render; a 2D one stays idle.
+        }
     }
 
     pub(in crate::app) fn viewer_snapshot_images_match(
@@ -1067,13 +1081,21 @@ impl Session {
                         self.refresh_peer_annotations();
                         self.apply_viewer_snapshot(snapshot);
                     }
-                    Err(e) => self.fail(e),
+                    Err(e) => {
+                        self.resources.presentation().apply(
+                            crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(None),
+                        );
+                        self.fail(e);
+                    }
                 }
             }),
         );
     }
 
     pub(in crate::app) fn try_apply_pending_shared_view(self) {
+        if self.movie_requests.comparison_pending() {
+            return;
+        }
         if self
             .resources
             .measurements()
@@ -1095,9 +1117,6 @@ impl Session {
         if shared_key.is_none() || shared_key != self.identity.dataset_key().get_untracked() {
             return;
         }
-        self.resources.presentation().apply(
-            crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(None),
-        );
         self.resources.presentation().apply(
             crate::app::services::presentation_store::PresentationCommand::DefaultViewPending(
                 false,

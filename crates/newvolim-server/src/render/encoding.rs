@@ -200,8 +200,18 @@ pub(crate) fn encode_palace_volume_transport(
 
 #[cfg(feature = "renderer-native")]
 pub(crate) fn palace_native_scalar_request(session: &LocalSession) -> Option<PreparedNativeVolume> {
+    // Diagnostic override for same-scene portable/native acceptance comparisons.
+    if std::env::var_os("ROZT_FORCE_PORTABLE_VOLUME").is_some() {
+        return None;
+    }
     let native = session.palace_native_scalar_channels()?;
     let root = Arc::new(native.first()?.root.clone());
+    // Scene controls stay in the primary image's fitted camera even when it is hidden.
+    // Native fitting currently uses its first selected source. Retain the compact
+    // portable camera route when only secondary sources are visible.
+    if root.as_path() != session.dataset_root()?.as_path() {
+        return None;
+    }
     let channels = native
         .into_iter()
         .map(|native| {

@@ -89,7 +89,10 @@ impl PreparedSceneBuilder<'_> {
                 .unwrap_or_default()
                 .into();
         #[cfg(feature = "renderer-native")]
-        let native_available = native_volume.is_some();
+        let native_available = native_volume.is_some()
+            && session
+                .as_ref()
+                .is_none_or(|session| session.portable_world_mesh().is_none());
         #[cfg(not(feature = "renderer-native"))]
         let native_available = false;
         let render_plans = session.as_ref().map(|session| {

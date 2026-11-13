@@ -6,6 +6,9 @@
 mod rigid_placement;
 pub use rigid_placement::RigidPlacement;
 
+mod mesh_asset;
+pub use mesh_asset::MeshAsset;
+
 /// Backend-neutral vector annotations shared by authoring tools and interchange adapters.
 pub mod authoring;
 pub mod graph_annotation;

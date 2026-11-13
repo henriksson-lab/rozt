@@ -44,6 +44,13 @@ impl DatasetResolver {
         self.query.resolve_dataset(locator)
     }
 
+    pub(super) fn resolve_source_revision(
+        &self,
+        locator: &str,
+    ) -> Result<String, CatalogAccessError> {
+        self.query.resolve_source_revision(locator)
+    }
+
     pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CatalogAccessError> {
         self.query.resolve_features(locator)
     }

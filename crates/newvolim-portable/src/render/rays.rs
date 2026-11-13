@@ -378,6 +378,52 @@ pub fn portable_scene_world_rays(
 mod strided_tests {
     use super::*;
     #[test]
+    fn compact_camera_cpu_reference_matches_the_established_fitted_rays() {
+        let dimensions = [41, 65, 33];
+        let transform =
+            newvolim_scene::LayerTransform::new([1.3, 2.1, 0.7], [100., -25., 42.]).unwrap();
+        let (minimum, maximum) =
+            super::super::geometry::layer_world_box(transform, [0; 3], dimensions);
+        let size = FrameSize::new(65, 51).unwrap();
+        for controls in [
+            CameraControls::default(),
+            CameraControls {
+                orientation: Some([0., -0.24740396, 0., 0.9689124]),
+                zoom: 0.5,
+                focus_xyz: Some([0.3, 0.7, 0.4]),
+                ..CameraControls::default()
+            },
+        ] {
+            let basis = palace_frame::camera_ray_basis_for_geometry(
+                [33, 65, 41],
+                [0.7, 2.1, 1.3],
+                controls,
+            )
+            .unwrap();
+            let origin = std::array::from_fn(|axis| {
+                (f64::from(basis.origin[2 - axis]) + transform.translation[axis]) as f32
+            });
+            let camera = palace_core::gpu::PortableDvrCamera::new(
+                size.width,
+                size.height,
+                origin,
+                basis.forward,
+                basis.right,
+                basis.up,
+                basis.focal_scale,
+                minimum,
+                maximum,
+            )
+            .unwrap();
+            let compact = palace_core::gpu::PortableDvrRayTable::from_camera(camera);
+            let explicit =
+                portable_demand_world_rays(dimensions, size, controls, transform, minimum, maximum)
+                    .unwrap();
+            assert_eq!(&compact[..], &explicit);
+        }
+    }
+
+    #[test]
     fn strided_rays_are_exact_full_frame_pixels_including_parallel_and_edge_rows() {
         let dimensions = [41, 65, 33];
         let transform =

@@ -36,7 +36,7 @@ pub struct PreparedDemandScene {
     pub(crate) loops: Vec<(usize, u32, u32, palace_core::gpu::PortableResidencyLoop)>,
     pub(crate) transfers: Vec<palace_core::gpu::PortableTransferFunction>,
     pub(crate) owners: Vec<u64>,
-    pub(crate) rays: Vec<palace_core::gpu::PortableRayInterval>,
+    pub(crate) rays: palace_core::gpu::PortableDvrRayTable,
     pub(crate) step: f32,
     pub(crate) opacity_reference: f32,
     pub(crate) surface_events: Vec<Option<palace_core::gpu::PortableSurfaceEvent>>,
@@ -133,20 +133,63 @@ pub(crate) fn prepare_demand_scene_inner(
             .fold(f32::NEG_INFINITY, f32::max)
     });
     let (reference_transform, reference_dimensions) = fixed_reference_geometry(session)?;
-    let rays = {
+    let nominal_step = layers
+        .iter()
+        .map(|layer| demand_scene_step_size(layer.transform))
+        .fold(f32::INFINITY, f32::min);
+    let rays: palace_core::gpu::PortableDvrRayTable = {
         let _profile =
             super::super::profile::Span::new("camera_rays", request.width, request.height);
         if include_rays {
-            portable_demand_world_rays(
-                reference_dimensions,
-                size,
+            let basis = palace_frame::camera_ray_basis_for_geometry(
+                [
+                    reference_dimensions[2],
+                    reference_dimensions[1],
+                    reference_dimensions[0],
+                ],
+                [
+                    reference_transform.scale[2].abs() as f32,
+                    reference_transform.scale[1].abs() as f32,
+                    reference_transform.scale[0].abs() as f32,
+                ],
                 controls,
-                reference_transform,
+            )
+            .map_err(|error| error.to_string())?;
+            let origin = std::array::from_fn(|axis| {
+                (f64::from(basis.origin[2 - axis]) + reference_transform.translation[axis]) as f32
+            });
+            let compact = palace_core::gpu::PortableDvrCamera::new(
+                size.width,
+                size.height,
+                origin,
+                basis.forward,
+                basis.right,
+                basis.up,
+                basis.focal_scale,
                 scene_minimum,
                 scene_maximum,
-            )?
+            )
+            .filter(|camera| {
+                camera.maximum_span() / nominal_step
+                    <= palace_core::gpu::PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32
+            });
+            if let Some(camera) =
+                compact.filter(|_| std::env::var_os("ROZT_EXPLICIT_SCENE_RAYS").is_none())
+            {
+                palace_core::gpu::PortableDvrRayTable::from_camera(camera)
+            } else {
+                portable_demand_world_rays(
+                    reference_dimensions,
+                    size,
+                    controls,
+                    reference_transform,
+                    scene_minimum,
+                    scene_maximum,
+                )?
+                .into()
+            }
         } else {
-            Vec::new()
+            Vec::new().into()
         }
     };
     let surface_events = {
@@ -179,17 +222,17 @@ pub(crate) fn prepare_demand_scene_inner(
             Vec::new()
         }
     };
-    let nominal_step = layers
-        .iter()
-        .map(|layer| demand_scene_step_size(layer.transform))
-        .fold(f32::INFINITY, f32::min);
     // Half a voxel is the preferred sampling rate, but the portable shader deliberately bounds
     // every ray to MAX_DVR_SAMPLES_PER_RAY.  A long oblique ray through an anisotropic volume can
     // exceed that bound at a fine pyramid level even though the camera, pages and volume are all
     // otherwise valid.  Fit only those frames to the bound rather than rejecting the whole
     // packet.  This is based on the actual clipped camera rays, so ordinary views retain the
     // nominal half-voxel step and empty pixels do not make sampling coarser.
-    let step = demand_scene_step_fitting_rays(nominal_step, &rays);
+    let step = if rays.camera().is_some() {
+        nominal_step
+    } else {
+        demand_scene_step_fitting_rays(nominal_step, &rays)
+    };
     let opacity_reference = scene_opacity_reference(
         session,
         std::array::from_fn(|axis| (scene_maximum[axis] - scene_minimum[axis]).abs()),

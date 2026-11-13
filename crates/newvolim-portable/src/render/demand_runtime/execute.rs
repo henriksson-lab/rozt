@@ -29,7 +29,7 @@ pub fn demand_driven_scene_camera_draw_with_rays(
 ) -> Result<
     (
         palace_core::gpu::PortableFrameAttachments,
-        Vec<palace_core::gpu::PortableRayInterval>,
+        palace_core::gpu::PortableDvrRayTable,
     ),
     PortableRenderFailure,
 > {
@@ -192,7 +192,7 @@ pub fn demand_driven_scene_camera_draw_with_rays_at_levels(
 ) -> Result<
     (
         palace_core::gpu::PortableFrameAttachments,
-        Vec<palace_core::gpu::PortableRayInterval>,
+        palace_core::gpu::PortableDvrRayTable,
     ),
     PortableRenderFailure,
 > {
@@ -223,7 +223,7 @@ pub(crate) fn demand_scene_feedback_at_levels(
 ) -> Result<
     (
         palace_core::gpu::PortableFrameAttachments,
-        Vec<palace_core::gpu::PortableRayInterval>,
+        palace_core::gpu::PortableDvrRayTable,
     ),
     PortableRenderFailure,
 > {
@@ -408,7 +408,7 @@ fn sparse_feedback_preflight(
         scene.size.height.div_ceil(STRIDE),
     )
     .map_err(|e| e.to_string())?;
-    scene.rays = rays;
+    scene.rays = rays.into();
     let (input, table) = assemble_demand_scene(session, &scene)?;
     let requests = palace_demand_scene_feedback_on_adapter(session, &input, &table)
         .ok_or("sparse feedback needs an eligible WGPU adapter")?;
@@ -491,7 +491,7 @@ pub fn full_level_scene_inputs(
     (
         palace_core::gpu::PortableDvrSceneFrameInput,
         palace_core::gpu::PortablePageTable,
-        Vec<palace_core::gpu::PortableRayInterval>,
+        palace_core::gpu::PortableDvrRayTable,
     ),
     PortableRenderFailure,
 > {

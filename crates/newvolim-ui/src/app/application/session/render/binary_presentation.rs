@@ -20,16 +20,19 @@ use wasm_bindgen::prelude::*;
 pub(super) struct BinaryPresentationPort {
     current_key: Rc<dyn Fn() -> Option<VolumePresentationKey>>,
     completed: Rc<dyn Fn()>,
+    canvas_pending: Rc<dyn Fn()>,
 }
 
 impl BinaryPresentationPort {
     pub(super) fn new(
         current_key: impl Fn() -> Option<VolumePresentationKey> + 'static,
         completed: impl Fn() + 'static,
+        canvas_pending: impl Fn() + 'static,
     ) -> Self {
         Self {
             current_key: Rc::new(current_key),
             completed: Rc::new(completed),
+            canvas_pending: Rc::new(canvas_pending),
         }
     }
 }
@@ -46,6 +49,9 @@ pub(super) struct BinaryPresentationRequest {
     pub(super) server_ms: f64,
     pub(super) progress: newvolim_protocol::FrameProgress,
     pub(super) transport_bytes: u64,
+    /// A retained frame belongs to the current presentation key, not to a live request owner.
+    /// It may be replayed while a remounted tab is still publishing its request authority.
+    pub(super) retained_replay: bool,
 }
 
 /// Owns encoded-frame decode, monotonic canvas presentation, cache installation and presentation
@@ -61,9 +67,10 @@ impl BinaryFramePresenter {
         shell: SessionShellController,
         port: BinaryPresentationPort,
     ) {
-        let Some(identity) = requests.identity() else {
+        let identity = requests.identity();
+        if identity.is_none() && !request.retained_replay {
             return;
-        };
+        }
         let generation = render.presentation().begin_decode();
         let socket_authority = request.request_start.as_ref().map(|_| {
             (
@@ -108,7 +115,9 @@ impl BinaryFramePresenter {
                     ));
                 }
                 let decoded_ms = js_sys::Date::now();
-                if !requests.accepts(&identity)
+                if identity
+                    .as_ref()
+                    .is_some_and(|identity| !requests.accepts(identity))
                     || socket_authority.is_some_and(|authority| {
                         authority
                             != (
@@ -116,9 +125,13 @@ impl BinaryFramePresenter {
                                 render.transport().wire_scene_revision(),
                             )
                     })
-                    || !(port.current_key)()
-                        .as_ref()
-                        .is_some_and(|key| key.same_scene(&frame.presentation_key))
+                    || !(port.current_key)().as_ref().is_some_and(|key| {
+                        if request.retained_replay {
+                            key.scene.same_source(&frame.presentation_key.scene)
+                        } else {
+                            key.same_scene(&frame.presentation_key)
+                        }
+                    })
                     || request
                         .request_start
                         .as_ref()
@@ -200,7 +213,10 @@ impl BinaryFramePresenter {
                     )));
                     measurements.apply(MeasurementCommand::ObjectMarkerStatsUpdated(frame.markers));
                     render.apply(RenderCommand::CachedFrameChanged(Some(frame.clone())));
-                    if !requests.accepts(&identity) {
+                    if identity
+                        .as_ref()
+                        .is_some_and(|identity| !requests.accepts(identity))
+                    {
                         return;
                     }
                     shell.clear_error();
@@ -266,9 +282,20 @@ impl BinaryFramePresenter {
                             },
                         ));
                     }
-                    render.apply(RenderCommand::CachedFrameChanged(Some(frame)))
+                    render.apply(RenderCommand::CachedFrameChanged(Some(frame)));
+                    // Canvas mounting and image decode are independent. A remount can decode one
+                    // frame before layout gives the new canvas a usable extent; retaining it is
+                    // necessary but insufficient because no scientific signal is obliged to
+                    // change afterwards. The application port schedules bounded-by-page-lifetime
+                    // replay until the presentation target is usable.
+                    (port.canvas_pending)();
                 }
-                Err(error) if requests.accepts(&identity) => {
+                Err(error)
+                    if identity
+                        .as_ref()
+                        .is_some_and(|identity| requests.accepts(identity))
+                        || request.retained_replay =>
+                {
                     if request.transport_bytes > 0 {
                         render.apply(RenderCommand::FrameTransportObserved(
                             VolumeTransportObservation {
@@ -302,7 +329,10 @@ impl BinaryFramePresenter {
                     }
                 }
             }
-            if requests.accepts(&identity)
+            if (identity
+                .as_ref()
+                .is_some_and(|identity| requests.accepts(identity))
+                || request.retained_replay)
                 && render.finish_frame_decode(request.request_start.as_ref(), request.progress)
             {
                 (port.completed)();

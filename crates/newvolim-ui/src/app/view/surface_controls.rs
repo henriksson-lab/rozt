@@ -43,7 +43,12 @@ pub(in crate::app) fn SurfaceControls() -> impl IntoView {
                     let id = item.id.0;
                     let name = item.label.clone();
                     let visible = item.visible;
-                    let wire = matches!(&item.geometry, AnnotationGeometry::TriangleMesh{wireframe:true,..});
+                    let wire = matches!(&item.geometry, AnnotationGeometry::TriangleMesh{wireframe:true,..})
+                        || matches!(&item.geometry, AnnotationGeometry::MeshAsset(asset) if asset.wireframe);
+                    let mesh_options = match &item.geometry {
+                        AnnotationGeometry::MeshAsset(asset) => Some((asset.smooth_shading, asset.two_sided)),
+                        _ => None,
+                    };
                     let original_color = item.color_srgb;
                     let override_color = item.color_override_srgb;
                     let color = override_color.unwrap_or(original_color);
@@ -64,6 +69,12 @@ pub(in crate::app) fn SurfaceControls() -> impl IntoView {
                                 on:change=move |ev| if let Some(color) = parse_color_hex(&event_target_value(&ev)) { controller.dispatch(SurfaceCommand::Edit { id, body: newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { color_override_srgb:Some(color), ..Default::default() } }); }/></label>
                             <label><input type="checkbox" aria-label="Surface wireframe" prop:checked=wire disabled=move || session.readonly()
                                 on:change=move |ev| controller.dispatch(SurfaceCommand::Edit { id, body: newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { wireframe:Some(event_target_checked(&ev)), ..Default::default() } })/>" Wireframe"</label>
+                            {mesh_options.map(|(smooth, two_sided)| view! {
+                                <label><input type="checkbox" aria-label="Smooth surface shading" prop:checked=smooth disabled=move || session.readonly()
+                                    on:change=move |ev| controller.dispatch(SurfaceCommand::Edit { id, body: newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { smooth_shading:Some(event_target_checked(&ev)), ..Default::default() } })/>" Smooth"</label>
+                                <label><input type="checkbox" aria-label="Render both surface sides" prop:checked=two_sided disabled=move || session.readonly()
+                                    on:change=move |ev| controller.dispatch(SurfaceCommand::Edit { id, body: newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { two_sided:Some(event_target_checked(&ev)), ..Default::default() } })/>" Two-sided"</label>
+                            })}
                         </div>
                         <button class="plain-button" disabled=move || session.readonly() on:click=move |_| {
                             controller.dispatch(SurfaceCommand::Delete { id });

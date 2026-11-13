@@ -32,6 +32,17 @@ pub(in crate::app) struct VolumeSceneKey {
     pub instance_overlay_revision: u64,
 }
 
+impl VolumeSceneKey {
+    /// Whether pixels can safely be retained as a progressive placeholder for this source.
+    /// Presentation-only revisions may differ, but data must never cross dataset, publication,
+    /// or workspace authority boundaries.
+    pub(in crate::app) fn same_source(&self, other: &Self) -> bool {
+        self.dataset == other.dataset
+            && self.source_revision == other.source_revision
+            && self.workspace_token == other.workspace_token
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::app) struct VolumeProfileKey {
     pub dataset: Option<String>,

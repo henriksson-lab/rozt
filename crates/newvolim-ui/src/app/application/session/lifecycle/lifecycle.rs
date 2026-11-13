@@ -91,7 +91,6 @@ impl Session {
             self.pending_image_view.set_value(None);
             return;
         }
-        self.pending_image_view.set_value(None);
         let mut focus = view.focus;
         focus[2] = f64::from(view.cut) + 0.5;
         if let Some(shape) = self.resources.workspace().voxel_shape.get_untracked() {
@@ -125,6 +124,8 @@ impl Session {
         self.resources.runtime().apply(
             crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TilesInvalidated,
         );
+        self.pending_image_view.set_value(None);
+        self.request_volume();
     }
 
     pub(in crate::app) fn sam_tool_supported(self, tool: AnnotationTool) -> bool {

@@ -281,6 +281,8 @@ pub struct PhysicalObjectDisplayEdit {
     pub reset_color: Option<bool>,
     pub visible: Option<bool>,
     pub wireframe: Option<bool>,
+    pub smooth_shading: Option<bool>,
+    pub two_sided: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1926,6 +1928,28 @@ declare_compat_json_route!(
     body = (),
     response = serde_json::Value,
     access = AccessClass::Read
+);
+declare_compat_json_route!(
+    LabelsSurfacePaint,
+    Post,
+    "/v1/datasets/{dataset}/labels/{label}/surface-paint",
+    path_params = DatasetLabelPath,
+    handler_path = (String, String),
+    query = NoParameters,
+    body = newvolim_protocol::LabelSurfacePaintRequest,
+    response = newvolim_protocol::LabelPaintResponse,
+    access = AccessClass::Write
+);
+declare_compat_json_route!(
+    LabelsCreate,
+    Post,
+    "/v1/datasets/{dataset}/labels",
+    path_params = DatasetPath,
+    handler_path = String,
+    query = NoParameters,
+    body = newvolim_protocol::LabelLayerCreateRequest,
+    response = newvolim_protocol::LabelSummary,
+    access = AccessClass::Write
 );
 declare_compat_json_route!(
     LabelsPaint,

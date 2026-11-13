@@ -25,6 +25,9 @@ impl AnnotationGeometry {
                 triangles: triangles.clone(),
                 wireframe: *wireframe,
             },
+            // Dataset-instance mapping remains an owning layer transform. A rigid mesh placement
+            // cannot encode an arbitrary anisotropic affine map without corrupting its normals.
+            Self::MeshAsset(asset) => Self::MeshAsset(asset.clone()),
             Self::Rectangle { center, half_axes } => Self::Rectangle {
                 center: point(*center),
                 half_axes: half_axes.map(vector),
@@ -83,6 +86,10 @@ impl AnnotationGeometry {
                     }
                 }
                 vertices
+            }
+            Self::MeshAsset(asset) => {
+                asset.validate().map_err(SceneError::InvalidMeshAsset)?;
+                return Ok(());
             }
             Self::Rectangle { center, half_axes }
             | Self::Ellipse {

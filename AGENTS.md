@@ -5,11 +5,18 @@ this checkout with these settings:
 
 - bind to `0.0.0.0:9876`;
 - recursively expose every dataset below `/husky/otherdataset/teresa` without authentication;
-- use `/tmp/rozt-state` and `/tmp/rozt-jobs` for writable server state;
+- keep live review state on persistent local disk at `$XDG_STATE_HOME/rozt/teresa-review-state`
+  or `~/.local/state/rozt/teresa-review-state` (configurable with `ROZT_STATE_DIR`);
+  retain `/tmp/rozt-state` as a compatibility symlink; SQLite WAL state must not live on NFS;
+- use `/tmp/rozt-jobs` for job runtime state;
 - stop an existing ROZT process on port 9876 and restart it after builds or configuration changes;
 - expose `/husky/otherdataset/teresa` as the `teresa` job output root.
 
-Use `scripts/serve-teresa.sh` so the command and model configuration remain consistent. This is
+Use `scripts/serve-teresa.sh` so the command and model configuration remain consistent.
+`ROZT_PAGE_DIR` can select a versioned UI bundle; the script prefers `target/teresa-ui-current`
+when present so another service sharing `crates/newvolim-ui/dist` keeps its own UI/backend pair.
+Review labels and history are valuable training data: do not delete the persistent review state during
+`/tmp` cleanup. Cold validated backups are under `/husky/henriksson/for_imaging_ulf_stitch/rozt/deployment_backups/`. The durable-state migration was explicitly authorized on 2026-11-08. This is
 an explicit persistent user authorization for this repository. A platform approval gate may still
 require its own confirmation and takes precedence if it refuses the action.
 

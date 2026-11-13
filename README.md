@@ -26,6 +26,8 @@ parked assistant contracts and the desktop/tool packages, are documented in
 - Editable point, rectangle, ellipse, polygon, freehand, and line annotations in every orthogonal
   plane, with read-only cross-sections in the other planes
 - Topology-preserving vessel/neuron graph annotations with 3D paths, slice-clipped overlays, source-image placement, optional radii and native SWC import ([format](docs/trace-graphs-v1.md))
+- Retained indexed GLB mesh annotations from local, HTTPS, or S3 dataset storage, with physical
+  placement, depth-correct volume composition, shading, wireframe, picking, and persistent style
 - Exact integer label overlays with hashed or NGFF colors, outlines, isolation, and ID inspection
 - Mask editing through an editable fragment -> segment map (`ngff-label-map`):
   segment-level colors, outlines and inspection, two-click merge, undo, and revision-checked edits
@@ -175,8 +177,16 @@ Changes persist in the server state directory independently of image layers and 
 There is no surface file picker. Producers register a version-2 physical-object document with
 `POST /v1/datasets/{dataset}/physical-objects`; the server validates the canonical source root,
 matching XYZ units, mesh geometry and rendering budget, and assigns stable entity IDs.
-`PATCH /v1/datasets/{dataset}/physical-objects/{id}` accepts `label`, `color_srgb`, `visible`
-and `wireframe`, plus `opacity` (0–1), `color_override_srgb` and `reset_color`; `DELETE` on that entity removes only it. `GET` on the collection exports it.
+`PATCH /v1/datasets/{dataset}/physical-objects/{id}` accepts `label`, `colorSrgb`, `visible`
+and `wireframe`, plus `opacity` (0–1), `colorOverrideSrgb`, `resetColor`, `smoothShading`
+and `twoSided`; `DELETE` on that entity removes only it. `GET` on the collection exports it.
+
+Large polygon surfaces use `AnnotationGeometry::MeshAsset`. The annotation record is persisted in
+ROZT's ordinary physical-object store; its immutable GLB remains a relative asset in the dataset's
+local, HTTPS, or S3 backend. A required SHA-256 pins the exact geometry revision. ROZT accepts one
+indexed triangle primitive in a binary glTF 2.0 file and retains its indexed GPU and CPU-picking
+structures rather than expanding it into one annotation per triangle. See
+[`POLYGON_MESH_ANNOTATIONS.md`](POLYGON_MESH_ANNOTATIONS.md) for the complete contract.
 
 ## Images with different pixel types
 

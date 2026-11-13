@@ -13,7 +13,7 @@ use std::{
 
 /// Build ephemeral display geometry for every loaded image instance while all
 /// native annotations remain in their owning dataset's coordinate system/store.
-pub(super) fn scene_layer_transform(
+pub(crate) fn scene_layer_transform(
     value: newvolim_protocol::LayerTransformValue,
 ) -> newvolim_scene::LayerTransform {
     newvolim_scene::LayerTransform {

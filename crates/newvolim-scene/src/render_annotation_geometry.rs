@@ -1,4 +1,4 @@
-use crate::identity::PhysicalVec3;
+use crate::{identity::PhysicalVec3, MeshAsset};
 use serde::{Deserialize, Serialize};
 
 /// Backend-neutral geometry. Coordinates are physical `[x, y, z]`, so an overlay never silently
@@ -15,6 +15,9 @@ pub enum AnnotationGeometry {
         #[serde(default)]
         wireframe: bool,
     },
+    /// Large immutable indexed geometry stored as a dataset asset. Render adapters resolve this
+    /// reference through the opened dataset source; it must never expand into sparse primitives.
+    MeshAsset(MeshAsset),
     /// A planar rectangle specified in physical space by its centre and two half-edge vectors.
     /// The vectors need not be axis-aligned, which keeps oblique ROIs correct for anisotropic
     /// volumes.

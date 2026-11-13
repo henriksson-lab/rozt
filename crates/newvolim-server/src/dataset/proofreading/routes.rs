@@ -206,6 +206,44 @@ pub(crate) async fn detach_dataset_fragment(
         .map_err(application_error)
 }
 
+pub(crate) async fn create_dataset_label(
+    State(state): State<DatasetProofreadingRouteState>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::LabelLayerCreateRequest>,
+) -> Result<Json<newvolim_protocol::LabelSummary>, CanonicalApiError> {
+    let (dataset_id, _, _) = state.resolver.resolve_canonical_dataset_record(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
+    let source_revision = state.resolver.resolve_source_revision(&dataset)?;
+    service(&state)
+        .create_label(dataset_id, root, request.name, source_revision)
+        .await
+        .map(Json)
+        .map_err(application_error)
+}
+
+pub(crate) async fn paint_dataset_surface_label(
+    State(state): State<DatasetProofreadingRouteState>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    Json(request): Json<newvolim_protocol::LabelSurfacePaintRequest>,
+) -> Result<Json<newvolim_protocol::LabelPaintResponse>, CanonicalApiError> {
+    let (dataset_id, _, _) = state.resolver.resolve_canonical_dataset_record(&dataset)?;
+    let root = state.resolver.resolve_features(&dataset)?;
+    let source_root = state.resolver.resolve_dataset(&dataset)?;
+    service(&state)
+        .paint_surface_label(
+            dataset_id,
+            root,
+            source_root,
+            dataset,
+            label,
+            request,
+            state.resolver.sessions(),
+        )
+        .await
+        .map(Json)
+        .map_err(application_error)
+}
+
 /// One pick-and-paint drag against a fragment/supervoxel label layer. The target identity is
 /// frozen from pointer-down and every touched fragment is committed as one map revision.
 pub(crate) async fn paint_dataset_label(

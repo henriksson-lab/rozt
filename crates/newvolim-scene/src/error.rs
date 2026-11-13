@@ -15,6 +15,7 @@ pub enum SceneError {
     InvalidAnnotationCoordinate,
     InvalidAnnotationBasis,
     InvalidAnnotationMesh,
+    InvalidMeshAsset(String),
     TooFewAnnotationPoints,
 }
 
@@ -51,6 +52,7 @@ impl fmt::Display for SceneError {
                 formatter,
                 "mesh requires finite nondegenerate indexed triangles (at most 4096 vertices and 1024 faces)"
             ),
+            Self::InvalidMeshAsset(message) => write!(formatter, "invalid mesh asset: {message}"),
             Self::TooFewAnnotationPoints => {
                 write!(formatter, "annotation geometry has too few points")
             }

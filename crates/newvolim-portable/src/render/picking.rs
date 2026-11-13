@@ -8,7 +8,7 @@ use super::palace::palace_portable_scene_camera_draw_on_adapter;
 use super::payload::palace_dvr_scene_from_native_camera;
 use super::payload::{
     direct_route_frame_with_receipt_and_extensions, direct_route_physical_rays,
-    pick_in_route_frame, planned_scene_route_frame_with_extensions,
+    planned_scene_route_frame_for_picking_with_extensions,
 };
 use super::projection::native_portable_draw_for_session;
 use super::rays::{level_zero_spacing_xyz, portable_camera_rays_xyz};
@@ -125,7 +125,7 @@ pub fn pick_native_portable_annotation_for_session_with_extensions(
         &physical_rays,
         extensions,
     )?;
-    pick_in_route_frame(&frame, index, session.annotation_primitives())
+    pick_session_in_route_frame(&frame, index, session)
 }
 
 pub fn pick_native_portable_scene_annotation_for_session(
@@ -157,11 +157,10 @@ pub fn pick_native_portable_scene_annotation_for_session_with_extensions(
     // preference — the demand-driven frame over the whole level when it is available, which a
     // region-bounded static packet is not the same surface as.
     let markers = newvolim_render::overlay::MarkerSet::default();
-    let (plan, mut receipt) = planned_scene_route_frame_with_extensions(
+    let (plan, mut receipt) = planned_scene_route_frame_for_picking_with_extensions(
         session,
         request.draw,
         &markers,
-        true,
         false,
         extensions,
     )?;
@@ -173,7 +172,49 @@ pub fn pick_native_portable_scene_annotation_for_session_with_extensions(
         rays: receipt.rays,
         renderer: receipt.renderer,
     };
-    pick_in_route_frame(&frame, index, session.annotation_primitives())
+    pick_session_in_route_frame(&frame, index, session)
+}
+
+fn pick_session_in_route_frame(
+    frame: &RouteFrame,
+    index: usize,
+    session: &LocalSession,
+) -> Result<Option<AnnotationPickPayload>, String> {
+    let maximum = f64::from(
+        *frame
+            .attachments
+            .first_opacity_distance
+            .get(index)
+            .ok_or_else(|| "the route frame omitted the requested depth pixel".to_owned())?,
+    );
+    let ray = *frame
+        .rays
+        .get(index)
+        .ok_or_else(|| "the route frame omitted the requested pixel ray".to_owned())?;
+    let sparse = super::overlays::depth_aware_annotation_batch_pick(
+        session.annotation_primitives(),
+        ray,
+        maximum,
+    )?;
+    let mesh = session
+        .pick_world_mesh_annotation(ray, maximum)
+        .map_err(|error| error.to_string())?
+        .map(|hit| AnnotationPickPayload {
+            annotation_id: hit.annotation_id.0,
+            distance: hit.distance,
+        });
+    Ok(match (sparse, mesh) {
+        (Some(left), Some(right)) => Some(
+            if left.distance < right.distance
+                || (left.distance == right.distance && left.annotation_id < right.annotation_id)
+            {
+                left
+            } else {
+                right
+            },
+        ),
+        (left, right) => left.or(right),
+    })
 }
 
 /// Read the occluding physical distance for one scene pixel from the renderer that owns depth.

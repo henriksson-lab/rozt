@@ -19,6 +19,38 @@ use std::rc::Rc;
 use std::rc::Weak;
 use std::sync::Arc;
 
+/// Transport lifetimes are distinct from immutable source/cache revisions. A
+/// remounted pane can request the same image revision after its predecessor was
+/// retired; it still needs a generation strictly above that retirement fence.
+#[derive(Default)]
+pub(crate) struct SourceGenerationClock {
+    last: u64,
+}
+
+impl SourceGenerationClock {
+    fn issue(&mut self, minimum: u64) -> Result<u64, String> {
+        let next = self
+            .last
+            .checked_add(1)
+            .ok_or_else(|| "source transport generation exhausted".to_owned())?
+            .max(minimum);
+        self.last = next;
+        Ok(next)
+    }
+}
+
+thread_local! {
+    static SOURCE_GENERATIONS: RefCell<SourceGenerationClock> = RefCell::default();
+}
+
+pub(crate) fn issue_source_generation(minimum: u64) -> Result<u64, String> {
+    SOURCE_GENERATIONS.with(|clock| clock.borrow_mut().issue(minimum))
+}
+
+pub(crate) fn source_generation_high_water_mark() -> u64 {
+    SOURCE_GENERATIONS.with(|clock| clock.borrow().last)
+}
+
 pub(crate) const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const HIGH_ZOOM_SUBTILE_EDGE: u32 = 128;
 
@@ -882,6 +914,25 @@ impl<K: Clone + Eq> PlaneLoadCoordinator<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_transport_outlives_late_retirement_at_same_image_revision() {
+        let mut clock = SourceGenerationClock::default();
+        let image_revision = 1_700_000_000_000;
+        let old_pane = clock.issue(image_revision).unwrap();
+        let replacement = clock.issue(image_revision).unwrap();
+        // Server retirement is through a generation, so a late old-pane fence
+        // cannot supersede replacement work despite identical source revisions.
+        assert!(replacement > old_pane);
+        let tab_retirement = clock.last.max(image_revision);
+        let reactivated_volume = clock.issue(image_revision).unwrap();
+        assert!(reactivated_volume > tab_retirement);
+        let invalidated_source = clock.issue(image_revision + 100).unwrap();
+        assert!(invalidated_source >= image_revision + 100);
+        assert!(clock.issue(invalidated_source).unwrap() > invalidated_source);
+        clock.last = u64::MAX;
+        assert!(clock.issue(1).is_err());
+    }
+
     use std::num::NonZeroU64;
 
     #[test]

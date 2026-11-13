@@ -385,3 +385,6 @@ impl ProofreadController {
         });
     }
 }
+
+#[path = "surface_paint_transport.rs"]
+mod surface_paint_transport;

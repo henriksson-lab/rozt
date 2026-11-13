@@ -84,9 +84,10 @@ impl DatasetRuntimeStore {
     }
     pub(in crate::app) fn apply(self, c: DatasetRuntimeCommand) {
         match c {
-            DatasetRuntimeCommand::TilesInvalidated => {
-                self.tile_generation.update(|v| *v = v.wrapping_add(1))
-            }
+            DatasetRuntimeCommand::TilesInvalidated => self.tile_generation.update(|v| {
+                *v = crate::plane_loading::issue_source_generation(*v)
+                    .expect("source transport generation counter exhausted")
+            }),
             DatasetRuntimeCommand::LayoutReadinessChanged(v) => self.layout_ready.set(v),
             DatasetRuntimeCommand::NavigationSeeded => self.navigation_seeded.set_value(true),
             DatasetRuntimeCommand::NavigationSeedCleared => self.navigation_seeded.set_value(false),
@@ -649,7 +650,11 @@ impl DatasetTabOwner {
 
     pub fn suspend(&self) {
         self.request_scope.borrow().cancel();
-        let generation = self.runtime.tile_generation().get_untracked();
+        let generation = self
+            .runtime
+            .tile_generation()
+            .get_untracked()
+            .max(crate::plane_loading::source_generation_high_water_mark());
         self.retire_workspace_streams(Some(generation));
         self.runtime.apply(DatasetRuntimeCommand::TilesInvalidated);
         *self.request_scope.borrow_mut() = CancellationSource::new();

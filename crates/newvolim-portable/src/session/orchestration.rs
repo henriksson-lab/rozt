@@ -1150,9 +1150,9 @@ impl LocalSession {
     /// flattening ROZT scene semantics. The server uses this as a capability check, never as a
     /// heuristic fallback. Up to four volume channels (and one timepoint) may come from multiple
     /// image roots with independent proper-rigid placements; Palace samples them in one physical
-    /// ray march rather than blending completed images. Their source pyramids must still have the
-    /// same geometry so one conservative LOD can be selected across all sources. A lone channel
-    /// may instead be an isosurface.
+    /// ray march rather than blending completed images. Source geometries may differ, with
+    /// equal pyramid level counts and common authored physical units. A lone channel may
+    /// instead be an isosurface.
     pub fn palace_native_scalar_channels(&self) -> Option<Vec<PalaceNativeScalarChannel>> {
         let images = self.annotation_scene.scene.layers().iter().filter(|layer| {
             layer.kind == newvolim_scene::LayerKind::Image
@@ -1170,7 +1170,7 @@ impl LocalSession {
         // exactly equivalent without resampling any voxels.
         let reference_translation = self.portable_level_transform(0).ok()?.translation;
         let mut selected = Vec::new();
-        let mut geometry = None;
+        let mut pyramid_contract = None;
         for layer in images {
             let dataset = self.layer_scene.datasets.get(&layer.id)?;
             let source = self.layer_scene.sources.get(&layer.id)?;
@@ -1211,15 +1211,31 @@ impl LocalSession {
                 }),
             )
             .ok()?;
-            let source_shape: [u64; 3] = std::array::from_fn(|axis| source.spatial_shape(axis));
-            let source_geometry = (source_shape, dataset.metadata.multiscales.clone());
-            if geometry
-                .as_ref()
-                .is_some_and(|existing| existing != &source_geometry)
+            // Placed native DVR owns per-source dimensions, spacing and chunk geometry.
+            // Its LOD table still uses a common stride: reject differing level counts
+            // here rather than falling through to an invalid shader table.
+            if source.multiscale_index != 0 {
+                return None;
+            }
+            let multiscale = dataset.metadata.multiscales.first()?;
+            let count = multiscale.datasets.len();
+            // Palace reads authored spacing; unlike the portable scene it does not yet
+            // normalize different authored units into the reference layer's units.
+            let units = source.spatial_axes_xyz.map(|axis| {
+                multiscale
+                    .axes
+                    .get(axis as usize)
+                    .and_then(|axis| axis.unit.clone())
+            });
+            let contract = (count, units);
+            if count == 0
+                || pyramid_contract
+                    .as_ref()
+                    .is_some_and(|existing| existing != &contract)
             {
                 return None;
             }
-            geometry = Some(source_geometry);
+            pyramid_contract = Some(contract);
             for (source_index, channel) in layer
                 .channels
                 .iter()
@@ -1665,12 +1681,38 @@ impl LocalSession {
         self.annotation_scene.native_world.as_ref()
     }
 
-    /// Whether any annotation still needs camera-dependent CPU projection. Trace-graph points
-    /// and segments live in `world_graph_annotations` and are projected/clipped by the GPU.
+    /// Whether a primitive span is handled by the native world-annotation packet.
+    /// Authored trace graphs are parallel scene primitives, not legacy annotation objects.
+    pub fn uses_native_world_annotations(&self, id: AnnotationId) -> bool {
+        self.graph_volume_mode(id).is_some()
+            || (!self.is_landmark_annotation(id)
+                && self
+                    .annotation_scene
+                    .authored_overlays
+                    .spans()
+                    .iter()
+                    .any(|span| {
+                        span.annotation_id() == id
+                            && self
+                                .annotation_scene
+                                .authored_overlays
+                                .primitives_for(*span)
+                                .is_some_and(|primitives| {
+                                    primitives.iter().all(|primitive| {
+                                        !matches!(primitive, OverlayPrimitive::Triangle { .. })
+                                    })
+                                })
+                    }))
+    }
+
+    /// Triangles and landmark glyphs retain their projected path. Native graph eligibility
+    /// must use the same span authority as packet construction and projection filtering.
     pub fn has_projected_annotation_fallback(&self) -> bool {
-        self.annotations()
+        self.annotation_scene
+            .overlays
+            .spans()
             .iter()
-            .any(|annotation| self.graph_volume_mode(annotation.id).is_none())
+            .any(|span| !self.uses_native_world_annotations(span.annotation_id()))
     }
 
     /// Copy a revision-keyed, already validated annotation binding without rebuilding geometry.
@@ -1691,6 +1733,8 @@ impl LocalSession {
         self.annotation_scene.overlays = prepared.annotation_scene.overlays.clone();
         self.annotation_scene.native_world = prepared.annotation_scene.native_world.clone();
         self.annotation_scene.portable_world = prepared.annotation_scene.portable_world.clone();
+        self.annotation_scene.portable_mesh = prepared.annotation_scene.portable_mesh.clone();
+        self.annotation_scene.mesh_pick = prepared.annotation_scene.mesh_pick.clone();
     }
 
     pub(super) fn refresh_annotation_overlays(&mut self) {
@@ -1739,6 +1783,12 @@ impl LocalSession {
         &self,
     ) -> Option<&palace_core::gpu::world_annotation::WorldAnnotationPacket> {
         self.annotation_scene.portable_world.as_ref()
+    }
+
+    pub fn portable_world_mesh(
+        &self,
+    ) -> Option<&palace_core::gpu::world_mesh::IndexedWorldMeshPacket> {
+        self.annotation_scene.portable_mesh.as_ref()
     }
 
     pub(super) fn build_portable_world_annotations(
@@ -1813,8 +1863,12 @@ impl LocalSession {
         static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
         let spacing = self.portable_level_spacings().ok()?.into_iter().next()?;
         let spacing_zyx = [spacing[2], spacing[1], spacing[0]];
+        let calibration = self.portable_level_transform(0).ok()?;
         let physical_zyx = |position: [f64; 3]| {
-            let [x, y, z] = self.physical_point_voxel_xyz_f64(position).ok()?;
+            // Placed secondary annotations legitimately lie outside the primary array.
+            // Convert coordinates without the primary-array picking bounds check;
+            // clipping belongs to the world renderer, not packet admission.
+            let [x, y, z] = calibration.world_to_voxel(position);
             Some([
                 z as f32 * spacing_zyx[0],
                 y as f32 * spacing_zyx[1],
@@ -1824,9 +1878,11 @@ impl LocalSession {
         let mut words = Vec::new();
         let mut count = 0_u32;
         for span in self.annotation_scene.overlays.spans() {
-            let Some(show_through) = self.graph_volume_mode(span.annotation_id()) else {
+            if !self.uses_native_world_annotations(span.annotation_id()) {
                 continue;
-            };
+            }
+            let show_through = self.graph_volume_mode(span.annotation_id()) == Some(true)
+                || span.draw_through_volume();
             let renderer_id = span
                 .annotation_id()
                 .0
@@ -1886,6 +1942,21 @@ impl LocalSession {
         &mut self,
         annotations: Vec<Annotation>,
     ) -> Result<(), SessionError> {
+        if annotations
+            .iter()
+            .any(|annotation| matches!(annotation.geometry, AnnotationGeometry::MeshAsset(_)))
+        {
+            return Err(SessionError::Annotation(
+                "external mesh annotations require an authorized dataset asset source".into(),
+            ));
+        }
+        self.install_registered_surfaces(annotations)
+    }
+
+    pub(in crate::session) fn install_registered_surfaces(
+        &mut self,
+        annotations: Vec<Annotation>,
+    ) -> Result<(), SessionError> {
         let mut next_annotations = self
             .annotation_scene
             .scene
@@ -1898,7 +1969,10 @@ impl LocalSession {
         for item in annotations {
             if item.id.0 < (1_u64 << 31)
                 || item.id.0 >= ((1_u64 << 32) - 1)
-                || !matches!(item.geometry, AnnotationGeometry::TriangleMesh { .. })
+                || !matches!(
+                    item.geometry,
+                    AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_)
+                )
             {
                 return Err(SessionError::Annotation(
                     "invalid registered surface ID/geometry".into(),
@@ -1914,6 +1988,8 @@ impl LocalSession {
             .replace_annotations(next_annotations)
             .map_err(|e| SessionError::Annotation(e.to_string()))?;
         self.refresh_annotation_overlays();
+        self.annotation_scene.portable_mesh = None;
+        self.annotation_scene.mesh_pick = None;
         Ok(())
     }
 

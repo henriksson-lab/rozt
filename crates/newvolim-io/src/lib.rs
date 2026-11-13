@@ -18,6 +18,9 @@ pub use asset::{
     MAX_ROOT_METADATA_BYTES,
 };
 
+mod mesh;
+pub use mesh::{decode_single_mesh_glb, DecodedIndexedMesh, GlbMeshError};
+
 mod source;
 pub use source::{
     fetch_remote_bytes, fetch_remote_metadata, read_remote_dataset_metadata,

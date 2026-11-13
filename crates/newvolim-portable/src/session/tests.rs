@@ -105,7 +105,9 @@ fn placed_graph_batch_retains_source_owner_and_cached_geometry() {
     write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
     let mut session = LocalSession::default();
     session.open_local_omezarr(&root).unwrap();
-    let geometry = AnnotationGeometry::Polyline(vec![[1., 2., 1.], [5., 4., 2.]]);
+    // A placed secondary graph may extend beyond the primary image. It must not
+    // invalidate the entire native packet through a primary-array bounds check.
+    let geometry = AnnotationGeometry::Polyline(vec![[-5., 2., 1.], [5., 4., 2.]]);
     let id = AnnotationId(0);
     let mut batch = AnnotationPrimitiveBatchBuilder::default();
     batch
@@ -132,8 +134,15 @@ fn placed_graph_batch_retains_source_owner_and_cached_geometry() {
         session.authored_annotation_primitives().primitives().len(),
         1
     );
+    let native = session
+        .world_graph_annotations()
+        .expect("outside-primary graphs remain renderable");
+    assert_eq!(native.primitive_count, 1);
+    assert!(!session.has_projected_annotation_fallback());
     let packet = session.portable_world_annotations().unwrap();
     assert_eq!(packet.primitive_count(), 1);
+    assert_eq!(&native.words[..3], &packet.words()[..3]);
+    assert_eq!(&native.words[4..], &packet.words()[4..]);
     let mut frame = LocalSession::default();
     frame.open_local_omezarr(&root).unwrap();
     frame.install_prepared_annotation_binding(&session);
@@ -252,7 +261,9 @@ fn palace_native_capability_admits_coregistered_scalar_channels() {
             newvolim_scene::RigidPlacement::new([0., 0., 0., 1.], [1., 0., 0.]).unwrap(),
         )
         .unwrap();
-    assert!(session.palace_native_scalar_channels().is_none());
+    let placed_sources = session.palace_native_scalar_channels().unwrap();
+    assert_eq!(placed_sources.len(), 2);
+    assert_eq!(placed_sources[1].placement.translation_xyz, [1., 0., 0.]);
     session.set_layer_visible(aligned_id, false).unwrap();
     let moving = temp.path().join("moving.zarr");
     write_placement_test_store_with_translation(&moving, 1, 1, [1., 2., 3.], [5., 6., 7.]);
@@ -328,6 +339,44 @@ fn palace_native_capability_carries_time_and_channel_axis_selection() {
     assert_eq!(selected.time_axis, Some(0));
     assert_eq!(selected.channel_axis, Some(1));
     assert_eq!(selected.spatial_axes_xyz, [4, 3, 2]);
+}
+
+#[test]
+fn native_capability_admits_different_spacing_but_preserves_level_and_unit_contracts() {
+    let temp = tempfile::tempdir().unwrap();
+    let reference = temp.path().join("reference.zarr");
+    let moving = temp.path().join("moving.zarr");
+    let fewer = temp.path().join("fewer.zarr");
+    let mm = temp.path().join("mm.zarr");
+    write_placement_test_store(&reference, 1, 2, [1., 2., 3.]);
+    write_placement_test_store(&moving, 1, 2, [0.8, 1.5, 4.]);
+    write_placement_test_store(&fewer, 1, 1, [1., 2., 3.]);
+    write_placement_test_store(&mm, 1, 2, [0.001, 0.002, 0.003]);
+    let path = mm.join("zarr.json");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("micrometer", "millimeter"),
+    )
+    .unwrap();
+    let mut session = LocalSession::default();
+    session.open_local_omezarr(&reference).unwrap();
+    session.prepare_default_portable_image_layer().unwrap();
+    let moving_id = session
+        .add_portable_image_layer_with_identity(&moving, "moving".into(), "r1".into())
+        .unwrap();
+    assert_eq!(session.palace_native_scalar_channels().unwrap().len(), 2);
+    session.set_layer_visible(moving_id, false).unwrap();
+    let fewer_id = session
+        .add_portable_image_layer_with_identity(&fewer, "fewer".into(), "r1".into())
+        .unwrap();
+    assert!(session.palace_native_scalar_channels().is_none());
+    session.set_layer_visible(fewer_id, false).unwrap();
+    session
+        .add_portable_image_layer_with_identity(&mm, "mm".into(), "r1".into())
+        .unwrap();
+    assert!(session.palace_native_scalar_channels().is_none());
 }
 
 #[test]

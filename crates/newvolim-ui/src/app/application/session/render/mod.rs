@@ -484,7 +484,9 @@ impl Session {
             match outcome {
                 Ok(summary) => {
                     render.apply(
-                        crate::app::services::render_store::RenderCommand::BrowserRequestPresented,
+                        crate::app::services::render_store::RenderCommand::BrowserRequestPresented(
+                            presentation_key.clone(),
+                        ),
                     );
                     render.apply(
                         crate::app::services::render_store::RenderCommand::LifecyclePresenting(
@@ -556,9 +558,22 @@ impl Session {
     /// Repaint a retained image after remount, requesting new work only if its final camera,
     /// scene or extent differs. Decode ordering preserves monotonic presentation.
     pub(in crate::app) fn repaint_cached_volume_frame(self) {
-        // A live server image/decode owns the next presentation. A later cache replay must
-        // not supersede it merely because a layout effect ran between receipt and drawing.
-        if self.active_volume_request_id().is_some() {
+        // A live server image/decode owns the next presentation only while this mounted canvas
+        // already contains useful pixels. A refinement may remain active while the dataset page
+        // unmounts; refusing cache replay on the new blank canvas then deadlocks with
+        // `request_volume`, which correctly sees an exact reusable final frame and sends nothing.
+        // Decode ordering still lets a later live frame supersede this replay monotonically.
+        let mounted_frame_is_visible = self
+            .resources
+            .render()
+            .nodes()
+            .volume_server_canvas()
+            .get_untracked()
+            .is_some_and(|canvas| {
+                canvas.is_connected()
+                    && canvas.get_attribute("data-volume-presented").as_deref() == Some("true")
+            });
+        if self.active_volume_request_id().is_some() && mounted_frame_is_visible {
             return;
         }
         // Browser rendering owns a different canvas and redraw lifecycle. A server frame may
@@ -581,6 +596,7 @@ impl Session {
             0.0,
             frame.progress,
             0,
+            true,
         );
         // Exact final cached extents are a no-op; previews or resized targets still need work.
         self.request_volume();
@@ -599,6 +615,7 @@ impl Session {
         server_ms: f64,
         progress: newvolim_protocol::FrameProgress,
         transport_bytes: u64,
+        retained_replay: bool,
     ) {
         BinaryFramePresenter::present(
             BinaryPresentationRequest {
@@ -613,6 +630,7 @@ impl Session {
                 server_ms,
                 progress,
                 transport_bytes,
+                retained_replay,
             },
             self.workspace_requests,
             self.resources.render(),
@@ -631,6 +649,16 @@ impl Session {
                     if self.resources.render().invalidation().volume_dirty() {
                         self.request_volume();
                     }
+                },
+                move || {
+                    request_animation_frame(move || {
+                        if self.route.page.get_untracked()
+                            == crate::workspace_route::WorkspacePage::Dataset
+                            && self.identity.dataset().get_untracked().is_some()
+                        {
+                            self.repaint_cached_volume_frame();
+                        }
+                    });
                 },
             ),
         );
@@ -779,6 +807,7 @@ impl Session {
                 server_total_ms,
                 frame.progress,
                 transport_bytes,
+                false,
             );
             self.shell.status(status);
         } else {

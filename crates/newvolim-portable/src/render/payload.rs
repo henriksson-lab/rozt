@@ -458,6 +458,17 @@ pub fn execute_scene_route_frame_for_display_with_markers_and_extensions(
     plan: &newvolim_render::planner::PlannedRender,
     extensions: &newvolim_render::RenderExtensions,
 ) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
+    execute_scene_route_frame_with_options(session, request, markers, plan, extensions, false)
+}
+
+fn execute_scene_route_frame_with_options(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &render_overlay::MarkerSet,
+    plan: &newvolim_render::planner::PlannedRender,
+    extensions: &newvolim_render::RenderExtensions,
+    include_pick_rays: bool,
+) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
     let _profile = super::profile::Span::new("route", request.width, request.height);
     let registry = extensions.renderers();
     let descriptor = registry
@@ -481,7 +492,12 @@ pub fn execute_scene_route_frame_for_display_with_markers_and_extensions(
     } else {
         session.with_deferred_portable_annotations()
     };
-    let frame = execute_scene_route_backend_planned(&prepared_session, request, false, adapter)?;
+    let frame = execute_scene_route_backend_planned(
+        &prepared_session,
+        request,
+        include_pick_rays,
+        adapter,
+    )?;
     let backend_composition = backend_composition(session, markers, &frame.attachments);
     let execution = plan
         .executed_receipt(registry, renderer.backend(), backend_composition.clone())
@@ -627,6 +643,30 @@ pub fn execute_portable_render_plan_with_extensions(
     ),
     PortableRenderFailure,
 > {
+    execute_portable_render_plan_with_options(
+        session,
+        request,
+        markers,
+        render_plan,
+        extensions,
+        false,
+    )
+}
+
+fn execute_portable_render_plan_with_options(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &render_overlay::MarkerSet,
+    render_plan: &newvolim_render::planner::RenderPlan,
+    extensions: &newvolim_render::RenderExtensions,
+    include_pick_rays: bool,
+) -> Result<
+    (
+        newvolim_render::planner::PlannedRender,
+        ExecutedRenderReceipt,
+    ),
+    PortableRenderFailure,
+> {
     if let Some(reason) = session.three_d_unrenderable() {
         return Err(PortableRenderFailure::unrenderable(reason));
     }
@@ -645,8 +685,13 @@ pub fn execute_portable_render_plan_with_extensions(
         .collect::<Vec<_>>();
     let mut failure_kinds = Vec::new();
     for plan in render_plan.portable_attempts() {
-        match execute_scene_route_frame_for_display_with_markers_and_extensions(
-            session, request, markers, plan, extensions,
+        match execute_scene_route_frame_with_options(
+            session,
+            request,
+            markers,
+            plan,
+            extensions,
+            include_pick_rays,
         ) {
             Ok(receipt) => return Ok((plan.clone(), receipt)),
             Err(failure) => {
@@ -723,6 +768,32 @@ pub fn planned_scene_route_frame_with_extensions(
         &render_plan,
         extensions,
     )
+}
+
+/// Render a pickable scientific frame through the same planner and executor as display.
+/// Only picking materializes matching physical rays; ordinary frames retain GPU ray generation.
+pub fn planned_scene_route_frame_for_picking_with_extensions(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &render_overlay::MarkerSet,
+    include_session_overlays: bool,
+    extensions: &newvolim_render::RenderExtensions,
+) -> Result<
+    (
+        newvolim_render::planner::PlannedRender,
+        ExecutedRenderReceipt,
+    ),
+    PortableRenderFailure,
+> {
+    let plan = scene_render_plan_with_extensions(
+        session,
+        markers,
+        true,
+        include_session_overlays,
+        false,
+        extensions,
+    );
+    execute_portable_render_plan_with_options(session, request, markers, &plan, extensions, true)
 }
 
 fn backend_composition(
@@ -1170,10 +1241,22 @@ fn composite_palace_scene_annotations_inner(
     frame: palace_core::gpu::PortableFrameAttachments,
     physical_surfaces_are_integrated: bool,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
-    if session.annotation_primitives().spans().is_empty() {
+    let mesh = session.portable_world_mesh();
+    if session.annotation_primitives().spans().is_empty() && mesh.is_none() {
         return Ok(frame);
     }
-    if let Some(packet) = session.portable_world_annotations() {
+    let empty_packet =
+        (mesh.is_some() && session.portable_world_annotations().is_none()).then(|| {
+            palace_core::gpu::world_annotation::WorldAnnotationPacket::new(
+                1,
+                std::sync::Arc::from([]),
+            )
+            .expect("empty world packet is valid")
+        });
+    if let Some(packet) = session
+        .portable_world_annotations()
+        .or(empty_packet.as_ref())
+    {
         if frame.annotation_revision == Some(packet.cache_id()) {
             return Ok(frame);
         }
@@ -1185,6 +1268,7 @@ fn composite_palace_scene_annotations_inner(
                     packet,
                     portable_world_camera(session, request)?,
                     physical_surfaces_are_integrated,
+                    mesh,
                 );
             }
         }
@@ -1277,9 +1361,19 @@ pub fn composite_scene_overlays(
         if frame.annotation_revision.is_none() {
             let overlay =
                 prepare_palace_scene_overlay(request.width, request.height, &camera, markers)?;
+            let mesh = annotations.then(|| session.portable_world_mesh()).flatten();
+            let empty_vectors = (mesh.is_some() && session.portable_world_annotations().is_none())
+                .then(|| {
+                    palace_core::gpu::world_annotation::WorldAnnotationPacket::new(
+                        1,
+                        std::sync::Arc::from([]),
+                    )
+                    .expect("empty world packet is valid")
+                });
             let vectors = if annotations {
                 session
                     .portable_world_annotations()
+                    .or(empty_vectors.as_ref())
                     .map(|p| {
                         Ok::<_, String>((
                             p,
@@ -1291,8 +1385,12 @@ pub fn composite_scene_overlays(
             } else {
                 None
             };
-            let frame =
-                recorder.composite_scene_overlays_and_world(&frame, Some(&overlay), vectors)?;
+            let frame = recorder.composite_scene_overlays_and_world(
+                &frame,
+                Some(&overlay),
+                vectors,
+                mesh,
+            )?;
             return if annotations {
                 composite_palace_scene_annotations_inner(
                     session,

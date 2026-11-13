@@ -63,18 +63,18 @@ pub mod overlay_colors;
 pub mod ownership;
 pub mod plane_loading;
 pub mod plane_mapping;
-mod plane_reslice;
 pub mod plane_renderer_model;
+mod plane_reslice;
 pub mod plate_domain;
 mod proofread_failure;
 pub mod property_ui;
 pub mod request_store;
 pub mod resource_cache;
 pub mod scene_requests;
-mod source_batching;
 pub mod segmentation_state;
 pub mod session_shell;
 pub(crate) mod slice_pane_model;
+mod source_batching;
 pub mod tracking_lineage;
 pub mod tracking_state;
 pub mod ui_capabilities;
@@ -107,3 +107,5 @@ pub fn mount() {
 }
 
 pub(crate) mod transport;
+
+mod restore_readiness;

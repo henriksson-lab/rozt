@@ -984,3 +984,6 @@ pub(crate) fn split_fixture() -> tempfile::TempDir {
     .unwrap();
     root
 }
+
+#[path = "surface_paint.rs"]
+mod surface_paint;

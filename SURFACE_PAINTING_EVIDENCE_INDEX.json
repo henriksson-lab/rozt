@@ -1,0 +1,22 @@
+{
+  "servedQA": {
+    "path": "/husky/henriksson/for_imaging_ulf_stitch/rozt/acceptance/published-surface-views-20261108/summary.json",
+    "sha256": "f300f63690504cb79fa3b13e947a0769bcdfd7fefeb74879f471ef46a58dcdbe"
+  },
+  "deploymentIndex": {
+    "path": "/data/henriksson/github/claude/newvolim/SURFACE_PAINTING_DEPLOYMENT.json",
+    "sha256": "0080ba2470c2970c76ed1f79e9cc7528cfe542af6328a6a8bb20df0fdf467f5b"
+  },
+  "initialDeployment": {
+    "path": "/husky/henriksson/for_imaging_ulf_stitch/rozt/deployment_backups/surface-paint-20261108T094844Z/receipt.json",
+    "sha256": "5cc3c39df945bb57141f9412ee35e9b7a3aa56fc5a897d6e2b660232d51a38d2"
+  },
+  "localMigration": {
+    "path": "/husky/henriksson/for_imaging_ulf_stitch/rozt/deployment_backups/surface-paint-local-state-20261108T095714Z/receipt.json",
+    "sha256": "d2fb4b943de3bd5c802038af2bd6907ce01e13dbefb99b63ae062e56830669d9"
+  },
+  "reviewURLs": {
+    "path": "/data/henriksson/github/claude/newvolim/SURFACE_REVIEW_URLS.json",
+    "sha256": "d4d2c8254bb639e28c089d0f1184d9caa5e60ce8f5e49b9a20d36dbe1bed18e4"
+  }
+}

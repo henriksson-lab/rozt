@@ -343,6 +343,48 @@ impl ProofreadingService {
         .await
     }
 
+    pub(super) async fn create_label(
+        &self,
+        dataset_id: features::CanonicalDatasetId,
+        root: PathBuf,
+        name: String,
+        source_revision: String,
+    ) -> Result<features::LabelSummary, ProofreadingError> {
+        let provenance = crate::features::store::AuthoredLabelSource {
+            locator: dataset_id.clone(),
+            revision: source_revision,
+        };
+        let event = name.clone();
+        let summary = self
+            .run("create surface annotation layer", move |features| {
+                features.create_authored_label(&root, &name, &provenance)
+            })
+            .await?
+            .map_err(ProofreadingError::invalid)?;
+        self.publish_change(dataset_id, features::DatasetChangeKind::SegmentMap, event)?;
+        Ok(summary)
+    }
+
+    pub(super) async fn paint_surface_label(
+        &self,
+        dataset_id: features::CanonicalDatasetId,
+        root: PathBuf,
+        source_root: PathBuf,
+        dataset: String,
+        label: String,
+        request: features::LabelSurfacePaintRequest,
+        sessions: crate::session_store::SessionStore,
+    ) -> Result<features::LabelPaintResponse, ProofreadingError> {
+        let event = label.clone();
+        self.segment_edit("surface label paint", dataset_id, event, move |features| {
+            let session = sessions
+                .session_for(&dataset, &source_root)
+                .map_err(crate::features::FeatureMutationError::invalid)?;
+            super::surface::paint(&features, session, &root, &label, request)
+        })
+        .await
+    }
+
     pub(super) async fn paint_label(
         &self,
         dataset_id: features::CanonicalDatasetId,

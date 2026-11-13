@@ -26,7 +26,7 @@ pub fn full_level_scene_inputs_fitting(
     (
         palace_core::gpu::PortableDvrSceneFrameInput,
         palace_core::gpu::PortablePageTable,
-        Vec<palace_core::gpu::PortableRayInterval>,
+        palace_core::gpu::PortableDvrRayTable,
         Vec<u32>,
     ),
     PortableRenderFailure,
@@ -71,7 +71,7 @@ pub fn demand_scene_plan(
 ) -> Result<
     (
         newvolim_residency::ScenePlan,
-        Vec<palace_core::gpu::PortableRayInterval>,
+        palace_core::gpu::PortableDvrRayTable,
     ),
     PortableRenderFailure,
 > {
@@ -198,7 +198,7 @@ fn demand_scene_plan_inner(
 ) -> Result<
     (
         newvolim_residency::ScenePlan,
-        Vec<palace_core::gpu::PortableRayInterval>,
+        palace_core::gpu::PortableDvrRayTable,
     ),
     PortableRenderFailure,
 > {
@@ -208,7 +208,7 @@ fn demand_scene_plan_inner(
         }
     }
     if !session.has_visible_image_layer() {
-        return Ok(hidden_scene_plan(session, request).map(|plan| (plan, Vec::new()))?);
+        return Ok(hidden_scene_plan(session, request).map(|plan| (plan, Vec::new().into()))?);
     }
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {

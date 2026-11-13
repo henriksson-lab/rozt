@@ -210,6 +210,12 @@ impl Session {
                 }
                 Err(message) => {
                     if self.workspace_requests.accepts_metadata(&request_identity) {
+                        // Failed metadata cannot commit a staged snapshot. Release its
+                        // scheduling authority so later direct 3D actions remain usable.
+                        self.resources.presentation().apply(
+                            crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(None),
+                        );
+                        self.pending_image_view.set_value(None);
                         self.fail(message.to_string());
                     }
                 }

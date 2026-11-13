@@ -59,6 +59,7 @@ pub(super) async fn build(
     viewport: PlaneViewport,
     fetch_missing: bool,
     fetch_limit: Option<usize>,
+    transport_generation: u64,
     cancellation: &CancellationToken,
 ) -> Result<(Vec<RawPlaneTile>, bool), String> {
     let blocks = state
@@ -221,7 +222,7 @@ pub(super) async fn build(
             &state.dataset,
             &blocks,
             &needed[..count],
-            state.batch_generation,
+            transport_generation,
             state.render_client,
             state.render_stream,
             cancellation,

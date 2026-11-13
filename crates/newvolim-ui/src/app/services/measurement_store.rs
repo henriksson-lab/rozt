@@ -403,6 +403,7 @@ pub(in crate::app) enum ProofreadTransition {
     SideSelected(SeedSide),
     BrushDiameterSet(f64),
     PaintLockSet(bool),
+    SurfacePaintModeSet(crate::app::features::labels::proofread::SurfacePaintMode),
     PaintConflictSet(LabelPaintConflictPolicy),
     SelectionCleared,
 }
@@ -708,6 +709,7 @@ impl MeasurementDomainStore {
                 state.paint_diameter = value.clamp(2.0, 512.0)
             }
             ProofreadTransition::PaintLockSet(value) => state.paint_lock_target = value,
+            ProofreadTransition::SurfacePaintModeSet(value) => state.surface_paint_mode = value,
             ProofreadTransition::PaintConflictSet(value) => state.paint_conflict = value,
             ProofreadTransition::SelectionCleared => {
                 state.fragment_count = None;

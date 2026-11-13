@@ -70,11 +70,12 @@ use crate::{
             patch_dataset_metadata, replace_dataset_image_metadata,
         },
         proofreading::routes::{
-            dataset_label_review, dataset_label_review_item, dataset_object_item,
-            dataset_object_review, dataset_object_row, dataset_segment_info, dataset_segment_map,
-            detach_dataset_fragment, merge_dataset_segments, mutate_dataset_label_review,
-            mutate_dataset_object_review, paint_dataset_label, redo_dataset_segment_map,
-            split_dataset_segment, undo_dataset_segment_map,
+            create_dataset_label, dataset_label_review, dataset_label_review_item,
+            dataset_object_item, dataset_object_review, dataset_object_row, dataset_segment_info,
+            dataset_segment_map, detach_dataset_fragment, merge_dataset_segments,
+            mutate_dataset_label_review, mutate_dataset_object_review, paint_dataset_label,
+            paint_dataset_surface_label, redo_dataset_segment_map, split_dataset_segment,
+            undo_dataset_segment_map,
         },
         scene::routes::{
             browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
@@ -1150,6 +1151,8 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::SegmentMapSplit, _, _>(split_dataset_segment)
         .bound_json_route::<endpoints::SegmentMapDetach, _, _>(detach_dataset_fragment)
         .bound_json_route::<endpoints::LabelsPaint, _, _>(paint_dataset_label)
+        .bound_json_route::<endpoints::LabelsSurfacePaint, _, _>(paint_dataset_surface_label)
+        .bound_json_route::<endpoints::LabelsCreate, _, _>(create_dataset_label)
         .bound_json_route::<endpoints::SegmentInfoRoute, _, _>(dataset_segment_info)
         .bound_json_route::<endpoints::SegmentationsTrashList, _, _>(dataset_segmentation_trash)
         .bound_json_route::<endpoints::SegmentationsRestore, _, _>(restore_dataset_segmentation)

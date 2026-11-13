@@ -5402,6 +5402,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "wgpu",
  "zarrs 0.18.3",

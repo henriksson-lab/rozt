@@ -85,6 +85,8 @@ mod segmentation_trash_controller;
 mod shell_controller;
 #[path = "rendering/surface_controller.rs"]
 pub(in crate::app) mod surface_controller;
+#[path = "segmentation/surface_paint.rs"]
+pub(in crate::app) mod surface_paint;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
     feature = "ui-pane-gating",
@@ -144,7 +146,9 @@ use crate::app::services::{
 };
 use crate::dataset_workspace::DatasetCommand;
 use crate::navigation::{VoxelFocus, VoxelIndex};
-use crate::plane_mapping::{drag_orientation, normalized_focus_xyz, roll_orientation};
+use crate::plane_mapping::{
+    drag_orientation, normalized_focus_xyz, roll_orientation, vertical_orbit_drag,
+};
 use crate::scene_requests::SceneMutation;
 use crate::session_shell::SessionShellCommand;
 use crate::tracking_state::SeriesMode;
@@ -654,9 +658,12 @@ impl Session {
             if remount {
                 // `<Show>` replaces the complete viewer subtree on workspace-page changes. Its
                 // new canvas has no pixels even though semantic presentation state survived.
+                // Retire request/decode ownership from the detached target while keeping the
+                // cached frame; otherwise an orphaned refinement can block both replay and a
+                // replacement request indefinitely.
                 self.resources
                     .render()
-                    .apply(RenderCommand::PresentedKeyChanged(None));
+                    .apply(RenderCommand::PresentationTargetRemounted);
                 request_animation_frame(move || {
                     self.repaint_cached_volume_frame();
                     self.request_volume();
@@ -1029,7 +1036,20 @@ impl Session {
     }
 
     pub fn request_volume(self) {
-        if self.movie_requests.comparison_pending() {
+        // Snapshot authority spans metadata staging, asynchronous peer restoration,
+        // and final layout commit. Never schedule the provisional default volume.
+        if !crate::restore_readiness::volume_restore_ready(
+            self.resources
+                .presentation()
+                .pending_shared_view()
+                .is_some(),
+            self.pending_image_view.get_value().is_some_and(|view| {
+                self.resources
+                    .active_tab()
+                    .is_some_and(|owner| owner.id.authority == view.authority)
+            }),
+            self.movie_requests.comparison_pending(),
+        ) {
             return;
         }
         if !self
@@ -1449,6 +1469,11 @@ impl Session {
                 .view_mode()
                 .get_untracked()
                 .shows_volume()
+            && self
+                .resources
+                .presentation()
+                .volume_center_locked()
+                .get_untracked()
         {
             self.request_interactive_volume();
         }
@@ -1483,6 +1508,11 @@ impl Session {
                 .view_mode()
                 .get_untracked()
                 .shows_volume()
+            && self
+                .resources
+                .presentation()
+                .volume_center_locked()
+                .get_untracked()
         {
             self.request_interactive_volume();
         }
@@ -1498,17 +1528,20 @@ impl Session {
         {
             return;
         }
+        let previous_focus = self.render_lifecycle.effective_focus();
         // Seed the independent target from the point that is currently on screen. Re-enabling
         // the lock deliberately snaps the volume back to the linked slice crosshair.
         self.resources
             .presentation()
-            .apply(PresentationCommand::VolumeFocusChanged(
-                self.render_lifecycle.effective_focus(),
-            ));
+            .apply(PresentationCommand::VolumeFocusChanged(previous_focus));
         self.resources
             .presentation()
             .apply(PresentationCommand::VolumeCenterLockChanged(locked));
-        self.request_interactive_volume();
+        // Unlocking preserves the visible camera. Re-render only if relinking
+        // actually moves its target to a different slice focus.
+        if self.render_lifecycle.effective_focus() != previous_focus {
+            self.request_interactive_volume();
+        }
     }
 
     /// Pan the volume target in the camera's screen plane. The target is stored in voxel XYZ,
@@ -1566,7 +1599,16 @@ impl Session {
             return;
         }
         let mut camera = self.resources.presentation().camera().get_untracked();
-        camera.orientation = drag_orientation(camera.orientation, dx, dy);
+        // Direct-manipulation is the default: dragging the visible face down pulls it down. The
+        // optional inversion restores camera-orbit semantics for users accustomed to that model.
+        let vertical = vertical_orbit_drag(
+            dy,
+            self.resources
+                .presentation()
+                .vertical_orbit_inverted()
+                .get_untracked(),
+        );
+        camera.orientation = drag_orientation(camera.orientation, dx, vertical);
         self.resources
             .presentation()
             .apply(PresentationCommand::CameraChanged(camera));

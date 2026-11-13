@@ -825,6 +825,10 @@ fn append_geometry_primitives(
                 });
             }
         }
+        AnnotationGeometry::MeshAsset(_) => {
+            // Large retained mesh resources have their own indexed packet. Expanding one here
+            // would destroy its cache identity and make camera motion allocate per triangle.
+        }
         AnnotationGeometry::Rectangle { center, half_axes } => {
             let points = rectangle_points(*center, *half_axes);
             append_filled_outline(primitives, &points, style.line_radius, color);

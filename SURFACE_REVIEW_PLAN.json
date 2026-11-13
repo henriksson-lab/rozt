@@ -1,0 +1,76 @@
+{
+  "publicOrigin": "http://beagle.henlab.org:9876",
+  "cases": [
+    {
+      "sample": "5a",
+      "dataset": "teresa::ds_cf5df9c3a4a85fe4ab41441e3f1200ab86d8da36966e8c9fd79debe9640dfd35",
+      "templates": {
+        "3d": "sv_183f4f43b02e40d0bb885e7597f78fa0",
+        "2d": "sv_ccef7277a4d04b898f6b697297617548"
+      },
+      "reviews": [
+        {
+          "name": "5a-c39-3d",
+          "mode": "3d",
+          "label": "broad_cut_faces",
+          "title": "5a C39 comparator (not human reviewed)"
+        },
+        {
+          "name": "5a-source-3d",
+          "mode": "3d",
+          "label": "weak_source_sides_v1",
+          "title": "5a source weak surfaces (not human reviewed)"
+        },
+        {
+          "name": "5a-source-2d",
+          "mode": "2d",
+          "label": "weak_source_sides_v1",
+          "title": "5a source weak surfaces (not human reviewed)",
+          "sliceZ": 28
+        }
+      ]
+    },
+    {
+      "sample": "6a",
+      "dataset": "teresa::ds_55521f2c7326019260a9d48d855ff51ba0865594213e5cf8f1c52a2c8c42df78",
+      "templates": {
+        "3d": "sv_0195cb50dfb943c583e1ac646ad9991c",
+        "2d": "sv_db97e2377d8648adaa75ab911ed734fb"
+      },
+      "reviews": [
+        {
+          "name": "6a-c39-3d",
+          "mode": "3d",
+          "label": "broad_cut_faces",
+          "title": "6a C39 comparator (not human reviewed)"
+        },
+        {
+          "name": "6a-source-3d",
+          "mode": "3d",
+          "label": "weak_source_sides_v1",
+          "title": "6a source weak surfaces (not human reviewed)"
+        },
+        {
+          "name": "6a-source-2d",
+          "mode": "2d",
+          "label": "weak_source_sides_v1",
+          "title": "6a source weak surfaces (not human reviewed)",
+          "sliceZ": 20
+        },
+        {
+          "name": "6a-mechanical-3d",
+          "mode": "3d",
+          "label": "weak_mechanical_sides_v1",
+          "title": "6a mechanical weak surfaces (not human reviewed)"
+        },
+        {
+          "name": "6a-mechanical-2d",
+          "mode": "2d",
+          "label": "weak_mechanical_sides_v1",
+          "title": "6a mechanical weak surfaces (not human reviewed)",
+          "sliceZ": 20
+        }
+      ]
+    }
+  ]
+}

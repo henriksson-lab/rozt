@@ -4319,7 +4319,7 @@ async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
             app.clone(),
             "PATCH",
             format!("{prefix}/{id}"),
-            Some(serde_json::json!({"visible":false,"wireframe":false,"label":"Renamed fit","color_srgb":[12,34,56],"opacity":0.4,"color_override_srgb":[70,80,90]})),
+            Some(serde_json::json!({"visible":false,"wireframe":false,"label":"Renamed fit","colorSrgb":[12,34,56],"opacity":0.4,"colorOverrideSrgb":[70,80,90]})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);

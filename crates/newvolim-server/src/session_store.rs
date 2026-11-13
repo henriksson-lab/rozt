@@ -239,9 +239,37 @@ impl SessionStore {
         // Unitless images remain viewable; they cannot import physical surfaces.
         if physical_object_store::PhysicalObjectStore::supports_units(&session) {
             let objects = self.physical_objects.list(root, &session)?;
-            session
-                .set_registered_surfaces(objects.annotations)
-                .map_err(|e| e.to_string())?;
+            if objects.annotations.iter().any(|item| {
+                matches!(
+                    item.geometry,
+                    newvolim_scene::AnnotationGeometry::MeshAsset(_)
+                )
+            }) {
+                let policy = newvolim_io::LocalSourcePolicy::new([root.to_owned()])
+                    .map_err(|error| error.to_string())?;
+                let source = newvolim_io::LocalZarrStore::open(
+                    &policy,
+                    root,
+                    newvolim_scene::MeshAsset::MAX_ASSET_BYTES,
+                )
+                .map_err(|error| error.to_string())?;
+                session
+                    .set_registered_surfaces_from_source(objects.annotations, &source)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                session
+                    .set_registered_surfaces(objects.annotations)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        // Keep the resolved immutable mesh packet in the canonical cached snapshot. Otherwise
+        // every frame clone would reread and decode the same GLB before Palace could reuse its GPU
+        // buffers. A later physical-object edit is detected by the annotation comparison in the
+        // attachment method and atomically replaces this snapshot.
+        if let Ok(stable_dataset) = dataset_identity::stable_dataset_id(root) {
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.insert(self.session_key(stable_dataset.as_str()), session.clone());
+            }
         }
         Ok(session)
     }

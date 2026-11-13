@@ -617,6 +617,17 @@ pub fn drag_orientation(orientation: [f32; 4], dx: i32, dy: i32) -> [f32; 4] {
     next.map(|component| component * reciprocal)
 }
 
+/// Translate browser-down pointer motion into the vertical component expected by the quaternion
+/// orbit composer. Direct manipulation is the product default; inversion restores the previous
+/// camera-orbit convention. Keeping the policy outside event plumbing makes the default testable.
+pub fn vertical_orbit_drag(dy: i32, inverted: bool) -> i32 {
+    if inverted {
+        dy
+    } else {
+        dy.saturating_neg()
+    }
+}
+
 /// Roll the camera by `delta_radians` around its own optical axis. Post-multiplication applies
 /// the Z rotation in camera-local coordinates, matching the local screen axes used by pointer
 /// orbiting.

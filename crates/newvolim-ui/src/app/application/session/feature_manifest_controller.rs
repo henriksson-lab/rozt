@@ -26,6 +26,7 @@ pub(in crate::app) enum FeatureManifestEffect {
     RefreshSegmentationTrash,
     UpdateBusy,
     ApplyPendingSharedView,
+    AbortPendingSharedView,
 }
 
 #[derive(Clone, Copy)]
@@ -328,6 +329,7 @@ impl FeatureManifestController {
                             crate::app::services::measurement_store::MeasurementCommand::FeatureLoadFinished,
                         );
                         effects.run(FeatureManifestEffect::UpdateBusy);
+                        effects.run(FeatureManifestEffect::AbortPendingSharedView);
                         self.shell.fail(format!("feature layers: {message}"));
                     }
                 }
