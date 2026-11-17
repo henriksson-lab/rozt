@@ -98,12 +98,13 @@ pub(crate) async fn dataset_label_plane_ids(
         if summary.content_revision != authority.content_revision {
             return Err("label content revision changed; refresh the layer".into());
         }
-        features.labels().label_plane_id_tile_at(
+        features.labels().image_aligned_label_plane_id_tile_at(
             &root,
+            &image_root,
             &label,
             plane,
             level,
-            cut,
+            crate::features::store::ImageBaseSlice(cut),
             tile_u,
             tile_v,
             XY_TILE_EDGE,

@@ -34,6 +34,7 @@ mod cache;
 
 pub(super) mod labels;
 use labels::identity_segment_maps::IdentitySegmentMaps;
+pub(crate) use labels::plane_sampling::ImageBaseSlice;
 use labels::proofreading_context::ProofreadingContext;
 use labels::segment_map;
 use labels::state::LabelFeatureStore;

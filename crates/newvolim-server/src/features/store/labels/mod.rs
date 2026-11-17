@@ -32,6 +32,8 @@ use crate::features::review::ReviewFeatures;
 use identity::LabelIdentityResolver;
 use state::CachedLabelArray;
 
+pub(in crate::features) mod plane_sampling;
+
 pub(super) mod identity;
 pub(super) mod identity_segment_maps;
 pub(super) mod proofreading_context;
@@ -339,13 +341,16 @@ impl LabelFeatures {
     /// requested colour domain (the label's default display domain when omitted), but no colour,
     /// opacity, outline or selection recipe is applied here.
     #[allow(clippy::too_many_arguments)]
-    pub fn label_plane_id_tile_at(
+    /// Raw IDs on an IMAGE-aligned virtual grid. The slice is image-level0;
+    /// source label coordinates are derived from calibrated NGFF transforms.
+    pub fn image_aligned_label_plane_id_tile_at(
         &self,
         root: &Path,
+        image_root: &Path,
         name: &str,
         plane: OrthogonalPlane,
         level: usize,
-        cut: u32,
+        cut: plane_sampling::ImageBaseSlice,
         tile_u: u32,
         tile_v: u32,
         edge: u32,
@@ -360,7 +365,7 @@ impl LabelFeatures {
             .ok_or("unknown label layer")?;
         let level = level.min(label.paths.len().saturating_sub(1));
         let shape = label.levels[level];
-        let (h_axis, v_axis, cut_axis) = plane.axes();
+        let (h_axis, v_axis, _) = plane.axes();
         let x0 = tile_u.saturating_mul(edge);
         let y0 = tile_v.saturating_mul(edge);
         if x0 >= shape[h_axis] || y0 >= shape[v_axis] {
@@ -372,32 +377,39 @@ impl LabelFeatures {
         let halo_y0 = y0.saturating_sub(1);
         let halo_x1 = (x0 + width + 1).min(shape[h_axis]);
         let halo_y1 = (y0 + height + 1).min(shape[v_axis]);
-        let scaled_cut = ((cut as u64 * shape[cut_axis] as u64)
-            / label.levels[0][cut_axis].max(1) as u64) as u32;
-        let (mut ids, texture_width, texture_height) = self.read_label_plane_region(
-            label,
-            level,
+        let image_grid = plane_sampling::CalibratedGrid::read(image_root, 0)?;
+        let label_grid = plane_sampling::CalibratedGrid::read(&label.root, level)?;
+        let plan = plane_sampling::SamplingPlan::new(
+            &image_grid,
+            &label_grid,
             plane,
-            halo_x0,
-            halo_y0,
-            halo_x1 - halo_x0,
-            halo_y1 - halo_y0,
-            scaled_cut,
-            t,
+            cut,
+            [halo_x0, halo_y0],
+            [halo_x1 - halo_x0, halo_y1 - halo_y0],
         )?;
-        if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.labels.dense_edits.apply_plane(
-                self.catalog.state_dataset_dir(root),
-                label,
-                plane,
-                level,
-                [halo_x0, halo_y0],
-                [texture_width, texture_height],
-                scaled_cut,
-                t,
-                &mut ids,
-            )?;
-        }
+        let mut ids = if let (Some([u, v, w, h]), Some(source_cut)) = (plan.source_roi, plan.cut) {
+            let (ids, _, _) =
+                self.read_label_plane_region(label, level, plane, u, v, w, h, source_cut.0, t)?;
+            let mut ids = plane_sampling::plane_row_major(ids, &label.axes, plane, w, h)?;
+            // Authored edits use stored label coordinates. Apply them before
+            // resampling to the image-aligned transport grid.
+            if label.segment_map.is_none() && label.region_graph.is_none() {
+                self.labels.dense_edits.apply_plane(
+                    self.catalog.state_dataset_dir(root),
+                    label,
+                    plane,
+                    level,
+                    [u, v],
+                    [w, h],
+                    source_cut.0,
+                    t,
+                    &mut ids,
+                )?;
+            }
+            ids
+        } else {
+            Vec::new()
+        };
         let resolver = LabelIdentityResolver {
             segment_maps: self.identity_maps.clone(),
             root,
@@ -410,9 +422,10 @@ impl LabelFeatures {
         if stored != target {
             resolver.resolve_tile_ids(&mut ids, target, t)?;
         }
+        let ids = plan.sample(&ids)?;
         Ok(newvolim_protocol::BinaryLabelTile {
-            texture_width,
-            texture_height,
+            texture_width: halo_x1 - halo_x0,
+            texture_height: halo_y1 - halo_y0,
             interior_x: x0 - halo_x0,
             interior_y: y0 - halo_y0,
             interior_width: width,
