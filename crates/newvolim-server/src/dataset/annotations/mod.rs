@@ -4,3 +4,5 @@ mod error;
 mod model;
 pub(crate) mod routes;
 pub(crate) mod service;
+
+mod scene_pick;

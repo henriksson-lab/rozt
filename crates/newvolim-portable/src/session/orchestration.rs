@@ -1795,7 +1795,7 @@ impl LocalSession {
         &self,
     ) -> Option<palace_core::gpu::world_annotation::WorldAnnotationPacket> {
         use palace_core::gpu::world_annotation::{
-            WorldAnnotationPacket, LANDMARK_GLYPH, SHOW_THROUGH_VOLUME,
+            WorldAnnotationPacket, LANDMARK_GLYPH, SCREEN_RADIUS, SHOW_THROUGH_VOLUME,
         };
         static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         let calibration = self.portable_level_transform(0).ok()?;
@@ -1834,7 +1834,19 @@ impl LocalSession {
                         color_srgb,
                     } => (3, color_srgb, 0., a, b, c),
                 };
+                let graph_centerline =
+                    self.graph_volume_mode(span.annotation_id()).is_some() && kind != 3;
+                let radius = if graph_centerline {
+                    if kind == 1 {
+                        newvolim_render::TRACE_GRAPH_NODE_SCREEN_RADIUS
+                    } else {
+                        newvolim_render::TRACE_GRAPH_LINE_SCREEN_RADIUS
+                    }
+                } else {
+                    radius
+                };
                 let flags = kind
+                    | if graph_centerline { SCREEN_RADIUS } else { 0 }
                     | if show { SHOW_THROUGH_VOLUME } else { 0 }
                     | if kind == 1 && self.is_landmark_annotation(span.annotation_id()) {
                         LANDMARK_GLYPH
@@ -1895,21 +1907,42 @@ impl LocalSession {
             for primitive in primitives {
                 let (kind, color, radius, a, b) = match *primitive {
                     OverlayPrimitive::Point {
-                        center, color_srgb, ..
-                    } => (1_u32, color_srgb, 1.5_f32, center, center),
+                        center,
+                        color_srgb,
+                        radius,
+                    } => (1_u32, color_srgb, radius, center, center),
                     OverlayPrimitive::Segment {
                         start,
                         end,
                         color_srgb,
-                        ..
-                    } => (2_u32, color_srgb, 1.0_f32, start, end),
+                        radius,
+                    } => (2_u32, color_srgb, radius, start, end),
                     // Typed trace graphs expand only to points and segments. Other physical
                     // annotations remain on the projected fallback path.
                     OverlayPrimitive::Triangle { .. } => continue,
                 };
                 let a = physical_zyx(a)?;
                 let b = physical_zyx(b)?;
-                let flags = kind | if show_through { 1_u32 << 31 } else { 0 };
+                let graph_centerline = self.graph_volume_mode(span.annotation_id()).is_some();
+                let radius = if graph_centerline {
+                    if kind == 1 {
+                        newvolim_render::TRACE_GRAPH_NODE_SCREEN_RADIUS
+                    } else {
+                        newvolim_render::TRACE_GRAPH_LINE_SCREEN_RADIUS
+                    }
+                } else {
+                    radius
+                };
+                let flags =
+                    kind | if graph_centerline {
+                        palace_core::gpu::world_annotation::SCREEN_RADIUS
+                    } else {
+                        0
+                    } | if show_through {
+                        palace_core::gpu::world_annotation::SHOW_THROUGH_VOLUME
+                    } else {
+                        0
+                    };
                 let color = u32::from_be_bytes([transparency, color[0], color[1], color[2]]);
                 words.extend([
                     flags,
@@ -1944,7 +1977,7 @@ impl LocalSession {
     ) -> Result<(), SessionError> {
         if annotations
             .iter()
-            .any(|annotation| matches!(annotation.geometry, AnnotationGeometry::MeshAsset(_)))
+            .any(|annotation| matches!(annotation.geometry, AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_)))
         {
             return Err(SessionError::Annotation(
                 "external mesh annotations require an authorized dataset asset source".into(),
@@ -1971,7 +2004,7 @@ impl LocalSession {
                 || item.id.0 >= ((1_u64 << 32) - 1)
                 || !matches!(
                     item.geometry,
-                    AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_)
+                    AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_)
                 )
             {
                 return Err(SessionError::Annotation(
@@ -2016,6 +2049,18 @@ impl LocalSession {
         let mut next_id = 0_u64;
         for item in items {
             match item.content() {
+                AnnotationContent::Box3d(bounds) => {
+                    bounds.validate().map_err(SessionError::Annotation)?;
+                    let mut corners = [[0.; 3]; 8];
+                    for (slot, point) in corners.iter_mut().zip(bounds.corners()) { *slot = self.voxel_point_physical_f64(point)?; }
+                    let geometries = newvolim_scene::authoring::box3d::EDGES.map(|(a,b)| AnnotationGeometry::Polyline(vec![corners[a],corners[b]]));
+                    let id = AnnotationId(next_id);
+                    authored_overlays.append_source(id, geometries.iter(), item.effective_color().unwrap_or([255,200,70]), 1.0, true, true,
+                        OverlayStyle{point_radius:0.5,line_radius:0.25}).map_err(|e|SessionError::Annotation(e.to_string()))?;
+                    Arc::make_mut(&mut self.annotation_scene.source_ids).insert(id,item.id);
+                    next_id += 1;
+                    continue;
+                }
                 AnnotationContent::Graph(graph) => {
                     let geometries =
                         newvolim_scene::graph_annotation::physical_geometry(graph, |p| {

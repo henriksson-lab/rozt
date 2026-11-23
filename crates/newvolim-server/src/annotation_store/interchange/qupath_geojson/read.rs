@@ -181,10 +181,12 @@ fn read_geometry(value: &Value) -> Result<Annotation> {
 }
 
 fn read_properties(properties: &Map<String, Value>, into: &mut Annotation) -> Result<()> {
-    into.semantic = properties
-        .get(SEMANTIC)
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok());
+    // Explicit typed semantics are authoritative. Falling back to planar GeoJSON
+    // after a schema error silently discards a graph's Z coordinates and topology.
+    into.semantic = properties.get(SEMANTIC).filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()).map_err(|error|
+            anyhow::anyhow!("invalid roztSemantic typed annotation: {error}")))
+        .transpose()?;
     into.orthogonal_plane = properties
         .get(ORTHOGONAL_PLANE)
         .and_then(Value::as_str)

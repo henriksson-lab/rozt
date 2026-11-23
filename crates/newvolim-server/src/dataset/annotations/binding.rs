@@ -60,8 +60,22 @@ pub(crate) fn bind_instance_annotations(
             annotations.revision(&image.dataset_id, annotation_root)?,
         ));
     }
-    let binding_key = serde_json::to_vec(&(&images, &revisions, scene_layers.unwrap_or_default()))
-        .map_err(|error| format!("annotation binding cache key: {error}"))?;
+    // A prepared binding includes the registered physical surfaces and their derived packets,
+    // not just the authored annotation layers. Include that exact dependency in its identity:
+    // otherwise a graph-cache hit replaces freshly edited mesh styles with an older snapshot.
+    // MeshAsset rows contain descriptors only; retained GLB arrays are never serialized here.
+    let registered_surfaces = session
+        .annotations()
+        .iter()
+        .filter(|annotation| annotation.id.0 >= (1_u64 << 31))
+        .collect::<Vec<_>>();
+    let binding_key = serde_json::to_vec(&(
+        &images,
+        &revisions,
+        scene_layers.unwrap_or_default(),
+        &registered_surfaces,
+    ))
+    .map_err(|error| format!("annotation binding cache key: {error}"))?;
     let revisions_ms = binding_started.elapsed().as_secs_f64() * 1_000.0;
     if let Some(prepared) = annotations.cached_prepared_binding(&binding_key) {
         session.install_prepared_annotation_binding(&prepared);
@@ -108,6 +122,12 @@ pub(crate) fn bind_instance_annotations(
                 continue;
             }
             for item in layer.annotations.iter() {
+                if let Some(newvolim_protocol::AnnotationSemantic::Box3d(bounds))=&item.semantic {
+                    bounds.validate()?;
+                    if !trace_graph_matches_layer_and_source(&bounds.dataset_id,&bounds.source_revision,&layer.dataset_id,&layer.source_revision,&image.source_revision) {
+                        return Err("box belongs to a different source image revision".into());
+                    }
+                }
                 if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
                     // The annotation root is selected for this image by the catalog. Persisted
                     // graphs may still carry an older presentation/legacy dataset name, so that
@@ -303,5 +323,80 @@ mod tests {
             "zarr-metadata-sha256:one",
             "dataset-v6383;zarr-metadata-sha256:two",
         ));
+    }
+    #[test]
+    fn warm_graph_binding_preserves_new_surface_display_state() {
+        use super::bind_instance_annotations;
+        use crate::{annotation_store::owner::AnnotationStore, session_store::SessionStore};
+        use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId};
+        let root = std::env::temp_dir().join(format!(
+            "rozt-binding-surface-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut session = crate::physical_object_store::test_fixture(&root);
+        let source = session.layer_channels().remove(0);
+        let annotations = AnnotationStore::default();
+        let sessions = SessionStore::default();
+        let layer = annotations
+            .create(
+                &source.dataset_id,
+                &root,
+                "traces".into(),
+                newvolim_protocol::AnnotationLayerKind::Annotation,
+                source.source_revision,
+                None,
+            )
+            .unwrap();
+        annotations.replace_from_geojson(&source.dataset_id,&root,layer.id,
+            br#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"LineString","coordinates":[[0,0],[2,2]]},"properties":{}}]}"#).unwrap();
+        let mut mesh = Annotation::new(
+            AnnotationId(1_u64 << 31),
+            "mesh",
+            AnnotationGeometry::TriangleMesh {
+                vertices: vec![[10., 20., 30.], [11., 20., 30.], [10., 22., 30.]],
+                triangles: vec![[0, 1, 2]],
+                wireframe: false,
+            },
+            [255, 0, 0],
+        )
+        .unwrap();
+        session.set_registered_surfaces(vec![mesh.clone()]).unwrap();
+        let roots = std::collections::HashMap::new();
+        bind_instance_annotations(&mut session, &sessions, &annotations, &roots, None).unwrap();
+        let first = session.portable_world_annotations().unwrap().cache_id();
+        bind_instance_annotations(&mut session, &sessions, &annotations, &roots, None).unwrap();
+        assert_eq!(
+            session.portable_world_annotations().unwrap().cache_id(),
+            first,
+            "unchanged binding still uses its immutable packet"
+        );
+        for change in 0..4 {
+            match change {
+                0 => mesh.visible = false,
+                1 => mesh.set_opacity(0.25).unwrap(),
+                2 => mesh.color_override_srgb = Some([0, 255, 0]),
+                _ => {
+                    if let AnnotationGeometry::TriangleMesh { wireframe, .. } = &mut mesh.geometry {
+                        *wireframe = true;
+                    }
+                }
+            }
+            session.set_registered_surfaces(vec![mesh.clone()]).unwrap();
+            bind_instance_annotations(&mut session, &sessions, &annotations, &roots, None).unwrap();
+            assert_eq!(
+                session.annotations().iter().find(|a| a.id == mesh.id),
+                Some(&mesh),
+                "warm authored binding must not restore older physical styles"
+            );
+            assert!(
+                session.annotations().iter().any(|a| a.id.0 < (1_u64 << 31)),
+                "authored traces remain bound"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -38,6 +38,23 @@ impl AnnotationApplication {
         }
     }
 
+    pub(super) async fn pick_scene_objects(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        request: newvolim_api_contracts::endpoints::SceneObjectPickRequest,
+    ) -> Result<newvolim_api_contracts::endpoints::SceneObjectPickResponse, AnnotationError> {
+        let sessions = self.sessions.clone();
+        scoped_blocking(move || {
+            let session = sessions
+                .session_for(&dataset, &root)
+                .map_err(AnnotationError::bad_request)?;
+            super::scene_pick::pick(session, request)
+        })
+        .await
+        .map_err(|_| AnnotationError::Internal("scene picker stopped unexpectedly".into()))?
+    }
+
     pub(super) async fn pick_surface(
         &self,
         dataset: String,
@@ -372,6 +389,10 @@ impl AnnotationApplication {
                     .map_err(|error| error.to_string())
             })
             .map_err(AnnotationError::bad_request)
+    }
+
+    pub(super) fn group_physical_objects(&self,root:&Path,session:&LocalSession,request:newvolim_api_contracts::endpoints::PhysicalObjectGroupRequest)->Result<PhysicalObjectDocument,AnnotationError> {
+        self.sessions.physical_objects.group(root,session,request).map_err(AnnotationError::bad_request)
     }
 
     pub(super) fn clear_physical_objects(

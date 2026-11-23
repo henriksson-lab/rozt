@@ -405,10 +405,16 @@ impl Session {
             vessel_tracing,
             shell,
             job_store,
+            surface_display: StoredValue::new(None),
+            scene_context: StoredValue::new(None),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
             plate,
         };
+        // Allocate shared display controllers under the session root owner, before any
+        // dataset pane mounts. Their signals must survive tab/component replacement.
+        let _ = session.surface_controller();
+        let _ = session.scene_context();
         let refresh_revision = resources.render().invalidation().volume_refresh_revision();
         let observed_revision = StoredValue::new(refresh_revision.get_untracked());
         Effect::new(move || {

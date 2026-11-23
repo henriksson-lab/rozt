@@ -43,6 +43,15 @@ flags. Picking uses the same indexed geometry and stable annotation ID.
 
 ## Persistence and UI
 
+Blockflow producers and ROZT share the `spatial-mesh-asset` leaf crate. It owns the bounded GLB
+codec, content hashing, immutable publication, and the storage-neutral `MeshAssetRef` and
+`MeshObject` interchange records. The canonical portable dataset layout is
+`annotations/meshes/assets/<sha256>.glb` plus
+`annotations/meshes/objects/<object-id>.json`. Producers publish geometry first and the small
+object record last. Local publication is atomic; S3 implementations use the same reader/writer
+traits and immutable-key rule. ROZT maps the neutral asset reference into its annotation model;
+visibility, color, selection and review history remain viewer state and are not geometry identity.
+
 The physical-object collection accepts inline small `TriangleMesh` annotations for compatibility
 and retained `MeshAsset` annotations for durable meshes. The Surfaces card exposes visibility,
 opacity, color override, filled/wireframe, smooth/flat shading and two-sided controls. Deleting an
@@ -63,6 +72,16 @@ return, mesh-only display, HTTP failures and bounded physical-object requests. T
 was Palace WGPU on an NVIDIA Quadro RTX 5000 through Vulkan. Focused release tests additionally
 cover strict GLB validation, hash failure atomicity, single-read geometry reuse, style-only GPU
 reuse, depth occlusion and a 20,000-face picking BVH.
+
+`scripts/benchmark_mesh_only_browser.cjs` is the performance oracle. It instruments actual canvas
+presentations and never screenshots or reads pixels in the hot loop. On 2026-11-13, the release
+server's Vulkan renderer on an NVIDIA Quadro RTX 5000 presented the retained 10,368-face mesh at
+60.0 fps (41.6 ms first response, 16.8 ms median and 22.5 ms p95 intervals). With a visible
+5,000-segment trace graph beside it, it presented 58.5 fps (69 ms first response, 16.3 ms median,
+31.5 ms p95, 3 of 160 requests superseded). Both exceed the required 20 presented fps. These are
+interactive frames: the adaptive controller used a 609×416 backing frame for the 1220×834 CSS pane;
+the settled frame remains full resolution. The hidden-volume plan is `EmptyScene`, so these cases
+perform no volume page selection, ray generation, or voxel sampling.
 
 ## Deployment
 

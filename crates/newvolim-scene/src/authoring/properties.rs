@@ -9,8 +9,7 @@ use std::collections::BTreeMap;
 use newvolim_protocol::properties::ports::{PropertySchemaSource, PropertySubjectResolver};
 #[cfg(test)]
 use newvolim_protocol::{
-    FinitePropertyNumber, PropertyAssignment, PropertyBagEntry, PropertyPatch,
-    PropertyPatchOperation,
+    PropertyAssignment, PropertyBagEntry, PropertyPatch, PropertyPatchOperation,
 };
 use newvolim_protocol::{
     PropertyDefinition, PropertyKey, PropertyScope, PropertySubject, PropertySubjectKind,
@@ -132,6 +131,7 @@ impl PropertySubjectResolver for AnnotationPropertySet<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use newvolim_protocol::properties::ports::PropertySubjectAdapter;
     use newvolim_protocol::{
         DatasetId, PropertyProvenance, PropertyProvenanceSource, PropertySourceId,
     };

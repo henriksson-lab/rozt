@@ -83,7 +83,19 @@ impl FittedAnnotationProjector {
         {
             return None;
         }
-        let [x, y, z] = xyz;
+        self.projection_unbounded(position)
+    }
+
+    /// Placed graph centerlines may extend beyond the primary acquisition box.
+    /// Camera clipping, not array bounds, determines their visibility and picking.
+    pub(crate) fn projection_unbounded(
+        &self,
+        position: [f64; 3],
+    ) -> Option<ProjectedAnnotationVertex> {
+        let [x, y, z] = self.calibration.world_to_voxel(position);
+        if ![x, y, z].iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let projection = palace_frame::project_point_with_basis(
             self.basis,
             self.size,

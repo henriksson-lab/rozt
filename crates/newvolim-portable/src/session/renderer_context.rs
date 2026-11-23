@@ -10,8 +10,25 @@ use super::model::PORTABLE_DEVICE_ACQUISITIONS;
 /// an independent context so command-line tools and tests retain deterministic lifetime.
 #[derive(Clone, Debug, Default)]
 pub struct PortableRendererContext {
+    pub(super) mesh_resources: Arc<std::sync::Mutex<super::mesh_resources::MeshResourceCache>>,
     pub(super) device: Arc<OnceLock<Option<(wgpu::Device, wgpu::Queue)>>>,
     pub(super) recorder: Arc<OnceLock<Option<palace_wgpu::WgpuRuntimeRecorder>>>,
+}
+
+// Native image-derived meshes can exceed WebGPU's minimum 128 MiB binding.
+// Request only the two larger buffer limits this renderer uses, bounded to 1 GiB
+// and to the actual adapter. Other portable limits/features remain unchanged.
+fn mesh_buffer_limits(supported: &wgpu::Limits) -> wgpu::Limits {
+    let mut limits = wgpu::Limits::default();
+    let target = (1_u64 << 30)
+        .min(u64::from(supported.max_storage_buffer_binding_size))
+        .min(supported.max_buffer_size);
+    limits.max_storage_buffer_binding_size = target;
+    limits.max_buffer_size = limits
+        .max_buffer_size
+        .max(target)
+        .min(supported.max_buffer_size);
+    limits
 }
 
 impl PortableRendererContext {
@@ -34,7 +51,7 @@ impl PortableRendererContext {
                 };
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     required_features,
-                    required_limits: wgpu::Limits::default(),
+                    required_limits: mesh_buffer_limits(&adapter.limits()),
                     ..Default::default()
                 }))
                 .ok()
@@ -67,5 +84,30 @@ impl PortableRendererContext {
         };
         recorder.prepare_frame_pipelines();
         true
+    }
+}
+
+#[cfg(test)]
+mod mesh_limit_tests {
+    use super::mesh_buffer_limits;
+    #[test]
+    fn mesh_buffers_remain_adapter_bounded_and_capped() {
+        let baseline = wgpu::Limits::default();
+        let small = mesh_buffer_limits(&baseline);
+        assert_eq!(
+            small.max_storage_buffer_binding_size,
+            baseline.max_storage_buffer_binding_size
+        );
+        assert_eq!(small.max_buffer_size, baseline.max_buffer_size);
+        let mut roomy = baseline.clone();
+        roomy.max_storage_buffer_binding_size = 2_000_000_000;
+        roomy.max_buffer_size = 2_000_000_000;
+        let selected = mesh_buffer_limits(&roomy);
+        assert_eq!(selected.max_storage_buffer_binding_size, 1 << 30);
+        assert_eq!(selected.max_buffer_size, 1 << 30);
+        assert_eq!(
+            selected.max_compute_workgroups_per_dimension,
+            baseline.max_compute_workgroups_per_dimension
+        );
     }
 }

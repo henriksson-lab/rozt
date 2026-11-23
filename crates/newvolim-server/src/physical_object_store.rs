@@ -79,7 +79,7 @@ impl PhysicalObjectStore {
                     wireframe,
                     ..
                 } => triangles.len() * if *wireframe { 3 } else { 1 },
-                AnnotationGeometry::MeshAsset(_) => 0,
+                AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_) => 0,
                 _ => {
                     return Err(
                         "physical object documents accept TriangleMesh or MeshAsset only".into(),
@@ -191,11 +191,13 @@ impl PhysicalObjectStore {
     ) -> Result<PhysicalObjectDocument, String> {
         let key = Self::key(root)?;
         Self::validate(&document, &key, session)?;
-        let mut values = self
-            .values
-            .lock()
-            .map_err(|_| "physical object lock poisoned")?;
-        let mut stored = self.load(&key, session, &mut values)?;
+        // Resolve the small durable snapshot while locked; external mesh reads,
+        // validation and pick-index construction must not hold this global lock.
+        let mut stored = {
+            let mut values = self.values.lock().map_err(|_| "physical object lock poisoned")?;
+            self.load(&key, session, &mut values)?
+        };
+        let expected = serde_json::to_vec(&stored).map_err(|error| error.to_string())?;
         for mut item in document.annotations {
             if stored.next_id >= ID_END {
                 return Err("physical object ID range exhausted".into());
@@ -206,8 +208,35 @@ impl PhysicalObjectStore {
         }
         Self::validate(&stored.document, &key, session)?;
         validate_assets(&stored.document.annotations)?;
+        let mut values = self.values.lock().map_err(|_| "physical object lock poisoned")?;
+        let current = self.load(&key, session, &mut values)?;
+        if serde_json::to_vec(&current).map_err(|error| error.to_string())? != expected {
+            return Err("physical objects changed during external asset validation; retry import against the current document".into());
+        }
         self.commit(key, stored, &mut values)
     }
+    /// Existing immutable references are regrouped without changing geometry.
+    /// Build from the current locked document so concurrent display edits cannot
+    /// be overwritten by a stale client-side full-document replacement.
+    pub fn group(&self,root:&Path,session:&LocalSession,request:newvolim_api_contracts::endpoints::PhysicalObjectGroupRequest)->Result<PhysicalObjectDocument,String> {
+        let ids=request.ids.iter().copied().collect::<std::collections::HashSet<_>>();
+        if ids.len()!=request.ids.len() ||ids.len()<2 ||ids.len()>64 {return Err("group requires2..64 distinct surface IDs".into());}
+        let key=Self::key(root)?;let mut values=self.values.lock().map_err(|_|"physical object lock poisoned")?;
+        let mut stored=self.load(&key,session,&mut values)?;
+        let selected=request.ids.iter().map(|id|stored.document.annotations.iter().find(|a|a.id.0==*id).ok_or_else(||"mesh part not found".to_string())).collect::<Result<Vec<_>,_>>()?;
+        if selected.iter().any(|a|a.geometry.mesh_assets().is_empty()) {return Err("only retained mesh surfaces can be grouped".into());}
+        let mut object=(*selected[0]).clone();let style=object.geometry.mesh_assets()[0].clone();
+        let mut parts=selected.iter().flat_map(|a|a.geometry.mesh_assets().iter().cloned()).collect::<Vec<_>>();
+        for part in &mut parts {part.wireframe=style.wireframe;part.smooth_shading=style.smooth_shading;part.two_sided=style.two_sided;}
+        object.geometry=AnnotationGeometry::MeshAssets(parts);object.label=request.label;
+        if let Some(opacity)=request.opacity {object.set_opacity(opacity).map_err(|e|e.to_string())?;}
+        let retained_id=object.id;
+        stored.document.annotations.retain(|a|!ids.contains(&a.id.0)||a.id==retained_id);
+        *stored.document.annotations.iter_mut().find(|a|a.id==retained_id).unwrap()=object;
+        Self::validate(&stored.document,&key,session)?;
+        self.commit(key,stored,&mut values)
+    }
+
     pub fn clear(
         &self,
         root: &Path,
@@ -284,22 +313,17 @@ impl PhysicalObjectStore {
         if let Some(visible) = edit.visible {
             item.visible = visible
         }
-        if let Some(value) = edit.wireframe {
-            match &mut item.geometry {
-                AnnotationGeometry::TriangleMesh { wireframe, .. } => *wireframe = value,
-                AnnotationGeometry::MeshAsset(asset) => asset.wireframe = value,
-                _ => {}
-            }
+        if let Some(value)=edit.wireframe {
+            if let AnnotationGeometry::TriangleMesh {wireframe,..}=&mut item.geometry {*wireframe=value;}
+            for asset in item.geometry.mesh_assets_mut() {asset.wireframe=value;}
         }
-        if let AnnotationGeometry::MeshAsset(asset) = &mut item.geometry {
-            if let Some(value) = edit.smooth_shading {
-                asset.smooth_shading = value;
+        if edit.smooth_shading.is_some() || edit.two_sided.is_some() {
+            let assets=item.geometry.mesh_assets_mut();
+            if assets.is_empty() {return Err("shading and two-sided edits require a retained mesh surface".into());}
+            for asset in assets {
+                if let Some(value)=edit.smooth_shading {asset.smooth_shading=value;}
+                if let Some(value)=edit.two_sided {asset.two_sided=value;}
             }
-            if let Some(value) = edit.two_sided {
-                asset.two_sided = value;
-            }
-        } else if edit.smooth_shading.is_some() || edit.two_sided.is_some() {
-            return Err("shading and two-sided edits require a MeshAsset surface".into());
         }
         Self::validate(&stored.document, &key, session)?;
         self.commit(key, stored, &mut values)
@@ -359,6 +383,65 @@ mod tests {
             )
             .unwrap()],
         }
+    }
+
+    #[test]
+    fn group_retained_parts_atomically_preserves_other_objects_and_ids() {
+        let data=tempfile::tempdir().unwrap();let session=test_fixture(data.path());let store=PhysicalObjectStore::default();
+        let mut doc=mesh_document(data.path());doc.annotations.push(doc.annotations[0].clone());
+        let mut other=doc.annotations[0].clone();other.label="unrelated".into();doc.annotations.push(other);
+        let before=store.merge_validated(data.path(),&session,doc,|_|Ok(())).unwrap();
+        let first=before.annotations[0].id;let second=before.annotations[1].id;
+        let grouped=store.group(data.path(),&session,newvolim_api_contracts::endpoints::PhysicalObjectGroupRequest {ids:vec![first.0,second.0],label:"one tissue".into(),opacity:Some(0.7)}).unwrap();
+        assert_eq!(grouped.annotations.len(),2);assert_eq!(grouped.annotations[0].id,first);
+        assert_eq!(grouped.annotations[0].geometry.mesh_assets().len(),2);
+        assert_eq!(grouped.annotations[1],before.annotations[2],"unrelated user object is unchanged");
+        assert!(store.group(data.path(),&session,newvolim_api_contracts::endpoints::PhysicalObjectGroupRequest {ids:vec![first.0,first.0],label:"bad".into(),opacity:None}).is_err());
+        assert_eq!(store.list(data.path(),&session).unwrap(),grouped,"invalid group leaves document intact");
+    }
+
+    #[test]
+    fn logical_mesh_display_edits_apply_to_every_storage_part() {
+        let data=tempfile::tempdir().unwrap();let session=test_fixture(data.path());let store=PhysicalObjectStore::default();
+        let mut doc=mesh_document(data.path());
+        let asset=doc.annotations[0].geometry.mesh_assets()[0].clone();
+        doc.annotations[0].geometry=AnnotationGeometry::MeshAssets(vec![asset.clone(),asset]);
+        let saved=store.merge_validated(data.path(),&session,doc,|_|Ok(())).unwrap();
+        let edited=store.edit(data.path(),&session,saved.annotations[0].id.0,PhysicalObjectDisplayEdit {opacity:Some(0.7),wireframe:Some(true),smooth_shading:Some(false),two_sided:Some(true),..Default::default()}).unwrap();
+        assert_eq!(edited.annotations.len(),1);let surface=&edited.annotations[0];assert!((surface.opacity()-0.7).abs()<1e-6);
+        assert_eq!(surface.geometry.mesh_assets().len(),2);
+        assert!(surface.geometry.mesh_assets().iter().all(|a|a.wireframe&&!a.smooth_shading&&a.two_sided));
+    }
+
+    #[test]
+    fn asset_validation_does_not_hold_the_global_store_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let session = test_fixture(data.path());
+        let store = PhysicalObjectStore::default();
+        let saved = store.merge_validated(data.path(), &session, document(data.path()), |_| {
+            assert!(store.list(data.path(), &session)?.annotations.is_empty());
+            Ok(())
+        }).unwrap();
+        assert_eq!(saved.annotations.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_edit_during_validation_is_preserved_and_import_rejected() {
+        let data = tempfile::tempdir().unwrap();
+        let session = test_fixture(data.path());
+        let store = PhysicalObjectStore::default();
+        let mut pending = document(data.path());
+        pending.annotations[0].label = "pending external validation".into();
+        let result = store.merge_validated(data.path(), &session, pending, |_| {
+            let mut other = document(data.path());
+            other.annotations[0].label = "concurrent user edit".into();
+            store.merge(data.path(), &session, other)?;
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("changed during external asset validation"));
+        let saved = store.list(data.path(), &session).unwrap();
+        assert_eq!(saved.annotations.len(), 1);
+        assert_eq!(saved.annotations[0].label, "concurrent user edit");
     }
 
     #[test]

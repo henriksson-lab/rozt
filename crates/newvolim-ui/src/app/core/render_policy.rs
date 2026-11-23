@@ -1,6 +1,6 @@
 //! Pure sizing and latency policy for interactive volume rendering.
 
-pub(in crate::app) const MIN_VOLUME_ZOOM: f32 = 0.25;
+pub(in crate::app) const MIN_VOLUME_ZOOM: f32 = 0.02;
 const INTERACTION_SETTLE_MS: u32 = 110;
 // Keep server-rendered interaction below the point where remote input starts to feel discrete.
 // Settled frames are full-resolution and do not use this budget; this controls only replaceable

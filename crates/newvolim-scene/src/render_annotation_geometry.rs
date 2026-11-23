@@ -18,6 +18,9 @@ pub enum AnnotationGeometry {
     /// Large immutable indexed geometry stored as a dataset asset. Render adapters resolve this
     /// reference through the opened dataset source; it must never expand into sparse primitives.
     MeshAsset(MeshAsset),
+    /// One logical surface backed by bounded immutable GLB partitions. All parts
+    /// share annotation identity and display settings; partitions are not objects.
+    MeshAssets(Vec<MeshAsset>),
     /// A planar rectangle specified in physical space by its centre and two half-edge vectors.
     /// The vectors need not be axis-aligned, which keeps oblique ROIs correct for anisotropic
     /// volumes.
@@ -30,4 +33,13 @@ pub enum AnnotationGeometry {
         center: PhysicalVec3,
         radii: [PhysicalVec3; 2],
     },
+}
+
+impl AnnotationGeometry {
+    pub fn mesh_assets(&self) -> &[MeshAsset] {
+        match self {Self::MeshAsset(asset)=>std::slice::from_ref(asset),Self::MeshAssets(assets)=>assets,_=>&[]}
+    }
+    pub fn mesh_assets_mut(&mut self) -> &mut [MeshAsset] {
+        match self {Self::MeshAsset(asset)=>std::slice::from_mut(asset),Self::MeshAssets(assets)=>assets,_=>&mut []}
+    }
 }

@@ -577,8 +577,21 @@ pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
             on:pointerup=on_up
             on:pointercancel=on_cancel
             on:wheel=on_wheel
+            on:contextmenu=move |ev: web_sys::MouseEvent| {
+                ev.prevent_default();ev.stop_propagation();
+                let Some(pane)=session.resources.render().nodes().volume_pane().get_untracked() else{return;};
+                let rect=pane.get_bounding_client_rect();
+                if rect.width()<=0. || rect.height()<=0. {return;}
+                let (width,height)=match session.resources.presentation().renderer().get_untracked() {
+                    Renderer::Server=>css_display_size(&pane),Renderer::Browser=>physical_size(&pane),
+                };
+                let pixel=[((ev.client_x() as f64-rect.left())*width as f64/rect.width()).floor().clamp(0.,width.saturating_sub(1) as f64) as u32,
+                    ((ev.client_y() as f64-rect.top())*height as f64/rect.height()).floor().clamp(0.,height.saturating_sub(1) as f64) as u32];
+                session.scene_context().open(session,[ev.client_x(),ev.client_y()],pixel,[width,height]);
+            }
         >
             <crate::app::features::labels::surface_paint_view::SurfacePaintInteraction session=session/>
+            <crate::app::view::box_annotations::BoxVolumeHandles/>
             <canvas class="pane-canvas" node_ref=volume_canvas hidden=move || session.resources.presentation().renderer().get() != Renderer::Browser || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
             <canvas class="pane-canvas" node_ref=volume_server_canvas hidden=move || session.resources.presentation().renderer().get() != Renderer::Server || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
             {move || match (session.resources.presentation().renderer().get(), session.resources.render().presentation().presented_key().get()) {

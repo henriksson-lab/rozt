@@ -288,6 +288,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn box3d_persistence_keeps_fractional_xyz_and_source_binding() {
+        use newvolim_protocol::{AnnotationSemantic,Box3dData};
+        let root=tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".zgroup"),r#"{"zarr_format":2}"#).unwrap();
+        let store=AnnotationStore::default();
+        let layer=store.create("sample",root.path(),"boxes".into(),AnnotationLayerKind::Annotation,"rev-1".into(),None).unwrap();
+        let bounds=Box3dData{dataset_id:"sample".into(),source_revision:"rev-1".into(),min:[1.25,2.5,3.75],max:[10.5,20.25,30.125]};
+        let item=Annotation{geometry:newvolim_scene::authoring::Geometry::rect(1.25,2.5,10.5,20.25),semantic:Some(AnnotationSemantic::Box3d(bounds.clone())),name:Some("region".into()),..Default::default()};
+        let saved=store.edit("sample",root.path(),layer.id,|l|l.add(item.clone())).unwrap();
+        store.save("sample",root.path(),layer.id).unwrap();
+        let reopened=AnnotationStore::default().layers("sample",root.path()).unwrap();
+        assert_eq!(reopened[0].annotations[0].semantic,saved.semantic);
+        let mut wrong=item.clone();if let Some(AnnotationSemantic::Box3d(b))=&mut wrong.semantic {b.dataset_id="other".into();}
+        assert!(store.edit("sample",root.path(),layer.id,|l|l.add(wrong)).is_err());
+        let mut invalid=item;if let Some(AnnotationSemantic::Box3d(b))=&mut invalid.semantic {b.min[2]=b.max[2];}
+        assert!(store.edit("sample",root.path(),layer.id,|l|l.add(invalid)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn trace_graph_persistence_preserves_topology_and_rejects_wrong_source() {
         use newvolim_protocol::AnnotationSemantic;
         let root = tempfile::tempdir().unwrap();
@@ -555,7 +575,7 @@ mod tests {
                 .as_ref()
                 .and_then(|semantic| match semantic {
                     AnnotationSemantic::Landmark(landmark) => Some(landmark.landmark_id.as_str()),
-                    AnnotationSemantic::Graph(_) => None,
+                    AnnotationSemantic::Graph(_) | AnnotationSemantic::Box3d(_) => None,
                 }),
             Some("landmark-1")
         );

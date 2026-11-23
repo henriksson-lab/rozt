@@ -584,6 +584,7 @@ pub(crate) fn apply_scene(
                 .map_err(|error| error.to_string())?;
         }
     }
+    session.apply_mesh_layer_states(&scene.layers).map_err(|error| error.to_string())?;
     Ok(())
 }
 

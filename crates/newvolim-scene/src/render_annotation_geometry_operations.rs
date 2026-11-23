@@ -28,6 +28,7 @@ impl AnnotationGeometry {
             // Dataset-instance mapping remains an owning layer transform. A rigid mesh placement
             // cannot encode an arbitrary anisotropic affine map without corrupting its normals.
             Self::MeshAsset(asset) => Self::MeshAsset(asset.clone()),
+            Self::MeshAssets(assets) => Self::MeshAssets(assets.clone()),
             Self::Rectangle { center, half_axes } => Self::Rectangle {
                 center: point(*center),
                 half_axes: half_axes.map(vector),
@@ -89,6 +90,15 @@ impl AnnotationGeometry {
             }
             Self::MeshAsset(asset) => {
                 asset.validate().map_err(SceneError::InvalidMeshAsset)?;
+                return Ok(());
+            }
+            Self::MeshAssets(assets) => {
+                if assets.is_empty() ||assets.len()>64 {return Err(SceneError::InvalidMeshAsset("a logical mesh requires1..64 bounded asset parts".into()));}
+                for asset in assets {asset.validate().map_err(SceneError::InvalidMeshAsset)?;}
+                let first=&assets[0];
+                if assets.iter().any(|a|(a.wireframe,a.smooth_shading,a.two_sided)!=(first.wireframe,first.smooth_shading,first.two_sided)) {
+                    return Err(SceneError::InvalidMeshAsset("logical mesh parts must share presentation flags".into()));
+                }
                 return Ok(());
             }
             Self::Rectangle { center, half_axes }

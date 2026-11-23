@@ -64,7 +64,7 @@ pub mod render {
 /// Object tables, authored annotations, labels, proofreading, and segmentation trash.
 pub mod annotations {
     pub use super::super::endpoints::{
-        AnnotationDatasetSource, AnnotationImageInstance, AnnotationLayerResponse,
+        AnnotationDatasetSource, AnnotationImageInstance, AnnotationLayerResponse, AnnotationHandlesProject,
         AnnotationSnapshotsCreate, AnnotationSnapshotsGet, AnnotationSnapshotsList,
         AnnotationVisibility, AnnotationsAdd, AnnotationsDelete, AnnotationsDetach,
         AnnotationsGeojsonExport, AnnotationsGeojsonImport, AnnotationsInstanceOwners,
@@ -83,9 +83,10 @@ pub mod annotations {
         ObjectReviewFromGate, ObjectsItem, ObjectsMarkers3d, ObjectsQuery, ObjectsReview,
         ObjectsReviewEdit, ObjectsRow, PhysicalObjectDisplayEdit, PhysicalObjectDocument,
         PhysicalObjectsClear, PhysicalObjectsDelete, PhysicalObjectsDisplay, PhysicalObjectsImport,
-        PhysicalObjectsList, RegionQuery, SegmentInfoRoute, SegmentMapDetach, SegmentMapMerge,
-        SegmentMapRedo, SegmentMapSplit, SegmentMapStatusRoute, SegmentMapUndo,
-        SegmentationsRestore, SegmentationsTrash, SegmentationsTrashList,
+        PhysicalObjectsList, RegionQuery, SceneObjectHit, SceneObjectPickRequest,
+        SceneObjectPickResponse, SceneObjectTarget, SceneObjectsPick, SegmentInfoRoute,
+        SegmentMapDetach, SegmentMapMerge, SegmentMapRedo, SegmentMapSplit, SegmentMapStatusRoute,
+        SegmentMapUndo, SegmentationsRestore, SegmentationsTrash, SegmentationsTrashList,
     };
 }
 

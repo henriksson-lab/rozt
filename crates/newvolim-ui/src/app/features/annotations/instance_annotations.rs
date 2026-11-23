@@ -63,17 +63,21 @@ pub(in crate::app) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView
                     if content_kind == AnnotationContentKind::Geometry {
                         continue;
                     }
-                    let is_graph = content_kind == AnnotationContentKind::Graph;
-                    let Some(mut display) = session.display_copy_for(native.clone(), image) else {
+                    let is_graph = content_kind == AnnotationContentKind::Graph || content_kind == AnnotationContentKind::Box3d;
+                    let box_geometry=if let Some(newvolim_protocol::AnnotationSemantic::Box3d(b))=&native.semantic {
+                        if native.plane.t!=time {continue;}
+                        session.box_slice_geometry_for(b,image,plane,cut)
+                    } else {None};
+                    let Some(mut display) = (if box_geometry.is_some(){Some(native.clone())}else{session.display_copy_for(native.clone(), image)}) else {
                         continue;
                     };
-                    let Some(geometry) = landmark_plane_geometry(
+                    let Some(geometry) = box_geometry.or_else(||landmark_plane_geometry(
                         &display,
                         plane,
                         cut,
                         time,
                         session.resources.annotations().slab.get().max(0.5),
-                    ) else {
+                    )) else {
                         continue;
                     };
                     display.geometry = geometry;

@@ -171,8 +171,6 @@ button { cursor: pointer; }
 .pane .crosshair-v { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--crosshair); pointer-events: none; }
 .pane .crosshair-h { position: absolute; left: 0; right: 0; height: 1px; background: var(--crosshair); pointer-events: none; }
 .pane.ortho { cursor: default; touch-action: none; overscroll-behavior: contain; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
-.pane.ortho.panning { cursor: grab; }
-.pane.ortho.panning:active { cursor: grabbing; }
 .pane .slice-image { position: absolute; display: block; image-rendering: auto; user-select: none; -webkit-user-drag: none; pointer-events: none; }
 .pane .slice-tile-layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
 .pane .label-tiles { z-index: 2; }
@@ -850,8 +848,7 @@ button { cursor: pointer; }
 .source-image-toolbar { align-items: center; display: grid; gap: 0.3rem; grid-template-columns: auto auto auto minmax(5rem, 1fr) auto auto; margin-top: 0.35rem; }
 .source-image-toolbar .plain-button.active { border-color: var(--accent); color: var(--text); }
 .source-image-toolbar span { color: var(--muted-light); font-size: 0.7rem; white-space: nowrap; }
-.image-pane-core { background: #000; cursor: grab; height: min(46vh, 27rem); margin-top: 0.4rem; min-height: 12rem; overflow: hidden; position: relative; touch-action: none; user-select: none; }
-.image-pane-core:active { cursor: grabbing; }
+.image-pane-core { background: #000; cursor: default; height: min(46vh, 27rem); margin-top: 0.4rem; min-height: 12rem; overflow: hidden; position: relative; touch-action: none; user-select: none; }
 .image-pane-core .slice-tile-layer { height: 1px; left: 0; position: absolute; top: 0; transform-origin: 0 0; width: 1px; }
 .image-pane-core .slice-tile { image-rendering: auto; position: absolute; }
 .image-pane-status { background: color-mix(in srgb, var(--panel) 82%, transparent); bottom: 0.35rem; color: var(--muted-light); font-size: 0.7rem; left: 0.35rem; padding: 0.18rem 0.3rem; position: absolute; }
@@ -1040,3 +1037,11 @@ button { cursor: pointer; }
 .vessel-trace-endpoint-details { font-size:11px; color:var(--muted); }
 .vessel-trace-endpoint-details summary { cursor:pointer; }
 .vessel-trace-endpoint-details pre { margin:4px 0; max-height:90px; overflow:auto; }
+
+/* Picked 3D objects use the existing context-menu shell and sidebar display editor. */
+.scene-object-context-menu .card-header { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:5px; }
+.scene-object-context-menu select { display:block; width:100%; min-width:0; max-width:100%; padding:3px 5px; color:var(--text); background:var(--bg-deep); border:1px solid var(--border); border-radius:3px; }
+.scene-object-context-menu .annotation-edit { margin:8px 0; }
+.scene-object-context-menu input[type=text] { width:100%; min-width:0; }
+.scene-object-context-menu input[type=range] { max-width:100%; accent-color:var(--accent); }
+.scene-object-context-menu summary { cursor:pointer; }

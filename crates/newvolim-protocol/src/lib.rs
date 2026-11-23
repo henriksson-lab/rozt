@@ -18,7 +18,7 @@ mod tracking;
 
 pub use labels::label_map;
 
-pub use annotations::contracts::AnnotationSemantic;
+pub use annotations::contracts::{AnnotationSemantic, Box3dData};
 pub use annotations::landmarks::{
     LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
@@ -149,7 +149,7 @@ pub use render::gating::{
 };
 pub use render::movie::{
     BoolKeyframe, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState, MovieLayerKind,
-    MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate,
+    MovieLayerState, MovieMeshStyle, MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate,
     MovieProjectSummary, MovieProjectUpdate, MovieProjection, MovieRenderJobPayload,
     MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe, MovieSelectedLabel3dMode,
     MovieTrack, MovieValidationError, QuaternionKeyframe, ScalarKeyframe, SceneSnapshot,

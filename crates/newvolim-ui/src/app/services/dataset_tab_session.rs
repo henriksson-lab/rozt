@@ -420,11 +420,9 @@ impl DatasetTabRegistry {
                         source.segmentation.model_revision_id().get_untracked(),
                     ),
                 );
-                owner.presentation.apply(
-                    crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(
-                        source.presentation.pending_shared_view(),
-                    ),
-                );
+                // Shared views are staged explicitly on their destination owner by the open
+                // transaction. Never inherit another tab's pending camera/layout restore.
+
                 Rc::new(owner)
             })
             .clone();

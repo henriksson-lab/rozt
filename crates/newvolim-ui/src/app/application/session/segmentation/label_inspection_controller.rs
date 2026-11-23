@@ -169,6 +169,7 @@ impl LabelInspectionController {
         self,
         xyz: [u32; 3],
         client: [i32; 2],
+        admit: Callback<(), bool>,
         object_selected: Callback<(String, serde_json::Value)>,
     ) {
         let context_stores = self.contexts.capture();
@@ -216,7 +217,7 @@ impl LabelInspectionController {
                 let Ok(label) = get_route(&value_target).await else {
                     return;
                 };
-                if !self.requests.accepts(&request_identity) || label.id == 0 {
+                if !self.requests.accepts(&request_identity) || !admit.run(()) || label.id == 0 {
                     return;
                 }
                 let proof = has_map.then(|| ProofContext {
@@ -242,7 +243,7 @@ impl LabelInspectionController {
                     }
                     .and_then(|value| value.get("toggled").and_then(|value| value.as_bool()))
                     .unwrap_or(true);
-                    if self.requests.accepts(&request_identity) {
+                    if self.requests.accepts(&request_identity) && admit.run(()) {
                         store.apply(MeasurementCommand::ObjectContextOpened(ObjectContextMenu {
                             client,
                             object_name: label_name,
@@ -265,7 +266,7 @@ impl LabelInspectionController {
                     Err(error) => return self.shell.fail(error.to_string()),
                 };
                 match get_route(&target).await {
-                    Ok(item) if self.requests.accepts(&request_identity) => {
+                    Ok(item) if self.requests.accepts(&request_identity) && admit.run(()) => {
                         let centroid = [
                             item.get("x")
                                 .and_then(|value| value.as_f64())
@@ -293,7 +294,7 @@ impl LabelInspectionController {
                         object_selected.run((objects, item));
                     }
                     Ok(_) => {}
-                    Err(error) if self.requests.accepts(&request_identity) => {
+                    Err(error) if self.requests.accepts(&request_identity) && admit.run(()) => {
                         self.shell.fail(format!("label object inspection: {error}"));
                     }
                     Err(_) => {}

@@ -23,43 +23,55 @@ pub struct MeshAsset {
 }
 
 impl MeshAsset {
-    pub const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
-    pub const MAX_VERTICES: usize = 2_000_000;
-    pub const MAX_TRIANGLES: usize = 2_000_000;
+    pub const MAX_ASSET_BYTES: u64 = spatial_mesh_asset::DEFAULT_MAX_ASSET_BYTES;
+    pub const MAX_VERTICES: usize = spatial_mesh_asset::DEFAULT_MAX_VERTICES;
+    pub const MAX_TRIANGLES: usize = spatial_mesh_asset::DEFAULT_MAX_TRIANGLES;
 
     pub fn validate(&self) -> Result<(), String> {
-        if !normal_relative_glb_path(&self.path) {
-            return Err("mesh asset path must be a normal dataset-relative .glb path".into());
-        }
-        if self.content_sha256.len() != 64
-            || !self
-                .content_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err("mesh asset revision must be a lowercase SHA-256 hex digest".into());
-        }
-        if !self.physical_units_per_asset_unit.is_finite()
-            || self.physical_units_per_asset_unit <= 0.0
-        {
-            return Err("mesh asset physical scale must be finite and positive".into());
-        }
-        self.placement.validated().map(|_| ())
+        self.unvalidated_interchange_ref()?.validate()
+    }
+
+    /// Lossless interchange record shared with Blockflow producers.
+    ///
+    /// ROZT's three presentation flags intentionally remain outside this
+    /// record: they are viewer state, not geometry identity.
+    pub fn interchange_ref(&self) -> Result<spatial_mesh_asset::MeshAssetRef, String> {
+        let asset = self.unvalidated_interchange_ref()?;
+        asset.validate()?;
+        Ok(asset)
+    }
+
+    fn unvalidated_interchange_ref(&self) -> Result<spatial_mesh_asset::MeshAssetRef, String> {
+        Ok(spatial_mesh_asset::MeshAssetRef {
+            path: self.path.clone(),
+            content_sha256: self.content_sha256.clone(),
+            physical_units_per_asset_unit: self.physical_units_per_asset_unit,
+            placement: spatial_mesh_asset::MeshPlacement::new(
+                self.placement.rotation_xyzw,
+                self.placement.translation_xyz,
+            )?,
+        })
+    }
+
+    pub fn from_interchange_ref(asset: spatial_mesh_asset::MeshAssetRef) -> Result<Self, String> {
+        asset.validate()?;
+        Ok(Self {
+            path: asset.path,
+            content_sha256: asset.content_sha256,
+            physical_units_per_asset_unit: asset.physical_units_per_asset_unit,
+            placement: RigidPlacement::new(
+                asset.placement.rotation_xyzw,
+                asset.placement.translation_xyz,
+            )?,
+            smooth_shading: true,
+            two_sided: true,
+            wireframe: false,
+        })
     }
 }
 
 fn default_true() -> bool {
     true
-}
-
-fn normal_relative_glb_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.ends_with(".glb")
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..")
 }
 
 #[cfg(test)]
@@ -90,5 +102,17 @@ mod tests {
         invalid.content_sha256 = "a".repeat(64);
         invalid.physical_units_per_asset_unit = 0.0;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn interchange_keeps_geometry_identity_but_not_rozt_presentation() {
+        let mut rozt = reference("annotations/meshes/assets/cell.glb");
+        rozt.smooth_shading = false;
+        rozt.wireframe = true;
+        let shared = rozt.interchange_ref().unwrap();
+        assert_eq!(shared.path, rozt.path);
+        let restored = MeshAsset::from_interchange_ref(shared).unwrap();
+        assert!(restored.smooth_shading);
+        assert!(!restored.wireframe);
     }
 }

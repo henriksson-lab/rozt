@@ -155,6 +155,7 @@ pub enum AnnotationContent<'a> {
     Geometry(&'a Geometry),
     Landmark(&'a newvolim_protocol::LandmarkData),
     Graph(&'a newvolim_protocol::TraceGraphData),
+    Box3d(&'a newvolim_protocol::Box3dData),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,6 +163,7 @@ pub enum AnnotationContentKind {
     Geometry,
     Landmark,
     Graph,
+    Box3d,
 }
 
 /// The semantic role assigned by an annotation author or interchange adapter.
@@ -289,6 +291,7 @@ impl Annotation {
             None => AnnotationContent::Geometry(&self.geometry),
             Some(AnnotationSemantic::Landmark(value)) => AnnotationContent::Landmark(value),
             Some(AnnotationSemantic::Graph(value)) => AnnotationContent::Graph(value),
+            Some(AnnotationSemantic::Box3d(value)) => AnnotationContent::Box3d(value),
         }
     }
 
@@ -399,6 +402,10 @@ fn project_geometry_in_orthogonal_plane(
     slab: f64,
 ) -> Option<Geometry> {
     match annotation.content() {
+        AnnotationContent::Box3d(bounds) => {
+            if t != annotation.plane.t { return None; }
+            return super::box3d::slice_geometry(bounds.corners(), target, cut);
+        }
         AnnotationContent::Graph(graph) => {
             if t != annotation.plane.t {
                 return None;

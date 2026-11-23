@@ -16,6 +16,29 @@ use newvolim_scene::Annotation;
 use palace_frame::{camera_ray_for_local_zarr, CameraControls, FrameSize};
 use std::path::Path;
 
+/// A graph is a centerline glyph: do not even project its fallback world-style radius.
+/// A large arbitrary world radius can cross the camera plane before a later pixel override.
+struct StrokeRadiusProjector<'a> {
+    physical: &'a FittedAnnotationProjector,
+    screen_centerline: bool,
+}
+impl newvolim_render::AnnotationProjector for StrokeRadiusProjector<'_> {
+    fn project(&self, position: [f64; 3]) -> Option<newvolim_render::ProjectedAnnotationVertex> {
+        if self.screen_centerline {
+            self.physical.projection_unbounded(position)
+        } else {
+            self.physical.projection(position)
+        }
+    }
+    fn project_radius(&self, position: [f64; 3], radius: f32) -> Option<f32> {
+        if self.screen_centerline {
+            Some(0.)
+        } else {
+            self.physical.project_radius(position, radius)
+        }
+    }
+}
+
 /// Reusable camera-projection storage owned by a renderer service.
 ///
 /// Palace consumes a different final packet type, so one source span is projected here and
@@ -275,6 +298,33 @@ fn visit_projected_annotation_spans(
         &[newvolim_render::PortableAnnotationPrimitive],
     ) -> Result<(), String>,
 ) -> Result<(), String> {
+    visit_projected_annotation_spans_where(
+        session,
+        _root,
+        size,
+        controls,
+        graph_ribbons,
+        include_graphs,
+        scratch,
+        |_| true,
+        visitor,
+    )
+}
+
+fn visit_projected_annotation_spans_where(
+    session: &LocalSession,
+    _root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    graph_ribbons: bool,
+    include_graphs: bool,
+    scratch: &mut AnnotationProjectionScratch,
+    include_source: impl Fn(newvolim_scene::AnnotationId) -> bool,
+    mut visitor: impl FnMut(
+        newvolim_render::AnnotationPrimitiveSpan,
+        &[newvolim_render::PortableAnnotationPrimitive],
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     let batch = session.annotation_primitives();
     let (basis, spacing) = fitted_session_basis(session, controls)?;
     let projector = FittedAnnotationProjector {
@@ -291,15 +341,23 @@ fn visit_projected_annotation_spans(
     };
     let extent = PhysicalExtent::new(size.width, size.height).map_err(|error| error.to_string())?;
     for span in batch.spans() {
+        if !include_source(span.annotation_id()) {
+            continue;
+        }
         if !include_graphs && session.uses_native_world_annotations(span.annotation_id()) {
             continue;
         }
         scratch.records.clear();
+        let graph_centerline = session.graph_volume_mode(span.annotation_id()).is_some();
+        let stroke_projector = StrokeRadiusProjector {
+            physical: &projector,
+            screen_centerline: graph_centerline,
+        };
         match project_annotation_primitive_span_into(
             batch,
             *span,
             extent,
-            &projector,
+            &stroke_projector,
             &mut scratch.records,
         ) {
             Ok(projected_range) => {
@@ -312,10 +370,18 @@ fn visit_projected_annotation_spans(
                 for primitive in projected.iter_mut() {
                     match primitive.kind {
                         newvolim_render::PortableAnnotationPrimitiveKind::Segment => {
-                            primitive.radius = primitive.radius.max(1.0)
+                            primitive.radius = if graph_centerline {
+                                newvolim_render::TRACE_GRAPH_LINE_SCREEN_RADIUS
+                            } else {
+                                primitive.radius.max(1.0)
+                            }
                         }
                         newvolim_render::PortableAnnotationPrimitiveKind::Point => {
-                            primitive.radius = primitive.radius.max(1.5)
+                            primitive.radius = if graph_centerline {
+                                newvolim_render::TRACE_GRAPH_NODE_SCREEN_RADIUS
+                            } else {
+                                primitive.radius.max(1.5)
+                            }
                         }
                         _ => {}
                     }
@@ -456,6 +522,86 @@ pub fn depth_aware_annotation_pick(
     depth_aware_annotation_batch_pick(&batch, ray, maximum_physical_distance)
 }
 
+fn projected_centerline_hit(
+    record: &newvolim_render::PortableAnnotationPrimitive,
+    pixel: [f32; 2],
+    maximum: f32,
+) -> Option<(u64, f32)> {
+    use newvolim_render::PortableAnnotationPrimitiveKind as Kind;
+    let [a, b, _] = record.vertices;
+    let t = match record.kind {
+        Kind::Point => 0.,
+        Kind::Segment => {
+            let dx = b.pixel[0] - a.pixel[0];
+            let dy = b.pixel[1] - a.pixel[1];
+            let d = dx * dx + dy * dy;
+            if d > 0. {
+                (((pixel[0] - a.pixel[0]) * dx + (pixel[1] - a.pixel[1]) * dy) / d).clamp(0., 1.)
+            } else {
+                0.
+            }
+        }
+        _ => return None,
+    };
+    let center = [
+        a.pixel[0] + t * (b.pixel[0] - a.pixel[0]),
+        a.pixel[1] + t * (b.pixel[1] - a.pixel[1]),
+    ];
+    if (pixel[0] - center[0]).hypot(pixel[1] - center[1]) > record.radius {
+        return None;
+    }
+    let depth = a.ray_distance + t * (b.ray_distance - a.ray_distance);
+    if !depth.is_finite() || depth < 0. || depth > maximum {
+        return None;
+    }
+    Some((u64::from(record.annotation_id).checked_sub(1)?, depth))
+}
+
+pub(crate) fn screen_graph_pick(
+    session: &LocalSession,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    pixel: [u32; 2],
+    maximum: f32,
+) -> Result<Option<AnnotationPickPayload>, String> {
+    let mut scratch = AnnotationProjectionScratch::default();
+    let mut hit: Option<AnnotationPickPayload> = None;
+    visit_projected_annotation_spans_where(
+        session,
+        root,
+        size,
+        controls,
+        false,
+        true,
+        &mut scratch,
+        |id| session.graph_volume_mode(id).is_some(),
+        |_, records| {
+            for record in records {
+                if let Some((annotation_id, depth)) = projected_centerline_hit(
+                    record,
+                    [pixel[0] as f32 + 0.5, pixel[1] as f32 + 0.5],
+                    maximum,
+                ) {
+                    let candidate = AnnotationPickPayload {
+                        annotation_id,
+                        distance: f64::from(depth),
+                    };
+                    if hit.as_ref().is_none_or(|old| {
+                        candidate.distance < old.distance
+                            || (candidate.distance == old.distance
+                                && annotation_id < old.annotation_id)
+                    }) {
+                        hit = Some(candidate);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(hit)
+}
+
 pub fn pick_local_dataset_annotation(
     session: &LocalSession,
     root: &Path,
@@ -487,11 +633,36 @@ pub fn pick_local_dataset_annotation(
         .get(index)
         .ok_or_else(|| "annotation-pick pixel is outside the paired depth attachment".to_owned())?;
     let maximum = f64::from(palace_distance) * physical_ray.physical_distance_per_palace_unit;
-    let sparse = depth_aware_annotation_batch_pick(
+    // Physical annotation/mesh picking retains its original units and BVH. Trace
+    // centerlines instead use the SAME projected pixel width as their renderer.
+    let physical = newvolim_render::pick_annotation_primitive_batch_where(
         session.annotation_primitives(),
         physical_ray.ray,
         maximum,
-    )?;
+        |id| session.graph_volume_mode(id).is_none(),
+    )
+    .map_err(|error| error.to_string())?
+    .map(|hit| AnnotationPickPayload {
+        annotation_id: hit.annotation_id.0,
+        distance: hit.distance,
+    });
+    let screen =
+        screen_graph_pick(session, root, size, controls, pixel, palace_distance)?.map(|mut hit| {
+            hit.distance *= physical_ray.physical_distance_per_palace_unit;
+            hit
+        });
+    let sparse = match (physical, screen) {
+        (Some(a), Some(b)) => Some(
+            if a.distance < b.distance
+                || (a.distance == b.distance && a.annotation_id < b.annotation_id)
+            {
+                a
+            } else {
+                b
+            },
+        ),
+        (a, b) => a.or(b),
+    };
     let mesh = session
         .pick_world_mesh_annotation(physical_ray.ray, maximum)
         .map_err(|error| error.to_string())?
@@ -598,4 +769,69 @@ mod embedded_graph_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod screen_centerline_pick_tests {
+    use super::*;
+    #[test]
+    fn picking_uses_pixel_stroke_and_opaque_depth_not_world_width() {
+        use newvolim_render::{
+            PortableAnnotationPrimitive as P, PortableAnnotationPrimitiveKind as K,
+            ProjectedAnnotationVertex as V,
+        };
+        let line = P {
+            kind: K::Segment,
+            annotation_id: 8,
+            color_srgb: [1, 2, 3],
+            radius: newvolim_render::TRACE_GRAPH_LINE_SCREEN_RADIUS,
+            vertices: [
+                V {
+                    pixel: [10., 20.],
+                    ray_distance: 4.,
+                },
+                V {
+                    pixel: [90., 20.],
+                    ray_distance: 6.,
+                },
+                V {
+                    pixel: [90., 20.],
+                    ray_distance: 6.,
+                },
+            ],
+        };
+        assert_eq!(
+            projected_centerline_hit(&line, [50., 20.5], 10.),
+            Some((7, 5.))
+        );
+        assert!(
+            projected_centerline_hit(&line, [50., 22.], 10.).is_none(),
+            "2pixelsawayisnotthescreenstroke"
+        );
+        assert!(
+            projected_centerline_hit(&line, [50., 20.], 4.).is_none(),
+            "opaqueforegroundstillhidesgraph"
+        );
+        let mut point = line;
+        point.kind = K::Point;
+        point.radius = newvolim_render::TRACE_GRAPH_NODE_SCREEN_RADIUS;
+        assert!(projected_centerline_hit(&point, [10., 21.4], 10.).is_some());
+        assert!(projected_centerline_hit(&point, [10., 22.], 10.).is_none());
+    }
+}
+
+/// Project bounded authoring handles through the very same fitted reference camera as overlays.
+/// Third component is homogeneous forward depth, used for exact perspective axis dragging.
+pub fn project_authoring_points(session: &LocalSession, size: FrameSize, controls: CameraControls,
+    points: &[[f64;3]]) -> Result<Vec<Option<[f64;3]>>,String> {
+    if points.len()>4096 || points.iter().flatten().any(|v|!v.is_finite()) {return Err("invalid authoring point budget/coordinates".into());}
+    let (basis,spacing)=fitted_session_basis(session,controls)?;
+    let calibration=session.portable_level_transform(0).map_err(|e|e.to_string())?;
+    Ok(points.iter().map(|p| {
+        let [x,y,z]=calibration.world_to_voxel(*p);
+        let local=[z as f32*spacing[2],y as f32*spacing[1],x as f32*spacing[0]];
+        let projection=palace_frame::project_point_with_basis(basis,size,local)?;
+        let depth=(0..3).map(|a|(local[a]-basis.origin[a])*basis.forward[a]).sum::<f32>();
+        Some([projection.pixel[0] as f64,projection.pixel[1] as f64,depth as f64])
+    }).collect())
 }

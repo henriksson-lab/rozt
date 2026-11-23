@@ -48,11 +48,12 @@ pub use annotations::{
     project_annotation_overlays, AnnotationOverlay,
 };
 pub use annotations::{
-    annotation_primitive_batch, pick_annotation_primitive_batch,
+    annotation_primitive_batch, pick_annotation_primitive_batch, pick_annotation_primitive_batch_where,
     project_annotation_primitive_span_into, AnnotationPick, AnnotationPrimitiveBatch,
     AnnotationPrimitiveBatchBuilder, AnnotationPrimitiveSpan, AnnotationProjectionError,
     AnnotationProjector, OverlayError, OverlayPrimitive, OverlayStyle, PickError, PickRay,
     PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind, ProjectedAnnotationVertex,
+    TRACE_GRAPH_LINE_SCREEN_RADIUS, TRACE_GRAPH_NODE_SCREEN_RADIUS,
 };
 
 #[cfg(test)]

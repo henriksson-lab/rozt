@@ -52,9 +52,16 @@ impl Session {
                             // that atomically cancels this provisional request scope. The response
                             // itself proves the exact authority, so apply it once to the new owner
                             // instead of fetching the same descriptor a second time.
+                            let pending_shared =
+                                self.resources.presentation().pending_shared_view();
                             if !self.activate_dataset_authority(exact_authority) {
                                 return;
                             }
+                            // This descriptor proves the same dataset's exact publication.
+                            // Carry only its own pending restore across the authority upgrade.
+                            self.resources.presentation().apply(
+                                crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(pending_shared),
+                            );
                             self.prepare_active_dataset(dataset.clone(), false);
                             let Some(exact_identity) = self.workspace_requests.identity() else {
                                 return;

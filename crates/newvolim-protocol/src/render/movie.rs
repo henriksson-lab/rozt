@@ -254,6 +254,8 @@ pub struct MovieLayerState {
     /// Stable NGFF path, table name, annotation ID, or configured image-layer key.
     pub stable_key: String,
     pub kind: MovieLayerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_style: Option<MovieMeshStyle>,
     /// Configured dataset name for image layers. Paths never enter the movie contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_dataset: Option<String>,
@@ -267,6 +269,17 @@ pub struct MovieLayerState {
     pub filter_revision: Option<String>,
 }
 
+/// Display-only state keyed to one logical physical mesh; geometry remains in its source document.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MovieMeshStyle {
+    pub color_srgb: [u8; 3],
+    pub color_override_srgb: Option<[u8; 3]>,
+    pub wireframe: bool,
+    pub smooth_shading: bool,
+    pub two_sided: bool,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MovieLayerKind {
@@ -276,6 +289,7 @@ pub enum MovieLayerKind {
     Measurement,
     Tracking,
     Annotation,
+    Mesh,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]

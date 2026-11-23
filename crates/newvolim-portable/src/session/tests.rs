@@ -2375,3 +2375,48 @@ fn mesh_document_merge_preserves_existing_scene_and_is_transactional() {
     assert!(session.merge_annotations(&path).is_err());
     assert_eq!(before, session.annotations());
 }
+
+#[test]
+fn graph_centerline_radius_is_screen_space_in_both_world_packets_and_projection() {
+    use palace_core::gpu::world_annotation::{SCREEN_RADIUS, WORLD_RECORD_WORDS};
+    use newvolim_render::{TRACE_GRAPH_LINE_SCREEN_RADIUS, TRACE_GRAPH_NODE_SCREEN_RADIUS};
+    for spacing in [0.001, 1.0, 1000.0] {
+        let root = tempfile::tempdir().unwrap();
+        write_placement_test_store(root.path(), 1, 1, [spacing;3]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(root.path()).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let graph = serde_json::from_value(serde_json::json!({
+          "graphId":"screen-stroke", "coordinateSystem":{"id":"test","datasetId":"test","sourceRevision":"r","axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+          "showThroughVolume":true,"nodes":[{"id":"a","position":[2.,4.,2.]},{"id":"b","position":[6.,4.,2.]}],"edges":[{"id":"ab","source":"a","target":"b"}]
+        })).unwrap();
+        session.set_authored_annotations(&[QuPathAnnotation { semantic:Some(newvolim_protocol::AnnotationSemantic::Graph(graph)), ..Default::default() }]).unwrap();
+        let graph_only = session.clone();
+        session.add_point_annotation("physical point",[4,4,2]).unwrap();
+        for words in [session.world_graph_annotations().unwrap().words.as_ref(), session.portable_world_annotations().unwrap().words().as_ref()] {
+            let mut count = 0;
+            for row in words.chunks_exact(WORLD_RECORD_WORDS) {
+                if row[1] == 1 {
+                    assert_ne!(row[0]&SCREEN_RADIUS,0,"graph radii must bypass world projection at every calibration");
+                    let radius=if row[0]&255 == 1 {TRACE_GRAPH_NODE_SCREEN_RADIUS} else {TRACE_GRAPH_LINE_SCREEN_RADIUS};
+                    assert_eq!(f32::from_bits(row[3]),radius);
+                    count+=1;
+                } else {
+                    assert_eq!(row[0]&SCREEN_RADIUS,0,"ordinary physical marker unchanged");
+                    assert_eq!(f32::from_bits(row[3]),0.5);
+                }
+            }
+            assert!(count>0);
+        }
+        for zoom in [0.25,1.0,4.0] {
+            let controls=palace_frame::CameraControls { focus_xyz:None, orientation:None, orbit_delta:[0,0], zoom }.validate().unwrap();
+            let records=crate::render::overlays::project_session_annotation_records(&graph_only,root.path(),palace_frame::FrameSize::new(256,256).unwrap(),controls).unwrap();
+            let mut count=0;
+            for p in records.iter().filter(|p|p.annotation_id==1) {
+                let expected=match p.kind {newvolim_render::PortableAnnotationPrimitiveKind::Point=>TRACE_GRAPH_NODE_SCREEN_RADIUS,newvolim_render::PortableAnnotationPrimitiveKind::Segment=>TRACE_GRAPH_LINE_SCREEN_RADIUS,_=>continue};
+                assert_eq!(p.radius,expected,"projected graph radius is a screen width, not a floor on a world width");count+=1;
+            }
+            assert!(count>0);
+        }
+    }
+}

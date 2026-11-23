@@ -70,7 +70,7 @@ impl AnnotationSceneState {
             }
             // A mesh has topology, not a single perimeter: avoid joining vertices into a false 2D polygon.
             AnnotationGeometry::TriangleMesh { .. } => return Ok(Vec::new()),
-            AnnotationGeometry::MeshAsset(_) => return Ok(Vec::new()),
+            AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_) => return Ok(Vec::new()),
             AnnotationGeometry::Rectangle { center, half_axes } => {
                 let [first, second] = *half_axes;
                 vec![
@@ -125,7 +125,7 @@ impl AnnotationSceneState {
             format_version: if self.scene.annotations().iter().any(|a| {
                 matches!(
                     a.geometry,
-                    AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_)
+                    AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_)
                 )
             }) {
                 ANNOTATION_DOCUMENT_VERSION
@@ -199,7 +199,7 @@ impl AnnotationSceneState {
         let has_mesh = document.annotations.iter().any(|a| {
             matches!(
                 a.geometry,
-                AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_)
+                AnnotationGeometry::TriangleMesh { .. } | AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_)
             )
         });
         if has_mesh

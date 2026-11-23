@@ -621,7 +621,7 @@ pub struct PortableCameraControls {
 
 impl PortableCameraControls {
     pub const MAX_ORBIT_DELTA: i32 = 10_000;
-    pub const MIN_ZOOM: f32 = 0.25;
+    pub const MIN_ZOOM: f32 = 0.02;
 
     pub fn new(orbit_delta: [i32; 2], zoom: f32) -> Result<Self, LayerRenderError> {
         if !zoom.is_finite()

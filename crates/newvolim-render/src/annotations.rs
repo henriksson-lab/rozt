@@ -11,6 +11,11 @@ use std::{
     },
 };
 
+/// Trace graphs are centerline navigation strokes, not calibrated vessel/neuron tubes.
+/// These radii are render-target pixels, independent of source units, calibration and zoom.
+pub const TRACE_GRAPH_LINE_SCREEN_RADIUS: f32 = 1.0;
+pub const TRACE_GRAPH_NODE_SCREEN_RADIUS: f32 = 1.5;
+
 static NEXT_ANNOTATION_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Backend-neutral geometric packet for annotation compositing. Positions remain in physical
@@ -598,11 +603,22 @@ pub fn pick_annotation_primitive_batch(
     ray: PickRay,
     max_ray_distance: f64,
 ) -> Result<Option<AnnotationPick>, PickError> {
+    pick_annotation_primitive_batch_where(batch, ray, max_ray_distance, |_| true)
+}
+
+/// Pick selected source spans without rebuilding or copying immutable geometry.
+pub fn pick_annotation_primitive_batch_where(
+    batch: &AnnotationPrimitiveBatch,
+    ray: PickRay,
+    max_ray_distance: f64,
+    include: impl Fn(AnnotationId) -> bool,
+) -> Result<Option<AnnotationPick>, PickError> {
     if max_ray_distance.is_nan() || max_ray_distance < 0.0 {
         return Err(PickError::InvalidMaxRayDistance(max_ray_distance));
     }
     let mut nearest = None;
     for span in batch.spans() {
+        if !include(span.annotation_id()) { continue; }
         let Some(primitives) = batch.primitives_for(*span) else {
             continue;
         };
@@ -825,7 +841,7 @@ fn append_geometry_primitives(
                 });
             }
         }
-        AnnotationGeometry::MeshAsset(_) => {
+        AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_) => {
             // Large retained mesh resources have their own indexed packet. Expanding one here
             // would destroy its cache identity and make camera motion allocate per triangle.
         }

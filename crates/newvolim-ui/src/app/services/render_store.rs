@@ -170,7 +170,9 @@ pub(in crate::app) struct VolumeTransportState {
     request_start: StoredValue<Option<VolumeRequestStart>, LocalStorage>,
     request_history: StoredValue<FrameRequestHistory<VolumeRequestStart>, LocalStorage>,
     frame_admission: StoredValue<FrameAdmissionOrder>,
-    wire_scene: StoredValue<Option<(u64, newvolim_protocol::VolumeScene)>>,
+    wire_scene: StoredValue<
+        Option<crate::volume_presentation::InstalledScene<newvolim_protocol::VolumeScene>>,
+    >,
     next_scene_revision: StoredValue<u64>,
     source_recovery_attempts: StoredValue<u8>,
 }
@@ -261,10 +263,25 @@ impl VolumeTransportState {
     }
     pub(in crate::app) fn wire_scene_revision(self) -> Option<u64> {
         self.wire_scene
-            .with_value(|scene| scene.as_ref().map(|(revision, _)| *revision))
+            .with_value(|scene| scene.as_ref().map(|scene| scene.revision))
     }
     pub(in crate::app) fn wire_scene(self) -> Option<(u64, newvolim_protocol::VolumeScene)> {
-        self.wire_scene.get_value()
+        self.wire_scene.with_value(|scene| {
+            scene
+                .as_ref()
+                .map(|scene| (scene.revision, scene.scene.clone()))
+        })
+    }
+    pub(in crate::app) fn wire_scene_matches(
+        self,
+        scene: &newvolim_protocol::VolumeScene,
+        refresh_revision: u64,
+    ) -> bool {
+        self.wire_scene.with_value(|installed| {
+            installed
+                .as_ref()
+                .is_some_and(|installed| installed.matches(scene, refresh_revision))
+        })
     }
 }
 
@@ -685,9 +702,14 @@ impl RenderStore {
                     .source_recovery_attempts
                     .update_value(|attempts| *attempts = attempts.saturating_add(1));
             }
-            RenderCommand::SocketSceneInstalled(revision, scene) => {
-                self.transport.wire_scene.set_value(Some((revision, scene)))
-            }
+            RenderCommand::SocketSceneInstalled(revision, scene) => self
+                .transport
+                .wire_scene
+                .set_value(Some(crate::volume_presentation::InstalledScene {
+                    revision,
+                    scene,
+                    refresh_revision: self.invalidation.volume_refresh_revision.get_untracked(),
+                })),
             RenderCommand::LifecycleReset => self
                 .transport
                 .lifecycle

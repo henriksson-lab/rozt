@@ -291,6 +291,7 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                             )
                         }
                     }}</div>
+                    <super::scene_context_menu::SceneContextMenuView/>
                     <ObjectContextMenuView/>
                     <SamAreaContextMenuView/>
                 </div>

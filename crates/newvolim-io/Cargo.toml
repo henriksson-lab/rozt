@@ -20,6 +20,7 @@ opendal = { version = "0.58", features = ["services-s3"], optional = true }
 pollster = { version = "1", optional = true }
 zarrs = { version = "0.18", features = ["filesystem"] }
 newvolim-protocol = { path = "../newvolim-protocol" }
+spatial-mesh-asset = { path = "../../../blockflow/crates/spatial-mesh-asset" }
 
 [dev-dependencies]
 tempfile = "3"

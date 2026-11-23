@@ -18,6 +18,26 @@ mod tests {
     use newvolim_scene::authoring::{Annotation, Geometry, Plane};
 
     #[test]
+    fn invalid_explicit_graph_semantics_are_rejected_instead_of_downgraded_to_2d() {
+        let mut feature = serde_json::json!({"type":"Feature",
+            "geometry":{"type":"LineString","coordinates":[[0.,0.],[1.,1.]]},
+            "properties":{"roztSemantic":{"kind":"graph","data":{
+                "graphId":"g", "coordinateSystem":{"id":"frame","datasetId":"d","sourceRevision":"r",
+                    "axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+                "nodes":[{"id":"a","position":[0.,0.,2.]},{"id":"b","position":[1.,1.,3.]}],
+                "edges":[{"id":"ab","source":"a","target":"b"}],
+                "attributes":{"clipHalfwidthMm":0.4}
+            }}}});
+        let error = super::parse(&serde_json::to_vec(&feature).unwrap()).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid roztSemantic"));
+        feature["properties"]["roztSemantic"]["data"]["attributes"]["clipHalfwidthMm"] = serde_json::json!("0.4");
+        let valid = super::parse(&serde_json::to_vec(&feature).unwrap()).unwrap();
+        assert!(matches!(valid[0].semantic, Some(AnnotationSemantic::Graph(_))));
+        feature["properties"].as_object_mut().unwrap().remove("roztSemantic");
+        assert!(super::parse(&serde_json::to_vec(&feature).unwrap()).unwrap()[0].semantic.is_none());
+    }
+
+    #[test]
     fn qupath_geojson_round_trips_holes_classes_and_plane() {
         let mut annotation = Annotation {
             id: 7,

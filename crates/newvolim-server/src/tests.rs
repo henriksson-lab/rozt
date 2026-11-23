@@ -2592,6 +2592,48 @@ fn catalog_directory_listing_includes_empty_folders_but_not_zarr_internals() {
 }
 
 #[test]
+fn catalog_directory_names_are_literal_navigation_components() {
+    let root = tempfile::tempdir().unwrap();
+    let names = [
+        "Consecutive discs",
+        "Discs adjacent to each other (divided)",
+        "literal%20name",
+        "literal name",
+        "tissué 胰腺",
+    ];
+    for name in names {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    let directories = catalog_directories(root.path()).unwrap();
+    assert_eq!(directories.len(), names.len());
+    for name in names {
+        let components = vec![name.to_owned()];
+        assert!(directories.contains(&components), "missing literal {name:?}");
+        assert_eq!(
+            catalog_directory(root.path(), &components).unwrap(),
+            root.path().join(name).canonicalize().unwrap()
+        );
+    }
+    assert!(!directories.contains(&vec!["Consecutive%20discs".into()]));
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_directory_navigation_does_not_alias_non_utf8_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(std::ffi::OsStr::from_bytes(b"sample-\xFF")))
+        .unwrap();
+    std::fs::create_dir(root.path().join("sample-%FF")).unwrap();
+    let directories = catalog_directories(root.path()).unwrap();
+    assert_eq!(directories, vec![vec!["sample-%FF".to_owned()]]);
+    assert_eq!(
+        catalog_directory(root.path(), &directories[0]).unwrap(),
+        root.path().join("sample-%FF").canonicalize().unwrap()
+    );
+}
+
+#[test]
 fn catalog_moves_never_replace_an_existing_destination() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.ome.zarr");

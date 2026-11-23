@@ -31,6 +31,13 @@ pub(in crate::session) struct IndexedWorldMeshPickIndex {
 }
 
 impl IndexedWorldMeshPickIndex {
+    pub(in crate::session) fn resident_bytes(&self) -> usize {
+        self.vertices.len() * 4
+            + self.faces.len() * 4
+            + self.face_order.len() * 4
+            + self.nodes.len() * std::mem::size_of::<MeshPickNode>()
+    }
+
     fn new(packet: &IndexedWorldMeshPacket) -> Result<Self, SessionError> {
         let mut face_order = (0..packet.face_count()).collect::<Vec<_>>();
         let mut nodes = Vec::new();
@@ -107,12 +114,14 @@ impl IndexedWorldMeshPickIndex {
                     .unwrap_or(Ordering::Equal)
             })
             .unwrap_or(0);
-        order[first..first + count].sort_unstable_by(|left, right| {
+        // A median partition is sufficient for the two child bounds. Sorting
+        // the complete range at every node makes a large pick BVH O(n log² n).
+        let left_count = count / 2;
+        order[first..first + count].select_nth_unstable_by(left_count, |left, right| {
             mesh_centroid_axis(vertices, faces, *left as usize, axis)
                 .partial_cmp(&mesh_centroid_axis(vertices, faces, *right as usize, axis))
                 .unwrap_or(Ordering::Equal)
         });
-        let left_count = count / 2;
         let left = Self::build_node(vertices, faces, order, nodes, first, left_count)?;
         debug_assert_eq!(left, node_index + 1);
         let right = Self::build_node(
@@ -139,6 +148,19 @@ impl IndexedWorldMeshPickIndex {
         ray: newvolim_render::PickRay,
         max_distance: f64,
     ) -> Result<Option<newvolim_render::AnnotationPick>, SessionError> {
+        Ok(self
+            .pick_hits(packet, ray, max_distance, false)?
+            .into_iter()
+            .next())
+    }
+
+    fn pick_hits(
+        &self,
+        packet: &IndexedWorldMeshPacket,
+        ray: newvolim_render::PickRay,
+        max_distance: f64,
+        all: bool,
+    ) -> Result<Vec<newvolim_render::AnnotationPick>, SessionError> {
         if packet.geometry_revision() != self.geometry_revision
             || max_distance.is_nan()
             || max_distance < 0.0
@@ -148,13 +170,18 @@ impl IndexedWorldMeshPickIndex {
             ));
         }
         let mut nearest: Option<newvolim_render::AnnotationPick> = None;
+        let mut hits = std::collections::BTreeMap::<newvolim_scene::AnnotationId, f64>::new();
         let mut stack = vec![0_u32];
         while let Some(index) = stack.pop() {
             let node = self
                 .nodes
                 .get(index as usize)
                 .ok_or_else(|| SessionError::Annotation("mesh pick index is malformed".into()))?;
-            let bound = nearest.map_or(max_distance, |hit| hit.distance.min(max_distance));
+            let bound = if all {
+                max_distance
+            } else {
+                nearest.map_or(max_distance, |hit| hit.distance.min(max_distance))
+            };
             if !ray_intersects_bounds(ray, node.bounds_min, node.bounds_max, bound) {
                 continue;
             }
@@ -191,6 +218,9 @@ impl IndexedWorldMeshPickIndex {
                     annotation_id,
                     distance,
                 };
+                hits.entry(annotation_id)
+                    .and_modify(|old| *old = old.min(distance))
+                    .or_insert(distance);
                 if nearest.is_none_or(|current| {
                     candidate.distance < current.distance
                         || (candidate.distance == current.distance
@@ -200,11 +230,65 @@ impl IndexedWorldMeshPickIndex {
                 }
             }
         }
-        Ok(nearest)
+        if !all {
+            return Ok(nearest.into_iter().collect());
+        }
+        let mut hits = hits
+            .into_iter()
+            .map(
+                |(annotation_id, distance)| newvolim_render::AnnotationPick {
+                    annotation_id,
+                    distance,
+                },
+            )
+            .collect::<Vec<_>>();
+        hits.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then(a.annotation_id.cmp(&b.annotation_id))
+        });
+        Ok(hits)
     }
 }
 
 impl LocalSession {
+    /// GPU mesh positions are reference-voxel XYZ multiplied by renderer spacing,
+    /// not dataset-world XYZ. Bridge world rays into that frame and retain the
+    /// length conversion so all public pick distances stay in world units.
+    fn mesh_pick_ray(&self, ray: newvolim_render::PickRay)
+        -> Result<(newvolim_render::PickRay, f64),SessionError> {
+        let calibration=self.portable_level_transform(0).map_err(|e|SessionError::Annotation(e.to_string()))?;
+        let spacing=self.portable_level_spacings().map_err(|e|SessionError::Annotation(e.to_string()))?
+            .into_iter().next().ok_or_else(||SessionError::Annotation("mesh pick needs reference spacing".into()))?;
+        let origin=calibration.world_to_voxel(ray.origin);
+        let direction=calibration.world_direction_to_voxel(ray.direction);
+        let origin=std::array::from_fn(|d|origin[d]*f64::from(spacing[d]));
+        let direction:[f64;3]=std::array::from_fn(|d|direction[d]*f64::from(spacing[d]));
+        let scale=direction.iter().map(|x|x*x).sum::<f64>().sqrt();
+        if !scale.is_finite()||scale<=0. {return Err(SessionError::Annotation("invalid mesh pick direction transform".into()));}
+        let packed=newvolim_render::PickRay::new(origin,direction).map_err(|e|SessionError::Annotation(e.to_string()))?;
+        Ok((packed,scale))
+    }
+
+    /// Apply scene-local display overrides without rereading geometry or rebuilding the pick BVH.
+    pub fn apply_mesh_layer_states(&mut self, states: &[newvolim_protocol::MovieLayerState]) -> Result<(),SessionError> {
+        let mut annotations=self.annotation_scene.scene.annotations().iter()
+            .filter(|a|a.id.0 >= (1_u64<<31)).cloned().collect::<Vec<_>>();
+        let old=annotations.clone();
+        for state in states.iter().filter(|s|s.kind==newvolim_protocol::MovieLayerKind::Mesh) {
+            for a in &mut annotations {newvolim_scene::apply_mesh_layer_state(a,state)
+                .map_err(|e|SessionError::Annotation(e.to_string()))?;}
+        }
+        if old==annotations {return Ok(());}
+        let packet=self.annotation_scene.portable_mesh.as_ref()
+            .map(|p|p.with_styles(mesh_styles(&annotations).into())).transpose().map_err(SessionError::Annotation)?;
+        let pick=self.annotation_scene.mesh_pick.clone();
+        self.install_registered_surfaces(annotations)?;
+        self.annotation_scene.portable_mesh=packet;
+        self.annotation_scene.mesh_pick=pick;
+        Ok(())
+    }
+
     /// Resolve retained mesh annotations through the opened dataset's authorized asset port.
     /// Publication is atomic: a missing, stale or malformed asset leaves the old scene untouched.
     pub fn set_registered_surfaces_from_source(
@@ -223,7 +307,25 @@ impl LocalSession {
         if old == annotations {
             return Ok(());
         }
-        let packet = if same_mesh_resources(&old, &annotations) {
+        let resource_key = shared_mesh_key(self, &annotations, source)?;
+        let shared = resource_key.and_then(|key| {
+            self.chunk_runtime
+                .renderer()
+                .mesh_resources
+                .lock()
+                .ok()?
+                .get(&key)
+        });
+        let reused = shared.is_some();
+        let packing_started = std::time::Instant::now();
+        let packet = if let Some(resources) = &shared {
+            Some(
+                resources
+                    .packet
+                    .with_styles(mesh_styles(&annotations).into())
+                    .map_err(SessionError::Annotation)?,
+            )
+        } else if same_mesh_resources(&old, &annotations) {
             self.annotation_scene
                 .portable_mesh
                 .as_ref()
@@ -233,19 +335,100 @@ impl LocalSession {
         } else {
             build_mesh_packet(self, &annotations, source)?
         };
-        let pick_index = match (&packet, &self.annotation_scene.mesh_pick) {
-            (Some(packet), Some(index))
-                if index.geometry_revision == packet.geometry_revision() =>
-            {
-                Some(index.clone())
+        let packing_ms = packing_started.elapsed().as_secs_f64() * 1000.;
+        let pick_started = std::time::Instant::now();
+        let pick_index = if let Some(resources) = shared {
+            Some(resources.pick)
+        } else {
+            match (&packet, &self.annotation_scene.mesh_pick) {
+                (Some(packet), Some(index))
+                    if index.geometry_revision == packet.geometry_revision() =>
+                {
+                    Some(index.clone())
+                }
+                (Some(packet), _) => Some(Arc::new(IndexedWorldMeshPickIndex::new(packet)?)),
+                (None, _) => None,
             }
-            (Some(packet), _) => Some(Arc::new(IndexedWorldMeshPickIndex::new(packet)?)),
-            (None, _) => None,
         };
+        let pick_ms = pick_started.elapsed().as_secs_f64() * 1000.;
+        if packing_ms + pick_ms >= 100. {
+            eprintln!("retained mesh preparation packing_ms={packing_ms:.1} pick_ms={pick_ms:.1} vertices={} faces={}",
+                packet.as_ref().map_or(0, |p| p.vertex_count()), packet.as_ref().map_or(0, |p| p.face_count()));
+        }
         self.install_registered_surfaces(annotations)?;
+        if let (Some(key), Some(packet), Some(pick)) = (resource_key, &packet, &pick_index) {
+            if !reused {
+                if let Ok(mut cache) = self.chunk_runtime.renderer().mesh_resources.lock() {
+                    cache.insert(
+                        key,
+                        crate::session::mesh_resources::MeshResources {
+                            packet: packet.clone(),
+                            pick: pick.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        eprintln!("retained mesh shared_resource_hit={reused}");
         self.annotation_scene.portable_mesh = packet;
         self.annotation_scene.mesh_pick = pick_index;
         Ok(())
+    }
+
+    /// All visible mesh objects intersected by a ray, once each, in front-to-back order.
+    /// This deliberately does not clip to volume depth: transparent foreground objects must
+    /// not prevent selecting a surface behind them.
+    pub fn pick_world_mesh_candidates(
+        &self,
+        ray: newvolim_render::PickRay,
+    ) -> Result<Vec<newvolim_render::AnnotationPick>, SessionError> {
+        let mut hits = match (
+            &self.annotation_scene.portable_mesh,
+            &self.annotation_scene.mesh_pick,
+        ) {
+            (Some(packet), Some(index)) => {
+                let (packed,scale)=self.mesh_pick_ray(ray)?;
+                index.pick_hits(packet,packed,f64::INFINITY,true).map(|hits|hits.into_iter().map(|mut hit|{hit.distance/=scale;hit}).collect())
+            },
+            (None, None) => Ok(Vec::new()),
+            _ => Err(SessionError::Annotation(
+                "mesh geometry and pick index are out of sync".into(),
+            )),
+        }?;
+        // Inline physical triangle surfaces share this picker too. Large retained GLBs use
+        // the BVH above; these legacy inline meshes are normally small authored overlays.
+        for annotation in self
+            .annotations()
+            .iter()
+            .filter(|a| a.id.0 >= (1_u64 << 31) && a.visible && a.opacity() > 0.)
+        {
+            if let AnnotationGeometry::TriangleMesh {
+                vertices,
+                triangles,
+                ..
+            } = &annotation.geometry
+            {
+                let nearest = triangles
+                    .iter()
+                    .filter_map(|triangle| {
+                        let points = triangle.map(|i| vertices[i as usize].map(|v| v as f32));
+                        pick_triangle(ray, points)
+                    })
+                    .min_by(f64::total_cmp);
+                if let Some(distance) = nearest {
+                    hits.push(newvolim_render::AnnotationPick {
+                        annotation_id: annotation.id,
+                        distance,
+                    });
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then(a.annotation_id.cmp(&b.annotation_id))
+        });
+        Ok(hits)
     }
 
     pub(crate) fn pick_world_mesh_annotation(
@@ -257,7 +440,11 @@ impl LocalSession {
             self.annotation_scene.portable_mesh.as_ref(),
             self.annotation_scene.mesh_pick.as_deref(),
         ) {
-            (Some(packet), Some(index)) => index.pick(packet, ray, maximum_physical_distance),
+            (Some(packet), Some(index)) => {
+                let (packed,scale)=self.mesh_pick_ray(ray)?;
+                index.pick(packet,packed,maximum_physical_distance*scale)
+                    .map(|hit|hit.map(|mut hit|{hit.distance/=scale;hit}))
+            },
             (None, None) => Ok(None),
             _ => Err(SessionError::Annotation(
                 "mesh geometry and its pick index are out of sync".into(),
@@ -266,18 +453,84 @@ impl LocalSession {
     }
 }
 
+/// Cache only an authorized, publication-pinned source. Asset stat revisions are checked
+/// even on hits, so replacing bytes under the same path forces SHA validation on a miss.
+fn shared_mesh_key(
+    session: &LocalSession,
+    annotations: &[Annotation],
+    source: &dyn DatasetReadPort,
+) -> Result<Option<[u8; 32]>, SessionError> {
+    let Some(root) = session.dataset_source.root() else {
+        return Ok(None);
+    };
+    let mut identities = session
+        .layer_scene
+        .datasets
+        .values()
+        .filter(|d| d.root == root)
+        .map(|d| {
+            (
+                d.dataset_id.clone(),
+                d.publication.get(),
+                d.source_revision.clone(),
+                d.cache_publication,
+            )
+        })
+        .collect::<Vec<_>>();
+    if identities.is_empty()
+        || identities.iter().any(|d| {
+            d.0.is_empty()
+                || d.2.is_empty()
+                || d.3 != super::CachePublicationProof::PinnedPublication
+        })
+    {
+        return Ok(None);
+    }
+    identities.sort_by(|a, b| (&a.0, a.1, &a.2).cmp(&(&b.0, b.1, &b.2)));
+    let identities = identities
+        .into_iter()
+        .map(|d| (d.0, d.1, d.2))
+        .collect::<Vec<_>>();
+    let mut descriptors = Vec::new();
+    for annotation in annotations {
+        for asset in annotation.geometry.mesh_assets() {
+        asset.validate().map_err(SessionError::Annotation)?;
+        let stat = source
+            .stat(&asset.path)
+            .map_err(|e| SessionError::Annotation(e.to_string()))?;
+        let Some(revision) = stat.revision else {
+            return Ok(None);
+        };
+        descriptors.push(serde_json::json!([
+            annotation.id.0,
+            asset.path,
+            asset.content_sha256,
+            asset.physical_units_per_asset_unit,
+            asset.placement,
+            stat.byte_len,
+            revision
+        ]));
+    }
+    }
+    if descriptors.is_empty() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&(
+        root,
+        identities,
+        session.dataset_source.metadata(),
+        descriptors,
+    ))
+    .map_err(|e| SessionError::Annotation(e.to_string()))?;
+    Ok(Some(Sha256::digest(bytes).into()))
+}
+
 fn build_mesh_packet(
     session: &LocalSession,
     annotations: &[Annotation],
     source: &dyn DatasetReadPort,
 ) -> Result<Option<IndexedWorldMeshPacket>, SessionError> {
-    let mesh_annotations = annotations
-        .iter()
-        .filter_map(|annotation| match &annotation.geometry {
-            AnnotationGeometry::MeshAsset(asset) => Some((annotation, asset)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let mesh_annotations = annotations.iter().flat_map(|annotation| annotation.geometry.mesh_assets().iter().map(move |asset|(annotation,asset))).collect::<Vec<_>>();
     if mesh_annotations.is_empty() {
         return Ok(None);
     }
@@ -343,7 +596,7 @@ fn build_mesh_packet(
         let style_index = u32::try_from(
             annotations
                 .iter()
-                .filter(|candidate| matches!(candidate.geometry, AnnotationGeometry::MeshAsset(_)))
+                .filter(|candidate| matches!(candidate.geometry, AnnotationGeometry::MeshAsset(_) | AnnotationGeometry::MeshAssets(_)))
                 .position(|candidate| candidate.id == annotation.id)
                 .ok_or_else(|| SessionError::Annotation("mesh style index is missing".into()))?,
         )
@@ -385,9 +638,7 @@ fn build_mesh_packet(
 fn mesh_styles(annotations: &[Annotation]) -> Vec<u32> {
     let mut words = Vec::new();
     for annotation in annotations {
-        let AnnotationGeometry::MeshAsset(asset) = &annotation.geometry else {
-            continue;
-        };
+        let Some(asset)=annotation.geometry.mesh_assets().first() else {continue;};
         let renderer_id = u32::try_from(annotation.id.0.saturating_add(1)).unwrap_or(u32::MAX);
         let color = annotation
             .color_override_srgb
@@ -406,25 +657,9 @@ fn mesh_styles(annotations: &[Annotation]) -> Vec<u32> {
     words
 }
 
-fn same_mesh_resources(old: &[Annotation], new: &[Annotation]) -> bool {
-    let resources = |items: &[Annotation]| {
-        items
-            .iter()
-            .filter_map(|annotation| {
-                let AnnotationGeometry::MeshAsset(asset) = &annotation.geometry else {
-                    return None;
-                };
-                Some((
-                    annotation.id,
-                    asset.path.clone(),
-                    asset.content_sha256.clone(),
-                    asset.physical_units_per_asset_unit.to_bits(),
-                    asset.placement,
-                ))
-            })
-            .collect::<Vec<_>>()
-    };
-    resources(old) == resources(new)
+fn same_mesh_resources(old:&[Annotation],new:&[Annotation])->bool {
+    let resources=|items:&[Annotation]|items.iter().flat_map(|a|a.geometry.mesh_assets().iter().map(move |asset|(a.id,asset.path.clone(),asset.content_sha256.clone(),asset.physical_units_per_asset_unit.to_bits(),asset.placement))).collect::<Vec<_>>();
+    resources(old)==resources(new)
 }
 
 fn words_as_bytes(words: &[u32]) -> Vec<u8> {
@@ -594,10 +829,82 @@ mod tests {
         assert!(index.pick(&hidden, ray, 3.0).unwrap().is_none());
     }
 
+    #[test]
+    fn context_pick_retains_rear_mesh_and_deduplicates_faces() {
+        let mut vertices = Vec::new();
+        for z in [0f32, 1.] {
+            for [x, y] in [[0f32, 0.], [1., 0.], [0., 1.]] {
+                vertices.extend([z.to_bits(), y.to_bits(), x.to_bits(), 1f32.to_bits(), 0, 0]);
+            }
+        }
+        let packet = IndexedWorldMeshPacket::new(
+            117,
+            vertices.into(),
+            [0, 1, 2, 0, 0, 1, 2, 0, 3, 4, 5, 1].into(),
+            [
+                0x80000001,
+                0x8000ff00,
+                MESH_STYLE_TWO_SIDED,
+                0,
+                0x80000002,
+                0x000000ff,
+                MESH_STYLE_TWO_SIDED,
+                0,
+            ]
+            .into(),
+        )
+        .unwrap();
+        let index = IndexedWorldMeshPickIndex::new(&packet).unwrap();
+        let ray = newvolim_render::PickRay::new([0.2, 0.2, -2.], [0., 0., 1.]).unwrap();
+        let hits = index.pick_hits(&packet, ray, f64::INFINITY, true).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits.iter().map(|h| h.annotation_id.0).collect::<Vec<_>>(),
+            vec![1u64 << 31, (1u64 << 31) + 1]
+        );
+        assert!((hits[0].distance - 2.).abs() < 1e-6 && (hits[1].distance - 3.).abs() < 1e-6);
+        assert_eq!(
+            index
+                .pick(&packet, ray, f64::INFINITY)
+                .unwrap()
+                .unwrap()
+                .annotation_id,
+            hits[0].annotation_id
+        );
+        let hidden = packet
+            .with_styles(
+                [
+                    0x80000001,
+                    0xff00ff00,
+                    MESH_STYLE_TWO_SIDED,
+                    0,
+                    0x80000002,
+                    0x000000ff,
+                    MESH_STYLE_TWO_SIDED,
+                    0,
+                ]
+                .into(),
+            )
+            .unwrap();
+        let remaining = index.pick_hits(&hidden, ray, f64::INFINITY, true).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].annotation_id, hits[1].annotation_id);
+        assert!(index
+            .pick_hits(
+                &packet,
+                newvolim_render::PickRay::new([2., 2., -2.], [0., 0., 1.]).unwrap(),
+                f64::INFINITY,
+                true
+            )
+            .unwrap()
+            .is_empty());
+    }
+
     #[derive(Clone)]
     struct CountingSource {
         bytes: Arc<[u8]>,
         reads: Arc<AtomicUsize>,
+        revision: String,
     }
 
     impl DatasetReadPort for CountingSource {
@@ -607,7 +914,7 @@ mod tests {
             }
             Ok(DatasetAssetStat {
                 byte_len: self.bytes.len() as u64,
-                revision: Some("fixture".into()),
+                revision: Some(self.revision.clone()),
             })
         }
 
@@ -673,6 +980,171 @@ mod tests {
     }
 
     #[test]
+    fn retained_mesh_picks_bridge_translated_anisotropic_reference_frame() {
+        let root=tempfile::tempdir().unwrap();
+        crate::session::write_placement_test_store_with_translation(root.path(),1,1,[2.,3.,4.],[10.,20.,30.]);
+        let mut session=LocalSession::default();session.open_local_omezarr(root.path()).unwrap();session.prepare_default_portable_image_layer().unwrap();
+        let bytes:Arc<[u8]>=triangle_glb().into();let source=CountingSource{bytes:bytes.clone(),reads:Arc::new(AtomicUsize::new(0)),revision:"translated".into()};
+        let annotation=Annotation::new(newvolim_scene::AnnotationId(1u64<<31),"world triangle",AnnotationGeometry::MeshAsset(MeshAsset{
+            path:"annotations/cell.glb".into(),content_sha256:format!("{:x}",Sha256::digest(&bytes)),physical_units_per_asset_unit:1.,placement:newvolim_scene::RigidPlacement::IDENTITY,smooth_shading:true,two_sided:true,wireframe:false}),[1,2,3]).unwrap();
+        session.set_registered_surfaces_from_source(vec![annotation],&source).unwrap();
+        let ray=newvolim_render::PickRay::new([0.2,0.2,-2.],[0.,0.,1.]).unwrap();
+        let hits=session.pick_world_mesh_candidates(ray).unwrap();assert_eq!(hits.len(),1);assert!((hits[0].distance-2.).abs()<1e-6);
+        let point=std::array::from_fn::<_,3,_>(|d|ray.origin[d]+ray.direction[d]*hits[0].distance);
+        assert!((point[2]).abs()<1e-6,"returned hit must be actual dataset-world surface, not origin-shifted GPU coordinates");
+        assert!(session.pick_world_mesh_annotation(ray,1.).unwrap().is_none());
+        assert!(session.pick_world_mesh_annotation(ray,3.).unwrap().is_some());
+    }
+
+    #[test]
+    fn independent_scopes_share_geometry_not_styles_and_epoch_changes_miss() {
+        let root = tempfile::tempdir().unwrap();
+        crate::session::write_placement_test_store(root.path(), 1, 1, [1.; 3]);
+        let context = crate::session::PortableRendererContext::default();
+        let open = |epoch: &str| {
+            let mut session = LocalSession::with_dataset_pixels_and_renderer(
+                crate::session::DatasetPixels::default(),
+                context.clone(),
+            );
+            session.open_local_omezarr(root.path()).unwrap();
+            session.prepare_default_portable_image_layer().unwrap();
+            for dataset in session.layer_scene.datasets.values_mut() {
+                dataset.dataset_id = "source-authority".into();
+                dataset.source_revision = epoch.into();
+                dataset.cache_publication = super::super::CachePublicationProof::PinnedPublication;
+            }
+            session
+        };
+        let bytes: Arc<[u8]> = triangle_glb().into();
+        let source = CountingSource {
+            bytes: bytes.clone(),
+            reads: Arc::new(AtomicUsize::new(0)),
+            revision: "fixture".into(),
+        };
+        let annotation = Annotation::new(
+            newvolim_scene::AnnotationId(1_u64 << 31),
+            "mesh",
+            AnnotationGeometry::MeshAsset(MeshAsset {
+                path: "annotations/cell.glb".into(),
+                content_sha256: format!("{:x}", Sha256::digest(&bytes)),
+                physical_units_per_asset_unit: 1.,
+                placement: newvolim_scene::RigidPlacement::IDENTITY,
+                smooth_shading: true,
+                two_sided: true,
+                wireframe: false,
+            }),
+            [51, 230, 255],
+        )
+        .unwrap();
+        let mut first = open("epoch1");
+        first
+            .set_registered_surfaces_from_source(vec![annotation.clone()], &source)
+            .unwrap();
+        let mut second = open("epoch1");
+        let mut hidden = annotation.clone();
+        hidden.visible = false;
+        second
+            .set_registered_surfaces_from_source(vec![hidden], &source)
+            .unwrap();
+        assert_eq!(
+            source.reads.load(AtomicOrdering::Relaxed),
+            1,
+            "new scope avoids GLB decode"
+        );
+        assert!(Arc::ptr_eq(
+            first.portable_world_mesh().unwrap().vertices(),
+            second.portable_world_mesh().unwrap().vertices()
+        ));
+        assert!(Arc::ptr_eq(
+            first.annotation_scene.mesh_pick.as_ref().unwrap(),
+            second.annotation_scene.mesh_pick.as_ref().unwrap()
+        ));
+        let ray = newvolim_render::PickRay::new([0.2, 0.2, -1.], [0., 0., 1.]).unwrap();
+        assert!(first.pick_world_mesh_candidates(ray).unwrap().len() == 1);
+        assert!(
+            second.pick_world_mesh_candidates(ray).unwrap().is_empty(),
+            "styles never leak"
+        );
+        let mut third = open("epoch2");
+        third
+            .set_registered_surfaces_from_source(vec![annotation.clone()], &source)
+            .unwrap();
+        assert_eq!(
+            source.reads.load(AtomicOrdering::Relaxed),
+            2,
+            "source epoch invalidates reuse"
+        );
+        let mut altered = annotation;
+        if let AnnotationGeometry::MeshAsset(ref mut asset) = altered.geometry {
+            asset.physical_units_per_asset_unit = 2.;
+        }
+        let key1 = shared_mesh_key(&first, first.annotations(), &source).unwrap();
+        let mut replaced_source = source.clone();
+        replaced_source.revision = "replaced-asset".into();
+        assert_ne!(
+            key1,
+            shared_mesh_key(&first, first.annotations(), &replaced_source).unwrap(),
+            "asset revision invalidates reuse even with the same declared SHA"
+        );
+        let key2 = shared_mesh_key(&first, &[altered], &source).unwrap();
+        assert_ne!(
+            key1, key2,
+            "calibration/descriptor changes invalidate reuse"
+        );
+        let mut cache = context.mesh_resources.lock().unwrap();
+        let resource = cache.get(&key1.unwrap()).unwrap();
+        let size = resource.pick.resident_bytes();
+        cache.max_bytes = size * 2;
+        for n in 3..9 {
+            cache.insert([n; 32], resource.clone());
+        }
+        assert!(
+            cache.bytes <= size * 2 && cache.entries.len() <= 2,
+            "bounded strong retention"
+        );
+        assert!(cache.get(&[3; 32]).is_none());
+    }
+
+    #[test]
+    fn multipart_surface_has_one_style_identity_and_atomic_asset_updates() {
+        let root=tempfile::tempdir().unwrap();
+        crate::session::write_placement_test_store(root.path(),1,1,[1.;3]);
+        let mut session=LocalSession::default();session.open_local_omezarr(root.path()).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let bytes:Arc<[u8]>=triangle_glb().into();
+        let source=CountingSource {bytes:bytes.clone(),reads:Arc::new(AtomicUsize::new(0)),revision:"multipart".into()};
+        let first=MeshAsset {path:"annotations/cell.glb".into(),content_sha256:format!("{:x}",Sha256::digest(&bytes)),physical_units_per_asset_unit:1.,placement:newvolim_scene::RigidPlacement::IDENTITY,smooth_shading:true,two_sided:true,wireframe:false};
+        let mut second=first.clone();second.placement.translation_xyz=[0.,0.,0.5];
+        let annotation=Annotation::new(newvolim_scene::AnnotationId(1u64<<31),"whole specimen",AnnotationGeometry::MeshAssets(vec![first,second]),[100,150,200]).unwrap();
+        session.set_registered_surfaces_from_source(vec![annotation.clone()],&source).unwrap();
+        let packet=session.portable_world_mesh().unwrap();assert_eq!(packet.face_count(),2);assert_eq!(packet.styles().len(),4);
+        assert!(packet.faces().chunks_exact(4).all(|face|face[3]==0));
+        let vertices=packet.vertices().clone();
+        let ray=newvolim_render::PickRay::new([0.2,0.2,-1.],[0.,0.,1.]).unwrap();
+        let hits=session.pick_world_mesh_candidates(ray).unwrap();assert_eq!(hits.len(),1);assert_eq!(hits[0].annotation_id,annotation.id);
+        let mut hidden=annotation.clone();hidden.visible=false;
+        session.set_registered_surfaces_from_source(vec![hidden],&source).unwrap();
+        assert_eq!(source.reads.load(AtomicOrdering::Relaxed),2,"style changes do not decode either part again");
+        assert!(Arc::ptr_eq(&vertices,session.portable_world_mesh().unwrap().vertices()));
+        assert!(session.pick_world_mesh_candidates(ray).unwrap().is_empty());
+        let pick=session.annotation_scene.mesh_pick.as_ref().unwrap().clone();
+        let mut state=newvolim_scene::mesh_layer_state(&annotation).unwrap();
+        state.visible=true;state.opacity=0.7;state.mesh_style.as_mut().unwrap().wireframe=true;
+        session.apply_mesh_layer_states(&[state.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&pick,session.annotation_scene.mesh_pick.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&vertices,session.portable_world_mesh().unwrap().vertices()));
+        assert_eq!(session.pick_world_mesh_candidates(ray).unwrap().len(),1);
+        assert!(session.annotations()[0].geometry.mesh_assets().iter().all(|a|a.wireframe));
+        state.visible=false;session.apply_mesh_layer_states(&[state]).unwrap();
+        assert!(session.pick_world_mesh_candidates(ray).unwrap().is_empty(),"saved visibility governs picks");
+        assert_eq!(source.reads.load(AtomicOrdering::Relaxed),2,"scene changes do not reread GLB");
+        let before=session.annotations().to_vec();let mut corrupt=annotation;
+        corrupt.geometry.mesh_assets_mut()[1].content_sha256="0".repeat(64);
+        assert!(session.set_registered_surfaces_from_source(vec![corrupt],&source).is_err());
+        assert_eq!(session.annotations(),before,"no partial import on second-part failure");
+    }
+
+    #[test]
     fn provider_port_is_read_once_style_edits_reuse_geometry_and_failure_is_atomic() {
         let root = tempfile::tempdir().unwrap();
         crate::session::write_placement_test_store(root.path(), 1, 1, [1.; 3]);
@@ -683,6 +1155,7 @@ mod tests {
         let source = CountingSource {
             bytes: bytes.clone(),
             reads: Arc::new(AtomicUsize::new(0)),
+            revision: "fixture".into(),
         };
         let digest = format!("{:x}", Sha256::digest(&bytes));
         let annotation = Annotation::new(

@@ -19,7 +19,7 @@ use newvolim_api_contracts::endpoints::{
     DatasetObjectIdPath, DatasetPath, PhysicalObjectDisplayEdit, PhysicalObjectDocument,
     PhysicalObjectsDelete, PhysicalObjectsDisplay, PhysicalObjectsList,
 };
-use newvolim_protocol::NoParameters;
+use newvolim_protocol::{NoParameters, MovieLayerState, MovieLayerKind};
 use newvolim_scene::Annotation;
 use std::collections::VecDeque;
 
@@ -54,7 +54,6 @@ pub(in crate::app) enum SurfaceCommand {
     Delete {
         id: u64,
     },
-    Retire,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +66,10 @@ pub(in crate::app) struct SurfaceController {
     mutations: StoredValue<SurfaceMutationQueue, LocalStorage>,
     active_target: StoredValue<Option<WorkspaceRequestIdentity>, LocalStorage>,
     rows: RwSignal<Vec<Annotation>>,
+    source_rows: StoredValue<Vec<Annotation>, LocalStorage>,
+    scene_styles: StoredValue<Option<(WorkspaceRequestIdentity, Vec<MovieLayerState>)>, LocalStorage>,
+    selection: RwSignal<Option<u64>>,
+    advanced: RwSignal<bool>,
 }
 
 impl SurfaceController {
@@ -84,11 +87,68 @@ impl SurfaceController {
             mutations: StoredValue::new_local(SurfaceMutationQueue::default()),
             active_target: StoredValue::new_local(None),
             rows: RwSignal::new(Vec::new()),
+            source_rows: StoredValue::new_local(Vec::new()),
+            scene_styles: StoredValue::new_local(None),
+            selection: RwSignal::new(None),
+            advanced: RwSignal::new(false),
         }
+    }
+
+    pub(in crate::app) fn snapshot_states(self) -> Vec<MovieLayerState> {
+        let current=self.active_target.with_value(|owner|owner.as_ref().is_some_and(|owner|self.workspace_requests.accepts(owner)));
+        let rows=if current {self.rows.get_untracked()} else {Vec::new()};
+        if !rows.is_empty() {return rows.iter().filter_map(newvolim_scene::mesh_layer_state).collect();}
+        self.current_styles()
+    }
+
+    fn current_styles(self) -> Vec<MovieLayerState> {
+        self.scene_styles.with_value(|saved| saved.as_ref()
+            .filter(|(owner,_)|self.workspace_requests.accepts(owner))
+            .map(|(_,states)|states.clone()).unwrap_or_default())
+    }
+
+    pub(in crate::app) fn restore_states(self, states: &[MovieLayerState]) {
+        let Some(owner)=self.workspace_requests.identity() else {return;};
+        let states=states.iter().filter(|s|s.kind==MovieLayerKind::Mesh).cloned().collect::<Vec<_>>();
+        self.scene_styles.set_value(Some((owner,states.clone())));
+        let current=self.active_target.with_value(|owner|owner.as_ref().is_some_and(|owner|self.workspace_requests.accepts(owner)));
+        let mut rows=if current {self.source_rows.get_value()} else {Vec::new()};
+        for row in &mut rows {for state in &states {
+            let _=newvolim_scene::apply_mesh_layer_state(row,state);
+        }}
+        self.rows.set(rows);
+    }
+
+    // Merge only acknowledged edit fields into this view's overrides. A style edit must not
+    // resurrect another surface hidden by the saved view or discard unrelated view settings.
+    fn admit_edit(self, id:u64, edit:&PhysicalObjectDisplayEdit) {
+        let Some(owner)=self.workspace_requests.identity() else {return;};
+        let mut states=self.snapshot_states();
+        if let Some(state)=states.iter_mut().find(|s|s.stable_key==format!("mesh:primary:{id}")) {
+            if let Some(v)=edit.visible {state.visible=v;}
+            if let Some(v)=edit.opacity {state.opacity=v;}
+            if let Some(style)=state.mesh_style.as_mut() {
+                if let Some(v)=edit.color_srgb {style.color_srgb=v;}
+                if let Some(v)=edit.color_override_srgb {style.color_override_srgb=Some(v);}
+                if edit.reset_color==Some(true) {style.color_override_srgb=None;}
+                if let Some(v)=edit.wireframe {style.wireframe=v;}
+                if let Some(v)=edit.smooth_shading {style.smooth_shading=v;}
+                if let Some(v)=edit.two_sided {style.two_sided=v;}
+            }
+        }
+        self.scene_styles.set_value(Some((owner,states)));
     }
 
     pub(in crate::app) fn rows(self) -> ReadSignal<Vec<Annotation>> {
         self.rows.read_only()
+    }
+
+    pub(in crate::app) fn advanced(self) -> RwSignal<bool> {
+        self.advanced
+    }
+
+    pub(in crate::app) fn selection(self) -> RwSignal<Option<u64>> {
+        self.selection
     }
 
     pub(in crate::app) fn dispatch(self, command: SurfaceCommand) {
@@ -98,17 +158,12 @@ impl SurfaceController {
                 self.enqueue_mutation(SurfaceMutation::Edit { id, body })
             }
             SurfaceCommand::Delete { id } => self.enqueue_mutation(SurfaceMutation::Delete { id }),
-            SurfaceCommand::Retire => {
-                self.load_requests.retire();
-                self.retire_mutations();
-                self.active_target.set_value(None);
-                self.rows.set(Vec::new());
-            }
         }
     }
 
     fn load(self) {
         self.rows.set(Vec::new());
+        self.source_rows.set_value(Vec::new());
         let Some(identity) = self.workspace_requests.identity() else {
             self.load_requests.retire();
             self.retire_mutations();
@@ -189,6 +244,7 @@ impl SurfaceController {
                 return;
             }
         };
+        let admitted_edit=match &mutation {SurfaceMutation::Edit{id,body}=>Some((*id,body.clone())),_=>None};
         spawn_local(async move {
             let result = match mutation {
                 SurfaceMutation::Edit { id, body } => {
@@ -220,6 +276,7 @@ impl SurfaceController {
             self.mutation_requests.finish(&ticket);
             match result {
                 Ok(document) => {
+                    if let Some((id,body))=&admitted_edit {self.admit_edit(*id,body);}
                     self.apply(document);
                     self.finish_mutation(false);
                 }
@@ -253,7 +310,13 @@ impl SurfaceController {
     }
 
     fn apply(self, document: PhysicalObjectDocument) {
-        self.rows.set(document.annotations);
+        self.source_rows.set_value(document.annotations.clone());
+        let mut annotations=document.annotations;
+        let states=self.current_styles();
+        for annotation in &mut annotations {for state in &states {
+            let _=newvolim_scene::apply_mesh_layer_state(annotation,state);
+        }}
+        self.rows.set(annotations);
         self.shell.dispatch(SessionShellCommand::ErrorChanged(None));
         self.request_volume.run(());
     }
@@ -262,15 +325,22 @@ impl SurfaceController {
 impl super::Session {
     /// Compose the surface application boundary without exposing request authority to the view.
     pub(in crate::app) fn surface_controller(self) -> SurfaceController {
-        let render = self.resources.render();
-        SurfaceController::new(
+        // Sidebar construction can precede creation of the dataset tab. Resolve its render
+        // owner only after an authority-admitted response, rather than capturing the shell store.
+        if let Some(controller) = self.surface_display.get_value() {
+            return controller;
+        }
+        let controller = SurfaceController::new(
             self.workspace_requests,
             self.shell,
             Callback::new(move |_| {
-                render.apply(
+                self.resources.render().apply(
                     crate::app::services::render_store::RenderCommand::VolumeRefreshRequested,
-                )
+                );
+                self.request_volume();
             }),
-        )
+        );
+        self.surface_display.set_value(Some(controller));
+        controller
     }
 }

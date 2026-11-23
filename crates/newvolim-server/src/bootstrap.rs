@@ -41,14 +41,14 @@ use crate::{
     collections::store::CollectionCatalog,
     dataset::{
         annotations::routes::{
-            add_annotation, annotation_layer, annotation_layers, annotation_projection,
-            annotation_roi_tables, clear_physical_objects, create_annotation_layer,
+            add_annotation, annotation_layer, annotation_layers, annotation_projection, annotation_handles_project,
+            annotation_roi_tables, clear_physical_objects, group_physical_objects, create_annotation_layer,
             delete_annotation, delete_annotation_layer, detach_annotation, edit_physical_object,
             export_annotation_geojson, import_annotation_geojson, import_annotation_roi,
-            import_physical_objects, instance_annotation_layers, instance_annotation_owners,
+            scene_objects_surface_pick, import_physical_objects, instance_annotation_layers, instance_annotation_owners,
             landmark_surface_pick, patch_annotation_properties, physical_objects,
             remove_physical_object, renest_annotation_layer, replace_annotation_state,
-            save_annotation_layer, save_annotation_roi, save_annotation_to,
+            save_annotation_layer, save_annotation_roi, save_annotation_to, scene_objects_pick,
             set_annotation_visibility, update_annotation,
         },
         gating::{
@@ -1187,12 +1187,16 @@ pub(super) fn app_router(
             clear_physical_objects,
             DefaultBodyLimit::max(16 * 1024 * 1024),
         )
+        .bound_json_route::<endpoints::PhysicalObjectsGroup,_,_>(group_physical_objects)
         .bound_json_route::<endpoints::PhysicalObjectsDisplay, _, _>(edit_physical_object)
         .bound_json_route::<endpoints::PhysicalObjectsDelete, _, _>(remove_physical_object)
         .bound_json_route::<endpoints::AnnotationsLayers, _, _>(annotation_layers)
         .bound_json_route::<endpoints::AnnotationsLayerCreate, _, _>(create_annotation_layer)
         .bound_json_route::<endpoints::AnnotationsProjection, _, _>(annotation_projection)
+        .bound_json_route::<endpoints::AnnotationHandlesProject, _, _>(annotation_handles_project)
         .bound_json_route::<endpoints::LandmarksSurfacePick, _, _>(landmark_surface_pick)
+        .bound_json_route::<endpoints::SceneObjectsSurfacePick,_,_>(scene_objects_surface_pick)
+        .bound_json_route::<endpoints::SceneObjectsPick, _, _>(scene_objects_pick)
         .bound_json_route::<endpoints::AnnotationsRoiTables, _, _>(annotation_roi_tables)
         .bound_json_route::<endpoints::AnnotationsRoiImport, _, _>(import_annotation_roi)
         .bound_transport_layered_route::<endpoints::AnnotationsLayer, _, _, _>(

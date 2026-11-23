@@ -5,6 +5,8 @@
 pub(in crate::app) mod analysis_inspector_controller;
 #[path = "annotation/annotation_controller.rs"]
 mod annotation_controller;
+#[path = "annotation/box_annotations.rs"]
+mod box_annotations;
 #[path = "annotation/annotation_editors.rs"]
 mod annotation_editors;
 #[path = "annotation/annotation_mutation_controller.rs"]
@@ -77,6 +79,8 @@ mod review_controller;
 mod sam;
 #[path = "rendering/scene.rs"]
 mod scene;
+#[path = "rendering/scene_context_controller.rs"]
+pub(in crate::app) mod scene_context_controller;
 #[path = "segmentation/segment_map_controller.rs"]
 mod segment_map_controller;
 #[path = "segmentation/segmentation_trash_controller.rs"]
@@ -175,6 +179,8 @@ use resources::SessionResources;
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct Session {
+    surface_display: StoredValue<Option<surface_controller::SurfaceController>>,
+    scene_context: StoredValue<Option<scene_context_controller::SceneContextController>>,
     /// Feature workflows with their own request authority are addressed explicitly rather than
     /// reached through a Session `Deref` compatibility projection.
     pub(in crate::app) analysis_actions: AnalysisActions,
@@ -450,10 +456,10 @@ impl Session {
                                         catalog.key_for_route(&shared.dataset_id)
                                     });
                                 if let Some(dataset_key) = dataset_key {
-                                    self.resources
-                                        .presentation()
-                                        .apply(PresentationCommand::SharedViewStaged(Some(shared)));
-                                    self.open(dataset_key.route_token());
+                                    self.open_with_shared_view(
+                                        dataset_key.route_token(),
+                                        Some(shared),
+                                    );
                                 } else {
                                     self.fail(
                                         "The shared view's dataset is not configured on this server",
@@ -637,6 +643,16 @@ impl Session {
     }
 
     pub fn open(self, name: String) {
+        self.open_with_shared_view(name, None);
+    }
+
+    /// A saved view belongs to its destination tab, not whichever tab happened to be active
+    /// while its network response arrived. Stage it inside the owner activation transaction.
+    fn open_with_shared_view(
+        self,
+        name: String,
+        shared_view: Option<newvolim_protocol::SharedView>,
+    ) {
         let resolved = self.identity.catalog().with_untracked(|catalog| {
             let key = catalog.key_for_route(&name)?;
             let record = catalog.record(&key)?.clone();
@@ -655,6 +671,12 @@ impl Session {
             self.route
                 .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
             update_workspace_url(WorkspacePage::Dataset, Some(&route_token), None);
+            if let Some(shared) = shared_view {
+                self.resources
+                    .presentation()
+                    .apply(PresentationCommand::SharedViewStaged(Some(shared)));
+                self.try_apply_pending_shared_view();
+            }
             if remount {
                 // `<Show>` replaces the complete viewer subtree on workspace-page changes. Its
                 // new canvas has no pixels even though semantic presentation state survived.
@@ -697,6 +719,11 @@ impl Session {
                         key: dataset_key,
                         open_datasets,
                     });
+                if let Some(shared) = shared_view {
+                    self.resources
+                        .presentation()
+                        .apply(PresentationCommand::SharedViewStaged(Some(shared)));
+                }
                 self.route
                     .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
                 true
@@ -1343,7 +1370,15 @@ impl Session {
         };
         let installed_scene = self.resources.render().transport().wire_scene();
         let scene_revision = match installed_scene.clone() {
-            Some((revision, installed)) if installed == scene => revision,
+            Some((revision, _))
+                if self
+                    .resources
+                    .render()
+                    .transport()
+                    .wire_scene_matches(&scene, presentation_key.scene.refresh_revision) =>
+            {
+                revision
+            }
             _ => {
                 let revision = self
                     .resources

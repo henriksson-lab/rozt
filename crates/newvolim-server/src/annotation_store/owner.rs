@@ -420,11 +420,15 @@ impl AnnotationStore {
                 if !is_axis_aligned_roi(item) {
                     flattened += 1;
                 }
+                let (low,high)=match &item.semantic {
+                    Some(newvolim_protocol::AnnotationSemantic::Box3d(bounds))=>(bounds.min,bounds.max),
+                    _=>([x0,y0,item.plane.z as f64],[x1,y1,item.plane.z as f64+item.z_extent as f64]),
+                };
                 let a = session
-                    .voxel_point_physical_f64([x0, y0, item.plane.z as f64])
+                    .voxel_point_physical_f64(low)
                     .map_err(|error| error.to_string())?;
                 let b = session
-                    .voxel_point_physical_f64([x1, y1, item.plane.z as f64 + item.z_extent as f64])
+                    .voxel_point_physical_f64(high)
                     .map_err(|error| error.to_string())?;
                 writer
                     .write_record([

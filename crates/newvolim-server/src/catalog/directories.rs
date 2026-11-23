@@ -176,14 +176,18 @@ fn catalog_directory_branch(
         let relative = directory
             .strip_prefix(root)
             .map_err(|error| error.to_string())?;
-        directories.push(
-            relative
-                .components()
-                .map(|component| {
-                    crate::catalog::discovery::os_catalog_identity(component.as_os_str())
-                })
-                .collect(),
-        );
+        // These components are navigation/move targets, not opaque catalog identity keys.
+        // Keep actual UTF-8 names (including spaces and literal percent signs) unchanged so
+        // they agree with DatasetListEntry.path and round-trip through catalog_directory.
+        // The JSON navigation API cannot address non-UTF8 paths: omit those destinations
+        // rather than showing an encoded or lossy alias of a different on-disk directory.
+        if let Some(components) = relative
+            .components()
+            .map(|component| component.as_os_str().to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+        {
+            directories.push(components);
+        }
         if directories.len() >= 100_000 {
             return Err("catalog contains more than 100,000 directories".into());
         }

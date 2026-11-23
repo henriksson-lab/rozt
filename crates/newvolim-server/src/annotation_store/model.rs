@@ -49,6 +49,10 @@ pub(super) fn validate_annotation(item: &Annotation) -> Result<(), String> {
             );
         }
     }
+    if let Some(newvolim_protocol::AnnotationSemantic::Box3d(bounds)) = &item.semantic {
+        bounds.validate()?;
+        if item.dense_region || item.stroke_width.is_some() { return Err("boxes are spatial regions, not pixel-supervision strokes".into()); }
+    }
     let mut count = 0;
     let mut valid = true;
     item.geometry.for_each_point(&mut |point| {

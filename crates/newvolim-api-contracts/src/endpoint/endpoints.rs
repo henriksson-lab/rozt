@@ -271,6 +271,73 @@ pub struct PhysicalObjectDocument {
     pub annotations: Vec<newvolim_scene::Annotation>,
 }
 
+/// Atomically combine retained surface partitions into one selectable object.
+#[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PhysicalObjectGroupRequest {
+    pub ids:Vec<u64>,
+    pub label:String,
+    pub opacity:Option<f32>,
+}
+
+/// Camera-independent scene recipe plus the exact displayed camera pixel.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneObjectPickRequest {
+    pub width: u32,
+    pub height: u32,
+    pub pixel: [u32; 2],
+    pub scene: newvolim_protocol::SceneSnapshot,
+    /// Normalized fitted-camera focus, as in the renderer's camera-draw request.
+    pub focus_xyz: Option<[f32; 3]>,
+    pub image_volume_visible: bool,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SceneObjectTarget {
+    Mesh { id: u64 },
+    ImageChannel { layer_id: u64, channel: u32 },
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScenePhysicalPosition {
+    pub physical_xyz: [f64; 3],
+    pub coordinate_units: [Option<String>; 3],
+    /// Level-0 voxel coordinate of the picked image surface, when the hit is an image isosurface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voxel_xyz: Option<[f64; 3]>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneObjectHit {
+    pub target: SceneObjectTarget,
+    pub label: String,
+    pub distance: f64,
+    /// Exact immutable intersection, never the camera focus or a mesh vertex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_position: Option<ScenePhysicalPosition>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneObjectPickResponse {
+    /// One nearest hit per object, including objects behind other surfaces.
+    /// Image channels are selectable by their calibrated volume bounds, not scalar thresholds.
+    pub hits: Vec<SceneObjectHit>,
+}
+
+/// Exact physical hit positions, using the same ray and geometry as the context picker.
+#[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct SceneObjectSurfaceHit {pub hit:SceneObjectHit,pub physical_xyz:[f64;3]}
+#[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct SceneObjectSurfacePickResponse {pub hits:Vec<SceneObjectSurfaceHit>,pub coordinate_units:[Option<String>;3]}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PhysicalObjectDisplayEdit {
@@ -2064,9 +2131,23 @@ declare_transport_route!(ObjectsMarkers3d, Get,
         query = newvolim_protocol::ObjectMarkersQuery, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
+declare_route!(ANNOTATION_HANDLES_PROJECT, AnnotationHandlesProject, Post,
+        "/v1/datasets/{dataset}/annotations/handles-project", path_params = DatasetPath,
+        query = AnnotationSceneQuery, body = Vec<[f64;3]>, response = Vec<Option<[f64;3]>>, access = AccessClass::Read);
 declare_route!(ANNOTATIONS_PROJECTION, AnnotationsProjection, Get,
         "/v1/datasets/{dataset}/annotations/projection", path_params = DatasetPath,
         query = AnnotationSceneQuery, body = (), response = Vec<u32>, access = AccessClass::Read);
+declare_route!(
+    SCENE_OBJECTS_PICK,
+    SceneObjectsPick,
+    Post,
+    "/v1/datasets/{dataset}/scene/object-pick",
+    path_params = DatasetPath,
+    query = NoParameters,
+    body = SceneObjectPickRequest,
+    response = SceneObjectPickResponse,
+    access = AccessClass::Read
+);
 declare_route!(
     LANDMARKS_SURFACE_PICK,
     LandmarksSurfacePick,
@@ -2138,6 +2219,10 @@ declare_route!(
     access = AccessClass::Read
 );
 declare_route!(ANNOTATIONS_INSTANCE_OWNERS, AnnotationsInstanceOwners, Get, "/v1/datasets/{dataset}/annotations/instance-owners", path_params = DatasetPath, query = InstanceAnnotationQuery, body = (), response = Vec<(u64, newvolim_protocol::ImageAnnotationOwner)>, access = AccessClass::Read);
+declare_route!(SCENE_OBJECTS_SURFACE_PICK,SceneObjectsSurfacePick,Post,
+    "/v1/datasets/{dataset}/scene/objects/pick-surfaces",
+    path_params=DatasetPath,query=NoParameters,body=SceneObjectPickRequest,
+    response=SceneObjectSurfacePickResponse,access=AccessClass::Read);
 declare_route!(
     PHYSICAL_OBJECTS_LIST,
     PhysicalObjectsList,
@@ -2160,6 +2245,10 @@ declare_route!(
     response = PhysicalObjectDocument,
     access = AccessClass::Write
 );
+declare_route!(PHYSICAL_OBJECTS_GROUP, PhysicalObjectsGroup, Post,
+    "/v1/datasets/{dataset}/physical-objects/group",
+    path_params=DatasetPath,query=NoParameters,body=PhysicalObjectGroupRequest,
+    response=PhysicalObjectDocument,access=AccessClass::Write);
 declare_route!(
     PHYSICAL_OBJECTS_CLEAR,
     PhysicalObjectsClear,

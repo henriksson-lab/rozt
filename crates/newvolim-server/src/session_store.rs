@@ -242,7 +242,7 @@ impl SessionStore {
             if objects.annotations.iter().any(|item| {
                 matches!(
                     item.geometry,
-                    newvolim_scene::AnnotationGeometry::MeshAsset(_)
+                    newvolim_scene::AnnotationGeometry::MeshAsset(_) | newvolim_scene::AnnotationGeometry::MeshAssets(_)
                 )
             }) {
                 let policy = newvolim_io::LocalSourcePolicy::new([root.to_owned()])

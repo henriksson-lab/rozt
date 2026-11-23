@@ -8,6 +8,7 @@ mod annotations;
 mod cache;
 mod chunks;
 mod model;
+mod mesh_resources;
 mod open;
 mod orchestration;
 

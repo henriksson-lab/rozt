@@ -18,8 +18,9 @@ pub use asset::{
     MAX_ROOT_METADATA_BYTES,
 };
 
-mod mesh;
-pub use mesh::{decode_single_mesh_glb, DecodedIndexedMesh, GlbMeshError};
+pub use spatial_mesh_asset::{
+    decode_single_mesh_glb, encode_single_mesh_glb, DecodedIndexedMesh, GlbMeshError,
+};
 
 mod source;
 pub use source::{

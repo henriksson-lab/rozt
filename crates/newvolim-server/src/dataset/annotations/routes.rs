@@ -135,6 +135,16 @@ pub(crate) async fn import_physical_objects(
         .map_err(annotation_error)
 }
 
+pub(crate) async fn group_physical_objects(
+    State(state):State<DatasetAnnotationRouteState>,
+    AxumPath(endpoints::DatasetPath {dataset}):AxumPath<endpoints::DatasetPath>,
+    Json(request):Json<endpoints::PhysicalObjectGroupRequest>,
+)->Result<Json<PhysicalObjectDocument>,CanonicalApiError> {
+    let root=state.resolver.resolve_dataset(&dataset)?;let application=annotation_application(&state);
+    let session=application.session(&dataset,&root).map_err(annotation_error)?;
+    application.group_physical_objects(&root,&session,request).map(Json).map_err(annotation_error)
+}
+
 pub(crate) async fn clear_physical_objects(
     State(state): State<DatasetAnnotationRouteState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
@@ -443,4 +453,42 @@ pub(crate) async fn landmark_surface_pick(
         .await
         .map(Json)
         .map_err(annotation_error)
+}
+
+pub(crate) async fn scene_objects_surface_pick(
+    State(state):State<DatasetAnnotationRouteState>,
+    AxumPath(endpoints::DatasetPath {dataset}):AxumPath<endpoints::DatasetPath>,
+    Json(request):Json<endpoints::SceneObjectPickRequest>,
+)->Result<Json<endpoints::SceneObjectSurfacePickResponse>,CanonicalApiError> {
+    let root=state.resolver.resolve_dataset(&dataset)?;
+    let session=annotation_application(&state).session(&dataset,&root).map_err(annotation_error)?;
+    super::scene_pick::pick_surfaces(session,request).map(Json).map_err(annotation_error)
+}
+
+pub(crate) async fn scene_objects_pick(
+    State(state): State<DatasetAnnotationRouteState>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+    Json(request): Json<endpoints::SceneObjectPickRequest>,
+) -> Result<Json<endpoints::SceneObjectPickResponse>, CanonicalApiError> {
+    let root = annotation_dataset(&state, &dataset)?;
+    annotation_application(&state)
+        .pick_scene_objects(dataset, root, request)
+        .await
+        .map(Json)
+        .map_err(annotation_error)
+}
+
+pub(crate) async fn annotation_handles_project(
+    State(state): State<DatasetAnnotationRouteState>,
+    AxumPath(endpoints::DatasetPath {dataset}): AxumPath<endpoints::DatasetPath>,
+    Query(query): Query<AnnotationSceneQuery>,
+    Json(points): Json<Vec<[f64;3]>>,
+) -> Result<Json<Vec<Option<[f64;3]>>>,CanonicalApiError> {
+    crate::render::validation::validate_render_extent(query.width,query.height,newvolim_protocol::RenderView::Volume).map_err(|e|annotation_error(super::error::AnnotationError::BadRequest(e)))?;
+    let root=state.resolver.resolve_dataset(&dataset)?;
+    let mut session=annotation_application(&state).session(&dataset,&root).map_err(annotation_error)?;
+    crate::dataset::imaging::apply_tile_recipe(&mut session,query.recipe.as_ref().map(|v|&v.0)).map_err(|e|annotation_error(super::error::AnnotationError::BadRequest(e)))?;
+    let size=palace_frame::FrameSize::new(query.width,query.height).map_err(|e|annotation_error(super::error::AnnotationError::BadRequest(e.to_string())))?;
+    let controls=palace_frame::CameraControls{orbit_delta:[query.orbit_x,query.orbit_y],zoom:query.zoom,orientation:query.orientation.map(|v|v.0),focus_xyz:query.focus_xyz.map(|v|v.0)}.validate().map_err(|e|annotation_error(super::error::AnnotationError::BadRequest(e.to_string())))?;
+    newvolim_portable::render::overlays::project_authoring_points(&session,size,controls,&points).map(Json).map_err(|e|annotation_error(super::error::AnnotationError::BadRequest(e)))
 }

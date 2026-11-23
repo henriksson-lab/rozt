@@ -2,6 +2,21 @@
 //! requests may overlap without discarding every completed frame while the user keeps moving.
 use std::collections::VecDeque;
 
+/// The installed socket scene captures server-owned annotation state as well as its wire payload.
+/// Explicit content refreshes must replace that capture even when the payload itself is unchanged;
+/// camera-only requests can continue to reuse its immutable prepared geometry.
+#[derive(Clone, Debug)]
+pub(crate) struct InstalledScene<S> {
+    pub(crate) revision: u64,
+    pub(crate) refresh_revision: u64,
+    pub(crate) scene: S,
+}
+impl<S: PartialEq> InstalledScene<S> {
+    pub(crate) fn matches(&self, scene: &S, refresh_revision: u64) -> bool {
+        self.scene == *scene && self.refresh_revision == refresh_revision
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FramePresentationKey<S, C> {
     pub(crate) scene: S,
@@ -139,6 +154,31 @@ impl FrameAdmissionOrder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_scene_refresh_rebinds_server_owned_annotations_without_camera_churn() {
+        let installed = super::InstalledScene {
+            revision: 42,
+            refresh_revision: 7,
+            scene: "same wire payload",
+        };
+        assert!(
+            installed.matches(&"same wire payload", 7),
+            "camera-only reuse retains geometry"
+        );
+        assert!(
+            !installed.matches(&"same wire payload", 8),
+            "hide/show edits must recapture server annotations"
+        );
+        assert!(
+            !installed.matches(&"new recipe", 7),
+            "wire scene changes also rebind"
+        );
+        assert_eq!(
+            installed.revision, 42,
+            "old revision stays available for explicit retirement"
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -169,6 +169,7 @@ impl Session {
             .map(|layer| MovieLayerState {
                 stable_key: format!("image:{}", layer.instance_id),
                 kind: MovieLayerKind::Image,
+                mesh_style: None,
                 source_dataset: Some(layer.dataset_id.clone()),
                 source_revision: Some(layer.source_revision.clone()),
                 visible: layer.visible,
@@ -186,6 +187,7 @@ impl Session {
                 .map(|layer| MovieLayerState {
                     stable_key: format!("label:{}", layer.summary.name),
                     kind: MovieLayerKind::Label,
+                mesh_style: None,
                     source_dataset: None,
                     source_revision: None,
                     visible: layer.visible,
@@ -203,6 +205,7 @@ impl Session {
                 .map(|layer| MovieLayerState {
                     stable_key: format!("object:{}", layer.summary.name),
                     kind: MovieLayerKind::Object,
+                mesh_style: None,
                     source_dataset: None,
                     source_revision: None,
                     visible: layer.visible,
@@ -224,6 +227,7 @@ impl Session {
                         layer.id
                     ),
                     kind: MovieLayerKind::Annotation,
+                mesh_style: None,
                     source_dataset: None,
                     source_revision: None,
                     visible: layer.visible,
@@ -237,6 +241,7 @@ impl Session {
                 layers.push(MovieLayerState {
                     stable_key: key,
                     kind: MovieLayerKind::Annotation,
+                mesh_style: None,
                     source_dataset: None,
                     source_revision: None,
                     visible,
@@ -272,6 +277,7 @@ impl Session {
                 shade_all_3d: layer.all_3d.shaded(),
             })
             .collect();
+        layers.extend(self.surface_controller().snapshot_states());
         SceneSnapshot {
             camera: MovieCamera {
                 orientation: camera.orientation,
@@ -307,6 +313,7 @@ impl Session {
     }
 
     pub(in crate::app) fn apply_scientific_scene(self, scene: SceneSnapshot, movie_preview: bool) {
+        self.surface_controller().restore_states(&scene.layers);
         if movie_preview
             && self.resources.presentation().renderer().get_untracked() == Renderer::Browser
         {

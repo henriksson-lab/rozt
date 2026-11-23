@@ -60,6 +60,8 @@ pub(super) fn AnnotationControls() -> impl IntoView {
         <div class="card-header section-card-header">
             <button class="card-disclosure" aria-label="Show or hide annotation settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|value| *value = !*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
             <h3>"Annotations"</h3>
+            <button class="plain-button compact-button" aria-label="Add 3D box" disabled=move||session.readonly()||session.editor_target(false).layer.is_none()
+                title="Create a dataset-bound box at the current focus; edit its corners in any pane" on:click=move |_|session.create_box_annotation()>"+ 3D box"</button>
             <Show when=move||session.resources.annotations().loading.get()>
                 <span class="layer-meta busy">{move||session.resources.annotations().loading_count.get().map(|count|format!("drawing {count}…")).unwrap_or_else(||"loading…".into())}</span>
             </Show>
@@ -228,11 +230,12 @@ pub(super) fn AnnotationControls() -> impl IntoView {
                     <label>"Stroke width" <input type="number" min="0" step="0.5" aria-label="Selected stroke width" placeholder="geometric" disabled=move || selected().is_some_and(|item| item.semantic.is_some())
                         prop:value=move || selected().and_then(|item| item.stroke_width).map(|value| value.to_string()).unwrap_or_default()
                         on:change=move |ev| { let width = event_target_value(&ev).parse::<f64>().ok().filter(|value| *value > 0.0); session.edit_selected_annotation(|item| item.stroke_width = width); } /></label>
-                    <label>"Z start" <input type="number" min="0" step="1" aria-label="Selected Z plane" prop:value=move || selected().map(|item| item.plane.z.to_string()).unwrap_or_default()
+                    <super::box_annotations::BoxBoundsEditor/>
+                    <label>"Z start" <input type="number" min="0" step="1" aria-label="Selected Z plane" disabled=move||selected().is_some_and(|a|matches!(a.semantic,Some(newvolim_protocol::AnnotationSemantic::Box3d(_)))) prop:value=move || selected().map(|item| item.plane.z.to_string()).unwrap_or_default()
                         on:change=move |ev| { if let Ok(z) = event_target_value(&ev).parse::<i32>() { session.edit_selected_annotation(|item| item.plane.z = z.max(0)); } } /></label>
-                    <label>"Z span" <input type="number" min="0" step="1" aria-label="Selected Z extent" prop:value=move || selected().map(|item| item.z_extent.to_string()).unwrap_or_default()
+                    <label>"Z span" <input type="number" min="0" step="1" aria-label="Selected Z extent" disabled=move||selected().is_some_and(|a|matches!(a.semantic,Some(newvolim_protocol::AnnotationSemantic::Box3d(_)))) prop:value=move || selected().map(|item| item.z_extent.to_string()).unwrap_or_default()
                         on:change=move |ev| { if let Ok(span) = event_target_value(&ev).parse::<u32>() { session.edit_selected_annotation(|item| item.z_extent = span); } } /></label>
-                    <label>"T span" <input type="number" min="0" step="1" aria-label="Selected time extent" prop:value=move || selected().map(|item| item.t_extent.to_string()).unwrap_or_default()
+                    <label>"T span" <input type="number" min="0" step="1" aria-label="Selected time extent" disabled=move||selected().is_some_and(|a|matches!(a.semantic,Some(newvolim_protocol::AnnotationSemantic::Box3d(_)))) prop:value=move || selected().map(|item| item.t_extent.to_string()).unwrap_or_default()
                         on:change=move |ev| { if let Ok(span) = event_target_value(&ev).parse::<u32>() { session.edit_selected_annotation(|item| item.t_extent = span); } } /></label>
                     <label><input type="checkbox" disabled=move || selected().is_some_and(|item| item.semantic.is_some()) prop:checked=move || selected().is_some_and(|item| item.dense_region)
                         on:change=move |ev| { let dense = event_target_checked(&ev); session.edit_selected_annotation(|item| item.dense_region = dense); } />" Dense region"</label>

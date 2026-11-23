@@ -21,6 +21,31 @@ pub(crate) fn fixed_reference_geometry(
     Ok((transform, [dimensions[0], dimensions[1], dimensions[2]]))
 }
 
+/// One unclipped physical ray with the same fixed reference geometry as scene rendering.
+/// Context picking never allocates a frame-sized ray table or renders an image.
+pub fn portable_scene_world_ray(
+    session: &LocalSession,
+    size: FrameSize,
+    controls: CameraControls,
+    pixel: [u32; 2],
+) -> Result<newvolim_render::PickRay, String> {
+    let (transform, shape) = fixed_reference_geometry(session)?;
+    let ray = demand_world_ray(
+        [shape[2], shape[1], shape[0]],
+        [
+            transform.scale[2] as f32,
+            transform.scale[1] as f32,
+            transform.scale[0] as f32,
+        ],
+        transform,
+        size,
+        controls,
+        pixel,
+    )?;
+    newvolim_render::PickRay::new(ray.origin().map(f64::from), ray.direction().map(f64::from))
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn fitted_session_basis(
     session: &LocalSession,
     controls: CameraControls,

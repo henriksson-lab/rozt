@@ -46,7 +46,8 @@ impl LocalOmeZarrSource {
             .then_some(self.spatial_axes_xyz[xyz] as usize)
     }
 
-    pub(crate) fn spatial_shape(&self, xyz: usize) -> u64 {
+    /// Logical XYZ size, including the virtual singleton Z axis of a 2D source.
+    pub fn spatial_shape(&self, xyz: usize) -> u64 {
         self.spatial_axis(xyz).map_or(1, |axis| self.shape[axis])
     }
 

@@ -663,7 +663,7 @@ impl AnnotationMutationController {
                 annotation.label = annotations.class.get_untracked();
                 annotation.object_type = annotations.object_type.get_untracked();
             }
-            annotation.dense_region = annotations.dense_region.get_untracked()
+            annotation.dense_region = !matches!(annotation.semantic,Some(newvolim_protocol::AnnotationSemantic::Box3d(_))) && annotations.dense_region.get_untracked()
                 && matches!(
                     &annotation.geometry,
                     Geometry::Polygon(_) | Geometry::MultiPolygon(_)

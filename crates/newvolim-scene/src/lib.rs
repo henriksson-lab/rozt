@@ -60,3 +60,6 @@ pub use error::SceneError;
 
 #[cfg(test)]
 mod tests;
+
+mod mesh_display;
+pub use mesh_display::{mesh_layer_state, apply_mesh_layer_state};

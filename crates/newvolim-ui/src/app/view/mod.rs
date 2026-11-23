@@ -21,9 +21,13 @@ pub(in crate::app) mod raw_plane_components;
 pub(in crate::app) mod raw_plane_surface;
 pub(in crate::app) mod ribbon;
 mod sidebar_annotations;
+pub(in crate::app) mod box_annotations;
+pub(in crate::app) mod source_axis_gizmo;
 pub(in crate::app) mod sidebar_components;
 mod sidebar_feature_cards;
 mod sidebar_saved_views;
 pub(in crate::app) mod slice_pane;
 pub(in crate::app) mod surface_controls;
 pub(in crate::app) mod workspace_components;
+
+pub(in crate::app) mod scene_context_menu;

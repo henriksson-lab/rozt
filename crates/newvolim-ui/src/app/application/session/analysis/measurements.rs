@@ -647,6 +647,7 @@ impl Session {
         self.label_inspection.open_context(
             [x, y, z],
             client,
+            self.scene_context().admission(),
             Callback::new(move |(name, item): (String, serde_json::Value)| {
                 self.store_selected_object(&name, item)
             }),

@@ -18,6 +18,8 @@
 //! poor way to say it. That is a deviation, and the group attributes record it
 //! so a reader is told rather than left to infer.
 
+pub mod box3d;
+pub mod axis_gizmo;
 mod document;
 pub use document::Annotation;
 pub use document::AnnotationContent;
@@ -36,6 +38,7 @@ impl AnnotationContent<'_> {
             Self::Geometry(_) => AnnotationContentKind::Geometry,
             Self::Landmark(_) => AnnotationContentKind::Landmark,
             Self::Graph(_) => AnnotationContentKind::Graph,
+            Self::Box3d(_) => AnnotationContentKind::Box3d,
         }
     }
 }

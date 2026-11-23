@@ -125,7 +125,7 @@ pub fn pick_native_portable_annotation_for_session_with_extensions(
         &physical_rays,
         extensions,
     )?;
-    pick_session_in_route_frame(&frame, index, session)
+    pick_session_in_route_frame(&frame, index, session, &root, size, controls)
 }
 
 pub fn pick_native_portable_scene_annotation_for_session(
@@ -172,13 +172,27 @@ pub fn pick_native_portable_scene_annotation_for_session_with_extensions(
         rays: receipt.rays,
         renderer: receipt.renderer,
     };
-    pick_session_in_route_frame(&frame, index, session)
+    let root = session
+        .dataset_root()
+        .ok_or("scene graph picking requires dataset identity")?;
+    let controls = CameraControls {
+        focus_xyz: request.draw.focus_xyz,
+        orientation: request.draw.orientation,
+        orbit_delta: [request.draw.orbit_x, request.draw.orbit_y],
+        zoom: request.draw.zoom,
+    }
+    .validate()
+    .map_err(|e| e.to_string())?;
+    pick_session_in_route_frame(&frame, index, session, &root, size, controls)
 }
 
 fn pick_session_in_route_frame(
     frame: &RouteFrame,
     index: usize,
     session: &LocalSession,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
 ) -> Result<Option<AnnotationPickPayload>, String> {
     let maximum = f64::from(
         *frame
@@ -191,11 +205,54 @@ fn pick_session_in_route_frame(
         .rays
         .get(index)
         .ok_or_else(|| "the route frame omitted the requested pixel ray".to_owned())?;
-    let sparse = super::overlays::depth_aware_annotation_batch_pick(
+    let physical = newvolim_render::pick_annotation_primitive_batch_where(
         session.annotation_primitives(),
         ray,
         maximum,
-    )?;
+        |id| session.graph_volume_mode(id).is_none(),
+    )
+    .map_err(|e| e.to_string())?
+    .map(|hit| AnnotationPickPayload {
+        annotation_id: hit.annotation_id.0,
+        distance: hit.distance,
+    });
+    let pixel = [
+        (index % size.width as usize) as u32,
+        (index / size.width as usize) as u32,
+    ];
+    let palace_ray = palace_frame::camera_ray_for_local_zarr(root, size, controls, pixel)
+        .map_err(|e| e.to_string())?;
+    let factor = session
+        .palace_ray_to_physical(
+            palace_ray.origin.map(f64::from),
+            palace_ray.direction.map(f64::from),
+        )
+        .map_err(|e| e.to_string())?
+        .physical_distance_per_palace_unit;
+    let screen = super::overlays::screen_graph_pick(
+        session,
+        root,
+        size,
+        controls,
+        pixel,
+        (maximum / factor) as f32,
+    )?
+    .map(|mut hit| {
+        hit.distance *= factor;
+        hit
+    });
+    let sparse = match (physical, screen) {
+        (Some(a), Some(b)) => Some(
+            if a.distance < b.distance
+                || (a.distance == b.distance && a.annotation_id < b.annotation_id)
+            {
+                a
+            } else {
+                b
+            },
+        ),
+        (a, b) => a.or(b),
+    };
     let mesh = session
         .pick_world_mesh_annotation(ray, maximum)
         .map_err(|error| error.to_string())?

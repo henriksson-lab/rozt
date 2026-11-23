@@ -628,7 +628,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         .annotations
                         .active()
                         .into_iter()
-                        .filter(|item| item.at_orthogonal_plane(plane, cut, timepoint))
+                        .filter(|item| !matches!(item.semantic,Some(newvolim_protocol::AnnotationSemantic::Box3d(_))) && item.at_orthogonal_plane(plane, cut, timepoint))
                         .collect::<Vec<_>>();
                     let selected = session
                         .resources
@@ -1277,6 +1277,11 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         {}
     };
     let on_context = move |ev: web_sys::MouseEvent| {
+        ev.prevent_default();
+        session.scene_context().close();
+        session.resources.measurements().apply(
+            crate::app::services::measurement_store::MeasurementCommand::ObjectContextClosed,
+        );
         let Some(projection) = projection() else {
             return;
         };
@@ -1413,14 +1418,20 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     menu,
                 ),
             );
-        } else if labels_enabled && at[0] >= 0.0 && at[1] >= 0.0 {
-            ev.prevent_default();
-            let cut_axis = plane.axes().2;
-            let xyz = plane.frame().plane_to_xyz(
-                [at[0].floor() as u32, at[1].floor() as u32],
-                session.resources.workspace().crosshair.get_untracked()[cut_axis],
-            );
-            session.open_label_context(xyz[0], xyz[1], xyz[2], [ev.client_x(), ev.client_y()]);
+        } else {
+            let (h_axis, v_axis, cut_axis) = plane.axes();
+            let mut voxel = [0.; 3];
+            voxel[h_axis] = at[0];
+            voxel[v_axis] = at[1];
+            voxel[cut_axis] = f64::from(render_cut.get_untracked()) + 0.5;
+            session.scene_context().open_plane(session, [ev.client_x(), ev.client_y()], plane, voxel);
+            if labels_enabled && at[0] >= 0.0 && at[1] >= 0.0 {
+                let xyz = plane.frame().plane_to_xyz(
+                    [at[0].floor() as u32, at[1].floor() as u32],
+                    render_cut.get_untracked(),
+                );
+                session.open_label_context(xyz[0], xyz[1], xyz[2], [ev.client_x(), ev.client_y()]);
+            }
         }
     };
     view! {
@@ -1487,7 +1498,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     let active = Some(layer.id) == active_id;
                     let style = if active { current_style.clone() } else { saved_styles.get(&layer.id).cloned().unwrap_or_default() };
                     layer.annotations.into_iter().filter_map(move |item| {
-                        let enabled = if item.semantic.is_some() {
+                        let enabled = if matches!(item.semantic,Some(newvolim_protocol::AnnotationSemantic::Landmark(_))) {
                             landmarks_enabled
                         } else {
                             annotations_enabled
@@ -1495,17 +1506,21 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         if !enabled {
                             return None;
                         }
-                        let item = session.annotation_display_copy(item)?;
+                        let box_geometry=if let Some(newvolim_protocol::AnnotationSemantic::Box3d(bounds))=&item.semantic {
+                            if item.plane.t!=timepoint {return None;}
+                            Some(session.box_slice_geometry(bounds,plane,cut as f64)?)
+                        } else {None};
+                        let item = if box_geometry.is_some() {item} else {session.annotation_display_copy(item)?};
                         if !style.filter.as_ref().is_none_or(|name| &item.label == name) {
                             return None;
                         }
                         let owning_plane = item.orthogonal_plane == plane && item.semantic.is_none();
-                        let geometry = instance_annotations::landmark_plane_geometry(&item,
+                        let geometry = box_geometry.or_else(||instance_annotations::landmark_plane_geometry(&item,
                             plane,
                             cut as f64,
                             timepoint,
                             style.slab.max(0.5),
-                        )?;
+                        ))?;
                         if owning_plane && annotation_z_fade(&item, cut, style.slab) <= 0.0 {
                             return None;
                         }
@@ -1644,6 +1659,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         viewBox=format!("0 0 {} {}", shape[h_axis], shape[plane.axes().1]) preserveAspectRatio="none">
                         {annotations_enabled.then(|| view! { <PeerAnnotations plane=plane scale=scale/> })}
                         {vessel_trace_preview(plane, scale)}
+                        <super::box_annotations::BoxSliceHandles plane=plane pixel_radius=pixel_radius/>
                         {visible.into_iter().map(|(active, item, style, owning_plane)| {
                             // A typed landmark has one authoritative spatial position and is
                             // projected into every orthogonal pane.  Its compatibility GeoJSON

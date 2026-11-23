@@ -71,7 +71,7 @@ impl AnnotationLayer {
             .iter()
             .map(|item| {
                 item.semantic.as_ref().and_then(|semantic| match semantic {
-                    newvolim_protocol::AnnotationSemantic::Graph(_) => None,
+                    newvolim_protocol::AnnotationSemantic::Graph(_) | newvolim_protocol::AnnotationSemantic::Box3d(_) => None,
                     newvolim_protocol::AnnotationSemantic::Landmark(landmark) => landmark
                         .landmark_id
                         .strip_prefix("landmark-")
@@ -325,6 +325,13 @@ impl AnnotationLayer {
                     || graph.coordinate_system.source_revision != self.source_revision
                 {
                     return Err("trace graph coordinate system does not identify its source dataset revision".into());
+                }
+                Ok(())
+            }
+            (AnnotationLayerKind::Annotation, Some(newvolim_protocol::AnnotationSemantic::Box3d(bounds))) => {
+                bounds.validate()?;
+                if bounds.dataset_id != self.dataset_id || bounds.source_revision != self.source_revision {
+                    return Err("box source does not identify its owning dataset revision".into());
                 }
                 Ok(())
             }
