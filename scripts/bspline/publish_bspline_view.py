@@ -36,6 +36,8 @@ def main() -> int:
     parser.add_argument("--zoom", type=float, default=1.0)
     parser.add_argument("--hide-primary", action="store_true")
     parser.add_argument("--bookmark")
+    parser.add_argument("--instance-color", action="append", default=[], metavar="LABEL=RRGGBB",
+                        help="colour of a channel of the displaced layer, e.g. C2=ffffff (repeatable)")
     arguments = parser.parse_args()
     origin = arguments.origin.rstrip("/")
     primary = next(layer for layer in http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/channels")
@@ -44,10 +46,12 @@ def main() -> int:
     shape = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/image")["voxelShapeXyz"]
     z = arguments.cut_z + 0.5 if arguments.cut_z is not None else shape[2] / 2
     focus = [shape[0] / 2, shape[1] / 2, z]
+    colors = {k: [int(v[i:i + 2], 16) for i in (0, 2, 4)]
+              for k, v in (c.split("=", 1) for c in arguments.instance_color)}
     field = json.loads(pathlib.Path(arguments.field).read_text()) if arguments.field else None
     if arguments.bookmark:
         token = shared_view(origin, primary, instance, primary_visible=not arguments.hide_primary,
-                            focus=focus, field=field, zoom=arguments.zoom)
+                            focus=focus, field=field, zoom=arguments.zoom, instance_colors=colors)
         snapshot = http(origin, "GET", f"/v1/shared-views/{q(token)}")["snapshot"]
         # The viewer lists bookmarks under the dataset's catalog route name (its legacy name
         # when one exists), not under the canonical ID.
@@ -60,7 +64,7 @@ def main() -> int:
                           "url": f"{origin}/?dataset={urllib.parse.quote(primary['datasetId'])}"}))
         return 0
     token = shared_view(origin, primary, instance, primary_visible=not arguments.hide_primary,
-                        focus=focus, field=field, zoom=arguments.zoom)
+                        focus=focus, field=field, zoom=arguments.zoom, instance_colors=colors)
     print(json.dumps({"sharedView": token, "url": f"{origin}/?sharedView={token}",
                       "primary": primary["datasetId"], "instance": instance}))
     return 0

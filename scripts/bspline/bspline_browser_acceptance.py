@@ -188,7 +188,8 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 primary_visible: bool, focus: list[float], field: dict[str, Any] | None,
                 pane_preset: str = "pane.volume-review", zoom: float = 1.0,
                 primary_window: list[float] | None = None,
-                instance_window: list[float] | None = None) -> str:
+                instance_window: list[float] | None = None,
+                instance_colors: dict[str, list[int]] | None = None) -> str:
     """Publish an immutable shared view with the two-layer stack and return its token."""
     upper_rev = http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["sourceRevision"]
     identity = {"rotationXyzw": [0, 0, 0, 1], "translationXyz": [0, 0, 0]}
@@ -208,7 +209,7 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 {"stableKey": "image:upper", "kind": "image", "visible": True, "opacity": 1.0},
             ],
             "slicesXyz": focus,
-            "channels": [] if primary_window is None and instance_window is None else [
+            "channels": [] if primary_window is None and instance_window is None and not instance_colors else [
                 {"datasetId": primary["datasetId"], "layerKey": "image:primary",
                  "channelName": channel.get("label"), "sourceIndexFallback": channel["sourceIndex"],
                  "enabled": channel["enabled"], "volumeEnabled": True,
@@ -220,7 +221,7 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 {"datasetId": instance_dataset, "layerKey": "image:upper",
                  "channelName": channel.get("label"), "sourceIndexFallback": channel["sourceIndex"],
                  "enabled": channel["enabled"], "volumeEnabled": True,
-                 "color": [c / 255 for c in channel["colorSrgb"]],
+                 "color": [c / 255 for c in (instance_colors or {}).get(channel.get("label"), channel["colorSrgb"])],
                  "window": instance_window or [channel["windowStart"], channel["windowEnd"]],
                  "opacity": channel["opacity"], "inverted": channel["inverted"],
                  "renderingMode": "volume"}
@@ -309,6 +310,15 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
               try {Object.defineProperty(navigator,'clipboard',{configurable:true,value:clipboard});}
               catch(_error){globalThis.__roztClipboardInstallFailed=true;}
               globalThis.__roztAcceptanceClipboard='';
+              // Record the page's view scope so API checks can act on the UI's own live session.
+              const fetch0=globalThis.fetch.bind(globalThis);
+              globalThis.fetch=(input,init)=>{
+                try { for (const h of [init&&init.headers, input&&input.headers]) {
+                        const v=h&&(h.get?h.get('x-rozt-view'):h['x-rozt-view']);
+                        if(v) globalThis.__roztViewScope=v; }
+                      const m=String(input&&input.url||input).match(/[?&]viewScope=([^&]+)/);
+                      if(m) globalThis.__roztViewScope=decodeURIComponent(m[1]); } catch(_error) {}
+                return fetch0(input,init); };
             })();"""},
         )
         started = time.monotonic()
@@ -348,6 +358,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                               field, arguments.save_images, "initial",
                               require_warp=not arguments.oracle_primary)
         report["panes"] = panes
+        report["cardInitial"] = card_fold_state(client)
+        report["initialMaxJacobianEntry"] = None if field is None else field.max_jacobian_entry()
         report["diagnosticsSummary"] = {
             "warpVolumeUploads": diagnostics.get("warpVolumeUploads"),
             "warpFieldUploads": diagnostics.get("warpFieldUploads"),
@@ -359,9 +371,12 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         if arguments.drag:
             report["drag"] = drag_test(client, arguments, origin, reference, target, channel,
                                        window, field)
+            report["drag"]["cardAfter"] = card_fold_state(client)
             if arguments.edit_actions and not report["drag"].get("error"):
                 report["editActions"] = edit_actions_test(client, arguments, origin, reference,
                                                           target, channel, window, field)
+        if arguments.clamp_test:
+            report["clamp"] = clamp_test(client, arguments, origin, reference, target, channel, window)
         if arguments.screenshot:
             # Expand the displaced layer's card so its controls are visible, then capture.
             acc.evaluate(client, r"""(() => {
@@ -405,6 +420,44 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                 d = pane["displaced"]
                 if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
                     problems.append(f"after drag {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+    clamp = report.get("clamp")
+    if arguments.clamp_test:
+        limit = bspline_v1.MAX_JACOBIAN_ENTRY
+        if not clamp or clamp.get("error"):
+            problems.append(f"clamp test failed: {clamp and clamp.get('error')}")
+        else:
+            if len(clamp["changedKnots"]) != 1:
+                problems.append(f"clamped drag changed {len(clamp['changedKnots'])} knots")
+            if clamp["savedMaxJacobianEntry"] > limit * (1 + 1e-9):
+                problems.append(f"clamped drag saved a fold bound {clamp['savedMaxJacobianEntry']:.4f} > {limit}")
+            if not (clamp["cardAfter"] or {}).get("clamped"):
+                problems.append("card does not show the clamped knot")
+            mid, end = clamp["track"][0], clamp["track"][-1]
+            if mid["handle"] and end["handle"] and math.dist(mid["handle"], end["handle"]) > 1.5:
+                problems.append(f"knot kept following the pointer past the limit ({math.dist(mid['handle'], end['handle']):.1f} px)")
+            for pane in clamp["panes"]:
+                d = pane["displaced"]
+                if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                    problems.append(f"after clamped drag {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+            if not clamp["panes"]:
+                problems.append("after clamped drag: no warped pane to compare")
+            api = clamp.get("api") or {}
+            if (api.get("multiKnot") or {}).get("status") != 400:
+                problems.append(f"server accepted a multi-knot folding grid: {api.get('multiKnot')}")
+            single = api.get("singleKnot") or {}
+            if single.get("status") != 200 or single.get("maxJacobianEntry", 1e9) > limit * (1 + 1e-9):
+                problems.append(f"server did not clamp a single-knot API edit: {single}")
+    if arguments.expect_exceeds:
+        if not (report.get("cardInitial") or {}).get("exceeds"):
+            problems.append("card does not mark the loaded field as exceeding the fold limit")
+        if (report.get("initialMaxJacobianEntry") or 0) <= bspline_v1.MAX_JACOBIAN_ENTRY:
+            problems.append("--expect-exceeds: the loaded field does not exceed the limit")
+    if arguments.expect_unclamped and report.get("drag"):
+        drag = report["drag"]
+        if (drag.get("cardAfter") or {}).get("clamped"):
+            problems.append("a drag within the fold limit was marked clamped")
+        if drag.get("savedMaxJacobianEntry") is not None and drag["savedMaxJacobianEntry"] >= bspline_v1.MAX_JACOBIAN_ENTRY:
+            problems.append("--expect-unclamped: the drag reached the fold limit")
     for step in report.get("editActions") or []:
         if step.get("error"):
             problems.append(f"{step['action']}: {step['error']}")
@@ -419,6 +472,118 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"after {step['action']}: no warped pane to compare")
     report["problems"] = problems
     return report
+
+
+def card_fold_state(client) -> dict[str, Any]:
+    """The displaced layer card's fold status line: bound text, exceeds and clamped markers."""
+    return acc.evaluate(client, r"""(() => {
+      const line=document.querySelector('.deformation-controls .deformation-fold');
+      return {text: line ? line.textContent.trim() : null,
+              exceeds: !!document.querySelector('.deformation-controls .deformation-exceeds'),
+              clamped: document.querySelector('.deformation-controls .deformation-clamped')?.textContent.trim() || null};
+    })()""")
+
+
+def knot_handles(client) -> list[dict[str, Any]]:
+    return acc.evaluate(client, r"""(() => [...document.querySelectorAll('.deformation-knot')]
+      .map(n=>{const r=n.getBoundingClientRect();
+        return {x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,
+                title:n.querySelector('title')?.textContent||''};})
+      .filter(k=>k.w>0))()""")
+
+
+def clamp_test(client, arguments, origin, reference, target, channel, window):
+    """Drag the XY knot nearest the pane centre far beyond the fold limit. The knot must stop at
+    the limit, the card must say it is clamped, the saved grid must satisfy the bound with one
+    changed knot, and the panes must match the saved grid. Then check that the server applies the
+    same rule to API edits (one knot clamped, a multi-knot folding grid rejected)."""
+    limit = bspline_v1.MAX_JACOBIAN_ENTRY
+    def saved_record():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+    before = saved_record()
+    before_rev = before and before["layer"]["deformation"]["revision"]
+    live_before = acc.evaluate(client, f"""(async () => {{
+      const r=await fetch('/v1/datasets/{q(arguments.primary)}/deformations',{{headers:{{'x-rozt-view':globalThis.__roztViewScope||''}}}}); const d=await r.json();
+      return d.live.find(l=>l.datasetId==={json.dumps(arguments.instance)}); }})()""", await_promise=True)
+    start_field = bspline_v1.BSplineDisplacement.from_json(live_before["deformation"]["field"])
+    enabled = acc.evaluate(client, r"""(() => {
+      const edit=[...document.querySelectorAll('.deformation-controls label')].find(l=>l.textContent.trim().startsWith('Edit'));
+      if(!edit) return false; const box=edit.querySelector('input'); if(!box.checked) box.click(); return box.checked; })()""")
+    if not enabled:
+        return {"error": "no Edit control"}
+    time.sleep(0.5)
+    anchors = acc.dom_geometry(client)["anchors"]
+    xy = anchors[0]
+    cx, cy = xy["left"] + xy["width"] / 2, xy["top"] + xy["height"] / 2
+    knots = [k for k in knot_handles(client) if xy["left"] < k["x"] < xy["left"] + xy["width"]
+             and xy["top"] < k["y"] < xy["top"] + xy["height"]]
+    knot = min(knots, key=lambda k: (k["x"] - cx) ** 2 + (k["y"] - cy) ** 2)
+    title_prefix = knot["title"].split("|")[0].strip()
+    dx, dy = 260.0, -170.0
+    steps = 40
+    track = []
+    client.command("Input.dispatchMouseEvent", {"type": "mousePressed", "x": knot["x"], "y": knot["y"],
+                                                  "button": "left", "buttons": 1, "clickCount": 1})
+    for step in range(1, steps + 1):
+        px, py = knot["x"] + dx * step / steps, knot["y"] + dy * step / steps
+        client.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py,
+                                                      "button": "left", "buttons": 1})
+        time.sleep(1 / 60)
+        if step in (steps // 2, steps):
+            time.sleep(0.2)
+            handle = next((k for k in knot_handles(client) if k["title"].startswith(title_prefix)), None)
+            track.append({"step": step, "pointer": [px, py], "handle": handle and [handle["x"], handle["y"]],
+                          "card": card_fold_state(client)})
+    client.command("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": knot["x"] + dx,
+                                                  "y": knot["y"] + dy, "button": "left", "buttons": 0,
+                                                  "clickCount": 1})
+    deadline = time.monotonic() + 20
+    record = before
+    while time.monotonic() < deadline:
+        record = saved_record()
+        if record and record["layer"]["deformation"]["revision"] != before_rev:
+            break
+        time.sleep(0.25)
+    if not record or record["layer"]["deformation"]["revision"] == before_rev:
+        return {"error": "clamped drag was not persisted", "track": track}
+    saved = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+    changed = np.argwhere(np.abs(saved.ctrl - start_field.ctrl).max(axis=0) > 1e-6).tolist()
+    diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+    canvas = canvas_image(client)
+    panes = compare_panes(client, latest_presented(diagnostics), canvas, reference, target, channel,
+                          window, saved, arguments.save_images, "after-clamped-drag")
+    result: dict[str, Any] = dict(
+        knot=knot, pointerDeltaCss=[dx, dy], track=track, cardAfter=card_fold_state(client),
+        changedKnots=changed, savedReason=record.get("reason"),
+        savedMaxJacobianEntry=saved.max_jacobian_entry(), limit=limit,
+        changedControlUm=[float(v) for v in (saved.ctrl - start_field.ctrl)[:, changed[0][0], changed[0][1]]] if len(changed) == 1 else None,
+        panes=panes,
+    )
+    # Server rule for API edits, issued from the browser's own session (same live layer).
+    api = acc.evaluate(client, f"""(async () => {{
+      const base='/v1/datasets/{q(arguments.primary)}';
+      const scope=globalThis.__roztViewScope||'';
+      const csrf=(document.cookie.split('; ').find(c=>c.startsWith('rozt_csrf='))||'').slice(10);
+      const live=(await (await fetch(base+'/deformations',{{headers:{{'x-rozt-view':scope}}}})).json()).live.find(l=>l.datasetId==={json.dumps(arguments.instance)});
+      const put=async field=>{{const r=await fetch(base+'/layers/'+live.layerId+'/deformation',{{method:'PUT',
+        headers:{{'content-type':'application/json','x-rozt-view':scope,'x-rozt-csrf':csrf}},body:JSON.stringify({{field,reason:'acceptance api clamp'}})}});
+        return {{status:r.status, body:await r.text()}};}};
+      const field=live.deformation.field;
+      const one=JSON.parse(JSON.stringify(field)); one.ctrl_um[0][1][1]+=50000;
+      const two=JSON.parse(JSON.stringify(field)); two.ctrl_um[0][1][1]+=50000; two.ctrl_um[1][5][4]-=50000;
+      const a=await put(two); const b=await put(one);
+      let clampedField=null; try {{ clampedField=JSON.parse(b.body).find(l=>l.datasetId==={json.dumps(arguments.instance)}).deformation.field; }} catch(e) {{}}
+      return {{multiKnot:{{status:a.status, body:a.body.slice(0,400)}}, singleKnot:{{status:b.status}}, clampedField}};
+    }})()""", await_promise=True)
+    clamped_field = api.pop("clampedField", None)
+    if clamped_field:
+        f = bspline_v1.BSplineDisplacement.from_json(clamped_field)
+        api["singleKnot"]["maxJacobianEntry"] = f.max_jacobian_entry()
+        api["singleKnot"]["knot11XUm"] = float(f.ctrl[0, 1, 1])
+    result["api"] = api
+    return result
 
 
 def edit_actions_test(client, arguments, origin, reference, target, channel, window, field):
@@ -505,7 +670,7 @@ def drag_test(client, arguments, origin, reference, target, channel, window, fie
     inside = [k for k in knots if xy["left"] < k["x"] < xy["left"] + xy["width"]
               and xy["top"] < k["y"] < xy["top"] + xy["height"]]
     knot = min(inside or knots, key=lambda k: (k["x"] - cx) ** 2 + (k["y"] - cy) ** 2)
-    dx, dy = 25.0, -15.0
+    dx, dy = arguments.drag_delta
     timings = []
     client.command("Input.dispatchMouseEvent", {"type": "mousePressed", "x": knot["x"], "y": knot["y"],
                                                   "button": "left", "buttons": 1, "clickCount": 1})
@@ -545,6 +710,7 @@ def drag_test(client, arguments, origin, reference, target, channel, window, fie
     pct = lambda values, p: float(np.percentile(values, p)) if values else None
     return dict(
         knot=knot, pointerDeltaCss=[dx, dy], changedKnots=changed.tolist(),
+        savedMaxJacobianEntry=new_field.max_jacobian_entry(),
         savedRevision=saved[-1]["layer"]["deformation"]["revision"],
         savedReason=saved[-1].get("reason"),
         maxControlChangeUm=float(np.abs(new_field.ctrl - field.ctrl).max()),
@@ -631,6 +797,14 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--interaction", action="store_true")
     parser.add_argument("--drag", action="store_true")
+    parser.add_argument("--drag-delta", type=float, nargs=2, default=[25.0, -15.0],
+                        help="CSS px pointer movement of --drag (the default exceeds the fold limit)")
+    parser.add_argument("--expect-unclamped", action="store_true",
+                        help="--drag stays within the fold limit: it must not be clamped")
+    parser.add_argument("--clamp-test", action="store_true",
+                        help="drag a knot far beyond the fold limit and check the clamp (UI and server)")
+    parser.add_argument("--expect-exceeds", action="store_true",
+                        help="the loaded field exceeds the fold limit: the card must mark it")
     parser.add_argument("--edit-actions", action="store_true",
                         help="after --drag, test the layer card's Undo, Zero and Reset to file")
     parser.add_argument("--zoom", type=float, default=1.0)
