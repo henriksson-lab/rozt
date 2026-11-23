@@ -302,10 +302,19 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
             <Show when=move || !pane_axis_sliders() || session.resources.workspace().timepoint_count.get().gt(&1)>
                 <AxisSliders/>
             </Show>
-            #[cfg(feature = "ui-pane-profile")]
-            <Show when=move || session.resources.presentation().pane_preset().get() != PanePreset::TwoDProfile>
-                <LineProfilePanel/>
-            </Show>
+            {
+                // A cfg attribute directly in `view!` is rendered as text, not applied.
+                #[cfg(feature = "ui-pane-profile")]
+                let profile = view! {
+                    <Show when=move || session.resources.presentation().pane_preset().get() != PanePreset::TwoDProfile>
+                        <LineProfilePanel/>
+                    </Show>
+                }
+                .into_any();
+                #[cfg(not(feature = "ui-pane-profile"))]
+                let profile = ().into_any();
+                profile
+            }
             <Show when=move||session.resources.measurements().review_undo_toast().get().is_some()>
                 {move||session.resources.measurements().review_undo_toast().get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.resources.measurements().apply(MeasurementCommand::ReviewUndoDismissed)>"×"</button></div>}})}
             </Show>
