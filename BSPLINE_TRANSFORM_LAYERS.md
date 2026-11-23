@@ -443,7 +443,8 @@ branch build.
 | WIP: `test_box_annotation_browser.cjs` | PASS (create, 3D/slice drag commit once, Escape, XZ/YZ handles, Undo, reload) |
 | WIP: 2D context menu | opens with channel/opacity/colour controls; `test_plane_context_browser.cjs` needs a red+green fixture and is not applicable to this data |
 
-Defects found (present identically on the branch build, so not caused by the merge):
+Defects found (present identically on the branch build, so not caused by the merge; fixed
+below):
 
 * **Undo** in the layer card does nothing and stays disabled after a knot drag, and
   **Reset to file** POSTs `.../datasets/<primary name>/layers/1/deformation/reload` and gets 400,
@@ -455,3 +456,36 @@ Defects found (present identically on the branch build, so not caused by the mer
   (`view/workspace_components.rs:305`, since 2026-11-02).
 
 Evidence: `/big/henriksson/temp/rozt-bspline-main/evidence/` (reports) and `.../smoke/`.
+
+### Fixes and re-run (2026-11-23)
+
+* 3a7d7c9: the layer card is keyed by instance and outlives scene reinstalls that renumber layer
+  ids; its Undo / Reset to file / Zero / Download now resolve the instance's current layer id.
+* 81a47c9: undo stacks (128 per layer) are keyed by primary dataset + instance, not layer id.
+* 06f7064: `AnnotationSemantic::Box3d(_) => None` in the protocol test (a box has no annotation
+  coordinate system); `cargo test --release -p newvolim-protocol` compiles, 104 passed.
+* e5f5289: the `ui-pane-profile` gate moved from inside `view!` (where it rendered as text and
+  gated nothing) into a Rust block; the page no longer contains the text.
+* 80f2d4a: `bspline_browser_acceptance.py --edit-actions` presses Undo, Zero, Reset to file,
+  Undo, Undo after the drag and checks the saved grid and pixels after each.
+
+Re-run on the rebuilt release UI (server unchanged), `127.0.0.1:9877`, fresh state, DPR 1. With
+the stray text gone the panes are 8 px taller at the default 1600x1000 viewport, so the numbers
+below use `--height 985`, which reproduces the earlier pane geometry exactly:
+
+| step | saved record | XY / XZ / YZ mismatch vs expected grid |
+|---|---|---|
+| initial (file grid) | - | 0.09 / 0.44 / 0.20 % (controls 50.3 / 38.0 / 44.7 %) |
+| knot drag | `knot drag`, one knot (3, 2) | 0.04 / 0.00 / 0.78 % vs saved grid |
+| Undo | `undo`, equals file grid | 0.09 / 0.44 / 0.20 % (as initial); Undo disabled again |
+| Zero | `zero field`, all zero | 0.00 / 0.00 / 0.03 % vs zero grid |
+| Reset to file | `reset to sidecar`, equals file grid | 0.09 / 0.44 / 0.20 % |
+| Undo | `undo`, all zero | 0.00 / 0.00 / 0.03 % |
+| Undo | `undo`, equals file grid | 0.09 / 0.44 / 0.20 % |
+
+Saved grids match the expected grid exactly (max difference 0 um) at every step. At the
+default 1000 px viewport height the same sequence passes all functional checks, but the YZ pane
+is at 1.10 % mismatch (limit 1 %): 81 of its 100 mismatching pixels lie in one pixel row, a
+nearest-neighbour tie where pixel centres fall on a voxel border at the new camera offset, not a
+rendering error. `test_box_annotation_browser.cjs` still passes.
+
