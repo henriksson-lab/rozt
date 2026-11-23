@@ -41,6 +41,15 @@ pub(in crate::app) struct DeformationEditor {
     edit: RwSignal<bool>,
     /// |D| tint scale in micrometres; 0 disables the tint.
     tint_um: RwSignal<f32>,
+    /// Knot handle size multiplier.
+    knot_size: RwSignal<f64>,
+    /// Image instance the Deform tools act on; `None` = the first visible displaced layer.
+    target: RwSignal<Option<String>>,
+    /// Incremented to ask the ribbon to show the Deform tab.
+    open_requests: RwSignal<u64>,
+    /// Incremented whenever an undo or redo stack changes (button state).
+    history: RwSignal<u64>,
+    redo: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
     hovered: RwSignal<Option<(u64, usize, usize)>>,
     /// `(instance, i, j)` of a knot held at the fold limit by the latest drag.
     clamped: RwSignal<Option<(String, usize, usize)>>,
@@ -59,6 +68,11 @@ impl DeformationEditor {
             show_arrows: RwSignal::new(true),
             edit: RwSignal::new(false),
             tint_um: RwSignal::new(0.0),
+            knot_size: RwSignal::new(1.0),
+            target: RwSignal::new(None),
+            open_requests: RwSignal::new(0),
+            history: RwSignal::new(0),
+            redo: StoredValue::new_local(HashMap::new()),
             hovered: RwSignal::new(None),
             clamped: RwSignal::new(None),
             undo: StoredValue::new_local(HashMap::new()),
@@ -92,11 +106,79 @@ impl DeformationEditor {
     }
 
     pub(in crate::app) fn can_undo(self, session: Session, layer_id: u64) -> bool {
+        self.history.track();
         let Some(key) = undo_key(session, layer_id) else {
             return false;
         };
         self.undo
             .with_value(|undo| undo.get(&key).is_some_and(|stack| !stack.is_empty()))
+    }
+
+    pub(in crate::app) fn can_redo(self, session: Session, layer_id: u64) -> bool {
+        self.history.track();
+        let Some(key) = undo_key(session, layer_id) else {
+            return false;
+        };
+        self.redo
+            .with_value(|redo| redo.get(&key).is_some_and(|stack| !stack.is_empty()))
+    }
+
+    /// Show the Deform ribbon tab (for links from the layer card).
+    pub(in crate::app) fn request_open(self) {
+        self.open_requests.update(|value| *value += 1);
+    }
+
+    /// Reactive count of "show the Deform tab" requests.
+    pub(in crate::app) fn open_requests(self) -> u64 {
+        self.open_requests.get()
+    }
+
+    pub(in crate::app) fn open_requests_untracked(self) -> u64 {
+        self.open_requests.get_untracked()
+    }
+
+    pub(in crate::app) fn target(self) -> Option<String> {
+        self.target.get()
+    }
+
+    pub(in crate::app) fn set_target(self, instance: Option<String>) {
+        self.target.set(instance);
+    }
+
+    pub(in crate::app) fn show_knots(self) -> bool {
+        self.show_knots.get()
+    }
+
+    pub(in crate::app) fn set_show_knots(self, value: bool) {
+        self.show_knots.set(value);
+    }
+
+    pub(in crate::app) fn show_arrows(self) -> bool {
+        self.show_arrows.get()
+    }
+
+    pub(in crate::app) fn set_show_arrows(self, value: bool) {
+        self.show_arrows.set(value);
+    }
+
+    pub(in crate::app) fn editing(self) -> bool {
+        self.edit.get()
+    }
+
+    pub(in crate::app) fn set_editing(self, value: bool) {
+        self.edit.set(value);
+    }
+
+    pub(in crate::app) fn set_tint_um(self, value: f32) {
+        self.tint_um.set(value.max(0.0));
+    }
+
+    pub(in crate::app) fn knot_size(self) -> f64 {
+        self.knot_size.get()
+    }
+
+    pub(in crate::app) fn set_knot_size(self, value: f64) {
+        self.knot_size.set(value.clamp(0.25, 4.0));
     }
 }
 
@@ -138,11 +220,17 @@ fn reference_layer(layers: &[LayerChannelSummary]) -> Option<&LayerChannelSummar
         .or_else(|| layers.first())
 }
 
-/// The editable layer: the first visible layer with a displacement field.
-pub(in crate::app) fn editable_layer(layers: &[LayerChannelSummary]) -> Option<&LayerChannelSummary> {
-    layers
-        .iter()
-        .find(|layer| layer.visible && layer.deformation.is_some())
+/// The editable layer: the targeted instance (only while it is visible with a displacement
+/// field; a target that no longer exists is ignored), else the first visible displaced layer.
+pub(in crate::app) fn editable_layer<'a>(
+    layers: &'a [LayerChannelSummary],
+    target: Option<&str>,
+) -> Option<&'a LayerChannelSummary> {
+    let editable = |layer: &&LayerChannelSummary| layer.visible && layer.deformation.is_some();
+    match target.and_then(|target| layers.iter().find(|layer| layer.instance_id == target)) {
+        Some(layer) => Some(layer).filter(editable),
+        None => layers.iter().find(editable),
+    }
 }
 
 /// Whether the field's two axes are exactly this pane's in-plane axes (knots are editable).
@@ -321,7 +409,9 @@ pub(in crate::app) fn knot_overlay(
             return ().into_any();
         }
         let layers = session.resources.workspace().layers.get();
-        let (Some(layer), Some(reference)) = (editable_layer(&layers), reference_layer(&layers))
+        let target = editor.target.get();
+        let (Some(layer), Some(reference)) =
+            (editable_layer(&layers, target.as_deref()), reference_layer(&layers))
         else {
             return ().into_any();
         };
@@ -378,6 +468,7 @@ pub(in crate::app) fn knot_overlay(
             })
             .unwrap_or(1.0);
         let editing = editor.edit.get();
+        let knot_size = editor.knot_size.get().clamp(0.25, 4.0);
         let hovered = editor.hovered.get();
         let show_knots = editor.show_knots.get();
         let show_arrows = editor.show_arrows.get();
@@ -390,7 +481,7 @@ pub(in crate::app) fn knot_overlay(
                 {glyphs.into_iter().map(|glyph| {
                     let colour = magnitude_colour(glyph.magnitude_um, max_ctrl);
                     let active = hovered == Some((layer_id, glyph.i, glyph.j));
-                    let radius = if active { 6.5 } else if editing { 4.5 } else { 3.0 } * pixel;
+                    let radius = if active { 6.5 } else if editing { 4.5 } else { 3.0 } * pixel * knot_size;
                     view! {
                         {show_arrows.then(|| view! {
                             <line x1=glyph.base[0] y1=glyph.base[1] x2=glyph.handle[0] y2=glyph.handle[1]
@@ -420,7 +511,8 @@ fn hit_knot(
     at: [f64; 2],
 ) -> Option<(u64, usize, usize)> {
     let layers = session.resources.workspace().layers.get_untracked();
-    let layer = editable_layer(&layers)?;
+    let target = use_context::<DeformationEditor>().and_then(|editor| editor.target.get_untracked());
+    let layer = editable_layer(&layers, target.as_deref())?;
     let reference = reference_layer(&layers)?;
     let (glyphs, _) = glyphs(layer, reference, plane, viewport.cut, viewport.unclipped_bounds())?;
     let radius = viewport.isotropic_pixel_radius(9.0);
@@ -600,16 +692,55 @@ fn push_undo(
     layer_id: u64,
     field: BSplineDisplacementV1,
 ) {
+    // A new edit starts a new branch: the redo history of this layer no longer applies.
     let Some(key) = undo_key(session, layer_id) else {
         return;
     };
-    editor.undo.update_value(|undo| {
-        let stack = undo.entry(key).or_default();
+    editor.redo.update_value(|redo| {
+        redo.remove(&key);
+    });
+    push_history(editor.undo, key, field);
+    editor.history.update(|value| *value += 1);
+}
+
+fn push_history(
+    stacks: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
+    key: String,
+    field: BSplineDisplacementV1,
+) {
+    stacks.update_value(|stacks| {
+        let stack = stacks.entry(key).or_default();
         stack.push(field);
         if stack.len() > MAX_UNDO {
             stack.remove(0);
         }
     });
+}
+
+/// Pop the newest grid of `from` for this layer, push the current grid onto `to`, show and
+/// commit the popped grid (Undo: from = undo, to = redo; Redo: the reverse).
+fn step_history(session: Session, layer_id: u64, redo: bool) {
+    let Some(editor) = use_context::<DeformationEditor>() else {
+        return;
+    };
+    let Some(key) = undo_key(session, layer_id) else {
+        return;
+    };
+    let (from, to) = if redo { (editor.redo, editor.undo) } else { (editor.undo, editor.redo) };
+    let mut previous = None;
+    from.update_value(|stacks| {
+        previous = stacks.get_mut(&key).and_then(Vec::pop);
+    });
+    let Some(field) = previous else {
+        return;
+    };
+    if let Some(current) = current_field(session, layer_id) {
+        push_history(to, key, current);
+    }
+    editor.history.update(|value| *value += 1);
+    editor.clamped.set(None);
+    apply_local(session, editor, layer_id, field.clone());
+    commit(session, editor, layer_id, Some(field), if redo { "redo" } else { "undo" });
 }
 
 /// Show `field` immediately with a browser-local revision; the server is not contacted.
@@ -687,25 +818,63 @@ fn commit(
 }
 
 pub(in crate::app) fn undo(session: Session, layer_id: u64) {
+    step_history(session, layer_id, false);
+}
+
+pub(in crate::app) fn redo(session: Session, layer_id: u64) {
+    step_history(session, layer_id, true);
+}
+
+/// Give a plain image layer a zero displacement field over its own extent (the two in-plane
+/// axes x and y; about six knot intervals along the longer side, plus a spare knot outside each
+/// edge so the whole layer is editable). The shape is unchanged until a knot is moved.
+pub(in crate::app) fn add_field(session: Session, layer_id: u64) {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return;
     };
-    let Some(key) = undo_key(session, layer_id) else {
+    let layers = session.resources.workspace().layers.get_untracked();
+    let Some(layer) = layers.iter().find(|layer| layer.layer_id == layer_id) else {
         return;
     };
-    let mut previous = None;
-    editor.undo.update_value(|undo| {
-        previous = undo.get_mut(&key).and_then(Vec::pop);
-    });
-    if let Some(field) = previous {
-        editor.clamped.set(None);
-        apply_local(session, editor, layer_id, field.clone());
-        commit(session, editor, layer_id, Some(field), "undo");
+    let Some(storage) = layer.storage.as_ref() else {
+        session.fail("This image's size is unknown; a displacement field cannot be added");
+        return;
+    };
+    // Field frame: the layer's own NGFF physical frame (voxel i centred at translation + i*scale).
+    let transform = layer.source_transform;
+    let count = [storage.level0_shape_zyx[2], storage.level0_shape_zyx[1]];
+    let min: [f64; 2] = std::array::from_fn(|d| transform.translation[d] - 0.5 * transform.scale[d]);
+    let max: [f64; 2] = std::array::from_fn(|d| min[d] + count[d] as f64 * transform.scale[d]);
+    let longer = (max[0] - min[0]).max(max[1] - min[1]);
+    if !(longer.is_finite() && longer > 0.0) {
+        session.fail("This image has no spatial extent; a displacement field cannot be added");
+        return;
+    }
+    let spacing = longer / 6.0;
+    let field = BSplineDisplacementV1::zero_covering([0, 1], min, max, [spacing, spacing]);
+    editor.target.set(Some(layer.instance_id.clone()));
+    apply_local(session, editor, layer_id, field.clone());
+    commit(session, editor, layer_id, Some(field), "add field");
+}
+
+/// Download the layer's current field (`bspline_displacement_v1` with provenance).
+pub(in crate::app) fn download_field(session: Session, layer_id: u64) {
+    let layers = session.resources.workspace().layers.get_untracked();
+    let Some(layer) = layers.iter().find(|layer| layer.layer_id == layer_id) else {
+        return;
+    };
+    let file_name = format!("{}.bspline_displacement_v1.json", layer.instance_id);
+    match export_document(layer)
+        .ok_or_else(|| "no deformation".to_owned())
+        .and_then(|text| download_text(&file_name, &text))
+    {
+        Ok(()) => session.shell.status("Deformation downloaded"),
+        Err(message) => session.fail(message),
     }
 }
 
 /// The current workspace layer id of an image instance.
-fn current_layer_id(session: Session, instance_id: &str) -> Option<u64> {
+pub(in crate::app) fn current_layer_id(session: Session, instance_id: &str) -> Option<u64> {
     session
         .resources
         .workspace()
@@ -802,109 +971,111 @@ fn download_text(name: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Layer-card controls for a displaced image layer.
+/// One-line field summary for a layer card; the tools live in the Deform ribbon tab.
 #[component]
 pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl IntoView {
     let session = expect_context::<Session>();
     let Some(editor) = use_context::<DeformationEditor>() else {
         return ().into_any();
     };
-    let Some(deformation) = layer.deformation.clone() else {
-        return ().into_any();
-    };
-    // The card is keyed by instance and outlives scene reinstalls that renumber layer ids
-    // (e.g. restoring a shared view), so each action resolves the instance's current id.
     let instance_id = StoredValue::new(layer.instance_id.clone());
-    let card_layer_id = layer.layer_id;
-    let layer_id =
-        move || current_layer_id(session, &instance_id.get_value()).unwrap_or(card_layer_id);
-    let field = &deformation.field;
-    let [max_a, max_b] = field.max_abs_control();
-    let summary = format!(
-        "B-spline {}×{} knots, {:.0}×{:.0} µm, max |c| {:.0} µm ({}{})",
-        field.nx(),
-        field.ny(),
-        field.spacing_um[0],
-        field.spacing_um[1],
-        max_a.max(max_b),
-        deformation.origin,
-        if deformation.revision >= LOCAL_REVISION_BASE { ", unsaved" } else { "" },
-    );
-    let api = format!(
-        "{}/v1/datasets/{}/deformations",
-        session.identity.origin().get_untracked(),
-        session.identity.dataset().get_untracked().unwrap_or_default()
-    );
-    let file_name = format!("{}.bspline_displacement_v1.json", layer.instance_id);
-    let export_layer = StoredValue::new(layer);
-    // Live fold bound of the layer's current grid (the summary above is the loaded grid).
-    let fold_bound = move || {
-        let instance = instance_id.get_value();
-        session.resources.workspace().layers.with(|layers| {
-            layers
-                .iter()
-                .find(|layer| layer.instance_id == instance)
-                .and_then(|layer| layer.deformation.as_ref())
-                .map(|deformation| {
-                    (deformation.field.max_jacobian_entry(), deformation.field.exceeds_fold_limit())
-                })
-        })
-    };
-    let clamped_knot = move || {
-        editor
-            .clamped
-            .get()
-            .filter(|(instance, _, _)| *instance == instance_id.get_value())
-            .map(|(_, i, j)| (i, j))
-    };
     view! {
-        <div class="deformation-controls">
-            <div class="hint" title=api.clone()>{summary}</div>
-            <div class="hint deformation-fold" title=format!(
-                "Largest neighbour coefficient difference over the knot spacing; it bounds every \
-                 Jacobian entry. Edits are clamped at {BSPLINE_MAX_JACOBIAN_ENTRY} so the field cannot fold.")>
-                {move || fold_bound().map(|(bound, _)| format!("fold bound {bound:.3} (edit limit {BSPLINE_MAX_JACOBIAN_ENTRY})"))}
-                {move || fold_bound().filter(|(_, exceeds)| *exceeds).map(|_| view! {
-                    <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
-                })}
-                {move || clamped_knot().map(|(i, j)| view! {
-                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" knot ({i}, {j}) clamped at the limit")}</span>
-                })}
-            </div>
-            <div class="hint">"2D panes update while dragging; the server 3D view updates when a knot is released."</div>
-            <div class="row">
-                <label><input type="checkbox" prop:checked=move || editor.show_knots.get()
-                    on:change=move |ev| editor.show_knots.set(event_target_checked(&ev))/>"Knots"</label>
-                <label><input type="checkbox" prop:checked=move || editor.show_arrows.get()
-                    on:change=move |ev| editor.show_arrows.set(event_target_checked(&ev))/>"Arrows"</label>
-                <label title="Drag knots in an XY pane to edit the displacement"><input type="checkbox" prop:checked=move || editor.edit.get()
-                    on:change=move |ev| editor.edit.set(event_target_checked(&ev))/>"Edit"</label>
-                <label title="Tint warped pixels by |D| (0 = off)">"|D| tint µm "
-                    <input type="number" min="0" step="25" style="width:4.5em" prop:value=move || editor.tint_um.get().to_string()
-                        on:change=move |ev| {
-                            let value = event_target_value(&ev).parse::<f32>().unwrap_or(0.0).max(0.0);
-                            editor.tint_um.set(value);
-                        }/></label>
-            </div>
-            <div class="row">
-                <button class="plain-button" disabled=move || { let _ = session.resources.workspace().layers.get(); !editor.can_undo(session, layer_id()) }
-                    on:click=move |_| undo(session, layer_id())>"Undo"</button>
-                <button class="plain-button" title="Reload the dataset's bspline_displacement_v1 sidecar"
-                    on:click=move |_| reset_to_file(session, layer_id())>"Reset to file"</button>
-                <button class="plain-button" on:click=move |_| zero_field(session, layer_id())>"Zero"</button>
-                <button class="plain-button" title="Download the edited control grid (bspline_displacement_v1)"
-                    on:click=move |_| {
-                        let latest = session.resources.workspace().layers.get_untracked();
-                        let layer = latest.iter().find(|candidate| candidate.layer_id == layer_id()).cloned()
-                            .unwrap_or_else(|| export_layer.get_value());
-                        match export_document(&layer).ok_or_else(|| "no deformation".to_owned())
-                            .and_then(|text| download_text(&file_name, &text)) {
-                            Ok(()) => session.shell.status("Deformation downloaded"),
-                            Err(message) => session.fail(message),
-                        }
-                    }>"Download JSON"</button>
-            </div>
+        <div class="deformation-summary hint">
+            {move || field_status(session, editor, &instance_id.get_value()).map(|status| status.into_view())}
+            " "
+            <button class="plain-button" title="Edit this layer's displacement in the Deform ribbon tab"
+                on:click=move |_| {
+                    editor.set_target(Some(instance_id.get_value()));
+                    editor.request_open();
+                }>"Open Deform tab"</button>
         </div>
     }
     .into_any()
+}
+
+/// Live status of one instance's field: grid, spacing, max |c|, fold bound, clamp or excess.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct FieldStatus {
+    pub(in crate::app) grid: String,
+    pub(in crate::app) fold_bound: f64,
+    pub(in crate::app) exceeds: bool,
+    pub(in crate::app) clamped: Option<(usize, usize)>,
+    pub(in crate::app) unsaved: bool,
+    pub(in crate::app) origin: String,
+}
+
+pub(in crate::app) fn field_status(
+    session: Session,
+    editor: DeformationEditor,
+    instance_id: &str,
+) -> Option<FieldStatus> {
+    let clamped = editor
+        .clamped
+        .get()
+        .filter(|(instance, _, _)| instance == instance_id)
+        .map(|(_, i, j)| (i, j));
+    session.resources.workspace().layers.with(|layers| {
+        let deformation = layers
+            .iter()
+            .find(|layer| layer.instance_id == instance_id)?
+            .deformation
+            .as_ref()?;
+        let field = &deformation.field;
+        let [max_a, max_b] = field.max_abs_control();
+        Some(FieldStatus {
+            grid: format!(
+                "B-spline {}×{} knots, {:.0}×{:.0} µm, max |c| {:.0} µm",
+                field.nx(),
+                field.ny(),
+                field.spacing_um[0],
+                field.spacing_um[1],
+                max_a.max(max_b),
+            ),
+            fold_bound: field.max_jacobian_entry(),
+            exceeds: field.exceeds_fold_limit(),
+            clamped,
+            unsaved: deformation.revision >= LOCAL_REVISION_BASE,
+            origin: deformation.origin.clone(),
+        })
+    })
+}
+
+impl FieldStatus {
+    /// Short ribbon form; the full text is the tooltip.
+    pub(in crate::app) fn into_compact_view(self) -> AnyView {
+        let title = format!(
+            "{} ({}{}); fold bound {:.3} (edit limit {BSPLINE_MAX_JACOBIAN_ENTRY})",
+            self.grid, self.origin, if self.unsaved { ", unsaved" } else { "" }, self.fold_bound
+        );
+        view! {
+            <span class="deformation-fold" title=title>
+                {format!("{}; fold {:.3} / {BSPLINE_MAX_JACOBIAN_ENTRY}", self.grid.trim_start_matches("B-spline "), self.fold_bound)}
+                {self.exceeds.then(|| view! {
+                    <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
+                })}
+                {self.clamped.map(|(i, j)| view! {
+                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" knot ({i}, {j}) clamped at the limit")}</span>
+                })}
+            </span>
+        }
+        .into_any()
+    }
+
+    pub(in crate::app) fn into_view(self) -> AnyView {
+        view! {
+            <span class="deformation-fold" title=format!(
+                "Largest neighbour coefficient difference over the knot spacing; it bounds every \
+                 Jacobian entry. Edits are clamped at {BSPLINE_MAX_JACOBIAN_ENTRY} so the field cannot fold.")>
+                {format!("{} ({}{}); fold bound {:.3} (edit limit {BSPLINE_MAX_JACOBIAN_ENTRY})",
+                    self.grid, self.origin, if self.unsaved { ", unsaved" } else { "" }, self.fold_bound)}
+                {self.exceeds.then(|| view! {
+                    <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
+                })}
+                {self.clamped.map(|(i, j)| view! {
+                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" knot ({i}, {j}) clamped at the limit")}</span>
+                })}
+            </span>
+        }
+        .into_any()
+    }
 }

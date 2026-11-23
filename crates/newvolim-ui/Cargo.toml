@@ -13,7 +13,7 @@ default = ["ui-default"]
 ui-all-browser = ["ui-default"]
 ui-default = [
   "ui-page-plates", "ui-page-analysis", "ui-page-jobs",
-  "ui-ribbon-annotations", "ui-ribbon-landmarks", "ui-ribbon-vessel",
+  "ui-ribbon-annotations", "ui-ribbon-landmarks", "ui-ribbon-deform", "ui-ribbon-vessel",
   "ui-ribbon-sam", "ui-ribbon-tracking", "ui-ribbon-labels",
   "ui-pane-gating", "ui-pane-profile", "ui-pane-tracking", "ui-pane-movies",
   "ui-overlay-annotations", "ui-overlay-landmarks", "ui-overlay-sam",
@@ -26,6 +26,7 @@ ui-page-analysis = []
 ui-page-jobs = []
 ui-ribbon-annotations = []
 ui-ribbon-landmarks = []
+ui-ribbon-deform = []
 ui-ribbon-vessel = []
 ui-ribbon-sam = []
 ui-ribbon-tracking = ["ui-label-identities", "ui-overlay-tracking"]

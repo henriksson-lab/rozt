@@ -2,6 +2,8 @@
 
 pub(in crate::app) mod analysis;
 pub(in crate::app) mod deformation;
+#[cfg(feature = "ui-ribbon-deform")]
+pub(in crate::app) mod deform_ribbon;
 pub(in crate::app) mod annotations;
 pub(in crate::app) mod jobs;
 pub(in crate::app) mod labels;

@@ -150,3 +150,46 @@ and a link "Open Deform tab".
 Each step: unit tests + real-browser acceptance as in `BSPLINE_TRANSFORM_LAYERS.md` (pixel oracle
 against a numpy reference that also evaluates placement and levels, interaction latency, no
 regressions for plain layers).
+
+## Progress
+
+### Step 2: ribbon skeleton (2026-11-23)
+
+Works:
+- A **Deform** ribbon tab (capability `ribbon.deform`, feature `ui-ribbon-deform`, on by default).
+- **Layer** group: a picker over all image layers, with plain layers marked "(no field)". "Add
+  field" gives a plain layer a zero field over its NGFF extent: x/y axes, about six knot
+  intervals along the longer side, one spare knot outside each edge. Nothing is displaced until
+  a knot moves.
+- **Edit** group: the knot-edit toggle.
+- **Display** group: Knots, Arrows, |D| tint, knot size.
+- **History** group: Undo, Redo (new; 128 steps per layer, keyed by dataset and instance; a new
+  edit clears Redo), Reset to file, Zero, Download JSON.
+- **Field** readout: grid, spacing, max |c|, fold bound, clamped or exceeds.
+- The layer card keeps a one-line summary and an "Open Deform tab" button.
+- An explicitly picked target layer is used strictly: knots are shown only while it is visible.
+- Fixed on the way: layer cards are rebuilt when layer ids, visibility or field presence change
+  (a restored shared view renumbers ids; the card showed a stale visibility checkbox).
+
+Evidence (release, `127.0.0.1:9877`, hardware ANGLE/Vulkan, DPR 1, 1600x985, private copy of the
+15b/16b pair):
+- `bspline_browser_acceptance.py --drag --drag-delta 5 -3 --expect-unclamped --edit-actions
+  --interaction`, now driven through the ribbon:
+  - initial oracle 0.09 / 0.44 / 0.20 % (controls 50.3 / 38.0 / 44.7 %);
+  - drag unclamped (bound 0.148);
+  - Undo, Zero, Reset to file, Undo, Undo, Redo, Redo: saved grid exact (0 um) at every step,
+    and pixels match each expected grid;
+  - interaction: submit p95 2.3 ms, input-to-present p95 20.3 ms, no uploads.
+- `--ribbon-check`:
+  - the picker lists both layers;
+  - View tab, then the card's "Open Deform tab", reopens Deform;
+  - knot size 2 doubles the handle width (6.0 to 12.0 px);
+  - the Knots toggle hides and shows all 36 handles;
+  - Add field on the plain reference saves a 7x9 zero grid (reason "add field") and shows 49
+    knots with |D| = 0.
+- UI unit tests: 179 passed; the only failure is the pre-existing facade-import test.
+
+Known gaps:
+- The Field readout can scroll off the right edge of the ribbon at about 1300 px.
+- Grid lines (Display) are not drawn yet.
+- Download offers the field only; field plus placement comes with step 4.

@@ -63,6 +63,10 @@ fn mount_annotate_tab(_: Signal<bool>) -> AnyView {
 fn mount_landmarks_tab(_: Signal<bool>) -> AnyView {
     view! { <LandmarksTab/> }.into_any()
 }
+#[cfg(feature = "ui-ribbon-deform")]
+fn mount_deform_tab(_: Signal<bool>) -> AnyView {
+    view! { <crate::app::features::deform_ribbon::DeformTab/> }.into_any()
+}
 #[cfg(feature = "ui-ribbon-vessel")]
 fn mount_vessel_tab(_: Signal<bool>) -> AnyView {
     view! { <VesselTraceTab/> }.into_any()
@@ -94,6 +98,11 @@ static RIBBON_ADAPTERS: &[RibbonAdapter] = &[
     RibbonAdapter {
         tab: RibbonTab::Landmarks,
         mount: mount_landmarks_tab,
+    },
+    #[cfg(feature = "ui-ribbon-deform")]
+    RibbonAdapter {
+        tab: RibbonTab::Deform,
+        mount: mount_deform_tab,
     },
     #[cfg(feature = "ui-ribbon-vessel")]
     RibbonAdapter {
@@ -178,6 +187,19 @@ pub fn Ribbon() -> impl IntoView {
     };
     let has_tracking = move || !session.resources.features().tracking().get().is_empty();
     let has_labels = move || session.identity.dataset().get().is_some();
+    // The layer card's "Open Deform tab" asks for the Deform tab through the editor context.
+    #[cfg(feature = "ui-ribbon-deform")]
+    if let Some(editor) = use_context::<crate::app::features::deformation::DeformationEditor>() {
+        let seen = StoredValue::new(editor.open_requests_untracked());
+        Effect::new(move |_| {
+            let requests = editor.open_requests();
+            if requests != seen.get_value() {
+                seen.set_value(requests);
+                tab.set(RibbonTab::Deform);
+                collapsed.set(false);
+            }
+        });
+    }
     // A tab that disappears (no tracking result any more) falls back to View.
     Effect::new(move |_| {
         if tab.get() == RibbonTab::Tracking && !has_tracking() {

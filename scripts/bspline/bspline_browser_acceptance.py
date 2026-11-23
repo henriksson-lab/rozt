@@ -324,6 +324,9 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         started = time.monotonic()
         client.command("Page.navigate", {"url": f"{origin}/?sharedView={q(token)}"})
         ready = acc.wait_until_ready(client, arguments.timeout)
+        # The knot tools live in the Deform ribbon tab; open it before measuring so every
+        # measurement uses the same pane layout.
+        report["deformTab"] = open_deform_tab(client)
         report["ready"] = ready
         diagnostics = wait_for_warp(client, arguments.timeout)
         report["firstWarpedImageSeconds"] = time.monotonic() - started
@@ -375,6 +378,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             if arguments.edit_actions and not report["drag"].get("error"):
                 report["editActions"] = edit_actions_test(client, arguments, origin, reference,
                                                           target, channel, window, field)
+        if arguments.ribbon_check:
+            report["ribbon"] = ribbon_check(client, arguments, origin)
         if arguments.clamp_test:
             report["clamp"] = clamp_test(client, arguments, origin, reference, target, channel, window)
         if arguments.screenshot:
@@ -420,6 +425,24 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                 d = pane["displaced"]
                 if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
                     problems.append(f"after drag {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+    if not report.get("deformTab"):
+        problems.append("the Deform ribbon tab did not open")
+    ribbon = report.get("ribbon")
+    if arguments.ribbon_check:
+        r = ribbon or {}
+        if len(r.get("layerOptions") or []) < 2:
+            problems.append(f"layer picker lists {r.get('layerOptions')}")
+        if not (r.get("closedAfterView") and r.get("cardButton") and r.get("reopenedFromCard")):
+            problems.append(f"Open Deform tab from the card failed: {r}")
+        if not (r.get("knotWidth1") and r.get("knotWidth2") and r["knotWidth2"] > 1.6 * r["knotWidth1"]):
+            problems.append(f"knot size did not scale the handles: {r.get('knotWidth1')} -> {r.get('knotWidth2')}")
+        if r.get("knotsWhenOff") != 0 or not r.get("knotsWhenOn"):
+            problems.append(f"Knots toggle: {r.get('knotsWhenOff')} off, {r.get('knotsWhenOn')} on")
+        added = r.get("addedField")
+        if not added or added["maxAbs"] != 0 or added["reason"] != "add field":
+            problems.append(f"Add field on the plain layer: {added}")
+        if not r.get("knotsAfterAdd") or r.get("knotTitlesAfterAdd") != ["|D| = 0.0 µm"]:
+            problems.append(f"knots after Add field: {r.get('knotsAfterAdd')} {r.get('knotTitlesAfterAdd')}")
     clamp = report.get("clamp")
     if arguments.clamp_test:
         limit = bspline_v1.MAX_JACOBIAN_ENTRY
@@ -472,6 +495,84 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"after {step['action']}: no warped pane to compare")
     report["problems"] = problems
     return report
+
+
+def open_deform_tab(client) -> bool:
+    """Click the Deform ribbon tab (the knot tools moved there from the layer card)."""
+    opened = acc.evaluate(client, r"""(() => {
+      const tab=[...document.querySelectorAll('.ribbon-tab')].find(b=>b.textContent.trim()==='Deform');
+      if(!tab) return false; tab.click(); return true; })()""")
+    deadline = time.monotonic() + 10
+    while opened and time.monotonic() < deadline:
+        if acc.evaluate(client, "!!document.querySelector('.ribbon-body .deform-ribbon')"):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def ribbon_check(client, arguments, origin) -> dict[str, Any]:
+    """Deform tab skeleton: layer picker, the card's "Open Deform tab", knot display options and
+    Add field on a plain layer (a zero field: saved, knots shown, nothing displaced)."""
+    js = lambda expression: acc.evaluate(client, expression)
+    out: dict[str, Any] = {}
+    out["layerOptions"] = js(r"""[...document.querySelectorAll('select[aria-label="Layer to deform"] option')]
+      .map(o=>({value:o.value,text:o.textContent.trim(),selected:o.selected}))""")
+    # Leave the tab, then reopen it from the layer card.
+    js(r"""[...document.querySelectorAll('.ribbon-tab')].find(b=>b.textContent.trim()==='View').click()""")
+    time.sleep(0.5)
+    out["closedAfterView"] = not js("!!document.querySelector('.ribbon-body .deform-ribbon')")
+    out["cardButton"] = js(r"""(() => { const b=[...document.querySelectorAll('.deformation-summary button')]
+      .find(x=>x.textContent.trim()==='Open Deform tab'); if(!b) return false; b.click(); return true; })()""")
+    time.sleep(0.5)
+    out["reopenedFromCard"] = js("!!document.querySelector('.ribbon-body .deform-ribbon')")
+    radius = lambda: js(r"""(() => { const c=document.querySelector('.deformation-knot');
+      return c ? c.getBoundingClientRect().width : null; })()""")
+    set_number = lambda label, value: js(f"""(() => {{ const i=document.querySelector('input[aria-label="{label}"]');
+      if(!i) return false; i.value='{value}'; i.dispatchEvent(new Event('change',{{bubbles:true}})); return true; }})()""")
+    out["knotWidth1"] = radius()
+    set_number("Knot size", 2)
+    time.sleep(0.4)
+    out["knotWidth2"] = radius()
+    set_number("Knot size", 1)
+    toggle = lambda text: js(f"""(() => {{ const l=[...document.querySelectorAll('.deform-ribbon label')]
+      .find(x=>x.textContent.trim()==='{text}'); if(!l) return null; l.querySelector('input').click();
+      return l.querySelector('input').checked; }})()""")
+    out["knotsOff"] = toggle("Knots")
+    time.sleep(0.4)
+    out["knotsWhenOff"] = js("document.querySelectorAll('.deformation-knot').length")
+    toggle("Knots")
+    time.sleep(0.4)
+    out["knotsWhenOn"] = js("document.querySelectorAll('.deformation-knot').length")
+    # Add field on the plain primary layer (made visible first: knots are shown for the targeted
+    # layer only while it is visible).
+    out["primaryShown"] = js(r"""(() => { const boxes=[...document.querySelectorAll('.card-title input[type=checkbox]')]
+      .filter(b=>!b.checked); if(boxes.length!==1) return boxes.length; boxes[0].click(); return true; })()""")
+    time.sleep(1.0)
+    out["selectPrimary"] = js(r"""(() => { const s=document.querySelector('select[aria-label="Layer to deform"]');
+      const o=[...s.options].find(o=>o.value==='primary'); if(!o) return false; s.value='primary';
+      s.dispatchEvent(new Event('change',{bubbles:true})); return true; })()""")
+    time.sleep(0.3)
+    out["addFieldEnabled"] = js(r"""(() => { const b=[...document.querySelectorAll('.deform-ribbon button')]
+      .find(x=>x.textContent.trim()==='Add field'); if(!b||b.disabled) return false; b.click(); return true; })()""")
+    deadline = time.monotonic() + 20
+    saved = None
+    while time.monotonic() < deadline:
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        saved = next((r for r in records if r["layer"]["instanceId"] == "primary"), None)
+        if saved:
+            break
+        time.sleep(0.25)
+    if saved:
+        field = saved["layer"]["deformation"]["field"]
+        out["addedField"] = {"reason": saved.get("reason"), "shape": field["shape"],
+                             "spacing": field["spacing_um"], "origin": field["origin_um"],
+                             "maxAbs": float(np.abs(np.asarray(field["ctrl_um"])).max())}
+    time.sleep(1.0)
+    out["fieldStatus"] = js(r"""document.querySelector('.deform-ribbon .deformation-fold')?.textContent.trim()||null""")
+    out["knotsAfterAdd"] = js("document.querySelectorAll('.deformation-knot').length")
+    out["knotTitlesAfterAdd"] = js(r"""[...new Set([...document.querySelectorAll('.deformation-knot title')]
+      .map(t=>t.textContent.replace(/knot \(\d+, \d+\) /,'')))]""")
+    return out
 
 
 def card_fold_state(client) -> dict[str, Any]:
@@ -596,7 +697,7 @@ def edit_actions_test(client, arguments, origin, reference, target, channel, win
     zero = json.loads(json.dumps(original_doc))
     zero["ctrl_um"] = [[[0.0 for _ in row] for row in plane] for plane in zero["ctrl_um"]]
     plan = [("Undo", original_doc), ("Zero", zero), ("Reset to file", original_doc),
-            ("Undo", zero), ("Undo", original_doc)]
+            ("Undo", zero), ("Undo", original_doc), ("Redo", zero), ("Redo", original_doc)]
 
     def saved_record():
         records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
@@ -801,6 +902,8 @@ def main() -> int:
                         help="CSS px pointer movement of --drag (the default exceeds the fold limit)")
     parser.add_argument("--expect-unclamped", action="store_true",
                         help="--drag stays within the fold limit: it must not be clamped")
+    parser.add_argument("--ribbon-check", action="store_true",
+                        help="Deform tab: layer picker, card link, display options, Add field")
     parser.add_argument("--clamp-test", action="store_true",
                         help="drag a knot far beyond the fold limit and check the clamp (UI and server)")
     parser.add_argument("--expect-exceeds", action="store_true",

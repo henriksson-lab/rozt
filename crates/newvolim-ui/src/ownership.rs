@@ -350,6 +350,7 @@ mod tests {
             "View",
             "Annotate",
             "Landmarks",
+            "Deform",
             "VesselTrace",
             "Sam",
             "Tracking",

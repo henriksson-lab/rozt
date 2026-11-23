@@ -22,6 +22,7 @@ pub enum RibbonCapability {
     View,
     Annotate,
     Landmarks,
+    Deform,
     VesselTrace,
     Sam,
     Tracking,
@@ -243,6 +244,7 @@ pub const fn compiled(value: UiCapability) -> bool {
         }
         UiCapability::Ribbon(RibbonCapability::Annotate) => cfg!(feature = "ui-ribbon-annotations"),
         UiCapability::Ribbon(RibbonCapability::Landmarks) => cfg!(feature = "ui-ribbon-landmarks"),
+        UiCapability::Ribbon(RibbonCapability::Deform) => cfg!(feature = "ui-ribbon-deform"),
         UiCapability::Ribbon(RibbonCapability::VesselTrace) => cfg!(feature = "ui-ribbon-vessel"),
         UiCapability::Ribbon(RibbonCapability::Sam) => cfg!(feature = "ui-ribbon-sam"),
         UiCapability::Ribbon(RibbonCapability::Tracking) => cfg!(feature = "ui-ribbon-tracking"),
@@ -386,6 +388,12 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         220,
         "Landmarks",
         UiCapability::Ribbon(RibbonCapability::Landmarks)
+    ),
+    capability!(
+        "ribbon.deform",
+        225,
+        "Deform",
+        UiCapability::Ribbon(RibbonCapability::Deform)
     ),
     capability!(
         "ribbon.vessel-trace",
@@ -959,6 +967,7 @@ mod tests {
             UiCapability::Ribbon(RibbonCapability::View),
             UiCapability::Ribbon(RibbonCapability::Annotate),
             UiCapability::Ribbon(RibbonCapability::Landmarks),
+            UiCapability::Ribbon(RibbonCapability::Deform),
             UiCapability::Ribbon(RibbonCapability::VesselTrace),
             UiCapability::Ribbon(RibbonCapability::Sam),
             UiCapability::Ribbon(RibbonCapability::Tracking),
