@@ -186,7 +186,8 @@ def compare(
 
 def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 primary_visible: bool, focus: list[float], field: dict[str, Any] | None,
-                pane_preset: str = "pane.volume-review", zoom: float = 1.0) -> str:
+                pane_preset: str = "pane.volume-review", zoom: float = 1.0,
+                primary_window: list[float] | None = None) -> str:
     """Publish an immutable shared view with the two-layer stack and return its token."""
     upper_rev = http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["sourceRevision"]
     identity = {"rotationXyzw": [0, 0, 0, 1], "translationXyz": [0, 0, 0]}
@@ -206,6 +207,22 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 {"stableKey": "image:upper", "kind": "image", "visible": True, "opacity": 1.0},
             ],
             "slicesXyz": focus,
+            "channels": [] if primary_window is None else [
+                {"datasetId": primary["datasetId"], "layerKey": "image:primary",
+                 "channelName": channel.get("label"), "sourceIndexFallback": channel["sourceIndex"],
+                 "enabled": channel["enabled"], "volumeEnabled": True,
+                 "color": [c / 255 for c in channel["colorSrgb"]], "window": primary_window,
+                 "opacity": channel["opacity"], "inverted": channel["inverted"],
+                 "renderingMode": "volume"}
+                for channel in primary["channels"]] + [
+                {"datasetId": instance_dataset, "layerKey": "image:upper",
+                 "channelName": channel.get("label"), "sourceIndexFallback": channel["sourceIndex"],
+                 "enabled": channel["enabled"], "volumeEnabled": True,
+                 "color": [c / 255 for c in channel["colorSrgb"]],
+                 "window": [channel["windowStart"], channel["windowEnd"]],
+                 "opacity": channel["opacity"], "inverted": channel["inverted"],
+                 "renderingMode": "volume"}
+                for channel in http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["channels"]],
         },
         "workspace": {"panePreset": {"id": pane_preset, "version": 1, "settings": {"viewMode": "grid"}},
                       "zoom2d": [zoom, zoom, zoom]},

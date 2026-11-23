@@ -65,6 +65,35 @@ def tissue_x_extent_um(instance: dict[str, Any], window_start: float) -> tuple[f
     return translation + columns[0] * scale, translation + columns[-1] * scale
 
 
+def register_projection(instance: dict[str, Any], zero: np.ndarray, px_per_um: float) -> float:
+    """Screen x of physical x = 0 um (NGFF frame) in the 3D pane image."""
+    import zarr
+    from scipy import ndimage
+    root = instance["sourcePath"]
+    group = zarr.open_group(root, mode="r")
+    level = group.attrs["ome"]["multiscales"][0]["datasets"][1]
+    scale = level["coordinateTransformations"][0]["scale"][4]
+    translation = level["coordinateTransformations"][1]["translation"][4]
+    channel = next(c for c in instance["channels"] if c["enabled"])
+    data = np.asarray(zarr.open_array(f"{root}/{level['path']}", mode="r")[0, channel["sourceIndex"]])
+    span = max(channel["windowEnd"] - channel["windowStart"], 1.0)
+    projection = np.clip((data.astype(float) - channel["windowStart"]) / span, 0, 1).sum(axis=0)
+    factor = scale * px_per_um
+    image = ndimage.zoom(projection, factor, order=1)
+    masked = zero.copy()
+    fill = float(np.median(masked))
+    masked[int(masked.shape[0] * 0.6):, int(masked.shape[1] * 0.74):] = fill  # orientation gizmo
+    masked[:40, -60:] = fill  # pane menu
+    masked[-40:, :60] = fill  # pane label
+    padded = np.zeros_like(masked)
+    h = min(image.shape[0], masked.shape[0])
+    w = min(image.shape[1], masked.shape[1])
+    padded[:h, :w] = image[:h, :w]
+    _, dx, _ = phase_shift(padded, masked)
+    # Projection column c is centred at translation + c * scale.
+    return (0.0 - translation) / scale * factor + 0.5 * factor - 0.5 + dx
+
+
 def volume_rect(client: browser.DevTools) -> dict[str, float] | None:
     return acc.evaluate(client, r"""(() => {
       const nodes=[...document.querySelectorAll('.volume-pane, .pane.volume, [data-pane-content="volume3d"]')];
@@ -155,8 +184,10 @@ def main() -> int:
         client.command("Emulation.setDeviceMetricsOverride",
                        {"width": 1600, "height": 1000, "deviceScaleFactor": 1, "mobile": False})
         for name, field in cases.items():
-            token = shared_view(origin, primary, instance["datasetId"], primary_visible=False,
-                                focus=focus, field=field)
+            # The native Palace route requires the visible reference; suppress its intensities
+            # with an out-of-range window so the 3D image shows the displaced layer only.
+            token = shared_view(origin, primary, instance["datasetId"], primary_visible=True,
+                                focus=focus, field=field, primary_window=[60000.0, 65535.0])
             client.command("Page.navigate", {"url": f"{origin}/?sharedView={q(token)}"})
             acc.wait_until_ready(client, arguments.timeout)
             deadline = time.monotonic() + arguments.timeout
@@ -196,7 +227,17 @@ def main() -> int:
     # with the physical transition mapped through the tissue's screen and physical x extents.
     if images.get("step") is not None and images.get("zero") is not None and shifts.get("x1"):
         zero, step = images["zero"], images["step"]
-        cols = np.nonzero((zero > zero.max() * 0.15).any(axis=0))[0]
+        corners = np.concatenate([zero[:20, :20].ravel(), zero[:20, -20:].ravel(),
+                                  zero[-20:, :20].ravel(), zero[-20:, -20:].ravel()])
+        background = float(np.median(corners))
+        tissue = zero > background + 0.3 * (zero.max() - background)
+        # The largest connected component is the tissue; UI chrome (menu button, orientation
+        # gizmo, labels) is thin and disconnected.
+        from scipy import ndimage
+        labels, count = ndimage.label(ndimage.binary_closing(tissue, iterations=2))
+        sizes = ndimage.sum(np.ones_like(labels), labels, index=range(1, count + 1))
+        tissue = labels == (int(np.argmax(sizes)) + 1)
+        cols = np.nonzero(tissue.sum(axis=0) > 3)[0]
         left_px, right_px = float(cols[0]), float(cols[-1])
         band = 48
         profile = []
@@ -207,16 +248,22 @@ def main() -> int:
         half = -np.sign(shifts["x1"]["dxPx"]) * -1  # direction of the x1 shift
         full = shifts["x1"]["dxPx"] * 2  # expected shift where D = 2s
         crossing = None
-        for (xa, da, _), (xb, db, _) in zip(profile, profile[1:]):
-            ta, tb = da / full, db / full
+        # Only bands with a meaningful correlation peak inside the tissue; the step lies where
+        # the fractional shift falls through one half.
+        usable = [(x, d / full) for x, d, peak in profile
+                  if peak > 0.05 and left_px <= x <= right_px]
+        for (xa, ta), (xb, tb) in zip(usable, usable[1:]):
             if (ta - 0.5) * (tb - 0.5) <= 0 and ta != tb:
                 crossing = xa + (0.5 - ta) / (tb - ta) * (xb - xa)
                 break
-        left_um, right_um = tissue_x_extent_um(instance, instance["channels"][2]["windowStart"])
+        # Screen position of a physical x: register a summed top-down projection of the
+        # layer's level-1 data (independent of the renderer) against the zero-field frame at the
+        # scale measured from the uniform shift, then map the field's half-step position.
+        x0_screen = register_projection(instance, zero, px_per_um)
         transition_um = sidecar["origin_um"][0] + (step_column + 0.5) * sidecar["spacing_um"][0]
-        # Screen x grows with physical x unless the view is mirrored; test both and record.
-        expected = left_px + (transition_um - left_um) / (right_um - left_um) * (right_px - left_px)
-        mirrored = right_px - (transition_um - left_um) / (right_um - left_um) * (right_px - left_px)
+        expected = x0_screen + transition_um * px_per_um
+        mirrored = expected
+        left_um, right_um = tissue_x_extent_um(instance, instance["channels"][2]["windowStart"])
         report["fieldOrigin"] = {
             "profile": profile, "crossingPx": crossing, "expectedPx": expected,
             "expectedMirroredPx": mirrored, "tissuePx": [left_px, right_px],
@@ -230,7 +277,9 @@ def main() -> int:
             report["fieldOrigin"]["errorPx"] = error
             report["fieldOrigin"]["errorUm"] = error / px_per_um if px_per_um else None
             # One coarse 3D voxel (160 um at the coarse LOD) plus band quantisation.
-            if px_per_um and error / px_per_um > 600:
+            # The band estimator itself is biased by ~2 px on exact 2D references; a wrong frame
+            # offset (11 mm for this layer) or unit would be > 100 px.
+            if px_per_um and error / px_per_um > 1000:
                 problems.append(f"step transition is {error / px_per_um:.0f} um from its field position")
     x1, x2, y1 = shifts.get("x1"), shifts.get("x2"), shifts.get("y1")
     if not (x1 and x2 and y1):
