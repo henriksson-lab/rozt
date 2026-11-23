@@ -407,3 +407,51 @@ combined form.
   hidden fails the server 3D frame with `409 ... scene has no image layer N`.
 * The edited grid is not clamped: a very long drag can create large coefficients; Undo,
   Reset to file and Zero recover.
+
+## 10. Merged main acceptance (2026-11-23)
+
+Build: `main` at 4d6674b (WIP snapshot b8b2998 + merge of this branch; `palace-dev` 405242e),
+release server and trunk bundle from the main checkout, served on `127.0.0.1:9877` with fresh
+state in `/big/henriksson/temp/rozt-bspline-main/`. Same headless Chrome + ANGLE/Vulkan
+(`NVIDIA Quadro RTX 5000`, hardware) and the same 15b/16b data as section 7. The GPU was shared
+with an unrelated fitting job (13 GB, 20-40 % utilisation) during all runs. For comparison the
+unmerged branch build (577c851) was served on `127.0.0.1:9879` with its own state.
+
+Note: the acceptance scripts need dataset ids (`ds_...`) for `--primary/--instance`. With a
+dataset *name* as `--instance`, the name is written into the shared view's `datasetId` and the UI
+stays at "Validating comparison sources..." (all panes "Loading..."); the same happens on the
+branch build.
+
+| check | result |
+|---|---|
+| `cargo test --release -p newvolim-protocol` | does not compile on main: `src/tests.rs:279` match lacks `AnnotationSemantic::Box3d` (added by the WIP snapshot). With a one-line local arm (not committed): 104 passed, incl. 4 `coordinates::bspline` tests |
+| `cargo test --release -p newvolim-ui --lib plane_warp` | 5 passed |
+| `cargo test --release -p newvolim-ui --lib` | 178 passed, 1 failed: `ownership::...ui_modules_use_explicit_interfaces_and_session_commands` (`features/labels/surface_paint_view.rs`, pre-existing as before) |
+| `cargo test --release -p newvolim-api-contracts` | 11 passed |
+| `python3 scripts/bspline/bspline_v1.py` | worked example D = (37.452, -11.570) |
+| 2D oracle DPR 1, zoom 1 | PASS. XY(L1) 0.09 %, XZ 0.44 %, YZ 0.20 % mismatch (controls 50.3 / 38.0 / 44.7 %), identical to section 7; first warped image 4.3 s |
+| knot drag (DPR 1) | PASS. one knot (3, 2) changed, persisted (`knot drag`), re-render vs saved grid XY 0.04 %, XZ 0.00 %, YZ 0.78 % (stale grid 87-92 %) |
+| interaction (DPR 1 / DPR 2 zoom 4) | no warp/texture uploads; submit CPU p95 2.4 / 1.2 ms; input-to-present p95 20.8 / 17.3 ms |
+| 2D oracle DPR 2, zoom 4, z = 70 | PASS. 0.03 / 0.00 / 0.00 % (controls 51.1 / 21.1 / 29.6 %); first image 3.9 s |
+| native tile path (`--oracle-primary --cut-z 30`) | PASS. 0.68 / 0.00 / 0.11 % |
+| 3D `bspline_3d_check.py` | PASS. shifts bit-identical to section 7 (x1 -11.71, x2 -23.10, y1 -11.75 px; sidecar (+0.29, +0.17)) |
+| `fetch_edits.py` saved round trip | PASS. exactly knot (3, 2) differs from the sidecar; file parses with `bspline_v1.py` |
+| retained-2D harness, two-layer view (reference visible) | DPR 1 PASS (first useful image 2.4 s, camera CPU p95 1.4 ms, i2p p95 12.8 ms). DPR 2 PASS/FAIL alternating on the 2 ms camera-CPU limit (1.8-2.5 ms), same on the branch build (1.9-2.3 ms) |
+| retained-2D harness, reference hidden | FAIL "raw planes did not settle" (shared restore pending); same on the branch build |
+| default-view bookmark | opens both layers with 36 knots |
+| plain single dataset | renders (2D + Palace 3D) |
+| WIP: `test_box_annotation_browser.cjs` | PASS (create, 3D/slice drag commit once, Escape, XZ/YZ handles, Undo, reload) |
+| WIP: 2D context menu | opens with channel/opacity/colour controls; `test_plane_context_browser.cjs` needs a red+green fixture and is not applicable to this data |
+
+Defects found (present identically on the branch build, so not caused by the merge):
+
+* **Undo** in the layer card does nothing and stays disabled after a knot drag, and
+  **Reset to file** POSTs `.../datasets/<primary name>/layers/1/deformation/reload` and gets 400,
+  while the drag commits to `layers/3`. The card's buttons use a different `layer_id` (1) from the
+  one the drag path pushes undo state under and commits to (3). The view was opened from a
+  shared view; `features/deformation.rs` (`undo`, `reset_to_file`, `can_undo`). Zero was not
+  tested.
+* Cosmetic: `#[cfg(feature = "ui-pane-profile")]` is rendered as text above the status bar
+  (`view/workspace_components.rs:305`, since 2026-11-02).
+
+Evidence: `/big/henriksson/temp/rozt-bspline-main/evidence/` (reports) and `.../smoke/`.
