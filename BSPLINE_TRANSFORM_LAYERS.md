@@ -202,6 +202,11 @@ In the layer card of a displaced layer (sidebar, expand the image layer):
   workspace layer is updated optimistically every pointer move; the GPU re-renders on the next
   frame. Pointer-up commits the grid (`PUT .../layers/{layer}/deformation`). Panning still works
   away from knots.
+* **Fold limit**: a drag clamps the knot's coefficients (both components) so that every
+  neighbour difference over the knot spacing stays <= `BSPLINE_MAX_JACOBIAN_ENTRY` = 0.25
+  (knots outside the grid count as zero). The knot then stops following the pointer, and the card
+  shows "knot (i, j) clamped at the limit". The card always shows the live fold bound and marks
+  a loaded grid that exceeds the limit. See section 11.
 * **Undo** (per layer, 128 steps), **Reset to file** (reload the dataset sidecar), **Zero**, and
   **Download JSON** (the edited `bspline_displacement_v1` document with a `rozt` provenance block:
   instance, dataset, source path/revision, revision, export time).
@@ -388,9 +393,9 @@ combined form.
 ## 9. Known limits
 
 * 3D: only the server's native Palace raycaster applies the field; the browser WebGPU volume
-  renderer and the portable fallback render the layer undisplaced. The ray entry/exit box is the
-  undisplaced source box, so displaced content within |D| of the box faces can be clipped. The
-  native route is used only while the reference image is visible (pre-existing ROZT behaviour);
+  renderer and the portable fallback render the layer undisplaced. The ray box is the source box
+  dilated by `unit_scale * max |c|` per field axis (section 11), so displaced content is not
+  clipped at the box faces. The native route is used only while the reference image is visible (pre-existing ROZT behaviour);
   to see just the displaced layer in 3D, keep the reference visible with an out-of-range window.
   3D sub-millimetre placement of a non-uniform field was checked to ~150 um, not pixel-exactly.
 * Knot editing is in panes whose two axes are the field's axes (XY for `["x","y"]`). XZ/YZ panes
@@ -405,8 +410,8 @@ combined form.
   the same block-cache transport and retry as the oblique path), remote latency, tab return.
 * Pre-existing (also on the base build): opening a comparison view whose *reference* image is
   hidden fails the server 3D frame with `409 ... scene has no image layer N`.
-* The edited grid is not clamped: a very long drag can create large coefficients; Undo,
-  Reset to file and Zero recover.
+* Edits are clamped at the fold limit (section 11). A grid loaded from a sidecar or a shared view
+  is shown unaltered even if it exceeds the limit; the card marks it.
 
 ## 10. Merged main acceptance (2026-11-23)
 
@@ -488,4 +493,59 @@ default 1000 px viewport height the same sequence passes all functional checks, 
 is at 1.10 % mismatch (limit 1 %): 81 of its 100 mismatching pixels lie in one pixel row, a
 nearest-neighbour tie where pixel centres fall on a voxel border at the new camera offset, not a
 rendering error. `test_box_annotation_browser.cjs` still passes.
+
+## 11. Fold limit and 3D ray box (2026-11-23)
+
+**Rule.** `BSPLINE_MAX_JACOBIAN_ENTRY = 0.25` (`newvolim-protocol`, one constant for UI and server;
+`MAX_JACOBIAN_ENTRY` in `bspline_v1.py`). For each component and grid direction,
+`|c_k+1 - c_k| / spacing <= 0.25`, with knots outside the grid counted as zero (the shader treats
+them so). This bounds every Jacobian entry of D, so `||J||_2 <= 0.5` and `x -> x + D(x)` is
+injective. `max_jacobian_entry()` is that bound; a unit test checks it against numerical
+derivatives of random fields, inside and beyond the grid.
+
+**Knot drag (UI).** The solved coefficient is clamped into the interval its four neighbours allow.
+If the neighbours already violate the limit among themselves (a loaded grid), the interval is
+empty and the midpoint of the violated bounds (smallest worst violation) is used. Only the edited
+knot changes.
+
+**`PUT .../layers/{layer}/deformation` (server).** The submitted grid is admitted by
+`BSplineDisplacementV1::admit_edit`:
+1. Violating neighbour pairs whose two coefficients are unchanged from the live field, or from the
+   dataset sidecar, are kept. A loaded grid is never rewritten, and Undo can restore it.
+2. If no other violation remains, the grid is accepted as sent.
+3. Otherwise, if exactly one knot differs from the live field and every remaining violation
+   involves it, that knot alone is clamped (the response carries the admitted grid).
+4. Otherwise 400 `layer source error: the deformation could fold: component c differs by X um
+   between knots ... (r of the s um knot spacing; the limit is 0.25). Only a single-knot edit is
+   clamped automatically.`
+A whole-grid pipeline upload that folds is therefore rejected, not silently altered. Restored
+shared views and `reload` (Reset to file) bypass the rule and keep the stored grid.
+
+Limit of the server rule: Undo back to a value that came from a shared view, not from the
+sidecar, and that violates the limit is clamped like any single-knot edit.
+
+**3D ray box (Palace).** `palace-frame` dilates each displaced source box along the field axes by
+`B_axis = unit_scale * max_k |c_axis,k|` (Palace stores vectors z, y, x; field axes are x, y, z)
+before placing its corners. This uses the same bound as the conservative 2D box planning.
+
+**Acceptance.** Release build, `127.0.0.1:9877`, hardware ANGLE/Vulkan, DPR 1, `--height 985`
+(earlier pane geometry). The data is a private copy of the 15b/16b pair plus `upperfold`, whose
+sidecar has knot (3, 2) = (3000, -2600) um, fold bound 0.389:
+
+| check | result |
+|---|---|
+| unit: protocol | 105 passed (new: Jacobian bound vs numerical derivative, clamp, admission, loaded-grid tolerance) |
+| unit: UI `plane_warp` | 6 passed (new: fold-safe solve stops at the limit) |
+| unit: `palace-frame` | new bound test passes; `expired_deadline_still_produces_a_complete_stable_volume_preview` fails with and without this change (pre-existing). In parallel, other GPU tests fail to create a Vulkan device on the shared GPU; single-threaded they pass |
+| initial oracle (sidecar, bound 0.027) | 0.09 / 0.44 / 0.20 % (as before); card "fold bound 0.027" |
+| small drag (`--drag-delta 5 -3 --expect-unclamped`) | one knot, bound 0.147, not clamped; 0.13 / 0.00 / 0.00 %; Undo / Zero / Reset / Undo / Undo exact (saved diff 0 um), pixels as in section 10 |
+| default `--drag` (25, -15 px) | now clamped (it needs ~5.4 mm against a 2 mm limit); bound 0.250; panes vs saved grid 0.11 / 0.00 / 0.06 %; edit actions exact |
+| `--clamp-test` (260, -170 px drag) | handle identical at 20 and 40 of 40 pointer steps (stops at the limit); card "knot (3, 2) clamped at the limit"; one knot changed by (-1915, +1933) um; saved bound 0.2500; panes vs saved grid 0.11 / 0.00 / 0.06 % |
+| server rule | PUT with two knots +/-50 mm: 400 with the message above; PUT with one knot +50 mm: 200, knot clamped to 2061.8 um, bound 0.25 |
+| exceeding sidecar (`upperfold`, `--expect-exceeds --drag --edit-actions`) | loaded unaltered (oracle vs file grid 0.14 / 0.00 / 0.92 %), card "fold bound 0.389 ... exceeds the fold limit (as loaded)"; dragging knot (3, 2) clamps only that knot (bound 0.250); Undo and Reset to file restore the file grid exactly (diff 0 um, same pixels) |
+| 3D shifts (`bspline_3d_check.py --height 985`) | x1 -11.71, x2 -23.10, y1 -11.75 px, sidecar (+0.29, +0.17), origin error 1.7 px: identical to section 7 |
+| 3D box-face clipping (`--clip-check`) | uniform D_x = 4000 um moves the leftmost tissue 2 mm past the box's left face. Branch build without dilation: 0.41 of the tissue beyond the face rendered (relative to whole-tissue coverage 0.47), with a straight cut at the face. Dilated: 0.91 (relative 1.02); measured shift -46.34 px vs -46.86 px expected |
+
+`--clamp-test` flaked once: the first warped image timed out at 96.7 s and then passed on rerun.
+At the default 1000 px height the 3D pane is 8 px taller and every shift scales by 425/417.
 
