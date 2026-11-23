@@ -669,6 +669,20 @@ pub(in crate::app) fn undo(session: Session, layer_id: u64) {
     }
 }
 
+/// The current workspace layer id of an image instance.
+fn current_layer_id(session: Session, instance_id: &str) -> Option<u64> {
+    session
+        .resources
+        .workspace()
+        .layers
+        .with_untracked(|layers| {
+            layers
+                .iter()
+                .find(|layer| layer.instance_id == instance_id)
+                .map(|layer| layer.layer_id)
+        })
+}
+
 fn current_field(session: Session, layer_id: u64) -> Option<BSplineDisplacementV1> {
     session
         .resources
@@ -761,7 +775,12 @@ pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl In
     let Some(deformation) = layer.deformation.clone() else {
         return ().into_any();
     };
-    let layer_id = layer.layer_id;
+    // The card is keyed by instance and outlives scene reinstalls that renumber layer ids
+    // (e.g. restoring a shared view), so each action resolves the instance's current id.
+    let instance_id = StoredValue::new(layer.instance_id.clone());
+    let card_layer_id = layer.layer_id;
+    let layer_id =
+        move || current_layer_id(session, &instance_id.get_value()).unwrap_or(card_layer_id);
     let field = &deformation.field;
     let [max_a, max_b] = field.max_abs_control();
     let summary = format!(
@@ -800,15 +819,15 @@ pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl In
                         }/></label>
             </div>
             <div class="row">
-                <button class="plain-button" disabled=move || { let _ = session.resources.workspace().layers.get(); !editor.can_undo(layer_id) }
-                    on:click=move |_| undo(session, layer_id)>"Undo"</button>
+                <button class="plain-button" disabled=move || { let _ = session.resources.workspace().layers.get(); !editor.can_undo(layer_id()) }
+                    on:click=move |_| undo(session, layer_id())>"Undo"</button>
                 <button class="plain-button" title="Reload the dataset's bspline_displacement_v1 sidecar"
-                    on:click=move |_| reset_to_file(session, layer_id)>"Reset to file"</button>
-                <button class="plain-button" on:click=move |_| zero_field(session, layer_id)>"Zero"</button>
+                    on:click=move |_| reset_to_file(session, layer_id())>"Reset to file"</button>
+                <button class="plain-button" on:click=move |_| zero_field(session, layer_id())>"Zero"</button>
                 <button class="plain-button" title="Download the edited control grid (bspline_displacement_v1)"
                     on:click=move |_| {
                         let latest = session.resources.workspace().layers.get_untracked();
-                        let layer = latest.iter().find(|candidate| candidate.layer_id == layer_id).cloned()
+                        let layer = latest.iter().find(|candidate| candidate.layer_id == layer_id()).cloned()
                             .unwrap_or_else(|| export_layer.get_value());
                         match export_document(&layer).ok_or_else(|| "no deformation".to_owned())
                             .and_then(|text| download_text(&file_name, &text)) {
