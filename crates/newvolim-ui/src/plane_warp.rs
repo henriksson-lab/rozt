@@ -13,7 +13,7 @@
 //! Everything except `D` is affine, so the renderer receives the two affine maps as exact
 //! coefficients and evaluates only the cubic B-spline sum per fragment.
 
-use newvolim_protocol::{BSplineDisplacementV1, LayerTransformValue};
+use newvolim_protocol::{bspline_basis, BSplineDisplacementV1, LayerTransformValue};
 
 use crate::plane_mapping::Affine3;
 
@@ -386,10 +386,75 @@ pub(crate) fn crop_chunk_words<T: Copy>(
     Some(out)
 }
 
+/// Displayed position of the tissue at physical point `p`: the solution `x` of `x + D(x) = p`
+/// (fixed-point iteration; the field is a small, smooth perturbation).
+pub(crate) fn displayed_position(field: &BSplineDisplacementV1, p: [f64; 2]) -> [f64; 2] {
+    let mut x = p;
+    for _ in 0..8 {
+        let d = field.displacement(x);
+        x = [p[0] - d[0], p[1] - d[1]];
+    }
+    x
+}
+
+/// New control grid in which knot `(i, j)`'s tissue is displayed exactly at `target`: solve
+/// `target + D(target) = knot` for that single control point (`D` is linear in it).
+pub(crate) fn solve_knot(
+    start: &BSplineDisplacementV1,
+    i: usize,
+    j: usize,
+    target: [f64; 2],
+) -> BSplineDisplacementV1 {
+    let knot = start.knot_position(i, j);
+    let tx = (target[0] - start.origin_um[0]) / start.spacing_um[0] - j as f64;
+    let ty = (target[1] - start.origin_um[1]) / start.spacing_um[1] - i as f64;
+    // Far from its own knot a control point barely moves the target; keep the step bounded.
+    let weight = (bspline_basis(tx) * bspline_basis(ty)).max(0.05);
+    let current = start.displacement(target);
+    let wanted = [knot[0] - target[0], knot[1] - target[1]];
+    let control = start.control(i, j);
+    let mut field = start.clone();
+    field.set_control(
+        i,
+        j,
+        [
+            control[0] + (wanted[0] - current[0]) / weight,
+            control[1] + (wanted[1] - current[1]) / weight,
+        ],
+    );
+    field
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use newvolim_protocol::RigidPlacement;
+
+    #[test]
+    fn solved_knot_lands_its_tissue_under_the_target() {
+        let mut field = BSplineDisplacementV1::zero_covering(
+            [0, 1],
+            [0.0, 0.0],
+            [16000.0, 16000.0],
+            [8000.0, 8000.0],
+        );
+        field.ctrl_um[0][2][1] = 50.0;
+        let (i, j) = (2, 2);
+        let knot = field.knot_position(i, j);
+        let target = [knot[0] - 130.0, knot[1] + 70.0];
+        let solved = solve_knot(&field, i, j, target);
+        let d = solved.displacement(target);
+        assert!((target[0] + d[0] - knot[0]).abs() < 1e-9);
+        assert!((target[1] + d[1] - knot[1]).abs() < 1e-9);
+        let shown = displayed_position(&solved, knot);
+        assert!((shown[0] - target[0]).abs() < 1e-3 && (shown[1] - target[1]).abs() < 1e-3);
+        // Only that control point changed.
+        let changed = (0..field.ny())
+            .flat_map(|i| (0..field.nx()).map(move |j| (i, j)))
+            .filter(|&(i, j)| solved.control(i, j) != field.control(i, j))
+            .collect::<Vec<_>>();
+        assert_eq!(changed, vec![(i, j)]);
+    }
 
     fn field() -> BSplineDisplacementV1 {
         let mut field = BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [4000.0, 4000.0], [1000.0, 1000.0]);

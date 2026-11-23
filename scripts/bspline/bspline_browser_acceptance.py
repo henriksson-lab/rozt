@@ -186,7 +186,7 @@ def compare(
 
 def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 primary_visible: bool, focus: list[float], field: dict[str, Any] | None,
-                pane_preset: str = "pane.volume-review") -> str:
+                pane_preset: str = "pane.volume-review", zoom: float = 1.0) -> str:
     """Publish an immutable shared view with the two-layer stack and return its token."""
     upper_rev = http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["sourceRevision"]
     identity = {"rotationXyzw": [0, 0, 0, 1], "translationXyz": [0, 0, 0]}
@@ -208,7 +208,7 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
             "slicesXyz": focus,
         },
         "workspace": {"panePreset": {"id": pane_preset, "version": 1, "settings": {"viewMode": "grid"}},
-                      "zoom2d": [1.0, 1.0, 1.0]},
+                      "zoom2d": [zoom, zoom, zoom]},
         "imageInstances": [
             {"instanceId": "primary", "datasetId": primary["datasetId"],
              "sourceRevision": primary["sourceRevision"], "visible": primary_visible,
@@ -266,8 +266,9 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
     shape = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/image")["voxelShapeXyz"]
     focus = [shape[0] / 2, shape[1] / 2, arguments.cut_z + 0.5 if arguments.cut_z is not None else shape[2] / 2]
     override = json.loads(pathlib.Path(arguments.field).read_text()) if arguments.field else None
-    token = shared_view(origin, reference_layer, arguments.instance, primary_visible=False,
-                        focus=focus, field=override)
+    token = shared_view(origin, reference_layer, arguments.instance,
+                        primary_visible=arguments.show_primary, focus=focus, field=override,
+                        zoom=arguments.zoom)
     report: dict[str, Any] = {"origin": origin, "primary": arguments.primary, "sharedView": token,
                               "focus": focus}
     executable = browser.chromium_executable(arguments.chromium)
@@ -330,6 +331,23 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         if arguments.drag:
             report["drag"] = drag_test(client, arguments, origin, reference, target, channel,
                                        window, field)
+        if arguments.screenshot:
+            # Expand the displaced layer's card so its controls are visible, then capture.
+            acc.evaluate(client, r"""(() => {
+              const controls=document.querySelector('.deformation-controls'); if(!controls) return false;
+              let node=controls; while(node && !node.querySelector(':scope > .card-header')) node=node.parentElement;
+              const button=node?.querySelector(':scope > .card-header .card-disclosure');
+              if(button && button.getAttribute('aria-expanded')!=='true') button.click();
+              return true; })()""")
+            time.sleep(0.5)
+            if arguments.tint:
+                acc.evaluate(client, f"""(() => {{
+                  const t=[...document.querySelectorAll('.deformation-controls input[type=number]')][0];
+                  if(!t) return false; t.value='{arguments.tint}';
+                  t.dispatchEvent(new Event('change',{{bubbles:true}})); return true; }})()""")
+                time.sleep(1.5)
+            encoded = client.command("Page.captureScreenshot", {"format": "png"}).get("data")
+            pathlib.Path(arguments.screenshot).write_bytes(base64.b64decode(encoded))
     problems = []
     if not report["panes"]:
         problems.append("no presented pane drew warped tiles")
@@ -512,6 +530,11 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--interaction", action="store_true")
     parser.add_argument("--drag", action="store_true")
+    parser.add_argument("--zoom", type=float, default=1.0)
+    parser.add_argument("--screenshot")
+    parser.add_argument("--tint", type=float, default=0.0)
+    parser.add_argument("--show-primary", action="store_true",
+                        help="keep the reference visible (screenshots only; pixel oracle needs it hidden)")
     parser.add_argument("--save-images")
     parser.add_argument("--cut-z", type=int, default=None, help="reference z slice for the XY pane")
     parser.add_argument("--field", help="bspline_displacement_v1 JSON to put into the shared view")

@@ -10,9 +10,10 @@ use crate::app::services::http_client::{post_route, put_route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
-    bspline_basis, BSplineDisplacementV1, LayerChannelSummary, LayerDeformation,
+    BSplineDisplacementV1, LayerChannelSummary, LayerDeformation,
     LayerDeformationEdit, LayerTransformValue, OrthogonalPlane as Plane,
 };
+use crate::plane_warp::{displayed_position, solve_knot};
 use std::collections::HashMap;
 
 const MAX_UNDO: usize = 128;
@@ -35,12 +36,12 @@ struct KnotDrag {
 /// UI state for every deformation-capable pane in one workspace.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct DeformationEditor {
-    pub(in crate::app) show_knots: RwSignal<bool>,
-    pub(in crate::app) show_arrows: RwSignal<bool>,
-    pub(in crate::app) edit: RwSignal<bool>,
+    show_knots: RwSignal<bool>,
+    show_arrows: RwSignal<bool>,
+    edit: RwSignal<bool>,
     /// |D| tint scale in micrometres; 0 disables the tint.
-    pub(in crate::app) tint_um: RwSignal<f32>,
-    pub(in crate::app) hovered: RwSignal<Option<(u64, usize, usize)>>,
+    tint_um: RwSignal<f32>,
+    hovered: RwSignal<Option<(u64, usize, usize)>>,
     undo: StoredValue<HashMap<u64, Vec<BSplineDisplacementV1>>, LocalStorage>,
     drag: StoredValue<Option<KnotDrag>, LocalStorage>,
     local_revision: StoredValue<u64, LocalStorage>,
@@ -69,6 +70,11 @@ impl DeformationEditor {
         let editor = Self::new();
         provide_context(editor);
         editor
+    }
+
+    /// Presentation-only |D| tint scale (micrometres per full colour; 0 = off).
+    pub(in crate::app) fn tint_um(self) -> f32 {
+        self.tint_um.get()
     }
 
     pub(in crate::app) fn dragging(self) -> bool {
@@ -154,16 +160,6 @@ pub(in crate::app) struct KnotGlyph {
     pub(in crate::app) magnitude_um: f64,
 }
 
-/// Displayed tissue position of physical point `p`: the solution of `x + D(x) = p`.
-fn displayed_position(field: &BSplineDisplacementV1, p: [f64; 2]) -> [f64; 2] {
-    let mut x = p;
-    for _ in 0..8 {
-        let d = field.displacement(x);
-        x = [p[0] - d[0], p[1] - d[1]];
-    }
-    x
-}
-
 fn glyphs(
     layer: &LayerChannelSummary,
     reference: &LayerChannelSummary,
@@ -220,6 +216,58 @@ fn glyphs(
     Some((out, true))
 }
 
+/// In a pane that contains one field axis and cuts the other (XZ/YZ for an x/y field), the
+/// knot row nearest the cut is shown as lines at its knots' displayed positions.
+fn side_lines(
+    layer: &LayerChannelSummary,
+    reference: &LayerChannelSummary,
+    plane: Plane,
+    cut: u32,
+) -> Option<(Vec<(f64, f64)>, bool)> {
+    let field = &layer.deformation.as_ref()?.field;
+    let [a, b] = field.axis_indices().ok()?;
+    let (h, v, c) = plane.axes();
+    // `along` = the field axis lying in the pane; `across` = the field axis this pane cuts.
+    let (along_is_a, in_h) = if c == b && (h == a || v == a) {
+        (true, h == a)
+    } else if c == a && (h == b || v == b) {
+        (false, h == b)
+    } else {
+        return None;
+    };
+    let frame = LayerFrame {
+        reference: reference.transform,
+        layer: layer.transform,
+        axes: plane.axes(),
+        cut: f64::from(cut) + 0.5,
+    };
+    let centre = frame.physical([0.0, 0.0]);
+    let (cut_phys, spacing, origin, count) = if along_is_a {
+        (centre[b], field.spacing_um[1], field.origin_um[1], field.ny())
+    } else {
+        (centre[a], field.spacing_um[0], field.origin_um[0], field.nx())
+    };
+    let nearest = ((cut_phys - origin) / spacing).round();
+    if nearest < 0.0 || nearest >= count as f64 {
+        return None;
+    }
+    let nearest = nearest as usize;
+    let others = if along_is_a { field.nx() } else { field.ny() };
+    let mut lines = Vec::with_capacity(others);
+    for k in 0..others {
+        let (i, j) = if along_is_a { (nearest, k) } else { (k, nearest) };
+        let knot = field.knot_position(i, j);
+        let shown = displayed_position(field, knot);
+        let mut point = centre;
+        point[a] = shown[0];
+        point[b] = shown[1];
+        let pane = frame.pane(point);
+        let d = field.displacement(knot);
+        lines.push((if in_h { pane[0] } else { pane[1] }, d[0].hypot(d[1])));
+    }
+    Some((lines, in_h))
+}
+
 fn magnitude_colour(magnitude: f64, scale: f64) -> String {
     let m = (magnitude / scale.max(1.0)).clamp(0.0, 1.0);
     let (r, g, b) = if m < 0.5 {
@@ -263,12 +311,46 @@ pub(in crate::app) fn knot_overlay(
             return ().into_any();
         };
         let bounds = viewport.unclipped_bounds();
-        let Some((glyphs, _)) = glyphs(layer, reference, plane, viewport.cut, bounds) else {
-            return ().into_any();
-        };
         let (h_axis, v_axis, _) = plane.axes();
         let content = viewport.content_bounds();
         let pixel = viewport.isotropic_pixel_radius(1.0);
+        let Some((glyphs, _)) = glyphs(layer, reference, plane, viewport.cut, bounds) else {
+            let Some((lines, vertical)) = side_lines(layer, reference, plane, viewport.cut) else {
+                return ().into_any();
+            };
+            if !editor.show_knots.get() {
+                return ().into_any();
+            }
+            let scale = layer
+                .deformation
+                .as_ref()
+                .map(|deformation| {
+                    let [a, b] = deformation.field.max_abs_control();
+                    a.max(b)
+                })
+                .unwrap_or(1.0);
+            let extent = [f64::from(shape[h_axis]), f64::from(shape[v_axis])];
+            return view! {
+                <svg class="annotation-overlay deformation-overlay"
+                    style:left=format!("{}px", content[0]) style:top=format!("{}px", content[1])
+                    style:width=format!("{}px", content[2]) style:height=format!("{}px", content[3])
+                    viewBox=format!("0 0 {} {}", shape[h_axis], shape[v_axis]) preserveAspectRatio="none">
+                    {lines.into_iter().map(|(position, magnitude)| {
+                        let colour = magnitude_colour(magnitude, scale);
+                        let (x1, y1, x2, y2) = if vertical {
+                            (position, 0.0, position, extent[1])
+                        } else {
+                            (0.0, position, extent[0], position)
+                        };
+                        view! {
+                            <line x1=x1 y1=y1 x2=x2 y2=y2 stroke=colour stroke-opacity="0.7"
+                                stroke-width=1.0 * pixel stroke-dasharray=format!("{} {}", 4.0 * pixel, 4.0 * pixel)/>
+                        }
+                    }).collect_view()}
+                </svg>
+            }
+            .into_any();
+        };
         let max_ctrl = layer
             .deformation
             .as_ref()
@@ -439,34 +521,6 @@ pub(in crate::app) fn drag_to(
     editor.drag.set_value(Some(drag.clone()));
     apply_local(session, editor, drag.layer_id, field);
     true
-}
-
-/// New control grid in which knot `(i, j)`'s tissue is displayed exactly at `target`:
-/// solve `target + D(target) = knot` for that one control point (D is linear in it).
-pub(in crate::app) fn solve_knot(
-    start: &BSplineDisplacementV1,
-    i: usize,
-    j: usize,
-    target: [f64; 2],
-) -> BSplineDisplacementV1 {
-    let knot = start.knot_position(i, j);
-    let tx = (target[0] - start.origin_um[0]) / start.spacing_um[0] - j as f64;
-    let ty = (target[1] - start.origin_um[1]) / start.spacing_um[1] - i as f64;
-    // Far from its own knot a control point barely moves the target; keep the step bounded.
-    let weight = (bspline_basis(tx) * bspline_basis(ty)).max(0.05);
-    let current = start.displacement(target);
-    let wanted = [knot[0] - target[0], knot[1] - target[1]];
-    let control = start.control(i, j);
-    let mut field = start.clone();
-    field.set_control(
-        i,
-        j,
-        [
-            control[0] + (wanted[0] - current[0]) / weight,
-            control[1] + (wanted[1] - current[1]) / weight,
-        ],
-    );
-    field
 }
 
 /// Finish a knot drag: push the start grid to undo and commit to the server.
@@ -718,6 +772,7 @@ pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl In
     view! {
         <div class="deformation-controls">
             <div class="hint" title=api.clone()>{summary}</div>
+            <div class="hint">"2D panes apply the displacement; the 3D pane shows this layer undisplaced."</div>
             <div class="row">
                 <label><input type="checkbox" prop:checked=move || editor.show_knots.get()
                     on:change=move |ev| editor.show_knots.set(event_target_checked(&ev))/>"Knots"</label>
@@ -753,29 +808,4 @@ pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl In
         </div>
     }
     .into_any()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn solved_knot_lands_its_tissue_under_the_target() {
-        let mut field = BSplineDisplacementV1::zero_covering(
-            [0, 1],
-            [0.0, 0.0],
-            [16000.0, 16000.0],
-            [8000.0, 8000.0],
-        );
-        field.ctrl_um[0][2][1] = 50.0;
-        let (i, j) = (2, 2);
-        let knot = field.knot_position(i, j);
-        let target = [knot[0] - 130.0, knot[1] + 70.0];
-        let solved = solve_knot(&field, i, j, target);
-        let d = solved.displacement(target);
-        assert!((target[0] + d[0] - knot[0]).abs() < 1e-9);
-        assert!((target[1] + d[1] - knot[1]).abs() < 1e-9);
-        let shown = displayed_position(&solved, knot);
-        assert!((shown[0] - target[0]).abs() < 1e-3 && (shown[1] - target[1]).abs() < 1e-3);
-    }
 }

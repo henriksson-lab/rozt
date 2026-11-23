@@ -78,7 +78,7 @@ pub(in crate::app) fn RawPlaneCanvas(
         };
         if let Some(editor) = deformation_editor {
             // Presentation-only |D| tint; tracked here so a change restyles warped tiles.
-            crate::app::services::raw_plane_pipeline::set_magnitude_tint(editor.tint_um.get());
+            crate::app::services::raw_plane_pipeline::set_magnitude_tint(editor.tint_um());
         }
         let current_label_layers = session.resources.features().label_layers().get();
         let current_hovered_labels = session.resources.features().hovered_labels().get();

@@ -2603,7 +2603,7 @@ impl PlaneGlRenderer {
                 width,
                 height,
                 tiles: tile_count,
-                textures: self.textures.len(),
+                textures: self.textures.len() + self.volumes.len(),
                 texture_bytes: self.texture_bytes,
                 label_presentation_bytes,
                 overlay_bytes,
