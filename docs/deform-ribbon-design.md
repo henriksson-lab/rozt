@@ -500,3 +500,71 @@ Known gaps:
   levels yet.
 - "Merge" merges into the edited grid, whichever it is, not necessarily the coarser parent.
 - Level order in saved documents follows the last edited grid.
+
+## Interaction redesign (2026-11-23, after user feedback on 9876)
+
+The first ribbon mixed modes and checkboxes; users could not tell how to select, the Select
+checkbox was non-canonical, "All" did nothing on three-axis fields (it used the two-axis-only
+path), single knots barely moved near the fold limit, and the ribbon overflowed. The model below
+follows common editors (Blender edit mode, Illustrator direct selection) and applies identically
+to two- and three-axis fields, in XY, XZ, YZ and the 3D view.
+
+**One mode.** "Edit knots" (ribbon toggle) shows handles and enables editing; otherwise panes
+pan and click as usual. There is no separate Select mode. In edit mode:
+
+| input | effect |
+|---|---|
+| click a knot | select it (replace) |
+| Shift+click / Ctrl(Cmd)+click | add / toggle |
+| drag a knot | if it is selected, move the whole selection; otherwise select it and move it |
+| drag on empty space | rectangle select (Shift adds, Ctrl toggles) |
+| drag the gizmo centre / ring | move / rotate the selection; Alt-drag the centre moves the pivot |
+| A / Alt+A or Esc | select all / none (Esc also cancels a running drag) |
+| G / R (then drag, click to confirm, Esc to cancel) | move / rotate without aiming at the gizmo |
+| Ctrl+Z / Ctrl+Shift+Z | undo / redo |
+
+**Selection is n-D.** A selection is a set of knot indices `[j, i, k]`. In a 2D pane the
+rectangle and clicks pick the knots of the shown slab (the knot layer nearest the cut along the
+pane normal); the Select menu has **All**, **None**, **Invert**, **Grow**, **Shrink**,
+**Slab → all layers** (extend the selection along the pane normal: "all z"). The ribbon shows
+"N knots selected". In the 3D view knots are drawn as points (see below) and clicking selects.
+
+**Moving.** Every edit moves the selected knots by a rigid motion in the pane plane (translate,
+or rotate about the pivot); one solve handles 1..N knots in two or three components. Selecting
+every knot routes to the rigid placement (exact, unlimited); otherwise the coefficients of the
+moved knots are solved and the motion is scaled back as a whole at the fold limit ("clamped at
+N%").
+- **Proportional editing (falloff).** A radius (in knot spacings, ribbon number, 0 = off; mouse
+  wheel during a drag changes it) moves unselected knots within that distance by a smooth weight
+  (cubic falloff `w = (1 - (d/r)^2)^2` of the selection's motion). Neighbour differences then stay
+  small, so the fold limit is reached only for genuinely large local strains. The fold guarantee
+  is unchanged: the combined motion is still scaled back by bisection at the limit.
+
+**Pivot.** Drawn in every pane as a small cross inside the gizmo ring, tooltip "rotation centre:
+the selection centre unless moved; Alt-drag to move; double-click to reset". The ribbon shows
+"Pivot: selection centre" or "Pivot: custom (reset)" as one indicator/button; no unexplained
+"Reset pivot".
+
+**Compact ribbon** (groups → controls):
+- Layer: picker, Add field.
+- Edit: "Edit knots" toggle; "N knots selected"; **Select ▾** (All, None, Invert, Grow,
+  Shrink, Slab → all layers).
+- Transform: **Rotate ▾** (+90, -90, 180, +45, -45, +15, -15, +5, -5, Custom…); proportional
+  radius; pivot indicator; "clamped" note. No dx/dy fields (dragging is enough).
+- Grid: **Grid ▾** (Refine ×2, Coarsen ×2, Refine region, Extend, Crop, Add z knots, Levels…);
+  previews (max |ΔD|, Apply/Cancel) appear inline.
+- History: Undo, Redo, **More ▾** (Reset to file, Zero, Refit rigid, Download field, Download +
+  placement).
+- Display: **Display ▾** (Knots, Arrows, |D| tint, knot size).
+- Field readout: one short line, full text in the tooltip.
+
+**3D view.** Knot handles are drawn over the server 3D frame as screen-space points, projected
+with the same camera matrix the 3D annotation/landmark overlay uses (ROZT already projects
+world points into the 3D pane for landmarks and the 3D box editor). Clicking selects; dragging
+moves the selection in the camera's view plane (the 3D analogue of a pane plane), with the same
+solve, falloff and fold limit; the frame re-renders on release (live 2D panes follow during the
+drag).
+
+**Performance target.** A knot drag on a three-axis field must present the 2D panes within
+p95 ~20 ms of input, like two-axis fields: the edit uploads only the control grid; boxes are
+planned against the quantised bound and are not refetched while the bound holds.
