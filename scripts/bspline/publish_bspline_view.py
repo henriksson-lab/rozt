@@ -49,7 +49,12 @@ def main() -> int:
         token = shared_view(origin, primary, instance, primary_visible=not arguments.hide_primary,
                             focus=focus, field=field, zoom=arguments.zoom)
         snapshot = http(origin, "GET", f"/v1/shared-views/{q(token)}")["snapshot"]
-        reply = http(origin, "POST", f"/v1/datasets/{q(primary['datasetId'])}/bookmarks",
+        # The viewer lists bookmarks under the dataset's catalog route name (its legacy name
+        # when one exists), not under the canonical ID.
+        catalog = http(origin, "GET", "/v1/datasets")
+        record = next((r for r in catalog.get("records", []) if r["id"] == primary["datasetId"]), {})
+        route = (record.get("legacyNames") or [primary["datasetId"]])[0]
+        reply = http(origin, "POST", f"/v1/datasets/{q(route)}/bookmarks",
                      {"name": arguments.bookmark, "snapshot": snapshot})
         print(json.dumps({"bookmark": reply.get("id"), "name": arguments.bookmark,
                           "url": f"{origin}/?dataset={urllib.parse.quote(primary['datasetId'])}"}))

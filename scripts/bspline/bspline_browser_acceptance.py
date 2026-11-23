@@ -187,7 +187,8 @@ def compare(
 def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 primary_visible: bool, focus: list[float], field: dict[str, Any] | None,
                 pane_preset: str = "pane.volume-review", zoom: float = 1.0,
-                primary_window: list[float] | None = None) -> str:
+                primary_window: list[float] | None = None,
+                instance_window: list[float] | None = None) -> str:
     """Publish an immutable shared view with the two-layer stack and return its token."""
     upper_rev = http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["sourceRevision"]
     identity = {"rotationXyzw": [0, 0, 0, 1], "translationXyz": [0, 0, 0]}
@@ -207,11 +208,12 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 {"stableKey": "image:upper", "kind": "image", "visible": True, "opacity": 1.0},
             ],
             "slicesXyz": focus,
-            "channels": [] if primary_window is None else [
+            "channels": [] if primary_window is None and instance_window is None else [
                 {"datasetId": primary["datasetId"], "layerKey": "image:primary",
                  "channelName": channel.get("label"), "sourceIndexFallback": channel["sourceIndex"],
                  "enabled": channel["enabled"], "volumeEnabled": True,
-                 "color": [c / 255 for c in channel["colorSrgb"]], "window": primary_window,
+                 "color": [c / 255 for c in channel["colorSrgb"]],
+                 "window": primary_window or [channel["windowStart"], channel["windowEnd"]],
                  "opacity": channel["opacity"], "inverted": channel["inverted"],
                  "renderingMode": "volume"}
                 for channel in primary["channels"]] + [
@@ -219,7 +221,7 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                  "channelName": channel.get("label"), "sourceIndexFallback": channel["sourceIndex"],
                  "enabled": channel["enabled"], "volumeEnabled": True,
                  "color": [c / 255 for c in channel["colorSrgb"]],
-                 "window": [channel["windowStart"], channel["windowEnd"]],
+                 "window": instance_window or [channel["windowStart"], channel["windowEnd"]],
                  "opacity": channel["opacity"], "inverted": channel["inverted"],
                  "renderingMode": "volume"}
                 for channel in http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["channels"]],
@@ -239,11 +241,11 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
 
 
 def compare_panes(client, scenes, canvas, reference, target, channel, window, field,
-                  save_images, tag):
+                  save_images, tag, require_warp=True):
     storage_levels = (target.get("storage") or {}).get("levels")
     panes = []
     for scene in scenes:
-        if scene.get("warpTiles", 0) == 0 or scene.get("camera") is None:
+        if (require_warp and scene.get("warpTiles", 0) == 0) or scene.get("camera") is None:
             continue
         semantic = scene["semantic"]
         level = int(semantic["level"])
@@ -284,8 +286,9 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
     focus = [shape[0] / 2, shape[1] / 2, arguments.cut_z + 0.5 if arguments.cut_z is not None else shape[2] / 2]
     override = json.loads(pathlib.Path(arguments.field).read_text()) if arguments.field else None
     token = shared_view(origin, reference_layer, arguments.instance,
-                        primary_visible=arguments.show_primary, focus=focus, field=override,
-                        zoom=arguments.zoom)
+                        primary_visible=arguments.show_primary or arguments.oracle_primary,
+                        focus=focus, field=override, zoom=arguments.zoom,
+                        instance_window=[60000.0, 65535.0] if arguments.oracle_primary else None)
     report: dict[str, Any] = {"origin": origin, "primary": arguments.primary, "sharedView": token,
                               "focus": focus}
     executable = browser.chromium_executable(arguments.chromium)
@@ -334,8 +337,16 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         assert np.allclose(reference["scale_xyz"], ref_levels[0]["scale_xyz"])
         channel = next(c for c in target["channels"] if c["enabled"])
         window = [channel["windowStart"], channel["windowEnd"]]
+        if arguments.oracle_primary:
+            # Regression oracle for the unchanged native tile path: the undisplaced reference
+            # layer alone (the displaced layer is hidden through its window).
+            target = reference_layer
+            channel = next(c for c in target["channels"] if c["enabled"])
+            window = [channel["windowStart"], channel["windowEnd"]]
+            field = None
         panes = compare_panes(client, scenes, canvas, reference, target, channel, window,
-                              field, arguments.save_images, "initial")
+                              field, arguments.save_images, "initial",
+                              require_warp=not arguments.oracle_primary)
         report["panes"] = panes
         report["diagnosticsSummary"] = {
             "warpVolumeUploads": diagnostics.get("warpVolumeUploads"),
@@ -378,7 +389,7 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"{pane['pane']}: displaced mismatch {d['mismatchFraction']:.4f} > 1%")
         if not d["observedNonuniform"]:
             problems.append(f"{pane['pane']}: browser pixels are uniform")
-        if c["mismatchFraction"] is not None and c["mismatchFraction"] < 5 * max(d["mismatchFraction"], 0.002):
+        if not arguments.oracle_primary and c["mismatchFraction"] is not None and c["mismatchFraction"] < 5 * max(d["mismatchFraction"], 0.002):
             problems.append(f"{pane['pane']}: undisplaced control is not discriminative ({c['mismatchFraction']:.4f})")
     drag = report.get("drag")
     if arguments.drag:
@@ -549,6 +560,8 @@ def main() -> int:
     parser.add_argument("--drag", action="store_true")
     parser.add_argument("--zoom", type=float, default=1.0)
     parser.add_argument("--screenshot")
+    parser.add_argument("--oracle-primary", action="store_true",
+                        help="regression: compare the undisplaced reference layer (native tile path)")
     parser.add_argument("--tint", type=float, default=0.0)
     parser.add_argument("--show-primary", action="store_true",
                         help="keep the reference visible (screenshots only; pixel oracle needs it hidden)")
