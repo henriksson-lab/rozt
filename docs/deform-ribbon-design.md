@@ -1,0 +1,152 @@
+# Deform ribbon: multi-knot editing, rigid+knot transforms, 3D knots (design, 2026-11-23)
+
+Status: agreed direction with the user; not implemented. Builds on `BSPLINE_TRANSFORM_LAYERS.md`
+(bspline_displacement_v1 layers) and `docs/bspline-sampling-notes.md` (clamping, ray box).
+
+ROZT is general-purpose: nothing here assumes slabs, pancreas, two layers, a cut plane, axis
+names or units. Everything works for any image layer that carries a displacement field, in any
+pane orientation, for any dataset unit.
+
+## Goals (user requests)
+
+1. A dedicated **Deform** ribbon tab, next to View / Annotate / Landmarks / ..., instead of buttons in
+   the layer card.
+2. **Select several knots** (rectangle, add or toggle, all, none, invert).
+3. Move a selection with a **crosshair gizmo** (drag = translate). Add **rotate** options, so a whole
+   tissue (layer) or a section of it can be rotated.
+4. **Add or remove points**: grid **refine** (exact) and **coarsen**, including refining only a
+   selected region.
+5. **Knots in z as well**: a 3D control grid with 3-component displacement.
+6. Rigid placement and knots are combined, but the user can work **as if there were only knots**:
+   the rigid part is handled automatically and can be hidden.
+
+## Transform model
+
+Per displaced layer: `world <- Placement (rigid: rotation + translation) <- pull-back field D`.
+Content shown at world point w is the source at `s = P^-1 w + D(P^-1 w)` (existing convention,
+layer-physical units).
+
+* The **rigid placement** carries whole-layer rotation and translation exactly, at any angle.
+* The **field** carries everything local. D is a sum over grid levels (hierarchical B-spline,
+  see Grid below): `D = sum_l D_l`.
+* **Unified editing ("knots only" view).** Knots are drawn at their world positions, i.e. where
+  their tissue is currently displayed, after both P and D. Every tool acts on those positions.
+  An edit is routed automatically:
+  * if the selection is the whole layer (all knots, or the "Whole layer" toggle), translation and
+    rotation go into P. Exact, no folding limit, and D is unchanged in the layer frame;
+  * otherwise it goes into D for the selected knots, with the unselected knots held fixed.
+  With **Hide rigid** on (default), P is not shown as a separate control; the user only sees knots
+  moving and rotating. A "Routing" readout (rigid / knots) and a menu item "Bake rigid into knots"
+  (only possible for small angles) or "Extract rigid from knots" (least-squares rigid fit of D,
+  moved into P) keep the two in sync on request.
+* **Clamping** (see sampling notes) applies to D only. Rotating a *section* through knots is
+  therefore limited (local Jacobian entries <= L_ENTRY, i.e. roughly <= 10-15 degrees over a few
+  knot spacings, less at the boundary to fixed knots). At the limit the gizmo stops, and the ribbon
+  shows "clamped". Whole-layer rotation via P is unlimited.
+
+## Selection
+
+* Select mode (ribbon toggle, or hold a modifier): rectangle drag on empty space selects knots
+  whose displayed position is inside it. Shift adds, Ctrl toggles, Esc clears. Ribbon buttons:
+  All, None, Invert, Grow/Shrink by one knot.
+* Works in every 2D pane whose axes are field axes (XY for 2D fields; XY, XZ and YZ for 3D
+  fields). With a 3D field, a rectangle in XY selects the knots of the current z-slab of the grid
+  (the nearest knot layer, optionally "all z": a ribbon toggle).
+* Selected knots are highlighted; the count is shown in the ribbon.
+
+## Gizmo (crosshair)
+
+* Shown at the selection centroid (pivot), in every pane where the selection is visible.
+* Drag the centre: translate in the pane plane. Drag the ring or arm handle: rotate about the
+  pivot in the pane plane (about the pane normal). Alt-drag the centre: move the pivot only.
+* Ribbon numeric fields: dx, dy, dz (dataset units), angle about the pane normal, and an
+  optional 3D rotation (axis plus angle) for the whole-layer route. Snap step settings.
+* During a drag the 2D panes update every pointer move (existing optimistic path). The server
+  3D view updates on release (existing).
+
+## Solving knot coefficients for a multi-knot edit
+
+Targets are the new world positions of the selected knots (translated or rotated); unselected
+knots keep their current displayed positions. The coefficients of the selected knots (and only
+those) are solved by least squares so that each knot's tissue lands on its target, using the
+same pull-back relation as the single-knot solve. This is a small sparse linear system (D is
+linear in the coefficients; the displayed-position inverse is solved by fixed-point iteration
+as now, iterated with the solve). Then the clamp is applied. Undo stores whole-grid snapshots,
+as now.
+
+## Grid: refine and coarsen, region refinement, z knots ("add or remove points")
+
+* **Refine x2 (exact).** Halving the spacing of a uniform cubic B-spline represents the same field
+  exactly (subdivision mask [1, 4, 6, 4, 1] / 8 and [4, 4] / 8 per axis). This adds points without
+  changing the shape.
+* **Coarsen x2.** Least-squares fit onto the coarser grid, then clamp. The ribbon shows the
+  approximation error (max |delta D|) before the user confirms.
+* **Refine region.** Adds a finer level covering the selection's bounding box (hierarchical,
+  `D = coarse + fine_local`), initialised to zero, so the shape is unchanged. Levels are listed in
+  the ribbon. A level can be removed (with a confirmation if it is non-zero) or merged down
+  (coarsen it into its parent).
+* **Extend or crop** the grid extent (margins in knots).
+* **Add z knots.** Converts a field on axes (x, y) to (x, y, z) with nz knot layers: the existing
+  2D grid is copied to every layer, which is exact (D does not depend on z), and dz = 0. From then
+  on knots can be moved in z, and the XZ/YZ panes get handles.
+* Spacing, grid shape, number of levels and max |D| are shown in the ribbon.
+
+## Format
+
+`bspline_displacement_v1` already has `axes` (default `["x","y"]`). Extend it compatibly:
+
+* `axes` may be any 2 or 3 of the dataset's spatial axes; `components` equals the number of axes
+  (D has one component per field axis); `coefficients` shape `[components, n_axis..]`.
+* Optional `levels: [...]`: additional grids (own origin, spacing, shape, coefficients) summed with
+  the base grid. Old readers that ignore `levels` see only the base grid, so writers set
+  `formatVersion` (or `minReaderVersion`) to make that explicit and readers reject what they
+  cannot render.
+* The rigid part stays in the existing placement (`SavedImageInstance.placement`), not in the
+  sidecar. "Download" offers the field alone, or field plus placement (one JSON with both).
+
+## Rendering
+
+* 2D browser: a 3D control texture (`RGBA32F` or `RGB32F`) per level. Evaluation is 64 texelFetch
+  per level (or 8 hardware-filtered fetches, Sigg & Hadwiger, an optimisation step). Box planning
+  uses a per-level |D| bound in all three axes.
+* Palace: generalise `RayDisplacement` to 3 axes and multiple levels, and dilate the ray box by
+  the 3-axis bound (the clamp work does this for 2 axes first).
+* Clamping in 3D: every Jacobian entry <= L_ENTRY. ||J||_F <= 3 * L_ENTRY, so 0.25 still gives
+  ||J|| < 1 (injective); consider 1/6 for a 0.5 margin. Per level, and for the sum
+  conservatively.
+
+## Ribbon layout (Deform tab)
+
+| group | controls |
+|---|---|
+| Layer | target layer picker (displaced layers; "Add field" creates a zero field on a plain layer) |
+| Select | Select mode, All, None, Invert, Grow, Shrink, "all z" toggle, count |
+| Transform | Move, Rotate, pivot reset, dx/dy/dz/angle fields, Whole layer, Hide rigid, routing readout |
+| Grid | Refine x2, Coarsen x2, Refine region, Levels list, Extend/Crop, Add z knots, spacing/shape readout |
+| Display | Knots, Arrows, Grid lines, |D| tint, knot size |
+| History | Undo, Redo, Reset to file, Zero, Download, Bake/Extract rigid |
+
+The layer card keeps only a one-line summary (field present, grid, max |D|, clamped or exceeds)
+and a link "Open Deform tab".
+
+## Server/API
+
+* `PUT .../layers/{layer}/deformation` accepts the extended format and clamps it (as planned).
+  Placement changes use the existing placement path. One commit per gesture: field and placement
+  are saved together atomically when a gesture changes both (new endpoint or a combined body).
+* Durable saved records and `history.jsonl` include placement when it changed.
+  `fetch_edits.py` exports both.
+
+## Order of work
+
+1. Clamping + ray-box dilation (in progress).
+2. Deform ribbon skeleton: move the existing controls there (layer picker, Display, History).
+3. Selection (rectangle, modifiers) + gizmo translate with the multi-knot solve, then rotate
+   (knots route).
+4. Rigid routing: whole-layer translate/rotate into the placement, Hide rigid, combined commit.
+5. Grid: refine x2, coarsen x2, extend/crop.
+6. 3D knots: format, Add z knots, 2D shader 3D texture, XZ/YZ handles, Palace 3-axis, 3D clamp.
+7. Region refinement (levels).
+Each step: unit tests + real-browser acceptance as in `BSPLINE_TRANSFORM_LAYERS.md` (pixel oracle
+against a numpy reference that also evaluates placement and levels, interaction latency, no
+regressions for plain layers).
