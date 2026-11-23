@@ -556,7 +556,7 @@ impl MovieRequestController {
         self,
         snapshot: ViewerSnapshot,
         done: leptos::prelude::UnsyncCallback<
-            Result<Vec<newvolim_protocol::LayerChannelSummary>, String>,
+            Result<(Vec<newvolim_protocol::LayerChannelSummary>, ViewerSnapshot), String>,
         >,
     ) {
         let Some(context) = self.requests.context() else {
@@ -568,11 +568,31 @@ impl MovieRequestController {
             context.origin(),
             context.dataset(),
         );
+        let origin = context.origin().to_owned();
         spawn_local(async move {
             let result = match target {
-                Ok(target) => post_route(&target, &snapshot)
-                    .await
-                    .map_err(|error| error.to_string()),
+                Ok(target) => {
+                    let first = post_route(&target, &snapshot)
+                        .await
+                        .map(|layers| (layers, snapshot.clone()))
+                        .map_err(|error| error.to_string());
+                    match first {
+                        // The view pins exact source revisions. A catalog republication bumps
+                        // a dataset's publication version even when nothing about its pixels
+                        // changed, so a pinned view would lose every peer image. Rebase once
+                        // onto the current revisions; the caller reports the change.
+                        Err(message) if message.contains("source revision changed") => {
+                            match current_revisions(&origin, &snapshot).await {
+                                Ok(rebased) => post_route(&target, &rebased)
+                                    .await
+                                    .map(|layers| (layers, rebased))
+                                    .map_err(|error| error.to_string()),
+                                Err(error) => Err(format!("{message} (rebasing failed: {error})")),
+                            }
+                        }
+                        other => other,
+                    }
+                }
                 Err(error) => Err(error),
             };
             if self.comparison_restore.accepts(token) {
@@ -583,4 +603,23 @@ impl MovieRequestController {
             }
         });
     }
+}
+
+/// `snapshot` with every image instance pinned to its current catalog source revision.
+async fn current_revisions(origin: &str, snapshot: &ViewerSnapshot) -> Result<ViewerSnapshot, String> {
+    let mut rebased = snapshot.clone();
+    for image in &mut rebased.image_instances {
+        let target = route_target::<newvolim_api_contracts::endpoints::ResolveDatasetCatalog>(
+            origin,
+            &DatasetPath { dataset: image.dataset_id.clone() },
+            &NoParameters {},
+        )?;
+        let list: newvolim_protocol::DatasetList = get_route(&target).await.map_err(|error| error.to_string())?;
+        let record = list
+            .records
+            .first()
+            .ok_or_else(|| format!("{} is not in the catalog", image.dataset_id))?;
+        image.source_revision = record.source_revision();
+    }
+    Ok(rebased)
 }

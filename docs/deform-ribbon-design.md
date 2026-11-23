@@ -622,3 +622,23 @@ planned against the quantised bound and are not refetched while the bound holds.
 - Not done: rotation and rectangle selection in the 3D view (rotate from a 2D pane or the Rotate
   menu); the 3D check saw a 3D drag clamped at 12% move its handle by less than a pixel, so
   handle tracking during 3D drags is not verified beyond that.
+
+### Fix: shared views lost their peer images after a republication (2026-11-23)
+
+User report on 9876 (15b + 14a/14b views): only one image visible; XY empty after zooming.
+Cause: a saved view pins each image's exact source revision `dataset-vN;<metadata digest>`.
+Every catalog republication of a dataset bumps N (the 14 datasets are republished regularly;
+the production store is at ~85k), so `/layers/restore` answered 409 "source revision changed",
+the UI dropped every peer image and also the rest of the shared view (camera, crosshair,
+channels). With only the primary at the default crosshair, XY showed no tissue. This was not
+caused by the Deform rendering changes, but it surfaced with them because the 14 datasets were
+republished.
+Fix (UI): on that 409 the restore resolves each instance's current catalog revision and retries
+once; the rebased snapshot replaces the pending shared view (otherwise the image-match check
+re-restores in a loop: ~9,800 requests in 20 s in the first attempt) and the status line names
+the images shown with republished data. The server's exact-revision rule is unchanged.
+Regression check: `scripts/bspline/multi_instance_view_check.py` (read-only, any shared view):
+at most one rebase, every visible image channel drawn in some pane, no pane losing content
+when zooming in/out in XY, XZ and YZ. It fails on the previous bundle (one 409, empty XY) and
+passes on the fixed one on a copy of the user's data (restores [409, 200]; all three images
+drawn; 3D frame delivered).

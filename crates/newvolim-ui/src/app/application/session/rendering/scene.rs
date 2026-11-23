@@ -1089,14 +1089,43 @@ impl Session {
             .status("Validating comparison sources and restoring placement…");
         self.movie_requests.restore_comparison(
             snapshot.clone(),
-            UnsyncCallback::new(move |result| {
+            UnsyncCallback::new(move |result: Result<(Vec<newvolim_protocol::LayerChannelSummary>, ViewerSnapshot), String>| {
                 let commands = commands.clone();
                 let snapshot = snapshot.clone();
                 match result {
-                    Ok(layers) => {
+                    Ok((layers, restored)) => {
+                        // Instances restored onto newer source revisions (see restore_comparison);
+                        // the restored snapshot carries them, so applying it does not restore again.
+                        let republished: Vec<String> = snapshot
+                            .image_instances
+                            .iter()
+                            .filter(|wanted| {
+                                layers.iter().any(|layer| {
+                                    layer.instance_id == wanted.instance_id
+                                        && layer.source_revision != wanted.source_revision
+                                })
+                            })
+                            .map(|wanted| wanted.instance_id.clone())
+                            .collect();
+                        // A pending shared view continues with the rebased snapshot (it is
+                        // finished by identity with the snapshot that is applied).
+                        if let Some(mut shared) = self.resources.presentation().pending_shared_view() {
+                            if shared.snapshot == snapshot && restored != snapshot {
+                                shared.snapshot = restored.clone();
+                                self.resources.presentation().apply(
+                                    crate::app::services::presentation_store::PresentationCommand::SharedViewStaged(Some(shared)),
+                                );
+                            }
+                        }
                         commands.dispatch(DatasetCommand::ImageLayersLoaded(layers));
                         self.refresh_peer_annotations();
-                        self.apply_viewer_snapshot(snapshot);
+                        self.apply_viewer_snapshot(restored);
+                        if !republished.is_empty() {
+                            self.shell.status(format!(
+                                "Applied shared view; images republished since it was saved ({}) are shown with their current data",
+                                republished.join(", ")
+                            ));
+                        }
                     }
                     Err(e) => {
                         self.resources.presentation().apply(
