@@ -211,6 +211,10 @@ pub(crate) async fn set_dataset_layer_placement(
 }
 
 /// Replace one live image layer's B-spline displacement (`bspline_displacement_v1`).
+///
+/// The grid must respect the fold limit (`BSPLINE_MAX_JACOBIAN_ENTRY`): a single changed knot
+/// beyond it is clamped (the response carries the admitted grid); other folding grids are
+/// rejected with 400 unless the excess is unchanged from the live field or dataset sidecar.
 pub(crate) async fn set_dataset_layer_deformation(
     State(state): State<DatasetImageGroupRouteState>,
     AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,

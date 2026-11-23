@@ -1166,6 +1166,31 @@ impl LocalSession {
         Ok(dataset.deformation.clone())
     }
 
+    /// Apply a user or API edit of one image layer's displacement through the fold limit
+    /// ([`newvolim_protocol::BSPLINE_MAX_JACOBIAN_ENTRY`]): neighbour pairs beyond the limit are
+    /// kept only where unchanged from the live field or the dataset sidecar, a single changed
+    /// knot is clamped, and any other folding grid is rejected. Restored views and sidecars do
+    /// not pass through here and are never altered.
+    pub fn edit_image_layer_deformation(
+        &mut self,
+        layer_id: LayerId,
+        field: Option<newvolim_protocol::BSplineDisplacementV1>,
+    ) -> Result<Option<newvolim_protocol::LayerDeformation>, SessionError> {
+        let Some(field) = field else {
+            return self.set_image_layer_deformation(layer_id, None, "edited");
+        };
+        field.validate().map_err(SessionError::LayerSource)?;
+        let dataset = self.layer_scene.datasets.get(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("image layer {} has no dataset", layer_id.0))
+        })?;
+        let current = dataset.deformation.as_ref().map(|current| &current.field);
+        let sidecar = load_deformation_sidecar(&dataset.root).map(|sidecar| sidecar.field);
+        let (field, _clamped) = field
+            .admit_edit(current, sidecar.as_ref())
+            .map_err(SessionError::LayerSource)?;
+        self.set_image_layer_deformation(layer_id, Some(field), "edited")
+    }
+
     /// Reload a layer's dataset sidecar, discarding live edits.
     pub fn reload_image_layer_deformation(
         &mut self,

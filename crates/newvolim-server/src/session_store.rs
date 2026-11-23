@@ -604,7 +604,7 @@ impl SessionStore {
         if reload {
             session.reload_image_layer_deformation(layer)
         } else {
-            session.set_image_layer_deformation(layer, edit.field, "edited")
+            session.edit_image_layer_deformation(layer, edit.field)
         }
         .map_err(|e| e.to_string())?;
         Ok(session.layer_channels())
