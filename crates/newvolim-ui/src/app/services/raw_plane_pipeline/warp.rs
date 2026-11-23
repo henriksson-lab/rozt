@@ -37,19 +37,23 @@ pub(super) fn field_resource(
     let deformation = layer.deformation.as_ref()?;
     let field = &deformation.field;
     let axes = field.field_axes().ok()?;
-    let level = RawWarpLevel {
-        origin: std::array::from_fn(|d| field.origin_um.get(d).copied().unwrap_or(0.0)),
-        spacing: std::array::from_fn(|d| field.spacing_um.get(d).copied().unwrap_or(1.0)),
-        counts: field.counts().map(|count| count as u32),
-        values: Arc::from(field.interleaved_xyz_f32()),
-    };
+    // The base grid and every level (summed by the shader).
+    let levels = std::iter::once(field.base_only())
+        .chain((0..field.levels.len()).filter_map(|index| field.level_only(index)))
+        .map(|grid| RawWarpLevel {
+            origin: std::array::from_fn(|d| grid.origin_um.get(d).copied().unwrap_or(0.0)),
+            spacing: std::array::from_fn(|d| grid.spacing_um.get(d).copied().unwrap_or(1.0)),
+            counts: grid.counts().map(|count| count as u32),
+            values: Arc::from(grid.interleaved_xyz_f32()),
+        })
+        .collect();
     Some(Arc::new(RawWarpField {
         key: format!(
             "{}:{}:{}",
             layer.instance_id, layer.dataset_id, deformation.revision
         ),
         axes,
-        levels: vec![level],
+        levels,
     }))
 }
 

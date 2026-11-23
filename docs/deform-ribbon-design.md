@@ -450,3 +450,53 @@ Known gaps:
   implemented.
 - The 3D view shows z displacement through Palace only (as before for x/y).
 - Fields with a single knot layer along an axis are not produced by Add z knots (at least 3).
+
+### Step 7: region refinement (levels) (2026-11-23)
+
+Works:
+- **Format.** Optional `levels` (further grids over the same axes, summed with the base) and
+  `min_reader_version: 2` when they exist. Validation rejects a newer `min_reader_version` and
+  more than 4 grids. Old ROZT builds would keep `levels` as an unknown key and render the base
+  alone; the reader version is how a reader knows it must refuse.
+- **Evaluation.** Every evaluator sums the grids: `displacement3` in the protocol, the WebGL
+  shader (up to 4 RGB32F 3D textures), Palace (up to 4 `RayDisplacementLevel`s) and
+  `bspline_v1.py`. Box planning and the 3D ray box use the summed |c| bound.
+- **Fold limit.** The total bound (base plus levels) is at most 0.25: the edited (base) grid's
+  neighbour differences are limited to `0.25 - sum(levels' bounds)` (`base_fold_limit`), which
+  drags, the gizmo and admission use.
+- **Editing.** Every tool acts on the base grid. **Edit** on a level swaps it into the base
+  position locally (`with_base_swapped`; the sum is unchanged, and the order is saved with the
+  next edit). Knot handles show the edited grid.
+- **Grid group:**
+  - **Refine region** adds a zero grid at half the base spacing over the selected knots'
+    bounding box (plus the cubic margin), exactly, and makes it the edited grid.
+  - A level list shows each grid's knots, spacing and max |c|, with **Edit**, **Merge** (refit
+    the level into the edited grid by least squares; previewed with max |delta D|) and
+    **Remove** (previewed with max |D_level|).
+  - Refine, Coarsen, Extend and Crop act on the edited grid and keep the levels. Refit rigid
+    keeps the levels and refits the base to the residual minus their sum. Add z knots requires
+    a field without levels.
+
+Evidence (`--levels-test`, same setup as before):
+- A 2x2 block selected, then Refine region: 5x5 grid at 4 mm becomes the edited grid; one level
+  (the 6x8 grid at 8 mm); `min_reader_version` 2. The mapping is unchanged (max difference
+  0.0 um, numpy on a dense grid); panes vs the summed oracle 0.09 / 0.44 / 0.20 %.
+- Fine-knot drag: one fine knot changed and the coarse grid was unchanged; total bound 0.192;
+  panes 0.07 / 0.00 / 0.08 %. XY shows the edited grid's 25 handles.
+- Edit on the coarse level, then a coarse-knot drag: one coarse knot changed and the fine grid
+  was unchanged; total bound 0.250 (clamped at the shared limit); panes 0.16 / 0.00 / 0.95 %.
+- Merge previewed "max |delta D| = 202.37 um" (numpy: 202.37 um, the fine detail the coarse
+  grid cannot hold). Apply left one grid and no `min_reader_version`; panes 0.11 / 0.10 / 0.97 %.
+  Undo restored both grids exactly.
+- Remove previewed "max |delta D| = 293.25 um"; Cancel saved nothing.
+- `bspline_3d_check.py --levels` (every case as two half grids summed by Palace): x1 -11.71,
+  x2 -23.10, y1 -11.75 px, sidecar (+0.29, +0.17), origin error 1.7 px, clip relative coverage
+  1.02. Identical to one grid.
+- Protocol test: levels round-trip with version 2, a newer version is rejected, a level edited
+  through the swap sums correctly, the shared limit holds, and Remove, Merge and Refine behave.
+
+Known gaps:
+- Refine region needs a knot selection, so it is two-axis only; three-axis fields get no region
+  levels yet.
+- "Merge" merges into the edited grid, whichever it is, not necessarily the coarser parent.
+- Level order in saved documents follows the last edited grid.

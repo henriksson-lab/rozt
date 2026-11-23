@@ -251,21 +251,26 @@ pub(crate) fn palace_native_scalar_request(session: &LocalSession) -> Option<Pre
                     placement,
                     displacement: native.displacement.as_ref().and_then(|displacement| {
                         let field = &displacement.field;
-                        let axes = field.field_axes().ok()?;
-                        let level = palace_frame::RayDisplacementLevel {
-                            axes: axes.iter().map(|axis| *axis as u32).collect(),
-                            origin: field.origin_um.iter().map(|value| *value as f32).collect(),
-                            spacing: field.spacing_um.iter().map(|value| *value as f32).collect(),
-                            counts: field.counts().map(|count| count as u32),
-                            coefficients: std::sync::Arc::from(field.interleaved_xyz_f32()),
-                        };
+                        let axes: Vec<u32> = field.field_axes().ok()?.iter().map(|axis| *axis as u32).collect();
+                        // The base grid and every level (summed by the raycaster).
+                        let grids = std::iter::once(field.base_only())
+                            .chain((0..field.levels.len()).filter_map(|index| field.level_only(index)));
+                        let levels: Vec<_> = grids
+                            .map(|grid| palace_frame::RayDisplacementLevel {
+                                axes: axes.clone(),
+                                origin: grid.origin_um.iter().map(|value| *value as f32).collect(),
+                                spacing: grid.spacing_um.iter().map(|value| *value as f32).collect(),
+                                counts: grid.counts().map(|count| count as u32),
+                                coefficients: std::sync::Arc::from(grid.interleaved_xyz_f32()),
+                            })
+                            .collect();
                         Some(palace_frame::register_scalar_displacement(
                             palace_frame::RayDisplacement {
                                 physical_offset_xyz: displacement
                                     .physical_offset_xyz
                                     .map(|value| value as f32),
                                 unit_scale: displacement.unit_scale as f32,
-                                levels: vec![level],
+                                levels,
                             },
                         ))
                     }),

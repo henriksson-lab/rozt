@@ -4,7 +4,7 @@
 
 use crate::app::application::session::Session;
 use crate::app::features::deformation::{
-    add_axis, add_field, apply_numeric_motion, missing_axis, current_layer_id, download_field, editable_layer,
+    add_axis, add_field, apply_numeric_motion, edit_level, grid_levels, missing_axis, current_layer_id, download_field, editable_layer,
     download_field_with_placement, field_status, grid_operation, pending_grid, redo,
     refit_report, refit_rigid, reset_pivot, resolve_pending_grid, GridOp,
     reset_to_file, routing,
@@ -130,6 +130,32 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                         <button class="plain-button" title=title disabled=move || !has_field()
                             on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, op) }>{op.label()}</button>
                     }).collect_view()}
+                <button class="plain-button" title="Add a finer grid (half the spacing) over the selected knots and edit it (exact until its knots move)"
+                    disabled=move || !has_field() || selection_count(session, editor) == 0
+                    on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, GridOp::RefineRegion) }>"Refine region"</button>
+                {move || {
+                    let grids = instance().map(|instance| grid_levels(session, &instance)).unwrap_or_default();
+                    (grids.len() > 1).then(|| view! {
+                        <span class="deformation-levels ribbon-note">
+                            {grids.into_iter().enumerate().map(|(index, text)| if index == 0 {
+                                view! { <span class="deformation-level" data-level="0">{format!("editing: {text}")}</span> }.into_any()
+                            } else {
+                                let level = index - 1;
+                                view! {
+                                    <span class="deformation-level" data-level=index.to_string()>
+                                        {format!(" | level {index}: {text} ")}
+                                        <button class="plain-button" title="Edit this grid (the sum is unchanged)"
+                                            on:click=move |_| if let Some(id) = layer_id() { edit_level(session, id, level) }>"Edit"</button>
+                                        <button class="plain-button" title="Refit this grid into the edited grid (previewed)"
+                                            on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, GridOp::MergeLevel(level)) }>"Merge"</button>
+                                        <button class="plain-button" title="Remove this grid (previewed)"
+                                            on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, GridOp::RemoveLevel(level)) }>"Remove"</button>
+                                    </span>
+                                }.into_any()
+                            }).collect_view()}
+                        </span>
+                    })
+                }}
                 {move || instance().and_then(|instance| missing_axis(session, &instance)).map(|axis| view! {
                     <button class="plain-button" title=format!("Give the field a {axis} axis: knots along {axis} with a {axis} displacement component (exact: the field is unchanged until a knot moves)")
                         on:click=move |_| if let Some(id) = layer_id() { add_axis(session, id) }>{format!("Add {axis} knots")}</button>

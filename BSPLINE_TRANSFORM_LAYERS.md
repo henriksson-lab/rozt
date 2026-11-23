@@ -38,6 +38,21 @@ round-tripped verbatim, so producers may add provenance additively).
   `["x","y"]` (constant in z), edited in the XY pane.
 * Defaults when omitted: `frame` = `layer_physical_um`, `axes` = `["x","y"]`,
   `basis` = `uniform_cubic_bspline`, `knot_origin_offset` = `-1`. Other values are rejected.
+* **Three axes** (since 2026-11-23): `axes` may list three axes, e.g. `["x","y","z"]`, with one
+  displacement component per axis.
+  - `origin_um` and `spacing_um` have three entries; `shape` is `[nz, ny, nx]`.
+  - `ctrl_um` is `[3][nz][ny][nx]`, and knot `(i, j, k)` sits at
+    `(x0 + j*sx, y0 + i*sy, z0 + k*sz)`.
+  - Two-axis documents are unchanged.
+* **Levels** (since 2026-11-23): optional `"levels": [{"origin_um", "spacing_um", "shape",
+  "ctrl_um"}, ...]`.
+  - These are further grids over the same axes, summed with the base grid
+    (`D = D_base + sum D_level`); at most 4 grids in total.
+  - Writers set `"min_reader_version": 2` when levels are present. Readers reject a document
+    whose `min_reader_version` exceeds what they implement (ROZT and `bspline_v1.py`: 2).
+  - The editor may store any of the grids in the base position; only the sum is meaningful.
+* The fold limit (section 11) applies to the sum: the bounds of the base and of every level add
+  up to at most 0.25.
 * Validation: finite values, positive spacing, `ctrl_um` exactly `[2][ny][nx]`,
   `1 <= ny*nx <= 65536`.
 

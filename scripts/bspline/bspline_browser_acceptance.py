@@ -390,6 +390,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                                                           target, channel, window, field)
         if arguments.ribbon_check:
             report["ribbon"] = ribbon_check(client, arguments, origin)
+        if arguments.levels_test:
+            report["levels"] = levels_test(client, arguments, origin, reference, target, channel, window, field)
         if arguments.volume_test:
             report["volume"] = volume_test(client, arguments, origin, reference, target, channel, window, field)
         if arguments.grid_test:
@@ -502,6 +504,42 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"Redo did not restore the translated placement: {rd.get('translation')}")
         if r.get("routingNone") != "" or not r.get("noRigidControls"):
             problems.append(f"routing readout {r.get('routingNone')!r}, no rigid controls {r.get('noRigidControls')}")
+    lv = report.get("levels")
+    if arguments.levels_test:
+        lv = lv or {"error": "missing"}
+        if lv.get("error"):
+            problems.append(f"levels: {lv['error']}")
+        else:
+            r = lv["refine"]
+            if r["levels"] != 1 or r["minReaderVersion"] != 2 or r["maxDifferenceUm"] > 1e-6:
+                problems.append(f"Refine region: {r['levels']} levels, version {r['minReaderVersion']}, change {r['maxDifferenceUm']}")
+            for name in ("fineDrag", "coarseDrag"):
+                d = lv.get(name) or {"error": "missing"}
+                if d.get("error"):
+                    problems.append(f"levels {name}: {d['error']}")
+                    continue
+                if not isinstance(d["changedBaseKnots"], list) or len(d["changedBaseKnots"]) != 1 or not d["levelsUnchanged"]:
+                    problems.append(f"levels {name}: changed {d['changedBaseKnots']}, levels unchanged {d['levelsUnchanged']}")
+                if d["foldBound"] > bspline_v1.MAX_JACOBIAN_ENTRY * (1 + 1e-9):
+                    problems.append(f"levels {name}: total fold bound {d['foldBound']:.4f}")
+            # The handles shown are the edited grid's: all of the small fine grid, then the coarse.
+            fine_shape = lv["refine"]["baseShape"]
+            if lv.get("fineDrag", {}).get("handlesInXy") != fine_shape[0] * fine_shape[1] \
+                    or lv.get("afterEditHandles") == lv.get("fineDrag", {}).get("handlesInXy"):
+                problems.append(f"handles: fine {lv.get('fineDrag', {}).get('handlesInXy')} (grid {fine_shape}), after Edit {lv.get('afterEditHandles')}")
+            m = lv.get("merge") or {}
+            if m.get("levels") != 0 or m.get("minReaderVersion") is not None or m.get("reportedErrorUm") is None \
+                    or abs(m["reportedErrorUm"] - m["maxDifferenceUm"]) > 0.02 * m["maxDifferenceUm"] + 0.02:
+                problems.append(f"Merge: {({k: v for k, v in m.items() if k != 'panes'})}")
+            if (lv.get("undo") or {}).get("levels") != 1 or (lv.get("undo") or {}).get("maxDifferenceUm", 1) > 1e-6:
+                problems.append(f"Undo after merge: {lv.get('undo')}")
+            if not lv.get("removePending") or lv.get("savedAfterCancel"):
+                problems.append(f"Remove preview {lv.get('removePending')}, saved after Cancel {lv.get('savedAfterCancel')}")
+            for name in ("refine", "fineDrag", "coarseDrag", "merge"):
+                for pane in (lv.get(name) or {}).get("panes", []):
+                    d = pane["displaced"]
+                    if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                        problems.append(f"levels {name} {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
     volume = report.get("volume")
     if arguments.volume_test:
         v = volume or {"error": "missing"}
@@ -1300,6 +1338,170 @@ def volume_test(client, arguments, origin, reference, target, channel, window, f
     return out
 
 
+def levels_test(client, arguments, origin, reference, target, channel, window, field) -> dict[str, Any]:
+    """Region refinement: Refine region keeps the mapping and saves two grids
+    (min_reader_version 2); knots of the fine grid and, after Edit, of the coarse grid can be
+    dragged; pixels match the summed-grid oracle; Merge is previewed with its error; Undo
+    restores; Remove is previewed and cancelled."""
+    js = lambda expression: acc.evaluate(client, expression)
+    mouse = lambda kind, x, y, buttons=0: client.command("Input.dispatchMouseEvent", {
+        "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
+
+    def drag_path(points):
+        mouse("mousePressed", *points[0], 1)
+        for x, y in points[1:]:
+            mouse("mouseMoved", x, y, 1)
+            time.sleep(1 / 30)
+        mouse("mouseReleased", *points[-1], 0)
+
+    def saved():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+
+    def wait_saved(previous, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            record = saved()
+            if record and (previous is None or record["savedAtMs"] != previous["savedAtMs"]):
+                return record
+            time.sleep(0.25)
+        return None
+
+    def press(text, scope=".deform-ribbon"):
+        return js(f"""(() => {{ const b=[...document.querySelectorAll('{scope} button')].find(x=>x.textContent.trim()==={json.dumps(text)});
+          if(!b||b.disabled) return false; b.click(); return true; }})()""")
+
+    def toggle(text, value):
+        js(f"""(() => {{ const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==={json.dumps(text)});
+          const i=l.querySelector('input'); if(i.checked!=={json.dumps(value)}) i.click(); }})()""")
+        time.sleep(0.4)
+
+    def pixels(name, fld):
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        time.sleep(0.5)
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        canvas = canvas_image(client)
+        return compare_panes(client, latest_presented(diagnostics), canvas, reference, target, channel,
+                             window, fld, arguments.save_images, f"levels-{name}")
+
+    def xy_handles():
+        xy = acc.dom_geometry(client)["anchors"][0]
+        out = {}
+        for k in knot_handles(client):
+            if xy["left"] < k["x"] < xy["left"] + xy["width"] and xy["top"] < k["y"] < xy["top"] + xy["height"]:
+                i, j = (int(v) for v in k["title"].split("(")[1].split(")")[0].split(", ")[:2])
+                out[(i, j)] = (k["x"], k["y"])
+        return xy, out
+
+    def drag_knot_near_centre(name, previous_field):
+        xy, handles = xy_handles()
+        cx, cy = xy["left"] + xy["width"] / 2, xy["top"] + xy["height"] / 2
+        key = min(handles, key=lambda k: (handles[k][0] - cx) ** 2 + (handles[k][1] - cy) ** 2)
+        x, y = handles[key]
+        previous = saved()
+        drag_path([(x + 3 * t / 8, y - 2 * t / 8) for t in range(9)])
+        record = wait_saved(previous)
+        if not record:
+            return {"error": "not persisted"}, previous_field
+        new = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+        doc = record["layer"]["deformation"]["field"]
+        changed_base = np.argwhere(np.abs(new.ctrl - previous_field.ctrl).max(axis=0) > 1e-6).tolist() \
+            if new.ctrl.shape == previous_field.ctrl.shape else "geometry"
+        levels_same = len(new.levels) == len(previous_field.levels) and all(
+            a.ctrl.shape == b.ctrl.shape and np.allclose(a.ctrl, b.ctrl) for a, b in zip(new.levels, previous_field.levels))
+        result = {"knot": list(key), "handlesInXy": len(handles), "baseShape": list(new.ctrl.shape),
+                  "changedBaseKnots": changed_base, "levelsUnchanged": levels_same,
+                  "foldBound": new.max_jacobian_entry(), "levels": len(doc.get("levels", [])),
+                  "panes": pixels(name, new)}
+        return result, new
+
+    out: dict[str, Any] = {}
+    # Select a 2x2 block of knots near the XY pane centre.
+    toggle("Edit knots", True)
+    toggle("Select", True)
+    xy, handles = xy_handles()
+    cx, cy = xy["left"] + xy["width"] / 2, xy["top"] + xy["height"] / 2
+    base = min((k for k in handles if all((k[0] + a, k[1] + b) in handles for a in (0, 1) for b in (0, 1))),
+               key=lambda k: (handles[k][0] - cx) ** 2 + (handles[k][1] - cy) ** 2)
+    block = [(base[0] + a, base[1] + b) for a in (0, 1) for b in (0, 1)]
+    xs, ys = [handles[k][0] for k in block], [handles[k][1] for k in block]
+    drag_path([(min(xs) - 8, min(ys) - 8), (min(xs) + 2, min(ys) + 2), (max(xs) + 8, max(ys) + 8)])
+    time.sleep(0.4)
+    out["selected"] = js("document.querySelector('.deformation-selection-count')?.textContent")
+    previous = saved()
+    out["refinePressed"] = press("Refine region")
+    record = wait_saved(previous)
+    if not record:
+        return {"error": "Refine region was not persisted", **out}
+    doc = record["layer"]["deformation"]["field"]
+    refined = bspline_v1.BSplineDisplacement.from_json(doc)
+    out["refine"] = {"reason": record.get("reason"), "levels": len(doc.get("levels", [])),
+                     "minReaderVersion": doc.get("min_reader_version"),
+                     "baseSpacing": doc["spacing_um"], "baseShape": doc["shape"],
+                     "maxDifferenceUm": field_max_difference_total(field, refined),
+                     "panes": pixels("refined", refined)}
+    out["levelText"] = js("document.querySelector('.deformation-levels')?.textContent")
+    # Drag a fine knot (Select off so a knot drag edits one knot).
+    toggle("Select", False)
+    out["fineDrag"], current = drag_knot_near_centre("fine", refined)
+    # Edit the coarse grid and drag one of its knots.
+    press("Edit", ".deformation-level")
+    time.sleep(1.0)
+    out["afterEditHandles"] = len(xy_handles()[1])
+    # "Edit" swaps the grids locally; the drag's baseline is the fine-drag field, swapped.
+    out["coarseDrag"], current = drag_knot_near_centre("coarse", swap_base(current))
+    # Merge the fine level into the coarse grid: preview, Apply.
+    previous = saved()
+    press("Merge", ".deformation-level")
+    time.sleep(0.8)
+    pending = js("document.querySelector('.deform-ribbon .deformation-pending')?.textContent||null")
+    out["mergePending"] = pending
+    before_merge = current
+    press("Apply")
+    record = wait_saved(previous)
+    if record:
+        merged = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+        out["merge"] = {"levels": len(record["layer"]["deformation"]["field"].get("levels", [])),
+                        "minReaderVersion": record["layer"]["deformation"]["field"].get("min_reader_version"),
+                        "reportedErrorUm": pending and float(pending.split("= ")[1].split(" ")[0]),
+                        "maxDifferenceUm": field_max_difference_total(before_merge, merged),
+                        "panes": pixels("merged", merged)}
+    previous = saved()
+    press("Undo")
+    record = wait_saved(previous)
+    if record:
+        undone = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+        out["undo"] = {"levels": len(undone.levels), "maxDifferenceUm": field_max_difference_total(before_merge, undone)}
+    time.sleep(0.5)
+    press("Remove", ".deformation-level")
+    time.sleep(0.8)
+    out["removePending"] = js("document.querySelector('.deform-ribbon .deformation-pending')?.textContent||null")
+    previous = saved()
+    press("Cancel")
+    time.sleep(1.0)
+    out["savedAfterCancel"] = saved()["savedAtMs"] != previous["savedAtMs"]
+    return out
+
+
+def swap_base(field):
+    """The field with its base grid and first level swapped (same sum)."""
+    level = field.levels[0]
+    out = bspline_v1.BSplineDisplacement(level.origin, level.spacing, level.ctrl, field.axes)
+    out.levels = [bspline_v1.BSplineDisplacement(field.origin, field.spacing, field.ctrl, field.axes)] + list(field.levels[1:])
+    return out
+
+
+def field_max_difference_total(a, b) -> float:
+    """Largest |D_a - D_b| of two (possibly multi-grid) fields on a dense grid over their supports."""
+    grids = [a, b] + list(a.levels) + list(b.levels)
+    lows = np.min([g.origin - 2 * g.spacing for g in grids], axis=0)
+    highs = np.max([g.origin + (np.array(g.shape[::-1]) + 1) * g.spacing for g in grids], axis=0)
+    step = np.min([g.spacing for g in grids], axis=0) / 4
+    gx, gy = np.meshgrid(np.arange(lows[0], highs[0] + step[0], step[0]), np.arange(lows[1], highs[1] + step[1], step[1]))
+    return float(np.abs(a(gx, gy) - b(gx, gy)).max())
+
+
 def card_fold_state(client) -> dict[str, Any]:
     """The displaced layer card's fold status line: bound text, exceeds and clamped markers."""
     return acc.evaluate(client, r"""(() => {
@@ -1629,6 +1831,8 @@ def main() -> int:
                         help="--drag stays within the fold limit: it must not be clamped")
     parser.add_argument("--ribbon-check", action="store_true",
                         help="Deform tab: layer picker, card link, display options, Add field")
+    parser.add_argument("--levels-test", action="store_true",
+                        help="Refine region, fine and coarse knot drags, Merge (preview, apply), Undo, Remove")
     parser.add_argument("--volume-test", action="store_true",
                         help="three-axis fields: Add z knots, handles in every pane, XZ knot drag, Undo")
     parser.add_argument("--grid-test", action="store_true",

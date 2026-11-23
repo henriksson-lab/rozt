@@ -649,7 +649,7 @@ fn selection_fold_ok(
                     - field.coefficient_or_zero(component, k, l);
                 let before = start.coefficient_or_zero(component, i, j)
                     - start.coefficient_or_zero(component, k, l);
-                let limit = BSPLINE_MAX_JACOBIAN_ENTRY * spacing;
+                let limit = field.base_fold_limit() * spacing;
                 now.abs() <= limit * (1.0 + 1e-9) || now.abs() <= before.abs() * (1.0 + 1e-9)
             })
         })

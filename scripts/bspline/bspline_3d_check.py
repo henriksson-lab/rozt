@@ -193,6 +193,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--save-images")
     parser.add_argument("--height", type=int, default=1000)
+    parser.add_argument("--levels", action="store_true",
+                        help="render every case as two summed grids (half each), which must look identical")
     parser.add_argument("--three-axis", action="store_true",
                         help="render every case as the equivalent three-axis (x, y, z) field")
     parser.add_argument("--clip-check", action="store_true",
@@ -250,8 +252,18 @@ def main() -> int:
         cases["sideX1"] = copy.deepcopy(cases["zero"])
         cases["sideX1"]["ctrl_um"] = (np.asarray(cases["zero"]["ctrl_um"]) * 0 + np.array([s, 0.0, 0.0])[:, None, None, None]).tolist()
     side = [float(np.sin(np.pi / 4)), 0.0, 0.0, float(np.cos(np.pi / 4))]
+    if arguments.levels:
+        def split(field):
+            out = copy.deepcopy(field)
+            half = (np.asarray(field["ctrl_um"]) * 0.5).tolist()
+            out["ctrl_um"] = half
+            out["levels"] = [{"origin_um": field["origin_um"], "spacing_um": field["spacing_um"],
+                              "shape": field["shape"], "ctrl_um": half}]
+            out["min_reader_version"] = 2
+            return out
+        cases = {name: split(field) for name, field in cases.items()}
     images: dict[str, np.ndarray] = {}
-    report: dict[str, Any] = {"cases": {}, "threeAxis": arguments.three_axis}
+    report: dict[str, Any] = {"cases": {}, "threeAxis": arguments.three_axis, "levels": arguments.levels}
     executable = browser.chromium_executable(None)
     with browser.chromium_case(executable, "none", extra_args=HARDWARE_ARGS) as client:
         client.socket.settimeout(arguments.timeout + 30)

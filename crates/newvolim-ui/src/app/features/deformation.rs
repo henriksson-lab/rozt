@@ -1152,6 +1152,12 @@ pub(in crate::app) enum GridOp {
     Extend,
     /// One knot less on every side (previewed).
     Crop,
+    /// A zero grid at half the spacing over the selected knots (exact).
+    RefineRegion,
+    /// Remove grid level `n` (previewed).
+    RemoveLevel(usize),
+    /// Refit grid level `n` into the edited grid (previewed).
+    MergeLevel(usize),
 }
 
 impl GridOp {
@@ -1161,6 +1167,9 @@ impl GridOp {
             Self::Coarsen => "coarsen x2",
             Self::Extend => "extend grid",
             Self::Crop => "crop grid",
+            Self::RefineRegion => "refine region",
+            Self::RemoveLevel(_) => "remove level",
+            Self::MergeLevel(_) => "merge level",
         }
     }
 
@@ -1170,6 +1179,9 @@ impl GridOp {
             Self::Coarsen => "Coarsen ×2",
             Self::Extend => "Extend",
             Self::Crop => "Crop",
+            Self::RefineRegion => "Refine region",
+            Self::RemoveLevel(_) => "Remove level",
+            Self::MergeLevel(_) => "Merge level",
         }
     }
 }
@@ -1204,6 +1216,40 @@ pub(in crate::app) fn grid_operation(session: Session, layer_id: u64, op: GridOp
         return;
     };
     let (next, error) = match op {
+        GridOp::RefineRegion => {
+            let knots = editor
+                .selection
+                .get_untracked()
+                .filter(|(owner, _)| *owner == instance)
+                .map(|(_, knots)| knots)
+                .unwrap_or_default();
+            if knots.is_empty() {
+                session.fail("Select the knots of the region to refine first");
+                return;
+            }
+            let positions: Vec<[f64; 2]> = knots.iter().map(|&(i, j)| field.knot_position(i, j)).collect();
+            let low = [0, 1].map(|d| positions.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min));
+            let high = [0, 1].map(|d| positions.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max));
+            match field.with_region_level(&low, &high) {
+                // Edit the new fine grid right away: it becomes the base (the sum is unchanged).
+                Ok(next) => match next.with_base_swapped(next.levels.len() - 1) {
+                    Some(swapped) => (swapped, 0.0),
+                    None => return,
+                },
+                Err(error) => {
+                    session.fail(error);
+                    return;
+                }
+            }
+        }
+        GridOp::RemoveLevel(index) => match field.without_level(index) {
+            Some(result) => result,
+            None => return,
+        },
+        GridOp::MergeLevel(index) => match field.with_level_merged(index) {
+            Some(result) => result,
+            None => return,
+        },
         GridOp::Refine => (field.refined(), 0.0),
         GridOp::Extend => (field.extended(1), 0.0),
         GridOp::Coarsen => field.coarsened(),
@@ -1223,7 +1269,7 @@ pub(in crate::app) fn grid_operation(session: Session, layer_id: u64, op: GridOp
         return;
     }
     let pending = PendingGrid { instance, op, field: next, error };
-    if matches!(op, GridOp::Refine | GridOp::Extend) {
+    if matches!(op, GridOp::Refine | GridOp::Extend | GridOp::RefineRegion) {
         apply_grid(session, editor, layer_id, pending);
     } else {
         editor.pending.set(Some(pending));
@@ -1283,6 +1329,50 @@ pub(in crate::app) fn missing_axis(session: Session, instance: &str) -> Option<&
         let field = &layers.iter().find(|layer| layer.instance_id == instance)?.deformation.as_ref()?.field;
         let axes = field.axis_indices().ok()?;
         (0..3).find(|axis| !axes.contains(axis)).map(|axis| ["x", "y", "z"][axis])
+    })
+}
+
+/// Make grid level `index` the edited grid: it is swapped into the base position locally (the
+/// sum, and so the displayed mapping, is unchanged; the order is saved with the next edit).
+pub(in crate::app) fn edit_level(session: Session, layer_id: u64, index: usize) {
+    let Some(editor) = use_context::<DeformationEditor>() else {
+        return;
+    };
+    let Some(field) = current_field(session, layer_id) else {
+        return;
+    };
+    if let Some(swapped) = field.with_base_swapped(index) {
+        editor.selection.set(None);
+        editor.pivot.set(None);
+        apply_local(session, editor, layer_id, swapped);
+    }
+}
+
+/// Summaries of the grids of `instance`'s field: the edited grid first, then the levels.
+pub(in crate::app) fn grid_levels(session: Session, instance: &str) -> Vec<String> {
+    session.resources.workspace().layers.with(|layers| {
+        let Some(field) = layers
+            .iter()
+            .find(|layer| layer.instance_id == instance)
+            .and_then(|layer| layer.deformation.as_ref())
+            .map(|deformation| &deformation.field)
+        else {
+            return Vec::new();
+        };
+        let describe = |grid: &BSplineDisplacementV1| {
+            let counts = grid.counts();
+            let [a, b, c] = grid.base_only().max_abs_control3();
+            format!(
+                "{} knots at {} µm, max |c| {:.0} µm",
+                (0..grid.dims()).map(|d| counts[d].to_string()).collect::<Vec<_>>().join("×"),
+                grid.spacing_um.iter().map(|s| format!("{s:.0}")).collect::<Vec<_>>().join("×"),
+                a.max(b).max(c)
+            )
+        };
+        std::iter::once(field.base_only())
+            .chain((0..field.levels.len()).filter_map(|index| field.level_only(index)))
+            .map(|grid| describe(&grid))
+            .collect()
     })
 }
 
@@ -1507,7 +1597,7 @@ pub(in crate::app) fn field_status(
             grid: format!(
                 "B-spline {} knots ({}), {} µm, max |c| {:.0} µm",
                 join((0..dims).map(|d| counts[d].to_string()).collect()),
-                field.axes.join(""),
+                if field.levels.is_empty() { field.axes.join("") } else { format!("{} + {} level(s)", field.axes.join(""), field.levels.len()) },
                 join(field.spacing_um.iter().map(|s| format!("{s:.0}")).collect()),
                 max_a.max(max_b).max(max_c),
             ),

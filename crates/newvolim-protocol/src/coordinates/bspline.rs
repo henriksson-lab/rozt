@@ -31,6 +31,10 @@ pub const BSPLINE_MAX_CONTROL_POINTS: usize = 256 * 256;
 /// coefficient differences, whose weights sum to at most one), so `||J||_2 <= ||J||_F <= 0.5` and
 /// `x -> x + D(x)` is injective with margin. Control points outside the grid count as zero.
 pub const BSPLINE_MAX_JACOBIAN_ENTRY: f64 = 0.25;
+/// Highest `min_reader_version` this implementation renders (2: summed `levels`).
+pub const BSPLINE_READER_VERSION: u32 = 2;
+/// Largest number of grids (base plus `levels`) in one field; renderers evaluate at most this many.
+pub const BSPLINE_MAX_GRIDS: usize = 4;
 
 /// One neighbour pair of a control grid that exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,8 +46,8 @@ pub struct BSplineFoldViolation {
     pub ratio: f64,
 }
 
-fn within_fold_limit(difference: f64, spacing: f64) -> bool {
-    let limit = BSPLINE_MAX_JACOBIAN_ENTRY * spacing;
+fn within_fold_limit(difference: f64, spacing: f64, entry_limit: f64) -> bool {
+    let limit = entry_limit * spacing;
     difference.abs() <= limit + 1e-9 * limit.max(1.0)
 }
 
@@ -86,8 +90,62 @@ pub struct BSplineDisplacementV1 {
     pub basis: String,
     #[serde(default = "default_knot_origin_offset")]
     pub knot_origin_offset: i32,
+    /// Further control grids over the same axes, summed with this one (a hierarchical B-spline:
+    /// `D = D_base + sum D_level`). Writers set `min_reader_version` to 2 when levels are present
+    /// so that readers that only evaluate the base grid reject the document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<BSplineLevel>,
+    /// Lowest reader version that renders this document correctly (absent: 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reader_version: Option<u32>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One further grid of a [`BSplineDisplacementV1`] (same axes and basis), e.g. a finer grid over
+/// a region.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub struct BSplineLevel {
+    pub origin_um: Vec<f64>,
+    pub spacing_um: Vec<f64>,
+    /// Knot counts, last axis first.
+    pub shape: Vec<u32>,
+    pub ctrl_um: ControlGrid,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Displacement of one grid at a point along the field axes.
+fn evaluate_grid(dims: usize, origin: &[f64], spacing: &[f64], ctrl: &ControlGrid, p: [f64; 3]) -> [f64; 3] {
+    let counts = ctrl.counts();
+    let taps: Vec<(i64, [f64; 4])> = (0..dims).map(|d| bspline_weights((p[d] - origin[d]) / spacing[d])).collect();
+    let (k_taps, k0, wk) = if dims == 3 { (4, taps[2].0, taps[2].1) } else { (1, 0, [1.0, 0.0, 0.0, 0.0]) };
+    let (j0, wx) = taps[0];
+    let (i0, wy) = taps[1];
+    let mut out = [0.0; 3];
+    for (c_k, weight_k) in wk.iter().enumerate().take(k_taps) {
+        let k = k0 + c_k as i64;
+        if !(0..counts[2] as i64).contains(&k) {
+            continue;
+        }
+        for (a, weight_y) in wy.iter().enumerate() {
+            let i = i0 + a as i64;
+            if !(0..counts[1] as i64).contains(&i) {
+                continue;
+            }
+            for (b, weight_x) in wx.iter().enumerate() {
+                let j = j0 + b as i64;
+                if !(0..counts[0] as i64).contains(&j) {
+                    continue;
+                }
+                let w = weight_k * weight_y * weight_x;
+                for (c, value) in out.iter_mut().enumerate().take(dims) {
+                    *value += w * ctrl.get(c, k as usize, i as usize, j as usize);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Control coefficients of a 2- or 3-axis grid, stored flat as `[component][k][i][j]`
@@ -254,6 +312,8 @@ impl BSplineDisplacementV1 {
             ctrl_um: ControlGrid::zeros(2, [nx, ny, 1]),
             basis: default_basis(),
             knot_origin_offset: -1,
+            levels: Vec::new(),
+            min_reader_version: None,
             extra: Default::default(),
         }
     }
@@ -297,6 +357,19 @@ impl BSplineDisplacementV1 {
             || self.ctrl_um.values().iter().any(|v| !v.is_finite())
         {
             return Err("ctrl_um must be a finite [component][(z)][y][x] array matching shape, one component per axis".into());
+        }
+        if self.min_reader_version.is_some_and(|version| version > BSPLINE_READER_VERSION) {
+            return Err(format!(
+                "this deformation needs reader version {} (supported: {BSPLINE_READER_VERSION})",
+                self.min_reader_version.unwrap_or_default()
+            ));
+        }
+        if 1 + self.levels.len() > BSPLINE_MAX_GRIDS {
+            return Err(format!("a deformation has at most {BSPLINE_MAX_GRIDS} grids (base plus levels)"));
+        }
+        for index in 0..self.levels.len() {
+            let level = self.level_only(index).ok_or("missing level")?;
+            level.validate().map_err(|error| format!("level {}: {error}", index + 1))?;
         }
         Ok(())
     }
@@ -395,39 +468,126 @@ impl BSplineDisplacementV1 {
     }
 
     /// Displacement at a physical point given along the field axes (the third coordinate is
-    /// ignored for two axes); one component per field axis, the third 0 for two axes.
+    /// ignored for two axes); one component per field axis, the third 0 for two axes. The sum
+    /// over the base grid and every level.
     pub fn displacement3(&self, p: [f64; 3]) -> [f64; 3] {
-        let dims = self.dims();
-        let counts = self.counts();
-        let taps: Vec<(i64, [f64; 4])> = (0..dims)
-            .map(|d| bspline_weights((p[d] - self.origin_um[d]) / self.spacing_um[d]))
-            .collect();
-        let (k_taps, k0, wk) = if dims == 3 { (4, taps[2].0, taps[2].1) } else { (1, 0, [1.0, 0.0, 0.0, 0.0]) };
-        let (j0, wx) = taps[0];
-        let (i0, wy) = taps[1];
+        let mut out = evaluate_grid(self.dims(), &self.origin_um, &self.spacing_um, &self.ctrl_um, p);
+        let extra = self.levels_displacement3(p);
+        for c in 0..3 {
+            out[c] += extra[c];
+        }
+        out
+    }
+
+    /// Displacement of the levels alone (without the base grid).
+    pub fn levels_displacement3(&self, p: [f64; 3]) -> [f64; 3] {
         let mut out = [0.0; 3];
-        for (c_k, weight_k) in wk.iter().enumerate().take(k_taps) {
-            let k = k0 + c_k as i64;
-            if !(0..counts[2] as i64).contains(&k) {
-                continue;
-            }
-            for (a, weight_y) in wy.iter().enumerate() {
-                let i = i0 + a as i64;
-                if !(0..counts[1] as i64).contains(&i) {
-                    continue;
-                }
-                for (b, weight_x) in wx.iter().enumerate() {
-                    let j = j0 + b as i64;
-                    if !(0..counts[0] as i64).contains(&j) {
-                        continue;
-                    }
-                    let w = weight_k * weight_y * weight_x;
-                    for (c, value) in out.iter_mut().enumerate().take(dims) {
-                        *value += w * self.ctrl_um.get(c, k as usize, i as usize, j as usize);
-                    }
-                }
+        for level in &self.levels {
+            let d = evaluate_grid(self.dims(), &level.origin_um, &level.spacing_um, &level.ctrl_um, p);
+            for c in 0..3 {
+                out[c] += d[c];
             }
         }
+        out
+    }
+
+    /// The base grid alone as a field (no levels).
+    pub fn base_only(&self) -> Self {
+        let mut out = self.clone();
+        out.levels.clear();
+        out.min_reader_version = None;
+        out
+    }
+
+    /// Level `index` alone as a field (its grid as the base, no further levels).
+    pub fn level_only(&self, index: usize) -> Option<Self> {
+        let level = self.levels.get(index)?;
+        let mut out = self.base_only();
+        out.origin_um = level.origin_um.clone();
+        out.spacing_um = level.spacing_um.clone();
+        out.shape = level.shape.clone();
+        out.ctrl_um = level.ctrl_um.clone();
+        Some(out)
+    }
+
+    /// The same field with the base grid and level `index` swapped (the sum is unchanged). The
+    /// editing tools act on the base grid, so this makes a level the edited one.
+    pub fn with_base_swapped(&self, index: usize) -> Option<Self> {
+        let mut out = self.clone();
+        let level = out.levels.get_mut(index)?;
+        std::mem::swap(&mut out.origin_um, &mut level.origin_um);
+        std::mem::swap(&mut out.spacing_um, &mut level.spacing_um);
+        std::mem::swap(&mut out.shape, &mut level.shape);
+        std::mem::swap(&mut out.ctrl_um, &mut level.ctrl_um);
+        Some(out)
+    }
+
+    fn set_levels(&mut self, levels: Vec<BSplineLevel>) {
+        self.min_reader_version = (!levels.is_empty()).then_some(BSPLINE_READER_VERSION);
+        self.levels = levels;
+    }
+
+    /// A field with a further zero grid at half the base spacing covering `[low, high]` along the
+    /// field axes (plus the cubic margin), for finer local editing; exact (the new grid is zero).
+    pub fn with_region_level(&self, low: &[f64], high: &[f64]) -> Result<Self, String> {
+        let dims = self.dims();
+        if self.levels.len() + 1 >= BSPLINE_MAX_GRIDS {
+            return Err(format!("a field has at most {BSPLINE_MAX_GRIDS} grids"));
+        }
+        if low.len() != dims || high.len() != dims || (0..dims).any(|d| !(high[d] >= low[d])) {
+            return Err("the region needs a low and high corner per field axis".into());
+        }
+        let spacing: Vec<f64> = self.spacing_um.iter().map(|s| 0.5 * s).collect();
+        let counts: Vec<usize> = (0..dims).map(|d| ((high[d] - low[d]) / spacing[d]).ceil().max(0.0) as usize + 3).collect();
+        let mut grid_counts = [1usize; 3];
+        grid_counts[..dims].copy_from_slice(&counts);
+        let level = BSplineLevel {
+            origin_um: (0..dims).map(|d| low[d] - spacing[d]).collect(),
+            spacing_um: spacing,
+            shape: counts.iter().rev().map(|n| *n as u32).collect(),
+            ctrl_um: ControlGrid::zeros(dims, grid_counts),
+            extra: Default::default(),
+        };
+        let mut out = self.clone();
+        let mut levels = out.levels.clone();
+        levels.push(level);
+        out.set_levels(levels);
+        out.validate()?;
+        Ok(out)
+    }
+
+    /// The field without level `index`, and the largest change this causes (`max |D_level|`).
+    pub fn without_level(&self, index: usize) -> Option<(Self, f64)> {
+        let removed = self.level_only(index)?;
+        let error = removed.max_difference(&removed.zeroed());
+        let mut out = self.clone();
+        let mut levels = out.levels.clone();
+        levels.remove(index);
+        out.set_levels(levels);
+        Some((out, error))
+    }
+
+    /// Merge level `index` down into the base grid: the base is refitted (least squares) to base
+    /// plus that level and the level is removed; returns the field and its largest change.
+    pub fn with_level_merged(&self, index: usize) -> Option<(Self, f64)> {
+        let level = self.level_only(index)?;
+        let base = self.base_only();
+        let samples = base.shared_samples(&level, if self.dims() == 3 { 3.0 } else { 4.0 });
+        let mut merged = base.fit_onto(&samples, |p| {
+            let (a, b) = (base.displacement3(p), level.displacement3(p));
+            [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+        });
+        let mut levels = self.levels.clone();
+        levels.remove(index);
+        merged.set_levels(levels);
+        merged.clamp_to_fold_limit();
+        let error = self.max_difference(&merged);
+        Some((merged, error))
+    }
+
+    fn zeroed(&self) -> Self {
+        let mut out = self.clone();
+        out.ctrl_um.values_mut().fill(0.0);
         out
     }
 
@@ -437,12 +597,16 @@ impl BSplineDisplacementV1 {
         [a, b]
     }
 
-    /// Bound on `|D|` per component (third 0 for two axes).
+    /// Bound on `|D|` per component (third 0 for two axes), summed over the base and the levels.
     pub fn max_abs_control3(&self) -> [f64; 3] {
-        let per = self.ctrl_um.values().len() / self.dims().max(1);
+        let dims = self.dims().max(1);
+        let grid_max = |ctrl: &ControlGrid, c: usize| {
+            let per = ctrl.values().len() / dims;
+            ctrl.values()[c * per..(c + 1) * per].iter().fold(0.0_f64, |acc, v| acc.max(v.abs()))
+        };
         std::array::from_fn(|c| {
             if c < self.dims() {
-                self.ctrl_um.values()[c * per..(c + 1) * per].iter().fold(0.0_f64, |acc, v| acc.max(v.abs()))
+                grid_max(&self.ctrl_um, c) + self.levels.iter().map(|level| grid_max(&level.ctrl_um, c)).sum::<f64>()
             } else {
                 0.0
             }
@@ -488,9 +652,28 @@ impl BSplineDisplacementV1 {
         pairs
     }
 
-    /// Largest `|c_k+1 - c_k| / spacing` over every component and grid direction: a bound on
-    /// every Jacobian entry of `D`.
+    /// Bound on every Jacobian entry of `D`: the largest `|c_k+1 - c_k| / spacing` of the base
+    /// grid plus that of every level (the sum of the levels' bounds bounds the sum's).
     pub fn max_jacobian_entry(&self) -> f64 {
+        self.base_jacobian_entry() + self.levels_jacobian_entry()
+    }
+
+    /// The levels' share of [`max_jacobian_entry`](Self::max_jacobian_entry).
+    fn levels_jacobian_entry(&self) -> f64 {
+        (0..self.levels.len())
+            .filter_map(|index| self.level_only(index))
+            .map(|level| level.base_jacobian_entry())
+            .sum()
+    }
+
+    /// Fold limit available to the base grid's neighbour differences: the global limit minus the
+    /// levels' bound (the edited grid is the base; see [`with_base_swapped`](Self::with_base_swapped)).
+    pub fn base_fold_limit(&self) -> f64 {
+        (BSPLINE_MAX_JACOBIAN_ENTRY - self.levels_jacobian_entry()).max(0.0)
+    }
+
+    /// Largest `|c_k+1 - c_k| / spacing` of the base grid.
+    fn base_jacobian_entry(&self) -> f64 {
         let mut max = 0.0_f64;
         for (a, b, spacing) in self.neighbour_pairs() {
             for component in 0..self.dims() {
@@ -506,13 +689,15 @@ impl BSplineDisplacementV1 {
         !self.fold_violations().is_empty()
     }
 
-    /// Every neighbour pair that exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`].
+    /// Every neighbour pair of the base grid that exceeds its fold limit
+    /// ([`base_fold_limit`](Self::base_fold_limit); [`BSPLINE_MAX_JACOBIAN_ENTRY`] without levels).
     pub fn fold_violations(&self) -> Vec<BSplineFoldViolation> {
+        let limit = self.base_fold_limit();
         let mut out = Vec::new();
         for (a, b, spacing) in self.neighbour_pairs() {
             for component in 0..self.dims() {
                 let difference = self.coefficient_at(component, a) - self.coefficient_at(component, b);
-                if !within_fold_limit(difference, spacing) {
+                if !within_fold_limit(difference, spacing, limit) {
                     out.push(BSplineFoldViolation { component, knots: [a, b], ratio: difference.abs() / spacing });
                 }
             }
@@ -527,6 +712,7 @@ impl BSplineDisplacementV1 {
     /// degenerate interval.
     pub fn fold_safe_interval3(&self, component: usize, knot: KnotIndex) -> [f64; 2] {
         let at = knot.map(|v| v as i64);
+        let entry_limit = self.base_fold_limit();
         let mut low = f64::NEG_INFINITY;
         let mut high = f64::INFINITY;
         for axis in 0..self.dims() {
@@ -534,7 +720,7 @@ impl BSplineDisplacementV1 {
                 let mut neighbour = at;
                 neighbour[axis] += step;
                 let value = self.coefficient_at(component, neighbour);
-                let limit = BSPLINE_MAX_JACOBIAN_ENTRY * self.spacing_um[axis];
+                let limit = entry_limit * self.spacing_um[axis];
                 low = low.max(value - limit);
                 high = high.min(value + limit);
             }
@@ -576,6 +762,7 @@ impl BSplineDisplacementV1 {
             && self.origin_um == other.origin_um
             && self.spacing_um == other.spacing_um
             && self.shape == other.shape
+            && self.levels == other.levels
     }
 
     /// Every knot index of the grid.
@@ -826,7 +1013,9 @@ impl BSplineDisplacementV1 {
         let spacing: Vec<f64> = self.spacing_um.iter().map(|s| 2.0 * s).collect();
         let template = self.reshaped(origin, spacing, new_counts);
         let samples = self.shared_samples(&template, if dims == 3 { 3.0 } else { 4.0 });
-        let mut out = template.fit_onto(&samples, |p| self.displacement3(p));
+        // The levels are kept; only the base grid is refitted.
+        let base = self.base_only();
+        let mut out = template.fit_onto(&samples, |p| base.displacement3(p));
         out.clamp_to_fold_limit();
         let error = self.max_difference(&out);
         (out, error)
@@ -953,7 +1142,11 @@ impl BSplineDisplacementV1 {
                 (0..count).map(|k| (region[d][0] + k as f64 * step).min(region[d][1])).collect()
             })
             .collect();
-        let mut residual = self.fit_onto(&samples, target);
+        // The levels are kept: the base grid takes the residual minus their contribution.
+        let mut residual = self.fit_onto(&samples, |p| {
+            let (wanted, levels) = (target(p), self.levels_displacement3(p));
+            [wanted[0] - levels[0], wanted[1] - levels[1], 0.0]
+        });
         residual.clamp_to_fold_limit();
         let mut change = 0.0_f64;
         for p in Self::sample_points(&samples) {
@@ -968,6 +1161,9 @@ impl BSplineDisplacementV1 {
     /// inside the grid, which covers `[min, max]` by construction) and the new component is zero.
     pub fn with_added_axis(&self, axis: usize, min: f64, max: f64, spacing: f64) -> Result<Self, String> {
         let axes = self.axis_indices()?;
+        if !self.levels.is_empty() {
+            return Err("merge or remove the grid levels before adding an axis".into());
+        }
         if axes.contains(&axis) || axis > 2 || !(spacing > 0.0) || !(max >= min) {
             return Err("the new axis must be a different spatial axis with a positive spacing".into());
         }
@@ -1161,6 +1357,8 @@ mod tests {
             ctrl_um: ControlGrid::zeros(2, [4, 3, 1]),
             basis: default_basis(),
             knot_origin_offset: -1,
+            levels: Vec::new(),
+            min_reader_version: None,
             extra: Default::default(),
         };
         field.ctrl_um.set(0, 0, 1, 2, 100.0);
@@ -1523,6 +1721,50 @@ mod tests {
         far.set_control3(knot, [9_000.0, 0.0, 0.0]);
         let (admitted, clamped) = far.admit_edit(Some(&field), None).unwrap();
         assert!(clamped && !admitted.exceeds_fold_limit());
+    }
+
+    #[test]
+    fn levels_sum_round_trip_and_share_the_fold_limit() {
+        let mut seed = 51;
+        let field = random_field(&mut seed, 30.0);
+        let region = field.with_region_level(&[1500.0, 2200.0], &[2300.0, 2700.0]).unwrap();
+        assert_eq!(region.min_reader_version, Some(BSPLINE_READER_VERSION));
+        assert!(field.max_difference(&region) < 1e-12, "a new level is zero");
+        let wire = serde_json::to_value(&region).unwrap();
+        assert_eq!(wire["levels"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["min_reader_version"], 2);
+        let back: BSplineDisplacementV1 = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back, region);
+        let mut future = wire;
+        future["min_reader_version"] = serde_json::json!(3);
+        assert!(serde_json::from_value::<BSplineDisplacementV1>(future).unwrap().validate().is_err());
+        // Edit the level through the base position; the sum is the base plus the level.
+        let mut swapped = region.with_base_swapped(0).unwrap();
+        let knot = [3, 2, 0];
+        let (value, _) = swapped.clamp_control_fold_safe3(knot, [40.0, -25.0, 0.0]);
+        swapped.set_control3(knot, value);
+        let edited = swapped.with_base_swapped(0).unwrap();
+        let p = [edited.levels[0].origin_um[0] + 3.0 * edited.levels[0].spacing_um[0], edited.levels[0].origin_um[1] + 2.0 * edited.levels[0].spacing_um[1], 0.0];
+        let (sum, base, level) = (edited.displacement3(p), edited.base_only().displacement3(p), edited.level_only(0).unwrap().displacement3(p));
+        assert!((sum[0] - base[0] - level[0]).abs() < 1e-12 && (sum[1] - base[1] - level[1]).abs() < 1e-12);
+        // The base's limit leaves room for the level: the total bound stays within the limit.
+        let mut pushed = edited.clone();
+        pushed.clamp_to_fold_limit();
+        let (big, _) = pushed.clamp_control_fold_safe3([2, 1, 0], [9_000.0, 0.0, 0.0]);
+        pushed.set_control3([2, 1, 0], big);
+        assert!(pushed.max_jacobian_entry() <= BSPLINE_MAX_JACOBIAN_ENTRY * (1.0 + 1e-9));
+        // Remove reports the level's size; merge keeps the sum closely.
+        let (without, removed) = edited.without_level(0).unwrap();
+        assert!(without.levels.is_empty() && without.min_reader_version.is_none());
+        let bound = edited.level_only(0).unwrap().max_abs_control3();
+        assert!(removed > 0.0 && removed <= bound[0].max(bound[1]) + 1e-9, "{removed} vs {bound:?}");
+        let (merged, error) = edited.with_level_merged(0).unwrap();
+        assert!(merged.levels.is_empty());
+        assert!((edited.max_difference(&merged) - error).abs() < 1e-9);
+        // Coarsen and refine act on the base grid only and keep the level.
+        let fine = edited.refined();
+        assert_eq!(fine.levels, edited.levels);
+        assert!(edited.max_difference(&fine) < 1e-9);
     }
 
     #[test]

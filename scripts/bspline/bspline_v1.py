@@ -23,6 +23,8 @@ from pathlib import Path
 import numpy as np
 
 TYPE = "bspline_displacement_v1"
+# Highest min_reader_version understood here (2: summed "levels").
+READER_VERSION = 2
 # ROZT's fold limit for edited grids (BSPLINE_MAX_JACOBIAN_ENTRY in newvolim-protocol).
 MAX_JACOBIAN_ENTRY = 0.25
 
@@ -59,6 +61,7 @@ class BSplineDisplacement:
                              "spacing per axis (dims = len(axes) = 2 or 3)")
         if np.any(self.spacing <= 0):
             raise ValueError("spacing_um must be positive")
+        self.levels = []
 
     @property
     def shape(self):
@@ -85,10 +88,17 @@ class BSplineDisplacement:
             raise ValueError("unsupported basis")
         if int(value.get("knot_origin_offset", -1)) != -1:
             raise ValueError("unsupported knot_origin_offset")
+        if int(value.get("min_reader_version", 1)) > READER_VERSION:
+            raise ValueError("document needs a newer reader (min_reader_version %s)" % value["min_reader_version"])
         ctrl = np.asarray(value["ctrl_um"], dtype=np.float64)
         if list(ctrl.shape[1:]) != list(value["shape"]):
             raise ValueError("ctrl_um does not match shape")
-        return cls(value["origin_um"], value["spacing_um"], ctrl, value.get("axes", ["x", "y"]))
+        axes = value.get("axes", ["x", "y"])
+        field = cls(value["origin_um"], value["spacing_um"], ctrl, axes)
+        # Further grids over the same axes are summed with the base grid.
+        field.levels = [cls(level["origin_um"], level["spacing_um"], level["ctrl_um"], axes)
+                        for level in value.get("levels", [])]
+        return field
 
     def to_json(self, **extra):
         ny, nx = self.shape
@@ -114,6 +124,9 @@ class BSplineDisplacement:
         return np.stack(np.meshgrid(x, y, indexing="xy"), axis=-1)
 
     def max_jacobian_entry(self):
+        return self._max_jacobian_entry() + sum(level._max_jacobian_entry() for level in self.levels)
+
+    def _max_jacobian_entry(self):
         if self.dims == 3:
             padded = np.pad(self.ctrl, ((0, 0), (1, 1), (1, 1), (1, 1)))
             along_x = np.abs(np.diff(padded[:, 1:-1, 1:-1, :], axis=3)) / self.spacing[0]
@@ -131,6 +144,12 @@ class BSplineDisplacement:
     def __call__(self, px, py, pz=None):
         """Displacement in micrometres at layer-physical points given along the field axes:
         (dx, dy) for two axes, (dx, dy, dz) for three (`pz` required)."""
+        total = self._grid(px, py, pz)
+        for level in self.levels:
+            total = total + level._grid(px, py, pz)
+        return total
+
+    def _grid(self, px, py, pz=None):
         if self.dims == 3:
             return self._call3(px, py, pz)
         px = np.asarray(px, dtype=np.float64)
