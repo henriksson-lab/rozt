@@ -164,6 +164,21 @@ impl ImageGroupApplication {
         .await
     }
 
+    pub(crate) async fn set_layer_deformation(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        layer: u64,
+        edit: newvolim_protocol::LayerDeformationEdit,
+        reload: bool,
+    ) -> Result<Vec<LayerChannelSummary>, ImageGroupError> {
+        let sessions = self.sessions.clone();
+        self.run("deformation", move || {
+            sessions.set_layer_deformation(&dataset, &root, layer, edit, reload)
+        })
+        .await
+    }
+
     pub(crate) async fn set_display_state(
         &self,
         dataset: String,
@@ -311,6 +326,11 @@ impl ImageGroupApplication {
             prepared
                 .set_image_layer_placement(id, pose)
                 .map_err(|error| error.to_string())?;
+            if let Some(field) = image.deformation.clone() {
+                prepared
+                    .set_image_layer_deformation(id, Some(field), "restored")
+                    .map_err(|error| error.to_string())?;
+            }
             prepared
                 .set_layer_visible(id, image.visible)
                 .map_err(|error| error.to_string())?;

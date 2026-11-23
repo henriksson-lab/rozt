@@ -106,6 +106,7 @@ mod composition_regression_tests {
             source_transform: newvolim_protocol::LayerTransformValue::IDENTITY,
             channels,
             storage: None,
+            deformation: None,
         }
     }
 

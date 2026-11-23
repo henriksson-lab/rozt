@@ -33,6 +33,8 @@ pub(in crate::app) struct PlaneDisplayKey {
     pub(in crate::app) labels: Vec<PlaneLabelDisplayKey>,
     pub(in crate::app) label_content_revision: u64,
     pub(in crate::app) label_presentation_revision: u64,
+    /// Presentation-only |D| tint of warped layers (f32 bits).
+    pub(in crate::app) warp_magnitude: u32,
 }
 
 impl PlaneDisplayKey {
@@ -77,6 +79,10 @@ pub(in crate::app) struct PlaneChannelDisplayKey {
     pub(super) inverted: bool,
     pub(super) rotation: [u64; 4],
     pub(super) translation: [u64; 3],
+    /// Presentation-only: a knot edit restyles retained warp tiles with the new control grid.
+    pub(super) deformation_revision: Option<u64>,
+    /// Content: the quantised displacement bound the warp resources were planned against.
+    pub(super) deformation_bound: Option<[u64; 3]>,
 }
 
 impl PlaneChannelDisplayKey {
@@ -91,6 +97,7 @@ impl PlaneChannelDisplayKey {
             && self.enabled == other.enabled
             && self.rotation == other.rotation
             && self.translation == other.translation
+            && self.deformation_bound == other.deformation_bound
     }
 }
 
@@ -156,6 +163,45 @@ pub(in crate::app) struct RawPlaneTile {
     pub(in crate::app) uv_rect: [f32; 4],
     pub(in crate::app) outline: bool,
     pub(in crate::app) label_presentation: Option<RawLabelPresentation>,
+    /// Present only for a B-spline-displaced layer: `values` then hold a 3D source sub-box and
+    /// the renderer evaluates the full pane -> layer-physical -> displaced -> voxel mapping per
+    /// fragment. `world_frame` is a conservative pane-space quad around the box's footprint.
+    pub(in crate::app) warp: Option<Arc<RawWarpSpec>>,
+}
+
+/// GPU-evaluated mapping of one warped source box. All affine parts are exact values computed
+/// on the CPU in f64; only the B-spline sum is evaluated per fragment.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct RawWarpSpec {
+    /// Texture extent `[x, y, z]` and the level voxel index of its first texel.
+    pub(in crate::app) box_size: [u32; 3],
+    pub(in crate::app) box_origin: [u32; 3],
+    /// `phys = origin + h_axis * h + v_axis * v`: pane (reference voxel) coordinates to the
+    /// layer's NGFF physical frame, in scene units (micrometres).
+    pub(in crate::app) phys_origin: [f64; 3],
+    pub(in crate::app) phys_h: [f64; 3],
+    pub(in crate::app) phys_v: [f64; 3],
+    /// Row-major `voxel = linear * phys + offset`, continuous corner-based level voxels.
+    pub(in crate::app) vox_linear: [[f64; 3]; 3],
+    pub(in crate::app) vox_offset: [f64; 3],
+    pub(in crate::app) field: Option<Arc<RawWarpField>>,
+    /// Optional |D| tint: 0 disables it, otherwise micrometres mapped to full colour.
+    pub(in crate::app) magnitude_um: f32,
+}
+
+/// Immutable control grid uploaded once per layer revision.
+#[derive(Debug, PartialEq)]
+pub(in crate::app) struct RawWarpField {
+    /// `instance:dataset:revision`; unique because revisions are process-unique on the server
+    /// and locally edited revisions are drawn from a disjoint browser counter.
+    pub(in crate::app) key: String,
+    pub(in crate::app) axes: [usize; 2],
+    pub(in crate::app) origin: [f64; 2],
+    pub(in crate::app) spacing: [f64; 2],
+    /// `[nx, ny]`.
+    pub(in crate::app) shape: [u32; 2],
+    /// Row-major `(ny, nx)` interleaved `[d_a, d_b]` micrometres.
+    pub(in crate::app) values: Arc<[f32]>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -244,10 +290,13 @@ mod tests {
                 inverted: false,
                 rotation: [0, 0, 0, 1.0_f64.to_bits()],
                 translation: [0; 3],
+                deformation_revision: None,
+                deformation_bound: None,
             }],
             labels: Vec::new(),
             label_content_revision: 3,
             label_presentation_revision: 4,
+            warp_magnitude: 0,
         }
     }
 

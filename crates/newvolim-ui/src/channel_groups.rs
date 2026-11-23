@@ -58,6 +58,7 @@ mod tests {
                 inverted: false,
             }],
             storage: None,
+            deformation: None,
         }
     }
     #[test]

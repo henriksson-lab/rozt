@@ -238,6 +238,9 @@ pub(in crate::app) fn LayerCard(
             })}
             <div class="card-content image-layer-content" class:hidden=move || !expanded()>
                 <PlacementControls layer=layer.clone()/>
+                {layer.deformation.is_some().then(|| view! {
+                    <crate::app::features::deformation::DeformationControls layer=layer.clone()/>
+                })}
                 <InstanceOverlaysControl instance_id=layer.instance_id.clone()/>
                 <For each=move || layer.channels.clone() key=|channel| channel.source_index children=move |channel| {
                     view! { <ChannelRow layer_id=layer_id channel=channel/> }

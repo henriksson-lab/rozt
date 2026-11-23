@@ -221,6 +221,7 @@ pub fn App() -> impl IntoView {
     assert_workspace_page_adapter_parity();
     let session = Session::new();
     provide_context(session);
+    crate::app::features::deformation::DeformationEditor::provide();
     session.connect();
     window_event_listener(leptos::ev::popstate, move |_| {
         let route = WorkspaceRoute::parse(&window().location().search().unwrap_or_default());

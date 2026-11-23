@@ -49,6 +49,11 @@ pub use common::view::{
     VIEWER_SNAPSHOT_VERSION,
 };
 pub use coordinates::axis::{Axis3, Xyz, Zyx};
+pub use coordinates::bspline::{
+    bspline_basis, bspline_weights, BSplineDisplacementV1, LayerDeformation, LayerDeformationEdit,
+    LayerDeformationExport, LayerDeformationsResponse, SavedLayerDeformation,
+    BSPLINE_DISPLACEMENT_V1,
+};
 pub use coordinates::placement::{ImageAnnotationOwner, ImageInstanceOverlays, RigidPlacement};
 pub use coordinates::plane::{OrthogonalPlane, PerPlane, PlaneFrame, SamPlane};
 pub use jobs::definition::{

@@ -1,6 +1,9 @@
 mod state;
 
-pub(in crate::session) use state::{default_publication, CachePublicationProof, LayerDataset};
+pub(in crate::session) use state::{
+    default_publication, load_deformation_sidecar, next_deformation_revision,
+    CachePublicationProof, LayerDataset,
+};
 pub use state::{
     DepthScale, PalaceNativeScalarChannel, PalacePhysicalRay, SessionSummary,
     PORTABLE_DEVICE_ACQUISITIONS,

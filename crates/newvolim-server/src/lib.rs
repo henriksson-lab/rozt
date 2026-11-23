@@ -22,6 +22,7 @@ mod dataset;
 mod dataset_identity;
 mod dataset_revision;
 mod dataset_version_store;
+mod deformation_store;
 mod features;
 mod filesystem_capability;
 mod http;

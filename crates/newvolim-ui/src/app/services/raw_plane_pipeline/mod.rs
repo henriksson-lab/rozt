@@ -1,11 +1,14 @@
 //! Shared raw-plane planning, cache, and transport pipeline.
 mod model;
 mod reslice;
+mod warp;
 
 use model::{PlaneChannelDisplayKey, PlaneLabelDisplayKey};
+pub(in crate::app) use warp::{magnitude_tint, set_magnitude_tint};
 pub(in crate::app) use model::{
     PlaneDisplayKey, RawLabelLayer, RawLabelPresentation, RawLabelPresentationKey, RawPlaneContent,
-    RawPlaneSceneTag, RawPlaneState, RawPlaneTile, RawTextureKey, RawTextureValues,
+    RawPlaneSceneTag, RawPlaneState, RawPlaneTile, RawTextureKey, RawTextureValues, RawWarpField,
+    RawWarpSpec,
 };
 
 use crate::app::core::plane_support::label_supports_plane;
@@ -53,6 +56,17 @@ pub(in crate::app) struct RawPlaneTransportDiagnostics {
     worker_wall_ms: VecDeque<f64>,
     max_decode_ms: f64,
     decode_ms: VecDeque<f64>,
+    /// B-spline warp planning: builds, planned boxes, emitted tiles, incomplete builds, last
+    /// planning wall time and the last error, if any.
+    warp_builds: u64,
+    warp_layers: u64,
+    warp_boxes: u64,
+    warp_tiles: u64,
+    warp_incomplete: u64,
+    warp_plan_ms: f64,
+    warp_last_error: Option<String>,
+    /// `instance:visible:deformed` of the layers the last warp build saw.
+    warp_seen_layers: Vec<String>,
 }
 
 impl Default for RawPlaneTransportDiagnostics {
@@ -72,11 +86,39 @@ impl Default for RawPlaneTransportDiagnostics {
             worker_wall_ms: VecDeque::new(),
             max_decode_ms: 0.0,
             decode_ms: VecDeque::new(),
+            warp_builds: 0,
+            warp_layers: 0,
+            warp_boxes: 0,
+            warp_tiles: 0,
+            warp_incomplete: 0,
+            warp_plan_ms: 0.0,
+            warp_last_error: None,
+            warp_seen_layers: Vec::new(),
         }
     }
 }
 
 impl RawPlaneTransportDiagnostics {
+    fn record_warp(
+        &mut self,
+        layers: usize,
+        boxes: usize,
+        tiles: usize,
+        complete: bool,
+        plan_ms: f64,
+        error: Option<String>,
+    ) {
+        self.warp_builds = self.warp_builds.saturating_add(1);
+        self.warp_layers = layers as u64;
+        self.warp_boxes = boxes as u64;
+        self.warp_tiles = tiles as u64;
+        self.warp_incomplete += u64::from(!complete);
+        self.warp_plan_ms = plan_ms;
+        if error.is_some() {
+            self.warp_last_error = error;
+        }
+    }
+
     fn record_plan(&mut self) {
         self.plan_builds = self.plan_builds.saturating_add(1);
     }
@@ -229,6 +271,18 @@ pub(in crate::app) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDispl
                     inverted: channel.inverted,
                     rotation: placement.rotation_xyzw.map(f64::to_bits),
                     translation: placement.translation_xyz.map(f64::to_bits),
+                    deformation_revision: layer
+                        .deformation
+                        .as_ref()
+                        .map(|deformation| deformation.revision),
+                    deformation_bound: layer.deformation.as_ref().and_then(|deformation| {
+                        let margin = crate::plane_warp::planning_margin(&deformation.field)?;
+                        Some([
+                            margin.axes[0] as u64,
+                            margin.axes[1] as u64,
+                            margin.micrometres.to_bits(),
+                        ])
+                    }),
                 }
             })
         })
@@ -271,6 +325,7 @@ pub(in crate::app) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDispl
         labels,
         label_content_revision: state.label_content_revision,
         label_presentation_revision: state.label_presentation_revision,
+        warp_magnitude: magnitude_tint().to_bits(),
     }
 }
 
@@ -352,6 +407,20 @@ pub(in crate::app) fn restyle_raw_plane_intensity_tiles(
         tile.color = channel.color_srgb.map(|value| f32::from(value) / 255.0);
         tile.opacity = channel.opacity;
         tile.inverted = channel.inverted;
+        if let Some(spec) = tile.warp.as_mut() {
+            // Planned boxes stay valid within the quantised bound (part of content identity);
+            // a knot edit or tint change only swaps these presentation inputs.
+            let field = warp::field_resource(layer);
+            let magnitude_um = magnitude_tint();
+            if spec.field.as_ref().map(|value| &value.key) != field.as_ref().map(|value| &value.key)
+                || spec.magnitude_um != magnitude_um
+            {
+                let mut next = spec.as_ref().clone();
+                next.field = field;
+                next.magnitude_um = magnitude_um;
+                *spec = Arc::new(next);
+            }
+        }
     }
 }
 
@@ -620,6 +689,10 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         else {
             continue;
         };
+        if warp::is_warped(display_layer) {
+            // Drawn by the GPU warp path below for any pane orientation.
+            continue;
+        }
         let mapping = PlaneLayerMapping::new(reference_transform, layer.voxel_to_world)
             .ok_or_else(|| format!("image {} has a singular calibration", display_layer.name))?;
         let mapped = mapping.source_plane_bounds(plane, world_bounds, f64::from(cut) + 0.5);
@@ -642,6 +715,22 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                 if !complete {
                     return Ok((width, height, Vec::new(), Vec::new(), false));
                 }
+                let (warped, warped_complete) = warp::build(
+                    &state,
+                    &plan,
+                    plane,
+                    cut,
+                    viewport,
+                    fetch_missing,
+                    fetch_limit,
+                    transport_generation,
+                    cancellation,
+                )
+                .await?;
+                if !warped_complete {
+                    return Ok((width, height, Vec::new(), Vec::new(), false));
+                }
+                tiles.extend(warped);
                 let (labels, labels_complete) = build_raw_label_tiles(
                     &state,
                     plane,
@@ -916,10 +1005,24 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
                     outline: false,
                     label_presentation: None,
+                    warp: None,
                 });
             }
         }
     }
+    let (warped_tiles, warped_complete) = warp::build(
+        &state,
+        &plan,
+        plane,
+        cut,
+        viewport,
+        fetch_missing,
+        fetch_limit,
+        transport_generation,
+        cancellation,
+    )
+    .await?;
+    output.extend(warped_tiles);
     let (label_tiles, labels_complete) = build_raw_label_tiles(
         &state,
         plane,
@@ -945,7 +1048,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         height,
         output,
         desired,
-        intensity_complete && labels_complete,
+        intensity_complete && labels_complete && warped_complete,
     ))
 }
 
@@ -1266,6 +1369,7 @@ async fn build_raw_label_tiles(
             ],
             outline: layer.outline,
             label_presentation: Some(label_presentation),
+            warp: None,
         });
     }
     Ok((output, complete))

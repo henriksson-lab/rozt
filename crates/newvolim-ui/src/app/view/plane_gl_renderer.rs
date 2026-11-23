@@ -1,10 +1,11 @@
 //! Typed Rust ownership of one retained WebGL2 plane surface.
 
 use super::plane_gl_overlay::{OverlayDrawStats, PlaneOverlayGpu, PlaneOverlayPrograms};
+use super::plane_gl_warp::{self as warp_gl, ResidentField, ResidentVolume, WarpPrograms};
 use super::plane_overlay_scene::PlaneOverlayScene;
 use crate::app::services::raw_plane_pipeline::{
     RawLabelPresentation, RawLabelPresentationKey, RawPlaneSceneTag, RawPlaneTile, RawTextureKey,
-    RawTextureValues,
+    RawTextureValues, RawWarpSpec,
 };
 use crate::workspace_presentation::{
     PaneContent, PaneId, PaneSurface, PaneSurfaceBackend, PaneSurfaceRect, WorkspaceSurfaceLayout,
@@ -112,6 +113,7 @@ struct RetainedTile {
     uv_rect: [f32; 4],
     outline: bool,
     label_presentation: Option<RawLabelPresentationKey>,
+    warp: Option<std::sync::Arc<RawWarpSpec>>,
 }
 
 impl From<&RawPlaneTile> for RetainedTile {
@@ -139,6 +141,7 @@ impl From<&RawPlaneTile> for RetainedTile {
                 .label_presentation
                 .as_ref()
                 .map(|presentation| presentation.key.clone()),
+            warp: tile.warp.clone(),
         }
     }
 }
@@ -160,6 +163,7 @@ impl RetainedTile {
         self.inverted = other.inverted;
         self.outline = other.outline;
         self.label_presentation = other.label_presentation;
+        self.warp = other.warp;
     }
 }
 
@@ -251,6 +255,12 @@ struct RedrawnPaneTelemetry {
 struct PresentedSceneTelemetry {
     pane: String,
     semantic: RawPlaneSceneTag,
+    /// Pane-world (reference voxel) to pane backing-pixel affine `[o, u, v]` and the pane's
+    /// backing rectangle `[left, top, width, height]`: the exact scientific camera, so browser
+    /// oracles can compute an independent reference image.
+    camera: Option<[f32; 6]>,
+    rect: [i32; 4],
+    warp_tiles: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -301,6 +311,9 @@ struct RendererTelemetry {
     /// Legacy Canvas2D overlays cleared pane-sized buffers. Retained WebGL overlays have no such
     /// operation; keeping the counter explicit makes that invariant browser-auditable.
     overlay_full_pane_clears: u64,
+    warp_volume_uploads: u64,
+    warp_field_uploads: u64,
+    warp_draw_calls: u64,
     gpu_bytes_high_water: usize,
     gpu_budget_bytes: usize,
     gpu_pressure_events: u64,
@@ -1168,7 +1181,7 @@ impl PlaneGlSurface {
         let state = self.workspace.state.borrow();
         self.owns_surface(&state)
             && state.renderer.as_ref().is_some_and(|renderer| {
-                !renderer.gl.is_context_lost() && renderer.textures.contains_key(key)
+                !renderer.gl.is_context_lost() && renderer.is_resident(key)
             })
     }
 }
@@ -1254,6 +1267,11 @@ struct PlaneGlRenderer {
     uint_program: Program,
     label_program: Program,
     overlay_programs: PlaneOverlayPrograms,
+    warp_programs: WarpPrograms,
+    /// 3D source boxes of B-spline displaced layers, keyed like ordinary scalar textures.
+    volumes: HashMap<RawTextureKey, ResidentVolume>,
+    /// Control grids keyed by `instance:dataset:revision`.
+    warp_fields: HashMap<String, ResidentField>,
     textures: HashMap<RawTextureKey, ResidentTexture>,
     texture_banks: HashMap<u64, TextureArrayBank>,
     banks_by_class: HashMap<TextureArrayClass, Vec<u64>>,
@@ -1347,6 +1365,7 @@ impl PlaneGlRenderer {
         let uint_program = Program::new(&gl, UINT_SHADER, false)?;
         let label_program = Program::new(&gl, LABEL_SHADER, true)?;
         let overlay_programs = PlaneOverlayPrograms::new(&gl)?;
+        let warp_programs = WarpPrograms::new(&gl)?;
         TELEMETRY.with(|value| {
             let mut value = value.borrow_mut();
             value.contexts_created += 1;
@@ -1362,6 +1381,9 @@ impl PlaneGlRenderer {
             uint_program,
             label_program,
             overlay_programs,
+            warp_programs,
+            volumes: HashMap::new(),
+            warp_fields: HashMap::new(),
             textures: HashMap::new(),
             texture_banks: HashMap::new(),
             banks_by_class: HashMap::new(),
@@ -1413,6 +1435,7 @@ impl PlaneGlRenderer {
 
     fn gpu_bytes(&self) -> usize {
         self.texture_bytes
+            .saturating_add(self.warp_field_bytes())
             .saturating_add(self.label_presentation_bytes())
             .saturating_add(self.overlay_bytes())
             .saturating_add(self.instance_bytes())
@@ -1464,6 +1487,7 @@ impl PlaneGlRenderer {
                 TELEMETRY.with(|value| value.borrow_mut().display_updates += 1);
                 self.dirty_panes.insert(surface);
                 self.evict_unused_label_presentations();
+                self.evict_unused_warp_fields();
                 return Ok(!self.pending_uploads.is_empty());
             }
         }
@@ -1498,7 +1522,7 @@ impl PlaneGlRenderer {
             for tile in tiles {
                 let has_values = !matches!(tile.values, RawTextureValues::Label(None));
                 if has_values
-                    && !self.textures.contains_key(&tile.key)
+                    && !self.is_resident(&tile.key)
                     && self.queued_uploads.insert(tile.key.clone())
                 {
                     self.pending_uploads.push_back(tile.clone());
@@ -1512,6 +1536,7 @@ impl PlaneGlRenderer {
         TELEMETRY.with(|value| value.borrow_mut().scene_installs += 1);
         self.evict_unused();
         self.evict_unused_label_presentations();
+        self.evict_unused_warp_fields();
         Ok(!self.pending_uploads.is_empty())
     }
 
@@ -1639,6 +1664,7 @@ impl PlaneGlRenderer {
         self.queued_uploads.retain(|key| protected.contains(key));
         self.evict_unused();
         self.evict_unused_label_presentations();
+        self.evict_unused_warp_fields();
     }
 
     fn protected_keys(&self) -> HashSet<RawTextureKey> {
@@ -1663,7 +1689,7 @@ impl PlaneGlRenderer {
             }
             let tile = self.pending_uploads.pop_front().expect("front existed");
             self.queued_uploads.remove(&tile.key);
-            if !self.textures.contains_key(&tile.key) {
+            if !self.is_resident(&tile.key) {
                 self.upload(&tile)?;
             }
             admitted_bytes = admitted_bytes.saturating_add(bytes);
@@ -1675,7 +1701,92 @@ impl PlaneGlRenderer {
         Ok(admitted_bytes)
     }
 
+    fn is_resident(&self, key: &RawTextureKey) -> bool {
+        self.textures.contains_key(key) || self.volumes.contains_key(key)
+    }
+
+    fn upload_warp_volume(&mut self, tile: &RawPlaneTile) -> Result<(), String> {
+        let byte_len = texture_bytes(tile);
+        self.admit_auxiliary_bytes(byte_len)?;
+        let reupload = self.uploaded_texture_keys.contains(&tile.key);
+        let explained_reupload = reupload && self.evicted_texture_keys.remove(&tile.key);
+        self.clock = self.clock.wrapping_add(1);
+        let volume = warp_gl::upload_volume(&self.gl, tile, self.clock)?;
+        self.texture_bytes = self.texture_bytes.saturating_add(volume.bytes);
+        self.volumes.insert(tile.key.clone(), volume);
+        for (surface, pane) in &mut self.panes {
+            if pane.scene.iter().any(|item| item.key == tile.key) {
+                self.dirty_panes.insert(*surface);
+            }
+        }
+        self.uploaded_texture_keys.insert(tile.key.clone());
+        self.record_gpu_high_water();
+        TELEMETRY.with(|value| {
+            let mut value = value.borrow_mut();
+            value.texture_uploads += 1;
+            value.warp_volume_uploads += 1;
+            value.upload_bytes = value.upload_bytes.saturating_add(byte_len as u64);
+            if reupload {
+                value.resource_reuploads += 1;
+                if explained_reupload {
+                    value.explained_resource_reuploads += 1;
+                } else {
+                    value.unexplained_resource_reuploads += 1;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Least-recently used resident scalar resource (2D array layer or warp volume) that no
+    /// retained pane scene references.
+    fn lru_unprotected(&self, protected: &HashSet<RawTextureKey>) -> Option<RawTextureKey> {
+        let layers = self
+            .textures
+            .iter()
+            .filter(|(key, _)| !protected.contains(*key))
+            .map(|(key, texture)| (texture.used, key));
+        let volumes = self
+            .volumes
+            .iter()
+            .filter(|(key, _)| !protected.contains(*key))
+            .map(|(key, volume)| (volume.used, key));
+        layers
+            .chain(volumes)
+            .min_by_key(|(used, _)| *used)
+            .map(|(_, key)| key.clone())
+    }
+
+    fn evict_unused_warp_fields(&mut self) {
+        let referenced = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.scene.iter())
+            .filter_map(|tile| tile.warp.as_ref())
+            .filter_map(|spec| warp_gl::field_key(spec))
+            .map(str::to_owned)
+            .collect::<HashSet<_>>();
+        let stale = self
+            .warp_fields
+            .keys()
+            .filter(|key| !referenced.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in stale {
+            if let Some(field) = self.warp_fields.remove(&key) {
+                warp_gl::delete_field(&self.gl, field);
+            }
+        }
+    }
+
+    fn warp_field_bytes(&self) -> usize {
+        self.warp_fields.values().map(|field| field.bytes).sum()
+    }
+
     fn upload(&mut self, tile: &RawPlaneTile) -> Result<(), String> {
+        if tile.warp.is_some() {
+            return self.upload_warp_volume(tile);
+        }
         let byte_len = texture_bytes(tile);
         let reupload = self.uploaded_texture_keys.contains(&tile.key);
         let explained_reupload = reupload && self.evicted_texture_keys.remove(&tile.key);
@@ -1874,13 +1985,7 @@ impl PlaneGlRenderer {
         }
         let protected = self.protected_keys();
         while self.gpu_bytes().saturating_add(bytes) > self.gpu_budget_bytes {
-            let Some(key) = self
-                .textures
-                .iter()
-                .filter(|(key, _)| !protected.contains(*key))
-                .min_by_key(|(_, texture)| texture.used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some(key) = self.lru_unprotected(&protected) else {
                 return Err(format!(
                     "retained plane scene exceeds the {}-byte aggregate GPU budget",
                     self.gpu_budget_bytes
@@ -1973,7 +2078,11 @@ impl PlaneGlRenderer {
             .panes
             .values()
             .flat_map(|pane| pane.scene.iter())
-            .filter(|tile| tile.array_class == class && !self.textures.contains_key(&tile.key))
+            .filter(|tile| {
+                tile.warp.is_none()
+                    && tile.array_class == class
+                    && !self.textures.contains_key(&tile.key)
+            })
             .map(|tile| &tile.key)
             .collect::<HashSet<_>>()
             .len();
@@ -2028,6 +2137,13 @@ impl PlaneGlRenderer {
     }
 
     fn evict(&mut self, key: &RawTextureKey) {
+        if let Some(volume) = self.volumes.remove(key) {
+            self.texture_bytes = self.texture_bytes.saturating_sub(volume.bytes);
+            warp_gl::delete_volume(&self.gl, volume);
+            self.evicted_texture_keys.insert(key.clone());
+            TELEMETRY.with(|value| value.borrow_mut().evictions += 1);
+            return;
+        }
         if let Some(texture) = self.textures.remove(key) {
             let mut empty = false;
             if let Some(bank) = self.texture_banks.get_mut(&texture.bank) {
@@ -2083,13 +2199,7 @@ impl PlaneGlRenderer {
         }
         let protected = self.protected_keys();
         while self.gpu_bytes() > self.gpu_budget_bytes {
-            let Some(key) = self
-                .textures
-                .iter()
-                .filter(|(key, _)| !protected.contains(*key))
-                .min_by_key(|(_, texture)| texture.used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some(key) = self.lru_unprotected(&protected) else {
                 break;
             };
             self.evict(&key);
@@ -2179,6 +2289,33 @@ impl PlaneGlRenderer {
         });
     }
 
+    /// Upload every control grid referenced by a retained scene. Grids are a few kilobytes and
+    /// change only on knot edits, so this is the whole cost of an interactive edit.
+    fn ensure_warp_fields(&mut self) -> Result<(), String> {
+        let missing = self
+            .panes
+            .values()
+            .flat_map(|pane| pane.scene.iter())
+            .filter_map(|tile| tile.warp.as_ref())
+            .filter_map(|spec| warp_gl::field_of(spec))
+            .filter(|field| !self.warp_fields.contains_key(&field.key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for field in missing {
+            if self.warp_fields.contains_key(&field.key) {
+                continue;
+            }
+            let resident = warp_gl::upload_field(&self.gl, &field)?;
+            TELEMETRY.with(|value| {
+                let mut value = value.borrow_mut();
+                value.warp_field_uploads += 1;
+                value.upload_bytes = value.upload_bytes.saturating_add(resident.bytes as u64);
+            });
+            self.warp_fields.insert(field.key.clone(), resident);
+        }
+        Ok(())
+    }
+
     fn render(
         &mut self,
         layout_cpu_ms: f64,
@@ -2213,6 +2350,8 @@ impl PlaneGlRenderer {
         let mut texture_misses = 0_u64;
         let mut overlay_stats = OverlayDrawStats::default();
         let mut redrawn_panes = Vec::new();
+        let mut warp_draws = 0_u64;
+        self.ensure_warp_fields()?;
         let dirty_draw_plans = self
             .panes
             .iter()
@@ -2259,7 +2398,15 @@ impl PlaneGlRenderer {
                 .iter()
                 .map(|batch| batch.instances as usize)
                 .sum::<usize>();
-            texture_misses += pane.scene.len().saturating_sub(resident_tiles) as u64;
+            let resident_warps = pane
+                .scene
+                .iter()
+                .filter(|tile| tile.warp.is_some() && self.volumes.contains_key(&tile.key))
+                .count();
+            texture_misses += pane
+                .scene
+                .len()
+                .saturating_sub(resident_tiles + resident_warps) as u64;
             tile_count += pane.scene.len();
             redrawn_panes.push(RedrawnPaneTelemetry {
                 pane: surface.diagnostic_name(),
@@ -2354,6 +2501,34 @@ impl PlaneGlRenderer {
                 max_instances_per_draw = max_instances_per_draw.max(count);
             }
             self.gl.bind_vertex_array(None);
+            if let Some(camera) = pane.camera {
+                for tile in &pane.scene {
+                    let Some(spec) = tile.warp.as_deref() else {
+                        continue;
+                    };
+                    let Some(volume) = self.volumes.get(&tile.key) else {
+                        continue;
+                    };
+                    let field = warp_gl::field_key(spec).and_then(|key| self.warp_fields.get(key));
+                    warp_gl::draw(
+                        &self.gl,
+                        &self.warp_programs,
+                        volume,
+                        field,
+                        warp_gl::WarpDraw {
+                            spec,
+                            world_frame: tile.world_frame,
+                            window: tile.window,
+                            color: tile.color,
+                            opacity: tile.opacity,
+                            inverted: tile.inverted,
+                        },
+                        camera,
+                        pane.extent,
+                    );
+                    warp_draws += 1;
+                }
+            }
             if let (Some(camera), Some(overlay)) = (pane.camera, pane.overlay.as_ref()) {
                 let stats = overlay.draw(&self.gl, &self.overlay_programs, camera, pane.extent);
                 overlay_stats.draw_calls =
@@ -2383,6 +2558,9 @@ impl PlaneGlRenderer {
             .map(|(surface, pane)| PresentedSceneTelemetry {
                 pane: surface.diagnostic_name(),
                 semantic: pane.semantic.clone(),
+                camera: pane.camera,
+                rect: pane.rect,
+                warp_tiles: pane.scene.iter().filter(|tile| tile.warp.is_some()).count(),
             })
             .collect::<Vec<_>>();
         presented_scenes.sort_by(|left, right| left.pane.cmp(&right.pane));
@@ -2408,6 +2586,7 @@ impl PlaneGlRenderer {
             value.overlay_draw_calls = value
                 .overlay_draw_calls
                 .saturating_add(overlay_stats.draw_calls);
+            value.warp_draw_calls = value.warp_draw_calls.saturating_add(warp_draws);
             value.overlay_primitives = value
                 .overlay_primitives
                 .saturating_add(overlay_stats.primitives);

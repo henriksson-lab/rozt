@@ -327,10 +327,24 @@ pub(crate) struct ResliceSampleId {
     pub grid: crate::plane_reslice::ResliceGridIdentity,
 }
 
+/// A 3D sub-box of one storage block, uploaded verbatim for GPU-side B-spline warping. The
+/// displacement field is not part of this identity: knot edits reuse the resident texture.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct WarpBoxId {
+    pub authority: DatasetAuthority,
+    pub source: newvolim_protocol::SourceIdentity,
+    pub level: u32,
+    pub source_index: u32,
+    pub chunk_xyz: [u32; 3],
+    /// Level voxel index box `[x0, y0, z0, x1, y1, z1)` inside that chunk.
+    pub voxel_box: [u32; 6],
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum PlaneSampleId {
     Native(PlaneFragmentId),
     Reslice(ResliceSampleId),
+    Warp(WarpBoxId),
 }
 impl From<PlaneFragmentId> for PlaneSampleId {
     fn from(value: PlaneFragmentId) -> Self {
@@ -342,18 +356,21 @@ impl PlaneSampleId {
         match self {
             Self::Native(v) => &v.source.source,
             Self::Reslice(v) => &v.source,
+            Self::Warp(v) => &v.source,
         }
     }
     pub fn level(&self) -> u32 {
         match self {
             Self::Native(v) => v.source.level,
             Self::Reslice(v) => v.level,
+            Self::Warp(v) => v.level,
         }
     }
     pub fn source_index(&self) -> u32 {
         match self {
             Self::Native(v) => v.source.source_index,
             Self::Reslice(v) => v.source_index,
+            Self::Warp(v) => v.source_index,
         }
     }
 }

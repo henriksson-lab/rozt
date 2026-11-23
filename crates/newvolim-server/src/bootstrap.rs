@@ -62,6 +62,8 @@ use crate::{
             dataset_object_markers, move_dataset_layer, remove_dataset_layer,
             restore_image_comparison, set_dataset_channel, set_dataset_image_display_state,
             set_dataset_layer_placement, set_dataset_layer_transform, set_dataset_layer_visibility,
+            set_dataset_layer_deformation, reload_dataset_layer_deformation,
+            dataset_layer_deformations,
         },
         imaging::{dataset_plane_profile, dataset_thumbnail, read_zarr_asset},
         labels::{dataset_features, dataset_label_plane_ids, dataset_label_value, dataset_objects},
@@ -618,6 +620,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(root) => MovieStore::open(root.join("movies"))?,
         None => MovieStore::default(),
     };
+    crate::deformation_store::configure(state_root.as_deref());
     let views = match &state_root {
         Some(root) => ViewStore::open(root.join("views"))?,
         None => ViewStore::default(),
@@ -1170,6 +1173,11 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::DisplayLayerOrder, _, _>(move_dataset_layer)
         .bound_json_route::<endpoints::DisplayLayerTransform, _, _>(set_dataset_layer_transform)
         .bound_json_route::<endpoints::DisplayLayerPlacement, _, _>(set_dataset_layer_placement)
+        .bound_json_route::<endpoints::DisplayLayerDeformation, _, _>(set_dataset_layer_deformation)
+        .bound_json_route::<endpoints::DisplayLayerDeformationReload, _, _>(
+            reload_dataset_layer_deformation,
+        )
+        .bound_json_route::<endpoints::DisplayLayerDeformations, _, _>(dataset_layer_deformations)
         .bound_json_route::<endpoints::DisplayComparisonRestore, _, _>(restore_image_comparison)
         .bound_transport_route::<endpoints::DisplayInstanceOverlays, _, _>(
             dataset_instance_overlays,

@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Real-browser acceptance for B-spline displaced layers in ROZT's retained 2D panes.
+
+The oracle is independent of the renderer: for every presented pane that draws warped tiles it
+reads the exact pane camera and backing rectangle from the renderer diagnostics, maps every pane
+pixel centre through the reference calibration, the layer's own NGFF frame and the
+`bspline_displacement_v1` field (numpy, float64, `bspline_v1.py`), samples the layer's Zarr
+level directly with nearest-neighbour lookup and compares the expected intensity with the
+workspace canvas pixels (read losslessly with `toDataURL`). The same comparison against the
+*undisplaced* layer is reported as a control: it must fail clearly, or the test proves nothing.
+
+Only the warped layer may be visible for the pixel comparison (the script hides others via the
+public visibility route before measuring and restores them afterwards).
+
+Example:
+  python3 scripts/bspline/bspline_browser_acceptance.py --origin http://127.0.0.1:9877 \
+      --primary bspline::... --instance bspline::...  --report /tmp/bspline-acceptance.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import math
+import pathlib
+import statistics
+import sys
+import time
+import urllib.parse
+import urllib.request
+from typing import Any
+
+import numpy as np
+import zarr
+from PIL import Image
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+import browser_fetch_regression as browser  # noqa: E402
+import retained_2d_acceptance as acc  # noqa: E402
+import bspline_v1  # noqa: E402
+
+HARDWARE_ARGS = (
+    "--use-angle=vulkan",
+    "--enable-features=Vulkan",
+    "--ignore-gpu-blocklist",
+    "--enable-gpu-rasterization",
+)
+
+
+def http(origin: str, method: str, path: str, body: Any = None) -> Any:
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(
+        origin + path, data=data, method=method, headers={"content-type": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        text = response.read()
+    return json.loads(text) if text else None
+
+
+def q(value: str) -> str:
+    return urllib.parse.quote(value, safe="")
+
+
+def ngff_levels(root: str) -> list[dict[str, Any]]:
+    group = zarr.open_group(root, mode="r")
+    ms = group.attrs["ome"]["multiscales"][0]
+    out = []
+    for dataset in ms["datasets"]:
+        scale = dataset["coordinateTransformations"][0]["scale"]
+        translation = dataset["coordinateTransformations"][1]["translation"]
+        out.append(
+            dict(
+                path=dataset["path"],
+                scale_xyz=np.array(scale[2:][::-1], float),
+                translation_xyz=np.array(translation[2:][::-1], float),
+            )
+        )
+    return out
+
+
+def reference_pane_image(
+    camera: list[float],
+    rect: list[int],
+    plane: str,
+    cut: int,
+    reference: dict[str, Any],
+    layer_root: str,
+    layer_level: int,
+    channel: int,
+    field: bspline_v1.BSplineDisplacement | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Raw expected values (NaN outside the layer) for every pane backing pixel."""
+    axes = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}[plane]
+    h_axis, v_axis, c_axis = axes
+    width, height = rect[2], rect[3]
+    o = np.array(camera[0:2], float)
+    u = np.array(camera[2:4], float)
+    v = np.array(camera[4:6], float)
+    m = np.array([[u[0], v[0]], [u[1], v[1]]])
+    inv = np.linalg.inv(m)
+    py, px = np.mgrid[0:height, 0:width].astype(float) + 0.5
+    pix = np.stack([px.ravel() - o[0], py.ravel() - o[1]])
+    hv = inv @ pix
+    ref_vox = np.zeros((3, hv.shape[1]))
+    ref_vox[h_axis] = hv[0]
+    ref_vox[v_axis] = hv[1]
+    ref_vox[c_axis] = cut + 0.5
+    # ROZT continuous voxels are corner based: world = translation + voxel * scale.
+    world = reference["translation_xyz"][:, None] + ref_vox * reference["scale_xyz"][:, None]
+    levels = ngff_levels(layer_root)
+    level0 = levels[0]
+    level = levels[layer_level]
+    half = level0["scale_xyz"][:, None] * 0.5
+    # Identity placement is asserted by the caller.
+    phys = world - half  # layer NGFF physical frame (voxel centre convention)
+    if field is not None:
+        d = field(phys[0], phys[1])
+        phys = phys.copy()
+        phys[0] += d[0]
+        phys[1] += d[1]
+    # ROZT level-k matrix uses that level's NGFF scale/translation in the same corner convention.
+    vox = (phys + half - level["translation_xyz"][:, None]) / level["scale_xyz"][:, None]
+    idx = np.floor(vox).astype(np.int64)
+    array = zarr.open_array(f"{layer_root}/{level['path']}", mode="r")
+    shape_zyx = array.shape[2:]
+    dims = np.array(shape_zyx[::-1])
+    inside = np.all((idx >= 0) & (idx < dims[:, None]), axis=0)
+    values = np.full(hv.shape[1], np.nan)
+    if inside.any():
+        lo = idx[:, inside].min(axis=1)
+        hi = idx[:, inside].max(axis=1) + 1
+        block = np.asarray(array[0, channel, lo[2]:hi[2], lo[1]:hi[1], lo[0]:hi[0]])
+        local = idx[:, inside] - lo[:, None]
+        values[inside] = block[local[2], local[1], local[0]]
+    return values.reshape(height, width), hv.reshape(2, height, width)
+
+
+def shade(raw: np.ndarray, window: list[float], color: list[int], opacity: float) -> np.ndarray:
+    span = max(abs(window[1] - window[0]), 1e-20)
+    value = np.clip((raw - window[0]) / span, 0, 1)
+    value = np.where(np.isnan(raw), 0, value)
+    alpha = value * opacity
+    rgb = np.stack([alpha * c / 255.0 for c in color], axis=-1)
+    return rgb * 255.0
+
+
+def canvas_image(client: browser.DevTools) -> np.ndarray:
+    url = acc.evaluate(
+        client, "document.querySelector('.plane-workspace-canvas')?.toDataURL('image/png')||''"
+    )
+    if not isinstance(url, str) or not url.startswith("data:image/png;base64,"):
+        raise RuntimeError("workspace canvas could not be read")
+    image = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))).convert("RGB")
+    return np.asarray(image).astype(float)
+
+
+def latest_presented(diagnostics: dict[str, Any]) -> list[dict[str, Any]]:
+    for frame in reversed(diagnostics.get("frames", [])):
+        scenes = frame.get("presentedScenes", [])
+        if scenes:
+            return scenes
+    return []
+
+
+def compare(
+    canvas: np.ndarray, scene: dict[str, Any], expected_rgb: np.ndarray, inside: np.ndarray
+) -> dict[str, Any]:
+    left, top, width, height = scene["rect"]
+    observed = canvas[top : top + height, left : left + width]
+    diff = np.abs(observed - expected_rgb).max(axis=-1)
+    scientific = inside & (expected_rgb.max(axis=-1) > 8)
+    n = int(scientific.sum())
+    mismatch = diff > 3
+    return dict(
+        scientificPixels=n,
+        mismatchFraction=float(mismatch[scientific].mean()) if n else None,
+        meanAbsDelta=float(diff[scientific].mean()) if n else None,
+        p99AbsDelta=float(np.percentile(diff[scientific], 99)) if n else None,
+        observedNonuniform=bool(observed[scientific].std() > 2) if n else False,
+    )
+
+
+def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
+                primary_visible: bool, focus: list[float], field: dict[str, Any] | None,
+                pane_preset: str = "pane.volume-review") -> str:
+    """Publish an immutable shared view with the two-layer stack and return its token."""
+    upper_rev = http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["sourceRevision"]
+    identity = {"rotationXyzw": [0, 0, 0, 1], "translationXyz": [0, 0, 0]}
+    upper = {"instanceId": "upper", "datasetId": instance_dataset, "sourceRevision": upper_rev,
+             "visible": True, "translationXyz": primary["transform"]["translation"],
+             "placement": identity}
+    if field is not None:
+        upper["deformation"] = field
+    snapshot = {
+        "schemaVersion": 2,
+        "scene": {
+            "camera": {"orientation": [0, 0, 0, 1], "focusXyz": focus, "zoom": 1.0,
+                       "projection": "orthographic"},
+            "timepoint": 0,
+            "layers": [
+                {"stableKey": "image:primary", "kind": "image", "visible": primary_visible, "opacity": 1.0},
+                {"stableKey": "image:upper", "kind": "image", "visible": True, "opacity": 1.0},
+            ],
+            "slicesXyz": focus,
+        },
+        "workspace": {"panePreset": {"id": pane_preset, "version": 1, "settings": {"viewMode": "grid"}},
+                      "zoom2d": [1.0, 1.0, 1.0]},
+        "imageInstances": [
+            {"instanceId": "primary", "datasetId": primary["datasetId"],
+             "sourceRevision": primary["sourceRevision"], "visible": primary_visible,
+             "translationXyz": primary["transform"]["translation"], "placement": identity},
+            upper,
+        ],
+    }
+    reply = http(origin, "POST", f"/v1/datasets/{q(primary['datasetId'])}/shared-views",
+                 {"snapshot": snapshot})
+    return reply["token"]
+
+
+def run(arguments: argparse.Namespace) -> dict[str, Any]:
+    origin = arguments.origin.rstrip("/")
+    primary_layers = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/channels")
+    reference_layer = next(layer for layer in primary_layers if layer["layerId"] == 0)
+    shape = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/image")["voxelShapeXyz"]
+    focus = [shape[0] / 2, shape[1] / 2, arguments.cut_z + 0.5 if arguments.cut_z is not None else shape[2] / 2]
+    override = json.loads(pathlib.Path(arguments.field).read_text()) if arguments.field else None
+    token = shared_view(origin, reference_layer, arguments.instance, primary_visible=False,
+                        focus=focus, field=override)
+    report: dict[str, Any] = {"origin": origin, "primary": arguments.primary, "sharedView": token,
+                              "focus": focus}
+    executable = browser.chromium_executable(arguments.chromium)
+    chromium_args = tuple(arguments.chromium_arg) + (HARDWARE_ARGS if arguments.hardware else ())
+    with browser.chromium_case(executable, "none", extra_args=chromium_args) as client:
+        client.socket.settimeout(arguments.timeout + 30)
+        for domain in ("Page", "Network", "Runtime", "Log"):
+            client.command(f"{domain}.enable")
+        client.command(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": arguments.width, "height": arguments.height,
+             "deviceScaleFactor": arguments.dpr, "mobile": False},
+        )
+        client.command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": r"""(() => {
+              const clipboard={writeText:async text=>{globalThis.__roztAcceptanceClipboard=text;}};
+              try {Object.defineProperty(navigator,'clipboard',{configurable:true,value:clipboard});}
+              catch(_error){globalThis.__roztClipboardInstallFailed=true;}
+              globalThis.__roztAcceptanceClipboard='';
+            })();"""},
+        )
+        started = time.monotonic()
+        client.command("Page.navigate", {"url": f"{origin}/?sharedView={q(token)}"})
+        ready = acc.wait_until_ready(client, arguments.timeout)
+        report["ready"] = ready
+        diagnostics = wait_for_warp(client, arguments.timeout)
+        report["firstWarpedImageSeconds"] = time.monotonic() - started
+        report["gpu"] = acc.gpu_identity(diagnostics)
+        report["transport"] = diagnostics.get("transport")
+        scenes = latest_presented(diagnostics)
+        canvas = canvas_image(client)
+        live = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")
+        report["deformationsEndpoint"] = {"live": len(live["live"]), "saved": len(live["saved"])}
+        target_field = override
+        if target_field is None:
+            sidecar = pathlib.Path(http(origin, "GET", f"/v1/datasets/{q(arguments.instance)}/channels")[0]["sourcePath"]) / "bspline_displacement_v1.json"
+            target_field = json.loads(sidecar.read_text())
+        field = bspline_v1.BSplineDisplacement.from_json(target_field)
+        target = http(origin, "GET", f"/v1/datasets/{q(arguments.instance)}/channels")[0]
+        ref_levels = ngff_levels(reference_layer["sourcePath"])
+        reference = dict(
+            scale_xyz=np.array(reference_layer["transform"]["scale"], float),
+            translation_xyz=np.array(reference_layer["transform"]["translation"], float),
+        )
+        assert np.allclose(reference["scale_xyz"], ref_levels[0]["scale_xyz"])
+        channel = next(c for c in target["channels"] if c["enabled"])
+        window = [channel["windowStart"], channel["windowEnd"]]
+        storage_levels = (target.get("storage") or {}).get("levels")
+        panes = []
+        for scene in scenes:
+            if scene.get("warpTiles", 0) == 0 or scene.get("camera") is None:
+                continue
+            semantic = scene["semantic"]
+            level = int(semantic["level"])
+            if storage_levels:
+                level = min(level, int(storage_levels) - 1)
+            raw, _ = reference_pane_image(
+                scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
+                reference, target["sourcePath"], level, int(channel["sourceIndex"]), field)
+            raw_identity, _ = reference_pane_image(
+                scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
+                reference, target["sourcePath"], level, int(channel["sourceIndex"]), None)
+            expected = shade(raw, window, channel["colorSrgb"], channel["opacity"])
+            control = shade(raw_identity, window, channel["colorSrgb"], channel["opacity"])
+            inside = ~np.isnan(raw)
+            result = dict(
+                pane=scene["pane"], semantic=semantic, warpTiles=scene["warpTiles"],
+                camera=scene["camera"], rect=scene["rect"], layerLevel=level,
+                displaced=compare(canvas, scene, expected, inside),
+                undisplacedControl=compare(canvas, scene, control, ~np.isnan(raw_identity)),
+            )
+            if arguments.save_images:
+                base = pathlib.Path(arguments.save_images)
+                base.mkdir(parents=True, exist_ok=True)
+                left, top, width, height = scene["rect"]
+                name = f"{semantic['plane']}-{semantic['cut']}"
+                Image.fromarray(canvas[top:top + height, left:left + width].astype(np.uint8)).save(base / f"{name}-browser.png")
+                Image.fromarray(np.clip(expected, 0, 255).astype(np.uint8)).save(base / f"{name}-reference.png")
+                Image.fromarray(np.clip(control, 0, 255).astype(np.uint8)).save(base / f"{name}-undisplaced.png")
+            panes.append(result)
+        report["panes"] = panes
+        report["diagnosticsSummary"] = {
+            "warpVolumeUploads": diagnostics.get("warpVolumeUploads"),
+            "warpFieldUploads": diagnostics.get("warpFieldUploads"),
+            "warpDrawCalls": diagnostics.get("warpDrawCalls"),
+            "gpuBytesHighWater": diagnostics.get("gpuBytesHighWater"),
+        }
+        if arguments.interaction:
+            report["interaction"] = interaction_benchmark(client, arguments)
+    problems = []
+    if not report["panes"]:
+        problems.append("no presented pane drew warped tiles")
+    for pane in report["panes"]:
+        d = pane["displaced"]
+        c = pane["undisplacedControl"]
+        if not d["scientificPixels"] or d["scientificPixels"] < 1000:
+            problems.append(f"{pane['pane']}: too few scientific pixels {d['scientificPixels']}")
+            continue
+        if d["mismatchFraction"] > 0.01:
+            problems.append(f"{pane['pane']}: displaced mismatch {d['mismatchFraction']:.4f} > 1%")
+        if not d["observedNonuniform"]:
+            problems.append(f"{pane['pane']}: browser pixels are uniform")
+        if c["mismatchFraction"] is not None and c["mismatchFraction"] < 5 * max(d["mismatchFraction"], 0.002):
+            problems.append(f"{pane['pane']}: undisplaced control is not discriminative ({c['mismatchFraction']:.4f})")
+    report["problems"] = problems
+    return report
+
+
+def wait_for_warp(client: browser.DevTools, timeout: float) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = acc.wait_for_renderer_quiescence(client, 3, max(1.0, deadline - time.monotonic()))
+        if any(scene.get("warpTiles", 0) > 0 for scene in latest_presented(last)) and \
+                int(last.get("warpVolumeUploads", 0)) > 0:
+            # One more quiet period so every warped box is resident.
+            return acc.wait_for_renderer_quiescence(client, 3, max(1.0, deadline - time.monotonic()))
+        time.sleep(0.2)
+    last["timedOutWaitingForWarp"] = True
+    return last
+
+
+def interaction_benchmark(client: browser.DevTools, arguments: argparse.Namespace) -> dict[str, Any]:
+    """Drag-pan and wheel-zoom the first pane; report renderer frame cadence and CPU cost."""
+    geometry = acc.dom_geometry(client)
+    anchors = geometry.get("anchors", [])
+    if not anchors:
+        return {"error": "no anchors"}
+    anchor = anchors[0]
+    cx = anchor["left"] + anchor["width"] / 2
+    cy = anchor["top"] + anchor["height"] / 2
+    before = acc.copy_diagnostics(client)
+    frames_before = len(before.get("frames", []))
+    t0 = time.monotonic()
+    client.command("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy,
+                                                  "button": "left", "buttons": 1, "clickCount": 1})
+    for step in range(60):
+        dx = 120 * math.sin(step / 60 * math.pi * 2)
+        client.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx + dx, "y": cy + dx / 3,
+                                                      "button": "left", "buttons": 1})
+        time.sleep(1 / 60)
+    client.command("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy,
+                                                  "button": "left", "buttons": 0, "clickCount": 1})
+    for step in range(20):
+        client.command("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": cx, "y": cy,
+                                                      "deltaX": 0, "deltaY": -60 if step < 10 else 60})
+        time.sleep(1 / 30)
+    elapsed = time.monotonic() - t0
+    time.sleep(1.0)
+    after = acc.copy_diagnostics(client)
+    frames = after.get("frames", [])[-120:]
+    submit = [f["submitCpuMs"] for f in frames if f.get("submitCpuMs") is not None]
+    gaps = [f["gapMs"] for f in frames if f.get("gapMs") is not None]
+    latency = [f["inputToPresentMs"] for f in frames if f.get("inputToPresentMs") is not None]
+    pct = lambda values, p: float(np.percentile(values, p)) if values else None
+    return dict(
+        seconds=elapsed,
+        frames=len(frames),
+        submitCpuMsP50=pct(submit, 50), submitCpuMsP95=pct(submit, 95),
+        frameGapMsP50=pct(gaps, 50), frameGapMsP95=pct(gaps, 95),
+        inputToPresentMsP50=pct(latency, 50), inputToPresentMsP95=pct(latency, 95),
+        gpuSamplesMs=after.get("gpuSamplesMs", [])[-20:],
+        warpVolumeUploadsDelta=int(after.get("warpVolumeUploads", 0)) - int(before.get("warpVolumeUploads", 0)),
+        textureUploadsDelta=int(after.get("textureUploads", 0)) - int(before.get("textureUploads", 0)),
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--origin", default="http://127.0.0.1:9877")
+    parser.add_argument("--primary", required=True)
+    parser.add_argument("--instance", required=True)
+    parser.add_argument("--chromium")
+    parser.add_argument("--chromium-arg", action="append", default=[])
+    parser.add_argument("--hardware", action="store_true")
+    parser.add_argument("--width", type=int, default=1600)
+    parser.add_argument("--height", type=int, default=1000)
+    parser.add_argument("--dpr", type=float, default=1.0)
+    parser.add_argument("--timeout", type=float, default=90.0)
+    parser.add_argument("--interaction", action="store_true")
+    parser.add_argument("--save-images")
+    parser.add_argument("--cut-z", type=int, default=None, help="reference z slice for the XY pane")
+    parser.add_argument("--field", help="bspline_displacement_v1 JSON to put into the shared view")
+    parser.add_argument("--report", required=True)
+    arguments = parser.parse_args()
+    report = run(arguments)
+    pathlib.Path(arguments.report).write_text(json.dumps(report, indent=1, default=str))
+    for pane in report.get("panes", []):
+        print(pane["pane"], pane["semantic"]["plane"], "level", pane["layerLevel"],
+              "displaced", json.dumps(pane["displaced"]),
+              "control", json.dumps(pane["undisplacedControl"]))
+    print("gpu", json.dumps(report.get("gpu")))
+    if report.get("interaction"):
+        print("interaction", json.dumps(report["interaction"]))
+    print("PROBLEMS" if report["problems"] else "PASS", report["problems"])
+    return 1 if report["problems"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

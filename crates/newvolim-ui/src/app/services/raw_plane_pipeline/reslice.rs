@@ -107,7 +107,7 @@ pub(super) async fn build(
         let Some(display_layer) = state
             .layers
             .iter()
-            .find(|l| l.layer_id == layer.layer_id && l.visible)
+            .find(|l| l.layer_id == layer.layer_id && l.visible && !super::warp::is_warped(l))
         else {
             continue;
         };
@@ -274,6 +274,7 @@ pub(super) async fn build(
             uv_rect: [0., 0., 1., 1.],
             outline: false,
             label_presentation: None,
+            warp: None,
         });
     }
     // Retain the prior semantic front until the replacement is complete; never show holes

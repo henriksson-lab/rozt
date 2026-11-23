@@ -34,7 +34,8 @@ use super::chunks::{
     LocalLayerChunkPlan, LocalLayerRenderRequest, NativeChunkScalar, SpatialChunkRegion,
 };
 use super::model::{
-    default_publication, CachePublicationProof, ChunkRuntime, DepthScale, LayerDataset,
+    default_publication, load_deformation_sidecar, next_deformation_revision,
+    CachePublicationProof, ChunkRuntime, DepthScale, LayerDataset,
     LocalSession, PalaceNativeScalarChannel, SessionError, SessionSummary,
 };
 use super::open::{
@@ -490,6 +491,7 @@ impl LocalSession {
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         self.layer_scene.sources.insert(layer_id, source.clone());
         let (dataset_id, source_revision) = local_source_identity(&root);
+        let deformation = load_deformation_sidecar(&root);
         self.layer_scene.datasets.insert(
             layer_id,
             LayerDataset {
@@ -505,6 +507,7 @@ impl LocalSession {
                 timeline,
                 time_unit,
                 time_visible: true,
+                deformation,
             },
         );
         self.layer_scene.next_layer_id = 1;
@@ -713,6 +716,7 @@ impl LocalSession {
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         self.layer_scene.sources.insert(layer_id, source);
+        let deformation = load_deformation_sidecar(&root);
         self.layer_scene.datasets.insert(
             layer_id,
             LayerDataset {
@@ -728,6 +732,7 @@ impl LocalSession {
                 timeline,
                 time_unit,
                 time_visible: true,
+                deformation,
             },
         );
         self.layer_scene.next_layer_id = layer_id
@@ -967,6 +972,7 @@ impl LocalSession {
                         .map(transform)
                         .unwrap_or_else(|| transform(layer.transform)),
                     storage: self.layer_storage_budget(layer.id).ok(),
+                    deformation: source.and_then(|source| source.deformation.clone()),
                     channels: layer
                         .channels
                         .iter()
@@ -1136,6 +1142,40 @@ impl LocalSession {
             layer_id,
             placement.into(),
         )
+    }
+
+    /// Replace (or with `None`, remove) one image layer's B-spline displacement. Every accepted
+    /// edit receives a new process-unique revision, the renderer cache authority.
+    pub fn set_image_layer_deformation(
+        &mut self,
+        layer_id: LayerId,
+        field: Option<newvolim_protocol::BSplineDisplacementV1>,
+        origin: &str,
+    ) -> Result<Option<newvolim_protocol::LayerDeformation>, SessionError> {
+        if let Some(field) = field.as_ref() {
+            field.validate().map_err(SessionError::LayerSource)?;
+        }
+        let dataset = self.layer_scene.datasets.get_mut(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("image layer {} has no dataset", layer_id.0))
+        })?;
+        dataset.deformation = field.map(|field| newvolim_protocol::LayerDeformation {
+            revision: next_deformation_revision(),
+            origin: origin.to_owned(),
+            field,
+        });
+        Ok(dataset.deformation.clone())
+    }
+
+    /// Reload a layer's dataset sidecar, discarding live edits.
+    pub fn reload_image_layer_deformation(
+        &mut self,
+        layer_id: LayerId,
+    ) -> Result<Option<newvolim_protocol::LayerDeformation>, SessionError> {
+        let dataset = self.layer_scene.datasets.get_mut(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("image layer {} has no dataset", layer_id.0))
+        })?;
+        dataset.deformation = load_deformation_sidecar(&dataset.root);
+        Ok(dataset.deformation.clone())
     }
 
     /// Whether any image layer is visible with at least one enabled channel: when none is,
