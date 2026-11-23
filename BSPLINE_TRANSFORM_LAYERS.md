@@ -243,9 +243,24 @@ zeroed, so they overlay exactly), and `upper.ome.zarr/bspline_displacement_v1.js
 field (6x8 knots, 8 mm spacing, |c| up to 200 um).
 
 1. Open the lower image, choose `flatstack_v4_15b_16b-upper` in **Add image…**, press **Add**, or
-2. publish a shared view with both instances (`scripts/bspline/bspline_browser_acceptance.py`
-   shows the minimal snapshot) and open `/?sharedView=TOKEN`, or
-3. save that view as a bookmark named `Default view` on the lower dataset.
+2. publish a shared view with both instances and open the printed link:
+
+   ```text
+   python3 scripts/bspline/publish_bspline_view.py --origin http://HOST:PORT \
+       --primary flatstack_v4_15b_16b-lower --instance flatstack_v4_15b_16b-upper \
+       [--field my_fit.bspline_displacement_v1.json] [--cut-z 56] [--zoom 2]
+   ```
+
+   (`--field` puts a pipeline's grid into the view instead of the dataset sidecar), or
+3. add `--bookmark "Default view"` to make it the dataset's default two-layer view.
+
+To read the user's edits back:
+
+```text
+python3 scripts/bspline/fetch_edits.py --origin http://HOST:PORT \
+    --primary flatstack_v4_15b_16b-lower --out edits/          # durable saved edits
+python3 scripts/bspline/fetch_edits.py --origin http://HOST:PORT --shared-view sv_... --out edits/
+```
 
 ## 7. Evidence
 
@@ -291,6 +306,26 @@ it and replanned once.
 15.9 ms; GPU timer per frame 0.06 ms (DPR 1, XY at level 1) / 0.43 ms (DPR 2, 3200x2000 backing,
 all three panes at level 0). Aggregate GPU high-water 24 MB / 15 MB. First displaced image after
 opening the shared view (including view restore and the first 3D frame request): 3.8–4.2 s.
+
+### Maintained retained-2D harness (`scripts/retained_2d_acceptance.py`)
+
+Run with `--shared-view warped=<two-layer view> --require-hardware` (ANGLE/Vulkan flags as above):
+**PASS at DPR 1 and DPR 2.** First scientifically useful image 2.2 s / 3.0 s (settled 3.0 / 3.8 s);
+warm camera CPU p95 1.2 / 1.9 ms; input-to-present p95 10.3 / 8.8 ms; median frame gap 16.2 /
+16.6 ms; zero warm source requests, uploads, plan builds, descriptor allocations, scene installs and
+evictions; display-only LUT edits upload nothing; WebGL context loss is recovered (warped boxes are
+re-uploaded from retained CPU values); aggregate GPU high-water 16 / 40 MB. (The same run's
+single-image `plain` case on the zero-filled lower piece fails fixture-specific checks — label/object
+fixtures, two tabs, a blank XY slice at the default cut — that do not apply to this test data.)
+Summary: `docs/bspline-evidence/retained-2d-matrix-summary.json`.
+
+**Regression of the unchanged native tile path** (`--oracle-primary --cut-z 30`): the undisplaced
+reference layer, drawn by the ordinary tile path in the same scene, matches the same independent
+oracle (XY 0.68 %, XZ 0.00 %, YZ 0.11 % mismatch).
+
+**Default view**: `publish_bspline_view.py --bookmark "Default view"` creates a bookmark that a fresh
+`/?dataset=flatstack_v4_15b_16b-lower` opens automatically with both layers; the warp path
+presented 12/20/32 warped boxes in XY/YZ/XZ.
 
 ### 3D (`scripts/bspline/bspline_3d_check.py`)
 
