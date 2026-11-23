@@ -60,4 +60,12 @@ for checkpoint in "${optional_checkpoints[@]}"; do
   fi
 done
 
+# The server cannot share its port: name the process holding it instead of failing on bind.
+if command -v ss >/dev/null && ss -Hltn 'sport = :9876' | grep -q .; then
+  holder=$(ss -Hltnp 'sport = :9876' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+  echo "serve-teresa: port 9876 is already in use${holder:+ by PID $holder ($(ps -o args= -p "$holder" | cut -c1-80))}." >&2
+  echo "serve-teresa:   stop it first (kill ${holder:-<pid>}), then run this script again." >&2
+  exit 1
+fi
+
 exec target/release/newvolim-server "${server_args[@]}"
