@@ -342,3 +342,49 @@ Known gaps:
   - Undo restored the field (0 um) and the identity placement.
 - `--rigid-test` still passes: routing "whole layer" with all knots selected; translate, 24.94
   deg rotate, Undo, Undo and Redo exact; no rigid controls present.
+
+### Step 5: grid refine, coarsen, extend, crop (2026-11-23)
+
+Works (**Grid** group; protocol `BSplineDisplacementV1::{refined, coarsened, extended, cropped,
+max_difference}`):
+- **Refine ×2** is exact.
+  - Cubic subdivision `B3(t) = sum_k w_k B3(2t - k)`, `w = [1, 4, 6, 4, 1] / 8`.
+  - The fine grid starts one coarse spacing earlier with `2n + 3` knots per axis, so it covers
+    the whole support.
+  - The fold bound cannot increase: fine neighbour differences over the half spacing are convex
+    combinations of the coarse ones.
+- **Extend** adds one zero knot per side (exact).
+- **Crop** removes one knot per side.
+- **Coarsen ×2** is a least-squares fit, separable on a tensor sample grid with 4 samples per
+  spacing over both supports, then fold-clamped knot by knot.
+- Coarsen and Crop are previewed as "max |delta D| = X um" with Apply / Cancel.
+- Every grid change clears the knot selection (indices change), is one undo step, and is one
+  commit ("refine x2", "coarsen x2", "extend grid", "crop grid").
+- **Server:** a grid change of a field that already exceeds the fold limit is admitted when it
+  does not raise the fold bound (refining a loaded grid is not refused).
+
+Evidence (`--grid-test`, sidecar grid 8x6 at 8 mm; differences measured independently in numpy
+on a dense grid over both supports):
+
+| step | grid | max diff to previous | reported | panes XY / XZ / YZ |
+|---|---|---|---|---|
+| Refine ×2 | 19x15 at 4 mm | 0.0 um | (exact) | 0.12 / 0.30 / 0.99 % |
+| Coarsen ×2 of that | 12x10 at 8 mm | 0.0 um | 0.00 um | 0.09 / 0.44 / 0.20 % |
+| Extend | 14x12 | 0.0 um | (exact) | 0.09 / 0.44 / 0.20 % |
+| Crop | 12x10 | 0.0 um | 0.00 um | 0.09 / 0.44 / 0.20 % |
+| Coarsen ×2, Cancel | | nothing saved | 44.52 um | |
+| Coarsen ×2, Apply | 9x8 at 16 mm | 44.52 um | 44.52 um | 0.11 / 0.00 / 0.89 % |
+| Undo | 12x10 | 6e-11 um to the original | | |
+
+Unit tests (protocol):
+- refine is exact and keeps the fold bound;
+- extend is exact, crop round-trips it and reports its error;
+- coarsen of a refined field recovers it;
+- grid changes of an exceeding grid are admitted only when not worse.
+
+Known gaps:
+- Coarsen after refine returns a larger grid than the original (12x10 instead of 8x6), because
+  both operations keep the full support. Crop the zero margin if wanted.
+- Refine's YZ pane mismatch (0.99 %) sits close to the 1 % oracle threshold: nearest-neighbour
+  ties from float32 evaluation on the finer grid; the field is identical.
+- Extend and Crop act on all sides by one knot; no per-side margins.

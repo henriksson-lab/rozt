@@ -5,7 +5,8 @@
 use crate::app::application::session::Session;
 use crate::app::features::deformation::{
     add_field, apply_numeric_motion, current_layer_id, download_field, editable_layer,
-    download_field_with_placement, field_status, redo, refit_report, refit_rigid, reset_pivot,
+    download_field_with_placement, field_status, grid_operation, pending_grid, redo,
+    refit_report, refit_rigid, reset_pivot, resolve_pending_grid, GridOp,
     reset_to_file, routing,
     selection_count, selection_limited, set_selection, undo, zero_field, DeformationEditor,
     Routing, SelectionEdit,
@@ -118,6 +119,21 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                 {move || selection_limited(editor).map(|fraction| view! {
                     <span class="ribbon-note deformation-clamped" style="color:#e8a33d">
                         {format!("clamped at {:.0}% (fold limit)", 100.0 * fraction)}</span>
+                })}
+            </RibbonGroup>
+            <RibbonGroup label="Grid">
+                {[(GridOp::Refine, "Halve the knot spacing; the field is unchanged (exact)"),
+                  (GridOp::Coarsen, "Double the knot spacing (least-squares fit); shows the change before applying"),
+                  (GridOp::Extend, "Add a zero knot on every side (exact)"),
+                  (GridOp::Crop, "Remove the outer knots; shows the change before applying")]
+                    .into_iter().map(|(op, title)| view! {
+                        <button class="plain-button" title=title disabled=move || !has_field()
+                            on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, op) }>{op.label()}</button>
+                    }).collect_view()}
+                {move || instance().and_then(|instance| pending_grid(editor, &instance)).map(|pending| view! {
+                    <span class="ribbon-note deformation-pending">{pending.summary()}</span>
+                    <button class="plain-button" on:click=move |_| if let Some(id) = layer_id() { resolve_pending_grid(session, id, true) }>"Apply"</button>
+                    <button class="plain-button" on:click=move |_| if let Some(id) = layer_id() { resolve_pending_grid(session, id, false) }>"Cancel"</button>
                 })}
             </RibbonGroup>
             <RibbonGroup label="Display">

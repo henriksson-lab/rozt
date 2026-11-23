@@ -78,6 +78,8 @@ pub(in crate::app) struct DeformationEditor {
     gesture: StoredValue<Option<selection::Gesture>, LocalStorage>,
     /// Max change of the displayed mapping reported by the latest "Refit rigid" of an instance.
     refit_report: RwSignal<Option<(String, f64)>>,
+    /// An approximate grid change (coarsen, crop) waiting for Apply, with its max |delta D|.
+    pending: RwSignal<Option<PendingGrid>>,
     hovered: RwSignal<Option<(u64, usize, usize)>>,
     /// `(instance, i, j)` of a knot held at the fold limit by the latest drag.
     clamped: RwSignal<Option<(String, usize, usize)>>,
@@ -108,6 +110,7 @@ impl DeformationEditor {
             limited: RwSignal::new(None),
             gesture: StoredValue::new_local(None),
             refit_report: RwSignal::new(None),
+            pending: RwSignal::new(None),
             hovered: RwSignal::new(None),
             clamped: RwSignal::new(None),
             undo: StoredValue::new_local(HashMap::new()),
@@ -1111,6 +1114,128 @@ pub(in crate::app) fn refit_rigid(session: Session, layer_id: u64) {
     apply_local(session, editor, layer_id, residual.clone());
     commit_with_placement(session, editor, layer_id, residual, placement, "refit rigid");
     editor.refit_report.set(Some((layer.instance_id.clone(), change)));
+}
+
+/// A grid operation of the Deform tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum GridOp {
+    /// Halve the knot spacing (exact).
+    Refine,
+    /// Double the knot spacing (least-squares fit; previewed).
+    Coarsen,
+    /// One more zero knot on every side (exact).
+    Extend,
+    /// One knot less on every side (previewed).
+    Crop,
+}
+
+impl GridOp {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Refine => "refine x2",
+            Self::Coarsen => "coarsen x2",
+            Self::Extend => "extend grid",
+            Self::Crop => "crop grid",
+        }
+    }
+
+    pub(in crate::app) fn label(self) -> &'static str {
+        match self {
+            Self::Refine => "Refine ×2",
+            Self::Coarsen => "Coarsen ×2",
+            Self::Extend => "Extend",
+            Self::Crop => "Crop",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct PendingGrid {
+    instance: String,
+    op: GridOp,
+    field: BSplineDisplacementV1,
+    /// Largest change of the displacement, micrometres.
+    pub(in crate::app) error: f64,
+}
+
+impl PendingGrid {
+    pub(in crate::app) fn summary(&self) -> String {
+        format!("{}: {}×{} knots, max |ΔD| = {:.2} µm", self.op.label(), self.field.nx(), self.field.ny(), self.error)
+    }
+}
+
+/// Run a grid operation on the layer's field. Exact operations (refine, extend) are applied at
+/// once; approximate ones (coarsen, crop) are previewed with their max |delta D| until Apply.
+pub(in crate::app) fn grid_operation(session: Session, layer_id: u64, op: GridOp) {
+    let Some(editor) = use_context::<DeformationEditor>() else {
+        return;
+    };
+    let Some(field) = current_field(session, layer_id) else {
+        return;
+    };
+    let Some(instance) = session.resources.workspace().layers.with_untracked(|layers| {
+        layers.iter().find(|layer| layer.layer_id == layer_id).map(|layer| layer.instance_id.clone())
+    }) else {
+        return;
+    };
+    let (next, error) = match op {
+        GridOp::Refine => (field.refined(), 0.0),
+        GridOp::Extend => (field.extended(1), 0.0),
+        GridOp::Coarsen => field.coarsened(),
+        GridOp::Crop => match field.cropped(1) {
+            Some(cropped) => {
+                let error = field.max_difference(&cropped);
+                (cropped, error)
+            }
+            None => {
+                session.fail("The grid is too small to crop");
+                return;
+            }
+        },
+    };
+    if let Err(error) = next.validate() {
+        session.fail(format!("{}: {error}", op.label()));
+        return;
+    }
+    let pending = PendingGrid { instance, op, field: next, error };
+    if matches!(op, GridOp::Refine | GridOp::Extend) {
+        apply_grid(session, editor, layer_id, pending);
+    } else {
+        editor.pending.set(Some(pending));
+    }
+}
+
+/// The previewed grid change of `instance`, if any (reactive).
+pub(in crate::app) fn pending_grid(editor: DeformationEditor, instance: &str) -> Option<PendingGrid> {
+    editor.pending.get().filter(|pending| pending.instance == instance)
+}
+
+/// Apply (`true`) or discard the previewed grid change of the layer.
+pub(in crate::app) fn resolve_pending_grid(session: Session, layer_id: u64, apply: bool) {
+    let Some(editor) = use_context::<DeformationEditor>() else {
+        return;
+    };
+    let Some(pending) = editor.pending.get_untracked() else {
+        return;
+    };
+    editor.pending.set(None);
+    if apply {
+        apply_grid(session, editor, layer_id, pending);
+    }
+}
+
+fn apply_grid(session: Session, editor: DeformationEditor, layer_id: u64, pending: PendingGrid) {
+    let Some(field) = current_field(session, layer_id) else {
+        return;
+    };
+    // Knot indices change with the grid: the selection and a custom pivot no longer apply.
+    editor.selection.set(None);
+    editor.pivot.set(None);
+    editor.limited.set(None);
+    editor.pending.set(None);
+    push_undo(session, editor, layer_id, field);
+    apply_local(session, editor, layer_id, pending.field.clone());
+    commit(session, editor, layer_id, Some(pending.field), pending.op.reason());
 }
 
 /// Max change of the displayed mapping from the latest Refit rigid of `instance` (reactive).

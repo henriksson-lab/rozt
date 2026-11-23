@@ -392,6 +392,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                                                           target, channel, window, field)
         if arguments.ribbon_check:
             report["ribbon"] = ribbon_check(client, arguments, origin)
+        if arguments.grid_test:
+            report["grid"] = grid_test(client, arguments, origin, reference, target, channel, window, field)
         if arguments.refit_test:
             report["refit"] = refit_test(client, arguments, origin, reference, target, channel, window, field)
         if arguments.rigid_test:
@@ -500,6 +502,31 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"Redo did not restore the translated placement: {rd.get('translation')}")
         if r.get("routingNone") != "" or not r.get("noRigidControls"):
             problems.append(f"routing readout {r.get('routingNone')!r}, no rigid controls {r.get('noRigidControls')}")
+    grid = report.get("grid")
+    if arguments.grid_test:
+        for st in (grid or {}).get("steps", []):
+            name = st["name"]
+            if st.get("error"):
+                problems.append(f"grid {name}: {st['error']}")
+                continue
+            if name == "coarsen-cancel":
+                if st.get("savedAfterCancel") or st.get("pending") is None:
+                    problems.append(f"grid {name}: pending {st.get('pending')}, saved after Cancel {st.get('savedAfterCancel')}")
+                continue
+            if st["expectExact"] and st["maxDifferenceUm"] > 1e-3:
+                problems.append(f"grid {name}: not exact ({st['maxDifferenceUm']:.4g} um)")
+            if "reportedErrorUm" in st and abs(st["reportedErrorUm"] - st["maxDifferenceUm"]) > 0.02 * st["maxDifferenceUm"] + 0.02:
+                problems.append(f"grid {name}: reported {st['reportedErrorUm']} um, measured {st['maxDifferenceUm']:.3f} um")
+            if st["foldBound"] > bspline_v1.MAX_JACOBIAN_ENTRY * (1 + 1e-9):
+                problems.append(f"grid {name}: fold bound {st['foldBound']:.4f}")
+            for pane in st["panes"]:
+                d = pane["displaced"]
+                if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                    problems.append(f"grid {name} {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+            if not st["panes"]:
+                problems.append(f"grid {name}: no warped pane compared")
+        if (grid or {}).get("undoFromCoarse", 0) <= 0 or (grid or {}).get("undoMaxDifferenceUm", 1) > 1e-3:
+            problems.append(f"Undo after coarsen: {(grid or {}).get('undoShape')} diff to original {(grid or {}).get('undoMaxDifferenceUm')}")
     refit = report.get("refit")
     if arguments.refit_test:
         f = refit or {"error": "missing"}
@@ -1059,6 +1086,106 @@ def refit_test(client, arguments, origin, reference, target, channel, window, fi
     return out
 
 
+def field_max_difference(a, b) -> float:
+    """Largest |D_a - D_b| on a dense grid over both supports (independent of ROZT)."""
+    lows = np.minimum(a.origin - 2 * a.spacing, b.origin - 2 * b.spacing)
+    highs = np.maximum(a.origin + (np.array(a.shape[::-1]) + 1) * a.spacing,
+                       b.origin + (np.array(b.shape[::-1]) + 1) * b.spacing)
+    step = np.minimum(a.spacing, b.spacing) / 4
+    xs = np.arange(lows[0], highs[0] + step[0], step[0])
+    ys = np.arange(lows[1], highs[1] + step[1], step[1])
+    gx, gy = np.meshgrid(xs, ys)
+    return float(np.abs(a(gx, gy) - b(gx, gy)).max())
+
+
+def grid_test(client, arguments, origin, reference, target, channel, window, field) -> dict[str, Any]:
+    """Grid operations: Refine x2 and Extend are exact; Coarsen x2 and Crop are previewed with
+    their max |delta D| (checked independently) and applied or cancelled; pixels match the saved
+    grid; Undo restores the previous grid."""
+    js = lambda expression: acc.evaluate(client, expression)
+
+    def saved():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+
+    def wait_saved(previous, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            record = saved()
+            if record and (previous is None or record["savedAtMs"] != previous["savedAtMs"]):
+                return record
+            time.sleep(0.25)
+        return None
+
+    def press(text):
+        return js(f"""(() => {{ const b=[...document.querySelectorAll('.deform-ribbon button')].find(x=>x.textContent.trim()==={json.dumps(text)});
+          if(!b||b.disabled) return false; b.click(); return true; }})()""")
+
+    def pending():
+        return js("document.querySelector('.deform-ribbon .deformation-pending')?.textContent||null")
+
+    def pixels(name, fld):
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        canvas = canvas_image(client)
+        return compare_panes(client, latest_presented(diagnostics), canvas, reference, target, channel,
+                             window, fld, arguments.save_images, f"grid-{name}")
+
+    out: dict[str, Any] = {"steps": []}
+    current = field
+
+    def step(name, button, expect_exact, apply=True):
+        nonlocal current
+        previous = saved()
+        result: dict[str, Any] = {"name": name, "pressed": press(button)}
+        if not result["pressed"]:
+            result["error"] = f"{button} unavailable"
+            out["steps"].append(result)
+            return result
+        time.sleep(0.5)
+        text = pending()
+        result["pending"] = text
+        if text is not None:
+            result["reportedErrorUm"] = float(text.split("= ")[1].split(" ")[0])
+            if not apply:
+                press("Cancel")
+                time.sleep(1.0)
+                result["savedAfterCancel"] = saved() != previous
+                out["steps"].append(result)
+                return result
+            press("Apply")
+        record = wait_saved(previous)
+        if not record:
+            result["error"] = "not persisted"
+            out["steps"].append(result)
+            return result
+        new = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+        result.update(reason=record.get("reason"), shape=list(new.shape), spacing=new.spacing.tolist(),
+                      maxDifferenceUm=field_max_difference(current, new), expectExact=expect_exact,
+                      foldBound=new.max_jacobian_entry())
+        result["panes"] = pixels(name, new)
+        current = new
+        out["steps"].append(result)
+        return result
+
+    step("refine", "Refine ×2", True)
+    step("coarsen-refined", "Coarsen ×2", True)
+    step("extend", "Extend", True)
+    step("crop", "Crop", True)
+    step("coarsen-cancel", "Coarsen ×2", False, apply=False)
+    step("coarsen", "Coarsen ×2", False)
+    before_undo = current
+    previous = saved()
+    press("Undo")
+    record = wait_saved(previous)
+    if record:
+        undone = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+        out["undoShape"] = list(undone.shape)
+        out["undoMaxDifferenceUm"] = field_max_difference(undone, field)
+        out["undoFromCoarse"] = field_max_difference(undone, before_undo)
+    return out
+
+
 def card_fold_state(client) -> dict[str, Any]:
     """The displaced layer card's fold status line: bound text, exceeds and clamped markers."""
     return acc.evaluate(client, r"""(() => {
@@ -1388,6 +1515,8 @@ def main() -> int:
                         help="--drag stays within the fold limit: it must not be clamped")
     parser.add_argument("--ribbon-check", action="store_true",
                         help="Deform tab: layer picker, card link, display options, Add field")
+    parser.add_argument("--grid-test", action="store_true",
+                        help="Refine x2, Coarsen x2 (preview, cancel, apply), Extend, Crop, Undo")
     parser.add_argument("--refit-test", action="store_true",
                         help="Refit rigid on the loaded field (use --field with a mostly rigid field)")
     parser.add_argument("--rigid-test", action="store_true",
