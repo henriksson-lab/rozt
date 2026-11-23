@@ -48,6 +48,7 @@ pub(super) fn glyphs(
     plane: Plane,
     cut: u32,
     bounds: [f64; 4],
+    only: Option<&dyn Fn(KnotIndex) -> bool>,
 ) -> Option<Vec<KnotGlyph>> {
     let field = &layer.deformation.as_ref()?.field;
     let axes = field.field_axes().ok()?;
@@ -66,7 +67,7 @@ pub(super) fn glyphs(
     let nearest = nearest as usize;
     let span = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]);
     let mut out = Vec::new();
-    for knot in field.knots().filter(|knot| knot[normal_axis] == nearest) {
+    for knot in field.knots().filter(|knot| knot[normal_axis] == nearest && only.is_none_or(|only| only(*knot))) {
         let position = field.knot_position3(knot);
         let base = pane_point(frame, &axes, position);
         if base[0] < bounds[0] - 0.5 * span || base[0] > bounds[2] + 0.5 * span || base[1] < bounds[1] - 0.5 * span || base[1] > bounds[3] + 0.5 * span {
@@ -112,7 +113,7 @@ pub(super) fn begin(
     if axes.len() != 3 {
         return None;
     }
-    let glyphs = glyphs(layer, reference, plane, viewport.cut, viewport.unclipped_bounds())?;
+    let (glyphs, _) = super::glyphs(layer, reference, plane, viewport.cut, viewport.unclipped_bounds())?;
     let radius = viewport.isotropic_pixel_radius(9.0);
     let hit = glyphs
         .into_iter()

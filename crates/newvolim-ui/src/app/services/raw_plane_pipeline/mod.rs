@@ -376,6 +376,9 @@ pub(in crate::app) fn restyle_raw_plane_intensity_tiles(
     state: &RawPlaneState,
     tiles: &mut [RawPlaneTile],
 ) {
+    // One field resource per layer per pass (a pass restyles every warped tile; rebuilding the
+    // control-grid array per tile dominated knot drags with many boxes).
+    let mut fields: std::collections::HashMap<u64, Option<Arc<RawWarpField>>> = Default::default();
     for tile in tiles {
         let RawTextureKey::Source { chunk, .. } = &tile.key else {
             continue;
@@ -407,7 +410,14 @@ pub(in crate::app) fn restyle_raw_plane_intensity_tiles(
         if let Some(spec) = tile.warp.as_mut() {
             // Planned boxes stay valid within the quantised bound (part of content identity);
             // a knot edit or tint change only swaps these presentation inputs.
-            let field = warp::field_resource(layer);
+            let key = warp::field_key(layer);
+            let current = spec.field.as_ref().map(|value| value.key.split('|').next().unwrap_or_default().to_owned());
+            let field = if current == key {
+                spec.field.clone()
+            } else {
+                let full = fields.entry(layer.layer_id).or_insert_with(|| warp::field_resource(layer)).clone();
+                warp::field_for_pane(full, spec.phys_origin, spec.phys_h, spec.phys_v)
+            };
             let magnitude_um = magnitude_tint();
             if spec.field.as_ref().map(|value| &value.key) != field.as_ref().map(|value| &value.key)
                 || spec.magnitude_um != magnitude_um

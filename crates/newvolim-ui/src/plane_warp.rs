@@ -411,9 +411,16 @@ pub(crate) fn displayed_position(field: &BSplineDisplacementV1, p: [f64; 2]) -> 
 /// `x + D(x) = p` (fixed-point iteration; converges since the fold limit keeps |J| < 1).
 pub(crate) fn displayed_position3(field: &BSplineDisplacementV1, p: [f64; 3]) -> [f64; 3] {
     let mut x = p;
+    // A contraction with rate |J| <= 0.75 under the fold limit (typically a few percent): stop
+    // once an update moves the point by less than 0.1 um (at most 12 iterations).
     for _ in 0..12 {
         let d = field.displacement3(x);
-        x = std::array::from_fn(|c| p[c] - d[c]);
+        let next: [f64; 3] = std::array::from_fn(|c| p[c] - d[c]);
+        let step = (0..3).map(|c| (next[c] - x[c]).abs()).fold(0.0_f64, f64::max);
+        x = next;
+        if step < 0.1 {
+            break;
+        }
     }
     x
 }
@@ -699,8 +706,269 @@ pub(crate) fn move_knots_fold_safe(
     (attempt(low).0, low)
 }
 
+/// A rigid motion of knot positions along the field axes (two or three): rotate by `angle`
+/// (radians, from field axis `plane.0` towards `plane.1`) about `pivot`, then translate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KnotMotion3 {
+    pub translate: [f64; 3],
+    pub angle: f64,
+    /// Field-axis indices spanning the rotation plane (the pane plane).
+    pub plane: (usize, usize),
+    pub pivot: [f64; 3],
+}
+
+impl KnotMotion3 {
+    /// The motion applied by `fraction` of its translation and angle.
+    pub(crate) fn apply(&self, p: [f64; 3], fraction: f64) -> [f64; 3] {
+        let (sin, cos) = (self.angle * fraction).sin_cos();
+        let (a, b) = self.plane;
+        let mut out = p;
+        let (da, db) = (p[a] - self.pivot[a], p[b] - self.pivot[b]);
+        out[a] = self.pivot[a] + cos * da - sin * db;
+        out[b] = self.pivot[b] + sin * da + cos * db;
+        std::array::from_fn(|c| out[c] + fraction * self.translate[c])
+    }
+}
+
+/// Proportional-editing weights: every knot within `radius_spacings` (in units of the smallest
+/// in-plane knot spacing, physical distance) of a selected knot follows the motion with weight
+/// `(1 - (d / r)^2)^2`; selected knots have weight 1. `radius_spacings <= 0` selects only.
+pub(crate) fn proportional_weights(
+    field: &BSplineDisplacementV1,
+    selected: &[newvolim_protocol::KnotIndex],
+    radius_spacings: f64,
+) -> Vec<(newvolim_protocol::KnotIndex, f64)> {
+    let mut out: Vec<(newvolim_protocol::KnotIndex, f64)> = selected.iter().map(|knot| (*knot, 1.0)).collect();
+    if radius_spacings <= 0.0 || selected.is_empty() {
+        return out;
+    }
+    let unit = field.spacing_um.iter().take(2).fold(f64::INFINITY, |a, b| a.min(*b));
+    let radius = radius_spacings * unit;
+    let chosen: std::collections::HashSet<newvolim_protocol::KnotIndex> = selected.iter().copied().collect();
+    let positions: Vec<[f64; 3]> = selected.iter().map(|knot| field.knot_position3(*knot)).collect();
+    for knot in field.knots() {
+        if chosen.contains(&knot) {
+            continue;
+        }
+        let p = field.knot_position3(knot);
+        let distance = positions
+            .iter()
+            .map(|q| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt())
+            .fold(f64::INFINITY, f64::min);
+        if distance < radius {
+            let u = distance / radius;
+            out.push((knot, (1.0 - u * u).powi(2)));
+        }
+    }
+    out
+}
+
+/// [`solve_knots`] for fields with two or three axes: the coefficients of `knots` (only) are
+/// solved so that each knot's tissue is displayed at its target, by conjugate gradients on the
+/// normal equations of the sparse collocation system (16 or 64 taps per row).
+pub(crate) fn solve_knots3(
+    start: &BSplineDisplacementV1,
+    knots: &[newvolim_protocol::KnotIndex],
+    targets: &[[f64; 3]],
+) -> BSplineDisplacementV1 {
+    let mut field = start.clone();
+    if knots.is_empty() || knots.len() != targets.len() {
+        return field;
+    }
+    let dims = start.dims();
+    let counts = start.counts();
+    let column: std::collections::HashMap<newvolim_protocol::KnotIndex, usize> =
+        knots.iter().enumerate().map(|(c, knot)| (*knot, c)).collect();
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(targets.len());
+    let mut rhs: [Vec<f64>; 3] = Default::default();
+    for (knot, target) in knots.iter().zip(targets) {
+        let taps: Vec<(i64, [f64; 4])> = (0..3)
+            .map(|d| if d < dims { bspline_weights((target[d] - start.origin_um[d]) / start.spacing_um[d]) } else { (0, [1.0, 0.0, 0.0, 0.0]) })
+            .collect();
+        let mut row = Vec::with_capacity(64);
+        let mut selected_part = [0.0; 3];
+        for (e, wz) in taps[2].1.iter().enumerate().take(if dims == 3 { 4 } else { 1 }) {
+            let k = taps[2].0 + e as i64;
+            for (a, wy) in taps[1].1.iter().enumerate() {
+                let i = taps[1].0 + a as i64;
+                for (b, wx) in taps[0].1.iter().enumerate() {
+                    let j = taps[0].0 + b as i64;
+                    if !(0..counts[0] as i64).contains(&j) || !(0..counts[1] as i64).contains(&i) || !(0..counts[2] as i64).contains(&k) {
+                        continue;
+                    }
+                    let index = [j as usize, i as usize, k as usize];
+                    if let Some(&c) = column.get(&index) {
+                        let w = wz * wy * wx;
+                        row.push((c, w));
+                        let value = start.control3(index);
+                        for d in 0..3 {
+                            selected_part[d] += w * value[d];
+                        }
+                    }
+                }
+            }
+        }
+        let position = start.knot_position3(*knot);
+        let total = start.displacement3(*target);
+        for d in 0..3 {
+            rhs[d].push(position[d] - target[d] - (total[d] - selected_part[d]));
+        }
+        rows.push(row);
+    }
+    let n = knots.len();
+    let ridge = 1e-9;
+    for component in 0..dims {
+        let x0: Vec<f64> = knots.iter().map(|knot| start.control3(*knot)[component]).collect();
+        let apply = |x: &[f64]| -> Vec<f64> {
+            let mut out: Vec<f64> = x.iter().map(|value| ridge * value).collect();
+            for row in &rows {
+                let ax: f64 = row.iter().map(|(c, w)| w * x[*c]).sum();
+                for (c, w) in row {
+                    out[*c] += w * ax;
+                }
+            }
+            out
+        };
+        let mut b: Vec<f64> = x0.iter().map(|value| ridge * value).collect();
+        for (row, value) in rows.iter().zip(&rhs[component]) {
+            for (c, w) in row {
+                b[*c] += w * value;
+            }
+        }
+        let mut x = x0.clone();
+        let ax = apply(&x);
+        let mut r: Vec<f64> = b.iter().zip(&ax).map(|(b, a)| b - a).collect();
+        let mut p = r.clone();
+        let mut rr: f64 = r.iter().map(|v| v * v).sum();
+        let scale: f64 = b.iter().map(|v| v * v).sum::<f64>().max(1e-30);
+        for _ in 0..(4 * n).max(50) {
+            if rr <= 1e-26 * scale {
+                break;
+            }
+            let ap = apply(&p);
+            let pap: f64 = p.iter().zip(&ap).map(|(p, a)| p * a).sum();
+            if pap <= 0.0 {
+                break;
+            }
+            let alpha = rr / pap;
+            for k in 0..n {
+                x[k] += alpha * p[k];
+                r[k] -= alpha * ap[k];
+            }
+            let next: f64 = r.iter().map(|v| v * v).sum();
+            let beta = next / rr;
+            rr = next;
+            for k in 0..n {
+                p[k] = r[k] + beta * p[k];
+            }
+        }
+        for (knot, value) in knots.iter().zip(x) {
+            let mut current = field.control3(*knot);
+            current[component] = value;
+            field.set_control3(*knot, current);
+        }
+    }
+    field
+}
+
+/// Whether every neighbour pair touching a moved knot is within the edited grid's fold limit, or
+/// (for a loaded grid that exceeds it) no worse than in `start`.
+fn moved_fold_ok(start: &BSplineDisplacementV1, field: &BSplineDisplacementV1, knots: &[newvolim_protocol::KnotIndex]) -> bool {
+    let limit = field.base_fold_limit();
+    knots.iter().all(|knot| {
+        let at = knot.map(|v| v as i64);
+        (0..field.dims()).all(|axis| {
+            [-1_i64, 1].iter().all(|step| {
+                let mut other = at;
+                other[axis] += step;
+                (0..field.dims()).all(|c| {
+                    let now = field.coefficient_at(c, at) - field.coefficient_at(c, other);
+                    let before = start.coefficient_at(c, at) - start.coefficient_at(c, other);
+                    let bound = limit * field.spacing_um[axis];
+                    now.abs() <= bound * (1.0 + 1e-9) || now.abs() <= before.abs() * (1.0 + 1e-9)
+                })
+            })
+        })
+    })
+}
+
+/// Move `knots` (with proportional weights) by `motion` as far as the fold limit allows: knot
+/// `k`'s tissue goes from `displayed[k]` towards `motion(displayed[k])` by its weight. The whole
+/// motion is scaled back by bisection, so the edit stops coherently at the limit. Returns the
+/// field and the applied fraction.
+pub(crate) fn move_knots_fold_safe3(
+    start: &BSplineDisplacementV1,
+    knots: &[(newvolim_protocol::KnotIndex, f64)],
+    displayed: &[[f64; 3]],
+    motion: KnotMotion3,
+) -> (BSplineDisplacementV1, f64) {
+    let indices: Vec<newvolim_protocol::KnotIndex> = knots.iter().map(|(knot, _)| *knot).collect();
+    let tolerance = 1e-3 * start.spacing_um.iter().fold(f64::INFINITY, |a, b| a.min(*b));
+    let attempt = |fraction: f64| {
+        let targets: Vec<[f64; 3]> = knots
+            .iter()
+            .zip(displayed)
+            .map(|((_, weight), point)| {
+                let moved = motion.apply(*point, fraction);
+                std::array::from_fn(|c| point[c] + weight * (moved[c] - point[c]))
+            })
+            .collect();
+        let field = solve_knots3(start, &indices, &targets);
+        let reached = indices.iter().zip(&targets).all(|(knot, target)| {
+            let position = field.knot_position3(*knot);
+            let d = field.displacement3(*target);
+            (0..field.dims()).map(|c| (target[c] + d[c] - position[c]).powi(2)).sum::<f64>().sqrt() <= tolerance
+        });
+        let feasible = reached && moved_fold_ok(start, &field, &indices);
+        (field, feasible)
+    };
+    let (full, feasible) = attempt(1.0);
+    if feasible {
+        return (full, 1.0);
+    }
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    for _ in 0..20 {
+        let middle = 0.5 * (low + high);
+        if attempt(middle).1 {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    (attempt(low).0, low)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn three_axis_multi_knot_motion_with_falloff_stays_rigid_and_fold_safe() {
+        let flat = BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [12000.0, 12000.0], [2000.0, 2000.0]);
+        let field = flat.with_added_axis(2, 0.0, 4000.0, 2000.0).unwrap();
+        let selected = vec![[3, 3, 2], [4, 3, 2], [3, 4, 2], [4, 4, 2]];
+        // Without falloff: the selection moves rigidly in the XZ plane (field axes 0 and 2).
+        let knots: Vec<_> = selected.iter().map(|k| (*k, 1.0)).collect();
+        let displayed: Vec<[f64; 3]> = selected.iter().map(|k| displayed_position3(&field, field.knot_position3(*k))).collect();
+        let pivot = [7000.0, 7000.0, 2000.0];
+        let motion = KnotMotion3 { translate: [120.0, 0.0, -80.0], angle: 0.0, plane: (0, 2), pivot };
+        let (moved, fraction) = move_knots_fold_safe3(&field, &knots, &displayed, motion);
+        assert_eq!(fraction, 1.0);
+        for (knot, point) in selected.iter().zip(&displayed) {
+            let shown = displayed_position3(&moved, moved.knot_position3(*knot));
+            let target = motion.apply(*point, 1.0);
+            assert!((0..3).all(|c| (shown[c] - target[c]).abs() < 1e-3), "{shown:?} {target:?}");
+        }
+        // A long motion stops at the limit; with falloff it reaches further before stopping.
+        let far = KnotMotion3 { translate: [3000.0, 0.0, 0.0], angle: 0.0, plane: (0, 1), pivot };
+        let (alone, limited) = move_knots_fold_safe3(&field, &knots, &displayed, far);
+        assert!(limited < 1.0 && !alone.exceeds_fold_limit());
+        let weighted = proportional_weights(&field, &selected, 3.0);
+        assert!(weighted.len() > selected.len());
+        let shown: Vec<[f64; 3]> = weighted.iter().map(|(k, _)| displayed_position3(&field, field.knot_position3(*k))).collect();
+        let (smooth, further) = move_knots_fold_safe3(&field, &weighted, &shown, far);
+        assert!(further > 1.5 * limited, "{further} vs {limited}");
+        assert!(!smooth.exceeds_fold_limit());
+    }
+
     use super::*;
     use newvolim_protocol::RigidPlacement;
 

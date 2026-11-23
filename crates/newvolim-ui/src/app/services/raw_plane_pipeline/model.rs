@@ -195,8 +195,11 @@ pub(in crate::app) struct RawWarpField {
     /// `instance:dataset:revision`; unique because revisions are process-unique on the server
     /// and locally edited revisions are drawn from a disjoint browser counter.
     pub(in crate::app) key: String,
-    /// Field axes (x = 0, y = 1, z = 2): two or three.
+    /// Field axes (x = 0, y = 1, z = 2): two or three; component `c` displaces `axes[c]`.
     pub(in crate::app) axes: Vec<usize>,
+    /// Physical axes the grids are evaluated over: `axes`, or for a three-axis field collapsed
+    /// to one pane (its third axis constant there) the two in-plane field axes.
+    pub(in crate::app) eval_axes: Vec<usize>,
     /// Summed control grids (the base grid first).
     pub(in crate::app) levels: Vec<RawWarpLevel>,
 }

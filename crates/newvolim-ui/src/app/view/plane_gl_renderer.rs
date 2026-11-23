@@ -16,6 +16,46 @@ use newvolim_protocol::SourceChunkValues;
 use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Fast non-cryptographic hasher (Fx: rotate, xor, multiply) for texture-key maps. Their keys
+/// are internal and carry strings; a scene install re-hashes every tile key on every knot move,
+/// where SipHash dominated the frame.
+#[derive(Clone, Copy, Default)]
+struct FxBuild;
+
+struct FxHasher(u64);
+
+impl std::hash::BuildHasher for FxBuild {
+    type Hasher = FxHasher;
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(SEED);
+        }
+        for byte in chunks.remainder() {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(*byte)).wrapping_mul(SEED);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type KeyMap<V> = HashMap<RawTextureKey, V, FxBuild>;
+type KeySet = HashSet<RawTextureKey, FxBuild>;
 use std::rc::{Rc, Weak};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{
@@ -393,7 +433,7 @@ struct WorkspaceGlState {
     surface_anchors: HashMap<PlaneSurfaceKey, SurfaceAnchor>,
     retained: HashMap<PlaneSurfaceKey, RetainedPaneInput>,
     overlays: HashMap<PaneId, PlaneOverlayScene>,
-    cpu_tiles: HashMap<RawTextureKey, RawPlaneTile>,
+    cpu_tiles: KeyMap<RawPlaneTile>,
     pending_input_at: Option<f64>,
     published_layout: Option<WorkspaceSurfaceLayout>,
     renderer_layouts: Vec<(PlaneSurfaceKey, [i32; 4])>,
@@ -412,6 +452,12 @@ pub(in crate::app) struct PlaneGlWorkspace {
 }
 
 impl PlaneGlWorkspace {
+    /// Stamp an input that changes what the panes show (e.g. a knot drag) for the
+    /// input-to-present telemetry, as camera changes do.
+    pub(crate) fn note_input(&self) {
+        self.state.borrow_mut().pending_input_at.get_or_insert_with(now);
+    }
+
     pub(in crate::app) fn new() -> Self {
         Self {
             state: Rc::new(RefCell::new(WorkspaceGlState {
@@ -424,7 +470,7 @@ impl PlaneGlWorkspace {
                 surface_anchors: HashMap::new(),
                 retained: HashMap::new(),
                 overlays: HashMap::new(),
-                cpu_tiles: HashMap::new(),
+                cpu_tiles: KeyMap::default(),
                 pending_input_at: None,
                 published_layout: None,
                 renderer_layouts: Vec::new(),
@@ -1123,7 +1169,7 @@ impl PlaneGlSurface {
                 .retained
                 .values()
                 .flat_map(|pane| pane.tiles.iter().map(|tile| tile.key.clone()))
-                .collect::<HashSet<_>>();
+                .collect::<KeySet>();
             state.cpu_tiles.retain(|key, _| protected.contains(key));
         }
         let overlay = match self.id {
@@ -1200,7 +1246,7 @@ impl Drop for PlaneGlSurface {
             .retained
             .values()
             .flat_map(|pane| pane.tiles.iter().map(|tile| tile.key.clone()))
-            .collect::<HashSet<_>>();
+            .collect::<KeySet>();
         state.cpu_tiles.retain(|key, _| protected.contains(key));
         drop(state);
         self.workspace.refresh_resize_observer();
@@ -1269,17 +1315,17 @@ struct PlaneGlRenderer {
     overlay_programs: PlaneOverlayPrograms,
     warp_programs: WarpPrograms,
     /// 3D source boxes of B-spline displaced layers, keyed like ordinary scalar textures.
-    volumes: HashMap<RawTextureKey, ResidentVolume>,
+    volumes: KeyMap<ResidentVolume>,
     /// Control grids keyed by `instance:dataset:revision`.
     warp_fields: HashMap<String, ResidentField>,
-    textures: HashMap<RawTextureKey, ResidentTexture>,
+    textures: KeyMap<ResidentTexture>,
     texture_banks: HashMap<u64, TextureArrayBank>,
     banks_by_class: HashMap<TextureArrayClass, Vec<u64>>,
     next_bank_id: u64,
     /// Per-context audit history. A key absent from `textures` may be uploaded again only after
     /// its eviction was recorded here. Context reconstruction creates a fresh renderer/history.
-    uploaded_texture_keys: HashSet<RawTextureKey>,
-    evicted_texture_keys: HashSet<RawTextureKey>,
+    uploaded_texture_keys: KeySet,
+    evicted_texture_keys: KeySet,
     label_presentations: HashMap<RawLabelPresentationKey, ResidentLabelPresentation>,
     texture_bytes: usize,
     clock: u64,
@@ -1287,7 +1333,7 @@ struct PlaneGlRenderer {
     last_draw_at: Option<f64>,
     extent: [u32; 2],
     pending_uploads: VecDeque<RawPlaneTile>,
-    queued_uploads: HashSet<RawTextureKey>,
+    queued_uploads: KeySet,
     max_viewport_dims: [u32; 2],
     max_texture_size: i32,
     max_array_layers: u32,
@@ -1382,14 +1428,14 @@ impl PlaneGlRenderer {
             label_program,
             overlay_programs,
             warp_programs,
-            volumes: HashMap::new(),
+            volumes: KeyMap::default(),
             warp_fields: HashMap::new(),
-            textures: HashMap::new(),
+            textures: KeyMap::default(),
             texture_banks: HashMap::new(),
             banks_by_class: HashMap::new(),
             next_bank_id: 1,
-            uploaded_texture_keys: HashSet::new(),
-            evicted_texture_keys: HashSet::new(),
+            uploaded_texture_keys: KeySet::default(),
+            evicted_texture_keys: KeySet::default(),
             label_presentations: HashMap::new(),
             texture_bytes: 0,
             clock: 0,
@@ -1397,7 +1443,7 @@ impl PlaneGlRenderer {
             last_draw_at: None,
             extent: [0, 0],
             pending_uploads: VecDeque::new(),
-            queued_uploads: HashSet::new(),
+            queued_uploads: KeySet::default(),
             max_viewport_dims,
             max_texture_size,
             max_array_layers,
@@ -1667,7 +1713,7 @@ impl PlaneGlRenderer {
         self.evict_unused_warp_fields();
     }
 
-    fn protected_keys(&self) -> HashSet<RawTextureKey> {
+    fn protected_keys(&self) -> KeySet {
         self.panes
             .values()
             .flat_map(|pane| pane.scene.iter().map(|tile| tile.key.clone()))
@@ -1740,7 +1786,7 @@ impl PlaneGlRenderer {
 
     /// Least-recently used resident scalar resource (2D array layer or warp volume) that no
     /// retained pane scene references.
-    fn lru_unprotected(&self, protected: &HashSet<RawTextureKey>) -> Option<RawTextureKey> {
+    fn lru_unprotected(&self, protected: &KeySet) -> Option<RawTextureKey> {
         let layers = self
             .textures
             .iter()
@@ -2696,7 +2742,7 @@ fn batch_style_key(tile: &RetainedTile) -> BatchStyleKey {
 fn build_draw_batches(
     gl: &Gl,
     scene: &[RetainedTile],
-    textures: &HashMap<RawTextureKey, ResidentTexture>,
+    textures: &KeyMap<ResidentTexture>,
 ) -> Result<Vec<RetainedDrawBatch>, String> {
     let mut styles = Vec::<BatchStyleKey>::new();
     for tile in scene {
@@ -2755,7 +2801,7 @@ fn build_draw_batches(
 fn upload_draw_batch(
     gl: &Gl,
     scene: &[RetainedTile],
-    textures: &HashMap<RawTextureKey, ResidentTexture>,
+    textures: &KeyMap<ResidentTexture>,
     bank: u64,
     style_group: usize,
     indices: &[usize],

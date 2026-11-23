@@ -165,6 +165,11 @@ fn target(session: Session, editor: DeformationEditor) -> Option<Target> {
     Some(Target { layer, reference, field, axes })
 }
 
+/// Whether knot `[j, i, k]` is in a selection of `(i, j)` pairs (two-axis selections).
+pub(super) fn is_selected(selected: &BTreeSet<(usize, usize)>, knot: [usize; 3]) -> bool {
+    knot[2] == 0 && selected.contains(&(knot[1], knot[0]))
+}
+
 /// Selected knots of `instance` (reactive).
 pub(super) fn selected_for(editor: DeformationEditor, instance: &str) -> BTreeSet<(usize, usize)> {
     editor

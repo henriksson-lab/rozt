@@ -804,6 +804,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 at,
                 ev.pointer_id(),
             ) {
+                plane_workspace.note_input();
                 return;
             }
         }

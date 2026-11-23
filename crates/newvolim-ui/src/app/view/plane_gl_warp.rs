@@ -29,6 +29,7 @@ uniform highp sampler3D field0; uniform highp sampler3D field1; uniform highp sa
 uniform vec3 physOrigin; uniform vec3 physH; uniform vec3 physV;
 uniform mat3 voxLinear; uniform vec3 voxOffset; uniform ivec3 boxOrigin; uniform ivec3 boxSize;
 uniform bool hasField; uniform int fieldDims; uniform int fieldLevels; uniform ivec3 fieldAxes;
+uniform int evalDims; uniform ivec3 evalAxes;
 uniform vec3 fieldOrigin[4]; uniform vec3 fieldInvSpacing[4]; uniform ivec3 fieldShape[4];
 uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform float magnitudeUm;
 in vec2 paneWorld; out vec4 outputColor;
@@ -37,8 +38,8 @@ vec4 bsplineWeights(float f){ float f2=f*f; float f3=f2*f;
 vec3 evalLevel(highp sampler3D tex, vec3 origin, vec3 invSpacing, ivec3 n, vec3 p){
   vec3 t=(p-origin)*invSpacing; vec3 b=floor(t);
   vec4 wx=bsplineWeights(t.x-b.x); vec4 wy=bsplineWeights(t.y-b.y);
-  vec4 wz=fieldDims==3?bsplineWeights(t.z-b.z):vec4(1.,0.,0.,0.);
-  ivec3 base=ivec3(b)-1; if(fieldDims!=3) base.z=0; int zTaps=fieldDims==3?4:1; vec3 d=vec3(0.);
+  vec4 wz=evalDims==3?bsplineWeights(t.z-b.z):vec4(1.,0.,0.,0.);
+  ivec3 base=ivec3(b)-1; if(evalDims!=3) base.z=0; int zTaps=evalDims==3?4:1; vec3 d=vec3(0.);
   for(int e=0;e<4;e++){ if(e>=zTaps) break; int k=base.z+e; if(k<0||k>=n.z) continue;
     for(int a=0;a<4;a++){ int i=base.y+a; if(i<0||i>=n.y) continue;
       for(int c=0;c<4;c++){ int j=base.x+c; if(j<0||j>=n.x) continue;
@@ -52,7 +53,7 @@ vec3 displacement(vec3 p){
   return d; }
 bool locate(out ivec3 at, out vec3 d){
   vec3 phys=physOrigin+physH*paneWorld.x+physV*paneWorld.y; d=vec3(0.);
-  if(hasField){ vec3 q=vec3(phys[fieldAxes.x],phys[fieldAxes.y],fieldDims==3?phys[fieldAxes.z]:0.);
+  if(hasField){ vec3 q=vec3(phys[evalAxes.x],phys[evalAxes.y],evalDims==3?phys[evalAxes.z]:0.);
     d=displacement(q); phys[fieldAxes.x]+=d.x; phys[fieldAxes.y]+=d.y;
     if(fieldDims==3) phys[fieldAxes.z]+=d.z; }
   vec3 vox=voxLinear*phys+voxOffset; at=ivec3(floor(vox))-boxOrigin;
@@ -110,6 +111,8 @@ const UNIFORMS: &[&str] = &[
     "fieldDims",
     "fieldLevels",
     "fieldAxes",
+    "evalDims",
+    "evalAxes",
     "fieldOrigin",
     "fieldInvSpacing",
     "fieldShape",
@@ -411,6 +414,9 @@ pub(super) fn draw(
             gl.uniform1i(program.at("fieldLevels"), resident.levels.len() as i32);
             let axis = |d: usize| values.axes.get(d).copied().unwrap_or(0) as i32;
             gl.uniform3i(program.at("fieldAxes"), axis(0), axis(1), axis(2));
+            let eval = |d: usize| values.eval_axes.get(d).copied().unwrap_or(0) as i32;
+            gl.uniform1i(program.at("evalDims"), values.eval_axes.len() as i32);
+            gl.uniform3i(program.at("evalAxes"), eval(0), eval(1), eval(2));
             let mut origin = [0.0_f32; 3 * MAX_FIELD_LEVELS];
             let mut inverse = [0.0_f32; 3 * MAX_FIELD_LEVELS];
             let mut shape = [0_i32; 3 * MAX_FIELD_LEVELS];

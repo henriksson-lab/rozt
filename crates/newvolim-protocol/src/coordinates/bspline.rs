@@ -118,7 +118,8 @@ pub struct BSplineLevel {
 /// Displacement of one grid at a point along the field axes.
 fn evaluate_grid(dims: usize, origin: &[f64], spacing: &[f64], ctrl: &ControlGrid, p: [f64; 3]) -> [f64; 3] {
     let counts = ctrl.counts();
-    let taps: Vec<(i64, [f64; 4])> = (0..dims).map(|d| bspline_weights((p[d] - origin[d]) / spacing[d])).collect();
+    let tap = |d: usize| bspline_weights((p[d] - origin[d]) / spacing[d]);
+    let taps = [tap(0), tap(1), if dims == 3 { tap(2) } else { (0, [1.0, 0.0, 0.0, 0.0]) }];
     let (k_taps, k0, wk) = if dims == 3 { (4, taps[2].0, taps[2].1) } else { (1, 0, [1.0, 0.0, 0.0, 0.0]) };
     let (j0, wx) = taps[0];
     let (i0, wy) = taps[1];
@@ -675,18 +676,60 @@ impl BSplineDisplacementV1 {
     /// Largest `|c_k+1 - c_k| / spacing` of the base grid.
     fn base_jacobian_entry(&self) -> f64 {
         let mut max = 0.0_f64;
-        for (a, b, spacing) in self.neighbour_pairs() {
-            for component in 0..self.dims() {
-                let difference = self.coefficient_at(component, a) - self.coefficient_at(component, b);
-                max = max.max(difference.abs() / spacing);
+        self.for_each_difference(|difference, spacing| {
+            max = max.max(difference.abs() / spacing);
+            true
+        });
+        max
+    }
+
+    /// Visit `(c_a - c_b, spacing)` of every neighbour pair and component of the base grid
+    /// (including the implicit zero knots outside it) without allocating; stop when `visit`
+    /// returns false.
+    fn for_each_difference(&self, mut visit: impl FnMut(f64, f64) -> bool) {
+        let counts = self.counts();
+        let values = self.ctrl_um.values();
+        let n = [counts[0], counts[1], counts[2]];
+        let at = |c: usize, k: usize, i: usize, j: usize| values[((c * n[2] + k) * n[1] + i) * n[0] + j];
+        for c in 0..self.dims() {
+            for axis in 0..self.dims() {
+                let spacing = self.spacing_um[axis];
+                for k in 0..n[2] {
+                    for i in 0..n[1] {
+                        for j in 0..n[0] {
+                            let here = at(c, k, i, j);
+                            let index = [j, i, k];
+                            // Pair with the next knot along `axis` (zero past the end); the first
+                            // knot also pairs with the zero before the grid.
+                            let next = if index[axis] + 1 < n[axis] {
+                                let mut m = index;
+                                m[axis] += 1;
+                                at(c, m[2], m[1], m[0])
+                            } else {
+                                0.0
+                            };
+                            if !visit(here - next, spacing) {
+                                return;
+                            }
+                            if index[axis] == 0 && !visit(here, spacing) {
+                                return;
+                            }
+                        }
+                    }
+                }
             }
         }
-        max
     }
 
     /// Whether the grid exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`] anywhere.
     pub fn exceeds_fold_limit(&self) -> bool {
-        !self.fold_violations().is_empty()
+        let limit = self.base_fold_limit();
+        let mut exceeds = false;
+        self.for_each_difference(|difference, spacing| {
+            exceeds = !within_fold_limit(difference, spacing, limit);
+            !exceeds
+        });
+        exceeds
     }
 
     /// Every neighbour pair of the base grid that exceeds its fold limit

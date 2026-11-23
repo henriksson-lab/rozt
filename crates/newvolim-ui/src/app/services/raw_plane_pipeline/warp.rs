@@ -31,6 +31,12 @@ pub(super) fn is_warped(layer: &newvolim_protocol::LayerChannelSummary) -> bool 
     layer.deformation.is_some()
 }
 
+/// The cache key of a layer's field resource (changes with every accepted or local revision).
+pub(super) fn field_key(layer: &newvolim_protocol::LayerChannelSummary) -> Option<String> {
+    let deformation = layer.deformation.as_ref()?;
+    Some(format!("{}:{}:{}", layer.instance_id, layer.dataset_id, deformation.revision))
+}
+
 pub(super) fn field_resource(
     layer: &newvolim_protocol::LayerChannelSummary,
 ) -> Option<Arc<RawWarpField>> {
@@ -52,9 +58,97 @@ pub(super) fn field_resource(
             "{}:{}:{}",
             layer.instance_id, layer.dataset_id, deformation.revision
         ),
+        eval_axes: axes.clone(),
         axes,
         levels,
     }))
+}
+
+thread_local! {
+    static COLLAPSED: std::cell::RefCell<std::collections::HashMap<String, Arc<RawWarpField>>> = Default::default();
+}
+
+/// The field as one pane samples it. In an orthogonal pane a three-axis field's axis along the
+/// pane normal is constant, so its four B-spline weights are known: the grid collapses to the two
+/// in-plane axes (three components kept), and the shader takes 16 taps instead of 64. Panes not
+/// aligned with a field axis (a rotated placement) keep the full field.
+pub(super) fn field_for_pane(
+    field: Option<Arc<RawWarpField>>,
+    phys_origin: [f64; 3],
+    phys_h: [f64; 3],
+    phys_v: [f64; 3],
+) -> Option<Arc<RawWarpField>> {
+    let field = field?;
+    if field.eval_axes.len() != 3 {
+        return Some(field);
+    }
+    let scale = phys_h.iter().chain(&phys_v).fold(0.0_f64, |a, b| a.max(b.abs())).max(1e-300);
+    let Some(slot) = (0..3).find(|&s| {
+        let axis = field.axes[s];
+        phys_h[axis].abs() <= 1e-9 * scale && phys_v[axis].abs() <= 1e-9 * scale
+    }) else {
+        return Some(field);
+    };
+    let coordinate = phys_origin[field.axes[slot]];
+    let key = format!("{}|{}:{:x}", field.key, slot, coordinate.to_bits());
+    if let Some(found) = COLLAPSED.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Some(found);
+    }
+    let remaining: [usize; 2] = match slot {
+        0 => [1, 2],
+        1 => [0, 2],
+        _ => [0, 1],
+    };
+    let levels = field
+        .levels
+        .iter()
+        .map(|level| {
+            let n = level.counts.map(|count| count as usize);
+            let (base, weights) =
+                newvolim_protocol::bspline_weights((coordinate - level.origin[slot]) / level.spacing[slot]);
+            let (n0, n1) = (n[remaining[0]], n[remaining[1]]);
+            let mut values = vec![0.0_f32; n0 * n1 * 3];
+            for (e, weight) in weights.iter().enumerate() {
+                let k = base + e as i64;
+                if !(0..n[slot] as i64).contains(&k) || *weight == 0.0 {
+                    continue;
+                }
+                for i in 0..n1 {
+                    for j in 0..n0 {
+                        let mut index = [0usize; 3];
+                        index[slot] = k as usize;
+                        index[remaining[0]] = j;
+                        index[remaining[1]] = i;
+                        let from = ((index[2] * n[1] + index[1]) * n[0] + index[0]) * 3;
+                        let to = (i * n0 + j) * 3;
+                        for c in 0..3 {
+                            values[to + c] += (*weight as f32) * level.values[from + c];
+                        }
+                    }
+                }
+            }
+            RawWarpLevel {
+                origin: [level.origin[remaining[0]], level.origin[remaining[1]], 0.0],
+                spacing: [level.spacing[remaining[0]], level.spacing[remaining[1]], 1.0],
+                counts: [n0 as u32, n1 as u32, 1],
+                values: Arc::from(values),
+            }
+        })
+        .collect();
+    let collapsed = Arc::new(RawWarpField {
+        key: key.clone(),
+        axes: field.axes.clone(),
+        eval_axes: remaining.iter().map(|slot| field.axes[*slot]).collect(),
+        levels,
+    });
+    COLLAPSED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(key, collapsed.clone());
+    });
+    Some(collapsed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,7 +312,7 @@ async fn build_inner(
                 phys_v: mapping.phys_v,
                 vox_linear: mapping.vox_linear,
                 vox_offset: mapping.vox_offset,
-                field: field.clone(),
+                field: field_for_pane(field.clone(), mapping.phys_origin, mapping.phys_h, mapping.phys_v),
                 magnitude_um,
             });
             let [h0, v0, h1, v1] = planned.pane_bounds;
