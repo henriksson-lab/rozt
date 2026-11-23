@@ -1,6 +1,7 @@
 # B-spline transformed image layers
 
-Status: implemented on branch `bspline-transform-layers` (2D panes; see *Known limits* for 3D).
+Status: implemented on branch `bspline-transform-layers` (2D panes on the GPU, server Palace 3D;
+see *Known limits*). Palace changes are on branch `bspline-transform-layers` of `palace-dev`.
 
 ROZT image layers already compose an authored NGFF calibration with a rigid instance placement.
 This branch adds an optional **non-rigid, in-plane displacement** per layer: a uniform cubic
@@ -248,7 +249,78 @@ field (6x8 knots, 8 mm spacing, |c| up to 200 um).
 
 ## 7. Evidence
 
-See section 8 (filled in by the acceptance runs).
+All runs: release builds, branch server on `127.0.0.1:9877`
+(`scripts/bspline/serve-bspline-test.sh`), headless Chrome with
+`--use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist`; the renderer reports
+`ANGLE (NVIDIA, Vulkan 1.4.357 (NVIDIA Quadro RTX 5000))`, i.e. hardware WebGL2, not SwiftShader.
+Data: the 15b/16b split pair above (40 um voxels, 4-level pyramid, uint16, 3 channels).
+Reports and images are in `docs/bspline-evidence/`.
+
+### 2D pixel oracle (`scripts/bspline/bspline_browser_acceptance.py`)
+
+The script publishes a shared view (reference hidden so only the displaced layer is drawn), waits
+for the renderer to present warped tiles, reads each pane's exact camera and backing rectangle
+from the renderer diagnostics, reads the workspace canvas losslessly, and compares every pane
+pixel with an independent numpy rendering (`bspline_v1.py` field, NGFF metadata, Zarr level read
+directly, nearest sampling, same LUT). A pixel mismatches if any channel differs by > 3/255; only
+pixels where the reference shows tissue count. The same comparison against the *undisplaced*
+layer is the control.
+
+| case | pane (level) | scientific px | mismatch, displaced | mismatch, undisplaced control |
+|---|---|---|---|---|
+| DPR 1, zoom 1 | XY (1) | 15 213 | 0.09 % | 50.3 % |
+| | XZ (0) | 24 058 | 0.44 % | 38.0 % |
+| | YZ (0) | 10 925 | 0.20 % | 44.7 % |
+| DPR 2, zoom 4, z = 70 | XY (0) | 722 678 | 0.03 % | 51.1 % |
+| | XZ (0) | 604 335 | 0.00 % | 21.1 % |
+| | YZ (0) | 341 007 | 0.00 % | 29.6 % |
+
+Mean absolute differences are 0.25–0.37/255 (8-bit rounding); the residual mismatches are
+nearest-neighbour ties at voxel borders (float32 shader vs float64 oracle).
+
+**Knot drag** (DPR 1, `--drag`): Edit is enabled through the layer card, the XY knot nearest the
+pane centre is dragged 25 x -15 CSS px with 30 pointer moves. Exactly one control point changed
+(`(i, j) = (3, 2)`), the commit was persisted (`reason = "knot drag"`) and returned by
+`GET .../deformations` (`saved`), and the re-rendered panes match the oracle evaluated with the
+*saved* grid: XY 0.04 %, XZ 0.00 %, YZ 0.78 % mismatch, whereas the pre-drag grid now mismatches
+by 87–92 %. During the drag the renderer uploaded only control-grid textures (32) — no source
+fetch was needed while the edit stayed inside the planning bound; this (very large) drag exceeded
+it and replanned once.
+
+**Interaction** (warm pan + wheel zoom, 60 + 20 inputs): no texture or warp-volume uploads; submit CPU p95 2.2 ms (DPR 1) / 1.3 ms (DPR 2); input-to-present p95 17.9 ms /
+15.9 ms; GPU timer per frame 0.06 ms (DPR 1, XY at level 1) / 0.43 ms (DPR 2, 3200x2000 backing,
+all three panes at level 0). Aggregate GPU high-water 24 MB / 15 MB. First displaced image after
+opening the shared view (including view restore and the first 3D frame request): 3.8–4.2 s.
+
+### 3D (`scripts/bspline/bspline_3d_check.py`)
+
+Shared views that differ only in the control grid (uniform grids make `D` constant inside the
+grid) are opened and the server's *final* Palace frame (`palace-vulkan`) is captured. The
+reference image stays visible with an out-of-range window (the native route needs it) so only the
+displaced layer contributes. Measured by phase correlation against the zero grid:
+
+| grid | image shift (x, y) px |
+|---|---|
+| D = (+1000, 0) um | (-11.71, -0.02) |
+| D = (+2000, 0) um | (-23.10, +0.01) |
+| D = (0, +1000) um | (-0.00, -11.75) |
+| sidecar grid (|c| <= 200 um, smooth) | (+0.29, +0.17), mean abs. difference 0.68/255 |
+
+The shift is linear in D, axis-separated, and opposite to D (pull-back). For the frame origin a
+step grid (D_x = 2000 um left of x = 819 um, 0 right of it) was used: the half-step position in
+the 3D frame (from banded phase correlation) is 1.7 px (145 um) from its expected screen position,
+which is derived by registering an independent top-down projection of the Zarr data at the scale
+measured above (the band estimator alone shows ~2 px bias on exact 2D references). A frame or unit
+error would be > 100 px.
+
+### Unit tests
+
+`cargo test --release -p newvolim-protocol` (field evaluation, worked example, JSON round trip),
+`cargo test --release -p newvolim-ui --lib plane_warp` (pull-back mapping, conservative box
+planning in XY/XZ/YZ against every sampled pixel, crop, knot solve), `cargo test --release -p
+newvolim-api-contracts`, `python3 scripts/bspline/bspline_v1.py` (worked example). The only
+failing UI test, `ownership::ui_modules_use_explicit_interfaces_and_session_commands`, fails
+identically on the base commit (`features/labels/surface_paint_view.rs`).
 
 ## 8. Known limits
 
@@ -260,3 +332,9 @@ See section 8 (filled in by the acceptance runs).
 * Nearest-neighbour sampling only (as the native 2D path).
 * Live layer state is per browser view scope; pipelines should read `saved`, a shared view, or a
   downloaded JSON.
+* A displaced layer is only drawn once all of its planned boxes are resident (no partial warped
+  frame); time to first displaced image is therefore a few seconds on a cold cache.
+* Pre-existing (also on the base build): opening a comparison view whose *reference* image is
+  hidden fails the server 3D frame with `409 ... scene has no image layer N`.
+* The edited grid is clamped to nothing: a very long drag can create large coefficients; Undo,
+  Reset to file and Zero recover.
