@@ -359,6 +359,9 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         if arguments.drag:
             report["drag"] = drag_test(client, arguments, origin, reference, target, channel,
                                        window, field)
+            if arguments.edit_actions and not report["drag"].get("error"):
+                report["editActions"] = edit_actions_test(client, arguments, origin, reference,
+                                                          target, channel, window, field)
         if arguments.screenshot:
             # Expand the displaced layer's card so its controls are visible, then capture.
             acc.evaluate(client, r"""(() => {
@@ -402,8 +405,78 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                 d = pane["displaced"]
                 if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
                     problems.append(f"after drag {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+    for step in report.get("editActions") or []:
+        if step.get("error"):
+            problems.append(f"{step['action']}: {step['error']}")
+            continue
+        if step["savedMaxAbsDiffUm"] > 1e-6:
+            problems.append(f"{step['action']}: saved grid differs from expected by {step['savedMaxAbsDiffUm']:.3g} um")
+        for pane in step["panes"]:
+            d = pane["displaced"]
+            if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                problems.append(f"after {step['action']} {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+        if not step["panes"]:
+            problems.append(f"after {step['action']}: no warped pane to compare")
     report["problems"] = problems
     return report
+
+
+def edit_actions_test(client, arguments, origin, reference, target, channel, window, field):
+    """After a committed knot drag, press the layer card's Undo, Zero, Reset to file, Undo and
+    Undo, and after each check the durable saved record and the re-rendered pixels against the
+    grid the action must produce (original, zero, original, zero, original)."""
+    original_doc = json.loads(pathlib.Path(
+        http(origin, "GET", f"/v1/datasets/{q(arguments.instance)}/channels")[0]["sourcePath"]
+    ).joinpath("bspline_displacement_v1.json").read_text())
+    zero = json.loads(json.dumps(original_doc))
+    zero["ctrl_um"] = [[[0.0 for _ in row] for row in plane] for plane in zero["ctrl_um"]]
+    plan = [("Undo", original_doc), ("Zero", zero), ("Reset to file", original_doc),
+            ("Undo", zero), ("Undo", original_doc)]
+
+    def saved_record():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+
+    steps = []
+    for action, expected_doc in plan:
+        before = saved_record()
+        before_rev = before and before["layer"]["deformation"]["revision"]
+        state = acc.evaluate(client, f"""(() => {{
+          const b=[...document.querySelectorAll('.deformation-controls button')]
+            .find(x=>x.textContent.trim()==={json.dumps(action)});
+          if(!b) return 'missing'; if(b.disabled) return 'disabled'; b.click(); return 'clicked'; }})()""")
+        step: dict[str, Any] = {"action": action, "button": state}
+        if state != "clicked":
+            step["error"] = f"button {state}"
+            steps.append(step)
+            continue
+        deadline = time.monotonic() + 20
+        record = before
+        while time.monotonic() < deadline:
+            record = saved_record()
+            if record and record["layer"]["deformation"]["revision"] != before_rev:
+                break
+            time.sleep(0.25)
+        if not record or record["layer"]["deformation"]["revision"] == before_rev:
+            step["error"] = "action was not persisted"
+            steps.append(step)
+            continue
+        saved = np.asarray(record["layer"]["deformation"]["field"]["ctrl_um"], float)
+        expected = bspline_v1.BSplineDisplacement.from_json(expected_doc)
+        step.update(reason=record.get("reason"), origin=record["layer"]["deformation"].get("origin"),
+                    savedMaxAbsDiffUm=float(np.abs(saved - expected.ctrl).max()))
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        scenes = latest_presented(diagnostics)
+        canvas = canvas_image(client)
+        tag = f"after-{len(steps)}-{action.lower().replace(' ', '-')}"
+        step["panes"] = compare_panes(client, scenes, canvas, reference, target, channel, window,
+                                      expected, arguments.save_images, tag)
+        step["undoEnabledAfter"] = acc.evaluate(client, r"""(() => {
+          const b=[...document.querySelectorAll('.deformation-controls button')]
+            .find(x=>x.textContent.trim()==='Undo'); return b ? !b.disabled : null; })()""")
+        steps.append(step)
+    return steps
 
 
 def drag_test(client, arguments, origin, reference, target, channel, window, field):
@@ -558,6 +631,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--interaction", action="store_true")
     parser.add_argument("--drag", action="store_true")
+    parser.add_argument("--edit-actions", action="store_true",
+                        help="after --drag, test the layer card's Undo, Zero and Reset to file")
     parser.add_argument("--zoom", type=float, default=1.0)
     parser.add_argument("--screenshot")
     parser.add_argument("--oracle-primary", action="store_true",
