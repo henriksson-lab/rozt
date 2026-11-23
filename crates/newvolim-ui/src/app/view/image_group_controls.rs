@@ -53,7 +53,9 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
             let groups=crate::channel_groups::display_groups(session.resources.workspace().layers.get(),&companions);
             let count=groups.len();
             groups.into_iter().enumerate().map(|(index,group)| {
-                let key=group.iter().map(|layer|layer.instance_id.as_str()).collect::<Vec<_>>().join("\u{1f}");
+                // Cards capture their layer ids, visibility and field presence when built; a scene
+                // reinstall renumbers ids (e.g. restoring a shared view), so all are in the key.
+                let key=group.iter().map(|layer|format!("{}\u{1e}{}\u{1e}{}\u{1e}{}",layer.instance_id,layer.layer_id,layer.visible,layer.deformation.is_some())).collect::<Vec<_>>().join("\u{1f}");
                 (key,group,index,count)
             }).collect::<Vec<_>>()
         } key=|(key,_,_,_)|key.clone() children=move |(_,mut group,index,count)| {
