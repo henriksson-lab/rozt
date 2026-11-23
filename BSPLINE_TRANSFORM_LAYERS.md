@@ -379,6 +379,12 @@ usual `scripts/build-ui-release.sh` + `scripts/serve-teresa.sh` run. No state mi
 new fields are optional and additive (`deformation` in layer summaries and saved image
 instances), edits are stored in a new `<state-dir>/layer-deformations/` directory.
 
+Merge check (2026-11-23): the main checkout's uncommitted work (tracked diff and untracked
+sources) applies cleanly on top of this branch, and with both Palace working trees combined
+(main `palace-dev` working tree + this patch) `cargo check --release` passes for
+`newvolim-server` and for `newvolim-ui` (wasm32). It was not built or browser-tested in that
+combined form.
+
 ## 9. Known limits
 
 * 3D: only the server's native Palace raycaster applies the field; the browser WebGPU volume
