@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ROZT — Rusty OmeZarr Tiles</title>
+    
+<script type="module">
+import init, * as bindings from '/newvolim-ui-88ba102681e7c5a3.js';
+const wasm = await init({ module_or_path: '/newvolim-ui-88ba102681e7c5a3_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+    <link rel="stylesheet" href="/style-aafe70b9448b5235.css" integrity="sha384-h8B6765m8X8Paeu79bTx92Q+gAp6AhRtRHtFBXRWdQS2wsAbtF7dZL8Xy1IXeegI"/>
+    
+    
+    <script src="scene-webgpu.js"></script>
+  <link rel="modulepreload" href="/newvolim-ui-88ba102681e7c5a3.js" crossorigin="anonymous" integrity="sha384-s26N1ndxQrNXbc6L0xi57zkrKHCKh4xE822xL98fxXUBGMsbCUOH8HII1kAGmCw0"><link rel="preload" href="/newvolim-ui-88ba102681e7c5a3_bg.wasm" crossorigin="anonymous" integrity="sha384-DWAbN/TCud0YqLa/hSCJzwnkhKrJjxqxrT7oURPRe4imPZHbbIgIbzpoAbBsAPrJ" as="fetch" type="application/wasm"></head>
+  <body></body>
+</html>

@@ -10,10 +10,10 @@ use crate::app::services::http_client::{post_route, put_route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
-    BSplineDisplacementV1, LayerChannelSummary, LayerDeformation,
+    BSplineDisplacementV1, LayerChannelSummary, LayerDeformation, BSPLINE_MAX_JACOBIAN_ENTRY,
     LayerDeformationEdit, LayerTransformValue, OrthogonalPlane as Plane,
 };
-use crate::plane_warp::{displayed_position, solve_knot};
+use crate::plane_warp::{displayed_position, solve_knot_fold_safe};
 use std::collections::HashMap;
 
 const MAX_UNDO: usize = 128;
@@ -42,6 +42,8 @@ pub(in crate::app) struct DeformationEditor {
     /// |D| tint scale in micrometres; 0 disables the tint.
     tint_um: RwSignal<f32>,
     hovered: RwSignal<Option<(u64, usize, usize)>>,
+    /// `(instance, i, j)` of a knot held at the fold limit by the latest drag.
+    clamped: RwSignal<Option<(String, usize, usize)>>,
     /// Per-layer undo stacks keyed by [`undo_key`] (primary dataset and image instance), not
     /// by layer id: scene reinstalls renumber layer ids between an edit and its undo.
     undo: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
@@ -58,6 +60,7 @@ impl DeformationEditor {
             edit: RwSignal::new(false),
             tint_um: RwSignal::new(0.0),
             hovered: RwSignal::new(None),
+            clamped: RwSignal::new(None),
             undo: StoredValue::new_local(HashMap::new()),
             drag: StoredValue::new_local(None),
             local_revision: StoredValue::new_local(LOCAL_REVISION_BASE),
@@ -531,7 +534,11 @@ pub(in crate::app) fn drag_to(
     };
     let pointer = frame.physical(at);
     let target = [pointer[a] + drag.offset[0], pointer[b] + drag.offset[1]];
-    let field = solve_knot(&drag.start, drag.i, drag.j, target);
+    let (field, clamped) = solve_knot_fold_safe(&drag.start, drag.i, drag.j, target);
+    let held = clamped.then(|| (layer.instance_id.clone(), drag.i, drag.j));
+    if editor.clamped.get_untracked() != held {
+        editor.clamped.set(held);
+    }
     drag.moved = true;
     editor.drag.set_value(Some(drag.clone()));
     apply_local(session, editor, drag.layer_id, field);
@@ -691,6 +698,7 @@ pub(in crate::app) fn undo(session: Session, layer_id: u64) {
         previous = undo.get_mut(&key).and_then(Vec::pop);
     });
     if let Some(field) = previous {
+        editor.clamped.set(None);
         apply_local(session, editor, layer_id, field.clone());
         commit(session, editor, layer_id, Some(field), "undo");
     }
@@ -729,6 +737,7 @@ pub(in crate::app) fn reset_to_file(session: Session, layer_id: u64) {
     if let Some(field) = current_field(session, layer_id) {
         push_undo(session, editor, layer_id, field);
     }
+    editor.clamped.set(None);
     commit(session, editor, layer_id, None, "reset to sidecar");
 }
 
@@ -740,6 +749,7 @@ pub(in crate::app) fn zero_field(session: Session, layer_id: u64) {
         return;
     };
     push_undo(session, editor, layer_id, field.clone());
+    editor.clamped.set(None);
     let mut zero = field;
     for plane in &mut zero.ctrl_um {
         for row in plane {
@@ -827,9 +837,40 @@ pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl In
     );
     let file_name = format!("{}.bspline_displacement_v1.json", layer.instance_id);
     let export_layer = StoredValue::new(layer);
+    // Live fold bound of the layer's current grid (the summary above is the loaded grid).
+    let fold_bound = move || {
+        let instance = instance_id.get_value();
+        session.resources.workspace().layers.with(|layers| {
+            layers
+                .iter()
+                .find(|layer| layer.instance_id == instance)
+                .and_then(|layer| layer.deformation.as_ref())
+                .map(|deformation| {
+                    (deformation.field.max_jacobian_entry(), deformation.field.exceeds_fold_limit())
+                })
+        })
+    };
+    let clamped_knot = move || {
+        editor
+            .clamped
+            .get()
+            .filter(|(instance, _, _)| *instance == instance_id.get_value())
+            .map(|(_, i, j)| (i, j))
+    };
     view! {
         <div class="deformation-controls">
             <div class="hint" title=api.clone()>{summary}</div>
+            <div class="hint deformation-fold" title=format!(
+                "Largest neighbour coefficient difference over the knot spacing; it bounds every \
+                 Jacobian entry. Edits are clamped at {BSPLINE_MAX_JACOBIAN_ENTRY} so the field cannot fold.")>
+                {move || fold_bound().map(|(bound, _)| format!("fold bound {bound:.3} (edit limit {BSPLINE_MAX_JACOBIAN_ENTRY})"))}
+                {move || fold_bound().filter(|(_, exceeds)| *exceeds).map(|_| view! {
+                    <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
+                })}
+                {move || clamped_knot().map(|(i, j)| view! {
+                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" knot ({i}, {j}) clamped at the limit")}</span>
+                })}
+            </div>
             <div class="hint">"2D panes update while dragging; the server 3D view updates when a knot is released."</div>
             <div class="row">
                 <label><input type="checkbox" prop:checked=move || editor.show_knots.get()

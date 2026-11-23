@@ -425,10 +425,46 @@ pub(crate) fn solve_knot(
     field
 }
 
+/// [`solve_knot`], then clamp the knot's coefficients (both components) into the interval its
+/// four neighbours allow under the fold limit, so the knot stops following the pointer there.
+/// Returns the field and whether the solve was clamped.
+pub(crate) fn solve_knot_fold_safe(
+    start: &BSplineDisplacementV1,
+    i: usize,
+    j: usize,
+    target: [f64; 2],
+) -> (BSplineDisplacementV1, bool) {
+    let mut field = solve_knot(start, i, j, target);
+    let (value, clamped) = start.clamp_control_fold_safe(i, j, field.control(i, j));
+    field.set_control(i, j, value);
+    (field, clamped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use newvolim_protocol::RigidPlacement;
+
+    #[test]
+    fn fold_safe_knot_solve_stops_at_the_limit() {
+        let start = BSplineDisplacementV1::zero_covering(
+            [0, 1],
+            [0.0, 0.0],
+            [8000.0, 8000.0],
+            [2000.0, 2000.0],
+        );
+        let knot = start.knot_position(3, 3);
+        // A short drag is solved exactly and not clamped.
+        let (small, clamped) = solve_knot_fold_safe(&start, 3, 3, [knot[0] + 100.0, knot[1]]);
+        assert!(!clamped);
+        assert_eq!(small, solve_knot(&start, 3, 3, [knot[0] + 100.0, knot[1]]));
+        // A long drag is clamped to the neighbour limit and the grid cannot fold.
+        let (large, clamped) = solve_knot_fold_safe(&start, 3, 3, [knot[0] + 9000.0, knot[1] - 7000.0]);
+        assert!(clamped);
+        let limit = newvolim_protocol::BSPLINE_MAX_JACOBIAN_ENTRY * 2000.0;
+        assert_eq!(large.control(3, 3), [-limit, limit]);
+        assert!(!large.exceeds_fold_limit());
+    }
 
     #[test]
     fn solved_knot_lands_its_tissue_under_the_target() {
