@@ -96,7 +96,18 @@ bricks are reused, and only bricks newly reached by the displaced samples are re
 
 ## Suggested order if revisited
 
-1. Dilate the placed ray box by B = unit_scale * max |c| per field axis (correctness; ~10 lines in
-   palace-frame). Add a fold/strain check (L) on edit commit, shared by 2D and 3D.
+1. **Decided (user, 2026-11-23): do all of step 1, with clamping, after the merged main is
+   published on 9876.**
+   * Dilate the placed ray box by B = unit_scale * max |c| per field axis (palace-frame).
+   * Clamp knot edits so the field cannot fold. Use the sufficient condition: every Jacobian
+     entry |dD_i/dx_j| <= unit_scale * |c_k+1 - c_k| / knot_spacing (neighbour differences along
+     x_j of component i) is at most L_ENTRY. Since ||J||_2 <= ||J||_F <= 2 * max entry, an entry
+     limit of 0.25 keeps ||J||_2 <= 0.5 (injective with margin). During a drag, the dragged
+     coefficient (both components) is clamped into the interval allowed by its 4 neighbours. The
+     knot then stops following the pointer at the limit, and the card shows that it is clamped.
+     The same clamp applies server side to `PUT .../deformation`, so scripts cannot bypass it.
+     Fields loaded from a sidecar that exceed the limit are shown as they are and marked as
+     exceeding it; they are not silently altered. "Reset to file" restores them.
+   * The same L gives the empty-space-skip bound if skipping is ever enabled with displacement.
 2. Palace: 4-fetch exact cubic (option 2), coefficients as a sampled texture.
 3. 2D: option 1 or 2, only if profiling shows the field evaluation matters.
