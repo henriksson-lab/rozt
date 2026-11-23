@@ -50,6 +50,44 @@ def step_field(field: dict[str, Any], dx: float, column: int) -> dict[str, Any]:
     return out
 
 
+def covering_uniform(field: dict[str, Any], dx: float, x_range: tuple[float, float]) -> dict[str, Any]:
+    """A uniform field D = (dx, 0) whose grid covers `x_range` (um) with full cubic support, so D
+    is exactly constant there (the sidecar grid is not constant beyond the layer's box faces)."""
+    out = copy.deepcopy(field)
+    spacing = out["spacing_um"][0]
+    start = x_range[0] - 2 * spacing
+    nx = int(np.ceil((x_range[1] + 2 * spacing - start) / spacing)) + 1
+    ny = out["shape"][0]
+    out["origin_um"] = [start, out["origin_um"][1]]
+    out["shape"] = [ny, nx]
+    out["ctrl_um"] = [[[dx] * nx for _ in range(ny)], [[0.0] * nx for _ in range(ny)]]
+    return out
+
+
+def level0_x_box_um(instance: dict[str, Any]) -> tuple[float, float]:
+    """Physical x extent (um) of the layer's level-0 voxel box (outer faces)."""
+    import zarr
+    group = zarr.open_group(instance["sourcePath"], mode="r")
+    level = group.attrs["ome"]["multiscales"][0]["datasets"][0]
+    scale = level["coordinateTransformations"][0]["scale"][4]
+    translation = level["coordinateTransformations"][1]["translation"][4]
+    width = zarr.open_array(f"{instance['sourcePath']}/{level['path']}", mode="r").shape[-1]
+    return translation - 0.5 * scale, translation + (width - 0.5) * scale
+
+
+def tissue_mask(image: np.ndarray) -> np.ndarray:
+    from scipy import ndimage
+    corners = np.concatenate([image[:20, :20].ravel(), image[:20, -20:].ravel(),
+                              image[-20:, :20].ravel(), image[-20:, -20:].ravel()])
+    background = float(np.median(corners))
+    mask = image > background + 0.3 * (image.max() - background)
+    labels, count = ndimage.label(ndimage.binary_closing(mask, iterations=2))
+    if not count:
+        return mask
+    sizes = ndimage.sum(np.ones_like(labels), labels, index=range(1, count + 1))
+    return labels == (int(np.argmax(sizes)) + 1)
+
+
 def tissue_x_extent_um(instance: dict[str, Any], window_start: float) -> tuple[float, float]:
     """Physical x extent (NGFF, um) of the layer's tissue projected along z and y."""
     import zarr
@@ -154,6 +192,11 @@ def main() -> int:
     parser.add_argument("--shift-um", type=float, default=1000.0)
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--save-images")
+    parser.add_argument("--height", type=int, default=1000)
+    parser.add_argument("--clip-check", action="store_true",
+                        help="uniform D moving tissue beyond the layer's left box face must not be clipped")
+    parser.add_argument("--clip-overhang-um", type=float, default=2000.0,
+                        help="how far beyond the box face the leftmost tissue is moved")
     parser.add_argument("--report", required=True)
     arguments = parser.parse_args()
     origin = arguments.origin.rstrip("/")
@@ -174,6 +217,18 @@ def main() -> int:
     nx = sidecar["shape"][1]
     step_column = nx // 2 - 1
     cases["step"] = step_field(sidecar, 2 * s, step_column)
+    clip_shift = None
+    if arguments.clip_check:
+        box_left, box_right = level0_x_box_um(instance)
+        tissue_left, _ = tissue_x_extent_um(instance, instance["channels"][2]["windowStart"])
+        # Content at scene x is sampled at x + D: D_x > 0 moves the image towards -x, so the
+        # leftmost tissue ends up `overhang` beyond the undisplaced box's left face.
+        clip_shift = tissue_left - box_left + arguments.clip_overhang_um
+        span = (box_left - clip_shift - 4000.0, box_right + 4000.0)
+        cases["clipZero"] = covering_uniform(sidecar, 0.0, span)
+        cases["clip"] = covering_uniform(sidecar, clip_shift, span)
+        report_clip = {"boxLeftUm": box_left, "boxRightUm": box_right, "tissueLeftUm": tissue_left,
+                       "shiftUm": clip_shift}
     images: dict[str, np.ndarray] = {}
     report: dict[str, Any] = {"cases": {}}
     executable = browser.chromium_executable(None)
@@ -182,7 +237,7 @@ def main() -> int:
         for domain in ("Page", "Network", "Runtime", "Log"):
             client.command(f"{domain}.enable")
         client.command("Emulation.setDeviceMetricsOverride",
-                       {"width": 1600, "height": 1000, "deviceScaleFactor": 1, "mobile": False})
+                       {"width": 1600, "height": arguments.height, "deviceScaleFactor": 1, "mobile": False})
         for name, field in cases.items():
             # The native Palace route requires the visible reference; suppress its intensities
             # with an out-of-range window so the 3D image shows the displaced layer only.
@@ -223,6 +278,40 @@ def main() -> int:
                         "meanAbsDiff": float(np.abs(images[name] - images["zero"]).mean())}
     report["shifts"] = shifts
     problems = []
+    if clip_shift is not None and images.get("clip") is not None and images.get("clipZero") is not None \
+            and shifts.get("x1"):
+        from scipy import ndimage
+        px_per_um = abs(shifts["x1"]["dxPx"]) / s
+        expected_dx = float(np.sign(shifts["x1"]["dxPx"])) * clip_shift * px_per_um
+        zero, moved = images["clipZero"], images["clip"]
+        background = float(np.median(zero[:20, :20]))
+        predicted = ndimage.shift(zero, (0.0, expected_dx), order=1, mode="constant", cval=background)
+        t_pred, t_moved, t_zero = tissue_mask(predicted), tissue_mask(moved), tissue_mask(zero)
+        # The undisplaced box's left face on screen: the zero image's tissue starts
+        # (tissue_left - box_left) um right of it.
+        cols = np.nonzero(t_zero.sum(axis=0) > 3)[0]
+        face_px = cols[0] - (report_clip["tissueLeftUm"] - report_clip["boxLeftUm"]) * px_per_um
+        beyond = np.zeros_like(t_pred)
+        beyond[:, : max(int(np.floor(face_px)) - 2, 0)] = True
+        pred_beyond = int((t_pred & beyond).sum())
+        coverage = float((t_moved & t_pred & beyond).sum() / pred_beyond) if pred_beyond else None
+        # Mask thresholds on an interpolated prediction lose ~10-15 % everywhere; judge the band
+        # beyond the face relative to the whole tissue.
+        coverage_all = float((t_moved & t_pred).sum() / max(int(t_pred.sum()), 1))
+        dy, dx, peak = phase_shift(zero, moved)
+        report_clip.update(expectedDxPx=expected_dx, measuredDxPx=dx, measuredDyPx=dy, facePx=float(face_px),
+                           tissuePxBeyondFacePredicted=pred_beyond,
+                           tissuePxBeyondFaceRendered=int((t_moved & beyond).sum()),
+                           coverageBeyondFace=coverage, coverageAll=coverage_all,
+                           relativeCoverageBeyondFace=(coverage / coverage_all) if coverage and coverage_all else coverage,
+                           areaRatio=float(t_moved.sum() / max(t_zero.sum(), 1)),
+                           meanAbsDiffVsPredicted=float(np.abs(moved - predicted)[t_pred].mean()))
+        report["clip"] = report_clip
+        if not pred_beyond:
+            problems.append("clip check: no tissue predicted beyond the box face")
+        elif coverage is None or coverage < 0.8 * coverage_all:
+            problems.append(f"clip check: tissue beyond the box face covered {coverage}, "
+                            f"vs {coverage_all:.3f} over the whole tissue")
     # Field-frame origin check: locate the step's half-shift column on screen and compare it
     # with the physical transition mapped through the tissue's screen and physical x extents.
     if images.get("step") is not None and images.get("zero") is not None and shifts.get("x1"):

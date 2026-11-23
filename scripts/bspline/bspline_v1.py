@@ -23,6 +23,8 @@ from pathlib import Path
 import numpy as np
 
 TYPE = "bspline_displacement_v1"
+# ROZT's fold limit for edited grids (BSPLINE_MAX_JACOBIAN_ENTRY in newvolim-protocol).
+MAX_JACOBIAN_ENTRY = 0.25
 
 
 def b3(u):
@@ -98,6 +100,15 @@ class BSplineDisplacement:
         x = self.origin[0] + np.arange(nx) * self.spacing[0]
         y = self.origin[1] + np.arange(ny) * self.spacing[1]
         return np.stack(np.meshgrid(x, y, indexing="xy"), axis=-1)
+
+    def max_jacobian_entry(self):
+        """Largest neighbour coefficient difference over the knot spacing (both components,
+        both grid directions, implicit zero knots outside the grid). It bounds every Jacobian
+        entry of D; ROZT keeps edited grids at or below MAX_JACOBIAN_ENTRY so they cannot fold."""
+        padded = np.pad(self.ctrl, ((0, 0), (1, 1), (1, 1)))
+        along_x = np.abs(np.diff(padded[:, 1:-1, :], axis=2)) / self.spacing[0]
+        along_y = np.abs(np.diff(padded[:, :, 1:-1], axis=1)) / self.spacing[1]
+        return float(max(along_x.max(), along_y.max()))
 
     def __call__(self, px, py):
         """Displacement (dx, dy) in micrometres at layer-physical points."""
