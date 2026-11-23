@@ -221,6 +221,44 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
     return reply["token"]
 
 
+def compare_panes(client, scenes, canvas, reference, target, channel, window, field,
+                  save_images, tag):
+    storage_levels = (target.get("storage") or {}).get("levels")
+    panes = []
+    for scene in scenes:
+        if scene.get("warpTiles", 0) == 0 or scene.get("camera") is None:
+            continue
+        semantic = scene["semantic"]
+        level = int(semantic["level"])
+        if storage_levels:
+            level = min(level, int(storage_levels) - 1)
+        raw, _ = reference_pane_image(
+            scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
+            reference, target["sourcePath"], level, int(channel["sourceIndex"]), field)
+        raw_identity, _ = reference_pane_image(
+            scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
+            reference, target["sourcePath"], level, int(channel["sourceIndex"]), None)
+        expected = shade(raw, window, channel["colorSrgb"], channel["opacity"])
+        control = shade(raw_identity, window, channel["colorSrgb"], channel["opacity"])
+        inside = ~np.isnan(raw)
+        result = dict(
+            pane=scene["pane"], semantic=semantic, warpTiles=scene["warpTiles"],
+            camera=scene["camera"], rect=scene["rect"], layerLevel=level,
+            displaced=compare(canvas, scene, expected, inside),
+            undisplacedControl=compare(canvas, scene, control, ~np.isnan(raw_identity)),
+        )
+        if save_images:
+            base = pathlib.Path(save_images)
+            base.mkdir(parents=True, exist_ok=True)
+            left, top, width, height = scene["rect"]
+            name = f"{tag}-{semantic['plane']}-{semantic['cut']}"
+            Image.fromarray(canvas[top:top + height, left:left + width].astype(np.uint8)).save(base / f"{name}-browser.png")
+            Image.fromarray(np.clip(expected, 0, 255).astype(np.uint8)).save(base / f"{name}-reference.png")
+            Image.fromarray(np.clip(control, 0, 255).astype(np.uint8)).save(base / f"{name}-undisplaced.png")
+        panes.append(result)
+    return panes
+
+
 def run(arguments: argparse.Namespace) -> dict[str, Any]:
     origin = arguments.origin.rstrip("/")
     primary_layers = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/channels")
@@ -278,39 +316,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         assert np.allclose(reference["scale_xyz"], ref_levels[0]["scale_xyz"])
         channel = next(c for c in target["channels"] if c["enabled"])
         window = [channel["windowStart"], channel["windowEnd"]]
-        storage_levels = (target.get("storage") or {}).get("levels")
-        panes = []
-        for scene in scenes:
-            if scene.get("warpTiles", 0) == 0 or scene.get("camera") is None:
-                continue
-            semantic = scene["semantic"]
-            level = int(semantic["level"])
-            if storage_levels:
-                level = min(level, int(storage_levels) - 1)
-            raw, _ = reference_pane_image(
-                scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
-                reference, target["sourcePath"], level, int(channel["sourceIndex"]), field)
-            raw_identity, _ = reference_pane_image(
-                scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
-                reference, target["sourcePath"], level, int(channel["sourceIndex"]), None)
-            expected = shade(raw, window, channel["colorSrgb"], channel["opacity"])
-            control = shade(raw_identity, window, channel["colorSrgb"], channel["opacity"])
-            inside = ~np.isnan(raw)
-            result = dict(
-                pane=scene["pane"], semantic=semantic, warpTiles=scene["warpTiles"],
-                camera=scene["camera"], rect=scene["rect"], layerLevel=level,
-                displaced=compare(canvas, scene, expected, inside),
-                undisplacedControl=compare(canvas, scene, control, ~np.isnan(raw_identity)),
-            )
-            if arguments.save_images:
-                base = pathlib.Path(arguments.save_images)
-                base.mkdir(parents=True, exist_ok=True)
-                left, top, width, height = scene["rect"]
-                name = f"{semantic['plane']}-{semantic['cut']}"
-                Image.fromarray(canvas[top:top + height, left:left + width].astype(np.uint8)).save(base / f"{name}-browser.png")
-                Image.fromarray(np.clip(expected, 0, 255).astype(np.uint8)).save(base / f"{name}-reference.png")
-                Image.fromarray(np.clip(control, 0, 255).astype(np.uint8)).save(base / f"{name}-undisplaced.png")
-            panes.append(result)
+        panes = compare_panes(client, scenes, canvas, reference, target, channel, window,
+                              field, arguments.save_images, "initial")
         report["panes"] = panes
         report["diagnosticsSummary"] = {
             "warpVolumeUploads": diagnostics.get("warpVolumeUploads"),
@@ -320,6 +327,9 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         }
         if arguments.interaction:
             report["interaction"] = interaction_benchmark(client, arguments)
+        if arguments.drag:
+            report["drag"] = drag_test(client, arguments, origin, reference, target, channel,
+                                       window, field)
     problems = []
     if not report["panes"]:
         problems.append("no presented pane drew warped tiles")
@@ -335,8 +345,98 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"{pane['pane']}: browser pixels are uniform")
         if c["mismatchFraction"] is not None and c["mismatchFraction"] < 5 * max(d["mismatchFraction"], 0.002):
             problems.append(f"{pane['pane']}: undisplaced control is not discriminative ({c['mismatchFraction']:.4f})")
+    drag = report.get("drag")
+    if arguments.drag:
+        if not drag or drag.get("error"):
+            problems.append(f"drag test failed: {drag and drag.get('error')}")
+        else:
+            if len(drag["changedKnots"]) != 1:
+                problems.append(f"drag changed {len(drag['changedKnots'])} knots")
+            for pane in drag["panes"]:
+                d = pane["displaced"]
+                if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                    problems.append(f"after drag {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
     report["problems"] = problems
     return report
+
+
+def drag_test(client, arguments, origin, reference, target, channel, window, field):
+    """Turn on knot editing through the public layer card, drag one XY knot, and verify the
+    committed grid (durable export), the knot solve, and the re-rendered pixels."""
+    before = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")
+    enabled = acc.evaluate(client, r"""(() => {
+      const labels=[...document.querySelectorAll('.deformation-controls label')];
+      const edit=labels.find(l=>l.textContent.trim().startsWith('Edit'));
+      if(!edit) return false; const box=edit.querySelector('input');
+      if(!box.checked) box.click(); return box.checked; })()""")
+    if not enabled:
+        return {"error": "no Edit control"}
+    time.sleep(0.5)
+    knots = acc.evaluate(client, r"""(() => [...document.querySelectorAll('.deformation-knot')]
+      .map(n=>{const r=n.getBoundingClientRect(); const pane=n.closest('.pane');
+        return {x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,
+                title:n.querySelector('title')?.textContent||''};})
+      .filter(k=>k.w>0))()""")
+    if not knots:
+        return {"error": "no knot handles rendered"}
+    # The XY pane is the first raw-plane anchor; pick the knot nearest its centre.
+    anchors = acc.dom_geometry(client)["anchors"]
+    xy = anchors[0]
+    cx, cy = xy["left"] + xy["width"] / 2, xy["top"] + xy["height"] / 2
+    inside = [k for k in knots if xy["left"] < k["x"] < xy["left"] + xy["width"]
+              and xy["top"] < k["y"] < xy["top"] + xy["height"]]
+    knot = min(inside or knots, key=lambda k: (k["x"] - cx) ** 2 + (k["y"] - cy) ** 2)
+    dx, dy = 25.0, -15.0
+    timings = []
+    client.command("Input.dispatchMouseEvent", {"type": "mousePressed", "x": knot["x"], "y": knot["y"],
+                                                  "button": "left", "buttons": 1, "clickCount": 1})
+    steps = 30
+    for step in range(1, steps + 1):
+        t0 = time.monotonic()
+        client.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": knot["x"] + dx * step / steps,
+                                                      "y": knot["y"] + dy * step / steps,
+                                                      "button": "left", "buttons": 1})
+        timings.append(time.monotonic() - t0)
+        time.sleep(1 / 60)
+    client.command("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": knot["x"] + dx, "y": knot["y"] + dy,
+                                                  "button": "left", "buttons": 0, "clickCount": 1})
+    deadline = time.monotonic() + 20
+    after = before
+    while time.monotonic() < deadline:
+        after = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")
+        if after["saved"] and after["saved"] != before["saved"]:
+            break
+        time.sleep(0.25)
+    saved = [r for r in after["saved"] if r["layer"]["datasetId"] == arguments.instance]
+    if not saved:
+        return {"error": "edit was not persisted", "knot": knot}
+    edited = saved[-1]["layer"]["deformation"]["field"]
+    new_field = bspline_v1.BSplineDisplacement.from_json(edited)
+    changed = np.argwhere(np.abs(new_field.ctrl - field.ctrl).max(axis=0) > 1e-6)
+    diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+    scenes = latest_presented(diagnostics)
+    canvas = canvas_image(client)
+    panes = compare_panes(client, scenes, canvas, reference, target, channel, window, new_field,
+                          arguments.save_images, "after-drag")
+    stale = compare_panes(client, scenes, canvas, reference, target, channel, window, field,
+                          None, "stale")
+    frames = diagnostics.get("frames", [])[-120:]
+    latency = [f["inputToPresentMs"] for f in frames if f.get("inputToPresentMs") is not None]
+    submit = [f["submitCpuMs"] for f in frames if f.get("submitCpuMs") is not None]
+    pct = lambda values, p: float(np.percentile(values, p)) if values else None
+    return dict(
+        knot=knot, pointerDeltaCss=[dx, dy], changedKnots=changed.tolist(),
+        savedRevision=saved[-1]["layer"]["deformation"]["revision"],
+        savedReason=saved[-1].get("reason"),
+        maxControlChangeUm=float(np.abs(new_field.ctrl - field.ctrl).max()),
+        panes=panes,
+        staleFieldControl=[p["displaced"] for p in stale],
+        inputToPresentMsP50=pct(latency, 50), inputToPresentMsP95=pct(latency, 95),
+        submitCpuMsP95=pct(submit, 95),
+        warpFieldUploads=diagnostics.get("warpFieldUploads"),
+        warpVolumeUploads=diagnostics.get("warpVolumeUploads"),
+        transportWarp={k: v for k, v in (diagnostics.get("transport") or {}).items() if k.startswith("warp")},
+    )
 
 
 def wait_for_warp(client: browser.DevTools, timeout: float) -> dict[str, Any]:
@@ -411,6 +511,7 @@ def main() -> int:
     parser.add_argument("--dpr", type=float, default=1.0)
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--interaction", action="store_true")
+    parser.add_argument("--drag", action="store_true")
     parser.add_argument("--save-images")
     parser.add_argument("--cut-z", type=int, default=None, help="reference z slice for the XY pane")
     parser.add_argument("--field", help="bspline_displacement_v1 JSON to put into the shared view")

@@ -52,7 +52,7 @@ pub struct BSplineDisplacementV1 {
     pub origin_um: [f64; 2],
     pub spacing_um: [f64; 2],
     /// `[ny, nx]`: rows follow `axes[1]`, columns follow `axes[0]`.
-    pub shape: [usize; 2],
+    pub shape: [u32; 2],
     /// `[2][ny][nx]` displacement components along `axes[0]` and `axes[1]`, micrometres.
     pub ctrl_um: Vec<Vec<Vec<f64>>>,
     #[serde(default = "default_basis")]
@@ -114,7 +114,7 @@ impl BSplineDisplacementV1 {
             axes: vec![names[axes[0]].into(), names[axes[1]].into()],
             origin_um: [min[0] - spacing[0], min[1] - spacing[1]],
             spacing_um: spacing,
-            shape: [ny, nx],
+            shape: [ny as u32, nx as u32],
             ctrl_um: vec![vec![vec![0.0; nx]; ny]; 2],
             basis: default_basis(),
             knot_origin_offset: -1,
@@ -145,7 +145,7 @@ impl BSplineDisplacementV1 {
         {
             return Err("origin_um must be finite and spacing_um positive".into());
         }
-        let [ny, nx] = self.shape;
+        let [ny, nx] = self.shape.map(|value| value as usize);
         if ny == 0 || nx == 0 || ny.saturating_mul(nx) > BSPLINE_MAX_CONTROL_POINTS {
             return Err(format!(
                 "control grid shape must be nonempty with at most {BSPLINE_MAX_CONTROL_POINTS} points"
@@ -179,11 +179,11 @@ impl BSplineDisplacementV1 {
     }
 
     pub fn ny(&self) -> usize {
-        self.shape[0]
+        self.shape[0] as usize
     }
 
     pub fn nx(&self) -> usize {
-        self.shape[1]
+        self.shape[1] as usize
     }
 
     pub fn control(&self, i: usize, j: usize) -> [f64; 2] {
