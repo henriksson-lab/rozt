@@ -19,6 +19,9 @@ use std::collections::HashMap;
 
 mod selection;
 mod volume_knots;
+mod volume_view;
+
+pub(in crate::app) use volume_view::DeformVolumeKnots;
 
 pub(in crate::app) use selection::{
     pivot_is_custom, reset_pivot, rotate_selection, routing, selection_count,

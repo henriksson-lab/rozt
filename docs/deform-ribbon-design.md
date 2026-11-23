@@ -604,3 +604,21 @@ planned against the quantised bound and are not refetched while the bound holds.
   pixels (limit 1%; mean |delta| 0.36 grey levels; the same pane is 0.85-0.94% in every other
   step and was 0.89% before). The selection test now covers the Rotate menu, A / Alt+A / Esc
   and falloff.
+
+### Progress: knots in the 3D view (2026-11-23)
+
+- `deformation/volume_view.rs` draws the edited layer's knots over the 3D view, projected with
+  the server camera through the projection route the 3D box editor uses (4096 points per
+  request; a field with more knots shows none in 3D). Click selects (Shift adds, Ctrl toggles);
+  dragging a knot moves the selection in the camera's view plane (minimum-norm world motion for
+  the screen motion, from the projected axes at the selection centre) with the same solve,
+  falloff and fold limit; every knot of a placed layer moves its rigid placement. Handles are
+  keyed DOM nodes with one delegated listener (2,852 handles on 14a); they are not re-projected
+  during a 2D-pane drag.
+- `scripts/bspline/three_axis_edit_check.py` (any shared view with a three-axis layer) checks A /
+  Alt+A / Esc, click and "Extend through all z layers", single-knot drags without and with
+  falloff, Rotate +5°, 3D handles, 3D click and drag, Refit rigid and its Undo. It passes on the
+  user's view (layer 14a).
+- Not done: rotation and rectangle selection in the 3D view (rotate from a 2D pane or the Rotate
+  menu); the 3D check saw a 3D drag clamped at 12% move its handle by less than a pixel, so
+  handle tracking during 3D drags is not verified beyond that.
