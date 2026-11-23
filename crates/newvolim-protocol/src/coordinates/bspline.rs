@@ -387,6 +387,13 @@ impl BSplineDisplacementV1 {
         let Some(first) = violations.first().copied() else {
             return Ok((self, false));
         };
+        // A grid change (refine, extend, crop, coarsen) of a grid that already exceeds the limit
+        // is admitted when it does not make the fold bound worse.
+        if let Some(current) = current.filter(|current| !self.same_grid(current)) {
+            if self.max_jacobian_entry() <= current.max_jacobian_entry() * (1.0 + 1e-9) {
+                return Ok((self, false));
+            }
+        }
         let changed: Option<Vec<(usize, usize)>> = current
             .filter(|current| self.same_grid(current))
             .map(|current| {
@@ -422,6 +429,289 @@ impl BSplineDisplacementV1 {
         ))
     }
 
+    /// The same field on a grid with half the knot spacing (exact). Uniform cubic B-spline
+    /// subdivision: `B3(t) = sum_k w_k B3(2t - k)` with `w = [1, 4, 6, 4, 1] / 8`, so fine
+    /// coefficient `m` is `sum_j c_j w_(m - 2j)`. The fine grid starts one coarse spacing earlier
+    /// and has `2n + 3` knots per axis, which covers the whole support.
+    pub fn refined(&self) -> Self {
+        const MASK: [f64; 5] = [0.125, 0.5, 0.75, 0.5, 0.125];
+        let refine = |values: &[f64]| -> Vec<f64> {
+            let n = values.len();
+            (0..2 * n + 3)
+                .map(|fine| {
+                    let m = fine as i64 - 2;
+                    values
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, value)| {
+                            let k = m - 2 * j as i64;
+                            (-2..=2).contains(&k).then(|| value * MASK[(k + 2) as usize])
+                        })
+                        .sum()
+                })
+                .collect()
+        };
+        let mut out = self.clone();
+        out.origin_um = [self.origin_um[0] - self.spacing_um[0], self.origin_um[1] - self.spacing_um[1]];
+        out.spacing_um = [0.5 * self.spacing_um[0], 0.5 * self.spacing_um[1]];
+        let (ny, nx) = (self.ny(), self.nx());
+        out.shape = [(2 * ny + 3) as u32, (2 * nx + 3) as u32];
+        out.ctrl_um = self
+            .ctrl_um
+            .iter()
+            .map(|plane| {
+                let rows: Vec<Vec<f64>> = plane.iter().map(|row| refine(row)).collect();
+                let columns: Vec<Vec<f64>> = (0..2 * nx + 3)
+                    .map(|j| refine(&rows.iter().map(|row| row[j]).collect::<Vec<_>>()))
+                    .collect();
+                (0..2 * ny + 3)
+                    .map(|i| columns.iter().map(|column| column[i]).collect())
+                    .collect()
+            })
+            .collect();
+        out
+    }
+
+    /// Add `margin` zero knots on every side (exact: knots outside the grid are zero anyway).
+    pub fn extended(&self, margin: usize) -> Self {
+        let mut out = self.clone();
+        let (ny, nx) = (self.ny() + 2 * margin, self.nx() + 2 * margin);
+        out.origin_um = [
+            self.origin_um[0] - margin as f64 * self.spacing_um[0],
+            self.origin_um[1] - margin as f64 * self.spacing_um[1],
+        ];
+        out.shape = [ny as u32, nx as u32];
+        out.ctrl_um = self
+            .ctrl_um
+            .iter()
+            .map(|plane| {
+                (0..ny)
+                    .map(|i| {
+                        (0..nx)
+                            .map(|j| {
+                                let (i, j) = (i as i64 - margin as i64, j as i64 - margin as i64);
+                                if (0..self.ny() as i64).contains(&i) && (0..self.nx() as i64).contains(&j) {
+                                    plane[i as usize][j as usize]
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        out
+    }
+
+    /// Remove `margin` knots from every side; `None` if nothing would remain. Exact only when the
+    /// removed knots are zero: compare with [`max_difference`](Self::max_difference).
+    pub fn cropped(&self, margin: usize) -> Option<Self> {
+        let (ny, nx) = (self.ny().checked_sub(2 * margin)?, self.nx().checked_sub(2 * margin)?);
+        if ny == 0 || nx == 0 {
+            return None;
+        }
+        let mut out = self.clone();
+        out.origin_um = [
+            self.origin_um[0] + margin as f64 * self.spacing_um[0],
+            self.origin_um[1] + margin as f64 * self.spacing_um[1],
+        ];
+        out.shape = [ny as u32, nx as u32];
+        out.ctrl_um = self
+            .ctrl_um
+            .iter()
+            .map(|plane| plane[margin..margin + ny].iter().map(|row| row[margin..margin + nx].to_vec()).collect())
+            .collect();
+        Some(out)
+    }
+
+    /// Physical extent `[min, max]` per axis where this field can be nonzero (knots outside the
+    /// grid are zero, and the cubic support reaches two spacings beyond the outer knots).
+    pub fn support(&self) -> [[f64; 2]; 2] {
+        let n = [self.nx(), self.ny()];
+        std::array::from_fn(|d| {
+            [
+                self.origin_um[d] - 2.0 * self.spacing_um[d],
+                self.origin_um[d] + (n[d] as f64 + 1.0) * self.spacing_um[d],
+            ]
+        })
+    }
+
+    /// Sample positions per axis covering both fields' supports, `per_spacing` per finest spacing.
+    fn shared_samples(&self, other: &Self, per_spacing: f64) -> [Vec<f64>; 2] {
+        let (a, b) = (self.support(), other.support());
+        std::array::from_fn(|d| {
+            let low = a[d][0].min(b[d][0]);
+            let high = a[d][1].max(b[d][1]);
+            let step = self.spacing_um[d].min(other.spacing_um[d]) / per_spacing;
+            let count = ((high - low) / step).ceil() as usize + 1;
+            (0..count).map(|k| low + k as f64 * step).collect()
+        })
+    }
+
+    /// Largest `|D_self - D_other|` (micrometres) on a dense sample grid over both supports.
+    pub fn max_difference(&self, other: &Self) -> f64 {
+        let [xs, ys] = self.shared_samples(other, 4.0);
+        let mut max = 0.0_f64;
+        for &y in &ys {
+            for &x in &xs {
+                let (a, b) = (self.displacement([x, y]), other.displacement([x, y]));
+                max = max.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
+            }
+        }
+        max
+    }
+
+    /// Least-squares fit of this field onto a grid with twice the knot spacing (tensor-product
+    /// fit on a dense sample grid, solved separably per axis), then clamped into the fold limit
+    /// knot by knot. Returns the coarse field and its largest deviation `max |delta D|`.
+    pub fn coarsened(&self) -> (Self, f64) {
+        let spacing = [2.0 * self.spacing_um[0], 2.0 * self.spacing_um[1]];
+        let origin = [self.origin_um[0] - 2.0 * self.spacing_um[0], self.origin_um[1] - 2.0 * self.spacing_um[1]];
+        let counts = [
+            ((self.nx() + 3) as f64 / 2.0).ceil() as usize + 1,
+            ((self.ny() + 3) as f64 / 2.0).ceil() as usize + 1,
+        ];
+        let mut template = self.clone();
+        template.origin_um = origin;
+        template.spacing_um = spacing;
+        template.shape = [counts[1] as u32, counts[0] as u32];
+        template.ctrl_um = vec![vec![vec![0.0; counts[0]]; counts[1]]; 2];
+        let samples = self.shared_samples(&template, 4.0);
+        let mut out = template.fit_onto(&samples, |p| self.displacement(p));
+        out.clamp_to_fold_limit();
+        let error = self.max_difference(&out);
+        (out, error)
+    }
+
+    /// A field on this grid's geometry fitted by least squares to `target` on the tensor sample
+    /// grid `samples` (separable: along x for every sample row, then along y per knot column).
+    fn fit_onto(&self, samples: &[Vec<f64>; 2], target: impl Fn([f64; 2]) -> [f64; 2]) -> Self {
+        let counts = [self.nx(), self.ny()];
+        let basis = |points: &[f64], d: usize| -> Vec<Vec<f64>> {
+            points
+                .iter()
+                .map(|x| {
+                    (0..counts[d])
+                        .map(|j| bspline_basis((x - self.origin_um[d]) / self.spacing_um[d] - j as f64))
+                        .collect()
+                })
+                .collect()
+        };
+        let [xs, ys] = samples;
+        let (bx, by) = (basis(xs, 0), basis(ys, 1));
+        let values: Vec<Vec<[f64; 2]>> = ys.iter().map(|&y| xs.iter().map(|&x| target([x, y])).collect()).collect();
+        let mut out = self.clone();
+        for component in 0..2 {
+            let rows: Vec<Vec<f64>> = values
+                .iter()
+                .map(|row| least_squares(&bx, &row.iter().map(|v| v[component]).collect::<Vec<_>>()))
+                .collect();
+            for j in 0..counts[0] {
+                let column: Vec<f64> = rows.iter().map(|row| row[j]).collect();
+                for (i, value) in least_squares(&by, &column).into_iter().enumerate() {
+                    out.ctrl_um[component][i][j] = value;
+                }
+            }
+        }
+        out
+    }
+
+    /// Weighted least-squares rigid motion `A(x) = R x + t` (2D, in the field's axes) of the
+    /// displayed mapping `x -> x + D(x)` at the knots. Only interior knots count (the outer ring
+    /// is pulled towards zero by the implicit zero knots outside the grid), unless fewer than
+    /// three remain. Returns `(R, t)`.
+    pub fn rigid_fit(&self) -> ([[f64; 2]; 2], [f64; 2]) {
+        let (ny, nx) = (self.ny(), self.nx());
+        let interior = ny > 2 && nx > 2 && (ny - 2) * (nx - 2) >= 3;
+        let knots: Vec<(usize, usize)> = (0..ny)
+            .flat_map(|i| (0..nx).map(move |j| (i, j)))
+            .filter(|&(i, j)| !interior || (i > 0 && j > 0 && i + 1 < ny && j + 1 < nx))
+            .collect();
+        let pairs: Vec<([f64; 2], [f64; 2])> = knots
+            .iter()
+            .map(|&(i, j)| {
+                let x = self.knot_position(i, j);
+                let d = self.displacement(x);
+                (x, [x[0] + d[0], x[1] + d[1]])
+            })
+            .collect();
+        let n = pairs.len().max(1) as f64;
+        let cx = [pairs.iter().map(|p| p.0[0]).sum::<f64>() / n, pairs.iter().map(|p| p.0[1]).sum::<f64>() / n];
+        let cy = [pairs.iter().map(|p| p.1[0]).sum::<f64>() / n, pairs.iter().map(|p| p.1[1]).sum::<f64>() / n];
+        let (mut sxx, mut sxy, mut syx, mut syy) = (0.0, 0.0, 0.0, 0.0);
+        for (x, y) in &pairs {
+            let (a, b) = ([x[0] - cx[0], x[1] - cx[1]], [y[0] - cy[0], y[1] - cy[1]]);
+            sxx += a[0] * b[0];
+            sxy += a[0] * b[1];
+            syx += a[1] * b[0];
+            syy += a[1] * b[1];
+        }
+        let angle = (sxy - syx).atan2(sxx + syy);
+        let (sin, cos) = angle.sin_cos();
+        let rotation = [[cos, -sin], [sin, cos]];
+        let t = [
+            cy[0] - (rotation[0][0] * cx[0] + rotation[0][1] * cx[1]),
+            cy[1] - (rotation[1][0] * cx[0] + rotation[1][1] * cx[1]),
+        ];
+        (rotation, t)
+    }
+
+    /// Move the rigid part of the displayed mapping out of the field: with `A = rigid_fit()` the
+    /// layer's placement becomes `P A^-1` (applied by the caller) and the field becomes
+    /// `D'(x') = x + D(x) - x'` with `x = A^-1(x')`, fitted onto this grid and fold-clamped.
+    /// The mapping is preserved (in the least-squares sense) over `region` (`[[x0, x1], [y0, y1]]`
+    /// along the field's axes, normally the image's extent); outside it, it may change.
+    /// Returns `(D', R, t, max change)`, the max change being the largest change of the
+    /// displayed mapping over `region`.
+    pub fn refit_rigid(&self, region: [[f64; 2]; 2]) -> (Self, [[f64; 2]; 2], [f64; 2], f64) {
+        let (rotation, t) = self.rigid_fit();
+        let inverse = |p: [f64; 2]| {
+            let q = [p[0] - t[0], p[1] - t[1]];
+            [rotation[0][0] * q[0] + rotation[1][0] * q[1], rotation[0][1] * q[0] + rotation[1][1] * q[1]]
+        };
+        let target = |p: [f64; 2]| {
+            let x = inverse(p);
+            let d = self.displacement(x);
+            [x[0] + d[0] - p[0], x[1] + d[1] - p[1]]
+        };
+        let samples: [Vec<f64>; 2] = std::array::from_fn(|d| {
+            let step = self.spacing_um[d] / 4.0;
+            let count = ((region[d][1] - region[d][0]) / step).ceil().max(1.0) as usize + 1;
+            (0..count).map(|k| (region[d][0] + k as f64 * step).min(region[d][1])).collect()
+        });
+        let mut residual = self.fit_onto(&samples, target);
+        residual.clamp_to_fold_limit();
+        let mut change = 0.0_f64;
+        for &y in &samples[1] {
+            for &x in &samples[0] {
+                let (fitted, wanted) = (residual.displacement([x, y]), target([x, y]));
+                change = change.max((fitted[0] - wanted[0]).hypot(fitted[1] - wanted[1]));
+            }
+        }
+        (residual, rotation, t, change)
+    }
+
+    /// Clamp knots one at a time into their fold-safe intervals until no neighbour pair exceeds
+    /// the fold limit (a few sweeps; each sweep only moves violating knots).
+    pub fn clamp_to_fold_limit(&mut self) {
+        for _ in 0..64 {
+            let violating: std::collections::BTreeSet<(usize, usize)> = self
+                .fold_violations()
+                .flat_map(|violation| violation.knots)
+                .filter(|&(i, j)| (0..self.ny() as i64).contains(&i) && (0..self.nx() as i64).contains(&j))
+                .map(|(i, j)| (i as usize, j as usize))
+                .collect();
+            if violating.is_empty() {
+                return;
+            }
+            for (i, j) in violating {
+                let (value, _) = self.clamp_control_fold_safe(i, j, self.control(i, j));
+                self.set_control(i, j, value);
+            }
+        }
+    }
+
     /// Row-major `(ny, nx)` interleaved `[d_a, d_b]` float32 control values for GPU upload.
     pub fn interleaved_f32(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.ny() * self.nx() * 2);
@@ -433,6 +723,46 @@ impl BSplineDisplacementV1 {
         }
         out
     }
+}
+
+/// Least-squares solution of `basis * x = values` (rows are samples) by the normal equations
+/// with Gaussian elimination; the B-spline normal matrix is symmetric positive definite.
+fn least_squares(basis: &[Vec<f64>], values: &[f64]) -> Vec<f64> {
+    let n = basis.first().map_or(0, Vec::len);
+    let mut a = vec![vec![0.0; n + 1]; n];
+    for (row, value) in basis.iter().zip(values) {
+        for p in 0..n {
+            if row[p] == 0.0 {
+                continue;
+            }
+            for q in 0..n {
+                a[p][q] += row[p] * row[q];
+            }
+            a[p][n] += row[p] * value;
+        }
+    }
+    for p in 0..n {
+        a[p][p] += 1e-12;
+    }
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs())).unwrap_or(col);
+        a.swap(col, pivot);
+        let diagonal = a[col][col];
+        if diagonal.abs() < 1e-300 {
+            continue;
+        }
+        for row in 0..n {
+            if row != col {
+                let factor = a[row][col] / diagonal;
+                if factor != 0.0 {
+                    for k in col..=n {
+                        a[row][k] -= factor * a[col][k];
+                    }
+                }
+            }
+        }
+    }
+    (0..n).map(|p| if a[p][p].abs() < 1e-300 { 0.0 } else { a[p][n] / a[p][p] }).collect()
 }
 
 /// Current displacement of one live image layer. `revision` increases on every accepted edit
@@ -701,6 +1031,104 @@ mod tests {
         )
         .unwrap();
         assert_eq!(export.placement, None);
+    }
+
+    #[test]
+    fn refine_is_exact_and_keeps_the_fold_bound() {
+        let mut seed = 5;
+        for _ in 0..10 {
+            let field = random_field(&mut seed, 60.0);
+            let fine = field.refined();
+            fine.validate().unwrap();
+            assert_eq!(fine.shape, [2 * 3 + 3, 2 * 4 + 3]);
+            assert!(field.max_difference(&fine) < 1e-9, "{}", field.max_difference(&fine));
+            assert!(fine.max_jacobian_entry() <= field.max_jacobian_entry() * (1.0 + 1e-12));
+        }
+    }
+
+    #[test]
+    fn extend_is_exact_and_crop_reports_its_error() {
+        let mut seed = 9;
+        let field = random_field(&mut seed, 60.0);
+        let wide = field.extended(2);
+        assert_eq!(wide.shape, [7, 8]);
+        assert!(field.max_difference(&wide) < 1e-12);
+        let back = wide.cropped(2).unwrap();
+        assert_eq!(back, field);
+        let small = field.cropped(1).unwrap();
+        assert_eq!(small.shape, [1, 2]);
+        assert!(field.max_difference(&small) > 1.0);
+        assert!(field.cropped(2).is_none());
+    }
+
+    #[test]
+    fn coarsen_of_a_refined_field_recovers_it() {
+        let mut seed = 13;
+        let field = random_field(&mut seed, 60.0);
+        let (coarse, error) = field.refined().coarsened();
+        assert!(error < 1e-6, "{error}");
+        assert!(field.max_difference(&coarse) < 1e-6);
+        // A field with detail finer than the coarse grid is approximated, and the error says so.
+        let (approximate, error) = field.coarsened();
+        assert!(error > 1.0, "{error}");
+        assert!((field.max_difference(&approximate) - error).abs() < 1e-9);
+        assert!(!approximate.exceeds_fold_limit());
+    }
+
+    #[test]
+    fn grid_changes_of_an_exceeding_grid_are_admitted_when_not_worse() {
+        let mut loaded = example();
+        loaded.set_control(1, 1, [400.0, 0.0]);
+        assert!(loaded.exceeds_fold_limit());
+        let fine = loaded.refined();
+        assert!(fine.exceeds_fold_limit());
+        assert!(fine.admit_edit(Some(&loaded), None).is_ok());
+        let mut worse = loaded.extended(1);
+        worse.set_control(2, 2, [900.0, 0.0]);
+        assert!(worse.admit_edit(Some(&loaded), None).is_err());
+    }
+
+    #[test]
+    fn refit_rigid_moves_a_rigid_displacement_out_of_the_field() {
+        // A field whose interior displays a rigid motion: x + D(x) = R x + t at interior knots.
+        let mut field = BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [20_000.0, 16_000.0], [2_000.0, 2_000.0]);
+        let (sin, cos) = 0.03_f64.sin_cos();
+        let t = [150.0, -90.0];
+        let centre = [10_000.0, 8_000.0];
+        for i in 0..field.ny() {
+            for j in 0..field.nx() {
+                let x = field.knot_position(i, j);
+                let q = [x[0] - centre[0], x[1] - centre[1]];
+                let moved = [centre[0] + cos * q[0] - sin * q[1] + t[0], centre[1] + sin * q[0] + cos * q[1] + t[1]];
+                field.set_control(i, j, [moved[0] - x[0], moved[1] - x[1]]);
+            }
+        }
+        let (rotation, _, ) = field.rigid_fit();
+        assert!((rotation[1][0] - sin).abs() < 1e-3, "{rotation:?}");
+        // Preserve the mapping over the interior-knot box (the "image" of this test grid).
+        let lo = field.knot_position(1, 1);
+        let hi = field.knot_position(field.ny() - 2, field.nx() - 2);
+        let region = [[lo[0], hi[0]], [lo[1], hi[1]]];
+        let (residual, _, _, change) = field.refit_rigid(region);
+        // Inside the region the residual is small and the displayed mapping is kept.
+        let mut inside = 0.0_f64;
+        for k in 0..=20 {
+            for l in 0..=20 {
+                let p = [lo[0] + (hi[0] - lo[0]) * k as f64 / 20.0, lo[1] + (hi[1] - lo[1]) * l as f64 / 20.0];
+                let d = residual.displacement(p);
+                inside = inside.max(d[0].hypot(d[1]));
+            }
+        }
+        let [orig_a, orig_b] = field.max_abs_control();
+        assert!(inside < 0.05 * orig_a.max(orig_b), "{inside} vs {orig_a} {orig_b}");
+        assert!(change < 0.05 * orig_a.max(orig_b), "{change}");
+        // A field without a rigid part is left (almost) alone.
+        let mut seed = 21;
+        let wiggle = random_field(&mut seed, 20.0);
+        let support = wiggle.support();
+        let (again, _, t_again, change) = wiggle.refit_rigid(support);
+        assert!(t_again[0].hypot(t_again[1]) < 50.0 && change < 20.0, "{t_again:?} {change}");
+        assert!(!again.exceeds_fold_limit());
     }
 
     #[test]
