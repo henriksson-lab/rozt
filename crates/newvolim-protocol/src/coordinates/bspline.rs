@@ -25,6 +25,27 @@ pub const BSPLINE_FRAME_LAYER_PHYSICAL_UM: &str = "layer_physical_um";
 pub const BSPLINE_BASIS_UNIFORM_CUBIC: &str = "uniform_cubic_bspline";
 /// Upper bound on stored control points; it keeps a shader texture and SVG overlay small.
 pub const BSPLINE_MAX_CONTROL_POINTS: usize = 256 * 256;
+/// Fold limit for edited fields (`L_ENTRY`): every neighbour coefficient difference, divided by
+/// the knot spacing along that neighbour direction, must be at most this. It bounds every
+/// Jacobian entry `|dD_i/dx_j|` (the derivative of a cubic B-spline is a quadratic B-spline of
+/// coefficient differences, whose weights sum to at most one), so `||J||_2 <= ||J||_F <= 0.5` and
+/// `x -> x + D(x)` is injective with margin. Control points outside the grid count as zero.
+pub const BSPLINE_MAX_JACOBIAN_ENTRY: f64 = 0.25;
+
+/// One neighbour pair of a control grid that exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BSplineFoldViolation {
+    pub component: usize,
+    /// `(i, j)` knots; one may lie just outside the grid (its coefficient is zero).
+    pub knots: [(i64, i64); 2],
+    /// `|c_a - c_b| / spacing` along the pair's direction.
+    pub ratio: f64,
+}
+
+fn within_fold_limit(difference: f64, spacing: f64) -> bool {
+    let limit = BSPLINE_MAX_JACOBIAN_ENTRY * spacing;
+    difference.abs() <= limit + 1e-9 * limit.max(1.0)
+}
 
 fn default_frame() -> String {
     BSPLINE_FRAME_LAYER_PHYSICAL_UM.into()
@@ -238,6 +259,169 @@ impl BSplineDisplacementV1 {
         [max(&self.ctrl_um[0]), max(&self.ctrl_um[1])]
     }
 
+    /// Coefficient `component` at `(i, j)`, zero outside the stored grid.
+    pub fn coefficient_or_zero(&self, component: usize, i: i64, j: i64) -> f64 {
+        if (0..self.ny() as i64).contains(&i) && (0..self.nx() as i64).contains(&j) {
+            self.ctrl_um[component][i as usize][j as usize]
+        } else {
+            0.0
+        }
+    }
+
+    /// Every neighbour pair `((i, j), (i', j'), spacing)` along both grid directions, including
+    /// pairs with the implicit zero knot just outside the grid.
+    fn neighbour_pairs(&self) -> impl Iterator<Item = ((i64, i64), (i64, i64), f64)> + '_ {
+        let (ny, nx) = (self.ny() as i64, self.nx() as i64);
+        let along_a = (0..ny)
+            .flat_map(move |i| (-1..nx).map(move |j| ((i, j), (i, j + 1), self.spacing_um[0])));
+        let along_b = (0..nx)
+            .flat_map(move |j| (-1..ny).map(move |i| ((i, j), (i + 1, j), self.spacing_um[1])));
+        along_a.chain(along_b)
+    }
+
+    /// Largest `|c_k+1 - c_k| / spacing` over both components and grid directions: a bound on
+    /// every Jacobian entry of `D`.
+    pub fn max_jacobian_entry(&self) -> f64 {
+        let mut max = 0.0_f64;
+        for component in 0..2 {
+            for ((i, j), (k, l), spacing) in self.neighbour_pairs() {
+                let difference = self.coefficient_or_zero(component, i, j)
+                    - self.coefficient_or_zero(component, k, l);
+                max = max.max(difference.abs() / spacing);
+            }
+        }
+        max
+    }
+
+    /// Whether the grid exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`] anywhere.
+    pub fn exceeds_fold_limit(&self) -> bool {
+        self.fold_violations().next().is_some()
+    }
+
+    /// Every neighbour pair that exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`].
+    pub fn fold_violations(&self) -> impl Iterator<Item = BSplineFoldViolation> + '_ {
+        (0..2).flat_map(move |component| {
+            self.neighbour_pairs().filter_map(move |((i, j), (k, l), spacing)| {
+                let difference = self.coefficient_or_zero(component, i, j)
+                    - self.coefficient_or_zero(component, k, l);
+                (!within_fold_limit(difference, spacing)).then(|| BSplineFoldViolation {
+                    component,
+                    knots: [(i, j), (k, l)],
+                    ratio: difference.abs() / spacing,
+                })
+            })
+        })
+    }
+
+    /// The interval of values for coefficient `component` at `(i, j)` that keeps its four
+    /// neighbour differences within the fold limit, holding the neighbours fixed. When the
+    /// neighbours already exceed the limit among themselves the interval is empty; the midpoint
+    /// of the violated bounds (the value that minimises the largest violation) is returned
+    /// as a degenerate interval.
+    pub fn fold_safe_interval(&self, component: usize, i: usize, j: usize) -> [f64; 2] {
+        let (i, j) = (i as i64, j as i64);
+        let mut low = f64::NEG_INFINITY;
+        let mut high = f64::INFINITY;
+        for ((k, l), spacing) in [
+            ((i, j - 1), self.spacing_um[0]),
+            ((i, j + 1), self.spacing_um[0]),
+            ((i - 1, j), self.spacing_um[1]),
+            ((i + 1, j), self.spacing_um[1]),
+        ] {
+            let neighbour = self.coefficient_or_zero(component, k, l);
+            let limit = BSPLINE_MAX_JACOBIAN_ENTRY * spacing;
+            low = low.max(neighbour - limit);
+            high = high.min(neighbour + limit);
+        }
+        if low <= high {
+            [low, high]
+        } else {
+            let middle = 0.5 * (low + high);
+            [middle, middle]
+        }
+    }
+
+    /// Clamp a proposed control value for knot `(i, j)` (both components) into its
+    /// [`fold_safe_interval`](Self::fold_safe_interval). Returns the value and whether it was
+    /// changed.
+    pub fn clamp_control_fold_safe(&self, i: usize, j: usize, value: [f64; 2]) -> ([f64; 2], bool) {
+        let clamped: [f64; 2] = std::array::from_fn(|component| {
+            let [low, high] = self.fold_safe_interval(component, i, j);
+            value[component].clamp(low, high)
+        });
+        (clamped, clamped != value)
+    }
+
+    fn same_grid(&self, other: &Self) -> bool {
+        self.axes == other.axes
+            && self.origin_um == other.origin_um
+            && self.spacing_um == other.spacing_um
+            && self.shape == other.shape
+    }
+
+    /// Admit a submitted grid as an edit of `current`. Pairs exceeding the fold limit are
+    /// tolerated only where they are unchanged from `current` or from the dataset `sidecar` (so
+    /// a loaded field is never rewritten and Undo or Reset can restore it). Otherwise, if exactly
+    /// one knot differs from `current`, that knot alone is clamped into its fold-safe interval;
+    /// any other violation is an error. Returns the admitted grid and whether it was clamped.
+    pub fn admit_edit(
+        self,
+        current: Option<&Self>,
+        sidecar: Option<&Self>,
+    ) -> Result<(Self, bool), String> {
+        let unchanged_in = |reference: Option<&Self>, violation: &BSplineFoldViolation| {
+            reference.is_some_and(|reference| {
+                self.same_grid(reference)
+                    && violation.knots.iter().all(|&(i, j)| {
+                        reference.coefficient_or_zero(violation.component, i, j)
+                            == self.coefficient_or_zero(violation.component, i, j)
+                    })
+            })
+        };
+        let violations: Vec<_> = self
+            .fold_violations()
+            .filter(|violation| {
+                !unchanged_in(current, violation) && !unchanged_in(sidecar, violation)
+            })
+            .collect();
+        let Some(first) = violations.first().copied() else {
+            return Ok((self, false));
+        };
+        let changed: Option<Vec<(usize, usize)>> = current
+            .filter(|current| self.same_grid(current))
+            .map(|current| {
+                (0..self.ny())
+                    .flat_map(|i| (0..self.nx()).map(move |j| (i, j)))
+                    .filter(|&(i, j)| self.control(i, j) != current.control(i, j))
+                    .collect()
+            });
+        if let Some([(i, j)]) = changed.as_deref() {
+            let knot = (*i as i64, *j as i64);
+            if violations.iter().all(|violation| violation.knots.contains(&knot)) {
+                let (i, j) = (*i, *j);
+                let mut admitted = self;
+                let (value, _) = admitted.clamp_control_fold_safe(i, j, admitted.control(i, j));
+                admitted.set_control(i, j, value);
+                return Ok((admitted, true));
+            }
+        }
+        let spacing = if first.knots[0].0 == first.knots[1].0 {
+            self.spacing_um[0]
+        } else {
+            self.spacing_um[1]
+        };
+        Err(format!(
+            "the deformation could fold: component {} differs by {:.1} um between knots {:?} and \
+             {:?} ({:.3} of the {spacing} um knot spacing; the limit is {BSPLINE_MAX_JACOBIAN_ENTRY}). \
+             Only a single-knot edit is clamped automatically.",
+            first.component,
+            first.ratio * spacing,
+            first.knots[0],
+            first.knots[1],
+            first.ratio,
+        ))
+    }
+
     /// Row-major `(ny, nx)` interleaved `[d_a, d_b]` float32 control values for GPU upload.
     pub fn interleaved_f32(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.ny() * self.nx() * 2);
@@ -373,6 +557,117 @@ mod tests {
         let mut bad = field;
         bad.spacing_um = [0.0, 1.0];
         assert!(bad.validate().is_err());
+    }
+
+    fn pseudo_random(seed: &mut u64) -> f64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    }
+
+    fn random_field(seed: &mut u64, amplitude: f64) -> BSplineDisplacementV1 {
+        let mut field = example();
+        for plane in &mut field.ctrl_um {
+            for row in plane {
+                row.iter_mut().for_each(|value| *value = amplitude * pseudo_random(seed));
+            }
+        }
+        field
+    }
+
+    #[test]
+    fn max_jacobian_entry_bounds_the_numerical_jacobian() {
+        let mut seed = 7;
+        for _ in 0..20 {
+            let field = random_field(&mut seed, 150.0);
+            let bound = field.max_jacobian_entry();
+            let h = 0.01;
+            for step in 0..400 {
+                // Sample beyond the grid edges too, where the implicit zero knots apply.
+                let p = [
+                    -500.0 + 3500.0 * (step % 20) as f64 / 19.0,
+                    1000.0 + 2400.0 * (step / 20) as f64 / 19.0,
+                ];
+                for axis in 0..2 {
+                    let mut a = p;
+                    let mut b = p;
+                    a[axis] -= h;
+                    b[axis] += h;
+                    let (da, db) = (field.displacement(a), field.displacement(b));
+                    for component in 0..2 {
+                        let derivative = (db[component] - da[component]) / (2.0 * h);
+                        assert!(derivative.abs() <= bound * (1.0 + 1e-6) + 1e-9,
+                            "{derivative} > {bound}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fold_safe_clamp_keeps_every_neighbour_difference_within_the_limit() {
+        let mut seed = 11;
+        for _ in 0..50 {
+            let mut field = random_field(&mut seed, 40.0);
+            assert!(!field.exceeds_fold_limit());
+            let (i, j) = (1, 2);
+            let proposed = [20_000.0 * pseudo_random(&mut seed), 20_000.0 * pseudo_random(&mut seed)];
+            let (value, clamped) = field.clamp_control_fold_safe(i, j, proposed);
+            assert!(clamped);
+            field.set_control(i, j, value);
+            assert!(!field.exceeds_fold_limit(), "{:?}", field.fold_violations().next());
+            assert!(field.max_jacobian_entry() <= BSPLINE_MAX_JACOBIAN_ENTRY * (1.0 + 1e-9));
+            // A value already inside the interval is left alone.
+            let small = [value[0] * 0.5 + field.control(1, 1)[0] * 0.5, value[1]];
+            let (same, clamped) = field.clamp_control_fold_safe(i, j, small);
+            assert_eq!((same, clamped), (small, false));
+        }
+    }
+
+    #[test]
+    fn admit_edit_clamps_one_knot_and_rejects_other_folding_grids() {
+        let current = example();
+        assert!(!current.exceeds_fold_limit());
+        // Within the limit: unchanged.
+        let mut small = current.clone();
+        small.set_control(1, 2, [90.0, 5.0]);
+        assert_eq!(small.clone().admit_edit(Some(&current), None).unwrap(), (small, false));
+        // One knot far beyond the limit: that knot is clamped.
+        let mut large = current.clone();
+        large.set_control(1, 2, [5000.0, -4000.0]);
+        let (admitted, clamped) = large.admit_edit(Some(&current), None).unwrap();
+        assert!(clamped && !admitted.exceeds_fold_limit());
+        assert_eq!(admitted.control(0, 0), current.control(0, 0));
+        // Two knots changed into a folding grid: rejected.
+        let mut two = current.clone();
+        two.set_control(1, 2, [5000.0, 0.0]);
+        two.set_control(0, 0, [-5000.0, 0.0]);
+        assert!(two.clone().admit_edit(Some(&current), None).is_err());
+        // A whole new folding grid without a current one: rejected.
+        assert!(two.admit_edit(None, None).is_err());
+    }
+
+    #[test]
+    fn loaded_fields_beyond_the_limit_are_kept_and_restorable() {
+        let mut sidecar = example();
+        sidecar.set_control(0, 0, [900.0, 0.0]); // 900 / 500 > 0.25
+        assert!(sidecar.exceeds_fold_limit());
+        // An edit elsewhere keeps the loaded violation untouched.
+        let mut edit = sidecar.clone();
+        edit.set_control(2, 3, [10.0, 10.0]);
+        let (admitted, clamped) = edit.clone().admit_edit(Some(&sidecar), Some(&sidecar)).unwrap();
+        assert!(!clamped);
+        assert_eq!(admitted.control(0, 0), [900.0, 0.0]);
+        // Editing the violating knot clamps only that knot relative to its neighbours.
+        let mut drag = sidecar.clone();
+        drag.set_control(0, 0, [2000.0, 0.0]);
+        let (admitted, clamped) = drag.admit_edit(Some(&sidecar), Some(&sidecar)).unwrap();
+        assert!(clamped);
+        assert_eq!(admitted.control(0, 0)[0], admitted.fold_safe_interval(0, 0, 0)[1]);
+        assert_eq!(admitted.control(2, 3), sidecar.control(2, 3));
+        // Undo back to the loaded values is admitted unchanged.
+        let (restored, clamped) = sidecar.clone().admit_edit(Some(&admitted), Some(&sidecar)).unwrap();
+        assert!(!clamped);
+        assert_eq!(restored, sidecar);
     }
 
     #[test]
