@@ -41,6 +41,10 @@ pub struct SavedImageInstance {
     /// translation_xyz then denotes the old effective source-origin translation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<RigidPlacement>,
+    /// Optional `bspline_displacement_v1` control grid in this instance's own physical frame.
+    /// Absent: the dataset's sidecar (if any) applies when the view is restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deformation: Option<crate::coordinates::bspline::BSplineDisplacementV1>,
 }
 
 impl SavedImageInstance {
@@ -199,6 +203,9 @@ impl ViewerSnapshot {
                     return Err("schema-1 viewer snapshots cannot carry rigid placements".into());
                 }
                 placement.validated()?;
+            }
+            if let Some(field) = instance.deformation.as_ref() {
+                field.validate()?;
             }
         }
         for overlay in &self.instance_overlays {
@@ -553,6 +560,7 @@ mod tests {
             visible: true,
             translation_xyz: [15., 18., 40.],
             placement: None,
+            deformation: None,
         };
         let old = instance
             .placement_for_source_origin([10., 20., 30.])
@@ -594,6 +602,7 @@ mod tests {
             visible: true,
             translation_xyz: [0.0; 3],
             placement: None,
+            deformation: None,
         };
         let peer = SavedImageInstance {
             instance_id: "aligned-copy".into(),
@@ -602,6 +611,7 @@ mod tests {
             visible: false,
             translation_xyz: [1.25, -2.5, 3.75],
             placement: None,
+            deformation: None,
         };
         let value = snapshot(vec![primary.clone(), peer.clone()]);
         value.validate().unwrap();

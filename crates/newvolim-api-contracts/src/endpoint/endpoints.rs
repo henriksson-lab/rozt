@@ -2118,6 +2118,15 @@ declare_route!(DISPLAY_LAYER_TRANSFORM, DisplayLayerTransform, Put,
 declare_route!(DISPLAY_LAYER_PLACEMENT, DisplayLayerPlacement, Put,
         "/v1/datasets/{dataset}/layers/{layer}/placement", path_params = DatasetLayerPath,
         query = NoParameters, body = ImageInstancePlacementEdit, response = Vec<LayerChannelSummary>, access = AccessClass::View);
+declare_route!(DISPLAY_LAYER_DEFORMATION, DisplayLayerDeformation, Put,
+        "/v1/datasets/{dataset}/layers/{layer}/deformation", path_params = DatasetLayerPath,
+        query = NoParameters, body = LayerDeformationEdit, response = Vec<LayerChannelSummary>, access = AccessClass::View);
+declare_route!(DISPLAY_LAYER_DEFORMATION_RELOAD, DisplayLayerDeformationReload, Post,
+        "/v1/datasets/{dataset}/layers/{layer}/deformation/reload", path_params = DatasetLayerPath,
+        query = NoParameters, body = (), response = Vec<LayerChannelSummary>, access = AccessClass::View);
+declare_route!(DISPLAY_LAYER_DEFORMATIONS, DisplayLayerDeformations, Get,
+        "/v1/datasets/{dataset}/deformations", path_params = DatasetPath,
+        query = NoParameters, body = (), response = LayerDeformationsResponse, access = AccessClass::Read);
 declare_route!(DISPLAY_COMPARISON_RESTORE, DisplayComparisonRestore, Post,
         "/v1/datasets/{dataset}/layers/restore", path_params = DatasetPath,
         query = NoParameters, body = newvolim_protocol::ViewerSnapshot, response = Vec<LayerChannelSummary>, access = AccessClass::View);

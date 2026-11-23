@@ -1,0 +1,193 @@
+{
+ "cases": {
+  "zero": {
+   "sharedView": "sv_17241e573cef40efa18b14f1c16aa6c9",
+   "status": "Server volume final via palace-vulkan (lossless WebP) in 9 ms; prepare 0 ms, annotation projection 0 ms, GPU 4 ms, source 0 ms, graph 3 ms, route 0 ms, resolve/readback 1 ms, overlays 0 ms, encode 4 ms; session transport 0.1 MB at 0.0 Mbps; visible 45 ms (delivery 17, decode 17.0, draw 0.0); 1 superseded",
+   "rect": {
+    "left": 661,
+    "top": 545,
+    "width": 659,
+    "height": 416,
+    "tag": "DIV",
+    "cls": "pane volume"
+   },
+   "nonuniform": true
+  },
+  "x1": {
+   "sharedView": "sv_5833bbb2324445a48affbd05463aa736",
+   "status": "Server volume final via palace-vulkan (lossless WebP) in 8 ms; prepare 0 ms, annotation projection 0 ms, GPU 3 ms, source 0 ms, graph 2 ms, route 0 ms, resolve/readback 1 ms, overlays 0 ms, encode 4 ms; session transport 0.1 MB at 0.0 Mbps; visible 40 ms (delivery 15, decode 16.0, draw 1.0); 1 superseded",
+   "rect": {
+    "left": 661,
+    "top": 545,
+    "width": 659,
+    "height": 416,
+    "tag": "DIV",
+    "cls": "pane volume"
+   },
+   "nonuniform": true
+  },
+  "x2": {
+   "sharedView": "sv_2ac80210ba2949e0a9b7518f181bc99c",
+   "status": "Server volume final via palace-vulkan (lossless WebP) in 8 ms; prepare 0 ms, annotation projection 0 ms, GPU 3 ms, source 0 ms, graph 2 ms, route 0 ms, resolve/readback 1 ms, overlays 0 ms, encode 4 ms; session transport 0.1 MB at 0.0 Mbps; visible 42 ms (delivery 17, decode 15.0, draw 1.0); 1 superseded",
+   "rect": {
+    "left": 661,
+    "top": 545,
+    "width": 659,
+    "height": 416,
+    "tag": "DIV",
+    "cls": "pane volume"
+   },
+   "nonuniform": true
+  },
+  "y1": {
+   "sharedView": "sv_b63ae4b6b4c7469a970570892834a200",
+   "status": "Server volume final via palace-vulkan (lossless WebP) in 8 ms; prepare 0 ms, annotation projection 0 ms, GPU 4 ms, source 0 ms, graph 2 ms, route 0 ms, resolve/readback 1 ms, overlays 0 ms, encode 4 ms; session transport 0.1 MB at 0.0 Mbps; visible 26 ms (delivery 4, decode 13.0, draw 1.0); 1 superseded",
+   "rect": {
+    "left": 661,
+    "top": 545,
+    "width": 659,
+    "height": 416,
+    "tag": "DIV",
+    "cls": "pane volume"
+   },
+   "nonuniform": true
+  },
+  "sidecar": {
+   "sharedView": "sv_050e98f28c5d4dd2a73fab8c585806c7",
+   "status": "Server volume final via palace-vulkan (lossless WebP) in 9 ms; prepare 0 ms, annotation projection 0 ms, GPU 5 ms, source 0 ms, graph 3 ms, route 0 ms, resolve/readback 1 ms, overlays 0 ms, encode 4 ms; session transport 0.1 MB at 0.0 Mbps; visible 37 ms (delivery 13, decode 13.0, draw 1.0); 1 superseded",
+   "rect": {
+    "left": 661,
+    "top": 545,
+    "width": 659,
+    "height": 416,
+    "tag": "DIV",
+    "cls": "pane volume"
+   },
+   "nonuniform": true
+  },
+  "step": {
+   "sharedView": "sv_fe8313b5932d45c29a4ca0189a19f31e",
+   "status": "Server volume final via palace-vulkan (lossless WebP) in 8 ms; prepare 0 ms, annotation projection 0 ms, GPU 3 ms, source 0 ms, graph 2 ms, route 0 ms, resolve/readback 1 ms, overlays 0 ms, encode 5 ms; session transport 0.1 MB at 0.0 Mbps; visible 45 ms (delivery 13, decode 21.0, draw 0.0); 1 superseded",
+   "rect": {
+    "left": 661,
+    "top": 545,
+    "width": 659,
+    "height": 416,
+    "tag": "DIV",
+    "cls": "pane volume"
+   },
+   "nonuniform": true
+  }
+ },
+ "shifts": {
+  "x1": {
+   "dyPx": -0.018107433372559142,
+   "dxPx": -11.713583796910711,
+   "peak": 0.5173219274950593,
+   "meanAbsDiff": 3.8153962880821757
+  },
+  "x2": {
+   "dyPx": 0.01027618370034815,
+   "dxPx": -23.096762551295456,
+   "peak": 0.6405950311526297,
+   "meanAbsDiff": 5.544567818372826
+  },
+  "y1": {
+   "dyPx": -11.750534760116068,
+   "dxPx": -0.004757404429788308,
+   "peak": 0.5347426181918109,
+   "meanAbsDiff": 3.93691636512198
+  },
+  "sidecar": {
+   "dyPx": 0.16713067044419883,
+   "dxPx": 0.2861725257822222,
+   "peak": 0.3179077128933243,
+   "meanAbsDiff": 0.6821560931481265
+  }
+ },
+ "fieldOrigin": {
+  "profile": [
+   [
+    261.0,
+    -22.78890374332371,
+    0.14035082541160604
+   ],
+   [
+    273.0,
+    -22.274128047387734,
+    0.10704160490964597
+   ],
+   [
+    285.0,
+    -21.602962447412562,
+    0.0586164689632382
+   ],
+   [
+    297.0,
+    -20.742035709004774,
+    0.13245322313437552
+   ],
+   [
+    309.0,
+    -19.080537035034656,
+    0.12148267562485474
+   ],
+   [
+    321.0,
+    -17.00856699930044,
+    0.1751762744097208
+   ],
+   [
+    333.0,
+    -14.744880599806152,
+    0.10565129996560944
+   ],
+   [
+    345.0,
+    -12.006675469361035,
+    0.23064015197297982
+   ],
+   [
+    357.0,
+    -10.052962384406975,
+    0.18276237168957601
+   ],
+   [
+    369.0,
+    -8.10040029603718,
+    0.1988680836072779
+   ],
+   [
+    381.0,
+    -4.96934842879817,
+    0.3020353487639466
+   ],
+   [
+    393.0,
+    -3.905284004752545,
+    0.32705121581432167
+   ],
+   [
+    405.0,
+    -2.832286698567664,
+    0.4488089256573384
+   ]
+  ],
+  "crossingPx": 346.80021319224903,
+  "expectedPx": 345.1059898274683,
+  "expectedMirroredPx": 345.1059898274683,
+  "tissuePx": [
+   237.0,
+   434.0
+  ],
+  "tissueUm": [
+   -9201.084632873535,
+   9838.915367126465
+  ],
+  "transitionUm": 818.9153671264648,
+  "pxPerUm": 0.01171358379691071,
+  "errorPx": 1.6942233647807257,
+  "errorUm": 144.63749046876265
+ },
+ "problems": []
+}

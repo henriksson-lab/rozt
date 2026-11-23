@@ -1,0 +1,426 @@
+{
+ "origin": "http://127.0.0.1:9877",
+ "primary": "ds_6c83db44005892d1797bf4eab20083c195c48a5eed66ea3c712f178649adfe60",
+ "sharedView": "sv_a77a42b23f944a8989469b3fefee6a2f",
+ "focus": [
+  265.5,
+  496.0,
+  61.0
+ ],
+ "ready": {
+  "ready": true,
+  "canvasCount": 1,
+  "anchorCount": 3,
+  "statuses": [],
+  "terminal": false,
+  "viewport": [
+   1600,
+   1000,
+   1
+  ]
+ },
+ "firstWarpedImageSeconds": 4.178185664000921,
+ "gpu": {
+  "vendor": "WebKit",
+  "renderer": "WebKit WebGL",
+  "unmaskedVendor": "Google Inc. (NVIDIA)",
+  "unmaskedRenderer": "ANGLE (NVIDIA, Vulkan 1.4.357 (NVIDIA Quadro RTX 5000 (0x00001EB0)), NVIDIA)",
+  "maxViewportDims": [
+   32768,
+   32768
+  ],
+  "identified": true,
+  "software": false,
+  "timingEligible": true
+ },
+ "transport": {
+  "browserToWasmCopyBytes": 0,
+  "decodeMs": [],
+  "decodeOver4ms": 0,
+  "decodedChunks": 0,
+  "maxDecodeMs": 0,
+  "maxWorkerWallMs": 0,
+  "planBuilds": 40,
+  "replies": 0,
+  "scalarCopyBytes": 0,
+  "tileDescriptorAllocations": 64,
+  "warpBoxes": 32,
+  "warpBuilds": 22,
+  "warpIncomplete": 16,
+  "warpLastError": "render request was superseded",
+  "warpLayers": 1,
+  "warpPlanMs": 217,
+  "warpSeenLayers": [
+   "primary:false:false",
+   "upper:true:true"
+  ],
+  "warpTiles": 32,
+  "wireBytes": 0,
+  "workerDecodes": 0,
+  "workerWallMs": [],
+  "workerWireBytes": 0
+ },
+ "deformationsEndpoint": {
+  "live": 1,
+  "saved": 1
+ },
+ "panes": [
+  {
+   "pane": "pane:0",
+   "semantic": {
+    "cut": 61,
+    "datasetId": "ds_6c83db44005892d1797bf4eab20083c195c48a5eed66ea3c712f178649adfe60",
+    "level": 1,
+    "plane": "xy",
+    "publication": 6,
+    "sourceRevision": "dataset-v6;zarr-metadata-sha256:d47d882ae30e27bc0ae682694fc55ceb57356ce4d157590f9d29d23cf489661e",
+    "timepoint": 0
+   },
+   "warpTiles": 12,
+   "camera": [
+    203.39365,
+    2.466717e-07,
+    0.42036292,
+    0,
+    0,
+    0.4203629
+   ],
+   "rect": [
+    0,
+    0,
+    630,
+    417
+   ],
+   "layerLevel": 1,
+   "displaced": {
+    "scientificPixels": 15213,
+    "mismatchFraction": 0.0009202655623479918,
+    "meanAbsDelta": 0.2730334018837274,
+    "p99AbsDelta": 0.5214285714285722,
+    "observedNonuniform": true
+   },
+   "undisplacedControl": {
+    "scientificPixels": 15370,
+    "mismatchFraction": 0.5032530904359142,
+    "meanAbsDelta": 8.661970443349752,
+    "p99AbsDelta": 64.90821428571424,
+    "observedNonuniform": true
+   }
+  },
+  {
+   "pane": "pane:1",
+   "semantic": {
+    "cut": 496,
+    "datasetId": "ds_6c83db44005892d1797bf4eab20083c195c48a5eed66ea3c712f178649adfe60",
+    "level": 0,
+    "plane": "xz",
+    "publication": 6,
+    "sourceRevision": "dataset-v6;zarr-metadata-sha256:d47d882ae30e27bc0ae682694fc55ceb57356ce4d157590f9d29d23cf489661e",
+    "timepoint": 0
+   },
+   "warpTiles": 20,
+   "camera": [
+    5.920101e-07,
+    135.62712,
+    1.1864407,
+    0,
+    0,
+    1.1864407
+   ],
+   "rect": [
+    0,
+    418,
+    630,
+    416
+   ],
+   "layerLevel": 0,
+   "displaced": {
+    "scientificPixels": 24058,
+    "mismatchFraction": 0.004447585002909635,
+    "meanAbsDelta": 0.3718011828557178,
+    "p99AbsDelta": 0.5178571428571459,
+    "observedNonuniform": true
+   },
+   "undisplacedControl": {
+    "scientificPixels": 24208,
+    "mismatchFraction": 0.3803701255783212,
+    "meanAbsDelta": 4.572983399820602,
+    "p99AbsDelta": 37.08064285714286,
+    "observedNonuniform": true
+   }
+  },
+  {
+   "pane": "pane:2",
+   "semantic": {
+    "cut": 265,
+    "datasetId": "ds_6c83db44005892d1797bf4eab20083c195c48a5eed66ea3c712f178649adfe60",
+    "level": 0,
+    "plane": "yz",
+    "publication": 6,
+    "sourceRevision": "dataset-v6;zarr-metadata-sha256:d47d882ae30e27bc0ae682694fc55ceb57356ce4d157590f9d29d23cf489661e",
+    "timepoint": 0
+   },
+   "warpTiles": 32,
+   "camera": [
+    -2.1737789e-07,
+    169.82158,
+    0.6340726,
+    0,
+    0,
+    0.6340726
+   ],
+   "rect": [
+    661,
+    0,
+    629,
+    417
+   ],
+   "layerLevel": 0,
+   "displaced": {
+    "scientificPixels": 10925,
+    "mismatchFraction": 0.002013729977116705,
+    "meanAbsDelta": 0.26969401765282774,
+    "p99AbsDelta": 0.5249999999999986,
+    "observedNonuniform": true
+   },
+   "undisplacedControl": {
+    "scientificPixels": 10962,
+    "mismatchFraction": 0.44672505017332603,
+    "meanAbsDelta": 4.956876677874216,
+    "p99AbsDelta": 35.1432857142857,
+    "observedNonuniform": true
+   }
+  }
+ ],
+ "diagnosticsSummary": {
+  "warpVolumeUploads": 64,
+  "warpFieldUploads": 1,
+  "warpDrawCalls": 96,
+  "gpuBytesHighWater": 24132736
+ },
+ "interaction": {
+  "seconds": 3.744215943966992,
+  "frames": 101,
+  "submitCpuMsP50": 1.199999988079071,
+  "submitCpuMsP95": 2.200000047683716,
+  "frameGapMsP50": 35.29999998211861,
+  "frameGapMsP95": 138.01500000059596,
+  "inputToPresentMsP50": 13.599999964237213,
+  "inputToPresentMsP95": 17.940000033378602,
+  "gpuSamplesMs": [
+   2.22208,
+   0.059392,
+   0.060768,
+   0.062432,
+   0.065536,
+   0.062208,
+   0.063488,
+   0.06896,
+   0.065568,
+   0.06528,
+   0.064512,
+   0.064256,
+   0.063808,
+   0.066368,
+   0.061248,
+   0.06208,
+   0.0592,
+   0.058592,
+   0.057344,
+   0.060832
+  ],
+  "warpVolumeUploadsDelta": 0,
+  "textureUploadsDelta": 0
+ },
+ "drag": {
+  "knot": {
+   "x": 288.00184631347656,
+   "y": 295.51947021484375,
+   "w": 8.999603271484375,
+   "title": "knot (3, 2) |D| = 35.3 \u00b5m"
+  },
+  "pointerDeltaCss": [
+   25.0,
+   -15.0
+  ],
+  "changedKnots": [
+   [
+    3,
+    2
+   ]
+  ],
+  "savedRevision": 1795397670495089,
+  "savedReason": "knot drag",
+  "maxControlChangeUm": 6379.819353683996,
+  "panes": [
+   {
+    "pane": "pane:0",
+    "semantic": {
+     "cut": 61,
+     "datasetId": "ds_6c83db44005892d1797bf4eab20083c195c48a5eed66ea3c712f178649adfe60",
+     "level": 1,
+     "plane": "xy",
+     "publication": 6,
+     "sourceRevision": "dataset-v6;zarr-metadata-sha256:d47d882ae30e27bc0ae682694fc55ceb57356ce4d157590f9d29d23cf489661e",
+     "timepoint": 0
+    },
+    "warpTiles": 12,
+    "camera": [
+     203.39365,
+     -2.842171e-14,
+     0.4203629,
+     0,
+     0,
+     0.4203629
+    ],
+    "rect": [
+     0,
+     0,
+     630,
+     417
+    ],
+    "layerLevel": 1,
+    "displaced": {
+     "scientificPixels": 13507,
+     "mismatchFraction": 0.00037017842600133266,
+     "meanAbsDelta": 0.2541430898264393,
+     "p99AbsDelta": 0.5214285714285651,
+     "observedNonuniform": true
+    },
+    "undisplacedControl": {
+     "scientificPixels": 15370,
+     "mismatchFraction": 0.9148340923877684,
+     "meanAbsDelta": 26.799051027047124,
+     "p99AbsDelta": 102.01599999999998,
+     "observedNonuniform": true
+    }
+   },
+   {
+    "pane": "pane:1",
+    "semantic": {
+     "cut": 496,
+     "datasetId": "ds_6c83db44005892d1797bf4eab20083c195c48a5eed66ea3c712f178649adfe60",
+     "level": 0,
+     "plane": "xz",
+     "publication": 6,
+     "sourceRevision": "dataset-v6;zarr-metadata-sha256:d47d882ae30e27bc0ae682694fc55ceb57356ce4d157590f9d29d23cf489661e",
+     "timepoint": 0
+    },
+    "warpTiles": 80,
+    "camera": [
+     0,
+     135.62712,
+     1.1864407,
+     0,
+     0,
+     1.1864407
+    ],
+    "rect": [
+     0,
+     418,
+     630,
+     416
+    ],
+    "layerLevel": 0,
+    "displaced": {
+     "scientificPixels": 18940,
+     "mismatchFraction": 0.0,
+     "meanAbsDelta": 0.25147118720772366,
+     "p99AbsDelta": 0.5214285714285651,
+     "observedNonuniform": true
+    },
+    "undisplacedControl": {
+     "scientificPixels": 24208,
+     "mismatchFraction": 0.8791721744877726,
+     "meanAbsDelta": 18.957237129402323,
+     "p99AbsDelta": 85.39707142857145,
+     "observedNonuniform": true
+    }
+   },
+   {
+    "pane": "pane:2",
+    "semantic": {
+     "cut": 265,
+     "datasetId": "ds_6c83db44005892d1797bf4eab20083c195c48a5eed66ea3c712f178649adfe60",
+     "level": 0,
+     "plane": "yz",
+     "publication": 6,
+     "sourceRevision": "dataset-v6;zarr-metadata-sha256:d47d882ae30e27bc0ae682694fc55ceb57356ce4d157590f9d29d23cf489661e",
+     "timepoint": 0
+    },
+    "warpTiles": 128,
+    "camera": [
+     0,
+     169.82158,
+     0.6340726,
+     0,
+     0,
+     0.6340726
+    ],
+    "rect": [
+     661,
+     0,
+     629,
+     417
+    ],
+    "layerLevel": 0,
+    "displaced": {
+     "scientificPixels": 9998,
+     "mismatchFraction": 0.007801560312062412,
+     "meanAbsDelta": 0.3377764838682022,
+     "p99AbsDelta": 1.3685000000000183,
+     "observedNonuniform": true
+    },
+    "undisplacedControl": {
+     "scientificPixels": 10962,
+     "mismatchFraction": 0.8731070972450283,
+     "meanAbsDelta": 19.182132757317486,
+     "p99AbsDelta": 85.38499999999996,
+     "observedNonuniform": true
+    }
+   }
+  ],
+  "staleFieldControl": [
+   {
+    "scientificPixels": 15213,
+    "mismatchFraction": 0.9167816998619601,
+    "meanAbsDelta": 27.170774995070005,
+    "p99AbsDelta": 101.1655714285713,
+    "observedNonuniform": true
+   },
+   {
+    "scientificPixels": 24058,
+    "mismatchFraction": 0.8764236428630809,
+    "meanAbsDelta": 19.838153628730566,
+    "p99AbsDelta": 94.78521428571439,
+    "observedNonuniform": true
+   },
+   {
+    "scientificPixels": 10925,
+    "mismatchFraction": 0.8667276887871853,
+    "meanAbsDelta": 19.114749918273944,
+    "p99AbsDelta": 85.352,
+    "observedNonuniform": true
+   }
+  ],
+  "inputToPresentMsP50": 13.700000047683716,
+  "inputToPresentMsP95": 18.340000021457666,
+  "submitCpuMsP95": 1.9149999767541876,
+  "warpFieldUploads": 32,
+  "warpVolumeUploads": 256,
+  "transportWarp": {
+   "warpBoxes": 128,
+   "warpBuilds": 118,
+   "warpIncomplete": 82,
+   "warpLastError": "render request was superseded",
+   "warpLayers": 1,
+   "warpPlanMs": 315,
+   "warpSeenLayers": [
+    "primary:false:false",
+    "upper:true:true"
+   ],
+   "warpTiles": 128
+  }
+ },
+ "problems": []
+}

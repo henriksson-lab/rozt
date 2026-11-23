@@ -14,7 +14,8 @@ mod orchestration;
 
 pub use chunks::DatasetPixels;
 pub use model::{
-    DepthScale, InstanceAnnotationPrimitives, LocalSession, PalaceNativeScalarChannel,
+    DepthScale, InstanceAnnotationPrimitives, LocalSession, NativeDisplacement,
+    PalaceNativeScalarChannel,
     PalacePhysicalRay, SessionError, SessionSummary, PORTABLE_DEVICE_ACQUISITIONS,
 };
 pub use open::{LocalChunkKeyEncoding, LocalOmeZarrSource};

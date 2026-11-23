@@ -54,6 +54,8 @@ pub(in crate::app) fn RawPlaneCanvas(
     pane_id: PaneId,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
+    let deformation_editor =
+        use_context::<crate::app::features::deformation::DeformationEditor>();
     let (h_axis, v_axis, cut_axis) = plane.axes();
     // Workspace focus and zoom are deliberately stored as joined values so one atomic command can
     // update linked views. A raw reactive read of those containers, however, woke every expensive
@@ -74,6 +76,10 @@ pub(in crate::app) fn RawPlaneCanvas(
             content.set(None);
             return;
         };
+        if let Some(editor) = deformation_editor {
+            // Presentation-only |D| tint; tracked here so a change restyles warped tiles.
+            crate::app::services::raw_plane_pipeline::set_magnitude_tint(editor.tint_um());
+        }
         let current_label_layers = session.resources.features().label_layers().get();
         let current_hovered_labels = session.resources.features().hovered_labels().get();
         let _ = session.shell.layout_revision().get();

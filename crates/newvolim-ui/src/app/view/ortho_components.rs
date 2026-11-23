@@ -382,6 +382,23 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             return;
         }
         ev.prevent_default();
+        if let Some((at, input_viewport)) = world_at(&ev) {
+            if crate::app::features::deformation::begin_drag(
+                session,
+                plane,
+                Some(input_viewport),
+                at,
+                ev.pointer_id(),
+            ) {
+                if let Some(target) = ev
+                    .current_target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                {
+                    let _ = target.set_pointer_capture(ev.pointer_id());
+                }
+                return;
+            }
+        }
         let tool = session.resources.annotations().tool.get_untracked();
         if tool.is_sam() && !session.selected_sam_model_supports(plane) {
             session.fail(format!(
@@ -774,6 +791,17 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_move = move |ev: web_sys::PointerEvent| {
+        if let Some((at, input_viewport)) = world_at(&ev) {
+            if crate::app::features::deformation::drag_to(
+                session,
+                plane,
+                Some(input_viewport),
+                at,
+                ev.pointer_id(),
+            ) {
+                return;
+            }
+        }
         let tool = session.resources.annotations().tool.get_untracked();
         let brush_tool = tool.is_sam_brush();
         if brush_tool
@@ -897,6 +925,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         session.set_focus(focus);
     };
     let on_up = move |ev: web_sys::PointerEvent| {
+        if crate::app::features::deformation::end_drag(session, ev.pointer_id()) {
+            return;
+        }
         // Browser input delivery may coalesce the final pointer-move with pointer-up. Commit the
         // release coordinate from the immutable gesture origin before ending interaction mode so
         // acquisition observes the user's final camera, never an arbitrary intermediate sample.
@@ -1164,6 +1195,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_cancel = move |ev: web_sys::PointerEvent| {
+        crate::app::features::deformation::cancel_drag(session);
         if !gestures.cancel(ev.pointer_id()) {
             return;
         }
@@ -1480,6 +1512,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 else { return "display:none".to_owned(); };
                 projection.mask_style(origin, extent)
             }></canvas>
+            {crate::app::features::deformation::knot_overlay(session, plane, viewport)}
             {move || {
                 let (Some(shape), Some(projection)) = (session.resources.workspace().voxel_shape.get(), projection()) else { return view! { <span></span> }.into_any() };
                 let inputs = projection.overlay_inputs();

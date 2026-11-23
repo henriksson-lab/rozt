@@ -584,6 +584,32 @@ impl SessionStore {
         Ok(session.layer_channels())
     }
 
+    pub(super) fn set_layer_deformation(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        edit: newvolim_protocol::LayerDeformationEdit,
+        reload: bool,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned")?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or("portable session vanished while deforming an image")?;
+        let layer = newvolim_scene::LayerId(layer_id);
+        if reload {
+            session.reload_image_layer_deformation(layer)
+        } else {
+            session.set_image_layer_deformation(layer, edit.field, "edited")
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(session.layer_channels())
+    }
+
     pub(super) fn set_image_display_state(
         &self,
         dataset: &str,

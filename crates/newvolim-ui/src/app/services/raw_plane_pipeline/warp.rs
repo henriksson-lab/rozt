@@ -1,0 +1,357 @@
+//! B-spline displaced image layers: 3D source sub-boxes for GPU-side per-fragment warping.
+//!
+//! The CPU plans which storage chunks any visible pane pixel can read after displacement,
+//! fetches them through the shared authority-bound block cache and emits one tile per
+//! (chunk box, channel). The renderer evaluates the exact pane -> physical -> displaced ->
+//! voxel mapping per fragment, so knot edits change only a small control-grid texture.
+use super::*;
+use crate::plane_loading::{PlaneSampleId, WarpBoxId};
+use crate::plane_warp::{crop_chunk_words, plan_warp_boxes, planning_margin, WarpMapping};
+use newvolim_residency::{ChunkCache, ChunkRequest};
+use std::collections::HashSet;
+
+const MAX_BOXES: usize = 2048;
+const FETCH_BATCH: usize = 16;
+
+thread_local! {
+    /// |D| tint in micrometres per full colour; 0 disables. A presentation-only uniform.
+    static MAGNITUDE_UM: Cell<f32> = const { Cell::new(0.0) };
+}
+
+pub(in crate::app) fn set_magnitude_tint(micrometres: f32) {
+    MAGNITUDE_UM.with(|value| value.set(micrometres.max(0.0)));
+}
+
+pub(in crate::app) fn magnitude_tint() -> f32 {
+    MAGNITUDE_UM.with(Cell::get)
+}
+
+/// Whether this layer is drawn by the warp path.
+pub(super) fn is_warped(layer: &newvolim_protocol::LayerChannelSummary) -> bool {
+    layer.deformation.is_some()
+}
+
+pub(super) fn field_resource(
+    layer: &newvolim_protocol::LayerChannelSummary,
+) -> Option<Arc<RawWarpField>> {
+    let deformation = layer.deformation.as_ref()?;
+    let field = &deformation.field;
+    let axes = field.axis_indices().ok()?;
+    Some(Arc::new(RawWarpField {
+        key: format!(
+            "{}:{}:{}",
+            layer.instance_id, layer.dataset_id, deformation.revision
+        ),
+        axes,
+        origin: field.origin_um,
+        spacing: field.spacing_um,
+        shape: [field.nx() as u32, field.ny() as u32],
+        values: Arc::from(field.interleaved_f32()),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn build(
+    state: &RawPlaneState,
+    plan: &newvolim_residency::SourcePlan,
+    plane: Plane,
+    cut: u32,
+    viewport: PlaneViewport,
+    fetch_missing: bool,
+    fetch_limit: Option<usize>,
+    transport_generation: u64,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<RawPlaneTile>, bool), String> {
+    let started = js_sys::Date::now();
+    let seen = state
+        .layers
+        .iter()
+        .map(|layer| {
+            format!(
+                "{}:{}:{}",
+                layer.instance_id,
+                layer.visible,
+                layer.deformation.is_some()
+            )
+        })
+        .collect::<Vec<_>>();
+    let result = build_inner(
+        state,
+        plan,
+        plane,
+        cut,
+        viewport,
+        fetch_missing,
+        fetch_limit,
+        transport_generation,
+        cancellation,
+    )
+    .await;
+    let elapsed = js_sys::Date::now() - started;
+    TRANSPORT_DIAGNOSTICS.with(|diagnostics| {
+        let mut diagnostics = diagnostics.borrow_mut();
+        diagnostics.warp_seen_layers = seen;
+        match &result {
+            Ok((tiles, complete, layers, boxes)) => diagnostics.record_warp(
+                *layers,
+                *boxes,
+                tiles.len(),
+                *complete,
+                elapsed,
+                None,
+            ),
+            Err(error) => diagnostics.record_warp(0, 0, 0, false, elapsed, Some(error.clone())),
+        }
+    });
+    result.map(|(tiles, complete, _, _)| (tiles, complete))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_inner(
+    state: &RawPlaneState,
+    plan: &newvolim_residency::SourcePlan,
+    plane: Plane,
+    cut: u32,
+    viewport: PlaneViewport,
+    fetch_missing: bool,
+    fetch_limit: Option<usize>,
+    transport_generation: u64,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<RawPlaneTile>, bool, usize, usize), String> {
+    let warped = state
+        .layers
+        .iter()
+        .filter(|layer| layer.visible && is_warped(layer))
+        .collect::<Vec<_>>();
+    if warped.is_empty() {
+        return Ok((Vec::new(), true, 0, 0));
+    }
+    let warped_layers = warped.len();
+    let mut planned_boxes = 0usize;
+    let blocks = state
+        .cache
+        .full_block_cache()
+        .ok_or("warped plane has no shared source cache")?;
+    let reference = state
+        .layers
+        .iter()
+        .find(|layer| layer.instance_id == "primary" || layer.layer_id == 0)
+        .or_else(|| state.layers.first())
+        .ok_or("reference image absent")?;
+    let axes = plane.axes();
+    let bounds = viewport.unclipped_bounds();
+    let magnitude_um = magnitude_tint();
+    struct Work {
+        key: PlaneSampleId,
+        request: ChunkRequest,
+        chunk_origin: [u32; 3],
+        chunk_extent: [u32; 3],
+        voxel_box: [u32; 6],
+        encoding: u32,
+        spec: Arc<RawWarpSpec>,
+        world_frame: [f64; 6],
+        window: [f32; 2],
+        color: [f32; 3],
+        opacity: f32,
+        inverted: bool,
+    }
+    let mut works = Vec::new();
+    let mut needed = Vec::new();
+    let mut seen = HashSet::new();
+    for display_layer in warped {
+        let Some(layer) = plan
+            .layers
+            .iter()
+            .find(|layer| layer.layer_id == display_layer.layer_id)
+        else {
+            continue;
+        };
+        let deformation = display_layer
+            .deformation
+            .as_ref()
+            .expect("warped layers have a deformation");
+        let mapping = WarpMapping::new(
+            reference.transform,
+            display_layer.transform,
+            layer.voxel_to_world,
+            axes,
+            f64::from(cut) + 0.5,
+        )
+        .ok_or_else(|| format!("image {} has a singular calibration", display_layer.name))?;
+        // Plan against the quantised displacement bound, not the exact knots: a knot edit
+        // within that bound reuses every planned box and only replaces the control texture.
+        let boxes = plan_warp_boxes(
+            &mapping,
+            None,
+            planning_margin(&deformation.field),
+            bounds,
+            layer.dimensions_xyz,
+            layer.chunk_shape_xyz,
+            MAX_BOXES,
+        )?;
+        planned_boxes += boxes.len();
+        let field = field_resource(display_layer);
+        let counts: [u32; 3] = std::array::from_fn(|d| {
+            layer.dimensions_xyz[d].div_ceil(layer.chunk_shape_xyz[d])
+        });
+        for planned in boxes {
+            cancellation.check()?;
+            let chunk_origin: [u32; 3] =
+                std::array::from_fn(|d| planned.chunk_xyz[d] * layer.chunk_shape_xyz[d]);
+            let chunk_extent: [u32; 3] = std::array::from_fn(|d| {
+                layer.chunk_shape_xyz[d].min(layer.dimensions_xyz[d] - chunk_origin[d])
+            });
+            let spec = Arc::new(RawWarpSpec {
+                box_size: std::array::from_fn(|d| {
+                    planned.voxel_box[d + 3] - planned.voxel_box[d]
+                }),
+                box_origin: [planned.voxel_box[0], planned.voxel_box[1], planned.voxel_box[2]],
+                phys_origin: mapping.phys_origin,
+                phys_h: mapping.phys_h,
+                phys_v: mapping.phys_v,
+                vox_linear: mapping.vox_linear,
+                vox_offset: mapping.vox_offset,
+                field: field.clone(),
+                magnitude_um,
+            });
+            let [h0, v0, h1, v1] = planned.pane_bounds;
+            let world_frame = [h0, v0, h1 - h0, 0.0, 0.0, v1 - v0];
+            let index = planned.chunk_xyz[0] as u64
+                + counts[0] as u64
+                    * (planned.chunk_xyz[1] as u64
+                        + counts[1] as u64 * planned.chunk_xyz[2] as u64);
+            let chunk_index = u32::try_from(index).map_err(|_| "chunk index exceeds u32")?;
+            for channel in &layer.channels {
+                let Some(display) = display_layer
+                    .channels
+                    .iter()
+                    .find(|d| d.enabled && d.source_index as u32 == channel.source_index)
+                else {
+                    continue;
+                };
+                let request = ChunkRequest {
+                    layer_id: layer.layer_id,
+                    source: layer.source.clone(),
+                    level: layer.level,
+                    source_index: channel.source_index,
+                    scalar_encoding: layer.scalar_encoding,
+                    ordinal: channel.ordinal,
+                    chunk_index,
+                    chunk_xyz: newvolim_protocol::Xyz::from(planned.chunk_xyz),
+                };
+                let key = PlaneSampleId::Warp(WarpBoxId {
+                    authority: state.tab_id.authority.clone(),
+                    source: layer.source.clone(),
+                    level: layer.level,
+                    source_index: channel.source_index,
+                    chunk_xyz: planned.chunk_xyz,
+                    voxel_box: planned.voxel_box,
+                });
+                let cached = state.cache.0.borrow_mut().get_cloned(&key).is_some();
+                if !cached && !blocks.contains(&request) && seen.insert(ChunkCache::key(&request))
+                {
+                    needed.push(request.clone());
+                }
+                let window = state
+                    .windows
+                    .get(&(layer.layer_id, display.source_index))
+                    .copied()
+                    .unwrap_or([display.window_start, display.window_end]);
+                works.push(Work {
+                    key,
+                    request,
+                    chunk_origin,
+                    chunk_extent,
+                    voxel_box: planned.voxel_box,
+                    encoding: layer.scalar_encoding,
+                    spec: spec.clone(),
+                    world_frame,
+                    window: window.map(|q| q as f32),
+                    color: display.color_srgb.map(|q| q as f32 / 255.),
+                    opacity: display.opacity,
+                    inverted: display.inverted,
+                });
+            }
+        }
+    }
+    if fetch_missing && !needed.is_empty() {
+        let count = fetch_limit
+            .unwrap_or(FETCH_BATCH)
+            .min(FETCH_BATCH)
+            .min(needed.len());
+        crate::app::services::chunk_transport::fetch_cached_chunks(
+            &state.origin,
+            &state.dataset,
+            &blocks,
+            &needed[..count],
+            transport_generation,
+            state.render_client,
+            state.render_stream,
+            cancellation,
+        )
+        .await?;
+    }
+    let mut output = Vec::with_capacity(works.len());
+    let mut complete = true;
+    for (i, work) in works.into_iter().enumerate() {
+        if i % 32 == 31 {
+            gloo_timers::future::TimeoutFuture::new(0).await;
+        }
+        cancellation.check()?;
+        let cached = state.cache.0.borrow_mut().get_cloned(&work.key);
+        let values = if let Some(values) = cached {
+            values
+        } else {
+            let Some(words) = blocks.get(&work.request) else {
+                complete = false;
+                continue;
+            };
+            let cropped = crop_chunk_words(
+                &words,
+                work.chunk_origin,
+                work.chunk_extent,
+                work.voxel_box,
+            )
+            .ok_or("storage chunk does not match its declared geometry")?;
+            let values = Arc::new(if work.encoding == 1 {
+                newvolim_protocol::SourceChunkValues::F32(
+                    cropped.into_iter().map(f32::from_bits).collect(),
+                )
+            } else {
+                newvolim_protocol::SourceChunkValues::U32(cropped)
+            });
+            state
+                .cache
+                .0
+                .borrow_mut()
+                .preload(work.key.clone(), values.clone());
+            values
+        };
+        let [bx, by, bz] = work.spec.box_size;
+        output.push(RawPlaneTile {
+            key: RawTextureKey::Source {
+                chunk: work.key,
+                local_cut: 0,
+            },
+            values: RawTextureValues::Source(values),
+            width: bx,
+            height: by * bz,
+            world_frame: work.world_frame,
+            screen_frame: viewport.project_frame(work.world_frame),
+            window: work.window,
+            color: work.color,
+            opacity: work.opacity,
+            inverted: work.inverted,
+            uv_rect: [0., 0., 1., 1.],
+            outline: false,
+            label_presentation: None,
+            warp: Some(work.spec),
+        });
+    }
+    // Never present a partially loaded warped layer: missing boxes would be indistinguishable
+    // from displaced-out tissue. The prior complete front remains until this one is ready.
+    if !complete {
+        output.clear();
+    }
+    Ok((output, complete, warped_layers, planned_boxes))
+}

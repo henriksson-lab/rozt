@@ -14,6 +14,7 @@ mod ortho_projection;
 mod ortho_tile_surface;
 pub(in crate::app) mod overlay_components;
 mod plane_gl_overlay;
+mod plane_gl_warp;
 pub(in crate::app) mod plane_gl_renderer;
 pub(in crate::app) mod plane_overlay_scene;
 mod raw_plane_annotations;

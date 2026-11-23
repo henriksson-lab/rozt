@@ -1,6 +1,7 @@
 //! Statically compiled feature adapters, grouped by scientific capability.
 
 pub(in crate::app) mod analysis;
+pub(in crate::app) mod deformation;
 pub(in crate::app) mod annotations;
 pub(in crate::app) mod jobs;
 pub(in crate::app) mod labels;

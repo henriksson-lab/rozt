@@ -1,0 +1,143 @@
+"""Reference implementation of the ROZT ``bspline_displacement_v1`` layer transform.
+
+This module is the executable specification used by BSPLINE_TRANSFORM_LAYERS.md. It has no
+dependency beyond numpy so that the stitching pipeline can vendor or import it directly.
+
+Convention (pull-back, micrometres):
+
+    t_x = (p_x - origin_um[0]) / spacing_um[0]
+    t_y = (p_y - origin_um[1]) / spacing_um[1]
+    D(p) = sum_{i in [0, ny), j in [0, nx)} B3(t_x - j) * B3(t_y - i) * ctrl_um[:, i, j]
+
+``B3`` is the uniform cubic B-spline centred on its knot (support [-2, 2]). Control points
+outside the stored grid are zero. The content shown at layer-physical point ``p`` is sampled
+from the layer at ``p + D(p)``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+TYPE = "bspline_displacement_v1"
+
+
+def b3(u):
+    """Centred uniform cubic B-spline basis."""
+    a = np.abs(np.asarray(u, dtype=np.float64))
+    return np.where(a < 1.0, 2.0 / 3.0 - a * a + 0.5 * a ** 3,
+                    np.where(a < 2.0, (2.0 - a) ** 3 / 6.0, 0.0))
+
+
+def weights(t):
+    """Four-tap weights for control indices floor(t)-1 .. floor(t)+2."""
+    t = np.asarray(t, dtype=np.float64)
+    base = np.floor(t)
+    f = t - base
+    w0 = (1.0 - f) ** 3 / 6.0
+    w1 = (3.0 * f ** 3 - 6.0 * f ** 2 + 4.0) / 6.0
+    w2 = (-3.0 * f ** 3 + 3.0 * f ** 2 + 3.0 * f + 1.0) / 6.0
+    w3 = f ** 3 / 6.0
+    return base.astype(np.int64) - 1, np.stack([w0, w1, w2, w3], axis=-1)
+
+
+class BSplineDisplacement:
+    def __init__(self, origin_um, spacing_um, ctrl_um, axes=("x", "y")):
+        self.origin = np.asarray(origin_um, dtype=np.float64)
+        self.spacing = np.asarray(spacing_um, dtype=np.float64)
+        self.ctrl = np.asarray(ctrl_um, dtype=np.float64)
+        self.axes = tuple(axes)
+        if self.ctrl.ndim != 3 or self.ctrl.shape[0] != 2:
+            raise ValueError("ctrl_um must have shape (2, ny, nx)")
+        if np.any(self.spacing <= 0):
+            raise ValueError("spacing_um must be positive")
+
+    @property
+    def shape(self):
+        return self.ctrl.shape[1:]
+
+    @classmethod
+    def from_json(cls, value):
+        if isinstance(value, (str, Path)):
+            value = json.loads(Path(value).read_text())
+        if value.get("type") != TYPE:
+            raise ValueError("not a %s document" % TYPE)
+        if value.get("frame", "layer_physical_um") != "layer_physical_um":
+            raise ValueError("unsupported frame %r" % value.get("frame"))
+        if value.get("basis", "uniform_cubic_bspline") != "uniform_cubic_bspline":
+            raise ValueError("unsupported basis")
+        if int(value.get("knot_origin_offset", -1)) != -1:
+            raise ValueError("unsupported knot_origin_offset")
+        ctrl = np.asarray(value["ctrl_um"], dtype=np.float64)
+        if list(ctrl.shape[1:]) != list(value["shape"]):
+            raise ValueError("ctrl_um does not match shape")
+        return cls(value["origin_um"], value["spacing_um"], ctrl, value.get("axes", ["x", "y"]))
+
+    def to_json(self, **extra):
+        ny, nx = self.shape
+        value = {
+            "type": TYPE,
+            "frame": "layer_physical_um",
+            "axes": list(self.axes),
+            "origin_um": [float(v) for v in self.origin],
+            "spacing_um": [float(v) for v in self.spacing],
+            "shape": [int(ny), int(nx)],
+            "ctrl_um": self.ctrl.tolist(),
+            "basis": "uniform_cubic_bspline",
+            "knot_origin_offset": -1,
+        }
+        value.update(extra)
+        return value
+
+    def knot_positions(self):
+        """Physical (x, y) of every control point, shape (ny, nx, 2)."""
+        ny, nx = self.shape
+        x = self.origin[0] + np.arange(nx) * self.spacing[0]
+        y = self.origin[1] + np.arange(ny) * self.spacing[1]
+        return np.stack(np.meshgrid(x, y, indexing="xy"), axis=-1)
+
+    def __call__(self, px, py):
+        """Displacement (dx, dy) in micrometres at layer-physical points."""
+        px = np.asarray(px, dtype=np.float64)
+        py = np.asarray(py, dtype=np.float64)
+        ny, nx = self.shape
+        jx, wx = weights((px - self.origin[0]) / self.spacing[0])
+        iy, wy = weights((py - self.origin[1]) / self.spacing[1])
+        out = np.zeros((2,) + np.broadcast(px, py).shape)
+        for a in range(4):
+            i = iy + a
+            vi = (i >= 0) & (i < ny)
+            ic = np.clip(i, 0, ny - 1)
+            for b in range(4):
+                j = jx + b
+                vj = (j >= 0) & (j < nx)
+                jc = np.clip(j, 0, nx - 1)
+                w = wy[..., a] * wx[..., b] * (vi & vj)
+                out += w * self.ctrl[:, ic, jc]
+        return out
+
+
+def _self_test():
+    # Worked example from BSPLINE_TRANSFORM_LAYERS.md.
+    ctrl = np.zeros((2, 3, 4))
+    ctrl[0, 1, 2] = 100.0  # dx at knot (i=1, j=2)
+    ctrl[1, 1, 1] = -60.0  # dy at knot (i=1, j=1)
+    f = BSplineDisplacement([1000.0, 2000.0], [500.0, 400.0], ctrl)
+    d = f(2000.0, 2400.0)  # exactly on knot (j=2, i=1)
+    assert np.allclose(d, [100.0 * (2 / 3) ** 2, -60.0 * (1 / 6) * (2 / 3)]), d
+    d = f(1875.0, 2500.0)  # t = (1.75, 1.25)
+    assert np.allclose(d[0], 100.0 * b3(1.75 - 2) * b3(1.25 - 1))
+    assert np.allclose(d[1], -60.0 * b3(1.75 - 1) * b3(1.25 - 1))
+    # four-tap weights equal the centred basis
+    t = np.linspace(-3, 6, 97)
+    j0, w = weights(t)
+    for k in range(4):
+        assert np.allclose(w[:, k], b3(t - (j0 + k)))
+    return d
+
+
+if __name__ == "__main__":
+    print("worked example D(1875, 2500) =", _self_test())

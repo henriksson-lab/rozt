@@ -775,6 +775,10 @@ impl Session {
                         visible: layer.visible,
                         translation_xyz: layer.transform.translation,
                         placement: Some(pose),
+                        deformation: layer
+                            .deformation
+                            .as_ref()
+                            .map(|deformation| deformation.field.clone()),
                     }
                 })
                 .collect(),
@@ -1067,6 +1071,12 @@ impl Session {
                     && wanted
                         .placement_for_source_origin(current.source_transform.translation)
                         .is_ok_and(|pose| effective_placement(current) == pose)
+                    && wanted.deformation.as_ref().is_none_or(|field| {
+                        current
+                            .deformation
+                            .as_ref()
+                            .is_some_and(|deformation| &deformation.field == field)
+                    })
             })
     }
 

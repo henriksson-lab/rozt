@@ -210,6 +210,95 @@ pub(crate) async fn set_dataset_layer_placement(
         .map_err(application_error)
 }
 
+/// Replace one live image layer's B-spline displacement (`bspline_displacement_v1`).
+pub(crate) async fn set_dataset_layer_deformation(
+    State(state): State<DatasetImageGroupRouteState>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+    Json(edit): Json<newvolim_protocol::LayerDeformationEdit>,
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
+    if let Some(field) = edit.field.as_ref() {
+        field
+            .validate()
+            .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    }
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let reason = edit.reason.clone();
+    let layers = application(&state)
+        .set_layer_deformation(dataset, root, layer, edit, false)
+        .await
+        .map_err(application_error)?;
+    persist_deformation(&layers, layer, reason);
+    Ok(Json(layers))
+}
+
+fn deformation_export(layer: &LayerChannelSummary) -> newvolim_protocol::LayerDeformationExport {
+    newvolim_protocol::LayerDeformationExport {
+        layer_id: layer.layer_id,
+        instance_id: layer.instance_id.clone(),
+        dataset_id: layer.dataset_id.clone(),
+        source_path: layer.source_path.clone(),
+        name: layer.name.clone(),
+        deformation: layer.deformation.clone(),
+    }
+}
+
+/// Record the committed edit outside the caller's view scope so a pipeline can read it back.
+fn persist_deformation(layers: &[LayerChannelSummary], layer_id: u64, reason: Option<String>) {
+    let Some(primary) = layers.iter().find(|layer| layer.layer_id == 0) else {
+        return;
+    };
+    let Some(target) = layers.iter().find(|layer| layer.layer_id == layer_id) else {
+        return;
+    };
+    if let Err(error) =
+        crate::deformation_store::save(&primary.dataset_id, deformation_export(target), reason)
+    {
+        eprintln!("could not persist the layer deformation: {error}");
+    }
+}
+
+/// Discard live edits and reload the layer dataset's displacement sidecar.
+pub(crate) async fn reload_dataset_layer_deformation(
+    State(state): State<DatasetImageGroupRouteState>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let edit = newvolim_protocol::LayerDeformationEdit {
+        field: None,
+        reason: None,
+    };
+    let layers = application(&state)
+        .set_layer_deformation(dataset, root, layer, edit, true)
+        .await
+        .map_err(application_error)?;
+    persist_deformation(&layers, layer, Some("reset to sidecar".into()));
+    Ok(Json(layers))
+}
+
+/// Pipeline export: the caller's live image layers plus every durable saved edit for views whose
+/// primary image is this dataset.
+pub(crate) async fn dataset_layer_deformations(
+    State(state): State<DatasetImageGroupRouteState>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<newvolim_protocol::LayerDeformationsResponse>, CanonicalApiError> {
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let session = state
+        .resolver
+        .sessions()
+        .session_for(&dataset, &root)
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let layers = session.layer_channels();
+    let primary = layers
+        .iter()
+        .find(|layer| layer.layer_id == 0)
+        .map(|layer| layer.dataset_id.clone())
+        .unwrap_or(dataset);
+    Ok(Json(newvolim_protocol::LayerDeformationsResponse {
+        live: layers.iter().map(deformation_export).collect(),
+        saved: crate::deformation_store::list(&primary),
+    }))
+}
+
 /// Apply the identity-keyed state of the complete image stack as one validated transaction.
 pub(crate) async fn set_dataset_image_display_state(
     State(state): State<DatasetImageGroupRouteState>,

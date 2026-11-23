@@ -15,7 +15,9 @@ pub fn display_groups(
         if layer.layer_id == 0
             || (companions.contains(&layer.dataset_id)
                 && layer.transform == primary.transform
-                && layer.visible == primary.visible)
+                && layer.visible == primary.visible
+                // A displaced layer is geometrically independent and owns its own controls.
+                && layer.deformation.is_none())
         {
             grouped.push(layer.clone());
         } else {
@@ -58,6 +60,7 @@ mod tests {
                 inverted: false,
             }],
             storage: None,
+            deformation: None,
         }
     }
     #[test]

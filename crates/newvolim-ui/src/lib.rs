@@ -65,6 +65,7 @@ pub mod plane_loading;
 pub mod plane_mapping;
 pub mod plane_renderer_model;
 mod plane_reslice;
+mod plane_warp;
 pub mod plate_domain;
 mod proofread_failure;
 pub mod property_ui;

@@ -203,7 +203,8 @@ fn retained_tiles_cover_viewport(tiles: &[RawPlaneTile], viewport: PlaneViewport
             matches!(
                 &tile.key,
                 RawTextureKey::Source {
-                    chunk: crate::plane_loading::PlaneSampleId::Reslice(_),
+                    chunk: crate::plane_loading::PlaneSampleId::Reslice(_)
+                        | crate::plane_loading::PlaneSampleId::Warp(_),
                     ..
                 }
             )
@@ -1023,6 +1024,7 @@ mod tests {
                 labels: Vec::new(),
                 label_content_revision: 4,
                 label_presentation_revision: 5,
+                warp_magnitude: 0,
             },
         }
     }
@@ -1069,6 +1071,7 @@ mod tests {
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             outline: false,
             label_presentation: None,
+            warp: None,
         }
     }
 

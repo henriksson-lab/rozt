@@ -52,6 +52,66 @@ pub(in crate::session) struct LayerDataset {
     pub(in crate::session) timeline: Vec<f64>,
     pub(in crate::session) time_unit: Option<String>,
     pub(in crate::session) time_visible: bool,
+    /// Optional B-spline displacement in this layer's own physical frame.
+    pub(in crate::session) deformation: Option<newvolim_protocol::LayerDeformation>,
+}
+
+/// Process-wide monotonic deformation revisions. Seeding from wall-clock time keeps revisions
+/// unique across server restarts, so browser resources keyed by revision never alias.
+pub(in crate::session) fn next_deformation_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(1)
+            .saturating_mul(1000);
+        AtomicU64::new(seed.max(1))
+    })
+    .fetch_add(1, Ordering::Relaxed)
+}
+
+/// Read a dataset's `bspline_displacement_v1` sidecar: `<root>/bspline_displacement_v1.json`,
+/// else the root group attribute `bspline_displacement_v1` (Zarr v3 `zarr.json` or v2
+/// `.zattrs`). An invalid document is reported and ignored rather than failing the layer.
+pub(in crate::session) fn load_deformation_sidecar(
+    root: &std::path::Path,
+) -> Option<newvolim_protocol::LayerDeformation> {
+    use newvolim_protocol::{BSplineDisplacementV1, BSPLINE_DISPLACEMENT_V1};
+    let file = root.join(format!("{BSPLINE_DISPLACEMENT_V1}.json"));
+    let value: Option<serde_json::Value> = if file.is_file() {
+        std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    } else {
+        ["zarr.json", ".zattrs"].iter().find_map(|name| {
+            let bytes = std::fs::read(root.join(name)).ok()?;
+            let document: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let attributes = document.get("attributes").unwrap_or(&document);
+            attributes.get(BSPLINE_DISPLACEMENT_V1).cloned()
+        })
+    };
+    let value = value?;
+    let field = match serde_json::from_value::<BSplineDisplacementV1>(value)
+        .map_err(|error| error.to_string())
+        .and_then(|field| field.validate().map(|()| field))
+    {
+        Ok(field) => field,
+        Err(error) => {
+            eprintln!(
+                "ignoring invalid {BSPLINE_DISPLACEMENT_V1} sidecar for {}: {error}",
+                root.display()
+            );
+            return None;
+        }
+    };
+    Some(newvolim_protocol::LayerDeformation {
+        revision: next_deformation_revision(),
+        origin: "sidecar".into(),
+        field,
+    })
 }
 
 pub(in crate::session) fn default_publication() -> PinnedDatasetVersion {
@@ -92,4 +152,17 @@ pub struct PalaceNativeScalarChannel {
     pub channel_axis: Option<u32>,
     pub time_axis: Option<u32>,
     pub spatial_axes_xyz: [u32; 3],
+    /// Optional B-spline displacement of this source, in Palace source-physical terms.
+    pub displacement: Option<NativeDisplacement>,
+}
+
+/// A layer's `bspline_displacement_v1` field expressed for Palace's raycaster: Palace samples
+/// sources in zero-origin physical coordinates (voxel centre `i` at `i * spacing`), so the field
+/// frame is that point plus the authored level-0 origin; field micrometres are converted into the
+/// source's authored unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeDisplacement {
+    pub field: newvolim_protocol::BSplineDisplacementV1,
+    pub physical_offset_xyz: [f64; 3],
+    pub unit_scale: f64,
 }
