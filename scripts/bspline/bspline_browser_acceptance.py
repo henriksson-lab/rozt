@@ -92,8 +92,11 @@ def reference_pane_image(
     layer_level: int,
     channel: int,
     field: bspline_v1.BSplineDisplacement | None,
+    placement: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Raw expected values (NaN outside the layer) for every pane backing pixel."""
+    """Raw expected values (NaN outside the layer) for every pane backing pixel. `placement` is
+    the layer's rigid placement (`rotationXyzw`, `translationXyz`): world = R local + t, with
+    local = translation + voxel * scale in the layer's corner convention."""
     axes = {"xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}[plane]
     h_axis, v_axis, c_axis = axes
     width, height = rect[2], rect[3]
@@ -115,7 +118,13 @@ def reference_pane_image(
     level0 = levels[0]
     level = levels[layer_level]
     half = level0["scale_xyz"][:, None] * 0.5
-    # Identity placement is asserted by the caller.
+    if placement:
+        x, y, z, w = placement["rotationXyzw"]
+        rotation = np.array([
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        world = rotation.T @ (world - np.asarray(placement["translationXyz"], float)[:, None])
     phys = world - half  # layer NGFF physical frame (voxel centre convention)
     if field is not None:
         d = field(phys[0], phys[1])
@@ -242,7 +251,7 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
 
 
 def compare_panes(client, scenes, canvas, reference, target, channel, window, field,
-                  save_images, tag, require_warp=True):
+                  save_images, tag, require_warp=True, placement=None):
     storage_levels = (target.get("storage") or {}).get("levels")
     panes = []
     for scene in scenes:
@@ -254,7 +263,7 @@ def compare_panes(client, scenes, canvas, reference, target, channel, window, fi
             level = min(level, int(storage_levels) - 1)
         raw, _ = reference_pane_image(
             scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
-            reference, target["sourcePath"], level, int(channel["sourceIndex"]), field)
+            reference, target["sourcePath"], level, int(channel["sourceIndex"]), field, placement)
         raw_identity, _ = reference_pane_image(
             scene["camera"], scene["rect"], semantic["plane"], int(semantic["cut"]),
             reference, target["sourcePath"], level, int(channel["sourceIndex"]), None)
@@ -317,7 +326,10 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                         const v=h&&(h.get?h.get('x-rozt-view'):h['x-rozt-view']);
                         if(v) globalThis.__roztViewScope=v; }
                       const m=String(input&&input.url||input).match(/[?&]viewScope=([^&]+)/);
-                      if(m) globalThis.__roztViewScope=decodeURIComponent(m[1]); } catch(_error) {}
+                      if(m) globalThis.__roztViewScope=decodeURIComponent(m[1]);
+                      if(/\/placement(\?|$)/.test(String(input&&input.url||input)))
+                        globalThis.__roztPlacementRequests=(globalThis.__roztPlacementRequests||0)+1;
+                    } catch(_error) {}
                 return fetch0(input,init); };
             })();"""},
         )
@@ -380,6 +392,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                                                           target, channel, window, field)
         if arguments.ribbon_check:
             report["ribbon"] = ribbon_check(client, arguments, origin)
+        if arguments.rigid_test:
+            report["rigid"] = rigid_test(client, arguments, origin, reference, target, channel, window)
         if arguments.select_test:
             report["selection"] = selection_test(client, arguments, origin, reference, target, channel, window)
         if arguments.clamp_test:
@@ -445,6 +459,47 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"Add field on the plain layer: {added}")
         if not r.get("knotsAfterAdd") or r.get("knotTitlesAfterAdd") != ["|D| = 0.0 µm"]:
             problems.append(f"knots after Add field: {r.get('knotsAfterAdd')} {r.get('knotTitlesAfterAdd')}")
+    rigid = report.get("rigid")
+    if arguments.rigid_test:
+        r = rigid or {}
+        if r.get("routing") != "Routing: rigid (whole layer)" or not r.get("gizmoRigid"):
+            problems.append(f"All selected: routing {r.get('routing')}, rigid gizmo {r.get('gizmoRigid')}")
+        expected_steps = {"translate": "move layer", "rotate": "rotate layer", "undo1": "undo", "undo2": "undo", "redo": "redo"}
+        for name, reason in expected_steps.items():
+            step = r.get(name) or {"error": "missing"}
+            if step.get("error"):
+                problems.append(f"rigid {name}: {step['error']}")
+                continue
+            if step["reason"] != reason:
+                problems.append(f"rigid {name}: reason {step['reason']}")
+            if step["fieldMaxDiffUm"] > 1e-9:
+                problems.append(f"rigid {name}: the field changed by {step['fieldMaxDiffUm']} um")
+            for pane in step["panes"]:
+                d = pane["displaced"]
+                if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                    problems.append(f"rigid {name} {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+            if not step["panes"]:
+                problems.append(f"rigid {name}: no warped pane compared")
+        t = (r.get("translate") or {}).get("translation")
+        e = r.get("expectedTranslationUm")
+        if not t or not e or abs(t[0] - e[0]) > 0.03 * abs(e[0]) + 50 or abs(t[1] - e[1]) > 0.03 * abs(e[1]) + 50 or abs(t[2]) > 1e-6:
+            problems.append(f"translation {t} vs expected {e}")
+        rot = r.get("rotate") or {}
+        if rot.get("angleDeg") is None or abs(rot["angleDeg"] - 25) > 1.5 or abs(abs(rot["axis"][2]) - 1) > 1e-6:
+            problems.append(f"rotation {rot.get('angleDeg')} about {rot.get('axis')}")
+        u1, u2, rd = (r.get(k) or {} for k in ("undo1", "undo2", "redo"))
+        close = lambda a, b: a is not None and b is not None and max(abs(x - y) for x, y in zip(a, b)) < 1e-6
+        if not close(u1.get("translation"), (r.get("translate") or {}).get("translation")) or (u1.get("angleDeg") or 0) > 1e-6:
+            problems.append(f"first Undo did not restore the translated placement: {u1.get('translation')} {u1.get('angleDeg')}")
+        if u2.get("translation") is None or max(abs(v) for v in u2["translation"]) > 1e-6 or (u2.get("angleDeg") or 0) > 1e-6:
+            problems.append(f"second Undo did not restore the identity placement: {u2.get('translation')}")
+        # Undo, Undo, Redo: the redo stack's top is the state the second Undo left (translated).
+        if not close(rd.get("translation"), (r.get("translate") or {}).get("translation")) or (rd.get("angleDeg") or 0) > 1e-6:
+            problems.append(f"Redo did not restore the translated placement: {rd.get('translation')}")
+        if r.get("routingNone") != "Routing: none selected" or r.get("routingWhole") != "Routing: rigid (whole layer)":
+            problems.append(f"routing readouts: {r.get('routingNone')} / {r.get('routingWhole')}")
+        if not r.get("readoutHidden") or not (r.get("readout") or "").startswith("placement t = "):
+            problems.append(f"Hide rigid readout: hidden {r.get('readoutHidden')}, shown {r.get('readout')}")
     sel = report.get("selection")
     if arguments.select_test:
         sel = sel or {}
@@ -785,6 +840,134 @@ def selection_test(client, arguments, origin, reference, target, channel, window
     return out
 
 
+def quaternion_angle_axis(q) -> tuple[float, list[float]]:
+    x, y, z, w = q
+    angle = 2 * np.degrees(np.arccos(np.clip(w, -1, 1)))
+    norm = np.sqrt(x * x + y * y + z * z)
+    axis = [x / norm, y / norm, z / norm] if norm > 1e-12 else [0.0, 0.0, 1.0]
+    if angle > 180:
+        angle, axis = 360 - angle, [-a for a in axis]
+    return float(angle), [float(a) for a in axis]
+
+
+def rigid_test(client, arguments, origin, reference, target, channel, window) -> dict[str, Any]:
+    """Whole-layer routing: with every knot selected the gizmo moves the layer's rigid placement
+    (field unchanged), saved atomically with the field; Undo/Redo restore both. Pixels are
+    checked against the oracle with the recorded placement."""
+    js = lambda expression, **kw: acc.evaluate(client, expression, **kw)
+    mouse = lambda kind, x, y, buttons=0: client.command("Input.dispatchMouseEvent", {
+        "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
+
+    def drag_path(points):
+        mouse("mousePressed", *points[0], 1)
+        for x, y in points[1:]:
+            mouse("mouseMoved", x, y, 1)
+            time.sleep(1 / 30)
+        mouse("mouseReleased", *points[-1], 0)
+
+    def saved():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+
+    def wait_saved(previous):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            record = saved()
+            if record and (previous is None or record["savedAtMs"] != previous["savedAtMs"]
+                           or record["layer"]["deformation"]["revision"] != previous["layer"]["deformation"]["revision"]):
+                return record
+            time.sleep(0.25)
+        return None
+
+    def button(text):
+        js(f"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==={json.dumps(text)}).click()""")
+
+    def gizmo():
+        return js(r"""(() => { const c=document.querySelector('.deformation-gizmo-centre'),
+          r=document.querySelector('.deformation-gizmo-ring'), g=document.querySelector('.deformation-gizmo');
+          if(!c||!r) return null; const a=c.getBoundingClientRect(), b=r.getBoundingClientRect();
+          return {x:a.left+a.width/2, y:a.top+a.height/2, ring:b.width/2, rigid:g.classList.contains('rigid')}; })()""")
+
+    sidecar = np.asarray(json.loads((pathlib.Path(target["sourcePath"]) / "bspline_displacement_v1.json").read_text())["ctrl_um"])
+
+    def check(name, record):
+        layer = record["layer"]
+        field = bspline_v1.BSplineDisplacement.from_json(layer["deformation"]["field"])
+        placement = layer.get("placement")
+        angle, axis = quaternion_angle_axis(placement["rotationXyzw"]) if placement else (None, None)
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        time.sleep(1.0)
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        canvas = canvas_image(client)
+        panes = compare_panes(client, latest_presented(diagnostics), canvas, reference, target, channel,
+                              window, field, arguments.save_images, f"rigid-{name}", placement=placement)
+        return {"reason": record.get("reason"), "fieldMaxDiffUm": float(np.abs(field.ctrl - sidecar).max()),
+                "translation": placement and placement["translationXyz"], "angleDeg": angle, "axis": axis,
+                "panes": panes}
+
+    out: dict[str, Any] = {}
+    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Select');
+      const i=l.querySelector('input'); if(!i.checked) i.click(); })()""")
+    button("All")
+    time.sleep(0.5)
+    out["routing"] = js("document.querySelector('.deformation-routing')?.textContent")
+    g = gizmo()
+    out["gizmoRigid"] = g and g["rigid"]
+    # Pixels per micrometre in the XY pane, from the renderer camera, for the expected translation.
+    scenes = latest_presented(acc.wait_for_renderer_quiescence(client, 3, arguments.timeout))
+    xy = next(s for s in scenes if s["semantic"]["plane"] == "xy")
+    um_per_px = [reference["scale_xyz"][0] / abs(xy["camera"][2]), reference["scale_xyz"][1] / abs(xy["camera"][5])]
+    previous = saved()
+    requests_before = js("globalThis.__roztPlacementRequests||0")
+    # Visible tissue in the XY pane during the drag, relative to before it (retained pixels).
+    left, top, width, height = xy["rect"]
+    tissue = lambda: int((canvas_image(client)[top:top + height, left:left + width].max(axis=-1) > 24).sum())
+    before_pixels = tissue()
+    visible = []
+    points = [(g["x"] + 20 * t / 12, g["y"] + 12 * t / 12) for t in range(13)]
+    mouse("mousePressed", *points[0], 1)
+    for x, y in points[1:]:
+        mouse("mouseMoved", x, y, 1)
+        time.sleep(1 / 30)
+        visible.append(tissue() / max(before_pixels, 1))
+    mouse("mouseReleased", *points[-1], 0)
+    out["translateVisibleFractionDuringDrag"] = [round(v, 3) for v in visible]
+    released = time.monotonic()
+    record = wait_saved(previous)
+    out["translateSavedAfterReleaseS"] = time.monotonic() - released
+    acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+    out["translateQuietAfterReleaseS"] = time.monotonic() - released
+    out["placementRequestsDuringDrag"] = js("globalThis.__roztPlacementRequests||0") - requests_before
+    out["translate"] = check("translate", record) if record else {"error": "not persisted"}
+    out["expectedTranslationUm"] = [20 * um_per_px[0], 12 * um_per_px[1]]
+    g = gizmo()
+    previous = saved()
+    angles = np.radians(np.linspace(0, -25, 26))
+    drag_path([(g["x"] + g["ring"] * np.cos(a), g["y"] + g["ring"] * np.sin(a)) for a in angles])
+    record = wait_saved(previous)
+    out["rotate"] = check("rotate", record) if record else {"error": "not persisted"}
+    for step, text in (("undo1", "Undo"), ("undo2", "Undo"), ("redo", "Redo")):
+        previous = saved()
+        button(text)
+        record = wait_saved(previous)
+        out[step] = check(step, record) if record else {"error": "not persisted"}
+    # Whole layer without a selection, and the placement readout.
+    button("None")
+    time.sleep(0.3)
+    out["routingNone"] = js("document.querySelector('.deformation-routing')?.textContent")
+    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Whole layer');
+      l.querySelector('input').click(); })()""")
+    time.sleep(0.3)
+    out["routingWhole"] = js("document.querySelector('.deformation-routing')?.textContent")
+    out["readoutHidden"] = js("!document.querySelector('.deformation-placement')")
+    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Hide rigid');
+      l.querySelector('input').click(); })()""")
+    time.sleep(0.3)
+    out["readout"] = js("document.querySelector('.deformation-placement')?.textContent")
+    return out
+
+
 def card_fold_state(client) -> dict[str, Any]:
     """The displaced layer card's fold status line: bound text, exceeds and clamped markers."""
     return acc.evaluate(client, r"""(() => {
@@ -1114,6 +1297,8 @@ def main() -> int:
                         help="--drag stays within the fold limit: it must not be clamped")
     parser.add_argument("--ribbon-check", action="store_true",
                         help="Deform tab: layer picker, card link, display options, Add field")
+    parser.add_argument("--rigid-test", action="store_true",
+                        help="whole-layer routing to the rigid placement, combined commits, undo/redo")
     parser.add_argument("--select-test", action="store_true",
                         help="knot selection, gizmo translate/rotate, fold-limited motion, typed move")
     parser.add_argument("--clamp-test", action="store_true",

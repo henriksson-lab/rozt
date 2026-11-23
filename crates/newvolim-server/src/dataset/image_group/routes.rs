@@ -243,6 +243,7 @@ fn deformation_export(layer: &LayerChannelSummary) -> newvolim_protocol::LayerDe
         source_path: layer.source_path.clone(),
         name: layer.name.clone(),
         deformation: layer.deformation.clone(),
+        placement: Some(layer.canonical_placement()),
     }
 }
 
@@ -270,6 +271,7 @@ pub(crate) async fn reload_dataset_layer_deformation(
     let edit = newvolim_protocol::LayerDeformationEdit {
         field: None,
         reason: None,
+        placement: None,
     };
     let layers = application(&state)
         .set_layer_deformation(dataset, root, layer, edit, true)

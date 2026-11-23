@@ -49,6 +49,7 @@ def main() -> int:
                              "sourcePath": layer["sourcePath"],
                              "revision": layer["deformation"]["revision"],
                              "origin": layer["deformation"]["origin"],
+                             "placement": layer.get("placement"),
                              "savedAtMs": record["savedAtMs"], "reason": record.get("reason"),
                              "primaryDatasetId": record["primaryDatasetId"]}
             documents.append((layer["instanceId"], field))

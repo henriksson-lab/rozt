@@ -245,3 +245,73 @@ Known gaps:
 - No snap settings.
 - Gizmo handles are drawn only in panes whose axes are the field's axes; XZ/YZ come with step 6.
 - The knot-drag path (no Select mode) keeps the per-knot clamp of the sampling-notes step 1.
+
+### Step 4: rigid routing (2026-11-23)
+
+Works:
+- **Routing.** A gizmo motion goes to the layer's rigid placement when it acts on every knot
+  (Select All, or the new **Whole layer** toggle, which needs no selection) and the layer may be
+  placed. The reference image is the fixed placement frame, so its motions always go to the
+  knots. Otherwise the motion goes to the knots (step 3).
+  - The ribbon shows "Routing: rigid (whole layer) / knots / none selected"; the gizmo is drawn
+    blue on the rigid route.
+- **Rigid route.** World translation, or rotation about the pane normal through the pivot as
+  displayed (`RigidPlacement::then` and `rotate_about`, composed after the current canonical
+  placement).
+  - Exact at any angle, with no fold limit; the field is unchanged in the layer frame.
+  - Typed dx, dy and angle on this route are world motions along the axes that carry the field's
+    axes.
+  - Live preview: placement mutations through the existing per-layer, coalescing scene-mutation
+    queue.
+- **Combined commit.** `PUT .../layers/{layer}/deformation` accepts an optional
+  `placement: ImageInstancePlacementEdit`.
+  - The server validates the placement first (same rules as the placement endpoint), applies
+    the field (fold-limit admission), then the placement; if the placement still fails, the
+    previous field is restored, so the commit is all or nothing.
+  - A gesture saves one record. `LayerDeformationExport.placement` (the canonical placement) is
+    now in live and saved records and in `history.jsonl`. `fetch_edits.py` writes it to the
+    `rozt` block, and Download JSON's provenance includes it.
+  - "Download + placement" writes `{"field": ..., "placement": ...}`.
+- **Undo and Redo** keep (field, placement) snapshots. A step whose placement differs is
+  committed with it.
+- **Hide rigid** (on by default) hides the placement readout; turned off, the ribbon shows
+  "placement t = (...), angle about (axis)".
+- The pixel oracle now applies a layer placement (world to layer local, R^T (w - t)).
+
+Evidence (same setup as steps 2-3), `bspline_browser_acceptance.py --rigid-test`:
+- Select All gives "Routing: rigid (whole layer)" and the rigid gizmo.
+- Gizmo translate of (20, 12) px: placement translation (1914.6, 1148.8, 0) um against
+  (1903.1, 1141.9) expected from the pane camera; the field is unchanged (0 um); reason "move
+  layer". Panes vs the oracle with that placement: 0.08 / 0.00 / 0.18 %.
+- Gizmo rotation of -25 deg on screen: 24.94 deg about -z, unlimited; field unchanged; panes
+  0.10 / 0.01 / 0.00 %.
+- Undo gives the translated placement exactly, Undo again gives identity (panes as initially:
+  0.04 / 0.44 / 0.20 %), and Redo gives the translated placement again. Each is one combined
+  record with field and placement.
+- "None" gives "Routing: none selected"; Whole layer gives "rigid". The readout is hidden by
+  default and shows "placement t = (1914.6, 1148.8, 0.0), 0.00 deg about (0, 0, 1)" when Hide
+  rigid is off.
+- During the translate drag, tissue pixels in the XY pane stayed at 0.999-1.004 of their
+  pre-drag count (no blanking), with 13 placement requests for 13 pointer samples. The record
+  was saved 0.26 s after release; the panes settled 1.76 s after release (warp re-plan for the
+  new placement).
+
+Regressions, all passing on this build:
+- `--select-test` (knot route): (765.8, -478.6) um, -5.83 deg "clamped at 96%", 1138 um
+  "clamped at 5%", typed 100.000 um.
+- `--drag --edit-actions --interaction`: all steps exact; input-to-present p95 19.2 ms.
+- `--clamp-test`, `--ribbon-check`, and the exceeding-sidecar run.
+- `bspline_3d_check.py`: x1 -11.71, x2 -23.10, y1 -11.75 px, unchanged.
+- Unit tests: protocol 106 (new: combined edit and export stay compatible with old bodies);
+  UI 182 passed plus the pre-existing facade failure.
+
+Known gaps:
+- Bake rigid into knots and Extract rigid from knots are not implemented. Extracting a rigid part
+  from a B-spline field is only exact away from the grid boundary, where the grid represents
+  affine maps; this needs a decision on how the boundary is treated.
+- Rigid preview costs one server placement mutation per pointer sample, and the warped panes
+  settle about 1.8 s after release; a client-side placement preview would make it immediate.
+- Typed rigid rotation uses the world axis normal to the field's axes; it does not follow a
+  placement that has already tilted the layer out of that plane.
+- The 3D view follows the placement through the existing path; the 3D check used identity
+  placement only.

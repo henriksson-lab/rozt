@@ -4,14 +4,17 @@
 //! stops coherently at the limit.
 
 use super::{
-    apply_local, commit, editable_layer, glyphs, hit_knot, pane_field_axes, push_undo,
-    reference_layer, DeformationEditor, LayerFrame,
+    apply_local, commit, commit_with_placement, current_placement, editable_layer, glyphs,
+    hit_knot, pane_field_axes, push_snapshot, push_undo, reference_layer, DeformationEditor,
+    LayerFrame, Snapshot,
 };
 use crate::app::application::session::Session;
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::plane_warp::{displayed_position, move_knots_fold_safe, KnotMotion};
 use leptos::prelude::*;
-use newvolim_protocol::{BSplineDisplacementV1, LayerChannelSummary, OrthogonalPlane as Plane};
+use newvolim_protocol::{
+    BSplineDisplacementV1, LayerChannelSummary, OrthogonalPlane as Plane, RigidPlacement,
+};
 use std::collections::BTreeSet;
 
 /// Gizmo geometry in screen pixels.
@@ -35,6 +38,14 @@ pub(in crate::app) enum SelectionEdit {
     Invert,
     Grow,
     Shrink,
+}
+
+/// Where a gizmo motion goes: the knots of the field, or the layer's rigid placement (the whole
+/// layer moves exactly, at any angle, and the field is unchanged in the layer frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Routing {
+    Knots,
+    Rigid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +84,70 @@ pub(super) enum Gesture {
         grab: [f64; 2],
         moved: bool,
     },
+    /// A whole-layer gizmo motion routed to the rigid placement.
+    Rigid {
+        pointer_id: i32,
+        plane: Plane,
+        layer_id: u64,
+        rotate: bool,
+        start_field: BSplineDisplacementV1,
+        start_pose: RigidPlacement,
+        /// Pivot and pointer at the start, world coordinates.
+        pivot_world: [f64; 3],
+        grab_world: [f64; 3],
+        last_pose: RigidPlacement,
+        moved: bool,
+    },
+}
+
+/// The knots a gizmo acts on: every knot when "Whole layer" is on, else the selection.
+fn effective_selection(
+    editor: DeformationEditor,
+    field: &BSplineDisplacementV1,
+    selected: BTreeSet<(usize, usize)>,
+    tracked: bool,
+) -> BTreeSet<(usize, usize)> {
+    let whole = if tracked { editor.whole_layer.get() } else { editor.whole_layer.get_untracked() };
+    if whole {
+        (0..field.ny()).flat_map(|i| (0..field.nx()).map(move |j| (i, j))).collect()
+    } else {
+        selected
+    }
+}
+
+/// Rigid when the gizmo acts on every knot of a layer that may be placed (the reference image is
+/// the fixed placement frame, so its motions always go to the knots).
+fn route(layer: &LayerChannelSummary, field: &BSplineDisplacementV1, knots: &BTreeSet<(usize, usize)>) -> Routing {
+    let movable = layer.layer_id != 0 && layer.instance_id != "primary";
+    if movable && !knots.is_empty() && knots.len() == field.nx() * field.ny() {
+        Routing::Rigid
+    } else {
+        Routing::Knots
+    }
+}
+
+/// Routing of the active layer's gizmo (reactive), `None` without a selection.
+pub(in crate::app) fn routing(session: Session, editor: DeformationEditor) -> Option<Routing> {
+    let wanted = editor.target.get();
+    let layer = session
+        .resources
+        .workspace()
+        .layers
+        .with(|layers| editable_layer(layers, wanted.as_deref()).cloned())?;
+    let field = layer.deformation.as_ref()?.field.clone();
+    let knots = effective_selection(editor, &field, selected_for(editor, &layer.instance_id), true);
+    (!knots.is_empty()).then(|| route(&layer, &field, &knots))
+}
+
+/// World rotation (quaternion xyzw) by `angle` in a pane's (h, v) world plane, i.e. about the
+/// axis `e_h x e_v`.
+fn plane_rotation(plane_axes: (usize, usize, usize), angle: f64) -> [f64; 4] {
+    let (h, v, c) = plane_axes;
+    let sign = if matches!((h, v), (0, 1) | (1, 2) | (2, 0)) { 1.0 } else { -1.0 };
+    let half = 0.5 * angle;
+    let mut q = [0.0, 0.0, 0.0, half.cos()];
+    q[c] = sign * half.sin();
+    q
 }
 
 /// The layer the selection tools act on, with its reference layer and field.
@@ -160,7 +235,7 @@ pub(super) fn begin(
     pane_field_axes(&target.field, plane)?;
     let instance = target.layer.instance_id.clone();
     let frame = LayerFrame::new(&target.layer, &target.reference, plane, viewport.cut);
-    let selected = selected_untracked(editor, &instance);
+    let selected = effective_selection(editor, &target.field, selected_untracked(editor, &instance), false);
     if let Some(pivot) = pivot(&target.field, editor.pivot.get_untracked(), &instance, &selected) {
         let pivot_pane = frame.pane_point(target.axes, pivot);
         let pixel = viewport.isotropic_pixel_radius(1.0).max(1e-12);
@@ -172,6 +247,25 @@ pub(super) fn begin(
         } else {
             None
         };
+        if let Some(kind) = kind.filter(|kind| *kind != GizmoKind::Pivot) {
+            if route(&target.layer, &target.field, &selected) == Routing::Rigid {
+                let start_pose = target.layer.canonical_placement();
+                editor.limited.set(None);
+                editor.gesture.set_value(Some(Gesture::Rigid {
+                    pointer_id,
+                    plane,
+                    layer_id: target.layer.layer_id,
+                    rotate: kind == GizmoKind::Rotate,
+                    start_field: target.field.clone(),
+                    start_pose,
+                    pivot_world: frame.world(pivot_pane),
+                    grab_world: frame.world(at),
+                    last_pose: start_pose,
+                    moved: false,
+                }));
+                return Some(true);
+            }
+        }
         if let Some(kind) = kind {
             let knots: Vec<(usize, usize)> = selected.iter().copied().collect();
             let displayed = knots
@@ -313,6 +407,48 @@ pub(super) fn drag(
             *moved = true;
             apply_local(session, editor, *layer_id, field);
         }
+        Gesture::Rigid {
+            pointer_id: owner,
+            plane: gizmo_plane,
+            layer_id,
+            rotate,
+            start_pose,
+            pivot_world,
+            grab_world,
+            last_pose,
+            moved,
+            ..
+        } => {
+            if *owner != pointer_id || *gizmo_plane != plane {
+                return true;
+            }
+            let Some(target) = target(session, editor) else {
+                return true;
+            };
+            // World coordinates do not depend on the moving layer's placement.
+            let frame = LayerFrame::new(&target.layer, &target.reference, plane, viewport.cut);
+            let now = frame.world(at);
+            let pose = if *rotate {
+                let (h, v, _) = plane.axes();
+                let angle = (now[v] - pivot_world[v]).atan2(now[h] - pivot_world[h])
+                    - (grab_world[v] - pivot_world[v]).atan2(grab_world[h] - pivot_world[h]);
+                start_pose.rotate_about(plane_rotation(plane.axes(), angle), *pivot_world)
+            } else {
+                RigidPlacement::new(
+                    [0.0, 0.0, 0.0, 1.0],
+                    std::array::from_fn(|d| now[d] - grab_world[d]),
+                )
+                .and_then(|delta| start_pose.then(delta))
+            };
+            if let Ok(pose) = pose {
+                if pose != *last_pose {
+                    *last_pose = pose;
+                    *moved = true;
+                    // Live preview through the coalescing scene mutation queue.
+                    session.set_image_placement(*layer_id, pose, false);
+                }
+            }
+        }
     }
     editor.gesture.set_value(Some(gesture));
     true
@@ -349,6 +485,17 @@ pub(super) fn end(session: Session, editor: DeformationEditor, pointer_id: i32) 
             }
             store_selection(editor, &instance, knots);
         }
+        Gesture::Rigid { pointer_id: owner, layer_id, rotate, start_field, start_pose, last_pose, moved, .. } => {
+            if owner != pointer_id {
+                return true;
+            }
+            editor.gesture.set_value(None);
+            if moved {
+                push_snapshot(session, editor, layer_id, Snapshot { field: start_field.clone(), placement: start_pose });
+                let reason = if rotate { "rotate layer" } else { "move layer" };
+                commit_with_placement(session, editor, layer_id, start_field, last_pose, reason);
+            }
+        }
         Gesture::Gizmo { pointer_id: owner, layer_id, kind, start, moved, .. } => {
             if owner != pointer_id {
                 return true;
@@ -383,11 +530,17 @@ pub(super) fn cancel(session: Session, editor: DeformationEditor) -> bool {
     };
     editor.gesture.set_value(None);
     editor.rect.set(None);
-    if let Gesture::Gizmo { layer_id, start, moved: true, kind, .. } = gesture {
-        if kind != GizmoKind::Pivot {
-            apply_local(session, editor, layer_id, start);
+    match gesture {
+        Gesture::Gizmo { layer_id, start, moved: true, kind, .. } => {
+            if kind != GizmoKind::Pivot {
+                apply_local(session, editor, layer_id, start);
+            }
+            editor.limited.set(None);
         }
-        editor.limited.set(None);
+        Gesture::Rigid { layer_id, start_pose, moved: true, .. } => {
+            session.set_image_placement(layer_id, start_pose, false);
+        }
+        _ => {}
     }
     true
 }
@@ -477,11 +630,41 @@ pub(in crate::app) fn apply_numeric_motion(session: Session, translate: [f64; 2]
         return;
     };
     let instance = target.layer.instance_id.clone();
-    let selected = selected_untracked(editor, &instance);
+    let selected = effective_selection(editor, &target.field, selected_untracked(editor, &instance), false);
     let Some(pivot) = pivot(&target.field, editor.pivot.get_untracked(), &instance, &selected) else {
         session.fail("Select knots first");
         return;
     };
+    if route(&target.layer, &target.field, &selected) == Routing::Rigid {
+        // World motion: translation along the world axes that carry the field's axes, rotation
+        // about the world axis normal to them, through the pivot as currently displayed.
+        let [a, b] = target.axes;
+        let Some(c) = (0..3).find(|axis| *axis != a && *axis != b) else {
+            return;
+        };
+        let start_pose = target.layer.canonical_placement();
+        let scale = target.layer.transform.scale;
+        let mut local = [0.0; 3];
+        local[a] = pivot[0] + 0.5 * scale[a];
+        local[b] = pivot[1] + 0.5 * scale[b];
+        let pivot_world = target.layer.transform.placement.transform_point(local);
+        let mut delta = [0.0; 3];
+        delta[a] = translate[0];
+        delta[b] = translate[1];
+        let pose = start_pose
+            .rotate_about(plane_rotation((a, b, c), angle_degrees.to_radians()), pivot_world)
+            .and_then(|pose| pose.then(RigidPlacement::new([0.0, 0.0, 0.0, 1.0], delta)?));
+        match pose {
+            Ok(pose) => {
+                let layer_id = target.layer.layer_id;
+                push_snapshot(session, editor, layer_id, Snapshot { field: target.field.clone(), placement: start_pose });
+                let reason = if angle_degrees != 0.0 { "rotate layer" } else { "move layer" };
+                commit_with_placement(session, editor, layer_id, target.field, pose, reason);
+            }
+            Err(error) => session.fail(error),
+        }
+        return;
+    }
     let knots: Vec<(usize, usize)> = selected.into_iter().collect();
     let displayed: Vec<[f64; 2]> = knots
         .iter()
@@ -524,16 +707,17 @@ pub(super) fn overlay_extras(
         let field = &deformation.field;
         pane_field_axes(field, plane)?;
         let axes = field.axis_indices().ok()?;
-        let selected = selected_for(editor, &layer.instance_id);
+        let selected = effective_selection(editor, field, selected_for(editor, &layer.instance_id), true);
         let centre = pivot(field, editor.pivot.get(), &layer.instance_id, &selected)?;
+        let rigid = route(layer, field, &selected) == Routing::Rigid;
         let frame = LayerFrame::new(layer, reference, plane, cut);
         let [x, y] = frame.pane_point(axes, centre);
         let arm = GIZMO_CENTRE_PX * pixel;
         let ring = GIZMO_RING_PX * pixel;
         let limited = editor.limited.get().is_some();
-        let colour = if limited { "#e8a33d" } else { "#ffd54a" };
+        let colour = if limited { "#e8a33d" } else if rigid { "#7fd4ff" } else { "#ffd54a" };
         Some(view! {
-            <g class="deformation-gizmo" class:limited=limited>
+            <g class="deformation-gizmo" class:limited=limited class:rigid=rigid>
                 <circle class="deformation-gizmo-ring" cx=x cy=y r=ring fill="none" stroke=colour
                     stroke-opacity="0.85" stroke-width=2.0 * pixel/>
                 <circle cx=x + ring cy=y r=3.5 * pixel fill=colour/>

@@ -454,6 +454,10 @@ pub struct LayerDeformationEdit {
     /// Optional free text for the audit file, e.g. `knot drag`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Optional rigid placement applied in the same commit (a gesture that changes both the
+    /// field and the placement is saved atomically; validated like the placement endpoint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::ImageInstancePlacementEdit>,
 }
 
 /// Export record for pipelines: every image layer with its stable identity and displacement.
@@ -466,6 +470,10 @@ pub struct LayerDeformationExport {
     pub source_path: String,
     pub name: String,
     pub deformation: Option<LayerDeformation>,
+    /// The instance's canonical rigid placement when the record was made (world from the layer's
+    /// own physical frame); absent for records written before placements were exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::RigidPlacement>,
 }
 
 /// A durable record of the last committed edit of one image instance, independent of the
@@ -668,6 +676,31 @@ mod tests {
         let (restored, clamped) = sidecar.clone().admit_edit(Some(&admitted), Some(&sidecar)).unwrap();
         assert!(!clamped);
         assert_eq!(restored, sidecar);
+    }
+
+    #[test]
+    fn combined_edit_and_export_keep_old_bodies_valid() {
+        let old: LayerDeformationEdit =
+            serde_json::from_str(r#"{"field": null, "reason": "knot drag"}"#).unwrap();
+        assert_eq!(old.placement, None);
+        let placement = crate::RigidPlacement::new([0.0, 0.0, 0.2, 0.98], [10.0, -5.0, 0.0]).unwrap();
+        let combined = LayerDeformationEdit {
+            field: Some(example()),
+            reason: Some("rotate layer".into()),
+            placement: Some(crate::ImageInstancePlacementEdit {
+                placement,
+                source_revision: "rev".into(),
+                physical_unit: "micrometer".into(),
+            }),
+        };
+        let wire = serde_json::to_value(&combined).unwrap();
+        assert_eq!(wire["placement"]["sourceRevision"], "rev");
+        assert_eq!(serde_json::from_value::<LayerDeformationEdit>(wire).unwrap(), combined);
+        let export: LayerDeformationExport = serde_json::from_str(
+            r#"{"layerId": 3, "instanceId": "upper", "datasetId": "d", "sourcePath": "/p", "name": "n", "deformation": null}"#,
+        )
+        .unwrap();
+        assert_eq!(export.placement, None);
     }
 
     #[test]

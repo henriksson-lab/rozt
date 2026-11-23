@@ -10,7 +10,8 @@ use crate::app::services::http_client::{post_route, put_route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
-    BSplineDisplacementV1, LayerChannelSummary, LayerDeformation, BSPLINE_MAX_JACOBIAN_ENTRY,
+    BSplineDisplacementV1, ImageInstancePlacementEdit, LayerChannelSummary, LayerDeformation,
+    RigidPlacement, BSPLINE_MAX_JACOBIAN_ENTRY,
     LayerDeformationEdit, LayerTransformValue, OrthogonalPlane as Plane,
 };
 use crate::plane_warp::{displayed_position, solve_knot_fold_safe};
@@ -19,14 +20,21 @@ use std::collections::HashMap;
 mod selection;
 
 pub(in crate::app) use selection::{
-    apply_numeric_motion, reset_pivot, selection_count, selection_limited, set_selection,
-    KnotModifiers, SelectionEdit,
+    apply_numeric_motion, reset_pivot, routing, selection_count, selection_limited,
+    set_selection, KnotModifiers, Routing, SelectionEdit,
 };
 
 const MAX_UNDO: usize = 128;
 const MAX_DRAWN_KNOTS: usize = 4096;
 /// Browser-local revisions live in a disjoint range from server revisions.
 const LOCAL_REVISION_BASE: u64 = 1 << 62;
+
+/// One undo/redo state of a displaced layer: its field and its canonical rigid placement.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    field: BSplineDisplacementV1,
+    placement: RigidPlacement,
+}
 
 #[derive(Clone, Debug)]
 struct KnotDrag {
@@ -56,7 +64,7 @@ pub(in crate::app) struct DeformationEditor {
     open_requests: RwSignal<u64>,
     /// Incremented whenever an undo or redo stack changes (button state).
     history: RwSignal<u64>,
-    redo: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
+    redo: StoredValue<HashMap<String, Vec<Snapshot>>, LocalStorage>,
     /// Knot selection tools (rectangle select and the move/rotate gizmo) are active.
     select_mode: RwSignal<bool>,
     /// Selected knots `(i, j)` of one instance's field.
@@ -68,12 +76,16 @@ pub(in crate::app) struct DeformationEditor {
     /// Fraction of the latest gizmo motion that the fold limit allowed (`None` = not limited).
     limited: RwSignal<Option<f64>>,
     gesture: StoredValue<Option<selection::Gesture>, LocalStorage>,
+    /// Treat the gizmo as acting on the whole layer (routed to the rigid placement).
+    whole_layer: RwSignal<bool>,
+    /// Hide the rigid placement readout: the user works as if there were only knots.
+    hide_rigid: RwSignal<bool>,
     hovered: RwSignal<Option<(u64, usize, usize)>>,
     /// `(instance, i, j)` of a knot held at the fold limit by the latest drag.
     clamped: RwSignal<Option<(String, usize, usize)>>,
     /// Per-layer undo stacks keyed by [`undo_key`] (primary dataset and image instance), not
     /// by layer id: scene reinstalls renumber layer ids between an edit and its undo.
-    undo: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
+    undo: StoredValue<HashMap<String, Vec<Snapshot>>, LocalStorage>,
     drag: StoredValue<Option<KnotDrag>, LocalStorage>,
     local_revision: StoredValue<u64, LocalStorage>,
     commit_sequence: StoredValue<u64, LocalStorage>,
@@ -97,6 +109,8 @@ impl DeformationEditor {
             rect: RwSignal::new(None),
             limited: RwSignal::new(None),
             gesture: StoredValue::new_local(None),
+            whole_layer: RwSignal::new(false),
+            hide_rigid: RwSignal::new(true),
             hovered: RwSignal::new(None),
             clamped: RwSignal::new(None),
             undo: StoredValue::new_local(HashMap::new()),
@@ -206,6 +220,25 @@ impl DeformationEditor {
         self.knot_size.set(value.clamp(0.25, 4.0));
     }
 
+    pub(in crate::app) fn whole_layer(self) -> bool {
+        self.whole_layer.get()
+    }
+
+    pub(in crate::app) fn set_whole_layer(self, value: bool) {
+        self.whole_layer.set(value);
+        if value {
+            self.edit.set(true);
+        }
+    }
+
+    pub(in crate::app) fn hide_rigid(self) -> bool {
+        self.hide_rigid.get()
+    }
+
+    pub(in crate::app) fn set_hide_rigid(self, value: bool) {
+        self.hide_rigid.set(value);
+    }
+
     pub(in crate::app) fn select_mode(self) -> bool {
         self.select_mode.get()
     }
@@ -241,6 +274,15 @@ impl LayerFrame {
             axes: plane.axes(),
             cut: f64::from(cut) + 0.5,
         }
+    }
+
+    /// Pane point to world (scene physical) coordinates, the frame rigid placements act in.
+    fn world(self, pane: [f64; 2]) -> [f64; 3] {
+        let mut voxel = [0.0; 3];
+        voxel[self.axes.0] = pane[0];
+        voxel[self.axes.1] = pane[1];
+        voxel[self.axes.2] = self.cut;
+        self.reference.voxel_to_world(voxel)
     }
 
     /// Pane point to the field's two-axis physical coordinates.
@@ -774,33 +816,50 @@ fn push_undo(
     layer_id: u64,
     field: BSplineDisplacementV1,
 ) {
-    // A new edit starts a new branch: the redo history of this layer no longer applies.
+    let placement = current_placement(session, layer_id).unwrap_or(RigidPlacement::IDENTITY);
+    push_snapshot(session, editor, layer_id, Snapshot { field, placement });
+}
+
+/// Record the state before an edit. A new edit starts a new branch: the layer's redo history
+/// no longer applies.
+fn push_snapshot(session: Session, editor: DeformationEditor, layer_id: u64, snapshot: Snapshot) {
     let Some(key) = undo_key(session, layer_id) else {
         return;
     };
     editor.redo.update_value(|redo| {
         redo.remove(&key);
     });
-    push_history(editor.undo, key, field);
+    push_history(editor.undo, key, snapshot);
     editor.history.update(|value| *value += 1);
 }
 
 fn push_history(
-    stacks: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
+    stacks: StoredValue<HashMap<String, Vec<Snapshot>>, LocalStorage>,
     key: String,
-    field: BSplineDisplacementV1,
+    snapshot: Snapshot,
 ) {
     stacks.update_value(|stacks| {
         let stack = stacks.entry(key).or_default();
-        stack.push(field);
+        stack.push(snapshot);
         if stack.len() > MAX_UNDO {
             stack.remove(0);
         }
     });
 }
 
-/// Pop the newest grid of `from` for this layer, push the current grid onto `to`, show and
-/// commit the popped grid (Undo: from = undo, to = redo; Redo: the reverse).
+/// The layer's canonical rigid placement (world from its own physical frame).
+fn current_placement(session: Session, layer_id: u64) -> Option<RigidPlacement> {
+    session.resources.workspace().layers.with_untracked(|layers| {
+        layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .map(LayerChannelSummary::canonical_placement)
+    })
+}
+
+/// Pop the newest state of `from` for this layer, push the current state onto `to`, show and
+/// commit the popped state (Undo: from = undo, to = redo; Redo: the reverse). A state with a
+/// different placement is committed together with it.
 fn step_history(session: Session, layer_id: u64, redo: bool) {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return;
@@ -813,16 +872,22 @@ fn step_history(session: Session, layer_id: u64, redo: bool) {
     from.update_value(|stacks| {
         previous = stacks.get_mut(&key).and_then(Vec::pop);
     });
-    let Some(field) = previous else {
+    let Some(snapshot) = previous else {
         return;
     };
-    if let Some(current) = current_field(session, layer_id) {
-        push_history(to, key, current);
+    let placement_now = current_placement(session, layer_id).unwrap_or(RigidPlacement::IDENTITY);
+    if let Some(field) = current_field(session, layer_id) {
+        push_history(to, key, Snapshot { field, placement: placement_now });
     }
     editor.history.update(|value| *value += 1);
     editor.clamped.set(None);
-    apply_local(session, editor, layer_id, field.clone());
-    commit(session, editor, layer_id, Some(field), if redo { "redo" } else { "undo" });
+    apply_local(session, editor, layer_id, snapshot.field.clone());
+    let reason = if redo { "redo" } else { "undo" };
+    if snapshot.placement != placement_now {
+        commit_with_placement(session, editor, layer_id, snapshot.field, snapshot.placement, reason);
+    } else {
+        commit(session, editor, layer_id, Some(snapshot.field), reason);
+    }
 }
 
 /// Show `field` immediately with a browser-local revision; the server is not contacted.
@@ -847,6 +912,55 @@ fn commit(
     field: Option<BSplineDisplacementV1>,
     reason: &str,
 ) {
+    commit_edit(session, editor, layer_id, field, None, reason);
+}
+
+/// Commit a field and a rigid placement together (one atomic server commit and durable record).
+/// The placement also goes through the scene mutation queue, which re-admits the layer in every
+/// renderer; both carry the same pose, so their order does not matter.
+fn commit_with_placement(
+    session: Session,
+    editor: DeformationEditor,
+    layer_id: u64,
+    field: BSplineDisplacementV1,
+    placement: RigidPlacement,
+    reason: &str,
+) {
+    session.set_image_placement(layer_id, placement, false);
+    let Some(edit) = placement_edit(session, layer_id, placement) else {
+        return;
+    };
+    commit_edit(session, editor, layer_id, Some(field), Some(edit), reason);
+}
+
+fn placement_edit(
+    session: Session,
+    layer_id: u64,
+    placement: RigidPlacement,
+) -> Option<ImageInstancePlacementEdit> {
+    let source_revision = session.resources.workspace().layers.with_untracked(|layers| {
+        layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .map(|layer| layer.source_revision.clone())
+    })?;
+    Some(ImageInstancePlacementEdit {
+        placement,
+        source_revision,
+        physical_unit: session.resources.workspace().spatial_units.get_untracked()[0]
+            .clone()
+            .unwrap_or_default(),
+    })
+}
+
+fn commit_edit(
+    session: Session,
+    editor: DeformationEditor,
+    layer_id: u64,
+    field: Option<BSplineDisplacementV1>,
+    placement: Option<ImageInstancePlacementEdit>,
+    reason: &str,
+) {
     let Some(dataset) = session.identity.dataset().get_untracked() else {
         return;
     };
@@ -857,6 +971,7 @@ fn commit(
     let edit = LayerDeformationEdit {
         field,
         reason: Some(reason.to_owned()),
+        placement,
     };
     spawn_local(async move {
         let path = newvolim_api_contracts::endpoints::DatasetLayerPath {
@@ -955,6 +1070,32 @@ pub(in crate::app) fn download_field(session: Session, layer_id: u64) {
     }
 }
 
+/// Download the layer's field and its canonical rigid placement in one JSON document:
+/// `{"field": <bspline_displacement_v1 with provenance>, "placement": RigidPlacement}`.
+pub(in crate::app) fn download_field_with_placement(session: Session, layer_id: u64) {
+    let layers = session.resources.workspace().layers.get_untracked();
+    let Some(layer) = layers.iter().find(|layer| layer.layer_id == layer_id) else {
+        return;
+    };
+    let file_name = format!("{}.field_and_placement.json", layer.instance_id);
+    let document = export_document(layer)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|field| {
+            serde_json::to_string_pretty(&serde_json::json!({
+                "field": field,
+                "placement": layer.canonical_placement(),
+            }))
+            .ok()
+        });
+    match document
+        .ok_or_else(|| "no deformation".to_owned())
+        .and_then(|text| download_text(&file_name, &text))
+    {
+        Ok(()) => session.shell.status("Deformation and placement downloaded"),
+        Err(message) => session.fail(message),
+    }
+}
+
 /// The current workspace layer id of an image instance.
 pub(in crate::app) fn current_layer_id(session: Session, instance_id: &str) -> Option<u64> {
     session
@@ -1024,6 +1165,7 @@ pub(in crate::app) fn export_document(layer: &LayerChannelSummary) -> Option<Str
             "sourceRevision": layer.source_revision,
             "revision": deformation.revision,
             "origin": deformation.origin,
+            "placement": layer.canonical_placement(),
             "exportedAtMs": js_sys::Date::now() as u64,
         }),
     );

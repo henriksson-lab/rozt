@@ -5,8 +5,9 @@
 use crate::app::application::session::Session;
 use crate::app::features::deformation::{
     add_field, apply_numeric_motion, current_layer_id, download_field, editable_layer,
-    field_status, redo, reset_pivot, reset_to_file, selection_count, selection_limited,
-    set_selection, undo, zero_field, DeformationEditor, SelectionEdit,
+    download_field_with_placement, field_status, redo, reset_pivot, reset_to_file, routing,
+    selection_count, selection_limited, set_selection, undo, zero_field, DeformationEditor,
+    Routing, SelectionEdit,
 };
 use crate::app::view::ribbon::RibbonGroup;
 use leptos::prelude::*;
@@ -21,6 +22,24 @@ fn active_instance(session: Session, editor: DeformationEditor) -> Option<String
             .filter(|target| layers.iter().any(|layer| layer.instance_id == *target))
             .map(str::to_owned)
             .or_else(|| editable_layer(layers, None).map(|layer| layer.instance_id.clone()))
+    })
+}
+
+/// The active layer's canonical rigid placement as text: translation and rotation (axis, angle).
+fn placement_readout(session: Session, editor: DeformationEditor) -> Option<String> {
+    let instance = active_instance(session, editor)?;
+    session.resources.workspace().layers.with(|layers| {
+        let layer = layers.iter().find(|layer| layer.instance_id == instance)?;
+        let pose = layer.canonical_placement();
+        let [x, y, z, w] = pose.rotation_xyzw;
+        let angle = 2.0 * w.clamp(-1.0, 1.0).acos().to_degrees();
+        let norm = (x * x + y * y + z * z).sqrt();
+        let axis = if norm > 1e-12 { [x / norm, y / norm, z / norm] } else { [0.0, 0.0, 1.0] };
+        let t = pose.translation_xyz;
+        Some(format!(
+            "placement t = ({:.1}, {:.1}, {:.1}), {:.2}° about ({:.2}, {:.2}, {:.2})",
+            t[0], t[1], t[2], angle, axis[0], axis[1], axis[2]
+        ))
     })
 }
 
@@ -106,6 +125,20 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                     on:click=move |_| apply_numeric_motion(session, [0.0, 0.0], angle.get_untracked())>"Rotate"</button>
                 <button class="plain-button" title="Put the gizmo back at the selection's centroid (Alt-drag its centre to move it)"
                     on:click=move |_| reset_pivot(editor)>"Reset pivot"</button>
+                <label title="The gizmo acts on the whole layer: motions go to its rigid placement (exact at any angle; the field is unchanged in the layer frame). Selecting all knots does the same.">
+                    <input type="checkbox" prop:checked=move || editor.whole_layer() disabled=move || !has_field()
+                        on:change=move |ev| editor.set_whole_layer(event_target_checked(&ev))/>"Whole layer"</label>
+                <label title="Hide the rigid placement readout and work as if there were only knots">
+                    <input type="checkbox" prop:checked=move || editor.hide_rigid()
+                        on:change=move |ev| editor.set_hide_rigid(event_target_checked(&ev))/>"Hide rigid"</label>
+                <span class="ribbon-note deformation-routing">{move || match routing(session, editor) {
+                    Some(Routing::Rigid) => "Routing: rigid (whole layer)",
+                    Some(Routing::Knots) => "Routing: knots",
+                    None => "Routing: none selected",
+                }}</span>
+                {move || (!editor.hide_rigid()).then(|| placement_readout(session, editor)).flatten().map(|text| view! {
+                    <span class="ribbon-note deformation-placement">{text}</span>
+                })}
                 {move || selection_limited(editor).map(|fraction| view! {
                     <span class="ribbon-note deformation-clamped" style="color:#e8a33d">
                         {format!("clamped at {:.0}% (fold limit)", 100.0 * fraction)}</span>
@@ -141,6 +174,8 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                 <button class="plain-button" disabled=move || !has_field() on:click=move |_| act(zero_field)>"Zero"</button>
                 <button class="plain-button" title="Download the edited control grid (bspline_displacement_v1)"
                     disabled=move || !has_field() on:click=move |_| act(download_field)>"Download JSON"</button>
+                <button class="plain-button" title="Download the control grid and the layer's rigid placement in one JSON"
+                    disabled=move || !has_field() on:click=move |_| act(download_field_with_placement)>"Download + placement"</button>
             </RibbonGroup>
             <RibbonGroup label="Field">
                 <span class="ribbon-note">{move || match instance() {

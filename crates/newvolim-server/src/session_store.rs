@@ -601,12 +601,44 @@ impl SessionStore {
             .get_mut(&self.stable_session_key(root)?)
             .ok_or("portable session vanished while deforming an image")?;
         let layer = newvolim_scene::LayerId(layer_id);
+        // A combined edit validates the placement before anything changes, then applies the
+        // field and the placement; if the placement still fails, the previous field is restored,
+        // so the commit is all or nothing.
+        let placement = match edit.placement.as_ref().filter(|_| !reload) {
+            Some(placement) => {
+                let layers = session.layer_channels();
+                let target = layers
+                    .iter()
+                    .find(|l| l.layer_id == layer_id)
+                    .ok_or("image instance is absent")?;
+                if target.source_revision != placement.source_revision {
+                    return Err("image source revision changed; refresh before placing it".into());
+                }
+                Some(validated_image_placement(session, layer_id, placement)?)
+            }
+            None => None,
+        };
+        let previous = session
+            .layer_channels()
+            .into_iter()
+            .find(|l| l.layer_id == layer_id)
+            .and_then(|l| l.deformation);
         if reload {
             session.reload_image_layer_deformation(layer)
         } else {
             session.edit_image_layer_deformation(layer, edit.field)
         }
         .map_err(|e| e.to_string())?;
+        if let Some(pose) = placement {
+            if let Err(error) = session.set_image_layer_placement(layer, pose) {
+                let _ = session.set_image_layer_deformation(
+                    layer,
+                    previous.as_ref().map(|d| d.field.clone()),
+                    previous.as_ref().map_or("edited", |d| d.origin.as_str()),
+                );
+                return Err(error.to_string());
+            }
+        }
         Ok(session.layer_channels())
     }
 
