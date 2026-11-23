@@ -193,3 +193,55 @@ Known gaps:
 - The Field readout can scroll off the right edge of the ribbon at about 1300 px.
 - Grid lines (Display) are not drawn yet.
 - Download offers the field only; field plus placement comes with step 4.
+
+### Step 3: selection and gizmo (2026-11-23)
+
+Works:
+- **Select** group: the Select toggle (it also turns on Edit knots), All, None, Invert, Grow and
+  Shrink (8-neighbourhood in knot index space), and a count.
+- Rectangle drag selects knots by displayed position. A click selects one knot; Shift adds; Ctrl
+  or Cmd toggles; Esc cancels a running gesture, else clears the selection.
+- **Gizmo** at the selection centroid, drawn in panes whose axes are the field's axes:
+  - dragging the centre translates the selection;
+  - dragging the ring rotates it about the pivot;
+  - Alt-dragging the centre moves the pivot; "Reset pivot" restores the centroid.
+- **Transform** group: typed dx and dy (field units) and an angle in degrees (from the field's
+  first axis towards its second), applied with Move and Rotate.
+- **Solve:** the targets are the moved displayed positions of the selected knots.
+  - The selected coefficients alone are solved so that each knot's tissue lands on its target:
+    collocation `D(target_k) = knot_k - target_k`, sparse rows with at most 16 taps, conjugate
+    gradients on the normal equations, and a 1e-9 ridge towards the current values.
+  - Unselected coefficients do not change. Unselected knots next to the selection therefore move
+    slightly, by the B-spline support overlap; the note's "unselected knots keep their current
+    positions" holds for their coefficients, not exactly for their displayed positions.
+  - **Fold limit:** a motion is feasible when every pair touching the selection is within the
+    limit (or, for a loaded grid, no worse than before) and every target is reached. Targets
+    further than about two knot spacings are outside the selected coefficients' support and
+    cannot be reached.
+  - The whole motion is scaled back by bisection on its fraction, so the selection stops rigidly
+    at the limit; the ribbon shows "clamped at N% (fold limit)". One gesture is one undo step
+    (reasons "move knots" and "rotate knots").
+
+Evidence: `bspline_browser_acceptance.py --select-test`, same setup as step 2. Each motion starts
+from the file grid (Undo in between):
+- The rectangle selected exactly the 2x2 block (3,2) to (4,3). Shift-click added a fifth knot,
+  Ctrl-click removed it, Esc cleared the selection.
+- Gizmo translate of (8, -5) px moved the block rigidly by (765.8, -478.6) um (rigid error 0.0 um).
+  Only the 4 selected coefficients changed; bound 0.167; not clamped. Panes vs saved grid
+  0.11 / 0.00 / 0.85 %.
+- Gizmo rotation of -6 deg on screen applied -5.83 deg about the pivot, rigid, "clamped at 96%",
+  bound 0.25; panes 0.09 / 0.00 / 0.89 %.
+- A 260 px drag stopped at 5% = 1138 um, rigid, "clamped at 5%", bound 0.25;
+  panes 0.11 / 0.07 / 0.89 %.
+- Typed Move dx = 100 moved exactly (100.000, 0.000) um; Undo restored the grid exactly.
+- Unit tests (`plane_warp`):
+  - multi-knot translate and rotate land every selected knot on its target (< 1e-6 um);
+  - a one-knot motion equals the single-knot solve;
+  - a large motion stops at the fold limit and stays rigid;
+  - a motion beyond the coefficients' reach is limited rather than faked.
+
+Known gaps:
+- At about 1300 px the ribbon scrolls horizontally (Transform and later groups).
+- No snap settings.
+- Gizmo handles are drawn only in panes whose axes are the field's axes; XZ/YZ come with step 6.
+- The knot-drag path (no Select mode) keeps the per-knot clamp of the sampling-notes step 1.

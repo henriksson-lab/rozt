@@ -4,8 +4,9 @@
 
 use crate::app::application::session::Session;
 use crate::app::features::deformation::{
-    add_field, current_layer_id, download_field, editable_layer, field_status, redo,
-    reset_to_file, undo, zero_field, DeformationEditor,
+    add_field, apply_numeric_motion, current_layer_id, download_field, editable_layer,
+    field_status, redo, reset_pivot, reset_to_file, selection_count, selection_limited,
+    set_selection, undo, zero_field, DeformationEditor, SelectionEdit,
 };
 use crate::app::view::ribbon::RibbonGroup;
 use leptos::prelude::*;
@@ -41,6 +42,7 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                 .any(|layer| layer.instance_id == instance && layer.deformation.is_some())
         })
     };
+    let (dx, dy, angle) = (RwSignal::new(0.0_f64), RwSignal::new(0.0_f64), RwSignal::new(0.0_f64));
     let act = move |action: fn(Session, u64)| {
         if let Some(layer_id) = layer_id() {
             action(session, layer_id);
@@ -76,6 +78,38 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                 <label title="Drag knots in a pane whose axes are the field's axes. 2D panes follow the pointer; the server 3D view updates on release."><input type="checkbox"
                     prop:checked=move || editor.editing() disabled=move || !has_field()
                     on:change=move |ev| editor.set_editing(event_target_checked(&ev))/>"Edit knots"</label>
+            </RibbonGroup>
+            <RibbonGroup label="Select">
+                <label title="Drag a rectangle to select knots (Shift adds, Ctrl toggles, Esc clears); click a knot to select it">
+                    <input type="checkbox" prop:checked=move || editor.select_mode() disabled=move || !has_field()
+                        on:change=move |ev| editor.set_select_mode(event_target_checked(&ev))/>"Select"</label>
+                {[("All", SelectionEdit::All), ("None", SelectionEdit::None), ("Invert", SelectionEdit::Invert),
+                  ("Grow", SelectionEdit::Grow), ("Shrink", SelectionEdit::Shrink)].into_iter().map(|(label, edit)| view! {
+                    <button class="plain-button" disabled=move || !has_field()
+                        on:click=move |_| set_selection(session, edit)>{label}</button>
+                }).collect_view()}
+                <span class="ribbon-note deformation-selection-count">{move || format!("{} selected", selection_count(session, editor))}</span>
+            </RibbonGroup>
+            <RibbonGroup label="Transform">
+                <label class="ribbon-number" title="Translation along the field's first axis">"dx"
+                    <input type="number" step="10" style="width:5em" aria-label="Move knots dx" prop:value=move || dx.get().to_string()
+                        on:change=move |ev| dx.set(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
+                <label class="ribbon-number" title="Translation along the field's second axis">"dy"
+                    <input type="number" step="10" style="width:5em" aria-label="Move knots dy" prop:value=move || dy.get().to_string()
+                        on:change=move |ev| dy.set(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
+                <button class="plain-button" disabled=move || selection_count(session, editor) == 0
+                    on:click=move |_| apply_numeric_motion(session, [dx.get_untracked(), dy.get_untracked()], 0.0)>"Move"</button>
+                <label class="ribbon-number" title="Rotation about the pivot, degrees from the field's first axis towards its second">"angle°"
+                    <input type="number" step="1" style="width:4em" aria-label="Rotate knots angle" prop:value=move || angle.get().to_string()
+                        on:change=move |ev| angle.set(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
+                <button class="plain-button" disabled=move || selection_count(session, editor) == 0
+                    on:click=move |_| apply_numeric_motion(session, [0.0, 0.0], angle.get_untracked())>"Rotate"</button>
+                <button class="plain-button" title="Put the gizmo back at the selection's centroid (Alt-drag its centre to move it)"
+                    on:click=move |_| reset_pivot(editor)>"Reset pivot"</button>
+                {move || selection_limited(editor).map(|fraction| view! {
+                    <span class="ribbon-note deformation-clamped" style="color:#e8a33d">
+                        {format!("clamped at {:.0}% (fold limit)", 100.0 * fraction)}</span>
+                })}
             </RibbonGroup>
             <RibbonGroup label="Display">
                 <label><input type="checkbox" prop:checked=move || editor.show_knots()

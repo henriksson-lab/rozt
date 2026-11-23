@@ -13,7 +13,10 @@
 //! Everything except `D` is affine, so the renderer receives the two affine maps as exact
 //! coefficients and evaluates only the cubic B-spline sum per fragment.
 
-use newvolim_protocol::{bspline_basis, BSplineDisplacementV1, LayerTransformValue};
+use newvolim_protocol::{
+    bspline_basis, bspline_weights, BSplineDisplacementV1, LayerTransformValue,
+    BSPLINE_MAX_JACOBIAN_ENTRY,
+};
 
 use crate::plane_mapping::Affine3;
 
@@ -440,10 +443,320 @@ pub(crate) fn solve_knot_fold_safe(
     (field, clamped)
 }
 
+/// A rigid motion of knot positions in the field's `(axes[0], axes[1])` physical plane: rotate by
+/// `angle` (radians, counter-clockwise from axis 0 towards axis 1) about `pivot`, then translate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KnotMotion {
+    pub translate: [f64; 2],
+    pub angle: f64,
+    pub pivot: [f64; 2],
+}
+
+impl KnotMotion {
+    pub(crate) const IDENTITY: Self = Self {
+        translate: [0.0, 0.0],
+        angle: 0.0,
+        pivot: [0.0, 0.0],
+    };
+
+    /// The motion applied by `fraction` of its translation and angle.
+    pub(crate) fn apply(&self, p: [f64; 2], fraction: f64) -> [f64; 2] {
+        let (sin, cos) = (self.angle * fraction).sin_cos();
+        let d = [p[0] - self.pivot[0], p[1] - self.pivot[1]];
+        [
+            self.pivot[0] + cos * d[0] - sin * d[1] + fraction * self.translate[0],
+            self.pivot[1] + sin * d[0] + cos * d[1] + fraction * self.translate[1],
+        ]
+    }
+}
+
+/// New control grid in which each selected knot's tissue is displayed at its target, solving the
+/// selected coefficients only (unselected ones are unchanged). The conditions
+/// `D(target_k) = knot_k - target_k` are linear in the coefficients: a sparse collocation system
+/// (at most 16 taps per row) solved per component by conjugate gradients on the normal equations,
+/// with a tiny ridge towards the current values so coefficients without a condition stay put.
+pub(crate) fn solve_knots(
+    start: &BSplineDisplacementV1,
+    selected: &[(usize, usize)],
+    targets: &[[f64; 2]],
+) -> BSplineDisplacementV1 {
+    let mut field = start.clone();
+    if selected.is_empty() || selected.len() != targets.len() {
+        return field;
+    }
+    let column: std::collections::HashMap<(usize, usize), usize> = selected
+        .iter()
+        .enumerate()
+        .map(|(column, knot)| (*knot, column))
+        .collect();
+    let (ny, nx) = (start.ny() as i64, start.nx() as i64);
+    // Sparse rows: (column, weight) of every selected coefficient in each target's support.
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(targets.len());
+    let mut rhs = [Vec::with_capacity(targets.len()), Vec::with_capacity(targets.len())];
+    for (&(i, j), target) in selected.iter().zip(targets) {
+        let (j0, wx) = bspline_weights((target[0] - start.origin_um[0]) / start.spacing_um[0]);
+        let (i0, wy) = bspline_weights((target[1] - start.origin_um[1]) / start.spacing_um[1]);
+        let mut row = Vec::with_capacity(16);
+        let mut selected_part = [0.0; 2];
+        for (a, weight_y) in wy.iter().enumerate() {
+            let ii = i0 + a as i64;
+            if !(0..ny).contains(&ii) {
+                continue;
+            }
+            for (b, weight_x) in wx.iter().enumerate() {
+                let jj = j0 + b as i64;
+                if !(0..nx).contains(&jj) {
+                    continue;
+                }
+                if let Some(&c) = column.get(&(ii as usize, jj as usize)) {
+                    let weight = weight_y * weight_x;
+                    row.push((c, weight));
+                    let value = start.control(ii as usize, jj as usize);
+                    selected_part[0] += weight * value[0];
+                    selected_part[1] += weight * value[1];
+                }
+            }
+        }
+        let knot = start.knot_position(i, j);
+        let total = start.displacement(*target);
+        for component in 0..2 {
+            let fixed = total[component] - selected_part[component];
+            rhs[component].push(knot[component] - target[component] - fixed);
+        }
+        rows.push(row);
+    }
+    let n = selected.len();
+    let ridge = 1e-9;
+    for component in 0..2 {
+        let x0: Vec<f64> = selected.iter().map(|&(i, j)| start.control(i, j)[component]).collect();
+        let apply = |x: &[f64]| -> Vec<f64> {
+            // (A^T A + ridge I) x
+            let mut out: Vec<f64> = x.iter().map(|value| ridge * value).collect();
+            for row in &rows {
+                let ax: f64 = row.iter().map(|(c, w)| w * x[*c]).sum();
+                for (c, w) in row {
+                    out[*c] += w * ax;
+                }
+            }
+            out
+        };
+        let mut b: Vec<f64> = x0.iter().map(|value| ridge * value).collect();
+        for (row, value) in rows.iter().zip(&rhs[component]) {
+            for (c, w) in row {
+                b[*c] += w * value;
+            }
+        }
+        let mut x = x0.clone();
+        let ax = apply(&x);
+        let mut r: Vec<f64> = b.iter().zip(&ax).map(|(b, a)| b - a).collect();
+        let mut p = r.clone();
+        let mut rr: f64 = r.iter().map(|v| v * v).sum();
+        let scale: f64 = b.iter().map(|v| v * v).sum::<f64>().max(1e-30);
+        for _ in 0..(4 * n).max(50) {
+            if rr <= 1e-26 * scale {
+                break;
+            }
+            let ap = apply(&p);
+            let pap: f64 = p.iter().zip(&ap).map(|(p, a)| p * a).sum();
+            if pap <= 0.0 {
+                break;
+            }
+            let alpha = rr / pap;
+            for k in 0..n {
+                x[k] += alpha * p[k];
+                r[k] -= alpha * ap[k];
+            }
+            let next: f64 = r.iter().map(|v| v * v).sum();
+            let beta = next / rr;
+            rr = next;
+            for k in 0..n {
+                p[k] = r[k] + beta * p[k];
+            }
+        }
+        for (&(i, j), value) in selected.iter().zip(x) {
+            field.ctrl_um[component][i][j] = value;
+        }
+    }
+    field
+}
+
+/// Whether every neighbour pair touching a selected knot satisfies the fold limit, or (for a
+/// loaded grid that already exceeds it) is no worse than in `start`.
+fn selection_fold_ok(
+    start: &BSplineDisplacementV1,
+    field: &BSplineDisplacementV1,
+    selected: &[(usize, usize)],
+) -> bool {
+    selected.iter().all(|&(i, j)| {
+        let (i, j) = (i as i64, j as i64);
+        [
+            ((i, j - 1), field.spacing_um[0]),
+            ((i, j + 1), field.spacing_um[0]),
+            ((i - 1, j), field.spacing_um[1]),
+            ((i + 1, j), field.spacing_um[1]),
+        ]
+        .iter()
+        .all(|&((k, l), spacing)| {
+            (0..2).all(|component| {
+                let now = field.coefficient_or_zero(component, i, j)
+                    - field.coefficient_or_zero(component, k, l);
+                let before = start.coefficient_or_zero(component, i, j)
+                    - start.coefficient_or_zero(component, k, l);
+                let limit = BSPLINE_MAX_JACOBIAN_ENTRY * spacing;
+                now.abs() <= limit * (1.0 + 1e-9) || now.abs() <= before.abs() * (1.0 + 1e-9)
+            })
+        })
+    })
+}
+
+/// Move the selected knots by `motion` (their tissue goes from `displayed` to the moved
+/// positions) as far as the fold limit allows: the whole gesture is scaled back by bisection on
+/// its fraction, so the selection stops coherently at the limit. Returns the field and the
+/// fraction of the motion that was applied (1 = not limited).
+pub(crate) fn move_knots_fold_safe(
+    start: &BSplineDisplacementV1,
+    selected: &[(usize, usize)],
+    displayed: &[[f64; 2]],
+    motion: KnotMotion,
+) -> (BSplineDisplacementV1, f64) {
+    let tolerance = 1e-3 * start.spacing_um[0].min(start.spacing_um[1]);
+    // A fraction is feasible when the solve lands every selected knot on its target (targets far
+    // outside the selected coefficients' support cannot be reached) and the grid cannot fold.
+    let attempt = |fraction: f64| {
+        let targets: Vec<[f64; 2]> = displayed
+            .iter()
+            .map(|point| motion.apply(*point, fraction))
+            .collect();
+        let field = solve_knots(start, selected, &targets);
+        let reached = selected.iter().zip(&targets).all(|(&(i, j), target)| {
+            let knot = field.knot_position(i, j);
+            let d = field.displacement(*target);
+            (target[0] + d[0] - knot[0]).hypot(target[1] + d[1] - knot[1]) <= tolerance
+        });
+        let feasible = reached && selection_fold_ok(start, &field, selected);
+        (field, feasible)
+    };
+    let (full, feasible) = attempt(1.0);
+    if feasible {
+        return (full, 1.0);
+    }
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    for _ in 0..24 {
+        let middle = 0.5 * (low + high);
+        if attempt(middle).1 {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    (attempt(low).0, low)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use newvolim_protocol::RigidPlacement;
+
+    fn test_field() -> BSplineDisplacementV1 {
+        let mut field = BSplineDisplacementV1::zero_covering(
+            [0, 1],
+            [0.0, 0.0],
+            [10_000.0, 8_000.0],
+            [1_000.0, 1_000.0],
+        );
+        // A smooth existing displacement so the solve works against a nonzero background.
+        for i in 0..field.ny() {
+            for j in 0..field.nx() {
+                field.set_control(i, j, [30.0 * (i as f64 * 0.7).sin(), -20.0 * (j as f64 * 0.5).cos()]);
+            }
+        }
+        field
+    }
+
+    fn block(i0: usize, j0: usize, rows: usize, columns: usize) -> Vec<(usize, usize)> {
+        (i0..i0 + rows).flat_map(|i| (j0..j0 + columns).map(move |j| (i, j))).collect()
+    }
+
+    fn displayed(field: &BSplineDisplacementV1, knots: &[(usize, usize)]) -> Vec<[f64; 2]> {
+        knots
+            .iter()
+            .map(|&(i, j)| displayed_position_precise(field, field.knot_position(i, j)))
+            .collect()
+    }
+
+    fn displayed_position_precise(field: &BSplineDisplacementV1, p: [f64; 2]) -> [f64; 2] {
+        let mut x = p;
+        for _ in 0..60 {
+            let d = field.displacement(x);
+            x = [p[0] - d[0], p[1] - d[1]];
+        }
+        x
+    }
+
+    #[test]
+    fn multi_knot_translate_and_rotate_land_every_selected_knot_on_its_target() {
+        let start = test_field();
+        let selected = block(3, 4, 3, 2);
+        let before = displayed(&start, &selected);
+        let pivot = [before.iter().map(|p| p[0]).sum::<f64>() / 6.0, before.iter().map(|p| p[1]).sum::<f64>() / 6.0];
+        for motion in [
+            KnotMotion { translate: [120.0, -80.0], angle: 0.0, pivot },
+            KnotMotion { translate: [0.0, 0.0], angle: 3f64.to_radians(), pivot },
+        ] {
+            let (field, fraction) = move_knots_fold_safe(&start, &selected, &before, motion);
+            assert_eq!(fraction, 1.0);
+            let after = displayed(&field, &selected);
+            for (point, moved) in before.iter().zip(&after) {
+                let target = motion.apply(*point, 1.0);
+                assert!((moved[0] - target[0]).hypot(moved[1] - target[1]) < 1e-6, "{moved:?} vs {target:?}");
+            }
+            // Unselected coefficients are unchanged.
+            for i in 0..start.ny() {
+                for j in 0..start.nx() {
+                    if !selected.contains(&(i, j)) {
+                        assert_eq!(field.control(i, j), start.control(i, j));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_knot_motion_matches_the_single_knot_solve() {
+        let start = test_field();
+        let knot = [(4, 5)];
+        let before = displayed(&start, &knot);
+        let target = [before[0][0] + 50.0, before[0][1] + 20.0];
+        let motion = KnotMotion { translate: [50.0, 20.0], angle: 0.0, pivot: before[0] };
+        let (field, fraction) = move_knots_fold_safe(&start, &knot, &before, motion);
+        assert_eq!(fraction, 1.0);
+        let single = solve_knot(&start, 4, 5, target);
+        let difference = (field.control(4, 5)[0] - single.control(4, 5)[0])
+            .hypot(field.control(4, 5)[1] - single.control(4, 5)[1]);
+        assert!(difference < 1e-6, "{difference}");
+    }
+
+    #[test]
+    fn a_large_motion_stops_at_the_fold_limit() {
+        let start = test_field();
+        let selected = block(2, 2, 2, 3);
+        let before = displayed(&start, &selected);
+        let motion = KnotMotion { translate: [600.0, 0.0], angle: 0.0, pivot: before[0] };
+        let (field, fraction) = move_knots_fold_safe(&start, &selected, &before, motion);
+        assert!(fraction > 0.0 && fraction < 1.0, "{fraction}");
+        assert!(!field.exceeds_fold_limit(), "{:?}", field.fold_violations().next());
+        assert!(field.max_jacobian_entry() > 0.99 * BSPLINE_MAX_JACOBIAN_ENTRY);
+        // Far beyond the selected coefficients' reach the motion is limited too, never faked.
+        let far = KnotMotion { translate: [5_000.0, 0.0], angle: 0.0, pivot: before[0] };
+        let (_, far_fraction) = move_knots_fold_safe(&start, &selected, &before, far);
+        assert!(far_fraction < 0.2, "{far_fraction}");
+        // The selection still moved rigidly, by the achieved fraction.
+        let after = displayed(&field, &selected);
+        for (point, moved) in before.iter().zip(&after) {
+            let target = motion.apply(*point, fraction);
+            assert!((moved[0] - target[0]).hypot(moved[1] - target[1]) < 1e-6);
+        }
+    }
 
     #[test]
     fn fold_safe_knot_solve_stops_at_the_limit() {

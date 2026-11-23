@@ -380,6 +380,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                                                           target, channel, window, field)
         if arguments.ribbon_check:
             report["ribbon"] = ribbon_check(client, arguments, origin)
+        if arguments.select_test:
+            report["selection"] = selection_test(client, arguments, origin, reference, target, channel, window)
         if arguments.clamp_test:
             report["clamp"] = clamp_test(client, arguments, origin, reference, target, channel, window)
         if arguments.screenshot:
@@ -443,6 +445,42 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"Add field on the plain layer: {added}")
         if not r.get("knotsAfterAdd") or r.get("knotTitlesAfterAdd") != ["|D| = 0.0 µm"]:
             problems.append(f"knots after Add field: {r.get('knotsAfterAdd')} {r.get('knotTitlesAfterAdd')}")
+    sel = report.get("selection")
+    if arguments.select_test:
+        sel = sel or {}
+        if sel.get("rectSelected") != sel.get("block"):
+            problems.append(f"rectangle selected {sel.get('rectSelected')} instead of {sel.get('block')}")
+        if sel.get("afterShiftClick") != 5 or sel.get("afterCtrlClick") != 4:
+            problems.append(f"Shift/Ctrl click: {sel.get('afterShiftClick')} / {sel.get('afterCtrlClick')}")
+        for name in ("translate", "rotate", "far", "typed"):
+            step = sel.get(name) or {"error": "missing"}
+            if step.get("error"):
+                problems.append(f"select {name}: {step['error']}")
+                continue
+            if not step["onlySelectedChanged"]:
+                problems.append(f"select {name}: unselected knots changed {step['changedKnots']}")
+            if step["rigidErrorUm"] > 1.0:
+                problems.append(f"select {name}: not rigid ({step['rigidErrorUm']:.3f} um)")
+            if step["foldBound"] > bspline_v1.MAX_JACOBIAN_ENTRY * (1 + 1e-9):
+                problems.append(f"select {name}: fold bound {step['foldBound']:.4f}")
+            for pane in step["panes"]:
+                d = pane["displaced"]
+                if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                    problems.append(f"select {name} {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+        if (sel.get("far") or {}).get("ribbonClamped") is None:
+            problems.append("a gizmo motion beyond the fold limit was not shown as clamped")
+        if (sel.get("translate") or {}).get("ribbonClamped") is not None:
+            problems.append("a small gizmo motion was shown as clamped")
+        rotate = sel.get("rotate") or {}
+        if rotate and not rotate.get("error") and not (2.0 < abs(rotate.get("angleDeg", 0)) < 8.0):
+            problems.append(f"gizmo rotation angle {rotate.get('angleDeg')}")
+        typed = sel.get("typed") or {}
+        if typed and not typed.get("error") and np.hypot(typed["vectorMean"][0] - 100, typed["vectorMean"][1]) > 1.0:
+            problems.append(f"typed move went {typed['vectorMean']} instead of (100, 0)")
+        if sel.get("afterEscape") != 0:
+            problems.append(f"Escape left {sel.get('afterEscape')} knots selected")
+        if sel.get("undoMaxDiffUm", 1) > 1e-6:
+            problems.append(f"Undo after the typed move differs by {sel.get('undoMaxDiffUm')} um")
     clamp = report.get("clamp")
     if arguments.clamp_test:
         limit = bspline_v1.MAX_JACOBIAN_ENTRY
@@ -572,6 +610,178 @@ def ribbon_check(client, arguments, origin) -> dict[str, Any]:
     out["knotsAfterAdd"] = js("document.querySelectorAll('.deformation-knot').length")
     out["knotTitlesAfterAdd"] = js(r"""[...new Set([...document.querySelectorAll('.deformation-knot title')]
       .map(t=>t.textContent.replace(/knot \(\d+, \d+\) /,'')))]""")
+    return out
+
+
+def displayed_positions(field, knots) -> np.ndarray:
+    """Where each knot's tissue is displayed: the solution x of x + D(x) = knot."""
+    out = []
+    for i, j in knots:
+        p = field.origin + np.array([j * field.spacing[0], i * field.spacing[1]])
+        x = p.copy()
+        for _ in range(80):
+            x = p - field(x[0], x[1])
+        out.append(x)
+    return np.asarray(out)
+
+
+def selection_test(client, arguments, origin, reference, target, channel, window) -> dict[str, Any]:
+    """Rectangle/click selection, gizmo translate and rotate, a gizmo motion beyond the fold limit
+    and a typed move. After each motion the selected knots must have moved rigidly (one vector,
+    or one angle about one pivot), only their coefficients may change, and the panes must match
+    the saved grid."""
+    js = lambda expression, **kw: acc.evaluate(client, expression, **kw)
+    mouse = lambda kind, x, y, buttons=0, modifiers=0: client.command("Input.dispatchMouseEvent", {
+        "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1,
+        "modifiers": modifiers})
+
+    def drag_path(points, modifiers=0):
+        mouse("mousePressed", *points[0], 1, modifiers)
+        for x, y in points[1:]:
+            mouse("mouseMoved", x, y, 1, modifiers)
+            time.sleep(1 / 60)
+        mouse("mouseReleased", *points[-1], 0, modifiers)
+
+    def click(x, y, modifiers=0):
+        mouse("mousePressed", x, y, 1, modifiers)
+        mouse("mouseReleased", x, y, 0, modifiers)
+        time.sleep(0.3)
+
+    def saved():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+
+    def wait_saved(previous):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            record = saved()
+            if record and (previous is None or record["layer"]["deformation"]["revision"] != previous["layer"]["deformation"]["revision"]):
+                return record
+            time.sleep(0.25)
+        return None
+
+    def selected_knots():
+        return sorted(tuple(int(v) for v in t.split("(")[1].split(")")[0].split(", "))
+                      for t in js(r"""[...document.querySelectorAll('.deformation-knot.selected title')].map(t=>t.textContent)"""))
+
+    def gizmo():
+        return js(r"""(() => { const c=document.querySelector('.deformation-gizmo-centre'),
+          r=document.querySelector('.deformation-gizmo-ring'); if(!c||!r) return null;
+          const a=c.getBoundingClientRect(), b=r.getBoundingClientRect();
+          return {x:a.left+a.width/2, y:a.top+a.height/2, ring:b.width/2}; })()""")
+
+    def check_motion(name, before_field, record, knots, kind):
+        field = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+        changed = sorted(map(tuple, np.argwhere(np.abs(field.ctrl - before_field.ctrl).max(axis=0) > 1e-6).tolist()))
+        before = displayed_positions(before_field, knots)
+        after = displayed_positions(field, knots)
+        result = {"reason": record.get("reason"), "changedKnots": [list(k) for k in changed],
+                  "onlySelectedChanged": set(changed) <= set(knots), "foldBound": field.max_jacobian_entry()}
+        if kind == "translate":
+            vectors = after - before
+            result["vectorMean"] = vectors.mean(axis=0).tolist()
+            result["rigidErrorUm"] = float(np.abs(vectors - vectors.mean(axis=0)).max())
+        else:
+            pivot = before.mean(axis=0)
+            angles = np.unwrap(np.arctan2(*(after - pivot).T[::-1]) - np.arctan2(*(before - pivot).T[::-1]))
+            # A rotation about any pivot: the rigid fit of after vs before.
+            centred_b, centred_a = before - before.mean(axis=0), after - after.mean(axis=0)
+            u, _, vt = np.linalg.svd(centred_b.T @ centred_a)
+            rotation = (u @ vt).T
+            fitted = centred_b @ rotation.T + after.mean(axis=0)
+            result["angleDeg"] = float(np.degrees(np.arctan2(rotation[1, 0], rotation[0, 0])))
+            result["rigidErrorUm"] = float(np.abs(fitted - after).max())
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        canvas = canvas_image(client)
+        result["panes"] = compare_panes(client, latest_presented(diagnostics), canvas, reference, target,
+                                        channel, window, field, arguments.save_images, f"select-{name}")
+        return result, field
+
+    out: dict[str, Any] = {}
+    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Select');
+      const i=l.querySelector('input'); if(!i.checked) i.click(); return i.checked; })()""")
+    time.sleep(0.5)
+    anchors = acc.dom_geometry(client)["anchors"]
+    xy = anchors[0]
+    cx, cy = xy["left"] + xy["width"] / 2, xy["top"] + xy["height"] / 2
+    handles = {}
+    for k in knot_handles(client):
+        if xy["left"] < k["x"] < xy["left"] + xy["width"] and xy["top"] < k["y"] < xy["top"] + xy["height"]:
+            i, j = (int(v) for v in k["title"].split("(")[1].split(")")[0].split(", "))
+            handles[(i, j)] = (k["x"], k["y"])
+    base = min((k for k in handles if all((k[0] + a, k[1] + b) in handles for a in (0, 1) for b in (0, 1))),
+               key=lambda k: (handles[k][0] - cx) ** 2 + (handles[k][1] - cy) ** 2)
+    block = sorted((base[0] + a, base[1] + b) for a in (0, 1) for b in (0, 1))
+    xs = [handles[k][0] for k in block]
+    ys = [handles[k][1] for k in block]
+    rect = (min(xs) - 8, min(ys) - 8, max(xs) + 8, max(ys) + 8)
+    drag_path([(rect[0], rect[1]), (rect[0] + 10, rect[1] + 6),
+               ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2), (rect[2], rect[3])])
+    time.sleep(0.4)
+    out["block"] = [list(k) for k in block]
+    out["rectSelected"] = [list(k) for k in selected_knots()]
+    out["countText"] = js("document.querySelector('.deformation-selection-count')?.textContent")
+    extra = next(k for k in sorted(handles, key=lambda k: (handles[k][0] - cx) ** 2 + (handles[k][1] - cy) ** 2) if k not in block)
+    click(*handles[extra], modifiers=8)  # Shift adds
+    out["afterShiftClick"] = len(selected_knots())
+    click(*handles[extra], modifiers=2)  # Ctrl toggles it off
+    out["afterCtrlClick"] = len(selected_knots())
+    if arguments.save_images:
+        pathlib.Path(arguments.save_images).mkdir(parents=True, exist_ok=True)
+        shot = client.command("Page.captureScreenshot", {"format": "png"}).get("data")
+        (pathlib.Path(arguments.save_images) / "selection-gizmo.png").write_bytes(base64.b64decode(shot))
+
+    live = lambda: bspline_v1.BSplineDisplacement.from_json(js(f"""(async () => {{
+      const r=await fetch('/v1/datasets/{q(arguments.primary)}/deformations',{{headers:{{'x-rozt-view':globalThis.__roztViewScope||''}}}});
+      return (await r.json()).live.find(l=>l.datasetId==={json.dumps(arguments.instance)}).deformation.field; }})()""", await_promise=True))
+    # Gizmo translate (small), rotate (small), translate far beyond the fold limit.
+    for name, kind in (("translate", "translate"), ("rotate", "rotate"), ("far", "translate")):
+        g = gizmo()
+        if not g:
+            out[name] = {"error": "no gizmo"}
+            continue
+        before_field, before_record = live(), saved()
+        if name == "translate":
+            points = [(g["x"] + 8 * t / 10, g["y"] - 5 * t / 10) for t in range(11)]
+        elif name == "far":
+            points = [(g["x"] + 260 * t / 30, g["y"]) for t in range(31)]
+        else:
+            angles = np.radians(np.linspace(0, -6, 13))  # screen y is down: -6 deg on screen
+            points = [(g["x"] + g["ring"] * np.cos(a), g["y"] + g["ring"] * np.sin(a)) for a in angles]
+        drag_path(points)
+        limited = js(r"""document.querySelector('.deform-ribbon .deformation-clamped')?.textContent.trim()||null""")
+        record = wait_saved(before_record)
+        if not record:
+            out[name] = {"error": "not persisted"}
+            continue
+        result, _ = check_motion(name, before_field, record, block, kind)
+        result["ribbonClamped"] = limited
+        out[name] = result
+        # Each motion starts from the same grid: undo it before the next one.
+        undo_from = saved()
+        js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+        wait_saved(undo_from)
+        time.sleep(0.3)
+    # Typed move: dx = 100 along the field's first axis.
+    before_field, before_record = live(), saved()
+    js(r"""(() => { const i=document.querySelector('input[aria-label="Move knots dx"]'); i.value='100';
+      i.dispatchEvent(new Event('change',{bubbles:true}));
+      [...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Move').click(); })()""")
+    record = wait_saved(before_record)
+    if record:
+        out["typed"], _ = check_motion("typed", before_field, record, block, "translate")
+    # Escape clears the selection; Undo restores the grid before the typed move.
+    client.command("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+    client.command("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+    time.sleep(0.4)
+    out["afterEscape"] = len(selected_knots())
+    before_record = saved()
+    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+    record = wait_saved(before_record)
+    if record:
+        undone = np.asarray(record["layer"]["deformation"]["field"]["ctrl_um"])
+        out["undoMaxDiffUm"] = float(np.abs(undone - before_field.ctrl).max())
     return out
 
 
@@ -904,6 +1114,8 @@ def main() -> int:
                         help="--drag stays within the fold limit: it must not be clamped")
     parser.add_argument("--ribbon-check", action="store_true",
                         help="Deform tab: layer picker, card link, display options, Add field")
+    parser.add_argument("--select-test", action="store_true",
+                        help="knot selection, gizmo translate/rotate, fold-limited motion, typed move")
     parser.add_argument("--clamp-test", action="store_true",
                         help="drag a knot far beyond the fold limit and check the clamp (UI and server)")
     parser.add_argument("--expect-exceeds", action="store_true",

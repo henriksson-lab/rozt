@@ -16,6 +16,13 @@ use newvolim_protocol::{
 use crate::plane_warp::{displayed_position, solve_knot_fold_safe};
 use std::collections::HashMap;
 
+mod selection;
+
+pub(in crate::app) use selection::{
+    apply_numeric_motion, reset_pivot, selection_count, selection_limited, set_selection,
+    KnotModifiers, SelectionEdit,
+};
+
 const MAX_UNDO: usize = 128;
 const MAX_DRAWN_KNOTS: usize = 4096;
 /// Browser-local revisions live in a disjoint range from server revisions.
@@ -50,6 +57,17 @@ pub(in crate::app) struct DeformationEditor {
     /// Incremented whenever an undo or redo stack changes (button state).
     history: RwSignal<u64>,
     redo: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
+    /// Knot selection tools (rectangle select and the move/rotate gizmo) are active.
+    select_mode: RwSignal<bool>,
+    /// Selected knots `(i, j)` of one instance's field.
+    selection: RwSignal<Option<(String, std::collections::BTreeSet<(usize, usize)>)>>,
+    /// User-placed gizmo pivot (field-axis physical coordinates) of one instance.
+    pivot: RwSignal<Option<(String, [f64; 2])>>,
+    /// Rectangle being dragged: pane and pane-coordinate corners.
+    rect: RwSignal<Option<(Plane, [f64; 4])>>,
+    /// Fraction of the latest gizmo motion that the fold limit allowed (`None` = not limited).
+    limited: RwSignal<Option<f64>>,
+    gesture: StoredValue<Option<selection::Gesture>, LocalStorage>,
     hovered: RwSignal<Option<(u64, usize, usize)>>,
     /// `(instance, i, j)` of a knot held at the fold limit by the latest drag.
     clamped: RwSignal<Option<(String, usize, usize)>>,
@@ -73,6 +91,12 @@ impl DeformationEditor {
             open_requests: RwSignal::new(0),
             history: RwSignal::new(0),
             redo: StoredValue::new_local(HashMap::new()),
+            select_mode: RwSignal::new(false),
+            selection: RwSignal::new(None),
+            pivot: RwSignal::new(None),
+            rect: RwSignal::new(None),
+            limited: RwSignal::new(None),
+            gesture: StoredValue::new_local(None),
             hovered: RwSignal::new(None),
             clamped: RwSignal::new(None),
             undo: StoredValue::new_local(HashMap::new()),
@@ -88,6 +112,7 @@ impl DeformationEditor {
         }
         let editor = Self::new();
         provide_context(editor);
+        selection::install_escape(editor);
         editor
     }
 
@@ -180,6 +205,18 @@ impl DeformationEditor {
     pub(in crate::app) fn set_knot_size(self, value: f64) {
         self.knot_size.set(value.clamp(0.25, 4.0));
     }
+
+    pub(in crate::app) fn select_mode(self) -> bool {
+        self.select_mode.get()
+    }
+
+    /// Selection tools need knot editing; turning them on turns editing on.
+    pub(in crate::app) fn set_select_mode(self, value: bool) {
+        self.select_mode.set(value);
+        if value {
+            self.edit.set(true);
+        }
+    }
 }
 
 /// Mapping between pane (reference voxel) coordinates and one layer's NGFF physical frame.
@@ -192,6 +229,34 @@ struct LayerFrame {
 }
 
 impl LayerFrame {
+    fn new(
+        layer: &LayerChannelSummary,
+        reference: &LayerChannelSummary,
+        plane: Plane,
+        cut: u32,
+    ) -> Self {
+        Self {
+            reference: reference.transform,
+            layer: layer.transform,
+            axes: plane.axes(),
+            cut: f64::from(cut) + 0.5,
+        }
+    }
+
+    /// Pane point to the field's two-axis physical coordinates.
+    fn field_point(self, field_axes: [usize; 2], pane: [f64; 2]) -> [f64; 2] {
+        let physical = self.physical(pane);
+        [physical[field_axes[0]], physical[field_axes[1]]]
+    }
+
+    /// Field two-axis physical point (on this pane's cut) to pane coordinates.
+    fn pane_point(self, field_axes: [usize; 2], point: [f64; 2]) -> [f64; 2] {
+        let mut physical = self.physical([0.0, 0.0]);
+        physical[field_axes[0]] = point[0];
+        physical[field_axes[1]] = point[1];
+        self.pane(physical)
+    }
+
     fn physical(self, pane: [f64; 2]) -> [f64; 3] {
         let mut voxel = [0.0; 3];
         voxel[self.axes.0] = pane[0];
@@ -473,6 +538,8 @@ pub(in crate::app) fn knot_overlay(
         let show_knots = editor.show_knots.get();
         let show_arrows = editor.show_arrows.get();
         let layer_id = layer.layer_id;
+        let selected = selection::selected_for(editor, &layer.instance_id);
+        let extras = selection::overlay_extras(editor, layer, reference, plane, viewport.cut, pixel);
         view! {
             <svg class="annotation-overlay deformation-overlay"
                 style:left=format!("{}px", content[0]) style:top=format!("{}px", content[1])
@@ -481,7 +548,8 @@ pub(in crate::app) fn knot_overlay(
                 {glyphs.into_iter().map(|glyph| {
                     let colour = magnitude_colour(glyph.magnitude_um, max_ctrl);
                     let active = hovered == Some((layer_id, glyph.i, glyph.j));
-                    let radius = if active { 6.5 } else if editing { 4.5 } else { 3.0 } * pixel * knot_size;
+                    let is_selected = selected.contains(&(glyph.i, glyph.j));
+                    let radius = if active { 6.5 } else if is_selected { 5.5 } else if editing { 4.5 } else { 3.0 } * pixel * knot_size;
                     view! {
                         {show_arrows.then(|| view! {
                             <line x1=glyph.base[0] y1=glyph.base[1] x2=glyph.handle[0] y2=glyph.handle[1]
@@ -489,8 +557,8 @@ pub(in crate::app) fn knot_overlay(
                             <circle cx=glyph.base[0] cy=glyph.base[1] r=1.2 * pixel fill=colour.clone() fill-opacity="0.8"/>
                         })}
                         {show_knots.then(|| view! {
-                            <circle class="deformation-knot" cx=glyph.handle[0] cy=glyph.handle[1] r=radius
-                                fill=if editing { "rgba(0,0,0,0.35)" } else { "none" }
+                            <circle class="deformation-knot" class:selected=is_selected cx=glyph.handle[0] cy=glyph.handle[1] r=radius
+                                fill=if is_selected { "rgba(255,213,74,0.85)" } else if editing { "rgba(0,0,0,0.35)" } else { "none" }
                                 stroke=if active { "#ffffff".to_owned() } else { colour.clone() }
                                 stroke-width=1.5 * pixel>
                                 <title>{format!("knot ({}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.magnitude_um)}</title>
@@ -498,6 +566,7 @@ pub(in crate::app) fn knot_overlay(
                         })}
                     }
                 }).collect_view()}
+                {extras}
             </svg>
         }
         .into_any()
@@ -534,6 +603,7 @@ pub(in crate::app) fn begin_drag(
     viewport: Option<crate::app::services::plane_viewport::PlaneViewport>,
     at: [f64; 2],
     pointer_id: i32,
+    modifiers: KnotModifiers,
 ) -> bool {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
@@ -544,6 +614,11 @@ pub(in crate::app) fn begin_drag(
     let Some(viewport) = viewport else {
         return false;
     };
+    if let Some(consumed) =
+        selection::begin(session, editor, plane, viewport, at, pointer_id, modifiers)
+    {
+        return consumed;
+    }
     let Some((layer_id, i, j)) = hit_knot(session, plane, viewport, at) else {
         return false;
     };
@@ -593,6 +668,9 @@ pub(in crate::app) fn drag_to(
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
     };
+    if selection::drag(session, editor, plane, viewport, at, pointer_id) {
+        return true;
+    }
     let Some(mut drag) = editor.drag.get_value() else {
         if editor.edit.get_untracked() && editor.show_knots.get_untracked() {
             let hovered = viewport.and_then(|viewport| hit_knot(session, plane, viewport, at));
@@ -642,6 +720,9 @@ pub(in crate::app) fn end_drag(session: Session, pointer_id: i32) -> bool {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
     };
+    if selection::end(session, editor, pointer_id) {
+        return true;
+    }
     let Some(drag) = editor.drag.get_value() else {
         return false;
     };
@@ -669,6 +750,7 @@ pub(in crate::app) fn cancel_drag(session: Session) {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return;
     };
+    selection::cancel(session, editor);
     if let Some(drag) = editor.drag.get_value() {
         editor.drag.set_value(None);
         apply_local(session, editor, drag.layer_id, drag.start);

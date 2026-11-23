@@ -389,6 +389,11 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 Some(input_viewport),
                 at,
                 ev.pointer_id(),
+                crate::app::features::deformation::KnotModifiers {
+                    add: ev.shift_key(),
+                    toggle: ev.ctrl_key() || ev.meta_key(),
+                    alt: ev.alt_key(),
+                },
             ) {
                 if let Some(target) = ev
                     .current_target()
