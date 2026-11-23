@@ -279,6 +279,7 @@ fn landmark_contract_is_typed_strict_and_camel_case() {
         coordinate_system: match &semantic {
             AnnotationSemantic::Landmark(landmark) => Some(landmark.coordinate_system.clone()),
             AnnotationSemantic::Graph(graph) => Some(graph.coordinate_system.clone()),
+            AnnotationSemantic::Box3d(_) => None,
         },
     };
     let create_wire = serde_json::to_value(&create).unwrap();
