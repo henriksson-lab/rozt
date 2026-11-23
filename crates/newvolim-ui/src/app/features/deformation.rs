@@ -182,16 +182,26 @@ fn glyphs(
     for i in 0..field.ny() {
         for j in 0..field.nx() {
             let knot = field.knot_position(i, j);
-            let shown = displayed_position(field, knot);
             let mut base = template;
             base[a] = knot[0];
             base[b] = knot[1];
+            let base = frame.pane(base);
+            let margin = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) * 0.05;
+            // Cheap reject before solving for the displayed position: a displaced handle stays
+            // within the field bound of its knot, which is far smaller than half a view.
+            let reach = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) * 0.5;
+            if base[0] < bounds[0] - reach
+                || base[0] > bounds[2] + reach
+                || base[1] < bounds[1] - reach
+                || base[1] > bounds[3] + reach
+            {
+                continue;
+            }
+            let shown = displayed_position(field, knot);
             let mut handle = template;
             handle[a] = shown[0];
             handle[b] = shown[1];
-            let base = frame.pane(base);
             let handle = frame.pane(handle);
-            let margin = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) * 0.05;
             if handle[0] < bounds[0] - margin
                 || handle[0] > bounds[2] + margin
                 || handle[1] < bounds[1] - margin
@@ -635,6 +645,8 @@ fn commit(
             Ok(layers) => {
                 if session.identity.dataset().get_untracked().as_deref() == Some(dataset.as_str()) {
                     session.resources.workspace().image_layers_loaded(layers);
+                    // The server 3D renderer reads the committed field; 2D already shows it.
+                    session.request_volume();
                     session.shell.status("Deformation saved");
                 }
             }
@@ -772,7 +784,7 @@ pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl In
     view! {
         <div class="deformation-controls">
             <div class="hint" title=api.clone()>{summary}</div>
-            <div class="hint">"2D panes apply the displacement; the 3D pane shows this layer undisplaced."</div>
+            <div class="hint">"2D panes update while dragging; the server 3D view updates when a knot is released."</div>
             <div class="row">
                 <label><input type="checkbox" prop:checked=move || editor.show_knots.get()
                     on:change=move |ev| editor.show_knots.set(event_target_checked(&ev))/>"Knots"</label>

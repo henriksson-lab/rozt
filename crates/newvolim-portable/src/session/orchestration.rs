@@ -1276,6 +1276,27 @@ impl LocalSession {
                 return None;
             }
             pyramid_contract = Some(contract);
+            let displacement = dataset.deformation.as_ref().map(|deformation| {
+                let unit = pyramid_contract
+                    .as_ref()
+                    .and_then(|(_, units)| units[0].clone())
+                    .unwrap_or_else(|| "micrometer".into());
+                let unit_scale = match unit.trim().to_ascii_lowercase().as_str() {
+                    "millimeter" | "millimetre" | "mm" => 1e-3,
+                    "nanometer" | "nanometre" | "nm" => 1e3,
+                    "meter" | "metre" | "m" => 1e-6,
+                    _ => 1.0,
+                };
+                super::model::NativeDisplacement {
+                    field: deformation.field.clone(),
+                    // Authored origin (scene units equal authored units on this route).
+                    physical_offset_xyz: std::array::from_fn(|axis| {
+                        dataset.source_transform.translation[axis]
+                            / dataset.scene_unit_scale[axis].max(f64::MIN_POSITIVE)
+                    }),
+                    unit_scale,
+                }
+            });
             for (source_index, channel) in layer
                 .channels
                 .iter()
@@ -1293,6 +1314,7 @@ impl LocalSession {
                     channel_axis: source.channel_axis,
                     time_axis: source.time_axis,
                     spatial_axes_xyz: source.spatial_axes_xyz,
+                    displacement: displacement.clone(),
                 });
                 if selected.len() > 4 {
                     return None;

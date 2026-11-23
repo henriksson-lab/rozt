@@ -152,4 +152,17 @@ pub struct PalaceNativeScalarChannel {
     pub channel_axis: Option<u32>,
     pub time_axis: Option<u32>,
     pub spatial_axes_xyz: [u32; 3],
+    /// Optional B-spline displacement of this source, in Palace source-physical terms.
+    pub displacement: Option<NativeDisplacement>,
+}
+
+/// A layer's `bspline_displacement_v1` field expressed for Palace's raycaster: Palace samples
+/// sources in zero-origin physical coordinates (voxel centre `i` at `i * spacing`), so the field
+/// frame is that point plus the authored level-0 origin; field micrometres are converted into the
+/// source's authored unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeDisplacement {
+    pub field: newvolim_protocol::BSplineDisplacementV1,
+    pub physical_offset_xyz: [f64; 3],
+    pub unit_scale: f64,
 }

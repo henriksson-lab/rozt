@@ -5,7 +5,7 @@ pub(in crate::session) use state::{
     CachePublicationProof, LayerDataset,
 };
 pub use state::{
-    DepthScale, PalaceNativeScalarChannel, PalacePhysicalRay, SessionSummary,
+    DepthScale, NativeDisplacement, PalaceNativeScalarChannel, PalacePhysicalRay, SessionSummary,
     PORTABLE_DEVICE_ACQUISITIONS,
 };
 

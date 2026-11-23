@@ -181,11 +181,13 @@ impl PalaceNativeService {
                                             &source.root, source.selection.clone(), size, controls, *transfer, &annotations,
                                             world_annotations.as_ref(), &masks, &markers, mask_camera, policy,
                                         ),
-                                    [(source, transfer)] => renderer
+                                    [(source, transfer)] if transfer.displacement.is_none() => renderer
                                         .render_local_zarr_scalar_selection_versioned_using(
                                             &source.root, source.selection.clone(), size, controls, *transfer, policy,
                                         ),
-                                    channels @ [_, _, ..] if channels.len() <= 4 => renderer
+                                    // Displaced sources (even a single one) use the placed
+                                    // multi-source raycaster, which evaluates the B-spline.
+                                    channels @ [_, ..] if channels.len() <= 4 => renderer
                                         .render_local_zarr_multi_scalar_selections_versioned_using(
                                             channels.iter().map(|(source, _)| source.clone()).collect(),
                                             size,
@@ -246,12 +248,12 @@ impl PalaceNativeService {
                         } => {
                             let result = match renderer.as_mut() {
                                 Ok(renderer) => match transfers.as_ref() {
-                                    [(source, transfer)] => renderer
+                                    [(source, transfer)] if transfer.displacement.is_none() => renderer
                                         .refine_local_zarr_scalar_selection_versioned(
                                             &source.root, source.selection.clone(), size, controls, *transfer,
                                             frame_duration,
                                         ),
-                                    channels @ [_, _, ..] if channels.len() <= 4 => renderer
+                                    channels @ [_, ..] if channels.len() <= 4 => renderer
                                         .refine_local_zarr_multi_scalar_selections_versioned(
                                             channels.iter().map(|(source, _)| source.clone()).collect(),
                                             size,

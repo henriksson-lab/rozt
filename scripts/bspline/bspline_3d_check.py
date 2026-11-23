@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Real-browser check of the B-spline displacement in the server (Palace) 3D pane.
+
+Publishes shared views of the same two-layer stack that differ only in the displaced layer's
+control grid, opens each in Chrome, waits for the server's *final* volume frame and captures the
+3D pane. A uniform control grid makes D constant over the grid interior, so in the default
+(top-down) orthographic view the displaced layer must translate rigidly by -D: the check measures
+the image shift between grids by phase correlation and requires it to scale linearly with D,
+point along the displaced axis and vanish for a zero grid. An unrelated constant grid in the other
+axis must move the image along that axis only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import io
+import json
+import pathlib
+import sys
+import time
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+import browser_fetch_regression as browser  # noqa: E402
+import retained_2d_acceptance as acc  # noqa: E402
+from bspline_browser_acceptance import HARDWARE_ARGS, http, q, shared_view  # noqa: E402
+
+
+def uniform(field: dict[str, Any], dx: float, dy: float) -> dict[str, Any]:
+    out = copy.deepcopy(field)
+    ny, nx = out["shape"]
+    out["ctrl_um"] = [[[dx] * nx for _ in range(ny)], [[dy] * nx for _ in range(ny)]]
+    return out
+
+
+def step_field(field: dict[str, Any], dx: float, column: int) -> dict[str, Any]:
+    """dx on knot columns <= column, zero beyond: D_x = dx/2 exactly half way between knot
+    columns `column` and `column + 1` (the cubic weights are symmetric)."""
+    out = copy.deepcopy(field)
+    ny, nx = out["shape"]
+    out["ctrl_um"] = [[[dx if j <= column else 0.0 for j in range(nx)] for _ in range(ny)],
+                      [[0.0] * nx for _ in range(ny)]]
+    return out
+
+
+def tissue_x_extent_um(instance: dict[str, Any], window_start: float) -> tuple[float, float]:
+    """Physical x extent (NGFF, um) of the layer's tissue projected along z and y."""
+    import zarr
+    root = instance["sourcePath"]
+    group = zarr.open_group(root, mode="r")
+    datasets = group.attrs["ome"]["multiscales"][0]["datasets"]
+    level = datasets[2]
+    scale = level["coordinateTransformations"][0]["scale"][4]
+    translation = level["coordinateTransformations"][1]["translation"][4]
+    channel = next(c["sourceIndex"] for c in instance["channels"] if c["enabled"])
+    data = np.asarray(zarr.open_array(f"{root}/{level['path']}", mode="r")[0, channel])
+    columns = np.nonzero((data > window_start * 2).any(axis=(0, 1)))[0]
+    return translation + columns[0] * scale, translation + columns[-1] * scale
+
+
+def volume_rect(client: browser.DevTools) -> dict[str, float] | None:
+    return acc.evaluate(client, r"""(() => {
+      const nodes=[...document.querySelectorAll('.volume-pane, .pane.volume, [data-pane-content="volume3d"]')];
+      const candidates=nodes.length?nodes:[...document.querySelectorAll('img, canvas')]
+        .filter(n=>!n.classList.contains('plane-workspace-canvas'));
+      let best=null;
+      for(const n of candidates){const r=n.getBoundingClientRect();
+        if(r.width>50&&r.height>50&&(!best||r.width*r.height>best.width*best.height))
+          best={left:r.left,top:r.top,width:r.width,height:r.height,tag:n.tagName,cls:n.className};}
+      return best; })()""")
+
+
+def final_status(client: browser.DevTools) -> str:
+    return acc.evaluate(client, r"""(() => [...document.querySelectorAll('body *')]
+      .map(n=>n.childElementCount===0?(n.textContent||''):'')
+      .find(t=>t.includes('Server volume'))||'')()""") or ""
+
+
+def capture(client: browser.DevTools, rect: dict[str, float]) -> np.ndarray:
+    encoded = client.command("Page.captureScreenshot", {"format": "png", "clip": {
+        "x": rect["left"], "y": rect["top"], "width": rect["width"], "height": rect["height"],
+        "scale": 1}})["data"]
+    return np.asarray(Image.open(io.BytesIO(base64.b64decode(encoded))).convert("L")).astype(float)
+
+
+def phase_shift(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
+    """Sub-pixel (dy, dx) such that b(x) ~= a(x - shift); also the correlation peak."""
+    wy = np.hanning(a.shape[0])[:, None]
+    wx = np.hanning(a.shape[1])[None, :]
+    fa = np.fft.fft2((a - a.mean()) * wy * wx)
+    fb = np.fft.fft2((b - b.mean()) * wy * wx)
+    r = fb * np.conj(fa)
+    r /= np.abs(r) + 1e-9
+    c = np.fft.ifft2(r).real
+    peak = np.unravel_index(np.argmax(c), c.shape)
+    shift = []
+    for axis, p in enumerate(peak):
+        n = c.shape[axis]
+        neighbours = []
+        for d in (-1, 0, 1):
+            idx = list(peak)
+            idx[axis] = (p + d) % n
+            neighbours.append(c[tuple(idx)])
+        denom = neighbours[0] - 2 * neighbours[1] + neighbours[2]
+        sub = 0.5 * (neighbours[0] - neighbours[2]) / denom if abs(denom) > 1e-12 else 0.0
+        s = p + sub
+        if s > n / 2:
+            s -= n
+        shift.append(float(s))
+    return shift[0], shift[1], float(c.max())
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--origin", default="http://127.0.0.1:9877")
+    parser.add_argument("--primary", required=True)
+    parser.add_argument("--instance", required=True)
+    parser.add_argument("--shift-um", type=float, default=1000.0)
+    parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument("--save-images")
+    parser.add_argument("--report", required=True)
+    arguments = parser.parse_args()
+    origin = arguments.origin.rstrip("/")
+    primary = next(layer for layer in http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/channels")
+                   if layer["layerId"] == 0)
+    instance = http(origin, "GET", f"/v1/datasets/{q(arguments.instance)}/channels")[0]
+    sidecar = json.loads((pathlib.Path(instance["sourcePath"]) / "bspline_displacement_v1.json").read_text())
+    shape = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/image")["voxelShapeXyz"]
+    focus = [shape[0] / 2, shape[1] / 2, shape[2] / 2]
+    s = arguments.shift_um
+    cases = {
+        "zero": uniform(sidecar, 0.0, 0.0),
+        "x1": uniform(sidecar, s, 0.0),
+        "x2": uniform(sidecar, 2 * s, 0.0),
+        "y1": uniform(sidecar, 0.0, s),
+        "sidecar": sidecar,
+    }
+    nx = sidecar["shape"][1]
+    step_column = nx // 2 - 1
+    cases["step"] = step_field(sidecar, 2 * s, step_column)
+    images: dict[str, np.ndarray] = {}
+    report: dict[str, Any] = {"cases": {}}
+    executable = browser.chromium_executable(None)
+    with browser.chromium_case(executable, "none", extra_args=HARDWARE_ARGS) as client:
+        client.socket.settimeout(arguments.timeout + 30)
+        for domain in ("Page", "Network", "Runtime", "Log"):
+            client.command(f"{domain}.enable")
+        client.command("Emulation.setDeviceMetricsOverride",
+                       {"width": 1600, "height": 1000, "deviceScaleFactor": 1, "mobile": False})
+        for name, field in cases.items():
+            token = shared_view(origin, primary, instance["datasetId"], primary_visible=False,
+                                focus=focus, field=field)
+            client.command("Page.navigate", {"url": f"{origin}/?sharedView={q(token)}"})
+            acc.wait_until_ready(client, arguments.timeout)
+            deadline = time.monotonic() + arguments.timeout
+            status = ""
+            previous = None
+            stable = 0
+            while time.monotonic() < deadline:
+                status = final_status(client)
+                rect = volume_rect(client)
+                if rect and "final" in status:
+                    image = capture(client, rect)
+                    if previous is not None and previous.shape == image.shape and np.abs(previous - image).max() < 1:
+                        stable += 1
+                        if stable >= 2:
+                            break
+                    else:
+                        stable = 0
+                    previous = image
+                time.sleep(0.5)
+            images[name] = previous
+            report["cases"][name] = {"sharedView": token, "status": status, "rect": rect,
+                                     "nonuniform": bool(previous is not None and previous.std() > 2)}
+            if arguments.save_images and previous is not None:
+                path = pathlib.Path(arguments.save_images)
+                path.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(previous.astype(np.uint8)).save(path / f"3d-{name}.png")
+    shifts = {}
+    for name in ("x1", "x2", "y1", "sidecar"):
+        if images.get(name) is None or images.get("zero") is None:
+            continue
+        dy, dx, peak = phase_shift(images["zero"], images[name])
+        shifts[name] = {"dyPx": dy, "dxPx": dx, "peak": peak,
+                        "meanAbsDiff": float(np.abs(images[name] - images["zero"]).mean())}
+    report["shifts"] = shifts
+    problems = []
+    # Field-frame origin check: locate the step's half-shift column on screen and compare it
+    # with the physical transition mapped through the tissue's screen and physical x extents.
+    if images.get("step") is not None and images.get("zero") is not None and shifts.get("x1"):
+        zero, step = images["zero"], images["step"]
+        cols = np.nonzero((zero > zero.max() * 0.15).any(axis=0))[0]
+        left_px, right_px = float(cols[0]), float(cols[-1])
+        band = 48
+        profile = []
+        for x0 in range(int(left_px), int(right_px) - band, band // 4):
+            dy, dx, peak = phase_shift(zero[:, x0:x0 + band], step[:, x0:x0 + band])
+            profile.append((x0 + band / 2, dx, peak))
+        px_per_um = abs(shifts["x1"]["dxPx"]) / s
+        half = -np.sign(shifts["x1"]["dxPx"]) * -1  # direction of the x1 shift
+        full = shifts["x1"]["dxPx"] * 2  # expected shift where D = 2s
+        crossing = None
+        for (xa, da, _), (xb, db, _) in zip(profile, profile[1:]):
+            ta, tb = da / full, db / full
+            if (ta - 0.5) * (tb - 0.5) <= 0 and ta != tb:
+                crossing = xa + (0.5 - ta) / (tb - ta) * (xb - xa)
+                break
+        left_um, right_um = tissue_x_extent_um(instance, instance["channels"][2]["windowStart"])
+        transition_um = sidecar["origin_um"][0] + (step_column + 0.5) * sidecar["spacing_um"][0]
+        # Screen x grows with physical x unless the view is mirrored; test both and record.
+        expected = left_px + (transition_um - left_um) / (right_um - left_um) * (right_px - left_px)
+        mirrored = right_px - (transition_um - left_um) / (right_um - left_um) * (right_px - left_px)
+        report["fieldOrigin"] = {
+            "profile": profile, "crossingPx": crossing, "expectedPx": expected,
+            "expectedMirroredPx": mirrored, "tissuePx": [left_px, right_px],
+            "tissueUm": [left_um, right_um], "transitionUm": transition_um,
+            "pxPerUm": px_per_um,
+        }
+        if crossing is None:
+            problems.append("step transition not found in the 3D image")
+        else:
+            error = min(abs(crossing - expected), abs(crossing - mirrored))
+            report["fieldOrigin"]["errorPx"] = error
+            report["fieldOrigin"]["errorUm"] = error / px_per_um if px_per_um else None
+            # One coarse 3D voxel (160 um at the coarse LOD) plus band quantisation.
+            if px_per_um and error / px_per_um > 600:
+                problems.append(f"step transition is {error / px_per_um:.0f} um from its field position")
+    x1, x2, y1 = shifts.get("x1"), shifts.get("x2"), shifts.get("y1")
+    if not (x1 and x2 and y1):
+        problems.append("missing 3D captures")
+    else:
+        if abs(x1["dxPx"]) < 2:
+            problems.append(f"x displacement did not move the 3D image ({x1})")
+        if abs(x2["dxPx"] - 2 * x1["dxPx"]) > max(1.0, 0.1 * abs(x2["dxPx"])):
+            problems.append(f"shift is not linear in D: {x1['dxPx']} vs {x2['dxPx']}")
+        if abs(x1["dyPx"]) > 1 or abs(y1["dxPx"]) > 1 or abs(y1["dyPx"]) < 2:
+            problems.append(f"shift is not axis-separated: x1={x1} y1={y1}")
+    report["problems"] = problems
+    pathlib.Path(arguments.report).write_text(json.dumps(report, indent=1))
+    print(json.dumps(shifts, indent=1))
+    print("PROBLEMS" if problems else "PASS", problems)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

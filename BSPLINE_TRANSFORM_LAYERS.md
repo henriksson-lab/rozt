@@ -167,10 +167,27 @@ A layer that carries a field is drawn by a dedicated warp path in the retained p
 * Optional **|D| tint** (layer card, `|D| tint um`) blends a blue-green-red colour map of the
   displacement magnitude over the warped pixels.
 
-### 3D
+### 3D (server Palace raycaster)
 
-Not implemented: the server Palace raycaster and the WebGPU scene shader still apply only the
-rigid placement, so a displaced layer is rendered *undisplaced* in the 3D pane. See *Known limits*.
+The native Palace scalar raycaster (`palace-dev`, commit on branch `bspline-transform-layers`)
+evaluates the same field per ray sample:
+
+* `palace_core::operators::raycaster::RayDisplacement` (axes, origin, spacing, shape, an offset
+  from Palace's zero-origin source-physical frame to the field frame, a unit scale and the
+  coefficients) and `raycast_multi_placed_displaced`; the shader gains an optional
+  `DISPLACEMENT_BINDING` storage buffer and `displace_point(channel, p)` applied to every
+  source-physical sample point before voxel lookup. Without a field the shader is compiled
+  exactly as before (the define is absent).
+* `palace_frame::ScalarTransfer.displacement: Option<ScalarDisplacementKey>`: a content key of a
+  field registered with `palace_frame::register_scalar_displacement`, keeping `ScalarTransfer`
+  `Copy` and making its equality (the native graph cache authority) change with the field.
+  Displaced sources always use the placed multi-source raycaster (also for a single source).
+* ROZT passes each displaced layer's field with its authored level-0 origin as offset (Palace
+  places voxel centre `i` at `i * spacing`, so `p_ngff = p_palace + translation0`) and converts
+  micrometres into the dataset's authored unit.
+* The 3D frame is re-requested when a knot edit is committed (pointer-up), not during the drag.
+
+The browser WebGPU volume path and the portable (non-native) server path still ignore the field.
 
 ## 4. Knot display and editing
 
@@ -235,7 +252,9 @@ See section 8 (filled in by the acceptance runs).
 
 ## 8. Known limits
 
-* 3D panes ignore the displacement (rigid placement only).
+* 3D: only the server's native Palace raycaster applies the field; the browser WebGPU volume
+  renderer and the portable fallback render the layer undisplaced. The ray entry/exit box is the
+  undisplaced source box, so displaced content within |D| of the box faces can be clipped.
 * Knot editing is in panes whose two axes are the field's axes (XY for `["x","y"]`). XZ/YZ panes
   render the displacement correctly but do not show knots.
 * Nearest-neighbour sampling only (as the native 2D path).

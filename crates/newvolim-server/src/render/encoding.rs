@@ -249,6 +249,23 @@ pub(crate) fn palace_native_scalar_request(session: &LocalSession) -> Option<Pre
                     inverted: native.channel.inverted,
                     opacity_reference_scale: native.opacity_reference_scale,
                     placement,
+                    displacement: native.displacement.as_ref().and_then(|displacement| {
+                        let field = &displacement.field;
+                        let axes = field.axis_indices().ok()?;
+                        Some(palace_frame::register_scalar_displacement(
+                            palace_frame::RayDisplacement {
+                                axes: axes.map(|axis| axis as u32),
+                                origin: field.origin_um.map(|value| value as f32),
+                                spacing: field.spacing_um.map(|value| value as f32),
+                                shape: [field.nx() as u32, field.ny() as u32],
+                                physical_offset_xyz: displacement
+                                    .physical_offset_xyz
+                                    .map(|value| value as f32),
+                                unit_scale: displacement.unit_scale as f32,
+                                coefficients: std::sync::Arc::from(field.interleaved_f32()),
+                            },
+                        ))
+                    }),
                     render_mode: match native.channel.volume_mode {
                         newvolim_scene::ChannelVolumeMode::Volume => ScalarRenderMode::Volume,
                         newvolim_scene::ChannelVolumeMode::Isosurface => {
