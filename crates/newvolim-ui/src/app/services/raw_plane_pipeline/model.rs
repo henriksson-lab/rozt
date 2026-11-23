@@ -82,7 +82,7 @@ pub(in crate::app) struct PlaneChannelDisplayKey {
     /// Presentation-only: a knot edit restyles retained warp tiles with the new control grid.
     pub(super) deformation_revision: Option<u64>,
     /// Content: the quantised displacement bound the warp resources were planned against.
-    pub(super) deformation_bound: Option<[u64; 3]>,
+    pub(super) deformation_bound: Option<[u64; 4]>,
 }
 
 impl PlaneChannelDisplayKey {
@@ -195,12 +195,21 @@ pub(in crate::app) struct RawWarpField {
     /// `instance:dataset:revision`; unique because revisions are process-unique on the server
     /// and locally edited revisions are drawn from a disjoint browser counter.
     pub(in crate::app) key: String,
-    pub(in crate::app) axes: [usize; 2],
-    pub(in crate::app) origin: [f64; 2],
-    pub(in crate::app) spacing: [f64; 2],
-    /// `[nx, ny]`.
-    pub(in crate::app) shape: [u32; 2],
-    /// Row-major `(ny, nx)` interleaved `[d_a, d_b]` micrometres.
+    /// Field axes (x = 0, y = 1, z = 2): two or three.
+    pub(in crate::app) axes: Vec<usize>,
+    /// Summed control grids (the base grid first).
+    pub(in crate::app) levels: Vec<RawWarpLevel>,
+}
+
+/// One control grid of a [`RawWarpField`].
+#[derive(Debug, PartialEq)]
+pub(in crate::app) struct RawWarpLevel {
+    /// Origin and spacing along the field axes (third 0 / 1 for two axes).
+    pub(in crate::app) origin: [f64; 3],
+    pub(in crate::app) spacing: [f64; 3],
+    /// `[n_first, n_second, n_third]`.
+    pub(in crate::app) counts: [u32; 3],
+    /// Row-major `(n_third, n_second, n_first)`, three interleaved components per knot.
     pub(in crate::app) values: Arc<[f32]>,
 }
 

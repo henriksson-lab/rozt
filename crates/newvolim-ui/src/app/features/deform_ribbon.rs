@@ -4,7 +4,7 @@
 
 use crate::app::application::session::Session;
 use crate::app::features::deformation::{
-    add_field, apply_numeric_motion, current_layer_id, download_field, editable_layer,
+    add_axis, add_field, apply_numeric_motion, missing_axis, current_layer_id, download_field, editable_layer,
     download_field_with_placement, field_status, grid_operation, pending_grid, redo,
     refit_report, refit_rigid, reset_pivot, resolve_pending_grid, GridOp,
     reset_to_file, routing,
@@ -130,6 +130,10 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                         <button class="plain-button" title=title disabled=move || !has_field()
                             on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, op) }>{op.label()}</button>
                     }).collect_view()}
+                {move || instance().and_then(|instance| missing_axis(session, &instance)).map(|axis| view! {
+                    <button class="plain-button" title=format!("Give the field a {axis} axis: knots along {axis} with a {axis} displacement component (exact: the field is unchanged until a knot moves)")
+                        on:click=move |_| if let Some(id) = layer_id() { add_axis(session, id) }>{format!("Add {axis} knots")}</button>
+                })}
                 {move || instance().and_then(|instance| pending_grid(editor, &instance)).map(|pending| view! {
                     <span class="ribbon-note deformation-pending">{pending.summary()}</span>
                     <button class="plain-button" on:click=move |_| if let Some(id) = layer_id() { resolve_pending_grid(session, id, true) }>"Apply"</button>

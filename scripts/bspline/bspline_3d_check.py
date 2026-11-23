@@ -193,6 +193,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--save-images")
     parser.add_argument("--height", type=int, default=1000)
+    parser.add_argument("--three-axis", action="store_true",
+                        help="render every case as the equivalent three-axis (x, y, z) field")
     parser.add_argument("--clip-check", action="store_true",
                         help="uniform D moving tissue beyond the layer's left box face must not be clipped")
     parser.add_argument("--clip-overhang-um", type=float, default=2000.0,
@@ -229,8 +231,27 @@ def main() -> int:
         cases["clip"] = covering_uniform(sidecar, clip_shift, span)
         report_clip = {"boxLeftUm": box_left, "boxRightUm": box_right, "tissueLeftUm": tissue_left,
                        "shiftUm": clip_shift}
+    if arguments.three_axis:
+        import zarr
+        import bspline_v1
+        group = zarr.open_group(instance["sourcePath"], mode="r")
+        level = group.attrs["ome"]["multiscales"][0]["datasets"][0]
+        scale = level["coordinateTransformations"][0]["scale"][2]
+        translation = level["coordinateTransformations"][1]["translation"][2]
+        depth = zarr.open_array(f"{instance['sourcePath']}/{level['path']}", mode="r").shape[2]
+        low, high = translation - 0.5 * scale, translation + (depth - 0.5) * scale
+        spacing = 0.5 * (high - low)
+        cases = {name: bspline_v1.add_axis(field, "z", low, high, spacing) for name, field in cases.items()}
+        # Side view (camera rotated 90 deg about x) to see the z component: a uniform D_z must
+        # move the image along the screen axis that z maps to, by the same scale as x1.
+        cases["sideZero"] = copy.deepcopy(cases["zero"])
+        cases["sideZ1"] = copy.deepcopy(cases["zero"])
+        cases["sideZ1"]["ctrl_um"] = (np.asarray(cases["zero"]["ctrl_um"]) * 0 + np.array([0.0, 0.0, s])[:, None, None, None]).tolist()
+        cases["sideX1"] = copy.deepcopy(cases["zero"])
+        cases["sideX1"]["ctrl_um"] = (np.asarray(cases["zero"]["ctrl_um"]) * 0 + np.array([s, 0.0, 0.0])[:, None, None, None]).tolist()
+    side = [float(np.sin(np.pi / 4)), 0.0, 0.0, float(np.cos(np.pi / 4))]
     images: dict[str, np.ndarray] = {}
-    report: dict[str, Any] = {"cases": {}}
+    report: dict[str, Any] = {"cases": {}, "threeAxis": arguments.three_axis}
     executable = browser.chromium_executable(None)
     with browser.chromium_case(executable, "none", extra_args=HARDWARE_ARGS) as client:
         client.socket.settimeout(arguments.timeout + 30)
@@ -242,7 +263,8 @@ def main() -> int:
             # The native Palace route requires the visible reference; suppress its intensities
             # with an out-of-range window so the 3D image shows the displaced layer only.
             token = shared_view(origin, primary, instance["datasetId"], primary_visible=True,
-                                focus=focus, field=field, primary_window=[60000.0, 65535.0])
+                                focus=focus, field=field, primary_window=[60000.0, 65535.0],
+                                orientation=side if name in ("sideZero", "sideZ1", "sideX1") else None)
             client.command("Page.navigate", {"url": f"{origin}/?sharedView={q(token)}"})
             acc.wait_until_ready(client, arguments.timeout)
             deadline = time.monotonic() + arguments.timeout
@@ -276,8 +298,20 @@ def main() -> int:
         dy, dx, peak = phase_shift(images["zero"], images[name])
         shifts[name] = {"dyPx": dy, "dxPx": dx, "peak": peak,
                         "meanAbsDiff": float(np.abs(images[name] - images["zero"]).mean())}
+    for name in ("sideZ1", "sideX1"):
+        if images.get(name) is not None and images.get("sideZero") is not None:
+            dy, dx, peak = phase_shift(images["sideZero"], images[name])
+            shifts[name] = {"dyPx": dy, "dxPx": dx, "peak": peak,
+                            "meanAbsDiff": float(np.abs(images[name] - images["sideZero"]).mean())}
     report["shifts"] = shifts
     problems = []
+    if arguments.three_axis:
+        # Same view, same scale: |z shift| must equal |x shift| for the same |D|, on the other
+        # screen axis.
+        z1, x1 = shifts.get("sideZ1"), shifts.get("sideX1")
+        if not z1 or not x1 or abs(abs(z1["dyPx"]) - abs(x1["dxPx"])) > 0.05 * abs(x1["dxPx"]) + 0.5 \
+                or abs(z1["dxPx"]) > 0.5 or abs(x1["dyPx"]) > 0.5:
+            problems.append(f"z displacement in the side view: {z1} vs side x {x1}")
     if clip_shift is not None and images.get("clip") is not None and images.get("clipZero") is not None \
             and shifts.get("x1"):
         from scipy import ndimage

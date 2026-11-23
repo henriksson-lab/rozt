@@ -52,14 +52,26 @@ class BSplineDisplacement:
         self.spacing = np.asarray(spacing_um, dtype=np.float64)
         self.ctrl = np.asarray(ctrl_um, dtype=np.float64)
         self.axes = tuple(axes)
-        if self.ctrl.ndim != 3 or self.ctrl.shape[0] != 2:
-            raise ValueError("ctrl_um must have shape (2, ny, nx)")
+        dims = len(self.axes)
+        if dims not in (2, 3) or self.ctrl.ndim != dims + 1 or self.ctrl.shape[0] != dims \
+                or self.origin.shape != (dims,) or self.spacing.shape != (dims,):
+            raise ValueError("ctrl_um must have shape (dims, [nz,] ny, nx) with one origin and "
+                             "spacing per axis (dims = len(axes) = 2 or 3)")
         if np.any(self.spacing <= 0):
             raise ValueError("spacing_um must be positive")
 
     @property
     def shape(self):
         return self.ctrl.shape[1:]
+
+    @property
+    def dims(self):
+        return len(self.axes)
+
+    @property
+    def axis_indices(self):
+        """Scene axes (x = 0, y = 1, z = 2) of the field axes, in component order."""
+        return [{"x": 0, "y": 1, "z": 2}[name] for name in self.axes]
 
     @classmethod
     def from_json(cls, value):
@@ -102,6 +114,12 @@ class BSplineDisplacement:
         return np.stack(np.meshgrid(x, y, indexing="xy"), axis=-1)
 
     def max_jacobian_entry(self):
+        if self.dims == 3:
+            padded = np.pad(self.ctrl, ((0, 0), (1, 1), (1, 1), (1, 1)))
+            along_x = np.abs(np.diff(padded[:, 1:-1, 1:-1, :], axis=3)) / self.spacing[0]
+            along_y = np.abs(np.diff(padded[:, 1:-1, :, 1:-1], axis=2)) / self.spacing[1]
+            along_z = np.abs(np.diff(padded[:, :, 1:-1, 1:-1], axis=1)) / self.spacing[2]
+            return float(max(along_x.max(), along_y.max(), along_z.max()))
         """Largest neighbour coefficient difference over the knot spacing (both components,
         both grid directions, implicit zero knots outside the grid). It bounds every Jacobian
         entry of D; ROZT keeps edited grids at or below MAX_JACOBIAN_ENTRY so they cannot fold."""
@@ -110,8 +128,11 @@ class BSplineDisplacement:
         along_y = np.abs(np.diff(padded[:, :, 1:-1], axis=1)) / self.spacing[1]
         return float(max(along_x.max(), along_y.max()))
 
-    def __call__(self, px, py):
-        """Displacement (dx, dy) in micrometres at layer-physical points."""
+    def __call__(self, px, py, pz=None):
+        """Displacement in micrometres at layer-physical points given along the field axes:
+        (dx, dy) for two axes, (dx, dy, dz) for three (`pz` required)."""
+        if self.dims == 3:
+            return self._call3(px, py, pz)
         px = np.asarray(px, dtype=np.float64)
         py = np.asarray(py, dtype=np.float64)
         ny, nx = self.shape
@@ -131,6 +152,57 @@ class BSplineDisplacement:
         return out
 
 
+    def _call3(self, px, py, pz):
+        px, py, pz = (np.asarray(v, dtype=np.float64) for v in (px, py, pz))
+        nz, ny, nx = self.shape
+        jx, wx = weights((px - self.origin[0]) / self.spacing[0])
+        iy, wy = weights((py - self.origin[1]) / self.spacing[1])
+        kz, wz = weights((pz - self.origin[2]) / self.spacing[2])
+        out = np.zeros((3,) + np.broadcast(px, py, pz).shape)
+        for e in range(4):
+            k = kz + e
+            vk = (k >= 0) & (k < nz)
+            kc = np.clip(k, 0, nz - 1)
+            for a in range(4):
+                i = iy + a
+                vi = (i >= 0) & (i < ny)
+                ic = np.clip(i, 0, ny - 1)
+                for b in range(4):
+                    j = jx + b
+                    vj = (j >= 0) & (j < nx)
+                    jc = np.clip(j, 0, nx - 1)
+                    w = wz[..., e] * wy[..., a] * wx[..., b] * (vk & vi & vj)
+                    out += w * self.ctrl[:, kc, ic, jc]
+        return out
+
+    def at_scene(self, physical):
+        """Displacement at scene-ordered physical points `physical` (3, ...), returned in scene
+        axis order (3, ...): each component lands on its own field axis."""
+        physical = np.asarray(physical, dtype=np.float64)
+        axes = self.axis_indices
+        d = self(*(physical[a] for a in axes))
+        out = np.zeros_like(physical)
+        for component, axis in enumerate(axes):
+            out[axis] = d[component]
+        return out
+
+
+def add_axis(document, axis, low, high, spacing):
+    """A three-axis copy of a two-axis `bspline_displacement_v1` document (mirrors ROZT's
+    `with_added_axis`): knots along `axis` ("x", "y" or "z") from `low - spacing` covering
+    `[low, high]` plus a spare knot, the grid copied to every layer, zero third component."""
+    out = json.loads(json.dumps(document))
+    nz = int(math.ceil((high - low) / spacing)) + 3
+    ctrl = np.asarray(document["ctrl_um"], dtype=np.float64)
+    stacked = np.repeat(ctrl[:, None], nz, axis=1)
+    out["ctrl_um"] = np.concatenate([stacked, np.zeros((1,) + stacked.shape[1:])]).tolist()
+    out["axes"] = list(document.get("axes", ["x", "y"])) + [axis]
+    out["origin_um"] = list(document["origin_um"]) + [low - spacing]
+    out["spacing_um"] = list(document["spacing_um"]) + [spacing]
+    out["shape"] = [nz] + list(document["shape"])
+    return out
+
+
 def _self_test():
     # Worked example from BSPLINE_TRANSFORM_LAYERS.md.
     ctrl = np.zeros((2, 3, 4))
@@ -147,6 +219,12 @@ def _self_test():
     j0, w = weights(t)
     for k in range(4):
         assert np.allclose(w[:, k], b3(t - (j0 + k)))
+    # A three-axis field with every z layer equal to the two-axis grid equals it where all four
+    # z taps are inside the grid.
+    deep = BSplineDisplacement([1000.0, 2000.0, -300.0], [500.0, 400.0, 300.0],
+                               np.concatenate([np.repeat(ctrl[:, None], 6, axis=1), np.zeros((1, 6, 3, 4))]),
+                               axes=("x", "y", "z"))
+    assert np.allclose(deep(1875.0, 2500.0, 300.0)[:2], d) and deep(1875.0, 2500.0, 300.0)[2] == 0
     return d
 
 

@@ -2,7 +2,8 @@
 //!
 //! Each warped tile is one 3D source sub-box (`TEXTURE_3D`, R32UI or R32F) plus a conservative
 //! pane-space quad. The fragment shader maps its pane point to the layer's physical frame,
-//! adds the cubic B-spline displacement read from a tiny RG32F control-grid texture, maps the
+//! adds the cubic B-spline displacement read from small RGB32F control-grid 3D textures (one per
+//! summed grid level; two- or three-axis fields), maps the
 //! displaced point to the level voxel and fetches the nearest voxel if it lies in this box.
 //! Overlapping quads therefore never double-blend: a fragment samples exactly one box.
 
@@ -24,27 +25,39 @@ void main(){ vec2 p=points[gl_VertexID]; vec2 w=quadOrigin+quadU*p.x+quadV*p.y; 
 "#;
 
 const WARP_FRAGMENT_COMMON: &str = r#"
-uniform highp sampler2D field;
+uniform highp sampler3D field0; uniform highp sampler3D field1; uniform highp sampler3D field2; uniform highp sampler3D field3;
 uniform vec3 physOrigin; uniform vec3 physH; uniform vec3 physV;
 uniform mat3 voxLinear; uniform vec3 voxOffset; uniform ivec3 boxOrigin; uniform ivec3 boxSize;
-uniform bool hasField; uniform ivec2 fieldAxes; uniform vec2 fieldOrigin; uniform vec2 fieldInvSpacing; uniform ivec2 fieldShape;
+uniform bool hasField; uniform int fieldDims; uniform int fieldLevels; uniform ivec3 fieldAxes;
+uniform vec3 fieldOrigin[4]; uniform vec3 fieldInvSpacing[4]; uniform ivec3 fieldShape[4];
 uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform float magnitudeUm;
 in vec2 paneWorld; out vec4 outputColor;
 vec4 bsplineWeights(float f){ float f2=f*f; float f3=f2*f;
   return vec4((1.-f)*(1.-f)*(1.-f), 3.*f3-6.*f2+4., -3.*f3+3.*f2+3.*f+1., f3)/6.; }
-vec2 displacement(vec2 p){ vec2 t=(p-fieldOrigin)*fieldInvSpacing; vec2 b=floor(t);
-  vec4 wx=bsplineWeights(t.x-b.x); vec4 wy=bsplineWeights(t.y-b.y); ivec2 base=ivec2(b)-1; vec2 d=vec2(0.);
-  for(int a=0;a<4;a++){ int i=base.y+a; if(i<0||i>=fieldShape.y) continue;
-    for(int c=0;c<4;c++){ int j=base.x+c; if(j<0||j>=fieldShape.x) continue;
-      d+=wy[a]*wx[c]*texelFetch(field,ivec2(j,i),0).rg; } }
+vec3 evalLevel(highp sampler3D tex, vec3 origin, vec3 invSpacing, ivec3 n, vec3 p){
+  vec3 t=(p-origin)*invSpacing; vec3 b=floor(t);
+  vec4 wx=bsplineWeights(t.x-b.x); vec4 wy=bsplineWeights(t.y-b.y);
+  vec4 wz=fieldDims==3?bsplineWeights(t.z-b.z):vec4(1.,0.,0.,0.);
+  ivec3 base=ivec3(b)-1; if(fieldDims!=3) base.z=0; int zTaps=fieldDims==3?4:1; vec3 d=vec3(0.);
+  for(int e=0;e<4;e++){ if(e>=zTaps) break; int k=base.z+e; if(k<0||k>=n.z) continue;
+    for(int a=0;a<4;a++){ int i=base.y+a; if(i<0||i>=n.y) continue;
+      for(int c=0;c<4;c++){ int j=base.x+c; if(j<0||j>=n.x) continue;
+        d+=wz[e]*wy[a]*wx[c]*texelFetch(tex,ivec3(j,i,k),0).rgb; } } }
   return d; }
-bool locate(out ivec3 at, out vec2 d){
-  vec3 phys=physOrigin+physH*paneWorld.x+physV*paneWorld.y; d=vec2(0.);
-  if(hasField){ d=displacement(vec2(phys[fieldAxes.x],phys[fieldAxes.y]));
-    phys[fieldAxes.x]+=d.x; phys[fieldAxes.y]+=d.y; }
+vec3 displacement(vec3 p){
+  vec3 d=evalLevel(field0,fieldOrigin[0],fieldInvSpacing[0],fieldShape[0],p);
+  if(fieldLevels>1) d+=evalLevel(field1,fieldOrigin[1],fieldInvSpacing[1],fieldShape[1],p);
+  if(fieldLevels>2) d+=evalLevel(field2,fieldOrigin[2],fieldInvSpacing[2],fieldShape[2],p);
+  if(fieldLevels>3) d+=evalLevel(field3,fieldOrigin[3],fieldInvSpacing[3],fieldShape[3],p);
+  return d; }
+bool locate(out ivec3 at, out vec3 d){
+  vec3 phys=physOrigin+physH*paneWorld.x+physV*paneWorld.y; d=vec3(0.);
+  if(hasField){ vec3 q=vec3(phys[fieldAxes.x],phys[fieldAxes.y],fieldDims==3?phys[fieldAxes.z]:0.);
+    d=displacement(q); phys[fieldAxes.x]+=d.x; phys[fieldAxes.y]+=d.y;
+    if(fieldDims==3) phys[fieldAxes.z]+=d.z; }
   vec3 vox=voxLinear*phys+voxOffset; at=ivec3(floor(vox))-boxOrigin;
   return !(any(lessThan(at,ivec3(0)))||any(greaterThanEqual(at,boxSize))); }
-void shade(float raw, vec2 d){ float span=max(abs(windowRange.y-windowRange.x),1e-20);
+void shade(float raw, vec3 d){ float span=max(abs(windowRange.y-windowRange.x),1e-20);
   float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
   float alpha=value*opacity; vec3 color=channelColor*alpha;
   if(magnitudeUm>0.){ float m=clamp(length(d)/magnitudeUm,0.,1.);
@@ -66,7 +79,7 @@ fn fragment_source(float: bool) -> String {
         )
     };
     format!(
-        "#version 300 es\nprecision highp float; precision highp int; {sampler}\n{WARP_FRAGMENT_COMMON}\nvoid main(){{ ivec3 at; vec2 d; if(!locate(at,d))discard; {fetch} shade(raw,d); }}\n"
+        "#version 300 es\nprecision highp float; precision highp int; {sampler}\n{WARP_FRAGMENT_COMMON}\nvoid main(){{ ivec3 at; vec3 d; if(!locate(at,d))discard; {fetch} shade(raw,d); }}\n"
     )
 }
 
@@ -82,7 +95,10 @@ const UNIFORMS: &[&str] = &[
     "quadU",
     "quadV",
     "volume",
-    "field",
+    "field0",
+    "field1",
+    "field2",
+    "field3",
     "physOrigin",
     "physH",
     "physV",
@@ -91,6 +107,8 @@ const UNIFORMS: &[&str] = &[
     "boxOrigin",
     "boxSize",
     "hasField",
+    "fieldDims",
+    "fieldLevels",
     "fieldAxes",
     "fieldOrigin",
     "fieldInvSpacing",
@@ -157,8 +175,11 @@ pub(super) struct ResidentVolume {
     pub(super) float: bool,
 }
 
+/// Largest number of summed control grids the warp shader evaluates.
+pub(super) const MAX_FIELD_LEVELS: usize = 4;
+
 pub(super) struct ResidentField {
-    value: WebGlTexture,
+    levels: Vec<WebGlTexture>,
     pub(super) bytes: usize,
 }
 
@@ -242,37 +263,49 @@ pub(super) fn upload_volume(gl: &Gl, tile: &RawPlaneTile, clock: u64) -> Result<
 }
 
 pub(super) fn upload_field(gl: &Gl, field: &RawWarpField) -> Result<ResidentField, String> {
-    let texture = gl
-        .create_texture()
-        .ok_or_else(|| "WebGL could not allocate a control-grid texture".to_owned())?;
-    gl.active_texture(Gl::TEXTURE1);
-    gl.bind_texture(Gl::TEXTURE_2D, Some(&texture));
-    nearest_parameters(gl, Gl::TEXTURE_2D);
-    gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
-    let result = unsafe {
-        let view = Float32Array::view(&field.values);
-        gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_array_buffer_view(
-            Gl::TEXTURE_2D,
-            0,
-            Gl::RG32F as i32,
-            field.shape[0] as i32,
-            field.shape[1] as i32,
-            0,
-            Gl::RG,
-            Gl::FLOAT,
-            Some(view.unchecked_ref::<Object>()),
-        )
-    };
-    gl.bind_texture(Gl::TEXTURE_2D, None);
-    gl.active_texture(Gl::TEXTURE0);
-    if let Err(error) = result {
-        gl.delete_texture(Some(&texture));
-        return Err(js_error(error));
+    if field.levels.is_empty() || field.levels.len() > MAX_FIELD_LEVELS {
+        return Err(format!("a displacement needs 1 to {MAX_FIELD_LEVELS} grid levels"));
     }
-    Ok(ResidentField {
-        value: texture,
-        bytes: field.values.len() * 4,
-    })
+    let mut levels = Vec::with_capacity(field.levels.len());
+    let mut bytes = 0;
+    for level in &field.levels {
+        let texture = match gl.create_texture() {
+            Some(texture) => texture,
+            None => {
+                levels.iter().for_each(|texture| gl.delete_texture(Some(texture)));
+                return Err("WebGL could not allocate a control-grid texture".to_owned());
+            }
+        };
+        gl.active_texture(Gl::TEXTURE1);
+        gl.bind_texture(Gl::TEXTURE_3D, Some(&texture));
+        nearest_parameters(gl, Gl::TEXTURE_3D);
+        gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
+        let result = unsafe {
+            let view = Float32Array::view(&level.values);
+            gl.tex_image_3d_with_opt_array_buffer_view(
+                Gl::TEXTURE_3D,
+                0,
+                Gl::RGB32F as i32,
+                level.counts[0] as i32,
+                level.counts[1] as i32,
+                level.counts[2] as i32,
+                0,
+                Gl::RGB,
+                Gl::FLOAT,
+                Some(view.unchecked_ref::<Object>()),
+            )
+        };
+        gl.bind_texture(Gl::TEXTURE_3D, None);
+        gl.active_texture(Gl::TEXTURE0);
+        if let Err(error) = result {
+            gl.delete_texture(Some(&texture));
+            levels.iter().for_each(|texture| gl.delete_texture(Some(texture)));
+            return Err(js_error(error));
+        }
+        bytes += level.values.len() * 4;
+        levels.push(texture);
+    }
+    Ok(ResidentField { levels, bytes })
 }
 
 pub(super) fn delete_volume(gl: &Gl, volume: ResidentVolume) {
@@ -280,7 +313,9 @@ pub(super) fn delete_volume(gl: &Gl, volume: ResidentVolume) {
 }
 
 pub(super) fn delete_field(gl: &Gl, field: ResidentField) {
-    gl.delete_texture(Some(&field.value));
+    for texture in &field.levels {
+        gl.delete_texture(Some(texture));
+    }
 }
 
 /// Per-draw inputs of one warped tile.
@@ -367,41 +402,47 @@ pub(super) fn draw(
     gl.active_texture(Gl::TEXTURE0);
     gl.bind_texture(Gl::TEXTURE_3D, Some(&volume.value));
     gl.uniform1i(program.at("volume"), 0);
-    gl.active_texture(Gl::TEXTURE1);
-    match (spec.field.as_deref(), field) {
-        (Some(values), Some(resident)) => {
-            gl.bind_texture(Gl::TEXTURE_2D, Some(&resident.value));
+    // Field levels on units 1..=4. Every sampler gets a 3D float texture bound (the first
+    // level's when a level is absent): a sampler left on unit 0 would alias the volume sampler.
+    let bound = match (spec.field.as_deref(), field) {
+        (Some(values), Some(resident)) if !resident.levels.is_empty() => {
             gl.uniform1i(program.at("hasField"), 1);
-            gl.uniform2i(
-                program.at("fieldAxes"),
-                values.axes[0] as i32,
-                values.axes[1] as i32,
-            );
-            gl.uniform2f(
-                program.at("fieldOrigin"),
-                values.origin[0] as f32,
-                values.origin[1] as f32,
-            );
-            gl.uniform2f(
-                program.at("fieldInvSpacing"),
-                (1.0 / values.spacing[0]) as f32,
-                (1.0 / values.spacing[1]) as f32,
-            );
-            gl.uniform2i(
-                program.at("fieldShape"),
-                values.shape[0] as i32,
-                values.shape[1] as i32,
-            );
+            gl.uniform1i(program.at("fieldDims"), values.axes.len() as i32);
+            gl.uniform1i(program.at("fieldLevels"), resident.levels.len() as i32);
+            let axis = |d: usize| values.axes.get(d).copied().unwrap_or(0) as i32;
+            gl.uniform3i(program.at("fieldAxes"), axis(0), axis(1), axis(2));
+            let mut origin = [0.0_f32; 3 * MAX_FIELD_LEVELS];
+            let mut inverse = [0.0_f32; 3 * MAX_FIELD_LEVELS];
+            let mut shape = [0_i32; 3 * MAX_FIELD_LEVELS];
+            for (l, level) in values.levels.iter().enumerate().take(MAX_FIELD_LEVELS) {
+                for d in 0..3 {
+                    origin[3 * l + d] = level.origin[d] as f32;
+                    inverse[3 * l + d] = (1.0 / level.spacing[d]) as f32;
+                    shape[3 * l + d] = level.counts[d] as i32;
+                }
+            }
+            gl.uniform3fv_with_f32_array(program.at("fieldOrigin"), &origin);
+            gl.uniform3fv_with_f32_array(program.at("fieldInvSpacing"), &inverse);
+            gl.uniform3iv_with_i32_array(program.at("fieldShape"), &shape);
+            Some(resident)
         }
         _ => {
-            gl.bind_texture(Gl::TEXTURE_2D, None);
             gl.uniform1i(program.at("hasField"), 0);
+            None
         }
+    };
+    for l in 0..MAX_FIELD_LEVELS {
+        gl.active_texture(Gl::TEXTURE1 + l as u32);
+        let texture = bound.and_then(|resident| resident.levels.get(l).or(resident.levels.first()));
+        gl.bind_texture(Gl::TEXTURE_3D, texture);
+        gl.uniform1i(program.at(["field0", "field1", "field2", "field3"][l]), 1 + l as i32);
     }
-    gl.uniform1i(program.at("field"), 1);
     gl.bind_vertex_array(None);
     gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
-    gl.bind_texture(Gl::TEXTURE_2D, None);
+    for l in 0..MAX_FIELD_LEVELS {
+        gl.active_texture(Gl::TEXTURE1 + l as u32);
+        gl.bind_texture(Gl::TEXTURE_3D, None);
+    }
     gl.active_texture(Gl::TEXTURE0);
     gl.bind_texture(Gl::TEXTURE_3D, None);
 }

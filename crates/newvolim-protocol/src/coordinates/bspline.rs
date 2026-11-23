@@ -36,8 +36,8 @@ pub const BSPLINE_MAX_JACOBIAN_ENTRY: f64 = 0.25;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BSplineFoldViolation {
     pub component: usize,
-    /// `(i, j)` knots; one may lie just outside the grid (its coefficient is zero).
-    pub knots: [(i64, i64); 2],
+    /// `[j, i, k]` knots; one may lie just outside the grid (its coefficient is zero).
+    pub knots: [[i64; 3]; 2],
     /// `|c_a - c_b| / spacing` along the pair's direction.
     pub ratio: f64,
 }
@@ -62,6 +62,10 @@ fn default_knot_origin_offset() -> i32 {
 
 /// The interchange document. Unknown keys are preserved verbatim so that a producer may extend
 /// the format additively (provenance, fit scores, ...) and still receive them back.
+///
+/// A field has two or three axes (`axes`, e.g. `["x","y"]` or `["x","y","z"]`), one displacement
+/// component per axis. `origin_um` and `spacing_um` follow `axes`; `shape` and the nesting of
+/// `ctrl_um` list the last axis first (`[ny, nx]` / `[nz, ny, nx]`).
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct BSplineDisplacementV1 {
     #[serde(rename = "type")]
@@ -70,18 +74,126 @@ pub struct BSplineDisplacementV1 {
     pub frame: String,
     #[serde(default = "default_axes")]
     pub axes: Vec<String>,
-    pub origin_um: [f64; 2],
-    pub spacing_um: [f64; 2],
-    /// `[ny, nx]`: rows follow `axes[1]`, columns follow `axes[0]`.
-    pub shape: [u32; 2],
-    /// `[2][ny][nx]` displacement components along `axes[0]` and `axes[1]`, micrometres.
-    pub ctrl_um: Vec<Vec<Vec<f64>>>,
+    /// Physical position of knot 0 along each field axis.
+    pub origin_um: Vec<f64>,
+    /// Knot spacing along each field axis.
+    pub spacing_um: Vec<f64>,
+    /// Knot counts, last axis first: `[ny, nx]` or `[nz, ny, nx]`.
+    pub shape: Vec<u32>,
+    /// `[component][(nz)][ny][nx]`: one displacement component per field axis, micrometres.
+    pub ctrl_um: ControlGrid,
     #[serde(default = "default_basis")]
     pub basis: String,
     #[serde(default = "default_knot_origin_offset")]
     pub knot_origin_offset: i32,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Control coefficients of a 2- or 3-axis grid, stored flat as `[component][k][i][j]`
+/// (`k` along the third axis, `i` the second, `j` the first). On the wire it is the nested array
+/// `[component][i][j]` (two axes) or `[component][k][i][j]` (three axes).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlGrid {
+    components: usize,
+    /// `[n_first, n_second, n_third]`; `n_third` is 1 for two axes.
+    counts: [usize; 3],
+    values: Vec<f64>,
+}
+
+impl ControlGrid {
+    pub fn zeros(components: usize, counts: [usize; 3]) -> Self {
+        Self { components, counts, values: vec![0.0; components * counts[0] * counts[1] * counts[2]] }
+    }
+
+    pub fn components(&self) -> usize {
+        self.components
+    }
+
+    pub fn counts(&self) -> [usize; 3] {
+        self.counts
+    }
+
+    fn index(&self, component: usize, k: usize, i: usize, j: usize) -> usize {
+        ((component * self.counts[2] + k) * self.counts[1] + i) * self.counts[0] + j
+    }
+
+    pub fn get(&self, component: usize, k: usize, i: usize, j: usize) -> f64 {
+        self.values[self.index(component, k, i, j)]
+    }
+
+    pub fn set(&mut self, component: usize, k: usize, i: usize, j: usize, value: f64) {
+        let at = self.index(component, k, i, j);
+        self.values[at] = value;
+    }
+
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
+
+    pub fn values_mut(&mut self) -> &mut [f64] {
+        &mut self.values
+    }
+}
+
+impl Serialize for ControlGrid {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let [nx, ny, nz] = self.counts;
+        let row = |c: usize, k: usize, i: usize| -> Vec<f64> { (0..nx).map(|j| self.get(c, k, i, j)).collect() };
+        let plane = |c: usize, k: usize| -> Vec<Vec<f64>> { (0..ny).map(|i| row(c, k, i)).collect() };
+        if self.components == 3 {
+            let value: Vec<Vec<Vec<Vec<f64>>>> =
+                (0..3).map(|c| (0..nz).map(|k| plane(c, k)).collect()).collect();
+            value.serialize(serializer)
+        } else {
+            let value: Vec<Vec<Vec<f64>>> = (0..self.components).map(|c| plane(c, 0)).collect();
+            value.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ControlGrid {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let depth = {
+            let mut depth = 0;
+            let mut at = &value;
+            while let Some(first) = at.as_array().and_then(|items| items.first()) {
+                depth += 1;
+                at = first;
+            }
+            depth
+        };
+        let cube: Vec<Vec<Vec<Vec<f64>>>> = match depth {
+            3 => serde_json::from_value::<Vec<Vec<Vec<f64>>>>(value)
+                .map_err(D::Error::custom)?
+                .into_iter()
+                .map(|plane| vec![plane])
+                .collect(),
+            4 => serde_json::from_value(value).map_err(D::Error::custom)?,
+            _ => return Err(D::Error::custom("ctrl_um must be a [component][(z)][y][x] array")),
+        };
+        let components = cube.len();
+        let nz = cube.first().map_or(0, Vec::len);
+        let ny = cube.first().and_then(|c| c.first()).map_or(0, Vec::len);
+        let nx = cube.first().and_then(|c| c.first()).and_then(|p| p.first()).map_or(0, Vec::len);
+        if cube.iter().any(|c| c.len() != nz || c.iter().any(|p| p.len() != ny || p.iter().any(|r| r.len() != nx))) {
+            return Err(D::Error::custom("ctrl_um must be a rectangular array"));
+        }
+        let values = cube.into_iter().flatten().flatten().flatten().collect();
+        Ok(Self { components, counts: [nx, ny, nz], values })
+    }
+}
+
+impl JsonSchema for ControlGrid {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "BSplineControlGrid".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <Vec<serde_json::Value>>::json_schema(generator)
+    }
 }
 
 /// Cubic B-spline weights for control indices `floor(t)-1 ..= floor(t)+2`.
@@ -122,6 +234,9 @@ fn axis_index(name: &str) -> Option<usize> {
     }
 }
 
+/// A knot index `[j, i, k]` (along the first, second and third field axis).
+pub type KnotIndex = [usize; 3];
+
 impl BSplineDisplacementV1 {
     /// A zero field covering `[min, max]` (physical, along the two axes) with one spare knot
     /// outside each edge so the full cubic support is editable.
@@ -133,10 +248,10 @@ impl BSplineDisplacementV1 {
             kind: BSPLINE_DISPLACEMENT_V1.into(),
             frame: default_frame(),
             axes: vec![names[axes[0]].into(), names[axes[1]].into()],
-            origin_um: [min[0] - spacing[0], min[1] - spacing[1]],
-            spacing_um: spacing,
-            shape: [ny as u32, nx as u32],
-            ctrl_um: vec![vec![vec![0.0; nx]; ny]; 2],
+            origin_um: vec![min[0] - spacing[0], min[1] - spacing[1]],
+            spacing_um: spacing.to_vec(),
+            shape: vec![ny as u32, nx as u32],
+            ctrl_um: ControlGrid::zeros(2, [nx, ny, 1]),
             basis: default_basis(),
             knot_origin_offset: -1,
             extra: Default::default(),
@@ -156,7 +271,11 @@ impl BSplineDisplacementV1 {
         if self.knot_origin_offset != -1 {
             return Err("only knot_origin_offset -1 is supported".into());
         }
-        self.axis_indices()?;
+        let axes = self.field_axes()?;
+        let dims = axes.len();
+        if self.origin_um.len() != dims || self.spacing_um.len() != dims || self.shape.len() != dims {
+            return Err("origin_um, spacing_um and shape need one entry per field axis".into());
+        }
         if self
             .origin_um
             .iter()
@@ -166,54 +285,94 @@ impl BSplineDisplacementV1 {
         {
             return Err("origin_um must be finite and spacing_um positive".into());
         }
-        let [ny, nx] = self.shape.map(|value| value as usize);
-        if ny == 0 || nx == 0 || ny.saturating_mul(nx) > BSPLINE_MAX_CONTROL_POINTS {
+        let counts = self.counts();
+        let total = counts.iter().product::<usize>();
+        if counts.iter().any(|n| *n == 0) || total > BSPLINE_MAX_CONTROL_POINTS {
             return Err(format!(
                 "control grid shape must be nonempty with at most {BSPLINE_MAX_CONTROL_POINTS} points"
             ));
         }
-        if self.ctrl_um.len() != 2
-            || self.ctrl_um.iter().any(|plane| {
-                plane.len() != ny
-                    || plane
-                        .iter()
-                        .any(|row| row.len() != nx || row.iter().any(|v| !v.is_finite()))
-            })
+        if self.ctrl_um.components() != dims
+            || self.ctrl_um.counts() != counts
+            || self.ctrl_um.values().iter().any(|v| !v.is_finite())
         {
-            return Err("ctrl_um must be a finite [2][ny][nx] array matching shape".into());
+            return Err("ctrl_um must be a finite [component][(z)][y][x] array matching shape, one component per axis".into());
         }
         Ok(())
     }
 
-    /// Scene axis indices (`x` = 0, `y` = 1, `z` = 2) of the two displaced/parameter axes.
-    pub fn axis_indices(&self) -> Result<[usize; 2], String> {
-        let [Some(a), Some(b)] = [
-            self.axes.first().and_then(|name| axis_index(name)),
-            self.axes.get(1).and_then(|name| axis_index(name)),
-        ] else {
-            return Err("deformation axes must name two of x, y, z".into());
-        };
-        if self.axes.len() != 2 || a == b {
-            return Err("deformation axes must name two distinct axes".into());
+    /// Scene axis indices (`x` = 0, `y` = 1, `z` = 2) of the field's two or three axes.
+    pub fn field_axes(&self) -> Result<Vec<usize>, String> {
+        let axes: Vec<usize> = self
+            .axes
+            .iter()
+            .map(|name| axis_index(name))
+            .collect::<Option<_>>()
+            .ok_or("deformation axes must name x, y or z")?;
+        if !(2..=3).contains(&axes.len()) || (0..axes.len()).any(|a| axes[a + 1..].contains(&axes[a])) {
+            return Err("deformation axes must name two or three distinct axes".into());
         }
-        Ok([a, b])
+        Ok(axes)
+    }
+
+    /// The two axes of a two-axis field. Tools that only handle in-plane fields use this; it
+    /// fails for a three-axis field.
+    pub fn axis_indices(&self) -> Result<[usize; 2], String> {
+        match self.field_axes()?.as_slice() {
+            [a, b] => Ok([*a, *b]),
+            _ => Err("this operation needs a two-axis field".into()),
+        }
+    }
+
+    /// Number of field axes (2 or 3).
+    pub fn dims(&self) -> usize {
+        self.axes.len()
+    }
+
+    /// `[nx, ny, nz]` knot counts along the first, second and third axis (`nz` = 1 for two axes).
+    pub fn counts(&self) -> [usize; 3] {
+        let n = |axis: usize| -> usize {
+            let d = self.shape.len();
+            if axis < d {
+                self.shape[d - 1 - axis] as usize
+            } else {
+                1
+            }
+        };
+        [n(0), n(1), n(2)]
     }
 
     pub fn ny(&self) -> usize {
-        self.shape[0] as usize
+        self.counts()[1]
     }
 
     pub fn nx(&self) -> usize {
-        self.shape[1] as usize
+        self.counts()[0]
     }
 
+    pub fn nz(&self) -> usize {
+        self.counts()[2]
+    }
+
+    /// Control of knot `(i, j)` of a two-axis field (layer `k = 0`).
     pub fn control(&self, i: usize, j: usize) -> [f64; 2] {
-        [self.ctrl_um[0][i][j], self.ctrl_um[1][i][j]]
+        [self.ctrl_um.get(0, 0, i, j), self.ctrl_um.get(1, 0, i, j)]
     }
 
     pub fn set_control(&mut self, i: usize, j: usize, value: [f64; 2]) {
-        self.ctrl_um[0][i][j] = value[0];
-        self.ctrl_um[1][i][j] = value[1];
+        self.ctrl_um.set(0, 0, i, j, value[0]);
+        self.ctrl_um.set(1, 0, i, j, value[1]);
+    }
+
+    /// Control of knot `[j, i, k]`, one value per field axis (the third is 0 for two axes).
+    pub fn control3(&self, knot: KnotIndex) -> [f64; 3] {
+        std::array::from_fn(|c| if c < self.dims() { self.ctrl_um.get(c, knot[2], knot[1], knot[0]) } else { 0.0 })
+    }
+
+    pub fn set_control3(&mut self, knot: KnotIndex, value: [f64; 3]) {
+        for (c, v) in value.iter().enumerate().take(self.dims()) {
+            self.ctrl_um.set(c, knot[2], knot[1], knot[0], *v);
+        }
     }
 
     /// Physical position of knot `(i, j)` along `(axes[0], axes[1])`.
@@ -224,69 +383,118 @@ impl BSplineDisplacementV1 {
         ]
     }
 
-    /// Displacement at physical `(p_a, p_b)` along `(axes[0], axes[1])`, micrometres.
+    /// Physical position of knot `[j, i, k]` along the field axes (third 0 for two axes).
+    pub fn knot_position3(&self, knot: KnotIndex) -> [f64; 3] {
+        std::array::from_fn(|d| if d < self.dims() { self.origin_um[d] + knot[d] as f64 * self.spacing_um[d] } else { 0.0 })
+    }
+
+    /// Displacement of a two-axis field at physical `(p_a, p_b)`, micrometres.
     pub fn displacement(&self, p: [f64; 2]) -> [f64; 2] {
-        let (j0, wx) = bspline_weights((p[0] - self.origin_um[0]) / self.spacing_um[0]);
-        let (i0, wy) = bspline_weights((p[1] - self.origin_um[1]) / self.spacing_um[1]);
-        let (ny, nx) = (self.ny() as i64, self.nx() as i64);
-        let mut out = [0.0; 2];
-        for (a, wa) in wy.iter().enumerate() {
-            let i = i0 + a as i64;
-            if !(0..ny).contains(&i) {
+        let d = self.displacement3([p[0], p[1], 0.0]);
+        [d[0], d[1]]
+    }
+
+    /// Displacement at a physical point given along the field axes (the third coordinate is
+    /// ignored for two axes); one component per field axis, the third 0 for two axes.
+    pub fn displacement3(&self, p: [f64; 3]) -> [f64; 3] {
+        let dims = self.dims();
+        let counts = self.counts();
+        let taps: Vec<(i64, [f64; 4])> = (0..dims)
+            .map(|d| bspline_weights((p[d] - self.origin_um[d]) / self.spacing_um[d]))
+            .collect();
+        let (k_taps, k0, wk) = if dims == 3 { (4, taps[2].0, taps[2].1) } else { (1, 0, [1.0, 0.0, 0.0, 0.0]) };
+        let (j0, wx) = taps[0];
+        let (i0, wy) = taps[1];
+        let mut out = [0.0; 3];
+        for (c_k, weight_k) in wk.iter().enumerate().take(k_taps) {
+            let k = k0 + c_k as i64;
+            if !(0..counts[2] as i64).contains(&k) {
                 continue;
             }
-            for (b, wb) in wx.iter().enumerate() {
-                let j = j0 + b as i64;
-                if !(0..nx).contains(&j) {
+            for (a, weight_y) in wy.iter().enumerate() {
+                let i = i0 + a as i64;
+                if !(0..counts[1] as i64).contains(&i) {
                     continue;
                 }
-                let w = wa * wb;
-                out[0] += w * self.ctrl_um[0][i as usize][j as usize];
-                out[1] += w * self.ctrl_um[1][i as usize][j as usize];
+                for (b, weight_x) in wx.iter().enumerate() {
+                    let j = j0 + b as i64;
+                    if !(0..counts[0] as i64).contains(&j) {
+                        continue;
+                    }
+                    let w = weight_k * weight_y * weight_x;
+                    for (c, value) in out.iter_mut().enumerate().take(dims) {
+                        *value += w * self.ctrl_um.get(c, k as usize, i as usize, j as usize);
+                    }
+                }
             }
         }
         out
     }
 
-    /// Bound on `|D|` per component; the cubic weights are a partition of unity.
+    /// Bound on `|D|` along the first two components; the cubic weights are a partition of unity.
     pub fn max_abs_control(&self) -> [f64; 2] {
-        let max = |plane: &Vec<Vec<f64>>| {
-            plane
-                .iter()
-                .flatten()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-        };
-        [max(&self.ctrl_um[0]), max(&self.ctrl_um[1])]
+        let [a, b, _] = self.max_abs_control3();
+        [a, b]
     }
 
-    /// Coefficient `component` at `(i, j)`, zero outside the stored grid.
-    pub fn coefficient_or_zero(&self, component: usize, i: i64, j: i64) -> f64 {
-        if (0..self.ny() as i64).contains(&i) && (0..self.nx() as i64).contains(&j) {
-            self.ctrl_um[component][i as usize][j as usize]
+    /// Bound on `|D|` per component (third 0 for two axes).
+    pub fn max_abs_control3(&self) -> [f64; 3] {
+        let per = self.ctrl_um.values().len() / self.dims().max(1);
+        std::array::from_fn(|c| {
+            if c < self.dims() {
+                self.ctrl_um.values()[c * per..(c + 1) * per].iter().fold(0.0_f64, |acc, v| acc.max(v.abs()))
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// Coefficient `component` at knot `[j, i, k]` (signed indices), zero outside the grid.
+    pub fn coefficient_at(&self, component: usize, knot: [i64; 3]) -> f64 {
+        let counts = self.counts();
+        if (0..3).all(|d| (0..counts[d] as i64).contains(&knot[d])) {
+            self.ctrl_um.get(component, knot[2] as usize, knot[1] as usize, knot[0] as usize)
         } else {
             0.0
         }
     }
 
-    /// Every neighbour pair `((i, j), (i', j'), spacing)` along both grid directions, including
-    /// pairs with the implicit zero knot just outside the grid.
-    fn neighbour_pairs(&self) -> impl Iterator<Item = ((i64, i64), (i64, i64), f64)> + '_ {
-        let (ny, nx) = (self.ny() as i64, self.nx() as i64);
-        let along_a = (0..ny)
-            .flat_map(move |i| (-1..nx).map(move |j| ((i, j), (i, j + 1), self.spacing_um[0])));
-        let along_b = (0..nx)
-            .flat_map(move |j| (-1..ny).map(move |i| ((i, j), (i + 1, j), self.spacing_um[1])));
-        along_a.chain(along_b)
+    /// Coefficient `component` at `(i, j)` of a two-axis field, zero outside the stored grid.
+    pub fn coefficient_or_zero(&self, component: usize, i: i64, j: i64) -> f64 {
+        self.coefficient_at(component, [j, i, 0])
     }
 
-    /// Largest `|c_k+1 - c_k| / spacing` over both components and grid directions: a bound on
+    /// Every neighbour pair `(knot, knot + e_axis, spacing)` along each field axis, including
+    /// pairs with the implicit zero knot just outside the grid.
+    fn neighbour_pairs(&self) -> Vec<([i64; 3], [i64; 3], f64)> {
+        let counts = self.counts();
+        let mut pairs = Vec::new();
+        for axis in 0..self.dims() {
+            let mut low = [0_i64; 3];
+            let mut high = counts.map(|n| n as i64);
+            low[axis] = -1;
+            high[axis] = counts[axis] as i64;
+            for k in low[2]..high[2] {
+                for i in low[1]..high[1] {
+                    for j in low[0]..high[0] {
+                        let a = [j, i, k];
+                        let mut b = a;
+                        b[axis] += 1;
+                        pairs.push((a, b, self.spacing_um[axis]));
+                    }
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Largest `|c_k+1 - c_k| / spacing` over every component and grid direction: a bound on
     /// every Jacobian entry of `D`.
     pub fn max_jacobian_entry(&self) -> f64 {
         let mut max = 0.0_f64;
-        for component in 0..2 {
-            for ((i, j), (k, l), spacing) in self.neighbour_pairs() {
-                let difference = self.coefficient_or_zero(component, i, j)
-                    - self.coefficient_or_zero(component, k, l);
+        for (a, b, spacing) in self.neighbour_pairs() {
+            for component in 0..self.dims() {
+                let difference = self.coefficient_at(component, a) - self.coefficient_at(component, b);
                 max = max.max(difference.abs() / spacing);
             }
         }
@@ -295,43 +503,41 @@ impl BSplineDisplacementV1 {
 
     /// Whether the grid exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`] anywhere.
     pub fn exceeds_fold_limit(&self) -> bool {
-        self.fold_violations().next().is_some()
+        !self.fold_violations().is_empty()
     }
 
     /// Every neighbour pair that exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`].
-    pub fn fold_violations(&self) -> impl Iterator<Item = BSplineFoldViolation> + '_ {
-        (0..2).flat_map(move |component| {
-            self.neighbour_pairs().filter_map(move |((i, j), (k, l), spacing)| {
-                let difference = self.coefficient_or_zero(component, i, j)
-                    - self.coefficient_or_zero(component, k, l);
-                (!within_fold_limit(difference, spacing)).then(|| BSplineFoldViolation {
-                    component,
-                    knots: [(i, j), (k, l)],
-                    ratio: difference.abs() / spacing,
-                })
-            })
-        })
+    pub fn fold_violations(&self) -> Vec<BSplineFoldViolation> {
+        let mut out = Vec::new();
+        for (a, b, spacing) in self.neighbour_pairs() {
+            for component in 0..self.dims() {
+                let difference = self.coefficient_at(component, a) - self.coefficient_at(component, b);
+                if !within_fold_limit(difference, spacing) {
+                    out.push(BSplineFoldViolation { component, knots: [a, b], ratio: difference.abs() / spacing });
+                }
+            }
+        }
+        out
     }
 
-    /// The interval of values for coefficient `component` at `(i, j)` that keeps its four
+    /// The interval of values for coefficient `component` at knot `[j, i, k]` that keeps its
     /// neighbour differences within the fold limit, holding the neighbours fixed. When the
-    /// neighbours already exceed the limit among themselves the interval is empty; the midpoint
-    /// of the violated bounds (the value that minimises the largest violation) is returned
-    /// as a degenerate interval.
-    pub fn fold_safe_interval(&self, component: usize, i: usize, j: usize) -> [f64; 2] {
-        let (i, j) = (i as i64, j as i64);
+    /// neighbours already exceed the limit among themselves the interval is empty; the midpoint of
+    /// the violated bounds (the value that minimises the largest violation) is returned as a
+    /// degenerate interval.
+    pub fn fold_safe_interval3(&self, component: usize, knot: KnotIndex) -> [f64; 2] {
+        let at = knot.map(|v| v as i64);
         let mut low = f64::NEG_INFINITY;
         let mut high = f64::INFINITY;
-        for ((k, l), spacing) in [
-            ((i, j - 1), self.spacing_um[0]),
-            ((i, j + 1), self.spacing_um[0]),
-            ((i - 1, j), self.spacing_um[1]),
-            ((i + 1, j), self.spacing_um[1]),
-        ] {
-            let neighbour = self.coefficient_or_zero(component, k, l);
-            let limit = BSPLINE_MAX_JACOBIAN_ENTRY * spacing;
-            low = low.max(neighbour - limit);
-            high = high.min(neighbour + limit);
+        for axis in 0..self.dims() {
+            for step in [-1_i64, 1] {
+                let mut neighbour = at;
+                neighbour[axis] += step;
+                let value = self.coefficient_at(component, neighbour);
+                let limit = BSPLINE_MAX_JACOBIAN_ENTRY * self.spacing_um[axis];
+                low = low.max(value - limit);
+                high = high.min(value + limit);
+            }
         }
         if low <= high {
             [low, high]
@@ -341,15 +547,28 @@ impl BSplineDisplacementV1 {
         }
     }
 
-    /// Clamp a proposed control value for knot `(i, j)` (both components) into its
-    /// [`fold_safe_interval`](Self::fold_safe_interval). Returns the value and whether it was
-    /// changed.
-    pub fn clamp_control_fold_safe(&self, i: usize, j: usize, value: [f64; 2]) -> ([f64; 2], bool) {
-        let clamped: [f64; 2] = std::array::from_fn(|component| {
-            let [low, high] = self.fold_safe_interval(component, i, j);
+    /// [`fold_safe_interval3`](Self::fold_safe_interval3) for knot `(i, j)` of a two-axis field.
+    pub fn fold_safe_interval(&self, component: usize, i: usize, j: usize) -> [f64; 2] {
+        self.fold_safe_interval3(component, [j, i, 0])
+    }
+
+    /// Clamp a proposed control value for knot `[j, i, k]` (every component) into its fold-safe
+    /// interval. Returns the value and whether it was changed.
+    pub fn clamp_control_fold_safe3(&self, knot: KnotIndex, value: [f64; 3]) -> ([f64; 3], bool) {
+        let clamped: [f64; 3] = std::array::from_fn(|component| {
+            if component >= self.dims() {
+                return value[component];
+            }
+            let [low, high] = self.fold_safe_interval3(component, knot);
             value[component].clamp(low, high)
         });
         (clamped, clamped != value)
+    }
+
+    /// Clamp a proposed control value for knot `(i, j)` of a two-axis field.
+    pub fn clamp_control_fold_safe(&self, i: usize, j: usize, value: [f64; 2]) -> ([f64; 2], bool) {
+        let (clamped, changed) = self.clamp_control_fold_safe3([j, i, 0], [value[0], value[1], 0.0]);
+        ([clamped[0], clamped[1]], changed)
     }
 
     fn same_grid(&self, other: &Self) -> bool {
@@ -359,11 +578,19 @@ impl BSplineDisplacementV1 {
             && self.shape == other.shape
     }
 
+    /// Every knot index of the grid.
+    pub fn knots(&self) -> impl Iterator<Item = KnotIndex> {
+        let [nx, ny, nz] = self.counts();
+        (0..nz).flat_map(move |k| (0..ny).flat_map(move |i| (0..nx).map(move |j| [j, i, k])))
+    }
+
     /// Admit a submitted grid as an edit of `current`. Pairs exceeding the fold limit are
     /// tolerated only where they are unchanged from `current` or from the dataset `sidecar` (so
     /// a loaded field is never rewritten and Undo or Reset can restore it). Otherwise, if exactly
-    /// one knot differs from `current`, that knot alone is clamped into its fold-safe interval;
-    /// any other violation is an error. Returns the admitted grid and whether it was clamped.
+    /// one knot differs from `current`, that knot alone is clamped into its fold-safe interval.
+    /// A grid change (refine, extend, crop, coarsen) of a grid that already exceeds the limit is
+    /// admitted when it does not raise the fold bound; any other violation is an error. Returns
+    /// the admitted grid and whether it was clamped.
     pub fn admit_edit(
         self,
         current: Option<&Self>,
@@ -372,51 +599,40 @@ impl BSplineDisplacementV1 {
         let unchanged_in = |reference: Option<&Self>, violation: &BSplineFoldViolation| {
             reference.is_some_and(|reference| {
                 self.same_grid(reference)
-                    && violation.knots.iter().all(|&(i, j)| {
-                        reference.coefficient_or_zero(violation.component, i, j)
-                            == self.coefficient_or_zero(violation.component, i, j)
+                    && violation.knots.iter().all(|&knot| {
+                        reference.coefficient_at(violation.component, knot)
+                            == self.coefficient_at(violation.component, knot)
                     })
             })
         };
         let violations: Vec<_> = self
             .fold_violations()
-            .filter(|violation| {
-                !unchanged_in(current, violation) && !unchanged_in(sidecar, violation)
-            })
+            .into_iter()
+            .filter(|violation| !unchanged_in(current, violation) && !unchanged_in(sidecar, violation))
             .collect();
         let Some(first) = violations.first().copied() else {
             return Ok((self, false));
         };
-        // A grid change (refine, extend, crop, coarsen) of a grid that already exceeds the limit
-        // is admitted when it does not make the fold bound worse.
         if let Some(current) = current.filter(|current| !self.same_grid(current)) {
             if self.max_jacobian_entry() <= current.max_jacobian_entry() * (1.0 + 1e-9) {
                 return Ok((self, false));
             }
         }
-        let changed: Option<Vec<(usize, usize)>> = current
+        let changed: Option<Vec<KnotIndex>> = current
             .filter(|current| self.same_grid(current))
-            .map(|current| {
-                (0..self.ny())
-                    .flat_map(|i| (0..self.nx()).map(move |j| (i, j)))
-                    .filter(|&(i, j)| self.control(i, j) != current.control(i, j))
-                    .collect()
-            });
-        if let Some([(i, j)]) = changed.as_deref() {
-            let knot = (*i as i64, *j as i64);
-            if violations.iter().all(|violation| violation.knots.contains(&knot)) {
-                let (i, j) = (*i, *j);
+            .map(|current| self.knots().filter(|&knot| self.control3(knot) != current.control3(knot)).collect());
+        if let Some([knot]) = changed.as_deref() {
+            let at = knot.map(|v| v as i64);
+            if violations.iter().all(|violation| violation.knots.contains(&at)) {
+                let knot = *knot;
                 let mut admitted = self;
-                let (value, _) = admitted.clamp_control_fold_safe(i, j, admitted.control(i, j));
-                admitted.set_control(i, j, value);
+                let (value, _) = admitted.clamp_control_fold_safe3(knot, admitted.control3(knot));
+                admitted.set_control3(knot, value);
                 return Ok((admitted, true));
             }
         }
-        let spacing = if first.knots[0].0 == first.knots[1].0 {
-            self.spacing_um[0]
-        } else {
-            self.spacing_um[1]
-        };
+        let axis = (0..3).find(|&d| first.knots[0][d] != first.knots[1][d]).unwrap_or(0);
+        let spacing = self.spacing_um[axis.min(self.dims() - 1)];
         Err(format!(
             "the deformation could fold: component {} differs by {:.1} um between knots {:?} and \
              {:?} ({:.3} of the {spacing} um knot spacing; the limit is {BSPLINE_MAX_JACOBIAN_ENTRY}). \
@@ -427,6 +643,51 @@ impl BSplineDisplacementV1 {
             first.knots[1],
             first.ratio,
         ))
+    }
+
+    /// A copy with a new control grid of `counts` knots along the field axes, origin and spacing.
+    fn reshaped(&self, origin: Vec<f64>, spacing: Vec<f64>, counts: [usize; 3]) -> Self {
+        let mut out = self.clone();
+        out.shape = (0..self.dims()).rev().map(|d| counts[d] as u32).collect();
+        out.origin_um = origin;
+        out.spacing_um = spacing;
+        out.ctrl_um = ControlGrid::zeros(self.dims(), counts);
+        out
+    }
+
+    /// Apply a 1D operator `f(values along axis) -> new values` along one axis of every component.
+    fn map_axis(&self, axis: usize, new_count: usize, origin: f64, spacing: f64, f: impl Fn(&[f64]) -> Vec<f64>) -> Self {
+        let mut counts = self.counts();
+        counts[axis] = new_count;
+        let mut origins = self.origin_um.clone();
+        let mut spacings = self.spacing_um.clone();
+        origins[axis] = origin;
+        spacings[axis] = spacing;
+        let mut out = self.reshaped(origins, spacings, counts);
+        let old = self.counts();
+        let mut lines = old;
+        lines[axis] = 1;
+        for c in 0..self.dims() {
+            for k in 0..lines[2] {
+                for i in 0..lines[1] {
+                    for j in 0..lines[0] {
+                        let line: Vec<f64> = (0..old[axis])
+                            .map(|n| {
+                                let mut at = [j, i, k];
+                                at[axis] = n;
+                                self.ctrl_um.get(c, at[2], at[1], at[0])
+                            })
+                            .collect();
+                        for (n, value) in f(&line).into_iter().enumerate() {
+                            let mut at = [j, i, k];
+                            at[axis] = n;
+                            out.ctrl_um.set(c, at[2], at[1], at[0], value);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The same field on a grid with half the knot spacing (exact). Uniform cubic B-spline
@@ -452,175 +713,185 @@ impl BSplineDisplacementV1 {
                 .collect()
         };
         let mut out = self.clone();
-        out.origin_um = [self.origin_um[0] - self.spacing_um[0], self.origin_um[1] - self.spacing_um[1]];
-        out.spacing_um = [0.5 * self.spacing_um[0], 0.5 * self.spacing_um[1]];
-        let (ny, nx) = (self.ny(), self.nx());
-        out.shape = [(2 * ny + 3) as u32, (2 * nx + 3) as u32];
-        out.ctrl_um = self
-            .ctrl_um
-            .iter()
-            .map(|plane| {
-                let rows: Vec<Vec<f64>> = plane.iter().map(|row| refine(row)).collect();
-                let columns: Vec<Vec<f64>> = (0..2 * nx + 3)
-                    .map(|j| refine(&rows.iter().map(|row| row[j]).collect::<Vec<_>>()))
-                    .collect();
-                (0..2 * ny + 3)
-                    .map(|i| columns.iter().map(|column| column[i]).collect())
-                    .collect()
-            })
-            .collect();
+        for axis in 0..self.dims() {
+            let n = out.counts()[axis];
+            out = out.map_axis(axis, 2 * n + 3, out.origin_um[axis] - out.spacing_um[axis], 0.5 * out.spacing_um[axis], &refine);
+        }
         out
     }
 
     /// Add `margin` zero knots on every side (exact: knots outside the grid are zero anyway).
     pub fn extended(&self, margin: usize) -> Self {
         let mut out = self.clone();
-        let (ny, nx) = (self.ny() + 2 * margin, self.nx() + 2 * margin);
-        out.origin_um = [
-            self.origin_um[0] - margin as f64 * self.spacing_um[0],
-            self.origin_um[1] - margin as f64 * self.spacing_um[1],
-        ];
-        out.shape = [ny as u32, nx as u32];
-        out.ctrl_um = self
-            .ctrl_um
-            .iter()
-            .map(|plane| {
-                (0..ny)
-                    .map(|i| {
-                        (0..nx)
-                            .map(|j| {
-                                let (i, j) = (i as i64 - margin as i64, j as i64 - margin as i64);
-                                if (0..self.ny() as i64).contains(&i) && (0..self.nx() as i64).contains(&j) {
-                                    plane[i as usize][j as usize]
-                                } else {
-                                    0.0
-                                }
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
+        for axis in 0..self.dims() {
+            let n = out.counts()[axis];
+            out = out.map_axis(
+                axis,
+                n + 2 * margin,
+                out.origin_um[axis] - margin as f64 * out.spacing_um[axis],
+                out.spacing_um[axis],
+                |values| {
+                    let mut line = vec![0.0; margin];
+                    line.extend_from_slice(values);
+                    line.extend(std::iter::repeat_n(0.0, margin));
+                    line
+                },
+            );
+        }
         out
     }
 
     /// Remove `margin` knots from every side; `None` if nothing would remain. Exact only when the
     /// removed knots are zero: compare with [`max_difference`](Self::max_difference).
     pub fn cropped(&self, margin: usize) -> Option<Self> {
-        let (ny, nx) = (self.ny().checked_sub(2 * margin)?, self.nx().checked_sub(2 * margin)?);
-        if ny == 0 || nx == 0 {
-            return None;
-        }
         let mut out = self.clone();
-        out.origin_um = [
-            self.origin_um[0] + margin as f64 * self.spacing_um[0],
-            self.origin_um[1] + margin as f64 * self.spacing_um[1],
-        ];
-        out.shape = [ny as u32, nx as u32];
-        out.ctrl_um = self
-            .ctrl_um
-            .iter()
-            .map(|plane| plane[margin..margin + ny].iter().map(|row| row[margin..margin + nx].to_vec()).collect())
-            .collect();
+        for axis in 0..self.dims() {
+            let n = out.counts()[axis].checked_sub(2 * margin).filter(|n| *n > 0)?;
+            out = out.map_axis(
+                axis,
+                n,
+                out.origin_um[axis] + margin as f64 * out.spacing_um[axis],
+                out.spacing_um[axis],
+                |values| values[margin..margin + n].to_vec(),
+            );
+        }
         Some(out)
     }
 
-    /// Physical extent `[min, max]` per axis where this field can be nonzero (knots outside the
-    /// grid are zero, and the cubic support reaches two spacings beyond the outer knots).
-    pub fn support(&self) -> [[f64; 2]; 2] {
-        let n = [self.nx(), self.ny()];
-        std::array::from_fn(|d| {
-            [
-                self.origin_um[d] - 2.0 * self.spacing_um[d],
-                self.origin_um[d] + (n[d] as f64 + 1.0) * self.spacing_um[d],
-            ]
-        })
+    /// Physical extent `[min, max]` per field axis where this field can be nonzero (knots
+    /// outside the grid are zero; the cubic support reaches two spacings beyond the outer knots).
+    pub fn support(&self) -> Vec<[f64; 2]> {
+        let counts = self.counts();
+        (0..self.dims())
+            .map(|d| {
+                [
+                    self.origin_um[d] - 2.0 * self.spacing_um[d],
+                    self.origin_um[d] + (counts[d] as f64 + 1.0) * self.spacing_um[d],
+                ]
+            })
+            .collect()
     }
 
-    /// Sample positions per axis covering both fields' supports, `per_spacing` per finest spacing.
-    fn shared_samples(&self, other: &Self, per_spacing: f64) -> [Vec<f64>; 2] {
+    /// Sample positions per field axis covering both fields' supports, `per_spacing` per finest
+    /// spacing.
+    fn shared_samples(&self, other: &Self, per_spacing: f64) -> Vec<Vec<f64>> {
         let (a, b) = (self.support(), other.support());
-        std::array::from_fn(|d| {
-            let low = a[d][0].min(b[d][0]);
-            let high = a[d][1].max(b[d][1]);
-            let step = self.spacing_um[d].min(other.spacing_um[d]) / per_spacing;
-            let count = ((high - low) / step).ceil() as usize + 1;
-            (0..count).map(|k| low + k as f64 * step).collect()
-        })
+        (0..self.dims())
+            .map(|d| {
+                let low = a[d][0].min(b[d][0]);
+                let high = a[d][1].max(b[d][1]);
+                let step = self.spacing_um[d].min(other.spacing_um[d]) / per_spacing;
+                let count = ((high - low) / step).ceil() as usize + 1;
+                (0..count).map(|k| low + k as f64 * step).collect()
+            })
+            .collect()
     }
 
-    /// Largest `|D_self - D_other|` (micrometres) on a dense sample grid over both supports.
-    pub fn max_difference(&self, other: &Self) -> f64 {
-        let [xs, ys] = self.shared_samples(other, 4.0);
-        let mut max = 0.0_f64;
-        for &y in &ys {
-            for &x in &xs {
-                let (a, b) = (self.displacement([x, y]), other.displacement([x, y]));
-                max = max.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
-            }
-        }
-        max
-    }
-
-    /// Least-squares fit of this field onto a grid with twice the knot spacing (tensor-product
-    /// fit on a dense sample grid, solved separably per axis), then clamped into the fold limit
-    /// knot by knot. Returns the coarse field and its largest deviation `max |delta D|`.
-    pub fn coarsened(&self) -> (Self, f64) {
-        let spacing = [2.0 * self.spacing_um[0], 2.0 * self.spacing_um[1]];
-        let origin = [self.origin_um[0] - 2.0 * self.spacing_um[0], self.origin_um[1] - 2.0 * self.spacing_um[1]];
-        let counts = [
-            ((self.nx() + 3) as f64 / 2.0).ceil() as usize + 1,
-            ((self.ny() + 3) as f64 / 2.0).ceil() as usize + 1,
-        ];
-        let mut template = self.clone();
-        template.origin_um = origin;
-        template.spacing_um = spacing;
-        template.shape = [counts[1] as u32, counts[0] as u32];
-        template.ctrl_um = vec![vec![vec![0.0; counts[0]]; counts[1]]; 2];
-        let samples = self.shared_samples(&template, 4.0);
-        let mut out = template.fit_onto(&samples, |p| self.displacement(p));
-        out.clamp_to_fold_limit();
-        let error = self.max_difference(&out);
-        (out, error)
-    }
-
-    /// A field on this grid's geometry fitted by least squares to `target` on the tensor sample
-    /// grid `samples` (separable: along x for every sample row, then along y per knot column).
-    fn fit_onto(&self, samples: &[Vec<f64>; 2], target: impl Fn([f64; 2]) -> [f64; 2]) -> Self {
-        let counts = [self.nx(), self.ny()];
-        let basis = |points: &[f64], d: usize| -> Vec<Vec<f64>> {
-            points
-                .iter()
-                .map(|x| {
-                    (0..counts[d])
-                        .map(|j| bspline_basis((x - self.origin_um[d]) / self.spacing_um[d] - j as f64))
-                        .collect()
-                })
-                .collect()
-        };
-        let [xs, ys] = samples;
-        let (bx, by) = (basis(xs, 0), basis(ys, 1));
-        let values: Vec<Vec<[f64; 2]>> = ys.iter().map(|&y| xs.iter().map(|&x| target([x, y])).collect()).collect();
-        let mut out = self.clone();
-        for component in 0..2 {
-            let rows: Vec<Vec<f64>> = values
-                .iter()
-                .map(|row| least_squares(&bx, &row.iter().map(|v| v[component]).collect::<Vec<_>>()))
-                .collect();
-            for j in 0..counts[0] {
-                let column: Vec<f64> = rows.iter().map(|row| row[j]).collect();
-                for (i, value) in least_squares(&by, &column).into_iter().enumerate() {
-                    out.ctrl_um[component][i][j] = value;
+    /// Every point of a tensor sample grid (third coordinate 0 for two axes).
+    fn sample_points(samples: &[Vec<f64>]) -> Vec<[f64; 3]> {
+        let zs: Vec<f64> = samples.get(2).cloned().unwrap_or_else(|| vec![0.0]);
+        let mut out = Vec::with_capacity(samples[0].len() * samples[1].len() * zs.len());
+        for &z in &zs {
+            for &y in &samples[1] {
+                for &x in &samples[0] {
+                    out.push([x, y, z]);
                 }
             }
         }
         out
     }
 
-    /// Weighted least-squares rigid motion `A(x) = R x + t` (2D, in the field's axes) of the
-    /// displayed mapping `x -> x + D(x)` at the knots. Only interior knots count (the outer ring
-    /// is pulled towards zero by the implicit zero knots outside the grid), unless fewer than
-    /// three remain. Returns `(R, t)`.
+    /// Largest `|D_self - D_other|` (micrometres, per component) on a dense sample grid over both
+    /// supports.
+    pub fn max_difference(&self, other: &Self) -> f64 {
+        let per = if self.dims() == 3 { 2.0 } else { 4.0 };
+        let samples = self.shared_samples(other, per);
+        Self::sample_points(&samples).into_iter().fold(0.0_f64, |max, p| {
+            let (a, b) = (self.displacement3(p), other.displacement3(p));
+            (0..3).fold(max, |max, c| max.max((a[c] - b[c]).abs()))
+        })
+    }
+
+    /// Least-squares fit of this field onto a grid with twice the knot spacing (tensor-product
+    /// fit on a dense sample grid, solved separably per axis), then clamped into the fold limit
+    /// knot by knot. Returns the coarse field and its largest deviation `max |delta D|`.
+    pub fn coarsened(&self) -> (Self, f64) {
+        let counts = self.counts();
+        let dims = self.dims();
+        let mut new_counts = [1usize; 3];
+        for d in 0..dims {
+            new_counts[d] = ((counts[d] + 3) as f64 / 2.0).ceil() as usize + 1;
+        }
+        let origin: Vec<f64> = (0..dims).map(|d| self.origin_um[d] - 2.0 * self.spacing_um[d]).collect();
+        let spacing: Vec<f64> = self.spacing_um.iter().map(|s| 2.0 * s).collect();
+        let template = self.reshaped(origin, spacing, new_counts);
+        let samples = self.shared_samples(&template, if dims == 3 { 3.0 } else { 4.0 });
+        let mut out = template.fit_onto(&samples, |p| self.displacement3(p));
+        out.clamp_to_fold_limit();
+        let error = self.max_difference(&out);
+        (out, error)
+    }
+
+    /// A field on this grid's geometry fitted by least squares to `target` on the tensor sample
+    /// grid `samples` (separable: along the first axis for every sample line, then the second,
+    /// then the third).
+    fn fit_onto(&self, samples: &[Vec<f64>], target: impl Fn([f64; 3]) -> [f64; 3]) -> Self {
+        let dims = self.dims();
+        let counts = self.counts();
+        let basis = |d: usize| -> Vec<Vec<f64>> {
+            samples[d]
+                .iter()
+                .map(|x| (0..counts[d]).map(|j| bspline_basis((x - self.origin_um[d]) / self.spacing_um[d] - j as f64)).collect())
+                .collect()
+        };
+        let bases: Vec<Vec<Vec<f64>>> = (0..dims).map(basis).collect();
+        let sizes: [usize; 3] = std::array::from_fn(|d| samples.get(d).map_or(1, Vec::len));
+        let points = Self::sample_points(samples);
+        let mut out = self.clone();
+        for component in 0..dims {
+            // values[z][y][x] -> reduce x to knots, then y, then z.
+            let mut data: Vec<f64> = points.iter().map(|p| target(*p)[component]).collect();
+            let mut shape = sizes;
+            for axis in 0..dims {
+                let mut new_shape = shape;
+                new_shape[axis] = counts[axis];
+                let mut next = vec![0.0; new_shape.iter().product()];
+                let index = |s: [usize; 3], at: [usize; 3]| (at[2] * s[1] + at[1]) * s[0] + at[0];
+                let mut lines = shape;
+                lines[axis] = 1;
+                for k in 0..lines[2] {
+                    for i in 0..lines[1] {
+                        for j in 0..lines[0] {
+                            let line: Vec<f64> = (0..shape[axis])
+                                .map(|n| {
+                                    let mut at = [j, i, k];
+                                    at[axis] = n;
+                                    data[index(shape, at)]
+                                })
+                                .collect();
+                            for (n, value) in least_squares(&bases[axis], &line).into_iter().enumerate() {
+                                let mut at = [j, i, k];
+                                at[axis] = n;
+                                next[index(new_shape, at)] = value;
+                            }
+                        }
+                    }
+                }
+                data = next;
+                shape = new_shape;
+            }
+            for knot in self.knots() {
+                let value = data[(knot[2] * counts[1] + knot[1]) * counts[0] + knot[0]];
+                out.ctrl_um.set(component, knot[2], knot[1], knot[0], value);
+            }
+        }
+        out
+    }
+
+    /// Weighted least-squares rigid motion `A(x) = R x + t` (in the first two field axes) of the
+    /// displayed mapping `x -> x + D(x)` at the knots of a two-axis field. Only interior knots
+    /// count (the outer ring is pulled towards zero by the implicit zero knots outside the grid),
+    /// unless fewer than three remain. Returns `(R, t)`.
     pub fn rigid_fit(&self) -> ([[f64; 2]; 2], [f64; 2]) {
         let (ny, nx) = (self.ny(), self.nx());
         let interior = ny > 2 && nx > 2 && (ny - 2) * (nx - 2) >= 3;
@@ -657,68 +928,115 @@ impl BSplineDisplacementV1 {
         (rotation, t)
     }
 
-    /// Move the rigid part of the displayed mapping out of the field: with `A = rigid_fit()` the
-    /// layer's placement becomes `P A^-1` (applied by the caller) and the field becomes
-    /// `D'(x') = x + D(x) - x'` with `x = A^-1(x')`, fitted onto this grid and fold-clamped.
-    /// The mapping is preserved (in the least-squares sense) over `region` (`[[x0, x1], [y0, y1]]`
-    /// along the field's axes, normally the image's extent); outside it, it may change.
-    /// Returns `(D', R, t, max change)`, the max change being the largest change of the
-    /// displayed mapping over `region`.
+    /// Move the rigid part of the displayed mapping of a two-axis field out of the field: with
+    /// `A = rigid_fit()` the layer's placement becomes `P A^-1` (applied by the caller) and the
+    /// field becomes `D'(x') = x + D(x) - x'` with `x = A^-1(x')`, fitted onto this grid and
+    /// fold-clamped. The mapping is preserved (in the least-squares sense) over `region`
+    /// (`[[x0, x1], [y0, y1]]` along the field's axes, normally the image's extent); outside it,
+    /// it may change. Returns `(D', R, t, max change)`, the max change being the largest change
+    /// of the displayed mapping over `region`.
     pub fn refit_rigid(&self, region: [[f64; 2]; 2]) -> (Self, [[f64; 2]; 2], [f64; 2], f64) {
         let (rotation, t) = self.rigid_fit();
         let inverse = |p: [f64; 2]| {
             let q = [p[0] - t[0], p[1] - t[1]];
             [rotation[0][0] * q[0] + rotation[1][0] * q[1], rotation[0][1] * q[0] + rotation[1][1] * q[1]]
         };
-        let target = |p: [f64; 2]| {
-            let x = inverse(p);
+        let target = |p: [f64; 3]| {
+            let x = inverse([p[0], p[1]]);
             let d = self.displacement(x);
-            [x[0] + d[0] - p[0], x[1] + d[1] - p[1]]
+            [x[0] + d[0] - p[0], x[1] + d[1] - p[1], 0.0]
         };
-        let samples: [Vec<f64>; 2] = std::array::from_fn(|d| {
-            let step = self.spacing_um[d] / 4.0;
-            let count = ((region[d][1] - region[d][0]) / step).ceil().max(1.0) as usize + 1;
-            (0..count).map(|k| (region[d][0] + k as f64 * step).min(region[d][1])).collect()
-        });
+        let samples: Vec<Vec<f64>> = (0..2)
+            .map(|d| {
+                let step = self.spacing_um[d] / 4.0;
+                let count = ((region[d][1] - region[d][0]) / step).ceil().max(1.0) as usize + 1;
+                (0..count).map(|k| (region[d][0] + k as f64 * step).min(region[d][1])).collect()
+            })
+            .collect();
         let mut residual = self.fit_onto(&samples, target);
         residual.clamp_to_fold_limit();
         let mut change = 0.0_f64;
-        for &y in &samples[1] {
-            for &x in &samples[0] {
-                let (fitted, wanted) = (residual.displacement([x, y]), target([x, y]));
-                change = change.max((fitted[0] - wanted[0]).hypot(fitted[1] - wanted[1]));
-            }
+        for p in Self::sample_points(&samples) {
+            let (fitted, wanted) = (residual.displacement3(p), target(p));
+            change = change.max((fitted[0] - wanted[0]).hypot(fitted[1] - wanted[1]));
         }
         (residual, rotation, t, change)
+    }
+
+    /// A three-axis field equal to this two-axis field over `[min, max]` along a new third axis
+    /// `axis`: the grid is copied to every knot layer (exact where the third axis's four taps are
+    /// inside the grid, which covers `[min, max]` by construction) and the new component is zero.
+    pub fn with_added_axis(&self, axis: usize, min: f64, max: f64, spacing: f64) -> Result<Self, String> {
+        let axes = self.axis_indices()?;
+        if axes.contains(&axis) || axis > 2 || !(spacing > 0.0) || !(max >= min) {
+            return Err("the new axis must be a different spatial axis with a positive spacing".into());
+        }
+        let nz = ((max - min) / spacing).ceil().max(0.0) as usize + 3;
+        let [nx, ny, _] = self.counts();
+        let mut out = self.clone();
+        out.axes.push(["x", "y", "z"][axis].into());
+        out.origin_um.push(min - spacing);
+        out.spacing_um.push(spacing);
+        out.shape = vec![nz as u32, ny as u32, nx as u32];
+        out.ctrl_um = ControlGrid::zeros(3, [nx, ny, nz]);
+        for k in 0..nz {
+            for i in 0..ny {
+                for j in 0..nx {
+                    for c in 0..2 {
+                        out.ctrl_um.set(c, k, i, j, self.ctrl_um.get(c, 0, i, j));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Clamp knots one at a time into their fold-safe intervals until no neighbour pair exceeds
     /// the fold limit (a few sweeps; each sweep only moves violating knots).
     pub fn clamp_to_fold_limit(&mut self) {
+        let counts = self.counts();
         for _ in 0..64 {
-            let violating: std::collections::BTreeSet<(usize, usize)> = self
+            let violating: std::collections::BTreeSet<KnotIndex> = self
                 .fold_violations()
+                .into_iter()
                 .flat_map(|violation| violation.knots)
-                .filter(|&(i, j)| (0..self.ny() as i64).contains(&i) && (0..self.nx() as i64).contains(&j))
-                .map(|(i, j)| (i as usize, j as usize))
+                .filter(|knot| (0..3).all(|d| (0..counts[d] as i64).contains(&knot[d])))
+                .map(|knot| knot.map(|v| v as usize))
                 .collect();
             if violating.is_empty() {
                 return;
             }
-            for (i, j) in violating {
-                let (value, _) = self.clamp_control_fold_safe(i, j, self.control(i, j));
-                self.set_control(i, j, value);
+            for knot in violating {
+                let (value, _) = self.clamp_control_fold_safe3(knot, self.control3(knot));
+                self.set_control3(knot, value);
             }
         }
     }
 
-    /// Row-major `(ny, nx)` interleaved `[d_a, d_b]` float32 control values for GPU upload.
+    /// Row-major `(ny, nx)` interleaved `[d_a, d_b]` float32 control values (two-axis fields).
     pub fn interleaved_f32(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.ny() * self.nx() * 2);
         for i in 0..self.ny() {
             for j in 0..self.nx() {
-                out.push(self.ctrl_um[0][i][j] as f32);
-                out.push(self.ctrl_um[1][i][j] as f32);
+                out.push(self.ctrl_um.get(0, 0, i, j) as f32);
+                out.push(self.ctrl_um.get(1, 0, i, j) as f32);
+            }
+        }
+        out
+    }
+
+    /// `(nz, ny, nx)` row-major float32 control values with three interleaved components per
+    /// knot (the third 0 for two axes), for 3D GPU textures and storage buffers.
+    pub fn interleaved_xyz_f32(&self) -> Vec<f32> {
+        let [nx, ny, nz] = self.counts();
+        let mut out = Vec::with_capacity(nx * ny * nz * 3);
+        for k in 0..nz {
+            for i in 0..ny {
+                for j in 0..nx {
+                    for c in 0..3 {
+                        out.push(if c < self.dims() { self.ctrl_um.get(c, k, i, j) as f32 } else { 0.0 });
+                    }
+                }
             }
         }
         out
@@ -837,16 +1155,16 @@ mod tests {
             kind: BSPLINE_DISPLACEMENT_V1.into(),
             frame: default_frame(),
             axes: default_axes(),
-            origin_um: [1000.0, 2000.0],
-            spacing_um: [500.0, 400.0],
-            shape: [3, 4],
-            ctrl_um: vec![vec![vec![0.0; 4]; 3]; 2],
+            origin_um: vec![1000.0, 2000.0],
+            spacing_um: vec![500.0, 400.0],
+            shape: vec![3, 4],
+            ctrl_um: ControlGrid::zeros(2, [4, 3, 1]),
             basis: default_basis(),
             knot_origin_offset: -1,
             extra: Default::default(),
         };
-        field.ctrl_um[0][1][2] = 100.0;
-        field.ctrl_um[1][1][1] = -60.0;
+        field.ctrl_um.set(0, 0, 1, 2, 100.0);
+        field.ctrl_um.set(1, 0, 1, 1, -60.0);
         field
     }
 
@@ -890,10 +1208,10 @@ mod tests {
         assert_eq!(again["provenance"]["fit"], "v3");
         assert_eq!(again["type"], "bspline_displacement_v1");
         let mut bad = field.clone();
-        bad.shape = [2, 2];
+        bad.shape = vec![2, 2];
         assert!(bad.validate().is_err());
         let mut bad = field;
-        bad.spacing_um = [0.0, 1.0];
+        bad.spacing_um = vec![0.0, 1.0];
         assert!(bad.validate().is_err());
     }
 
@@ -904,10 +1222,16 @@ mod tests {
 
     fn random_field(seed: &mut u64, amplitude: f64) -> BSplineDisplacementV1 {
         let mut field = example();
-        for plane in &mut field.ctrl_um {
-            for row in plane {
-                row.iter_mut().for_each(|value| *value = amplitude * pseudo_random(seed));
-            }
+        for value in field.ctrl_um.values_mut() {
+            *value = amplitude * pseudo_random(seed);
+        }
+        field
+    }
+
+    fn random_field_3d(seed: &mut u64, amplitude: f64) -> BSplineDisplacementV1 {
+        let mut field = example().with_added_axis(2, 0.0, 900.0, 300.0).unwrap();
+        for value in field.ctrl_um.values_mut() {
+            *value = amplitude * pseudo_random(seed);
         }
         field
     }
@@ -952,7 +1276,7 @@ mod tests {
             let (value, clamped) = field.clamp_control_fold_safe(i, j, proposed);
             assert!(clamped);
             field.set_control(i, j, value);
-            assert!(!field.exceeds_fold_limit(), "{:?}", field.fold_violations().next());
+            assert!(!field.exceeds_fold_limit(), "{:?}", field.fold_violations().first());
             assert!(field.max_jacobian_entry() <= BSPLINE_MAX_JACOBIAN_ENTRY * (1.0 + 1e-9));
             // A value already inside the interval is left alone.
             let small = [value[0] * 0.5 + field.control(1, 1)[0] * 0.5, value[1]];
@@ -1040,7 +1364,7 @@ mod tests {
             let field = random_field(&mut seed, 60.0);
             let fine = field.refined();
             fine.validate().unwrap();
-            assert_eq!(fine.shape, [2 * 3 + 3, 2 * 4 + 3]);
+            assert_eq!(fine.shape, vec![2 * 3 + 3, 2 * 4 + 3]);
             assert!(field.max_difference(&fine) < 1e-9, "{}", field.max_difference(&fine));
             assert!(fine.max_jacobian_entry() <= field.max_jacobian_entry() * (1.0 + 1e-12));
         }
@@ -1051,12 +1375,12 @@ mod tests {
         let mut seed = 9;
         let field = random_field(&mut seed, 60.0);
         let wide = field.extended(2);
-        assert_eq!(wide.shape, [7, 8]);
+        assert_eq!(wide.shape, vec![7, 8]);
         assert!(field.max_difference(&wide) < 1e-12);
         let back = wide.cropped(2).unwrap();
         assert_eq!(back, field);
         let small = field.cropped(1).unwrap();
-        assert_eq!(small.shape, [1, 2]);
+        assert_eq!(small.shape, vec![1, 2]);
         assert!(field.max_difference(&small) > 1.0);
         assert!(field.cropped(2).is_none());
     }
@@ -1126,9 +1450,79 @@ mod tests {
         let mut seed = 21;
         let wiggle = random_field(&mut seed, 20.0);
         let support = wiggle.support();
-        let (again, _, t_again, change) = wiggle.refit_rigid(support);
+        let (again, _, t_again, change) = wiggle.refit_rigid([support[0], support[1]]);
         assert!(t_again[0].hypot(t_again[1]) < 50.0 && change < 20.0, "{t_again:?} {change}");
         assert!(!again.exceeds_fold_limit());
+    }
+
+    #[test]
+    fn three_axis_fields_round_trip_and_reject_bad_component_counts() {
+        let field = example().with_added_axis(2, 0.0, 900.0, 300.0).unwrap();
+        field.validate().unwrap();
+        assert_eq!((field.dims(), field.shape.clone(), field.counts()), (3, vec![6, 3, 4], [4, 3, 6]));
+        let wire = serde_json::to_value(&field).unwrap();
+        assert_eq!(wire["ctrl_um"].as_array().unwrap().len(), 3);
+        assert_eq!(wire["ctrl_um"][0].as_array().unwrap().len(), 6);
+        assert_eq!(wire["axes"], serde_json::json!(["x", "y", "z"]));
+        let back: BSplineDisplacementV1 = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back, field);
+        assert!(field.axis_indices().is_err());
+        assert_eq!(field.field_axes().unwrap(), vec![0, 1, 2]);
+        // Two components with three axes is invalid.
+        let mut bad = wire;
+        bad["ctrl_um"].as_array_mut().unwrap().pop();
+        let bad: BSplineDisplacementV1 = serde_json::from_value(bad).unwrap();
+        assert!(bad.validate().is_err());
+        // A two-axis document is unchanged on the wire.
+        let flat = serde_json::to_value(example()).unwrap();
+        assert_eq!(flat["ctrl_um"][0][1][2], 100.0);
+        assert_eq!(flat["shape"], serde_json::json!([3, 4]));
+    }
+
+    #[test]
+    fn adding_an_axis_is_exact_over_its_range() {
+        let mut seed = 31;
+        let flat = random_field(&mut seed, 80.0);
+        let deep = flat.with_added_axis(2, -500.0, 1700.0, 600.0).unwrap();
+        for step in 0..300 {
+            let p = [500.0 + 13.0 * step as f64, 1500.0 + 7.0 * step as f64, -500.0 + 2200.0 * ((step % 17) as f64 / 16.0)];
+            let (a, b) = (flat.displacement([p[0], p[1]]), deep.displacement3(p));
+            assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9 && b[2] == 0.0, "{p:?}");
+        }
+        assert!((deep.max_jacobian_entry() - flat.max_jacobian_entry()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn three_axis_bound_clamp_and_refine() {
+        let mut seed = 41;
+        let field = random_field_3d(&mut seed, 40.0);
+        let bound = field.max_jacobian_entry();
+        let h = 0.01;
+        for step in 0..200 {
+            let p = [600.0 + 11.0 * step as f64, 1700.0 + 9.0 * step as f64, -400.0 + 9.0 * step as f64];
+            for axis in 0..3 {
+                let (mut a, mut b) = (p, p);
+                a[axis] -= h;
+                b[axis] += h;
+                let (da, db) = (field.displacement3(a), field.displacement3(b));
+                for c in 0..3 {
+                    assert!(((db[c] - da[c]) / (2.0 * h)).abs() <= bound * (1.0 + 1e-6) + 1e-9);
+                }
+            }
+        }
+        let fine = field.refined();
+        assert_eq!(fine.counts(), [11, 9, 15]);
+        assert!(field.max_difference(&fine) < 1e-9);
+        let mut moved = field.clone();
+        let knot = [2, 1, 3];
+        let (value, clamped) = moved.clamp_control_fold_safe3(knot, [9_000.0, -9_000.0, 9_000.0]);
+        assert!(clamped);
+        moved.set_control3(knot, value);
+        assert!(!moved.exceeds_fold_limit());
+        let mut far = field.clone();
+        far.set_control3(knot, [9_000.0, 0.0, 0.0]);
+        let (admitted, clamped) = far.admit_edit(Some(&field), None).unwrap();
+        assert!(clamped && !admitted.exceeds_fold_limit());
     }
 
     #[test]

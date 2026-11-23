@@ -8,7 +8,7 @@ pub(in crate::app) use warp::{magnitude_tint, set_magnitude_tint};
 pub(in crate::app) use model::{
     PlaneDisplayKey, RawLabelLayer, RawLabelPresentation, RawLabelPresentationKey, RawPlaneContent,
     RawPlaneSceneTag, RawPlaneState, RawPlaneTile, RawTextureKey, RawTextureValues, RawWarpField,
-    RawWarpSpec,
+    RawWarpLevel, RawWarpSpec,
 };
 
 use crate::app::core::plane_support::label_supports_plane;
@@ -277,11 +277,8 @@ pub(in crate::app) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDispl
                         .map(|deformation| deformation.revision),
                     deformation_bound: layer.deformation.as_ref().and_then(|deformation| {
                         let margin = crate::plane_warp::planning_margin(&deformation.field)?;
-                        Some([
-                            margin.axes[0] as u64,
-                            margin.axes[1] as u64,
-                            margin.micrometres.to_bits(),
-                        ])
+                        let axis = |d: usize| margin.axes[d].map_or(u64::MAX, |axis| axis as u64);
+                        Some([axis(0), axis(1), axis(2), margin.micrometres.to_bits()])
                     }),
                 }
             })

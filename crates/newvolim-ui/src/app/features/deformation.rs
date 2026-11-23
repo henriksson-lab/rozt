@@ -18,6 +18,7 @@ use crate::plane_warp::{displayed_position, solve_knot_fold_safe};
 use std::collections::HashMap;
 
 mod selection;
+mod volume_knots;
 
 pub(in crate::app) use selection::{
     apply_numeric_motion, reset_pivot, routing, selection_count, selection_limited,
@@ -76,6 +77,8 @@ pub(in crate::app) struct DeformationEditor {
     /// Fraction of the latest gizmo motion that the fold limit allowed (`None` = not limited).
     limited: RwSignal<Option<f64>>,
     gesture: StoredValue<Option<selection::Gesture>, LocalStorage>,
+    /// Knot drag of a three-axis field.
+    volume_drag: StoredValue<Option<volume_knots::VolumeKnotDrag>, LocalStorage>,
     /// Max change of the displayed mapping reported by the latest "Refit rigid" of an instance.
     refit_report: RwSignal<Option<(String, f64)>>,
     /// An approximate grid change (coarsen, crop) waiting for Apply, with its max |delta D|.
@@ -109,6 +112,7 @@ impl DeformationEditor {
             rect: RwSignal::new(None),
             limited: RwSignal::new(None),
             gesture: StoredValue::new_local(None),
+            volume_drag: StoredValue::new_local(None),
             refit_report: RwSignal::new(None),
             pending: RwSignal::new(None),
             hovered: RwSignal::new(None),
@@ -338,6 +342,8 @@ fn pane_field_axes(field: &BSplineDisplacementV1, plane: Plane) -> Option<bool> 
 pub(in crate::app) struct KnotGlyph {
     pub(in crate::app) i: usize,
     pub(in crate::app) j: usize,
+    /// Knot layer along a three-axis field's third axis (0 for two axes).
+    pub(in crate::app) k: usize,
     /// Undisplaced knot and the point where its tissue is now displayed, pane coordinates.
     pub(in crate::app) base: [f64; 2],
     pub(in crate::app) handle: [f64; 2],
@@ -353,6 +359,9 @@ fn glyphs(
 ) -> Option<(Vec<KnotGlyph>, bool)> {
     let deformation = layer.deformation.as_ref()?;
     let field = &deformation.field;
+    if field.dims() == 3 {
+        return volume_knots::glyphs(layer, reference, plane, cut, bounds).map(|glyphs| (glyphs, true));
+    }
     let swapped = pane_field_axes(field, plane)?;
     let frame = LayerFrame {
         reference: reference.transform,
@@ -397,6 +406,7 @@ fn glyphs(
             out.push(KnotGlyph {
                 i,
                 j,
+                k: 0,
                 base,
                 handle,
                 magnitude_um: d[0].hypot(d[1]),
@@ -562,6 +572,7 @@ pub(in crate::app) fn knot_overlay(
         let show_arrows = editor.show_arrows.get();
         let layer_id = layer.layer_id;
         let selected = selection::selected_for(editor, &layer.instance_id);
+        let three_axes = layer.deformation.as_ref().is_some_and(|deformation| deformation.field.dims() == 3);
         let extras = selection::overlay_extras(editor, layer, reference, plane, viewport.cut, pixel);
         view! {
             <svg class="annotation-overlay deformation-overlay"
@@ -584,7 +595,11 @@ pub(in crate::app) fn knot_overlay(
                                 fill=if is_selected { "rgba(255,213,74,0.85)" } else if editing { "rgba(0,0,0,0.35)" } else { "none" }
                                 stroke=if active { "#ffffff".to_owned() } else { colour.clone() }
                                 stroke-width=1.5 * pixel>
-                                <title>{format!("knot ({}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.magnitude_um)}</title>
+                                <title>{if three_axes {
+                                    format!("knot ({}, {}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.k, glyph.magnitude_um)
+                                } else {
+                                    format!("knot ({}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.magnitude_um)
+                                }}</title>
                             </circle>
                         })}
                     }
@@ -642,6 +657,9 @@ pub(in crate::app) fn begin_drag(
     {
         return consumed;
     }
+    if let Some(consumed) = volume_knots::begin(session, editor, plane, viewport, at, pointer_id) {
+        return consumed;
+    }
     let Some((layer_id, i, j)) = hit_knot(session, plane, viewport, at) else {
         return false;
     };
@@ -691,6 +709,9 @@ pub(in crate::app) fn drag_to(
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
     };
+    if volume_knots::drag(session, editor, plane, viewport, at, pointer_id) {
+        return true;
+    }
     if selection::drag(session, editor, plane, viewport, at, pointer_id) {
         return true;
     }
@@ -743,6 +764,9 @@ pub(in crate::app) fn end_drag(session: Session, pointer_id: i32) -> bool {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
     };
+    if volume_knots::end(session, editor, pointer_id) {
+        return true;
+    }
     if selection::end(session, editor, pointer_id) {
         return true;
     }
@@ -774,6 +798,7 @@ pub(in crate::app) fn cancel_drag(session: Session) {
         return;
     };
     selection::cancel(session, editor);
+    volume_knots::cancel(session, editor);
     if let Some(drag) = editor.drag.get_value() {
         editor.drag.set_value(None);
         apply_local(session, editor, drag.layer_id, drag.start);
@@ -1205,6 +1230,62 @@ pub(in crate::app) fn grid_operation(session: Session, layer_id: u64, op: GridOp
     }
 }
 
+/// Give a two-axis field a third axis (normally z) over the image's extent along it: the grid is
+/// copied to every knot layer, which is exact over the image, and the new component is zero. The
+/// spacing gives about two intervals across the image (at least one voxel, at most the in-plane
+/// spacing).
+pub(in crate::app) fn add_axis(session: Session, layer_id: u64) {
+    let Some(editor) = use_context::<DeformationEditor>() else {
+        return;
+    };
+    let layers = session.resources.workspace().layers.get_untracked();
+    let Some(layer) = layers.iter().find(|layer| layer.layer_id == layer_id) else {
+        return;
+    };
+    let (Some(deformation), Some(storage)) = (layer.deformation.as_ref(), layer.storage.as_ref()) else {
+        return;
+    };
+    let field = &deformation.field;
+    let Ok(axes) = field.axis_indices() else {
+        session.fail("The field already has three axes");
+        return;
+    };
+    let Some(axis) = (0..3).find(|axis| !axes.contains(axis)) else {
+        return;
+    };
+    let transform = layer.source_transform;
+    let count = [storage.level0_shape_zyx[2], storage.level0_shape_zyx[1], storage.level0_shape_zyx[0]][axis];
+    let min = transform.translation[axis] - 0.5 * transform.scale[axis];
+    let max = min + count as f64 * transform.scale[axis];
+    let in_plane = field.spacing_um[0].min(field.spacing_um[1]);
+    let spacing = (0.5 * (max - min)).max(transform.scale[axis]).min(in_plane);
+    let next = match field.with_added_axis(axis, min, max, spacing) {
+        Ok(next) => next,
+        Err(error) => {
+            session.fail(error);
+            return;
+        }
+    };
+    if let Err(error) = next.validate() {
+        session.fail(error);
+        return;
+    }
+    editor.selection.set(None);
+    editor.pivot.set(None);
+    push_undo(session, editor, layer_id, field.clone());
+    apply_local(session, editor, layer_id, next.clone());
+    commit(session, editor, layer_id, Some(next), "add axis");
+}
+
+/// Name of the axis "Add axis" would add to the active field (`None` for three-axis fields).
+pub(in crate::app) fn missing_axis(session: Session, instance: &str) -> Option<&'static str> {
+    session.resources.workspace().layers.with(|layers| {
+        let field = &layers.iter().find(|layer| layer.instance_id == instance)?.deformation.as_ref()?.field;
+        let axes = field.axis_indices().ok()?;
+        (0..3).find(|axis| !axes.contains(axis)).map(|axis| ["x", "y", "z"][axis])
+    })
+}
+
 /// The previewed grid change of `instance`, if any (reactive).
 pub(in crate::app) fn pending_grid(editor: DeformationEditor, instance: &str) -> Option<PendingGrid> {
     editor.pending.get().filter(|pending| pending.instance == instance)
@@ -1320,11 +1401,7 @@ pub(in crate::app) fn zero_field(session: Session, layer_id: u64) {
     push_undo(session, editor, layer_id, field.clone());
     editor.clamped.set(None);
     let mut zero = field;
-    for plane in &mut zero.ctrl_um {
-        for row in plane {
-            row.iter_mut().for_each(|value| *value = 0.0);
-        }
-    }
+    zero.ctrl_um.values_mut().fill(0.0);
     apply_local(session, editor, layer_id, zero.clone());
     commit(session, editor, layer_id, Some(zero), "zero field");
 }
@@ -1422,15 +1499,17 @@ pub(in crate::app) fn field_status(
             .deformation
             .as_ref()?;
         let field = &deformation.field;
-        let [max_a, max_b] = field.max_abs_control();
+        let [max_a, max_b, max_c] = field.max_abs_control3();
+        let counts = field.counts();
+        let dims = field.dims();
+        let join = |values: Vec<String>| values.join("×");
         Some(FieldStatus {
             grid: format!(
-                "B-spline {}×{} knots, {:.0}×{:.0} µm, max |c| {:.0} µm",
-                field.nx(),
-                field.ny(),
-                field.spacing_um[0],
-                field.spacing_um[1],
-                max_a.max(max_b),
+                "B-spline {} knots ({}), {} µm, max |c| {:.0} µm",
+                join((0..dims).map(|d| counts[d].to_string()).collect()),
+                field.axes.join(""),
+                join(field.spacing_um.iter().map(|s| format!("{s:.0}")).collect()),
+                max_a.max(max_b).max(max_c),
             ),
             fold_bound: field.max_jacobian_entry(),
             exceeds: field.exceeds_fold_limit(),

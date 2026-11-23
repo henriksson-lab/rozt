@@ -112,10 +112,12 @@ impl WarpMapping {
     ) -> [f64; 3] {
         let mut physical = self.physical(pane);
         if let Some(field) = field {
-            if let Ok([a, b]) = field.axis_indices() {
-                let d = field.displacement([physical[a], physical[b]]);
-                physical[a] += d[0];
-                physical[b] += d[1];
+            if let Ok(axes) = field.field_axes() {
+                let at: [f64; 3] = std::array::from_fn(|d| axes.get(d).map_or(0.0, |axis| physical[*axis]));
+                let d = field.displacement3(at);
+                for (component, axis) in axes.iter().enumerate() {
+                    physical[*axis] += d[component];
+                }
             }
         }
         self.voxel(physical)
@@ -160,24 +162,30 @@ impl WarpMapping {
 }
 
 /// A displacement bound used instead of a concrete field when planning: every box is grown by
-/// `micrometres` along the two displaced physical axes. Planning against a quantised bound
+/// `micrometres` along every displaced physical axis (two or three). Planning against a quantised bound
 /// keeps the planned resources valid while knots move within that bound, so an edit is only a
 /// control-grid upload.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WarpMargin {
-    pub axes: [usize; 2],
+    pub axes: [Option<usize>; 3],
     pub micrometres: f64,
+}
+
+impl WarpMargin {
+    fn axes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.axes.iter().flatten().copied()
+    }
 }
 
 /// Quantised planning bound for a field: the largest control magnitude rounded up to a whole
 /// quantum plus one spare quantum (the B-spline is a convex combination of controls).
 pub(crate) fn planning_margin(field: &BSplineDisplacementV1) -> Option<WarpMargin> {
     const QUANTUM_UM: f64 = 64.0;
-    let axes = field.axis_indices().ok()?;
-    let [a, b] = field.max_abs_control();
-    let bound = (a.max(b) / QUANTUM_UM).ceil() * QUANTUM_UM + QUANTUM_UM;
+    let axes = field.field_axes().ok()?;
+    let [a, b, c] = field.max_abs_control3();
+    let bound = (a.max(b).max(c) / QUANTUM_UM).ceil() * QUANTUM_UM + QUANTUM_UM;
     Some(WarpMargin {
-        axes,
+        axes: std::array::from_fn(|d| axes.get(d).copied()),
         micrometres: bound,
     })
 }
@@ -241,8 +249,7 @@ pub(crate) fn plan_warp_boxes(
     let extra: [f64; 3] = margin.map_or([0.0; 3], |margin| {
         std::array::from_fn(|d| {
             margin.micrometres
-                * (mapping.vox_linear[d][margin.axes[0]].abs()
-                    + mapping.vox_linear[d][margin.axes[1]].abs())
+                * margin.axes().map(|axis| mapping.vox_linear[d][axis].abs()).sum::<f64>()
         })
     });
     let counts: [u32; 3] =
@@ -252,8 +259,8 @@ pub(crate) fn plan_warp_boxes(
     let pane_margin: [f64; 2] = margin.map_or([0.0; 2], |margin| {
         let length = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
         [
-            margin.micrometres * std::f64::consts::SQRT_2 / length(mapping.phys_h),
-            margin.micrometres * std::f64::consts::SQRT_2 / length(mapping.phys_v),
+            margin.micrometres * (margin.axes().count() as f64).sqrt() / length(mapping.phys_h),
+            margin.micrometres * (margin.axes().count() as f64).sqrt() / length(mapping.phys_v),
         ]
     });
     let mut boxes = std::collections::BTreeMap::<[u32; 3], ([i64; 6], [f64; 4])>::new();
@@ -398,6 +405,46 @@ pub(crate) fn displayed_position(field: &BSplineDisplacementV1, p: [f64; 2]) -> 
         x = [p[0] - d[0], p[1] - d[1]];
     }
     x
+}
+
+/// Where the tissue of field point `p` (along the field axes) is displayed: the solution `x` of
+/// `x + D(x) = p` (fixed-point iteration; converges since the fold limit keeps |J| < 1).
+pub(crate) fn displayed_position3(field: &BSplineDisplacementV1, p: [f64; 3]) -> [f64; 3] {
+    let mut x = p;
+    for _ in 0..12 {
+        let d = field.displacement3(x);
+        x = std::array::from_fn(|c| p[c] - d[c]);
+    }
+    x
+}
+
+/// [`solve_knot`] for a knot `[j, i, k]` of a field with two or three axes: the knot's
+/// coefficients are solved so that its tissue is displayed at `target` (along the field axes),
+/// then clamped into the fold-safe interval. Returns the field and whether it was clamped.
+pub(crate) fn solve_knot3_fold_safe(
+    start: &BSplineDisplacementV1,
+    knot: newvolim_protocol::KnotIndex,
+    target: [f64; 3],
+) -> (BSplineDisplacementV1, bool) {
+    let dims = start.dims();
+    let position = start.knot_position3(knot);
+    let weight = (0..dims)
+        .map(|d| bspline_basis((target[d] - start.origin_um[d]) / start.spacing_um[d] - knot[d] as f64))
+        .product::<f64>()
+        .max(0.05);
+    let current = start.displacement3(target);
+    let control = start.control3(knot);
+    let proposed: [f64; 3] = std::array::from_fn(|c| {
+        if c < dims {
+            control[c] + (position[c] - target[c] - current[c]) / weight
+        } else {
+            0.0
+        }
+    });
+    let (value, clamped) = start.clamp_control_fold_safe3(knot, proposed);
+    let mut field = start.clone();
+    field.set_control3(knot, value);
+    (field, clamped)
 }
 
 /// New control grid in which knot `(i, j)`'s tissue is displayed exactly at `target`: solve
@@ -574,7 +621,7 @@ pub(crate) fn solve_knots(
             }
         }
         for (&(i, j), value) in selected.iter().zip(x) {
-            field.ctrl_um[component][i][j] = value;
+            field.ctrl_um.set(component, 0, i, j, value);
         }
     }
     field
@@ -656,6 +703,23 @@ pub(crate) fn move_knots_fold_safe(
 mod tests {
     use super::*;
     use newvolim_protocol::RigidPlacement;
+
+    #[test]
+    fn three_axis_knot_solve_lands_the_tissue_and_respects_the_limit() {
+        let flat = BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [8000.0, 8000.0], [2000.0, 2000.0]);
+        let field = flat.with_added_axis(2, 0.0, 3000.0, 1000.0).unwrap();
+        let knot = [3, 2, 2];
+        let position = field.knot_position3(knot);
+        let target = [position[0] + 60.0, position[1] - 40.0, position[2] + 30.0];
+        let (moved, clamped) = solve_knot3_fold_safe(&field, knot, target);
+        assert!(!clamped);
+        let shown = displayed_position3(&moved, position);
+        for c in 0..3 {
+            assert!((shown[c] - target[c]).abs() < 1e-3, "{shown:?} vs {target:?}");
+        }
+        let (far, clamped) = solve_knot3_fold_safe(&field, knot, [position[0] + 9000.0, position[1], position[2]]);
+        assert!(clamped && !far.exceeds_fold_limit());
+    }
 
     fn test_field() -> BSplineDisplacementV1 {
         let mut field = BSplineDisplacementV1::zero_covering(
@@ -744,7 +808,7 @@ mod tests {
         let motion = KnotMotion { translate: [600.0, 0.0], angle: 0.0, pivot: before[0] };
         let (field, fraction) = move_knots_fold_safe(&start, &selected, &before, motion);
         assert!(fraction > 0.0 && fraction < 1.0, "{fraction}");
-        assert!(!field.exceeds_fold_limit(), "{:?}", field.fold_violations().next());
+        assert!(!field.exceeds_fold_limit(), "{:?}", field.fold_violations().first());
         assert!(field.max_jacobian_entry() > 0.99 * BSPLINE_MAX_JACOBIAN_ENTRY);
         // Far beyond the selected coefficients' reach the motion is limited too, never faked.
         let far = KnotMotion { translate: [5_000.0, 0.0], angle: 0.0, pivot: before[0] };
@@ -787,7 +851,7 @@ mod tests {
             [16000.0, 16000.0],
             [8000.0, 8000.0],
         );
-        field.ctrl_um[0][2][1] = 50.0;
+        field.ctrl_um.set(0, 0, 2, 1, 50.0);
         let (i, j) = (2, 2);
         let knot = field.knot_position(i, j);
         let target = [knot[0] - 130.0, knot[1] + 70.0];
@@ -807,8 +871,8 @@ mod tests {
 
     fn field() -> BSplineDisplacementV1 {
         let mut field = BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [4000.0, 4000.0], [1000.0, 1000.0]);
-        field.ctrl_um[0][3][3] = 120.0;
-        field.ctrl_um[1][2][4] = -80.0;
+        field.ctrl_um.set(0, 0, 3, 3, 120.0);
+        field.ctrl_um.set(1, 0, 2, 4, -80.0);
         field
     }
 

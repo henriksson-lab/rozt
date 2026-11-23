@@ -52,7 +52,7 @@ pub use coordinates::axis::{Axis3, Xyz, Zyx};
 pub use coordinates::bspline::{
     bspline_basis, bspline_weights, BSplineDisplacementV1, BSplineFoldViolation, LayerDeformation,
     LayerDeformationEdit, LayerDeformationExport, LayerDeformationsResponse, SavedLayerDeformation,
-    BSPLINE_DISPLACEMENT_V1, BSPLINE_MAX_JACOBIAN_ENTRY,
+    BSPLINE_DISPLACEMENT_V1, BSPLINE_MAX_JACOBIAN_ENTRY, ControlGrid, KnotIndex,
 };
 pub use coordinates::placement::{ImageAnnotationOwner, ImageInstanceOverlays, RigidPlacement};
 pub use coordinates::plane::{OrthogonalPlane, PerPlane, PlaneFrame, SamPlane};

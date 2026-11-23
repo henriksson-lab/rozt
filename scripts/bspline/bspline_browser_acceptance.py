@@ -127,10 +127,7 @@ def reference_pane_image(
         world = rotation.T @ (world - np.asarray(placement["translationXyz"], float)[:, None])
     phys = world - half  # layer NGFF physical frame (voxel centre convention)
     if field is not None:
-        d = field(phys[0], phys[1])
-        phys = phys.copy()
-        phys[0] += d[0]
-        phys[1] += d[1]
+        phys = phys + field.at_scene(phys)
     # ROZT level-k matrix uses that level's NGFF scale/translation in the same corner convention.
     vox = (phys + half - level["translation_xyz"][:, None]) / level["scale_xyz"][:, None]
     idx = np.floor(vox).astype(np.int64)
@@ -198,7 +195,8 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
                 pane_preset: str = "pane.volume-review", zoom: float = 1.0,
                 primary_window: list[float] | None = None,
                 instance_window: list[float] | None = None,
-                instance_colors: dict[str, list[int]] | None = None) -> str:
+                instance_colors: dict[str, list[int]] | None = None,
+                orientation: list[float] | None = None) -> str:
     """Publish an immutable shared view with the two-layer stack and return its token."""
     upper_rev = http(origin, "GET", f"/v1/datasets/{q(instance_dataset)}/channels")[0]["sourceRevision"]
     identity = {"rotationXyzw": [0, 0, 0, 1], "translationXyz": [0, 0, 0]}
@@ -210,7 +208,7 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
     snapshot = {
         "schemaVersion": 2,
         "scene": {
-            "camera": {"orientation": [0, 0, 0, 1], "focusXyz": focus, "zoom": 1.0,
+            "camera": {"orientation": orientation or [0, 0, 0, 1], "focusXyz": focus, "zoom": 1.0,
                        "projection": "orthographic"},
             "timepoint": 0,
             "layers": [
@@ -392,6 +390,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                                                           target, channel, window, field)
         if arguments.ribbon_check:
             report["ribbon"] = ribbon_check(client, arguments, origin)
+        if arguments.volume_test:
+            report["volume"] = volume_test(client, arguments, origin, reference, target, channel, window, field)
         if arguments.grid_test:
             report["grid"] = grid_test(client, arguments, origin, reference, target, channel, window, field)
         if arguments.refit_test:
@@ -502,6 +502,31 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
             problems.append(f"Redo did not restore the translated placement: {rd.get('translation')}")
         if r.get("routingNone") != "" or not r.get("noRigidControls"):
             problems.append(f"routing readout {r.get('routingNone')!r}, no rigid controls {r.get('noRigidControls')}")
+    volume = report.get("volume")
+    if arguments.volume_test:
+        v = volume or {"error": "missing"}
+        if v.get("error"):
+            problems.append(f"volume: {v['error']}")
+        else:
+            if v["axes"] != ["x", "y", "z"]:
+                problems.append(f"Add z knots gave axes {v['axes']}")
+            if v["addMaxDifferenceUm"] > 1e-6:
+                problems.append(f"Add z knots changed the field by {v['addMaxDifferenceUm']} um inside the image")
+            if any(n == 0 for n in v["knotsPerPane"]):
+                problems.append(f"knot handles per pane {v['knotsPerPane']}")
+            if len(v["dragChangedKnots"]) != 1 or not v["dragDeltaUm"] or abs(v["dragDeltaUm"][2]) < 1.0:
+                problems.append(f"XZ drag changed {v['dragChangedKnots']} by {v['dragDeltaUm']}")
+            if v["dragFoldBound"] > bspline_v1.MAX_JACOBIAN_ENTRY * (1 + 1e-9):
+                problems.append(f"XZ drag fold bound {v['dragFoldBound']:.4f}")
+            for name in ("addPanes", "dragPanes"):
+                for pane in v[name]:
+                    d = pane["displaced"]
+                    if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                        problems.append(f"volume {name} {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+                if len(v[name]) < 3:
+                    problems.append(f"volume {name}: only {len(v[name])} warped panes compared")
+            if v.get("undoMaxDiffUm", 1) > 1e-6:
+                problems.append(f"Undo after the XZ drag differs by {v.get('undoMaxDiffUm')} um")
     grid = report.get("grid")
     if arguments.grid_test:
         for st in (grid or {}).get("steps", []):
@@ -1186,6 +1211,95 @@ def grid_test(client, arguments, origin, reference, target, channel, window, fie
     return out
 
 
+def volume_test(client, arguments, origin, reference, target, channel, window, field) -> dict[str, Any]:
+    """Three-axis fields: "Add z knots" is exact over the image; knots show in XY, XZ and YZ; a
+    knot dragged in the XZ pane moves one knot (with a z component) and every pane matches the
+    numpy reference of the saved three-axis grid; Undo restores the grid."""
+    js = lambda expression: acc.evaluate(client, expression)
+    mouse = lambda kind, x, y, buttons=0: client.command("Input.dispatchMouseEvent", {
+        "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
+
+    def saved():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+
+    def wait_saved(previous):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            record = saved()
+            if record and (previous is None or record["savedAtMs"] != previous["savedAtMs"]):
+                return record
+            time.sleep(0.25)
+        return None
+
+    def pixels(name, fld):
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        time.sleep(0.5)
+        diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        canvas = canvas_image(client)
+        return compare_panes(client, latest_presented(diagnostics), canvas, reference, target, channel,
+                             window, fld, arguments.save_images, f"volume-{name}")
+
+    out: dict[str, Any] = {}
+    previous = saved()
+    out["addButton"] = js(r"""(() => { const b=[...document.querySelectorAll('.deform-ribbon button')].find(x=>x.textContent.trim()==='Add z knots');
+      if(!b) return null; b.click(); return true; })()""")
+    record = wait_saved(previous)
+    if not record:
+        return {"error": "Add z knots was not persisted", **out}
+    deep = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+    out["axes"], out["shape"], out["reason"] = list(deep.axes), list(deep.shape), record.get("reason")
+    # Exact over the image: compare with the two-axis field on a grid inside the image box.
+    levels = ngff_levels(target["sourcePath"])
+    shape = zarr.open_array(f"{target['sourcePath']}/{levels[0]['path']}", mode="r").shape
+    lo = levels[0]["translation_xyz"] - 0.5 * levels[0]["scale_xyz"]
+    hi = lo + np.array([shape[4], shape[3], shape[2]]) * levels[0]["scale_xyz"]
+    gx, gy, gz = np.meshgrid(*(np.linspace(lo[d], hi[d], 21) for d in range(3)), indexing="ij")
+    flat = field(gx, gy)
+    full = deep(gx, gy, gz)
+    out["addMaxDifferenceUm"] = float(max(np.abs(full[:2] - flat).max(), np.abs(full[2]).max()))
+    out["addPanes"] = pixels("added", deep)
+    # Knot handles in every pane.
+    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Edit knots');
+      const i=l.querySelector('input'); if(!i.checked) i.click(); })()""")
+    time.sleep(0.8)
+    anchors = acc.dom_geometry(client)["anchors"]
+    knots = knot_handles(client)
+    inside = lambda k, a: a["left"] < k["x"] < a["left"] + a["width"] and a["top"] < k["y"] < a["top"] + a["height"]
+    out["knotsPerPane"] = [sum(1 for k in knots if inside(k, a)) for a in anchors[:3]]
+    out["titleSample"] = next((k["title"] for k in knots), None)
+    # Drag the XZ-pane knot nearest that pane's centre (anchors are XY, XZ, YZ).
+    xz = anchors[1]
+    cx, cy = xz["left"] + xz["width"] / 2, xz["top"] + xz["height"] / 2
+    candidates = [k for k in knots if inside(k, xz)]
+    if not candidates:
+        return {"error": "no knot handles in the XZ pane", **out}
+    knot = min(candidates, key=lambda k: (k["x"] - cx) ** 2 + (k["y"] - cy) ** 2)
+    out["draggedTitle"] = knot["title"]
+    previous = saved()
+    mouse("mousePressed", knot["x"], knot["y"], 1)
+    for t in range(1, 11):
+        mouse("mouseMoved", knot["x"] + 5 * t / 10, knot["y"] - 3 * t / 10, 1)
+        time.sleep(1 / 30)
+    mouse("mouseReleased", knot["x"] + 5, knot["y"] - 3, 0)
+    record = wait_saved(previous)
+    if not record:
+        return {"error": "the XZ knot drag was not persisted", **out}
+    moved = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+    changed = np.argwhere(np.abs(moved.ctrl - deep.ctrl).max(axis=0) > 1e-6).tolist()
+    out["dragChangedKnots"] = changed
+    out["dragDeltaUm"] = [float(v) for v in (moved.ctrl - deep.ctrl)[:, changed[0][0], changed[0][1], changed[0][2]]] if len(changed) == 1 else None
+    out["dragFoldBound"] = moved.max_jacobian_entry()
+    out["dragPanes"] = pixels("dragged", moved)
+    previous = saved()
+    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+    record = wait_saved(previous)
+    if record:
+        out["undoMaxDiffUm"] = float(np.abs(np.asarray(record["layer"]["deformation"]["field"]["ctrl_um"]) - deep.ctrl).max())
+    return out
+
+
 def card_fold_state(client) -> dict[str, Any]:
     """The displaced layer card's fold status line: bound text, exceeds and clamped markers."""
     return acc.evaluate(client, r"""(() => {
@@ -1515,6 +1629,8 @@ def main() -> int:
                         help="--drag stays within the fold limit: it must not be clamped")
     parser.add_argument("--ribbon-check", action="store_true",
                         help="Deform tab: layer picker, card link, display options, Add field")
+    parser.add_argument("--volume-test", action="store_true",
+                        help="three-axis fields: Add z knots, handles in every pane, XZ knot drag, Undo")
     parser.add_argument("--grid-test", action="store_true",
                         help="Refine x2, Coarsen x2 (preview, cancel, apply), Extend, Crop, Undo")
     parser.add_argument("--refit-test", action="store_true",

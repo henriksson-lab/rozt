@@ -36,17 +36,20 @@ pub(super) fn field_resource(
 ) -> Option<Arc<RawWarpField>> {
     let deformation = layer.deformation.as_ref()?;
     let field = &deformation.field;
-    let axes = field.axis_indices().ok()?;
+    let axes = field.field_axes().ok()?;
+    let level = RawWarpLevel {
+        origin: std::array::from_fn(|d| field.origin_um.get(d).copied().unwrap_or(0.0)),
+        spacing: std::array::from_fn(|d| field.spacing_um.get(d).copied().unwrap_or(1.0)),
+        counts: field.counts().map(|count| count as u32),
+        values: Arc::from(field.interleaved_xyz_f32()),
+    };
     Some(Arc::new(RawWarpField {
         key: format!(
             "{}:{}:{}",
             layer.instance_id, layer.dataset_id, deformation.revision
         ),
         axes,
-        origin: field.origin_um,
-        spacing: field.spacing_um,
-        shape: [field.nx() as u32, field.ny() as u32],
-        values: Arc::from(field.interleaved_f32()),
+        levels: vec![level],
     }))
 }
 

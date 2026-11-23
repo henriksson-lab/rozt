@@ -388,3 +388,65 @@ Known gaps:
 - Refine's YZ pane mismatch (0.99 %) sits close to the 1 % oracle threshold: nearest-neighbour
   ties from float32 evaluation on the finer grid; the field is identical.
 - Extend and Crop act on all sides by one knot; no per-side margins.
+
+### Step 6: three-axis fields (2026-11-23)
+
+Works:
+- **Format.** `axes` has two or three entries, with one displacement component per axis.
+  - `origin_um` and `spacing_um` follow `axes`; `shape` lists the last axis first (`[nz, ny, nx]`).
+  - `ctrl_um` is `[component][(z)][y][x]`; existing two-axis documents are unchanged on the wire.
+  - In ROZT, `BSplineDisplacementV1` stores a flat `ControlGrid`. `axis_indices()` stays
+    two-axis-only (the in-plane tools use it and skip three-axis fields). The general methods
+    are `field_axes`, `displacement3`, `control3`, `knot_position3`, `fold_safe_interval3`,
+    `clamp_control_fold_safe3` and `interleaved_xyz_f32`.
+  - Fold limit, admission, refine, coarsen, extend, crop and `max_difference` are n-D.
+  - The fold limit is still 0.25 per entry. In 3D, `||J||_F <= 3 * 0.25 = 0.75 < 1`: injective,
+    with less margin than in 2D (`1/6` would give 0.5).
+- **Add z knots** (Grid group; generally "Add <missing axis> knots").
+  - Copies the grid to every knot layer along the new axis, with about two intervals across the
+    image (at least one voxel, at most the in-plane spacing) and a zero new component.
+  - Exact wherever all four taps along the new axis fall in the grid, which covers the image by
+    construction.
+- **2D renderer.** Control grids are RGB32F 3D textures (two-axis fields have one layer). The
+  shader takes 16 or 64 taps and adds every component on its own axis. Box planning grows boxes
+  along every field axis.
+  - The shader already sums up to four grid levels (units 1-4), ready for step 7.
+- **Palace.** `RayDisplacement { physical_offset_xyz, unit_scale, levels }`; each
+  `RayDisplacementLevel` has two or three axes and three interleaved components per knot. The
+  ray box is dilated by the per-axis sum over levels.
+- **Knots of three-axis fields** are shown in XY, XZ and YZ: each pane shows the knot layer
+  nearest its cut along the pane normal, titled "knot (i, j, k)". A knot dragged in any pane is
+  solved in 3D: its depth along the pane normal is kept, then it is fold-clamped in 3D.
+- `bspline_v1.py` evaluates three-axis fields (`BSplineDisplacement(..., axes=("x","y","z"))`,
+  `at_scene`, `add_axis`), and the pixel oracle applies every component on its own axis.
+
+Evidence:
+- `--volume-test`:
+  - Add z knots gave axes xyz and a 6x8x5 grid, max difference to the two-axis field inside
+    the image 8.5e-14 um; panes vs the oracle 0.06 / 0.30 / 0.99 %.
+  - Knot handles: 27 in XY, 21 in XZ, 25 in YZ.
+  - Dragging the XZ-pane knot (3, 2, 2) by (5, -3) px changed exactly that knot by
+    (-575.3, 5.4, 342.5) um (z included), fold bound 0.236. Panes vs the oracle of the saved
+    3D grid: 0.08 / 0.05 / 0.10 %. Undo was exact.
+- `bspline_3d_check.py --three-axis` (every case as its three-axis form):
+  - x1 -11.71, x2 -23.10, y1 -11.75 px, sidecar (+0.29, +0.17), origin error 1.7 px:
+    identical to the two-axis fields.
+  - Side view (camera rotated 90 deg about x): a uniform D_z of 1000 um moves the image
+    13.69 px vertically and D_x 13.82 px horizontally (same view, same scale).
+  - `--clip-check` relative coverage 1.02 for both forms.
+- Regressions on this build, all passing: two-axis drag and edit actions (pixels identical to
+  before), `--select-test`, `--grid-test`, `--rigid-test`, `--refit-test`, `--clamp-test`, the
+  exceeding sidecar, and interaction (submit p95 2.6 ms, input-to-present p95 19.2 ms; one run
+  showed 4.95 ms while the GPU was 85 % busy with another job).
+- Unit tests:
+  - protocol 114: 3D round trip; add-axis exactness; 3D bound vs numerical Jacobian; 3D
+    refine, clamp and admission;
+  - UI `plane_warp` 10: 3D knot solve lands the tissue and respects the limit;
+  - Palace bound test (three axes, two levels).
+
+Known gaps:
+- Selection, gizmo, multi-knot solve and Refit rigid act on two-axis fields only; on three-axis
+  fields the knots are dragged one at a time. The design's "z-slab" rectangle selection is not
+  implemented.
+- The 3D view shows z displacement through Palace only (as before for x/y).
+- Fields with a single knot layer along an axis are not produced by Add z knots (at least 3).
