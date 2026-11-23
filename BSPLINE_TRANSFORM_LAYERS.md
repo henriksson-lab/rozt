@@ -357,19 +357,47 @@ newvolim-api-contracts`, `python3 scripts/bspline/bspline_v1.py` (worked example
 failing UI test, `ownership::ui_modules_use_explicit_interfaces_and_session_commands`, fails
 identically on the base commit (`features/labels/surface_paint_view.rs`).
 
-## 8. Known limits
+## 8. Building, serving and deploying
+
+Build and serve this branch (release only; separate target dir, port and state):
+
+```text
+cd /data/henriksson/github/claude/newvolim-bspline
+git -C palace-dev log -1 --oneline        # palace-dev clone on branch bspline-transform-layers
+export CARGO_TARGET_DIR=/big/henriksson/cargo-target/newvolim-bspline
+cargo build --release -p newvolim-server
+(cd crates/newvolim-ui && NO_COLOR=false trunk build --release)
+scripts/bspline/serve-bspline-test.sh     # 127.0.0.1:9877, state in /big/henriksson/temp/rozt-bspline
+```
+
+The worktree's `palace-dev` is a separate clone of the nested Palace repository (it is
+git-ignored here). The Palace part of this feature is one commit, also exported as
+`patches/palace-dev-bspline-displacement.patch`; it applies cleanly (`git apply --check`) to the
+main checkout's `palace-dev` working tree as of this branch. For deployment on 9876 the Palace
+patch must be applied in the `palace-dev` that build uses, then the ROZT branch merged and the
+usual `scripts/build-ui-release.sh` + `scripts/serve-teresa.sh` run. No state migration is needed:
+new fields are optional and additive (`deformation` in layer summaries and saved image
+instances), edits are stored in a new `<state-dir>/layer-deformations/` directory.
+
+## 9. Known limits
 
 * 3D: only the server's native Palace raycaster applies the field; the browser WebGPU volume
   renderer and the portable fallback render the layer undisplaced. The ray entry/exit box is the
-  undisplaced source box, so displaced content within |D| of the box faces can be clipped.
+  undisplaced source box, so displaced content within |D| of the box faces can be clipped. The
+  native route is used only while the reference image is visible (pre-existing ROZT behaviour);
+  to see just the displaced layer in 3D, keep the reference visible with an out-of-range window.
+  3D sub-millimetre placement of a non-uniform field was checked to ~150 um, not pixel-exactly.
 * Knot editing is in panes whose two axes are the field's axes (XY for `["x","y"]`). XZ/YZ panes
-  render the displacement correctly but do not show knots.
+  render the displacement correctly and show the nearest knot row as dashed lines, without
+  handles.
 * Nearest-neighbour sampling only (as the native 2D path).
 * Live layer state is per browser view scope; pipelines should read `saved`, a shared view, or a
   downloaded JSON.
 * A displaced layer is only drawn once all of its planned boxes are resident (no partial warped
-  frame); time to first displaced image is therefore a few seconds on a cold cache.
+  frame); first useful image was 2.2–4 s on a cold cache in the tests above.
+* Not covered by browser tests here: transient source failures during warp-box fetch (they use
+  the same block-cache transport and retry as the oblique path), remote latency, tab return.
 * Pre-existing (also on the base build): opening a comparison view whose *reference* image is
   hidden fails the server 3D frame with `409 ... scene has no image layer N`.
-* The edited grid is clamped to nothing: a very long drag can create large coefficients; Undo,
+* The edited grid is not clamped: a very long drag can create large coefficients; Undo,
   Reset to file and Zero recover.
