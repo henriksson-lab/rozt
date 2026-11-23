@@ -42,7 +42,9 @@ pub(in crate::app) struct DeformationEditor {
     /// |D| tint scale in micrometres; 0 disables the tint.
     tint_um: RwSignal<f32>,
     hovered: RwSignal<Option<(u64, usize, usize)>>,
-    undo: StoredValue<HashMap<u64, Vec<BSplineDisplacementV1>>, LocalStorage>,
+    /// Per-layer undo stacks keyed by [`undo_key`] (primary dataset and image instance), not
+    /// by layer id: scene reinstalls renumber layer ids between an edit and its undo.
+    undo: StoredValue<HashMap<String, Vec<BSplineDisplacementV1>>, LocalStorage>,
     drag: StoredValue<Option<KnotDrag>, LocalStorage>,
     local_revision: StoredValue<u64, LocalStorage>,
     commit_sequence: StoredValue<u64, LocalStorage>,
@@ -86,9 +88,12 @@ impl DeformationEditor {
         self.local_revision.get_value()
     }
 
-    pub(in crate::app) fn can_undo(self, layer_id: u64) -> bool {
+    pub(in crate::app) fn can_undo(self, session: Session, layer_id: u64) -> bool {
+        let Some(key) = undo_key(session, layer_id) else {
+            return false;
+        };
         self.undo
-            .with_value(|undo| undo.get(&layer_id).is_some_and(|stack| !stack.is_empty()))
+            .with_value(|undo| undo.get(&key).is_some_and(|stack| !stack.is_empty()))
     }
 }
 
@@ -548,7 +553,7 @@ pub(in crate::app) fn end_drag(session: Session, pointer_id: i32) -> bool {
     if !drag.moved {
         return true;
     }
-    push_undo(editor, drag.layer_id, drag.start);
+    push_undo(session, editor, drag.layer_id, drag.start);
     let layers = session.resources.workspace().layers.get_untracked();
     if let Some(field) = layers
         .iter()
@@ -571,9 +576,28 @@ pub(in crate::app) fn cancel_drag(session: Session) {
     }
 }
 
-fn push_undo(editor: DeformationEditor, layer_id: u64, field: BSplineDisplacementV1) {
+/// The undo-stack key of a workspace layer: its primary dataset and image instance.
+fn undo_key(session: Session, layer_id: u64) -> Option<String> {
+    let dataset = session.identity.dataset().get_untracked()?;
+    session.resources.workspace().layers.with_untracked(|layers| {
+        layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .map(|layer| format!("{dataset}\u{1f}{}", layer.instance_id))
+    })
+}
+
+fn push_undo(
+    session: Session,
+    editor: DeformationEditor,
+    layer_id: u64,
+    field: BSplineDisplacementV1,
+) {
+    let Some(key) = undo_key(session, layer_id) else {
+        return;
+    };
     editor.undo.update_value(|undo| {
-        let stack = undo.entry(layer_id).or_default();
+        let stack = undo.entry(key).or_default();
         stack.push(field);
         if stack.len() > MAX_UNDO {
             stack.remove(0);
@@ -659,9 +683,12 @@ pub(in crate::app) fn undo(session: Session, layer_id: u64) {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return;
     };
+    let Some(key) = undo_key(session, layer_id) else {
+        return;
+    };
     let mut previous = None;
     editor.undo.update_value(|undo| {
-        previous = undo.get_mut(&layer_id).and_then(Vec::pop);
+        previous = undo.get_mut(&key).and_then(Vec::pop);
     });
     if let Some(field) = previous {
         apply_local(session, editor, layer_id, field.clone());
@@ -700,7 +727,7 @@ pub(in crate::app) fn reset_to_file(session: Session, layer_id: u64) {
         return;
     };
     if let Some(field) = current_field(session, layer_id) {
-        push_undo(editor, layer_id, field);
+        push_undo(session, editor, layer_id, field);
     }
     commit(session, editor, layer_id, None, "reset to sidecar");
 }
@@ -712,7 +739,7 @@ pub(in crate::app) fn zero_field(session: Session, layer_id: u64) {
     let Some(field) = current_field(session, layer_id) else {
         return;
     };
-    push_undo(editor, layer_id, field.clone());
+    push_undo(session, editor, layer_id, field.clone());
     let mut zero = field;
     for plane in &mut zero.ctrl_um {
         for row in plane {
@@ -819,7 +846,7 @@ pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl In
                         }/></label>
             </div>
             <div class="row">
-                <button class="plain-button" disabled=move || { let _ = session.resources.workspace().layers.get(); !editor.can_undo(layer_id()) }
+                <button class="plain-button" disabled=move || { let _ = session.resources.workspace().layers.get(); !editor.can_undo(session, layer_id()) }
                     on:click=move |_| undo(session, layer_id())>"Undo"</button>
                 <button class="plain-button" title="Reload the dataset's bspline_displacement_v1 sidecar"
                     on:click=move |_| reset_to_file(session, layer_id())>"Reset to file"</button>
