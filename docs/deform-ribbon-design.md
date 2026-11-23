@@ -315,3 +315,30 @@ Known gaps:
   placement that has already tilted the layer out of that plane.
 - The 3D view follows the placement through the existing path; the 3D check used identity
   placement only.
+
+#### Step 4 follow-up (user feedback, 2026-11-23)
+
+- The rigid part is hidden. There are no Whole layer or Hide rigid toggles and no placement
+  readout. Routing stays automatic: selecting every knot moves the whole layer (rigid
+  placement), otherwise the selected knots move. A small "whole layer" / "selected knots" note
+  says which.
+- **Refit rigid** (History group) replaces Bake/Extract.
+  - A 2D Procrustes (Kabsch) fit of the displayed mapping `x -> x + D(x)` at the knots, interior
+    knots only (the outer ring is pulled to zero by the implicit zero knots outside the grid),
+    gives `A = (R, t)`.
+  - The placement becomes `P A_L^-1`, where `A_L` is A in the placement's corner convention.
+  - The field becomes the residual `D'(x') = A^-1(x') + D(A^-1 x') - x'`, fitted onto the same
+    grid by least squares over the image's extent and fold-clamped.
+  - Outside the image the mapping may change, because the rigid motion is not cancelled there.
+  - One undoable step, one combined commit (reason "refit rigid"). The field readout shows
+    "refit rigid: max change X um", the largest change of the displayed mapping over the image.
+- Evidence (`--field rigid_like_field.json --refit-test`; the field is 1.5 deg about the image
+  centre plus (300, -200) um, max |c| 1034 um, bound 0.129):
+  - placement 1.50 deg about -z with translation (-435.2, 195.0, 0) um;
+  - residual max |c| 3.1 um;
+  - displayed mapping over the image changed by at most 0.13 um (independent numpy check),
+    reported 0.0 um;
+  - panes vs the oracle with the new placement and field 0.10 / 0.00 / 0.00 %;
+  - Undo restored the field (0 um) and the identity placement.
+- `--rigid-test` still passes: routing "whole layer" with all knots selected; translate, 24.94
+  deg rotate, Undo, Undo and Redo exact; no rigid controls present.

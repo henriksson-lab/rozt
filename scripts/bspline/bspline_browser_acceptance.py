@@ -392,6 +392,8 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
                                                           target, channel, window, field)
         if arguments.ribbon_check:
             report["ribbon"] = ribbon_check(client, arguments, origin)
+        if arguments.refit_test:
+            report["refit"] = refit_test(client, arguments, origin, reference, target, channel, window, field)
         if arguments.rigid_test:
             report["rigid"] = rigid_test(client, arguments, origin, reference, target, channel, window)
         if arguments.select_test:
@@ -462,7 +464,7 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
     rigid = report.get("rigid")
     if arguments.rigid_test:
         r = rigid or {}
-        if r.get("routing") != "Routing: rigid (whole layer)" or not r.get("gizmoRigid"):
+        if r.get("routing") != "whole layer" or not r.get("gizmoRigid"):
             problems.append(f"All selected: routing {r.get('routing')}, rigid gizmo {r.get('gizmoRigid')}")
         expected_steps = {"translate": "move layer", "rotate": "rotate layer", "undo1": "undo", "undo2": "undo", "redo": "redo"}
         for name, reason in expected_steps.items():
@@ -496,10 +498,26 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         # Undo, Undo, Redo: the redo stack's top is the state the second Undo left (translated).
         if not close(rd.get("translation"), (r.get("translate") or {}).get("translation")) or (rd.get("angleDeg") or 0) > 1e-6:
             problems.append(f"Redo did not restore the translated placement: {rd.get('translation')}")
-        if r.get("routingNone") != "Routing: none selected" or r.get("routingWhole") != "Routing: rigid (whole layer)":
-            problems.append(f"routing readouts: {r.get('routingNone')} / {r.get('routingWhole')}")
-        if not r.get("readoutHidden") or not (r.get("readout") or "").startswith("placement t = "):
-            problems.append(f"Hide rigid readout: hidden {r.get('readoutHidden')}, shown {r.get('readout')}")
+        if r.get("routingNone") != "" or not r.get("noRigidControls"):
+            problems.append(f"routing readout {r.get('routingNone')!r}, no rigid controls {r.get('noRigidControls')}")
+    refit = report.get("refit")
+    if arguments.refit_test:
+        f = refit or {"error": "missing"}
+        if f.get("error"):
+            problems.append(f"refit: {f['error']}")
+        else:
+            if f["reason"] != "refit rigid":
+                problems.append(f"refit reason {f['reason']}")
+            if f["fieldMaxAbsAfter"] > 0.5 * f["fieldMaxAbsBefore"]:
+                problems.append(f"refit left {f['fieldMaxAbsAfter']:.1f} of {f['fieldMaxAbsBefore']:.1f} um in the field")
+            if f.get("reportedChangeUm") is None or f["mappingChangeMaxUm"] > f["reportedChangeUm"] + 1.0:
+                problems.append(f"mapping changed {f['mappingChangeMaxUm']:.2f} um, reported {f.get('reportedChangeUm')}")
+            for pane in f["panes"]:
+                d = pane["displaced"]
+                if d["scientificPixels"] and d["mismatchFraction"] > 0.01:
+                    problems.append(f"refit {pane['pane']}: mismatch {d['mismatchFraction']:.4f}")
+            if f.get("undoFieldMaxDiffUm", 1) > 1e-6 or any(abs(v) > 1e-6 for v in (f.get("undoPlacement") or {}).get("translationXyz", [1])):
+                problems.append(f"Undo after refit: field diff {f.get('undoFieldMaxDiffUm')}, placement {f.get('undoPlacement')}")
     sel = report.get("selection")
     if arguments.select_test:
         sel = sel or {}
@@ -952,19 +970,92 @@ def rigid_test(client, arguments, origin, reference, target, channel, window) ->
         button(text)
         record = wait_saved(previous)
         out[step] = check(step, record) if record else {"error": "not persisted"}
-    # Whole layer without a selection, and the placement readout.
+    # The rigid part stays hidden: no placement controls; routing is shown as small text.
     button("None")
     time.sleep(0.3)
     out["routingNone"] = js("document.querySelector('.deformation-routing')?.textContent")
-    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Whole layer');
-      l.querySelector('input').click(); })()""")
-    time.sleep(0.3)
-    out["routingWhole"] = js("document.querySelector('.deformation-routing')?.textContent")
-    out["readoutHidden"] = js("!document.querySelector('.deformation-placement')")
-    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Hide rigid');
-      l.querySelector('input').click(); })()""")
-    time.sleep(0.3)
-    out["readout"] = js("document.querySelector('.deformation-placement')?.textContent")
+    out["noRigidControls"] = js(r"""![...document.querySelectorAll('.deform-ribbon label')]
+      .some(l=>/Whole layer|Hide rigid/.test(l.textContent))""")
+    return out
+
+
+def refit_test(client, arguments, origin, reference, target, channel, window, field) -> dict[str, Any]:
+    """Refit rigid: the rigid part of the loaded field moves into the placement (one saved
+    record), the displayed mapping over the image changes by at most the reported amount
+    (checked independently here), pixels match the oracle with the new placement, and Undo
+    restores field and placement."""
+    js = lambda expression: acc.evaluate(client, expression)
+
+    def saved():
+        records = http(origin, "GET", f"/v1/datasets/{q(arguments.primary)}/deformations")["saved"]
+        records = [r for r in records if r["layer"]["datasetId"] == arguments.instance]
+        return records[-1] if records else None
+
+    def wait_saved(previous):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            record = saved()
+            if record and (previous is None or record["savedAtMs"] != previous["savedAtMs"]):
+                return record
+            time.sleep(0.25)
+        return None
+
+    def mapping(fld, placement, points_world):
+        # Layer-physical source position shown at each world point (pull-back through P and D).
+        half = np.asarray(reference["scale_xyz"])[:, None] * 0.5
+        w = points_world
+        if placement:
+            x, y, z, qw = placement["rotationXyzw"]
+            rotation = np.array([
+                [1 - 2 * (y * y + z * z), 2 * (x * y - z * qw), 2 * (x * z + y * qw)],
+                [2 * (x * y + z * qw), 1 - 2 * (x * x + z * z), 2 * (y * z - x * qw)],
+                [2 * (x * z - y * qw), 2 * (y * z + x * qw), 1 - 2 * (x * x + y * y)]])
+            w = rotation.T @ (w - np.asarray(placement["translationXyz"], float)[:, None])
+        phys = w - half
+        d = fld(phys[0], phys[1])
+        return phys[:2] + d
+
+    out: dict[str, Any] = {}
+    previous = saved()
+    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Refit rigid').click()""")
+    record = wait_saved(previous)
+    if not record:
+        return {"error": "not persisted"}
+    time.sleep(0.5)
+    out["readout"] = js("document.querySelector('.deform-ribbon .deformation-refit')?.textContent")
+    layer = record["layer"]
+    new_field = bspline_v1.BSplineDisplacement.from_json(layer["deformation"]["field"])
+    placement = layer.get("placement")
+    out["reason"] = record.get("reason")
+    out["placement"] = placement
+    out["angleDeg"], out["axis"] = quaternion_angle_axis(placement["rotationXyzw"])
+    out["fieldMaxAbsBefore"] = float(np.abs(field.ctrl).max())
+    out["fieldMaxAbsAfter"] = float(np.abs(new_field.ctrl).max())
+    # Displayed mapping over the image (level-0 extent in x/y), old vs new.
+    levels = ngff_levels(target["sourcePath"])
+    shape = zarr.open_array(f"{target['sourcePath']}/{levels[0]['path']}", mode="r").shape
+    lo = levels[0]["translation_xyz"] - 0.5 * levels[0]["scale_xyz"]
+    hi = lo + np.array([shape[4], shape[3], shape[2]]) * levels[0]["scale_xyz"]
+    gx, gy = np.meshgrid(np.linspace(lo[0], hi[0], 81), np.linspace(lo[1], hi[1], 81))
+    world = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)]) + np.asarray(reference["scale_xyz"])[:, None] * 0.5
+    old = mapping(field, None, world)
+    new = mapping(new_field, placement, world)
+    out["mappingChangeMaxUm"] = float(np.hypot(*(new - old)).max())
+    reported = out["readout"] and float(out["readout"].split("max change ")[1].split(" ")[0])
+    out["reportedChangeUm"] = reported
+    diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+    time.sleep(1.0)
+    diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+    canvas = canvas_image(client)
+    out["panes"] = compare_panes(client, latest_presented(diagnostics), canvas, reference, target, channel,
+                                 window, new_field, arguments.save_images, "refit", placement=placement)
+    previous = saved()
+    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+    record = wait_saved(previous)
+    if record:
+        undone = np.asarray(record["layer"]["deformation"]["field"]["ctrl_um"])
+        out["undoFieldMaxDiffUm"] = float(np.abs(undone - field.ctrl).max())
+        out["undoPlacement"] = record["layer"].get("placement")
     return out
 
 
@@ -1297,6 +1388,8 @@ def main() -> int:
                         help="--drag stays within the fold limit: it must not be clamped")
     parser.add_argument("--ribbon-check", action="store_true",
                         help="Deform tab: layer picker, card link, display options, Add field")
+    parser.add_argument("--refit-test", action="store_true",
+                        help="Refit rigid on the loaded field (use --field with a mostly rigid field)")
     parser.add_argument("--rigid-test", action="store_true",
                         help="whole-layer routing to the rigid placement, combined commits, undo/redo")
     parser.add_argument("--select-test", action="store_true",

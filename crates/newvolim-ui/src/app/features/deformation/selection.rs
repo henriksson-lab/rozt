@@ -100,19 +100,16 @@ pub(super) enum Gesture {
     },
 }
 
-/// The knots a gizmo acts on: every knot when "Whole layer" is on, else the selection.
+/// The knots a gizmo acts on: the selection.
 fn effective_selection(
     editor: DeformationEditor,
     field: &BSplineDisplacementV1,
     selected: BTreeSet<(usize, usize)>,
     tracked: bool,
 ) -> BTreeSet<(usize, usize)> {
-    let whole = if tracked { editor.whole_layer.get() } else { editor.whole_layer.get_untracked() };
-    if whole {
-        (0..field.ny()).flat_map(|i| (0..field.nx()).map(move |j| (i, j))).collect()
-    } else {
-        selected
-    }
+    // Routing is automatic: selecting every knot moves the whole layer (rigid placement).
+    let _ = (editor, field, tracked);
+    selected
 }
 
 /// Rigid when the gizmo acts on every knot of a layer that may be placed (the reference image is
@@ -141,7 +138,7 @@ pub(in crate::app) fn routing(session: Session, editor: DeformationEditor) -> Op
 
 /// World rotation (quaternion xyzw) by `angle` in a pane's (h, v) world plane, i.e. about the
 /// axis `e_h x e_v`.
-fn plane_rotation(plane_axes: (usize, usize, usize), angle: f64) -> [f64; 4] {
+pub(super) fn plane_rotation(plane_axes: (usize, usize, usize), angle: f64) -> [f64; 4] {
     let (h, v, c) = plane_axes;
     let sign = if matches!((h, v), (0, 1) | (1, 2) | (2, 0)) { 1.0 } else { -1.0 };
     let half = 0.5 * angle;

@@ -76,10 +76,8 @@ pub(in crate::app) struct DeformationEditor {
     /// Fraction of the latest gizmo motion that the fold limit allowed (`None` = not limited).
     limited: RwSignal<Option<f64>>,
     gesture: StoredValue<Option<selection::Gesture>, LocalStorage>,
-    /// Treat the gizmo as acting on the whole layer (routed to the rigid placement).
-    whole_layer: RwSignal<bool>,
-    /// Hide the rigid placement readout: the user works as if there were only knots.
-    hide_rigid: RwSignal<bool>,
+    /// Max change of the displayed mapping reported by the latest "Refit rigid" of an instance.
+    refit_report: RwSignal<Option<(String, f64)>>,
     hovered: RwSignal<Option<(u64, usize, usize)>>,
     /// `(instance, i, j)` of a knot held at the fold limit by the latest drag.
     clamped: RwSignal<Option<(String, usize, usize)>>,
@@ -109,8 +107,7 @@ impl DeformationEditor {
             rect: RwSignal::new(None),
             limited: RwSignal::new(None),
             gesture: StoredValue::new_local(None),
-            whole_layer: RwSignal::new(false),
-            hide_rigid: RwSignal::new(true),
+            refit_report: RwSignal::new(None),
             hovered: RwSignal::new(None),
             clamped: RwSignal::new(None),
             undo: StoredValue::new_local(HashMap::new()),
@@ -218,25 +215,6 @@ impl DeformationEditor {
 
     pub(in crate::app) fn set_knot_size(self, value: f64) {
         self.knot_size.set(value.clamp(0.25, 4.0));
-    }
-
-    pub(in crate::app) fn whole_layer(self) -> bool {
-        self.whole_layer.get()
-    }
-
-    pub(in crate::app) fn set_whole_layer(self, value: bool) {
-        self.whole_layer.set(value);
-        if value {
-            self.edit.set(true);
-        }
-    }
-
-    pub(in crate::app) fn hide_rigid(self) -> bool {
-        self.hide_rigid.get()
-    }
-
-    pub(in crate::app) fn set_hide_rigid(self, value: bool) {
-        self.hide_rigid.set(value);
     }
 
     pub(in crate::app) fn select_mode(self) -> bool {
@@ -829,6 +807,7 @@ fn push_snapshot(session: Session, editor: DeformationEditor, layer_id: u64, sna
     editor.redo.update_value(|redo| {
         redo.remove(&key);
     });
+    editor.refit_report.set(None);
     push_history(editor.undo, key, snapshot);
     editor.history.update(|value| *value += 1);
 }
@@ -1068,6 +1047,79 @@ pub(in crate::app) fn download_field(session: Session, layer_id: u64) {
         Ok(()) => session.shell.status("Deformation downloaded"),
         Err(message) => session.fail(message),
     }
+}
+
+/// "Refit rigid": move the least-squares rigid part of the displayed mapping into the layer's
+/// placement and leave the residual in the field (`BSplineDisplacementV1::refit_rigid`, interior
+/// knots only), preserving the mapping over the image's extent. One undoable step; the field
+/// readout reports the largest change of the displayed mapping over the image.
+pub(in crate::app) fn refit_rigid(session: Session, layer_id: u64) {
+    let Some(editor) = use_context::<DeformationEditor>() else {
+        return;
+    };
+    let layers = session.resources.workspace().layers.get_untracked();
+    let Some(layer) = layers.iter().find(|layer| layer.layer_id == layer_id) else {
+        return;
+    };
+    if layer.layer_id == 0 || layer.instance_id == "primary" {
+        session.fail("The reference image's placement is fixed; Refit rigid needs a placed layer");
+        return;
+    }
+    let (Some(deformation), Some(storage)) = (layer.deformation.as_ref(), layer.storage.as_ref()) else {
+        return;
+    };
+    let field = &deformation.field;
+    let Ok([a, b]) = field.axis_indices() else {
+        return;
+    };
+    // The image's extent along the field axes, in the field's (NGFF physical) frame.
+    let transform = layer.source_transform;
+    let count = [storage.level0_shape_zyx[2], storage.level0_shape_zyx[1], storage.level0_shape_zyx[0]];
+    let extent = |d: usize| {
+        let low = transform.translation[d] - 0.5 * transform.scale[d];
+        [low, low + count[d] as f64 * transform.scale[d]]
+    };
+    let region = [extent(a), extent(b)];
+    let (residual, rotation, t, change) = field.refit_rigid(region);
+    // A acts on the field frame (phys); placements act on phys + scale / 2.
+    let Some(c) = (0..3).find(|axis| *axis != a && *axis != b) else {
+        return;
+    };
+    let half = transform.scale.map(|value| 0.5 * value);
+    let angle = rotation[1][0].atan2(rotation[0][0]);
+    let q = selection::plane_rotation((a, b, c), angle);
+    let rotated_half = {
+        let r = RigidPlacement::new(q, [0.0; 3]).map(|r| r.rotate(half)).unwrap_or(half);
+        r
+    };
+    let mut translation = [0.0; 3];
+    translation[a] = t[0];
+    translation[b] = t[1];
+    let translation: [f64; 3] = std::array::from_fn(|d| translation[d] + half[d] - rotated_half[d]);
+    let start = layer.canonical_placement();
+    let placement = RigidPlacement::new(q, translation)
+        .and_then(|rigid| rigid.inverse())
+        .and_then(|inverse| inverse.then(start));
+    let placement = match placement {
+        Ok(placement) => placement,
+        Err(error) => {
+            session.fail(error);
+            return;
+        }
+    };
+    push_snapshot(session, editor, layer_id, Snapshot { field: field.clone(), placement: start });
+    apply_local(session, editor, layer_id, residual.clone());
+    commit_with_placement(session, editor, layer_id, residual, placement, "refit rigid");
+    editor.refit_report.set(Some((layer.instance_id.clone(), change)));
+}
+
+/// Max change of the displayed mapping from the latest Refit rigid of `instance` (reactive).
+pub(in crate::app) fn refit_report(editor: DeformationEditor, instance: &str) -> Option<f64> {
+    editor
+        .refit_report
+        .get()
+        .filter(|(owner, _)| owner == instance)
+        .map(|(_, change)| change)
 }
 
 /// Download the layer's field and its canonical rigid placement in one JSON document:
