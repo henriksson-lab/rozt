@@ -248,8 +248,37 @@ def shared_view(origin: str, primary: dict[str, Any], instance_dataset: str, *,
     return reply["token"]
 
 
+HIDE_HANDLES_JS = r"""(() => { const changed=[];
+  const edit=document.querySelector('.deform-ribbon input[aria-label="Edit knots"]');
+  if(edit&&edit.checked){ edit.click(); changed.push('edit'); }
+  for (const name of ['Knots','Arrows']) {
+    for (const s of document.querySelectorAll('.deform-ribbon select.ribbon-menu')) {
+      const o=[...s.options].find(o=>o.textContent.trim()==='\u2713 '+name);
+      if(o){ s.value=o.value; s.dispatchEvent(new Event('change',{bubbles:true})); changed.push(name); }
+    } }
+  return changed; })()"""
+
+
+def restore_handles(client, changed) -> None:
+    for name in changed:
+        if name == "edit":
+            acc.evaluate(client, r"""document.querySelector('.deform-ribbon input[aria-label="Edit knots"]').click()""")
+        else:
+            acc.evaluate(client, press_js(name))
+
+
 def compare_panes(client, scenes, canvas, reference, target, channel, window, field,
                   save_images, tag, require_warp=True, placement=None):
+    # Knot handles and arrows are drawn into the canvas by the GPU overlay: compare the image
+    # without them, then restore the editing state.
+    changed = acc.evaluate(client, HIDE_HANDLES_JS) or []
+    if changed:
+        acc.wait_for_renderer_quiescence(client, 3, 60)
+        time.sleep(0.3)
+        acc.wait_for_renderer_quiescence(client, 3, 60)
+        canvas = canvas_image(client)
+        restore_handles(client, changed)
+        time.sleep(0.3)
     storage_levels = (target.get("storage") or {}).get("levels")
     panes = []
     for scene in scenes:
@@ -745,6 +774,7 @@ def open_deform_tab(client) -> bool:
     deadline = time.monotonic() + 10
     while opened and time.monotonic() < deadline:
         if acc.evaluate(client, "!!document.querySelector('.ribbon-body .deform-ribbon')"):
+            enable_test_hooks(client)
             set_falloff(client, 0)
             return True
         time.sleep(0.1)
@@ -766,8 +796,9 @@ def ribbon_check(client, arguments, origin) -> dict[str, Any]:
       .find(x=>x.textContent.trim()==='Open Deform tab'); if(!b) return false; b.click(); return true; })()""")
     time.sleep(0.5)
     out["reopenedFromCard"] = js("!!document.querySelector('.ribbon-body .deform-ribbon')")
-    radius = lambda: js(r"""(() => { const c=document.querySelector('.deformation-knot');
-      return c ? c.getBoundingClientRect().width : null; })()""")
+    # GPU handles have no DOM size; the Display menu's checked "Knot size" entry is the state.
+    radius = lambda: js(r"""(() => { const o=[...document.querySelectorAll('.deform-ribbon select.ribbon-menu option')]
+      .find(o=>/^\u2713 Knot size /.test(o.textContent.trim())); return o ? Number(o.textContent.trim().split(' ').pop()) : null; })()""")
     set_number = lambda label, value: js(f"""(() => {{ const i=document.querySelector('input[aria-label="{label}"]');
       if(!i) return false; i.value='{value}'; i.dispatchEvent(new Event('change',{{bubbles:true}})); return true; }})()""")
     out["knotWidth1"] = radius()
@@ -781,12 +812,11 @@ def ribbon_check(client, arguments, origin) -> dict[str, Any]:
         time.sleep(0.2)
         return js(f"""[...document.querySelectorAll('.deform-ribbon select.ribbon-menu option')]
           .some(o=>o.textContent.trim()==={json.dumps("\u2713 " + text)})""")
-    out["knotsOff"] = toggle("Knots")
-    time.sleep(0.4)
-    out["knotsWhenOff"] = js("document.querySelectorAll('.deformation-knot').length")
-    toggle("Knots")
-    time.sleep(0.4)
-    out["knotsWhenOn"] = js("document.querySelectorAll('.deformation-knot').length")
+    # Handles show while Edit knots is on; Display ▾ Knots shows them otherwise (default off).
+    out["knotsWhenOff"] = len(knot_handles(client))
+    out["knotsOn"] = toggle("Knots")
+    time.sleep(0.6)
+    out["knotsWhenOn"] = len(knot_handles(client))
     # Add field on the plain primary layer (made visible first: knots are shown for the targeted
     # layer only while it is visible).
     out["primaryShown"] = js(r"""(() => { const boxes=[...document.querySelectorAll('.card-title input[type=checkbox]')]
@@ -813,9 +843,8 @@ def ribbon_check(client, arguments, origin) -> dict[str, Any]:
                              "maxAbs": float(np.abs(np.asarray(field["ctrl_um"])).max())}
     time.sleep(1.0)
     out["fieldStatus"] = js(r"""document.querySelector('.deform-ribbon .deformation-fold')?.textContent.trim()||null""")
-    out["knotsAfterAdd"] = js("document.querySelectorAll('.deformation-knot').length")
-    out["knotTitlesAfterAdd"] = js(r"""[...new Set([...document.querySelectorAll('.deformation-knot title')]
-      .map(t=>t.textContent.replace(/knot \(\d+, \d+\) /,'')))]""")
+    out["knotsAfterAdd"] = len(knot_handles(client))
+    out["knotTitlesAfterAdd"] = sorted({k["title"].split(") ", 1)[1] for k in knot_handles(client)})
     return out
 
 
@@ -868,8 +897,8 @@ def selection_test(client, arguments, origin, reference, target, channel, window
         return None
 
     def selected_knots():
-        return sorted(tuple(int(v) for v in t.split("(")[1].split(")")[0].split(", "))
-                      for t in js(r"""[...document.querySelectorAll('.deformation-knot.selected title')].map(t=>t.textContent)"""))
+        return sorted({tuple(int(v) for v in k["title"].split("(")[1].split(")")[0].split(", "))
+                       for k in knot_handles(client) if k["selected"]})
 
     def gizmo():
         return js(r"""(() => { const c=document.querySelector('.deformation-gizmo-centre'),
@@ -977,7 +1006,7 @@ def selection_test(client, arguments, origin, reference, target, channel, window
     key = lambda k, code, vk, modifiers=0: [client.command("Input.dispatchKeyEvent", {
         "type": kind, "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers})
         for kind in ("keyDown", "keyUp")]
-    total = js("document.querySelectorAll('.deformation-knot').length")
+    total = len({k["title"].split(")")[0] for k in knot_handles(client)})
     # A selects every knot (shown in this pane), Alt+A none, A again, Esc none.
     key("a", "KeyA", 65)
     time.sleep(0.4)
@@ -1584,12 +1613,26 @@ def card_fold_state(client) -> dict[str, Any]:
     })()""")
 
 
+KNOTS_JS = r"""(() => { const out=[]; const hooks=globalThis.__roztKnotHandles||{};
+  for (const pane of document.querySelectorAll('.pane.ortho')) {
+    const label=(pane.querySelector('.pane-label')?.textContent||'').trim().slice(0,2).toUpperCase();
+    const entry=hooks[label]; if(!entry) continue; const r=pane.getBoundingClientRect(); const m=entry.map;
+    for (const h of entry.handles) {
+      const [i,j,k,x,y,sel,dims,mag]=h; const sx=r.left+m[0]+m[2]*x+m[4]*y, sy=r.top+m[1]+m[3]*x+m[5]*y;
+      if (sx<r.left||sx>r.right||sy<r.top||sy>r.bottom) continue;
+      const idx=dims>2?`${i}, ${j}, ${k}`:`${i}, ${j}`;
+      out.push({x:sx,y:sy,w:1,pane:label,selected:!!sel,title:`knot (${idx}) |D| = ${mag.toFixed(1)} \u00b5m`}); } }
+  return out; })()"""
+
+
+def enable_test_hooks(client) -> None:
+    acc.evaluate(client, "globalThis.__roztTestHooks=true")
+
+
 def knot_handles(client) -> list[dict[str, Any]]:
-    return acc.evaluate(client, r"""(() => [...document.querySelectorAll('.deformation-knot')]
-      .map(n=>{const r=n.getBoundingClientRect();
-        return {x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,
-                title:n.querySelector('title')?.textContent||''};})
-      .filter(k=>k.w>0))()""")
+    """Knot handles visible in the 2D panes (client coordinates), from the overlay's test hook:
+    handles are drawn on the GPU and have no DOM nodes."""
+    return acc.evaluate(client, KNOTS_JS)
 
 
 def clamp_test(client, arguments, origin, reference, target, channel, window):
@@ -1754,11 +1797,7 @@ def drag_test(client, arguments, origin, reference, target, channel, window, fie
     if not enabled:
         return {"error": "no Edit control"}
     time.sleep(0.5)
-    knots = acc.evaluate(client, r"""(() => [...document.querySelectorAll('.deformation-knot')]
-      .map(n=>{const r=n.getBoundingClientRect(); const pane=n.closest('.pane');
-        return {x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,
-                title:n.querySelector('title')?.textContent||''};})
-      .filter(k=>k.w>0))()""")
+    knots = knot_handles(client)
     if not knots:
         return {"error": "no knot handles rendered"}
     # The XY pane is the first raw-plane anchor; pick the knot nearest its centre.

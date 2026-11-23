@@ -2,7 +2,7 @@
 
 use super::plane_gl_overlay::{OverlayDrawStats, PlaneOverlayGpu, PlaneOverlayPrograms};
 use super::plane_gl_warp::{self as warp_gl, ResidentField, ResidentVolume, WarpPrograms};
-use super::plane_overlay_scene::PlaneOverlayScene;
+use super::plane_overlay_scene::{OverlayChannel, PlaneOverlayScene};
 use crate::app::services::raw_plane_pipeline::{
     RawLabelPresentation, RawLabelPresentationKey, RawPlaneSceneTag, RawPlaneTile, RawTextureKey,
     RawTextureValues, RawWarpSpec,
@@ -432,7 +432,8 @@ struct WorkspaceGlState {
     layout_anchors: HashMap<PaneId, LayoutAnchor>,
     surface_anchors: HashMap<PlaneSurfaceKey, SurfaceAnchor>,
     retained: HashMap<PlaneSurfaceKey, RetainedPaneInput>,
-    overlays: HashMap<PaneId, PlaneOverlayScene>,
+    /// Retained overlay scenes per pane and channel (objects, deform tools, ...).
+    overlays: HashMap<(PaneId, OverlayChannel), PlaneOverlayScene>,
     cpu_tiles: KeyMap<RawPlaneTile>,
     pending_input_at: Option<f64>,
     published_layout: Option<WorkspaceSurfaceLayout>,
@@ -675,22 +676,34 @@ impl PlaneGlWorkspace {
     /// Replace the semantic object/track scene for one pane. The scene is camera-independent and
     /// remains in CPU authority for context recovery; pan and zoom never call this method.
     pub(in crate::app) fn set_overlay(&self, pane_id: PaneId, scene: Option<PlaneOverlayScene>) {
+        self.set_overlay_channel(pane_id, OverlayChannel::Objects, scene);
+    }
+
+    /// Replace one overlay channel of a pane (the instanced overlay layer shared by every
+    /// interactive overlay). Scenes are in pane voxel coordinates; pan and zoom only change the
+    /// camera uniforms, so producers call this when their content changes, never per frame.
+    pub(in crate::app) fn set_overlay_channel(
+        &self,
+        pane_id: PaneId,
+        channel: OverlayChannel,
+        scene: Option<PlaneOverlayScene>,
+    ) {
         let result = {
             let mut state = self.state.borrow_mut();
             match scene {
                 Some(scene) if !scene.is_empty() => {
-                    state.overlays.insert(pane_id, scene);
+                    state.overlays.insert((pane_id, channel), scene);
                 }
                 _ => {
-                    state.overlays.remove(&pane_id);
+                    state.overlays.remove(&(pane_id, channel));
                 }
             }
-            let scene = state.overlays.get(&pane_id).cloned();
+            let scene = state.overlays.get(&(pane_id, channel)).cloned();
             state
                 .renderer
                 .as_mut()
                 .map(|renderer| {
-                    renderer.set_overlay(PlaneSurfaceKey::Pane(pane_id), scene.as_ref())
+                    renderer.set_overlay(PlaneSurfaceKey::Pane(pane_id), channel, scene.as_ref())
                 })
                 .transpose()
         };
@@ -775,8 +788,8 @@ impl PlaneGlWorkspace {
                     renderer.camera(*surface, retained.extent, camera)?;
                 }
             }
-            for (pane_id, scene) in &state.overlays {
-                renderer.set_overlay(PlaneSurfaceKey::Pane(*pane_id), Some(scene))?;
+            for ((pane_id, channel), scene) in &state.overlays {
+                renderer.set_overlay(PlaneSurfaceKey::Pane(*pane_id), *channel, Some(scene))?;
             }
             state.renderer = Some(renderer);
         }
@@ -1172,27 +1185,31 @@ impl PlaneGlSurface {
                 .collect::<KeySet>();
             state.cpu_tiles.retain(|key, _| protected.contains(key));
         }
-        let overlay = match self.id {
+        let overlays: Vec<(OverlayChannel, PlaneOverlayScene)> = match self.id {
             PlaneSurfaceKey::Pane(pane_id) => self
                 .workspace
                 .state
                 .borrow()
                 .overlays
-                .get(&pane_id)
-                .cloned(),
-            PlaneSurfaceKey::Ephemeral(_) => None,
+                .iter()
+                .filter(|((pane, _), _)| *pane == pane_id)
+                .map(|((_, channel), scene)| (*channel, scene.clone()))
+                .collect(),
+            PlaneSurfaceKey::Ephemeral(_) => Vec::new(),
         };
         if self.workspace.scene_submission_deferred() {
             return Ok(());
         }
         self.workspace.with_renderer(|renderer| {
             renderer.install_scene(self.id, [width, height], tiles, semantic, upload)?;
-            if renderer
-                .panes
-                .get(&self.id)
-                .is_some_and(|pane| pane.overlay.is_none())
-            {
-                renderer.set_overlay(self.id, overlay.as_ref())?;
+            for (channel, scene) in &overlays {
+                if renderer
+                    .panes
+                    .get(&self.id)
+                    .is_some_and(|pane| !pane.overlays.contains_key(channel))
+                {
+                    renderer.set_overlay(self.id, *channel, Some(scene))?;
+                }
             }
             Ok(())
         })?;
@@ -1264,7 +1281,8 @@ struct PaneRenderState {
     scene: Vec<RetainedTile>,
     camera: Option<[f32; 6]>,
     semantic: RawPlaneSceneTag,
-    overlay: Option<PlaneOverlayGpu>,
+    /// One retained GPU overlay per channel, drawn in channel order after the image.
+    overlays: std::collections::BTreeMap<OverlayChannel, PlaneOverlayGpu>,
     draw_batches: Vec<RetainedDrawBatch>,
     draw_plan_dirty: bool,
 }
@@ -1466,7 +1484,7 @@ impl PlaneGlRenderer {
     fn overlay_bytes(&self) -> usize {
         self.panes
             .values()
-            .filter_map(|pane| pane.overlay.as_ref())
+            .flat_map(|pane| pane.overlays.values())
             .map(PlaneOverlayGpu::byte_len)
             .sum()
     }
@@ -1549,7 +1567,7 @@ impl PlaneGlRenderer {
                 self.gl.delete_vertex_array(Some(&batch.vertex_array));
             }
         }
-        let overlay = previous.and_then(|pane| pane.overlay);
+        let overlays = previous.map(|pane| pane.overlays).unwrap_or_default();
         self.panes.insert(
             surface,
             PaneRenderState {
@@ -1558,7 +1576,7 @@ impl PlaneGlRenderer {
                 scene: next_scene,
                 camera,
                 semantic: semantic.clone(),
-                overlay,
+                overlays,
                 draw_batches: Vec::new(),
                 draw_plan_dirty: true,
             },
@@ -1589,6 +1607,7 @@ impl PlaneGlRenderer {
     fn set_overlay(
         &mut self,
         surface: PlaneSurfaceKey,
+        channel: OverlayChannel,
         scene: Option<&PlaneOverlayScene>,
     ) -> Result<(), String> {
         let Some(_) = self.panes.get(&surface) else {
@@ -1600,7 +1619,7 @@ impl PlaneGlRenderer {
             let previous = self
                 .panes
                 .get(&surface)
-                .and_then(|pane| pane.overlay.as_ref())
+                .and_then(|pane| pane.overlays.get(&channel))
                 .map_or(0, PlaneOverlayGpu::byte_len);
             let next = PlaneOverlayGpu::scene_byte_len(scene);
             self.admit_auxiliary_bytes(next.saturating_sub(previous))?;
@@ -1609,12 +1628,12 @@ impl PlaneGlRenderer {
             .panes
             .get_mut(&surface)
             .expect("pane existence checked above");
-        pane.overlay = if let Some(scene) = scene {
-            let mut overlay = pane.overlay.take().unwrap_or_default();
+        if let Some(scene) = scene {
+            let mut overlay = pane.overlays.remove(&channel).unwrap_or_default();
             let bytes = match overlay.upload(&self.gl, scene) {
                 Ok(bytes) => bytes,
                 Err(message) => {
-                    pane.overlay = Some(overlay);
+                    pane.overlays.insert(channel, overlay);
                     return Err(message);
                 }
             };
@@ -1624,13 +1643,10 @@ impl PlaneGlRenderer {
                 telemetry.overlay_upload_bytes =
                     telemetry.overlay_upload_bytes.saturating_add(bytes as u64);
             });
-            Some(overlay)
-        } else {
-            if let Some(mut overlay) = pane.overlay.take() {
-                overlay.delete(&self.gl);
-            }
-            None
-        };
+            pane.overlays.insert(channel, overlay);
+        } else if let Some(mut overlay) = pane.overlays.remove(&channel) {
+            overlay.delete(&self.gl);
+        }
         self.dirty_panes.insert(surface);
         self.record_gpu_high_water();
         Ok(())
@@ -1698,7 +1714,7 @@ impl PlaneGlRenderer {
                 self.gl.delete_buffer(Some(&batch.buffer));
                 self.gl.delete_vertex_array(Some(&batch.vertex_array));
             }
-            if let Some(mut overlay) = pane.overlay.take() {
+            for (_, mut overlay) in std::mem::take(&mut pane.overlays) {
                 overlay.delete(&self.gl);
             }
         }
@@ -2575,7 +2591,10 @@ impl PlaneGlRenderer {
                     warp_draws += 1;
                 }
             }
-            if let (Some(camera), Some(overlay)) = (pane.camera, pane.overlay.as_ref()) {
+            for overlay in pane.overlays.values() {
+                let Some(camera) = pane.camera else {
+                    break;
+                };
                 let stats = overlay.draw(&self.gl, &self.overlay_programs, camera, pane.extent);
                 overlay_stats.draw_calls =
                     overlay_stats.draw_calls.saturating_add(stats.draw_calls);

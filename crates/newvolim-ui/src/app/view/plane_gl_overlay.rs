@@ -142,6 +142,7 @@ impl PlaneOverlayGpu {
                 attribute(gl, 5, 4, s, 28);
                 attribute(gl, 6, 1, s, 44);
                 gl.draw_arrays(Gl::TRIANGLES, 0, self.segment_vertices);
+                disable_attributes(gl, 7);
                 stats.draw_calls += 1;
                 stats.segments += (self.segment_vertices / 6) as u64;
                 stats.primitives += stats.segments;
@@ -158,6 +159,7 @@ impl PlaneOverlayGpu {
                 attribute(gl, 3, 1, s, 28);
                 attribute(gl, 4, 1, s, 32);
                 gl.draw_arrays(Gl::POINTS, 0, self.point_count);
+                disable_attributes(gl, 5);
                 stats.draw_calls += 1;
                 stats.points += self.point_count as u64;
                 stats.primitives += stats.points;
@@ -202,6 +204,13 @@ impl OverlayProgram {
         gl.uniform2f(self.u.as_ref(), c[2], c[3]);
         gl.uniform2f(self.v.as_ref(), c[4], c[5]);
         gl.uniform2f(self.viewport.as_ref(), vp[0] as f32, vp[1] as f32);
+    }
+}
+/// The overlay draws with the default vertex array, which the warp pass also uses: leaving
+/// arrays enabled there would make later draws read this overlay's (possibly deleted) buffer.
+fn disable_attributes(gl: &Gl, count: u32) {
+    for index in 0..count {
+        gl.disable_vertex_attrib_array(index);
     }
 }
 fn attribute(gl: &Gl, index: u32, n: i32, stride: i32, offset: i32) {
@@ -318,5 +327,53 @@ mod tests {
         assert_eq!(pack_segments(&s).len(), 72);
         assert_eq!(pack_points(&s)[8], OVERLAY_SELECTED as f32);
         assert_eq!(pack_segments(&s)[11], OVERLAY_DASHED as f32);
+    }
+}
+
+/// The instanced point/segment overlay on its own transparent WebGL canvas, for panes whose
+/// image is not drawn by the plane renderer (the 3D view). Primitive positions are in CSS pixels
+/// of the canvas; one draw call per primitive kind.
+pub(in crate::app) struct ScreenOverlayLayer {
+    gl: Gl,
+    programs: PlaneOverlayPrograms,
+    gpu: PlaneOverlayGpu,
+}
+
+impl ScreenOverlayLayer {
+    pub(in crate::app) fn new(canvas: &web_sys::HtmlCanvasElement) -> Result<Self, String> {
+        let options = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&options, &"premultipliedAlpha".into(), &true.into());
+        let _ = js_sys::Reflect::set(&options, &"antialias".into(), &true.into());
+        let gl = canvas
+            .get_context_with_context_options("webgl2", &options)
+            .map_err(|_| "WebGL2 is unavailable for the overlay".to_owned())?
+            .ok_or("WebGL2 is unavailable for the overlay")?
+            .dyn_into::<Gl>()
+            .map_err(|_| "the overlay context is not WebGL2".to_owned())?;
+        let programs = PlaneOverlayPrograms::new(&gl)?;
+        Ok(Self { gl, programs, gpu: PlaneOverlayGpu::default() })
+    }
+
+    /// Upload `scene` and draw it over a cleared canvas of `backing` device pixels, where one
+    /// CSS pixel is `scale` device pixels.
+    pub(in crate::app) fn draw(&mut self, scene: &PlaneOverlayScene, backing: [u32; 2], scale: f32) -> Result<(), String> {
+        let gl = &self.gl;
+        gl.viewport(0, 0, backing[0] as i32, backing[1] as i32);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        gl.clear(Gl::COLOR_BUFFER_BIT);
+        if scene.is_empty() {
+            return Ok(());
+        }
+        gl.enable(Gl::BLEND);
+        gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
+        self.gpu.upload(gl, scene)?;
+        self.gpu.draw(gl, &self.programs, [0.0, 0.0, scale, 0.0, 0.0, scale], backing);
+        Ok(())
+    }
+}
+
+impl Drop for ScreenOverlayLayer {
+    fn drop(&mut self) {
+        self.gpu.delete(&self.gl);
     }
 }

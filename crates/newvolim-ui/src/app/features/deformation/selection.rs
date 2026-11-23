@@ -244,7 +244,7 @@ fn pivot(
 
 /// Knot under the pointer in this pane (within a few pixels of its handle).
 fn hit(target: &Target, plane: Plane, viewport: PlaneViewport, at: [f64; 2]) -> Option<KnotIndex> {
-    let (glyphs, _) = glyphs(&target.layer, &target.reference, plane, viewport.cut, viewport.unclipped_bounds())?;
+    let (glyphs, _) = glyphs(&target.layer, &target.reference, plane, viewport.cut)?;
     let radius = viewport.isotropic_pixel_radius(KNOT_HIT_PX);
     glyphs
         .into_iter()
@@ -409,7 +409,7 @@ pub(super) fn drag(
             editor.rect.set(Some((plane, rect)));
             if let Some(target) = target(session, editor) {
                 if let Some((glyphs, _)) =
-                    glyphs(&target.layer, &target.reference, plane, viewport.cut, viewport.unclipped_bounds())
+                    glyphs(&target.layer, &target.reference, plane, viewport.cut)
                 {
                     *hits = glyphs
                         .iter()

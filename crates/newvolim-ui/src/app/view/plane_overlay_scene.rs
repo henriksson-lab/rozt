@@ -20,6 +20,20 @@ pub(in crate::app) const OVERLAY_GATED: u8 = 1 << 1;
 pub(in crate::app) const OVERLAY_TRACK_HIGHLIGHT: u8 = 1 << 2;
 pub(in crate::app) const OVERLAY_DASHED: u8 = 1 << 3;
 
+/// Producer of one pane overlay scene. Each channel is uploaded and replaced independently and
+/// drawn in this order, so a small, fast-changing tool layer never re-uploads a large one.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(in crate::app) enum OverlayChannel {
+    /// Measured objects and tracks.
+    Objects,
+    /// Deformation knot handles and displacement arrows.
+    DeformKnots,
+}
+
+/// Point state flags for interactive handles (rings drawn by the point shader).
+pub(in crate::app) const HANDLE_HOVERED: u8 = OVERLAY_SELECTED;
+pub(in crate::app) const HANDLE_SELECTED: u8 = OVERLAY_GATED;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::app) enum OverlayPointShape {
     Circle,

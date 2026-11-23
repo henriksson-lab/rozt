@@ -229,8 +229,9 @@ def main() -> int:
         time.sleep(0.3)
 
         # --- 3D view handles ---
-        volume = lambda: js(r"""[...document.querySelectorAll('.deformation-volume-knot')].map(n=>{const r=n.getBoundingClientRect();
-          return {x:r.left+r.width/2,y:r.top+r.height/2,knot:n.getAttribute('data-knot'),selected:n.classList.contains('selected')};})""")
+        volume = lambda: js(r"""(() => { const node=document.querySelector('.deformation-volume-knots');
+          if(!node) return []; const r=node.getBoundingClientRect();
+          return (globalThis.__roztVolumeKnots||[]).map(([j,i,k,x,y,sel])=>({x:r.left+x,y:r.top+y,knot:`${j},${i},${k}`,selected:!!sel})); })()""")
         deadline = time.monotonic() + 20
         handles3 = []
         while time.monotonic() < deadline:

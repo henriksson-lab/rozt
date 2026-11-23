@@ -32,7 +32,8 @@ const MAX_UNDO: usize = 128;
 /// Default proportional-editing radius (knot spacings): single-knot drags carry their
 /// neighbours along, so they are not stopped at once by the fold limit.
 const DEFAULT_FALLOFF_SPACINGS: f64 = 2.0;
-const MAX_DRAWN_KNOTS: usize = 4096;
+/// Most knots of one grid layer computed for a pane (beyond, the pane shows no handles).
+const MAX_DRAWN_KNOTS: usize = 65_536;
 /// Browser-local revisions live in a disjoint range from server revisions.
 const LOCAL_REVISION_BASE: u64 = 1 << 62;
 
@@ -88,7 +89,7 @@ pub(in crate::app) struct DeformationEditor {
 impl DeformationEditor {
     pub(in crate::app) fn new() -> Self {
         Self {
-            show_knots: RwSignal::new(true),
+            show_knots: RwSignal::new(false),
             show_arrows: RwSignal::new(false),
             edit: RwSignal::new(false),
             tint_um: RwSignal::new(0.0),
@@ -343,13 +344,11 @@ fn glyphs(
     reference: &LayerChannelSummary,
     plane: Plane,
     cut: u32,
-    bounds: [f64; 4],
 ) -> Option<(Vec<KnotGlyph>, bool)> {
     let field = &layer.deformation.as_ref()?.field;
     let key = GlyphKey {
         instance: layer.instance_id.clone(),
-        cut,
-        bounds: bounds.map(f64::to_bits),
+        cut: glyph_cut_key(layer, reference, plane, cut),
         layer: layer.transform,
         reference: reference.transform,
     };
@@ -368,16 +367,16 @@ fn glyphs(
                 let near = |knot: newvolim_protocol::KnotIndex| {
                     changed.iter().any(|c| (0..3).all(|d| (knot[d] as i64 - c[d] as i64).abs() <= 3))
                 };
-                let fresh = compute_glyphs(layer, reference, plane, cut, bounds, Some(&near))?;
+                let fresh = compute_glyphs(layer, reference, plane, cut, Some(&near))?;
                 let mut glyphs: Vec<KnotGlyph> =
                     entry.glyphs.into_iter().filter(|glyph| !near([glyph.j, glyph.i, glyph.k])).collect();
                 glyphs.extend(fresh.0);
                 Some((glyphs, fresh.1))
             } else {
-                compute_glyphs(layer, reference, plane, cut, bounds, None)
+                compute_glyphs(layer, reference, plane, cut, None)
             }
         }
-        None => compute_glyphs(layer, reference, plane, cut, bounds, None),
+        None => compute_glyphs(layer, reference, plane, cut, None),
     };
     GLYPH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -396,8 +395,7 @@ fn glyphs(
 #[derive(Clone, PartialEq)]
 struct GlyphKey {
     instance: String,
-    cut: u32,
-    bounds: [u64; 4],
+    cut: u64,
     layer: LayerTransformValue,
     reference: LayerTransformValue,
 }
@@ -414,6 +412,31 @@ thread_local! {
     static GLYPH_CACHE: std::cell::RefCell<HashMap<Plane, GlyphCacheEntry>> = Default::default();
 }
 
+/// The part of a pane's cut that knot glyphs depend on. With unrotated placements a pane's
+/// handles move only when the shown knot layer changes (three-axis fields) or not at all (a
+/// two-axis field seen face-on), so crosshair steps reuse the cached glyphs; otherwise the exact
+/// cut.
+fn glyph_cut_key(layer: &LayerChannelSummary, reference: &LayerChannelSummary, plane: Plane, cut: u32) -> u64 {
+    let unrotated = layer.transform.placement.rotation_xyzw == [0.0, 0.0, 0.0, 1.0]
+        && reference.transform.placement.rotation_xyzw == [0.0, 0.0, 0.0, 1.0];
+    let Some(field) = layer.deformation.as_ref().map(|deformation| &deformation.field) else {
+        return u64::from(cut);
+    };
+    if !unrotated {
+        return u64::from(cut);
+    }
+    let (_, _, normal) = plane.axes();
+    let Ok(axes) = field.field_axes() else {
+        return u64::from(cut);
+    };
+    match axes.iter().position(|axis| *axis == normal) {
+        None => 1 << 40,
+        Some(_) if field.dims() == 3 => volume_knots::nearest_layer(layer, reference, plane, cut)
+            .map_or(1 << 41, |index| (1 << 42) | index as u64),
+        Some(_) => u64::from(cut),
+    }
+}
+
 /// Same axes, base grid geometry and levels (coefficient changes of the base are diffed).
 fn same_geometry(a: &BSplineDisplacementV1, b: &BSplineDisplacementV1) -> bool {
     a.axes == b.axes && a.origin_um == b.origin_um && a.spacing_um == b.spacing_um && a.shape == b.shape && a.levels == b.levels
@@ -425,13 +448,12 @@ fn compute_glyphs(
     reference: &LayerChannelSummary,
     plane: Plane,
     cut: u32,
-    bounds: [f64; 4],
     only: Option<&dyn Fn(newvolim_protocol::KnotIndex) -> bool>,
 ) -> Option<(Vec<KnotGlyph>, bool)> {
     let deformation = layer.deformation.as_ref()?;
     let field = &deformation.field;
     if field.dims() == 3 {
-        return volume_knots::glyphs(layer, reference, plane, cut, bounds, only).map(|glyphs| (glyphs, true));
+        return volume_knots::glyphs(layer, reference, plane, cut, only).map(|glyphs| (glyphs, true));
     }
     let swapped = pane_field_axes(field, plane)?;
     let frame = LayerFrame {
@@ -453,29 +475,11 @@ fn compute_glyphs(
             base[a] = knot[0];
             base[b] = knot[1];
             let base = frame.pane(base);
-            let margin = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) * 0.05;
-            // Cheap reject before solving for the displayed position: a displaced handle stays
-            // within the field bound of its knot, which is far smaller than half a view.
-            let reach = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) * 0.5;
-            if base[0] < bounds[0] - reach
-                || base[0] > bounds[2] + reach
-                || base[1] < bounds[1] - reach
-                || base[1] > bounds[3] + reach
-            {
-                continue;
-            }
             let shown = displayed_position(field, knot);
             let mut handle = template;
             handle[a] = shown[0];
             handle[b] = shown[1];
             let handle = frame.pane(handle);
-            if handle[0] < bounds[0] - margin
-                || handle[0] > bounds[2] + margin
-                || handle[1] < bounds[1] - margin
-                || handle[1] > bounds[3] + margin
-            {
-                continue;
-            }
             let d = field.displacement(knot);
             out.push(KnotGlyph {
                 i,
@@ -563,140 +567,195 @@ fn magnitude_colour(magnitude: f64, scale: f64) -> String {
     )
 }
 
-/// SVG knot overlay for one orthogonal pane (`viewBox` in reference voxel coordinates).
-/// One drawn knot (and optional arrow) with every value it renders; the overlay keys its DOM
-/// nodes by these values, so a move only replaces the knots whose drawing changed.
-#[derive(Clone, Debug, PartialEq)]
-struct GlyphItem {
-    /// Identity of the DOM node: the knot and its static styling (selection, what is drawn).
-    id: u64,
-    /// Hash of every rendered value (computed once; detects changes).
-    key: u64,
-    knot: newvolim_protocol::KnotIndex,
-    label: std::sync::Arc<str>,
-    base: [f64; 2],
-    handle: [f64; 2],
-    colour: std::sync::Arc<str>,
-    radius: f64,
-    fill: &'static str,
-    stroke: std::sync::Arc<str>,
-    pixel: f64,
-    selected: bool,
-    show_knots: bool,
-    show_arrows: bool,
-}
-
-impl GlyphItem {
-    fn with_key(mut self) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.label.hash(&mut hasher);
-        for value in self.base.iter().chain(&self.handle).chain([&self.radius, &self.pixel]) {
-            value.to_bits().hash(&mut hasher);
-        }
-        (&self.colour, self.fill, &self.stroke, self.selected, self.show_knots, self.show_arrows).hash(&mut hasher);
-        self.key = hasher.finish();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (self.knot, self.selected, self.show_knots, self.show_arrows).hash(&mut hasher);
-        self.id = hasher.finish();
-        self
-    }
-}
-
-/// Placement of a pane's knot overlay: content box and view box.
+/// Placement of a pane's SVG tool overlay: content box and view box.
 #[derive(Clone, Debug, PartialEq)]
 struct OverlayFrame {
     content: [f64; 4],
     view_box: String,
 }
 
-/// SVG knot overlay for one orthogonal pane (`viewBox` in reference voxel coordinates).
+/// Most handles drawn in one pane (GPU points; far above any practical grid layer).
+const MAX_GPU_KNOTS: usize = 65_536;
+
+/// sRGB colour of a displacement magnitude (blue to green to red).
+fn magnitude_rgb(magnitude: f64, scale: f64) -> [u8; 3] {
+    let m = (magnitude / scale.max(1.0)).clamp(0.0, 1.0);
+    let (r, g, b) = if m < 0.5 {
+        let t = m * 2.0;
+        (0.1, 0.6 + 0.3 * t, 1.0 - 0.7 * t)
+    } else {
+        let t = m * 2.0 - 1.0;
+        (0.1 + 0.9 * t, 0.9 - 0.75 * t, 0.3 - 0.2 * t)
+    };
+    [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]
+}
+
+/// Knot handles and arrows of one pane as an instanced GPU overlay scene (pane voxel
+/// coordinates), plus the hovered knot's label and position for its DOM tooltip. Built only when
+/// the field, selection, hover, display options or cut change; pan and zoom only move the
+/// camera, so they cost nothing here.
+fn knot_scene(
+    session: Session,
+    editor: DeformationEditor,
+    plane: Plane,
+    cut: u32,
+) -> Option<(crate::app::view::plane_overlay_scene::PlaneOverlayScene, Option<(String, [f64; 2])>, Vec<[f64; 8]>)> {
+    use crate::app::view::plane_overlay_scene::{
+        OverlayPointPrimitive, OverlayPointShape, OverlaySegmentPrimitive, PlaneOverlayScene, HANDLE_HOVERED,
+        HANDLE_SELECTED,
+    };
+    let editing = editor.edit.get();
+    let show_handles = editing || editor.show_knots.get();
+    let show_arrows = editor.show_arrows.get();
+    if !show_handles && !show_arrows {
+        return None;
+    }
+    let layers = session.resources.workspace().layers.get();
+    let target = editor.target.get();
+    let layer = editable_layer(&layers, target.as_deref())?;
+    let reference = reference_layer(&layers)?;
+    let field = &layer.deformation.as_ref()?.field;
+    let (glyphs, _) = glyphs(layer, reference, plane, cut)?;
+    let [max_a, max_b, max_c] = field.max_abs_control3();
+    let max_ctrl = (max_a.max(max_b).max(max_c) / 250.0).ceil().max(1.0) * 250.0;
+    let knot_size = editor.knot_size.get().clamp(0.25, 4.0) as f32;
+    let hovered = editor.hovered.get();
+    let selected = selection::selected_for(editor, &layer.instance_id);
+    let three_axes = field.dims() == 3;
+    let _ = cut;
+    let mut scene = PlaneOverlayScene { plane, cut: 0, layer_names: Vec::new(), points: Vec::new(), segments: Vec::new() };
+    let mut tooltip = None;
+    let mut handles = Vec::new();
+    for glyph in glyphs.iter().take(MAX_GPU_KNOTS) {
+        let knot = [glyph.j, glyph.i, glyph.k];
+        let colour = magnitude_rgb(glyph.magnitude_um, max_ctrl);
+        let position = [glyph.handle[0] as f32, glyph.handle[1] as f32];
+        if show_arrows {
+            scene.segments.push(OverlaySegmentPrimitive {
+                from: [glyph.base[0] as f32, glyph.base[1] as f32],
+                to: position,
+                width_pixels: 1.5,
+                rgba: [colour[0], colour[1], colour[2], 240],
+                flags: 0,
+            });
+        }
+        if !show_handles {
+            continue;
+        }
+        let is_selected = selection::is_selected(&selected, knot);
+        let active = hovered == Some((layer.layer_id, knot));
+        let mut flags = 0;
+        if is_selected {
+            flags |= HANDLE_SELECTED;
+        }
+        if active {
+            flags |= HANDLE_HOVERED;
+            let label = if three_axes {
+                format!("knot ({}, {}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.k, glyph.magnitude_um)
+            } else {
+                format!("knot ({}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.magnitude_um)
+            };
+            tooltip = Some((label, glyph.handle));
+        }
+        let radius = if is_selected { 4.0 } else if editing { 3.0 } else { 2.0 } * knot_size;
+        let rgba = if is_selected { [255, 213, 74, 255] } else { [colour[0], colour[1], colour[2], 235] };
+        scene.points.push(OverlayPointPrimitive {
+            position,
+            radius_pixels: radius,
+            rgba,
+            shape: OverlayPointShape::Circle,
+            layer: None,
+            flags,
+        });
+        handles.push([glyph.i as f64, glyph.j as f64, glyph.k as f64, glyph.handle[0], glyph.handle[1], f64::from(u8::from(is_selected)), field.dims() as f64, glyph.magnitude_um]);
+    }
+    Some((scene, tooltip, handles))
+}
+
+/// Knot handles of one orthogonal pane: drawn by the pane renderer as one instanced GPU point
+/// layer (their count makes per-knot DOM elements far too slow), picked in code
+/// ([`hit_knot`], the selection module). The selection rectangle, gizmo and side-view knot lines
+/// stay in a small SVG overlay; the hovered knot's label is a DOM tooltip.
 pub(in crate::app) fn knot_overlay(
     session: Session,
     plane: Plane,
+    pane_id: crate::workspace_presentation::PaneId,
+    workspace: crate::app::view::plane_gl_renderer::PlaneGlWorkspace,
     viewport: impl Fn() -> Option<crate::app::services::plane_viewport::PlaneViewport>
         + Send
         + Sync
         + 'static,
 ) -> impl IntoView {
+    use crate::app::view::plane_overlay_scene::OverlayChannel;
     let editor = use_context::<DeformationEditor>();
     let viewport = std::sync::Arc::new(viewport);
-    // Everything the overlay needs, recomputed on any input change; the DOM below only changes
-    // where these values change.
-    let model = {
+    let cut = {
         let viewport = viewport.clone();
-        Memo::new(move |_| -> Option<(OverlayFrame, Vec<GlyphItem>, Option<(Vec<(f64, f64)>, bool, [f64; 2], f64, f64)>)> {
-            let (editor, viewport) = (editor?, viewport()?);
-            if !editor.show_knots.get() && !editor.show_arrows.get() {
-                return None;
-            }
-            let layers = session.resources.workspace().layers.get();
-            let target = editor.target.get();
-            let layer = editable_layer(&layers, target.as_deref())?;
-            let reference = reference_layer(&layers)?;
-            let shape = session.resources.workspace().voxel_shape.get()?;
-            let bounds = viewport.unclipped_bounds();
-            let (h_axis, v_axis, _) = plane.axes();
-            let frame = OverlayFrame {
-                content: viewport.content_bounds(),
-                view_box: format!("0 0 {} {}", shape[h_axis], shape[v_axis]),
-            };
-            let pixel = viewport.isotropic_pixel_radius(1.0);
-            let field = &layer.deformation.as_ref()?.field;
-            let [max_a, max_b, max_c] = field.max_abs_control3();
-            // Colour scale in steps of 250 um: a drag that changes the maximum slightly must not
-            // recolour (and so re-key and rebuild) every knot.
-            let max_ctrl = (max_a.max(max_b).max(max_c) / 250.0).ceil().max(1.0) * 250.0;
-            let Some((glyphs, _)) = glyphs(layer, reference, plane, viewport.cut, bounds) else {
-                if !editor.show_knots.get() {
-                    return None;
-                }
-                let (lines, vertical) = side_lines(layer, reference, plane, viewport.cut)?;
-                let extent = [f64::from(shape[h_axis]), f64::from(shape[v_axis])];
-                return Some((frame, Vec::new(), Some((lines, vertical, extent, max_ctrl, pixel))));
-            };
-            let editing = editor.edit.get();
-            let knot_size = editor.knot_size.get().clamp(0.25, 4.0);
-            let hovered = editor.hovered.get();
-            let show_knots = editor.show_knots.get();
-            let show_arrows = editor.show_arrows.get();
-            let selected = selection::selected_for(editor, &layer.instance_id);
-            let three_axes = field.dims() == 3;
-            let items = glyphs
-                .into_iter()
-                .map(|glyph| {
-                    let colour = magnitude_colour(glyph.magnitude_um, max_ctrl);
-                    let active = hovered == Some((layer.layer_id, [glyph.j, glyph.i, glyph.k]));
-                    let is_selected = selection::is_selected(&selected, [glyph.j, glyph.i, glyph.k]);
-                    let radius = if active { 6.5 } else if is_selected { 5.5 } else if editing { 4.5 } else { 3.0 } * pixel * knot_size;
-                    GlyphItem {
-                        id: 0,
-                        key: 0,
-                        knot: [glyph.j, glyph.i, glyph.k],
-                        label: if three_axes {
-                            format!("knot ({}, {}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.k, glyph.magnitude_um)
-                        } else {
-                            format!("knot ({}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.magnitude_um)
-                        }
-                        .into(),
-                        base: glyph.base,
-                        handle: glyph.handle,
-                        stroke: if active { "#ffffff".into() } else { colour.as_str().into() },
-                        colour: colour.into(),
-                        radius,
-                        fill: if is_selected { "rgba(255,213,74,0.85)" } else if editing { "rgba(0,0,0,0.35)" } else { "none" },
-                        pixel,
-                        selected: is_selected,
-                        show_knots,
-                        show_arrows,
-                    }
-                    .with_key()
-                })
-                .collect();
-            Some((frame, items, None))
-        })
+        Memo::new(move |_| viewport().map(|viewport| viewport.cut))
     };
-    let frame = Memo::new(move |_| model.with(|model| model.as_ref().map(|(frame, _, _)| frame.clone())));
+    // Crosshair steps that keep the shown knot layer reuse the scene (see `glyph_cut_key`).
+    let cut_key = Memo::new(move |_| {
+        let (editor, cut) = (editor?, cut.get()?);
+        let layers = session.resources.workspace().layers.get();
+        let target = editor.target.get();
+        let layer = editable_layer(&layers, target.as_deref())?;
+        let reference = reference_layer(&layers)?;
+        Some((glyph_cut_key(layer, reference, plane, cut), cut))
+    });
+    let scene = Memo::new(move |_| {
+        let editor = editor?;
+        let _ = cut_key.with(|key| key.map(|(key, _)| key));
+        let cut = cut_key.with_untracked(|key| key.map(|(_, cut)| cut))?;
+        knot_scene(session, editor, plane, cut)
+    });
+    let knot_count = Memo::new(move |_| scene.with(|scene| scene.as_ref().map_or(0, |(scene, _, _)| scene.points.len())));
+    {
+        let workspace = StoredValue::<_, LocalStorage>::new_local(workspace);
+        Effect::new(move |_| {
+            let next = scene.with(|scene| scene.as_ref().map(|(scene, _, _)| scene.clone()));
+            workspace.with_value(|workspace| workspace.set_overlay_channel(pane_id, OverlayChannel::DeformKnots, next));
+        });
+        on_cleanup(move || {
+            workspace.with_value(|workspace| workspace.set_overlay_channel(pane_id, OverlayChannel::DeformKnots, None))
+        });
+    }
+    // Test hook (only when a test asks for it): handle positions and the pane-to-screen map.
+    {
+        let viewport = viewport.clone();
+        Effect::new(move |_| {
+            let window = web_sys::window();
+            let enabled = window.as_ref().is_some_and(|window| {
+                js_sys::Reflect::get(window, &"__roztTestHooks".into()).ok().is_some_and(|value| value.is_truthy())
+            });
+            scene.track();
+            let viewport = viewport();
+            if !enabled {
+                return;
+            }
+            let handles = scene.with_untracked(|scene| scene.as_ref().map(|(_, _, handles)| handles.clone()).unwrap_or_default());
+            let (Some(window), Some(viewport)) = (window, viewport) else {
+                return;
+            };
+            let origin = viewport.voxel_to_screen([0.0, 0.0]);
+            let u = viewport.voxel_to_screen([1.0, 0.0]);
+            let v = viewport.voxel_to_screen([0.0, 1.0]);
+            let entry = serde_json::json!({
+                "handles": handles,
+                "map": [origin[0], origin[1], u[0] - origin[0], u[1] - origin[1], v[0] - origin[0], v[1] - origin[1]],
+            });
+            let hooks = js_sys::Reflect::get(&window, &"__roztKnotHandles".into())
+                .ok()
+                .filter(|value| value.is_object())
+                .unwrap_or_else(|| {
+                    let object: wasm_bindgen::JsValue = js_sys::Object::new().into();
+                    let _ = js_sys::Reflect::set(&window, &"__roztKnotHandles".into(), &object);
+                    object
+                });
+            if let Ok(value) = js_sys::JSON::parse(&entry.to_string()) {
+                let _ = js_sys::Reflect::set(&hooks, &plane.label().into(), &value);
+            }
+        });
+    }
     let extras = {
         let viewport = viewport.clone();
         move || {
@@ -708,86 +767,80 @@ pub(in crate::app) fn knot_overlay(
             Some(selection::overlay_extras(editor, layer, reference, plane, viewport.cut, viewport.isotropic_pixel_radius(1.0)))
         }
     };
-    let extras = StoredValue::new(std::sync::Arc::new(extras));
-    let glyph_signals: StoredValue<HashMap<u64, ArcRwSignal<GlyphItem>>, LocalStorage> = StoredValue::new_local(HashMap::new());
-    move || {
-        let frame = frame.get()?;
-        let content = frame.content;
-        let extras = extras.get_value();
-        Some(view! {
-            <svg class="annotation-overlay deformation-overlay"
-                style:left=format!("{}px", content[0]) style:top=format!("{}px", content[1])
-                style:width=format!("{}px", content[2]) style:height=format!("{}px", content[3])
-                viewBox=frame.view_box.clone() preserveAspectRatio="none">
-                {move || model.with(|model| model.as_ref().and_then(|(_, _, lines)| lines.clone())).map(|(lines, vertical, extent, scale, pixel)| {
-                    lines.into_iter().map(|(position, magnitude)| {
-                        let colour = magnitude_colour(magnitude, scale);
-                        let (x1, y1, x2, y2) = if vertical { (position, 0.0, position, extent[1]) } else { (0.0, position, extent[0], position) };
-                        view! {
-                            <line x1=x1 y1=y1 x2=x2 y2=y2 stroke=colour stroke-opacity="0.7"
-                                stroke-width=1.0 * pixel stroke-dasharray=format!("{} {}", 4.0 * pixel, 4.0 * pixel)/>
-                        }
-                    }).collect_view()
-                })}
-                // Nodes are keyed by knot identity and updated in place through one signal per
-                // knot: a drag moves handles without re-creating their DOM.
-                <For each=move || {
-                        let items = model.with(|model| model.as_ref().map(|(_, items, _)| items.clone()).unwrap_or_default());
-                        glyph_signals.update_value(|signals| {
-                            let mut next = HashMap::with_capacity(items.len());
-                            for item in &items {
-                                let signal = match signals.remove(&item.id) {
-                                    Some(signal) => {
-                                        if signal.with_untracked(|current: &GlyphItem| current.key) != item.key {
-                                            signal.set(item.clone());
-                                        }
-                                        signal
-                                    }
-                                    None => ArcRwSignal::new(item.clone()),
-                                };
-                                next.insert(item.id, signal);
-                            }
-                            *signals = next;
-                        });
-                        items.into_iter().map(|item| item.id).collect::<Vec<u64>>()
-                    }
-                    key=|id: &u64| *id
-                    children=move |id: u64| {
-                        let Some(glyph) = glyph_signals.with_value(|signals| signals.get(&id).cloned()) else {
-                            return ().into_any();
-                        };
-                        let (show_knots, show_arrows, selected) =
-                            glyph.with_untracked(|g| (g.show_knots, g.show_arrows, g.selected));
-                        let g = glyph.clone();
-                        let arrows = show_arrows.then(move || {
-                            let (a, b, c, d, e, f, h) = (g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone());
-                            let (i, k, l) = (g.clone(), g.clone(), g.clone());
-                            view! {
-                                <line x1=move || a.with(|g| g.base[0]) y1=move || b.with(|g| g.base[1])
-                                    x2=move || c.with(|g| g.handle[0]) y2=move || d.with(|g| g.handle[1])
-                                    stroke=move || e.with(|g| g.colour.to_string()) stroke-width=move || h.with(|g| 1.5 * g.pixel)
-                                    stroke-opacity="0.95"/>
-                                <circle cx=move || f.with(|g| g.base[0]) cy=move || i.with(|g| g.base[1])
-                                    r=move || k.with(|g| 1.2 * g.pixel) fill=move || l.with(|g| g.colour.to_string()) fill-opacity="0.8"/>
-                            }
-                        });
-                        let g = glyph;
-                        let knot = show_knots.then(move || {
-                            let (a, b, c, d, e, f, h) = (g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone());
-                            view! {
-                                <circle class="deformation-knot" class:selected=selected
-                                    cx=move || a.with(|g| g.handle[0]) cy=move || b.with(|g| g.handle[1]) r=move || c.with(|g| g.radius)
-                                    fill=move || d.with(|g| g.fill) stroke=move || e.with(|g| g.stroke.to_string())
-                                    stroke-width=move || f.with(|g| 1.5 * g.pixel)>
-                                    <title>{move || h.with(|g| g.label.to_string())}</title>
-                                </circle>
-                            }
-                        });
-                        view! { {arrows} {knot} }.into_any()
-                    }/>
-                {move || extras()}
-            </svg>
+    let side = {
+        let viewport = viewport.clone();
+        move || {
+            let (editor, viewport) = (editor?, viewport()?);
+            if !(editor.edit.get() || editor.show_knots.get()) {
+                return None;
+            }
+            let layers = session.resources.workspace().layers.get();
+            let target = editor.target.get();
+            let layer = editable_layer(&layers, target.as_deref())?;
+            let reference = reference_layer(&layers)?;
+            let shape = session.resources.workspace().voxel_shape.get()?;
+            let field = &layer.deformation.as_ref()?.field;
+            if field.dims() == 3 {
+                return None;
+            }
+            let (h_axis, v_axis, _) = plane.axes();
+            let [max_a, max_b, max_c] = field.max_abs_control3();
+            let scale = (max_a.max(max_b).max(max_c) / 250.0).ceil().max(1.0) * 250.0;
+            let (lines, vertical) = side_lines(layer, reference, plane, viewport.cut)?;
+            let extent = [f64::from(shape[h_axis]), f64::from(shape[v_axis])];
+            let pixel = viewport.isotropic_pixel_radius(1.0);
+            Some(lines.into_iter().map(|(position, magnitude)| {
+                let colour = magnitude_colour(magnitude, scale);
+                let (x1, y1, x2, y2) = if vertical { (position, 0.0, position, extent[1]) } else { (0.0, position, extent[0], position) };
+                view! {
+                    <line x1=x1 y1=y1 x2=x2 y2=y2 stroke=colour stroke-opacity="0.7"
+                        stroke-width=1.0 * pixel stroke-dasharray=format!("{} {}", 4.0 * pixel, 4.0 * pixel)/>
+                }
+            }).collect_view())
+        }
+    };
+    let frame = {
+        let viewport = viewport.clone();
+        Memo::new(move |_| {
+            let viewport = viewport()?;
+            let shape = session.resources.workspace().voxel_shape.get()?;
+            let (h_axis, v_axis, _) = plane.axes();
+            Some(OverlayFrame { content: viewport.content_bounds(), view_box: format!("0 0 {} {}", shape[h_axis], shape[v_axis]) })
         })
+    };
+    let tooltip = {
+        let viewport = viewport.clone();
+        move || {
+            let (label, at) = scene.with(|scene| scene.as_ref().and_then(|(_, tooltip, _)| tooltip.clone()))?;
+            let screen = viewport()?.voxel_to_screen(at);
+            Some(view! {
+                <div class="deformation-knot-tooltip" style:position="absolute" style:pointer-events="none"
+                    style:left=format!("{}px", screen[0] + 10.0) style:top=format!("{}px", screen[1] + 10.0)
+                    style:z-index="12" style:font-size="11px" style:padding="1px 4px" style:border-radius="3px"
+                    style:background="rgba(9,11,18,0.8)" style:color="#e8e8e8" style:white-space="nowrap">{label}</div>
+            })
+        }
+    };
+    let extras = StoredValue::new(std::sync::Arc::new(extras));
+    let side = StoredValue::new(std::sync::Arc::new(side));
+    view! {
+        <span class="deformation-knot-layer" style="display:none" data-knot-count=move || knot_count.get().to_string()></span>
+        {tooltip}
+        {move || {
+            let frame = frame.get()?;
+            let content = frame.content;
+            let extras = extras.get_value();
+            let side = side.get_value();
+            Some(view! {
+                <svg class="annotation-overlay deformation-overlay"
+                    style:left=format!("{}px", content[0]) style:top=format!("{}px", content[1])
+                    style:width=format!("{}px", content[2]) style:height=format!("{}px", content[3])
+                    viewBox=frame.view_box.clone() preserveAspectRatio="none">
+                    {move || side()}
+                    {move || extras()}
+                </svg>
+            })
+        }}
     }
 }
 
@@ -801,7 +854,7 @@ fn hit_knot(
     let target = use_context::<DeformationEditor>().and_then(|editor| editor.target.get_untracked());
     let layer = editable_layer(&layers, target.as_deref())?;
     let reference = reference_layer(&layers)?;
-    let (glyphs, _) = glyphs(layer, reference, plane, viewport.cut, viewport.unclipped_bounds())?;
+    let (glyphs, _) = glyphs(layer, reference, plane, viewport.cut)?;
     let radius = viewport.isotropic_pixel_radius(9.0);
     glyphs
         .into_iter()
@@ -828,9 +881,7 @@ pub(in crate::app) fn begin_drag(
         return false;
     };
     // Holding the temporary-pan key pans as usual over knots and empty space.
-    if !editor.edit.get_untracked()
-        || !editor.show_knots.get_untracked()
-        || session.resources.annotations().temporary_pan.get_untracked()
+    if !editor.edit.get_untracked() || session.resources.annotations().temporary_pan.get_untracked()
     {
         return false;
     }
@@ -858,7 +909,7 @@ pub(in crate::app) fn drag_to(
     if selection::drag(session, editor, plane, viewport, at, pointer_id) {
         return true;
     }
-    if editor.show_knots.get_untracked() {
+    {
         let hovered = viewport.and_then(|viewport| hit_knot(session, plane, viewport, at));
         if editor.hovered.get_untracked() != hovered {
             editor.hovered.set(hovered);

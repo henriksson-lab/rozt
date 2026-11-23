@@ -642,3 +642,52 @@ at most one rebase, every visible image channel drawn in some pane, no pane losi
 when zooming in/out in XY, XZ and YZ. It fails on the previous bundle (one 409, empty XY) and
 passes on the fixed one on a copy of the user's data (restores [409, 200]; all three images
 drawn; 3D frame delivered).
+
+### Knot handles are GPU-instanced (2026-11-23)
+
+User report: the 2D panes were "dirt slow" on the 14a/14b view, XY worst, with knot handles of a
+whole grid layer drawn in every pane even when not editing. Cause: every handle was an SVG
+element. Glyphs were also culled against the viewport and cached by viewport bounds, so every
+pan, zoom or crosshair step recomputed every displayed knot position (iterative solves on the
+three-axis grid) and updated thousands of DOM nodes.
+
+Now:
+- Handles show only for the edited layer, while Edit knots is on (Display ▾ Knots shows them
+  without editing; default off). A three-axis field shows the knot layer nearest the pane's cut.
+- 2D panes: handles (|D| colour, selection highlight, hover ring) and displacement arrows are
+  one instanced GPU point/segment overlay per pane in the plane renderer (`OverlayChannel::
+  DeformKnots`, a channel of the renderer's retained overlay next to objects/tracks). The scene
+  is in pane voxel coordinates and rebuilt only when the field, selection, hover, display
+  options or the shown knot layer change; pan and zoom only change camera uniforms. With
+  unrotated placements a crosshair step that keeps the knot layer reuses the cached glyphs.
+- 3D view: the projected knots are drawn by the same point program on a small WebGL canvas over
+  the volume pane; picking is a capture-phase pointer listener, so orbiting is unchanged away
+  from knots.
+- Picking is in code everywhere (nearest handle within a few pixels); there are no per-knot
+  DOM elements or DOM events. The hovered knot's label is a DOM tooltip; the selection
+  rectangle, gizmo and side-view knot lines stay SVG (few elements, crisper).
+- Tests read handle positions from an opt-in hook (`globalThis.__roztTestHooks` →
+  `__roztKnotHandles`, `__roztVolumeKnots`), not from the DOM.
+
+Measurements (copy of the user's view on 9877, XY pane, 1600x985, `pane_interaction_profile.py`;
+frame gap p50 in ms, zoom / pan / crosshair):
+
+| build | handles | zoom | pan | crosshair |
+|---|---|---|---|---|
+| before (35154bd) | 4,574 SVG, shown by default | 810 | 1,821 | 362 |
+| before | off | 49 | 33 | 77 |
+| after | 4,586 GPU (editing) | 80 | 45 | 81 |
+| after | off | 62 | 38 | 75 |
+| after | 6,729 GPU (editing; 6,097 in XY) | 71 | 49 | 84 |
+| after | off | 63 | 42 | 78 |
+
+The main thread was busy 99-100% during navigation before; with handles it is now within a
+few percent of the handles-off runs. `pane_interaction_profile.py --baseline <off report>`
+fails when a run with handles is more than 1.25x + 10 ms slower than without.
+
+The regression suite found a latent overlay bug: the retained overlay (objects/tracks before,
+knots now) set vertex attribute pointers on the default vertex array, which the warp pass also
+draws with, and left them enabled. After the overlay's buffer was replaced or deleted (here:
+handles hidden), warped tiles in that pane stopped drawing (blank XY). The overlay now disables
+its attribute arrays after drawing. Pixel checks hide handles before capturing the canvas
+(handles are part of the canvas image now).

@@ -19,7 +19,8 @@ use std::collections::BTreeSet;
 
 /// Server projection budget (points per request).
 const MAX_POINTS: usize = 4096;
-const HANDLE_RADIUS_PX: f64 = 3.0;
+/// Pick radius around a projected knot, CSS pixels.
+const PICK_RADIUS_PX: f64 = 7.0;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Projected {
@@ -101,7 +102,7 @@ pub(in crate::app) fn DeformVolumeKnots() -> impl IntoView {
         let _ = session.resources.presentation().volume_center_locked().get();
         let _ = session.shell.layout_revision().get();
         let layers = session.resources.workspace().layers.get();
-        let editing = editor.edit.get() && editor.show_knots.get();
+        let editing = editor.edit.get();
         let wanted = editor.target.get();
         let selection = editor.selection.get();
         let Some(node) = node.get() else {
@@ -222,15 +223,24 @@ pub(in crate::app) fn DeformVolumeKnots() -> impl IntoView {
         if ev.button() != 0 || session.readonly() {
             return;
         }
-        // One delegated listener: the knot is named by the handle's data attribute.
-        let knot = ev
-            .target()
-            .and_then(|target| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(target).ok())
-            .and_then(|element| element.get_attribute("data-knot"))
-            .and_then(|text| {
-                let values: Vec<usize> = text.split(',').filter_map(|v| v.parse().ok()).collect();
-                (values.len() == 3).then(|| [values[0], values[1], values[2]])
-            });
+        // Picking in code: the nearest projected knot within a few pixels of the pointer (the
+        // handles are drawn on the GPU and receive no DOM events).
+        let Some(element) = node.get_untracked() else {
+            return;
+        };
+        let rect = element.get_bounding_client_rect();
+        let at = [ev.client_x() as f64 - rect.left(), ev.client_y() as f64 - rect.top()];
+        let knot = projected.with_untracked(|projected| {
+            projected.as_ref().and_then(|projected| {
+                projected
+                    .knots
+                    .iter()
+                    .map(|(knot, p)| ((p[0] - at[0]).hypot(p[1] - at[1]), *knot))
+                    .filter(|(distance, _)| *distance <= PICK_RADIUS_PX)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, knot)| knot)
+            })
+        });
         let Some(knot) = knot else {
             return;
         };
@@ -258,9 +268,6 @@ pub(in crate::app) fn DeformVolumeKnots() -> impl IntoView {
         if !selected.contains(&knot) {
             selected = std::iter::once(knot).collect();
             store_selection(editor, &instance, selected.clone());
-        }
-        if let Some(element) = node.get_untracked() {
-            let _ = element.set_pointer_capture(ev.pointer_id());
         }
         let selection: Vec<KnotIndex> = selected.iter().copied().collect();
         let knots = proportional_weights(&field, &selection, editor.falloff.get_untracked());
@@ -384,55 +391,124 @@ pub(in crate::app) fn DeformVolumeKnots() -> impl IntoView {
             }
         }
     };
-    let items = move || -> Vec<HandleItem> {
-        let Some(projected) = projected.get() else {
-            return Vec::new();
+    // Pointer input: a capture-phase listener on the 3D pane takes presses on a knot (before the
+    // pane orbits); drags follow window events.
+    {
+        let installed = StoredValue::new_local(None::<(web_sys::Element, wasm_bindgen::closure::Closure<dyn FnMut(web_sys::PointerEvent)>)>);
+        Effect::new(move |_| {
+            let Some(element) = node.get() else {
+                return;
+            };
+            let Some(pane) = element.parent_element() else {
+                return;
+            };
+            if installed.with_value(Option::is_some) {
+                return;
+            }
+            let closure = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |ev: web_sys::PointerEvent| {
+                if editor.edit.get_untracked() {
+                    begin(ev);
+                }
+            });
+            let _ = pane.add_event_listener_with_callback_and_bool("pointerdown", wasm_bindgen::JsCast::unchecked_ref(closure.as_ref()), true);
+            installed.set_value(Some((pane, closure)));
+        });
+        on_cleanup(move || {
+            installed.update_value(|installed| {
+                if let Some((pane, closure)) = installed.take() {
+                    let _ = pane.remove_event_listener_with_callback_and_bool(
+                        "pointerdown",
+                        wasm_bindgen::JsCast::unchecked_ref(closure.as_ref()),
+                        true,
+                    );
+                }
+            });
+        });
+        let handles = [
+            window_event_listener(leptos::ev::pointermove, moved),
+            window_event_listener(leptos::ev::pointerup, up),
+            window_event_listener(leptos::ev::pointercancel, cancel),
+        ];
+        on_cleanup(move || {
+            for handle in handles {
+                handle.remove();
+            }
+        });
+    }
+    // Drawing: one instanced GPU point layer, redrawn when the projection, selection or handle
+    // size changes.
+    let canvas = NodeRef::<leptos::html::Canvas>::new();
+    let layer = StoredValue::new_local(None::<crate::app::view::plane_gl_overlay::ScreenOverlayLayer>);
+    let drawn = RwSignal::new(0usize);
+    Effect::new(move |_| {
+        use crate::app::view::plane_overlay_scene::{
+            OverlayPointPrimitive, OverlayPointShape, PlaneOverlayScene, HANDLE_SELECTED,
         };
-        let selected = selected_for(editor, &projected.instance);
-        let size = editor.knot_size.get().clamp(0.25, 4.0);
-        projected
-            .knots
-            .into_iter()
-            .map(|(knot, p)| HandleItem::new(knot, p, selected.contains(&knot), size))
-            .collect()
-    };
+        let projected = projected.get();
+        let size = editor.knot_size.get().clamp(0.25, 4.0) as f32;
+        let Some(canvas) = canvas.get() else {
+            return;
+        };
+        let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio());
+        let rect = canvas.get_bounding_client_rect();
+        let backing = [(rect.width() * scale).round().max(1.0) as u32, (rect.height() * scale).round().max(1.0) as u32];
+        if canvas.width() != backing[0] || canvas.height() != backing[1] {
+            canvas.set_width(backing[0]);
+            canvas.set_height(backing[1]);
+        }
+        let mut scene = PlaneOverlayScene {
+            plane: newvolim_protocol::OrthogonalPlane::Xy,
+            cut: 0,
+            layer_names: Vec::new(),
+            points: Vec::new(),
+            segments: Vec::new(),
+        };
+        let hooks = web_sys::window().filter(|window| {
+            js_sys::Reflect::get(window, &"__roztTestHooks".into()).ok().is_some_and(|value| value.is_truthy())
+        });
+        let mut hook_rows = Vec::new();
+        if let Some(projected) = projected {
+            let selected = selected_for(editor, &projected.instance);
+            for (knot, p) in &projected.knots {
+                let is_selected = selected.contains(knot);
+                if hooks.is_some() {
+                    hook_rows.push(serde_json::json!([knot[0], knot[1], knot[2], p[0], p[1], is_selected]));
+                }
+                scene.points.push(OverlayPointPrimitive {
+                    position: [p[0] as f32, p[1] as f32],
+                    radius_pixels: if is_selected { 4.5 } else { 2.5 } * size,
+                    rgba: if is_selected { [255, 213, 74, 255] } else { [215, 215, 215, 150] },
+                    shape: OverlayPointShape::Circle,
+                    layer: None,
+                    flags: if is_selected { HANDLE_SELECTED } else { 0 },
+                });
+            }
+        }
+        drawn.set(scene.points.len());
+        if let Some(window) = hooks {
+            if let Ok(value) = js_sys::JSON::parse(&serde_json::Value::Array(hook_rows).to_string()) {
+                let _ = js_sys::Reflect::set(&window, &"__roztVolumeKnots".into(), &value);
+            }
+        }
+        layer.update_value(|layer| {
+            if layer.is_none() {
+                match crate::app::view::plane_gl_overlay::ScreenOverlayLayer::new(&canvas) {
+                    Ok(created) => *layer = Some(created),
+                    Err(message) => web_sys::console::warn_1(&message.into()),
+                }
+            }
+            if let Some(layer) = layer.as_mut() {
+                if let Err(message) = layer.draw(&scene, backing, scale as f32) {
+                    web_sys::console::warn_1(&message.into());
+                }
+            }
+        });
+    });
     view! {
-        <div node_ref=node class="deformation-volume-knots" style="position:absolute;inset:0;pointer-events:none;z-index:5"
-            on:pointerdown=begin on:pointermove=moved on:pointerup=up on:pointercancel=cancel>
-            <svg width="100%" height="100%" style="overflow:visible;pointer-events:none">
-                <For each=items key=|item| item.key children=move |item: HandleItem| view! {
-                    <circle class="deformation-volume-knot" class:selected=item.selected cx=item.p[0] cy=item.p[1]
-                        r=item.radius data-knot=format!("{},{},{}", item.knot[0], item.knot[1], item.knot[2])
-                        fill=if item.selected { "rgba(255,213,74,0.9)" } else { "none" }
-                        stroke=if item.selected { "#ffd54a" } else { "rgba(224,224,224,0.55)" } stroke-width="1"
-                        style:pointer-events="all" style:cursor="pointer">
-                        <title>{format!("knot ({}, {}, {})", item.knot[1], item.knot[0], item.knot[2])}</title>
-                    </circle>
-                }/>
-            </svg>
+        <div node_ref=node class="deformation-volume-knots" data-knot-count=move || drawn.get().to_string()
+            style="position:absolute;inset:0;pointer-events:none;z-index:5">
+            <canvas node_ref=canvas style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas>
         </div>
     }
     .into_any()
-}
-
-/// One 3D handle; the key changes only when the handle's position, selection or size does, so a
-/// new projection re-creates only the handles that moved.
-#[derive(Clone)]
-struct HandleItem {
-    key: u64,
-    knot: KnotIndex,
-    p: [f64; 2],
-    selected: bool,
-    radius: f64,
-}
-
-impl HandleItem {
-    fn new(knot: KnotIndex, p: [f64; 2], selected: bool, size: f64) -> Self {
-        use std::hash::{Hash, Hasher};
-        let p = p.map(|v| (v * 4.0).round() / 4.0);
-        let radius = HANDLE_RADIUS_PX * size * if selected { 1.6 } else { 1.0 };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (knot, p.map(f64::to_bits), selected, radius.to_bits()).hash(&mut hasher);
-        Self { key: hasher.finish(), knot, p, selected, radius }
-    }
 }

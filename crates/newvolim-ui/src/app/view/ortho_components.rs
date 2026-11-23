@@ -76,6 +76,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     let node_ref = *session.resources.render().nodes().ortho_panes().get(plane);
     let plane_workspace =
         expect_context::<StoredValue<PlaneGlWorkspace, LocalStorage>>().get_value();
+    let knot_workspace = plane_workspace.clone();
     let sam_preview_canvas = NodeRef::<leptos::html::Canvas>::new();
     let hidden = move || {
         !session
@@ -1518,7 +1519,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 else { return "display:none".to_owned(); };
                 projection.mask_style(origin, extent)
             }></canvas>
-            {crate::app::features::deformation::knot_overlay(session, plane, viewport)}
+            {crate::app::features::deformation::knot_overlay(session, plane, pane_id, knot_workspace.clone(), viewport)}
             {move || {
                 let (Some(shape), Some(projection)) = (session.resources.workspace().voxel_shape.get(), projection()) else { return view! { <span></span> }.into_any() };
                 let inputs = projection.overlay_inputs();

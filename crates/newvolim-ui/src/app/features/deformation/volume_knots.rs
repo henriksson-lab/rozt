@@ -5,7 +5,7 @@ use crate::app::features::deformation::{KnotGlyph, LayerFrame};
 use crate::plane_warp::displayed_position3;
 use newvolim_protocol::{KnotIndex, LayerChannelSummary, OrthogonalPlane as Plane};
 
-const MAX_DRAWN_KNOTS: usize = 4096;
+const MAX_DRAWN_KNOTS: usize = 65_536;
 
 /// Field-axis coordinates of a pane point (third 0 for two axes).
 fn field_point(frame: LayerFrame, axes: &[usize], pane: [f64; 2]) -> [f64; 3] {
@@ -22,6 +22,19 @@ fn pane_point(frame: LayerFrame, axes: &[usize], point: [f64; 3]) -> [f64; 2] {
     frame.pane(physical)
 }
 
+/// Index of the knot layer nearest the cut along the pane normal (three-axis fields whose
+/// field axes include the pane normal).
+pub(super) fn nearest_layer(layer: &LayerChannelSummary, reference: &LayerChannelSummary, plane: Plane, cut: u32) -> Option<usize> {
+    let field = &layer.deformation.as_ref()?.field;
+    let axes = field.field_axes().ok()?;
+    let (_, _, normal) = plane.axes();
+    let normal_axis = axes.iter().position(|axis| *axis == normal)?;
+    let frame = LayerFrame::new(layer, reference, plane, cut);
+    let cut_point = field_point(frame, &axes, [0.0, 0.0]);
+    let nearest = ((cut_point[normal_axis] - field.origin_um[normal_axis]) / field.spacing_um[normal_axis]).round();
+    (nearest >= 0.0 && nearest < field.counts()[normal_axis] as f64).then_some(nearest as usize)
+}
+
 /// Knot glyphs of a three-axis field in one pane: the knot layer nearest the cut along the
 /// pane's normal. `None` when the field is not three-axis or the cut is outside the grid.
 pub(super) fn glyphs(
@@ -29,7 +42,6 @@ pub(super) fn glyphs(
     reference: &LayerChannelSummary,
     plane: Plane,
     cut: u32,
-    bounds: [f64; 4],
     only: Option<&dyn Fn(KnotIndex) -> bool>,
 ) -> Option<Vec<KnotGlyph>> {
     let field = &layer.deformation.as_ref()?.field;
@@ -47,20 +59,12 @@ pub(super) fn glyphs(
         return None;
     }
     let nearest = nearest as usize;
-    let span = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]);
     let mut out = Vec::new();
     for knot in field.knots().filter(|knot| knot[normal_axis] == nearest && only.is_none_or(|only| only(*knot))) {
         let position = field.knot_position3(knot);
         let base = pane_point(frame, &axes, position);
-        if base[0] < bounds[0] - 0.5 * span || base[0] > bounds[2] + 0.5 * span || base[1] < bounds[1] - 0.5 * span || base[1] > bounds[3] + 0.5 * span {
-            continue;
-        }
         let shown = displayed_position3(field, position);
         let handle = pane_point(frame, &axes, shown);
-        let margin = 0.05 * span;
-        if handle[0] < bounds[0] - margin || handle[0] > bounds[2] + margin || handle[1] < bounds[1] - margin || handle[1] > bounds[3] + margin {
-            continue;
-        }
         let d = field.displacement3(position);
         out.push(KnotGlyph {
             i: knot[1],
