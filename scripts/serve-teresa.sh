@@ -13,6 +13,14 @@ if [[ -f "$repo_root/target/teresa-ui-current/index.html" ]]; then
   default_page_dir="$repo_root/target/teresa-ui-current"
 fi
 page_dir=${ROZT_PAGE_DIR:-"$default_page_dir"}
+echo "serve-teresa: UI bundle $(readlink -f "$page_dir")" >&2
+# The pinned bundle only changes through scripts/publish-teresa-ui.sh. Warn when the server binary
+# is newer than the UI being served: a backend/UI pair from different builds can silently lack
+# (or mis-handle) newer features.
+if [[ target/release/newvolim-server -nt "$page_dir/index.html" ]]; then
+  echo "serve-teresa: WARNING target/release/newvolim-server is newer than the served UI bundle." >&2
+  echo "serve-teresa:   publish the current UI build with scripts/publish-teresa-ui.sh, or set ROZT_PAGE_DIR." >&2
+fi
 
 server_args=(
   --bind 0.0.0.0:9876 \
