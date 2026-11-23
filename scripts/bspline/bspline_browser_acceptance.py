@@ -468,7 +468,7 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
     rigid = report.get("rigid")
     if arguments.rigid_test:
         r = rigid or {}
-        if r.get("routing") != "whole layer" or not r.get("gizmoRigid"):
+        if "whole layer" not in (r.get("routing") or "") or not r.get("gizmoRigid"):
             problems.append(f"All selected: routing {r.get('routing')}, rigid gizmo {r.get('gizmoRigid')}")
         expected_steps = {"translate": "move layer", "rotate": "rotate layer", "undo1": "undo", "undo2": "undo", "redo": "redo"}
         for name, reason in expected_steps.items():
@@ -502,7 +502,7 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         # Undo, Undo, Redo: the redo stack's top is the state the second Undo left (translated).
         if not close(rd.get("translation"), (r.get("translate") or {}).get("translation")) or (rd.get("angleDeg") or 0) > 1e-6:
             problems.append(f"Redo did not restore the translated placement: {rd.get('translation')}")
-        if r.get("routingNone") != "" or not r.get("noRigidControls"):
+        if r.get("routingNone") != "no knots selected" or not r.get("noRigidControls"):
             problems.append(f"routing readout {r.get('routingNone')!r}, no rigid controls {r.get('noRigidControls')}")
     lv = report.get("levels")
     if arguments.levels_test:
@@ -638,12 +638,25 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         if rotate and not rotate.get("error") and not (2.0 < abs(rotate.get("angleDeg", 0)) < 8.0):
             problems.append(f"gizmo rotation angle {rotate.get('angleDeg')}")
         typed = sel.get("typed") or {}
-        if typed and not typed.get("error") and np.hypot(typed["vectorMean"][0] - 100, typed["vectorMean"][1]) > 1.0:
-            problems.append(f"typed move went {typed['vectorMean']} instead of (100, 0)")
+        if typed and not typed.get("error") and not (4.9 < typed.get("angleDeg", 0) < 5.1):
+            problems.append(f"Rotate +5° turned the selection by {typed.get('angleDeg')}°")
+        after_a = sel.get("afterA") or [0, -1]
+        if after_a[0] != after_a[1] or sel.get("afterAltA") != 0:
+            problems.append(f"A selected {after_a}, Alt+A left {sel.get('afterAltA')}")
+        f0, f2 = sel.get("falloff0") or {}, sel.get("falloff2") or {}
+        if f0.get("error") or f2.get("error") or not f0 or not f2:
+            problems.append(f"falloff drags: {f0.get('error')} / {f2.get('error')}")
+        else:
+            if f0["changedKnots"] != 1 or f2["changedKnots"] <= 1:
+                problems.append(f"falloff changed {f0['changedKnots']} / {f2['changedKnots']} knots")
+            if f2["knotMovedUm"] < 1.5 * f0["knotMovedUm"]:
+                problems.append(f"falloff moved the knot {f2['knotMovedUm']:.1f} um vs {f0['knotMovedUm']:.1f} um alone")
+            if max(f0["foldBound"], f2["foldBound"]) > bspline_v1.MAX_JACOBIAN_ENTRY * (1 + 1e-9):
+                problems.append(f"falloff fold bounds {f0['foldBound']:.4f} / {f2['foldBound']:.4f}")
         if sel.get("afterEscape") != 0:
             problems.append(f"Escape left {sel.get('afterEscape')} knots selected")
         if sel.get("undoMaxDiffUm", 1) > 1e-6:
-            problems.append(f"Undo after the typed move differs by {sel.get('undoMaxDiffUm')} um")
+            problems.append(f"Undo after Rotate +5° differs by {sel.get('undoMaxDiffUm')} um")
     clamp = report.get("clamp")
     if arguments.clamp_test:
         limit = bspline_v1.MAX_JACOBIAN_ENTRY
@@ -698,6 +711,32 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+PRESS_JS = r"""((text, scope) => {
+  const b=[...document.querySelectorAll(scope+' button')].find(x=>x.textContent.trim()===text);
+  if(b){ if(b.disabled) return false; b.click(); return true; }
+  const clean=t=>t.replace(/^[\u2713\u2003\s]+/,'').trim();
+  for(const s of document.querySelectorAll('.deform-ribbon select.ribbon-menu')){
+    const o=[...s.options].find(o=>o.value&&(clean(o.textContent)===text||clean(o.textContent).startsWith(text+' ')));
+    if(o){ if(o.disabled||s.disabled) return false; s.value=o.value; s.dispatchEvent(new Event('change',{bubbles:true})); return true; }
+  }
+  return null; })"""
+
+
+def press_js(text: str, scope: str = ".deform-ribbon") -> str:
+    """JS expression: click the ribbon button `text`, else pick the ribbon menu entry `text`."""
+    return f"{PRESS_JS}({json.dumps(text)}, {json.dumps(scope)})"
+
+
+def set_falloff(client, radius: float) -> bool:
+    return acc.evaluate(client, f"""(() => {{ const i=document.querySelector('input[aria-label="Proportional editing radius"]');
+      if(!i) return false; i.value='{radius}'; i.dispatchEvent(new Event('change',{{bubbles:true}})); return true; }})()""")
+
+
+def set_edit_knots(client, value: bool = True) -> bool:
+    return acc.evaluate(client, f"""(() => {{ const i=document.querySelector('.deform-ribbon input[aria-label="Edit knots"]');
+      if(!i) return null; if(i.checked!=={json.dumps(value)}) i.click(); return i.checked; }})()""")
+
+
 def open_deform_tab(client) -> bool:
     """Click the Deform ribbon tab (the knot tools moved there from the layer card)."""
     opened = acc.evaluate(client, r"""(() => {
@@ -706,6 +745,7 @@ def open_deform_tab(client) -> bool:
     deadline = time.monotonic() + 10
     while opened and time.monotonic() < deadline:
         if acc.evaluate(client, "!!document.querySelector('.ribbon-body .deform-ribbon')"):
+            set_falloff(client, 0)
             return True
         time.sleep(0.1)
     return False
@@ -731,13 +771,16 @@ def ribbon_check(client, arguments, origin) -> dict[str, Any]:
     set_number = lambda label, value: js(f"""(() => {{ const i=document.querySelector('input[aria-label="{label}"]');
       if(!i) return false; i.value='{value}'; i.dispatchEvent(new Event('change',{{bubbles:true}})); return true; }})()""")
     out["knotWidth1"] = radius()
-    set_number("Knot size", 2)
+    js(press_js("Knot size 2"))
     time.sleep(0.4)
     out["knotWidth2"] = radius()
-    set_number("Knot size", 1)
-    toggle = lambda text: js(f"""(() => {{ const l=[...document.querySelectorAll('.deform-ribbon label')]
-      .find(x=>x.textContent.trim()==='{text}'); if(!l) return null; l.querySelector('input').click();
-      return l.querySelector('input').checked; }})()""")
+    js(press_js("Knot size 1"))
+    # Display menu entries toggle; the result is the new state (the entry's check mark).
+    def toggle(text):
+        js(press_js(text))
+        time.sleep(0.2)
+        return js(f"""[...document.querySelectorAll('.deform-ribbon select.ribbon-menu option')]
+          .some(o=>o.textContent.trim()==={json.dumps("\u2713 " + text)})""")
     out["knotsOff"] = toggle("Knots")
     time.sleep(0.4)
     out["knotsWhenOff"] = js("document.querySelectorAll('.deformation-knot').length")
@@ -790,7 +833,7 @@ def displayed_positions(field, knots) -> np.ndarray:
 
 def selection_test(client, arguments, origin, reference, target, channel, window) -> dict[str, Any]:
     """Rectangle/click selection, gizmo translate and rotate, a gizmo motion beyond the fold limit
-    and a typed move. After each motion the selected knots must have moved rigidly (one vector,
+    and the Rotate menu. After each motion the selected knots must have moved rigidly (one vector,
     or one angle about one pivot), only their coefficients may change, and the panes must match
     the saved grid."""
     js = lambda expression, **kw: acc.evaluate(client, expression, **kw)
@@ -862,8 +905,7 @@ def selection_test(client, arguments, origin, reference, target, channel, window
         return result, field
 
     out: dict[str, Any] = {}
-    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Select');
-      const i=l.querySelector('input'); if(!i.checked) i.click(); return i.checked; })()""")
+    set_edit_knots(client, True)
     time.sleep(0.5)
     anchors = acc.dom_geometry(client)["anchors"]
     xy = anchors[0]
@@ -923,28 +965,64 @@ def selection_test(client, arguments, origin, reference, target, channel, window
         out[name] = result
         # Each motion starts from the same grid: undo it before the next one.
         undo_from = saved()
-        js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+        js(press_js('Undo'))
         wait_saved(undo_from)
         time.sleep(0.3)
-    # Typed move: dx = 100 along the field's first axis.
+    # Rotate menu: +5 degrees about the pivot (field axis 0 towards 1), one saved edit.
     before_field, before_record = live(), saved()
-    js(r"""(() => { const i=document.querySelector('input[aria-label="Move knots dx"]'); i.value='100';
-      i.dispatchEvent(new Event('change',{bubbles:true}));
-      [...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Move').click(); })()""")
+    out["rotateMenu"] = js(press_js("+5°"))
     record = wait_saved(before_record)
     if record:
-        out["typed"], _ = check_motion("typed", before_field, record, block, "translate")
-    # Escape clears the selection; Undo restores the grid before the typed move.
-    client.command("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-    client.command("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        out["typed"], _ = check_motion("typed", before_field, record, block, "rotate")
+    key = lambda k, code, vk, modifiers=0: [client.command("Input.dispatchKeyEvent", {
+        "type": kind, "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers})
+        for kind in ("keyDown", "keyUp")]
+    total = js("document.querySelectorAll('.deformation-knot').length")
+    # A selects every knot (shown in this pane), Alt+A none, A again, Esc none.
+    key("a", "KeyA", 65)
+    time.sleep(0.4)
+    out["afterA"] = [len(selected_knots()), total]
+    out["countAfterA"] = js("document.querySelector('.deformation-selection-count')?.textContent")
+    key("a", "KeyA", 65, 1)
+    time.sleep(0.4)
+    out["afterAltA"] = len(selected_knots())
+    key("a", "KeyA", 65)
+    time.sleep(0.3)
+    key("Escape", "Escape", 27)
     time.sleep(0.4)
     out["afterEscape"] = len(selected_knots())
     before_record = saved()
-    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+    js(press_js('Undo'))
     record = wait_saved(before_record)
     if record:
         undone = np.asarray(record["layer"]["deformation"]["field"]["ctrl_um"])
         out["undoMaxDiffUm"] = float(np.abs(undone - before_field.ctrl).max())
+    # Proportional editing: drag one knot far with falloff 0, then 2 knot spacings. The knot
+    # alone stops early at the fold limit; with falloff its neighbours follow and it goes
+    # further; the grid never folds.
+    centre = min(handles, key=lambda k: (handles[k][0] - cx) ** 2 + (handles[k][1] - cy) ** 2)
+    for radius in (0, 2):
+        set_falloff(client, radius)
+        time.sleep(0.2)
+        hx, hy = next((t["x"], t["y"]) for t in knot_handles(client)
+                      if tuple(int(v) for v in t["title"].split("(")[1].split(")")[0].split(", ")) == centre)
+        before_field, before_record = live(), saved()
+        drag_path([(hx + 240 * t / 30, hy) for t in range(31)])
+        record = wait_saved(before_record)
+        if not record:
+            out[f"falloff{radius}"] = {"error": "not persisted"}
+            continue
+        field = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
+        changed = np.argwhere(np.abs(field.ctrl - before_field.ctrl).max(axis=0) > 1e-6)
+        moved = displayed_positions(field, [centre]) - displayed_positions(before_field, [centre])
+        out[f"falloff{radius}"] = {"changedKnots": int(len(changed)), "knotMovedUm": float(np.hypot(*moved[0])),
+                                   "foldBound": field.max_jacobian_entry(),
+                                   "clamped": js(r"""document.querySelector('.deform-ribbon .deformation-clamped')?.textContent.trim()||null""")}
+        undo_from = saved()
+        js(press_js('Undo'))
+        wait_saved(undo_from)
+        time.sleep(0.3)
+    set_falloff(client, 0)
     return out
 
 
@@ -989,7 +1067,7 @@ def rigid_test(client, arguments, origin, reference, target, channel, window) ->
         return None
 
     def button(text):
-        js(f"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==={json.dumps(text)}).click()""")
+        js(press_js(text))
 
     def gizmo():
         return js(r"""(() => { const c=document.querySelector('.deformation-gizmo-centre'),
@@ -1015,11 +1093,10 @@ def rigid_test(client, arguments, origin, reference, target, channel, window) ->
                 "panes": panes}
 
     out: dict[str, Any] = {}
-    js(r"""(() => { const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==='Select');
-      const i=l.querySelector('input'); if(!i.checked) i.click(); })()""")
+    set_edit_knots(client, True)
     button("All")
     time.sleep(0.5)
-    out["routing"] = js("document.querySelector('.deformation-routing')?.textContent")
+    out["routing"] = js("document.querySelector('.deformation-selection-count')?.textContent")
     g = gizmo()
     out["gizmoRigid"] = g and g["rigid"]
     # Pixels per micrometre in the XY pane, from the renderer camera, for the expected translation.
@@ -1063,7 +1140,7 @@ def rigid_test(client, arguments, origin, reference, target, channel, window) ->
     # The rigid part stays hidden: no placement controls; routing is shown as small text.
     button("None")
     time.sleep(0.3)
-    out["routingNone"] = js("document.querySelector('.deformation-routing')?.textContent")
+    out["routingNone"] = js("document.querySelector('.deformation-selection-count')?.textContent")
     out["noRigidControls"] = js(r"""![...document.querySelectorAll('.deform-ribbon label')]
       .some(l=>/Whole layer|Hide rigid/.test(l.textContent))""")
     return out
@@ -1107,7 +1184,7 @@ def refit_test(client, arguments, origin, reference, target, channel, window, fi
 
     out: dict[str, Any] = {}
     previous = saved()
-    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Refit rigid').click()""")
+    js(press_js('Refit rigid'))
     record = wait_saved(previous)
     if not record:
         return {"error": "not persisted"}
@@ -1140,7 +1217,7 @@ def refit_test(client, arguments, origin, reference, target, channel, window, fi
     out["panes"] = compare_panes(client, latest_presented(diagnostics), canvas, reference, target, channel,
                                  window, new_field, arguments.save_images, "refit", placement=placement)
     previous = saved()
-    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+    js(press_js('Undo'))
     record = wait_saved(previous)
     if record:
         undone = np.asarray(record["layer"]["deformation"]["field"]["ctrl_um"])
@@ -1182,8 +1259,7 @@ def grid_test(client, arguments, origin, reference, target, channel, window, fie
         return None
 
     def press(text):
-        return js(f"""(() => {{ const b=[...document.querySelectorAll('.deform-ribbon button')].find(x=>x.textContent.trim()==={json.dumps(text)});
-          if(!b||b.disabled) return false; b.click(); return true; }})()""")
+        return bool(js(press_js(text)))
 
     def pending():
         return js("document.querySelector('.deform-ribbon .deformation-pending')?.textContent||null")
@@ -1233,7 +1309,7 @@ def grid_test(client, arguments, origin, reference, target, channel, window, fie
 
     step("refine", "Refine ×2", True)
     step("coarsen-refined", "Coarsen ×2", True)
-    step("extend", "Extend", True)
+    step("extend", "Extend by one knot", True)
     step("crop", "Crop", True)
     step("coarsen-cancel", "Coarsen ×2", False, apply=False)
     step("coarsen", "Coarsen ×2", False)
@@ -1281,8 +1357,7 @@ def volume_test(client, arguments, origin, reference, target, channel, window, f
 
     out: dict[str, Any] = {}
     previous = saved()
-    out["addButton"] = js(r"""(() => { const b=[...document.querySelectorAll('.deform-ribbon button')].find(x=>x.textContent.trim()==='Add z knots');
-      if(!b) return null; b.click(); return true; })()""")
+    out["addButton"] = js(press_js("Add z knots"))
     record = wait_saved(previous)
     if not record:
         return {"error": "Add z knots was not persisted", **out}
@@ -1331,7 +1406,7 @@ def volume_test(client, arguments, origin, reference, target, channel, window, f
     out["dragFoldBound"] = moved.max_jacobian_entry()
     out["dragPanes"] = pixels("dragged", moved)
     previous = saved()
-    js(r"""[...document.querySelectorAll('.deform-ribbon button')].find(b=>b.textContent.trim()==='Undo').click()""")
+    js(press_js('Undo'))
     record = wait_saved(previous)
     if record:
         out["undoMaxDiffUm"] = float(np.abs(np.asarray(record["layer"]["deformation"]["field"]["ctrl_um"]) - deep.ctrl).max())
@@ -1369,8 +1444,7 @@ def levels_test(client, arguments, origin, reference, target, channel, window, f
         return None
 
     def press(text, scope=".deform-ribbon"):
-        return js(f"""(() => {{ const b=[...document.querySelectorAll('{scope} button')].find(x=>x.textContent.trim()==={json.dumps(text)});
-          if(!b||b.disabled) return false; b.click(); return true; }})()""")
+        return bool(js(press_js(text, scope)))
 
     def toggle(text, value):
         js(f"""(() => {{ const l=[...document.querySelectorAll('.deform-ribbon label')].find(x=>x.textContent.trim()==={json.dumps(text)});
@@ -1418,8 +1492,7 @@ def levels_test(client, arguments, origin, reference, target, channel, window, f
 
     out: dict[str, Any] = {}
     # Select a 2x2 block of knots near the XY pane centre.
-    toggle("Edit knots", True)
-    toggle("Select", True)
+    set_edit_knots(client, True)
     xy, handles = xy_handles()
     cx, cy = xy["left"] + xy["width"] / 2, xy["top"] + xy["height"] / 2
     base = min((k for k in handles if all((k[0] + a, k[1] + b) in handles for a in (0, 1) for b in (0, 1))),
@@ -1442,18 +1515,17 @@ def levels_test(client, arguments, origin, reference, target, channel, window, f
                      "maxDifferenceUm": field_max_difference_total(field, refined),
                      "panes": pixels("refined", refined)}
     out["levelText"] = js("document.querySelector('.deformation-levels')?.textContent")
-    # Drag a fine knot (Select off so a knot drag edits one knot).
-    toggle("Select", False)
+    # Drag a fine knot (dragging an unselected knot selects it alone and moves it).
     out["fineDrag"], current = drag_knot_near_centre("fine", refined)
     # Edit the coarse grid and drag one of its knots.
-    press("Edit", ".deformation-level")
+    press("Edit level 1:")
     time.sleep(1.0)
     out["afterEditHandles"] = len(xy_handles()[1])
     # "Edit" swaps the grids locally; the drag's baseline is the fine-drag field, swapped.
     out["coarseDrag"], current = drag_knot_near_centre("coarse", swap_base(current))
     # Merge the fine level into the coarse grid: preview, Apply.
     previous = saved()
-    press("Merge", ".deformation-level")
+    press("Merge level 1")
     time.sleep(0.8)
     pending = js("document.querySelector('.deform-ribbon .deformation-pending')?.textContent||null")
     out["mergePending"] = pending
@@ -1474,7 +1546,7 @@ def levels_test(client, arguments, origin, reference, target, channel, window, f
         undone = bspline_v1.BSplineDisplacement.from_json(record["layer"]["deformation"]["field"])
         out["undo"] = {"levels": len(undone.levels), "maxDifferenceUm": field_max_difference_total(before_merge, undone)}
     time.sleep(0.5)
-    press("Remove", ".deformation-level")
+    press("Remove level 1")
     time.sleep(0.8)
     out["removePending"] = js("document.querySelector('.deform-ribbon .deformation-pending')?.textContent||null")
     previous = saved()
@@ -1635,10 +1707,8 @@ def edit_actions_test(client, arguments, origin, reference, target, channel, win
     for action, expected_doc in plan:
         before = saved_record()
         before_rev = before and before["layer"]["deformation"]["revision"]
-        state = acc.evaluate(client, f"""(() => {{
-          const b=[...document.querySelectorAll('.deformation-controls button')]
-            .find(x=>x.textContent.trim()==={json.dumps(action)});
-          if(!b) return 'missing'; if(b.disabled) return 'disabled'; b.click(); return 'clicked'; }})()""")
+        pressed = acc.evaluate(client, press_js(action, ".deformation-controls"))
+        state = {True: "clicked", False: "disabled"}.get(pressed, "missing")
         step: dict[str, Any] = {"action": action, "button": state}
         if state != "clicked":
             step["error"] = f"button {state}"
@@ -1842,7 +1912,7 @@ def main() -> int:
     parser.add_argument("--rigid-test", action="store_true",
                         help="whole-layer routing to the rigid placement, combined commits, undo/redo")
     parser.add_argument("--select-test", action="store_true",
-                        help="knot selection, gizmo translate/rotate, fold-limited motion, typed move")
+                        help="knot selection, gizmo translate/rotate, fold-limited motion, Rotate menu, A/Alt+A/Esc, falloff")
     parser.add_argument("--clamp-test", action="store_true",
                         help="drag a knot far beyond the fold limit and check the clamp (UI and server)")
     parser.add_argument("--expect-exceeds", action="store_true",

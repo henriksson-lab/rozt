@@ -11,21 +11,24 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
     BSplineDisplacementV1, ImageInstancePlacementEdit, LayerChannelSummary, LayerDeformation,
-    RigidPlacement, BSPLINE_MAX_JACOBIAN_ENTRY,
+    KnotIndex, RigidPlacement, BSPLINE_MAX_JACOBIAN_ENTRY,
     LayerDeformationEdit, LayerTransformValue, OrthogonalPlane as Plane,
 };
-use crate::plane_warp::{displayed_position, solve_knot_fold_safe};
+use crate::plane_warp::displayed_position;
 use std::collections::HashMap;
 
 mod selection;
 mod volume_knots;
 
 pub(in crate::app) use selection::{
-    apply_numeric_motion, reset_pivot, routing, selection_count, selection_limited,
+    pivot_is_custom, reset_pivot, rotate_selection, routing, selection_count,
     set_selection, KnotModifiers, Routing, SelectionEdit,
 };
 
 const MAX_UNDO: usize = 128;
+/// Default proportional-editing radius (knot spacings): single-knot drags carry their
+/// neighbours along, so they are not stopped at once by the fold limit.
+const DEFAULT_FALLOFF_SPACINGS: f64 = 2.0;
 const MAX_DRAWN_KNOTS: usize = 4096;
 /// Browser-local revisions live in a disjoint range from server revisions.
 const LOCAL_REVISION_BASE: u64 = 1 << 62;
@@ -35,18 +38,6 @@ const LOCAL_REVISION_BASE: u64 = 1 << 62;
 struct Snapshot {
     field: BSplineDisplacementV1,
     placement: RigidPlacement,
-}
-
-#[derive(Clone, Debug)]
-struct KnotDrag {
-    layer_id: u64,
-    pointer_id: i32,
-    i: usize,
-    j: usize,
-    start: BSplineDisplacementV1,
-    /// Handle minus pointer at the start, in layer physical micrometres along the field axes.
-    offset: [f64; 2],
-    moved: bool,
 }
 
 /// UI state for every deformation-capable pane in one workspace.
@@ -66,30 +57,27 @@ pub(in crate::app) struct DeformationEditor {
     /// Incremented whenever an undo or redo stack changes (button state).
     history: RwSignal<u64>,
     redo: StoredValue<HashMap<String, Vec<Snapshot>>, LocalStorage>,
-    /// Knot selection tools (rectangle select and the move/rotate gizmo) are active.
-    select_mode: RwSignal<bool>,
-    /// Selected knots `(i, j)` of one instance's field.
-    selection: RwSignal<Option<(String, std::collections::BTreeSet<(usize, usize)>)>>,
+    /// Proportional-editing radius in knot spacings (0 = off).
+    falloff: RwSignal<f64>,
+    /// Last pointer position over a pane (for G/R and the rotate menu's plane).
+    hover_at: StoredValue<Option<(Plane, [f64; 2], crate::app::services::plane_viewport::PlaneViewport)>, LocalStorage>,
+    /// Selected knots `[j, i, k]` of one instance's field.
+    selection: RwSignal<Option<(String, std::collections::BTreeSet<KnotIndex>)>>,
     /// User-placed gizmo pivot (field-axis physical coordinates) of one instance.
-    pivot: RwSignal<Option<(String, [f64; 2])>>,
+    pivot: RwSignal<Option<(String, [f64; 3])>>,
     /// Rectangle being dragged: pane and pane-coordinate corners.
     rect: RwSignal<Option<(Plane, [f64; 4])>>,
     /// Fraction of the latest gizmo motion that the fold limit allowed (`None` = not limited).
     limited: RwSignal<Option<f64>>,
     gesture: StoredValue<Option<selection::Gesture>, LocalStorage>,
-    /// Knot drag of a three-axis field.
-    volume_drag: StoredValue<Option<volume_knots::VolumeKnotDrag>, LocalStorage>,
     /// Max change of the displayed mapping reported by the latest "Refit rigid" of an instance.
     refit_report: RwSignal<Option<(String, f64)>>,
     /// An approximate grid change (coarsen, crop) waiting for Apply, with its max |delta D|.
     pending: RwSignal<Option<PendingGrid>>,
-    hovered: RwSignal<Option<(u64, usize, usize)>>,
-    /// `(instance, i, j)` of a knot held at the fold limit by the latest drag.
-    clamped: RwSignal<Option<(String, usize, usize)>>,
+    hovered: RwSignal<Option<(u64, KnotIndex)>>,
     /// Per-layer undo stacks keyed by [`undo_key`] (primary dataset and image instance), not
     /// by layer id: scene reinstalls renumber layer ids between an edit and its undo.
     undo: StoredValue<HashMap<String, Vec<Snapshot>>, LocalStorage>,
-    drag: StoredValue<Option<KnotDrag>, LocalStorage>,
     local_revision: StoredValue<u64, LocalStorage>,
     commit_sequence: StoredValue<u64, LocalStorage>,
 }
@@ -106,19 +94,17 @@ impl DeformationEditor {
             open_requests: RwSignal::new(0),
             history: RwSignal::new(0),
             redo: StoredValue::new_local(HashMap::new()),
-            select_mode: RwSignal::new(false),
+            falloff: RwSignal::new(DEFAULT_FALLOFF_SPACINGS),
+            hover_at: StoredValue::new_local(None),
             selection: RwSignal::new(None),
             pivot: RwSignal::new(None),
             rect: RwSignal::new(None),
             limited: RwSignal::new(None),
             gesture: StoredValue::new_local(None),
-            volume_drag: StoredValue::new_local(None),
             refit_report: RwSignal::new(None),
             pending: RwSignal::new(None),
             hovered: RwSignal::new(None),
-            clamped: RwSignal::new(None),
             undo: StoredValue::new_local(HashMap::new()),
-            drag: StoredValue::new_local(None),
             local_revision: StoredValue::new_local(LOCAL_REVISION_BASE),
             commit_sequence: StoredValue::new_local(0),
         }
@@ -130,7 +116,7 @@ impl DeformationEditor {
         }
         let editor = Self::new();
         provide_context(editor);
-        selection::install_escape(editor);
+        selection::install_keys(editor);
         editor
     }
 
@@ -140,7 +126,7 @@ impl DeformationEditor {
     }
 
     pub(in crate::app) fn dragging(self) -> bool {
-        self.drag.with_value(Option::is_some)
+        self.gesture.with_value(Option::is_some)
     }
 
     fn next_local_revision(self) -> u64 {
@@ -224,16 +210,26 @@ impl DeformationEditor {
         self.knot_size.set(value.clamp(0.25, 4.0));
     }
 
-    pub(in crate::app) fn select_mode(self) -> bool {
-        self.select_mode.get()
+    pub(in crate::app) fn show_knots_untracked(self) -> bool {
+        self.show_knots.get_untracked()
     }
 
-    /// Selection tools need knot editing; turning them on turns editing on.
-    pub(in crate::app) fn set_select_mode(self, value: bool) {
-        self.select_mode.set(value);
-        if value {
-            self.edit.set(true);
-        }
+    pub(in crate::app) fn show_arrows_untracked(self) -> bool {
+        self.show_arrows.get_untracked()
+    }
+
+    /// Fraction of the latest motion the fold limit allowed, when it was limited (reactive).
+    pub(in crate::app) fn limited(self) -> Option<f64> {
+        self.limited.get()
+    }
+
+    /// Proportional-editing radius in knot spacings (0 = off).
+    pub(in crate::app) fn falloff(self) -> f64 {
+        self.falloff.get()
+    }
+
+    pub(in crate::app) fn set_falloff(self, value: f64) {
+        self.falloff.set(if value.is_finite() { value.clamp(0.0, 8.0) } else { 0.0 });
     }
 }
 
@@ -268,20 +264,6 @@ impl LayerFrame {
         voxel[self.axes.1] = pane[1];
         voxel[self.axes.2] = self.cut;
         self.reference.voxel_to_world(voxel)
-    }
-
-    /// Pane point to the field's two-axis physical coordinates.
-    fn field_point(self, field_axes: [usize; 2], pane: [f64; 2]) -> [f64; 2] {
-        let physical = self.physical(pane);
-        [physical[field_axes[0]], physical[field_axes[1]]]
-    }
-
-    /// Field two-axis physical point (on this pane's cut) to pane coordinates.
-    fn pane_point(self, field_axes: [usize; 2], point: [f64; 2]) -> [f64; 2] {
-        let mut physical = self.physical([0.0, 0.0]);
-        physical[field_axes[0]] = point[0];
-        physical[field_axes[1]] = point[1];
-        self.pane(physical)
     }
 
     fn physical(self, pane: [f64; 2]) -> [f64; 3] {
@@ -583,8 +565,11 @@ fn magnitude_colour(magnitude: f64, scale: f64) -> String {
 /// nodes by these values, so a move only replaces the knots whose drawing changed.
 #[derive(Clone, Debug, PartialEq)]
 struct GlyphItem {
-    /// Hash of every rendered value (computed once; the DOM key).
+    /// Identity of the DOM node: the knot and its static styling (selection, what is drawn).
+    id: u64,
+    /// Hash of every rendered value (computed once; detects changes).
     key: u64,
+    knot: newvolim_protocol::KnotIndex,
     label: std::sync::Arc<str>,
     base: [f64; 2],
     handle: [f64; 2],
@@ -608,11 +593,10 @@ impl GlyphItem {
         }
         (&self.colour, self.fill, &self.stroke, self.selected, self.show_knots, self.show_arrows).hash(&mut hasher);
         self.key = hasher.finish();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (self.knot, self.selected, self.show_knots, self.show_arrows).hash(&mut hasher);
+        self.id = hasher.finish();
         self
-    }
-
-    fn key(&self) -> u64 {
-        self.key
     }
 }
 
@@ -679,11 +663,13 @@ pub(in crate::app) fn knot_overlay(
                 .into_iter()
                 .map(|glyph| {
                     let colour = magnitude_colour(glyph.magnitude_um, max_ctrl);
-                    let active = hovered == Some((layer.layer_id, glyph.i, glyph.j));
+                    let active = hovered == Some((layer.layer_id, [glyph.j, glyph.i, glyph.k]));
                     let is_selected = selection::is_selected(&selected, [glyph.j, glyph.i, glyph.k]);
                     let radius = if active { 6.5 } else if is_selected { 5.5 } else if editing { 4.5 } else { 3.0 } * pixel * knot_size;
                     GlyphItem {
+                        id: 0,
                         key: 0,
+                        knot: [glyph.j, glyph.i, glyph.k],
                         label: if three_axes {
                             format!("knot ({}, {}, {}) |D| = {:.1} µm", glyph.i, glyph.j, glyph.k, glyph.magnitude_um)
                         } else {
@@ -720,6 +706,7 @@ pub(in crate::app) fn knot_overlay(
         }
     };
     let extras = StoredValue::new(std::sync::Arc::new(extras));
+    let glyph_signals: StoredValue<HashMap<u64, ArcRwSignal<GlyphItem>>, LocalStorage> = StoredValue::new_local(HashMap::new());
     move || {
         let frame = frame.get()?;
         let content = frame.content;
@@ -739,23 +726,61 @@ pub(in crate::app) fn knot_overlay(
                         }
                     }).collect_view()
                 })}
-                <For each=move || model.with(|model| model.as_ref().map(|(_, items, _)| items.clone()).unwrap_or_default())
-                    key=GlyphItem::key
-                    children=move |item: GlyphItem| {
-                        let pixel = item.pixel;
-                        view! {
-                            {item.show_arrows.then(|| view! {
-                                <line x1=item.base[0] y1=item.base[1] x2=item.handle[0] y2=item.handle[1]
-                                    stroke=item.colour.to_string() stroke-width=1.5 * pixel stroke-opacity="0.95"/>
-                                <circle cx=item.base[0] cy=item.base[1] r=1.2 * pixel fill=item.colour.to_string() fill-opacity="0.8"/>
-                            })}
-                            {item.show_knots.then(|| view! {
-                                <circle class="deformation-knot" class:selected=item.selected cx=item.handle[0] cy=item.handle[1] r=item.radius
-                                    fill=item.fill stroke=item.stroke.to_string() stroke-width=1.5 * pixel>
-                                    <title>{item.label.to_string()}</title>
+                // Nodes are keyed by knot identity and updated in place through one signal per
+                // knot: a drag moves handles without re-creating their DOM.
+                <For each=move || {
+                        let items = model.with(|model| model.as_ref().map(|(_, items, _)| items.clone()).unwrap_or_default());
+                        glyph_signals.update_value(|signals| {
+                            let mut next = HashMap::with_capacity(items.len());
+                            for item in &items {
+                                let signal = match signals.remove(&item.id) {
+                                    Some(signal) => {
+                                        if signal.with_untracked(|current: &GlyphItem| current.key) != item.key {
+                                            signal.set(item.clone());
+                                        }
+                                        signal
+                                    }
+                                    None => ArcRwSignal::new(item.clone()),
+                                };
+                                next.insert(item.id, signal);
+                            }
+                            *signals = next;
+                        });
+                        items.into_iter().map(|item| item.id).collect::<Vec<u64>>()
+                    }
+                    key=|id: &u64| *id
+                    children=move |id: u64| {
+                        let Some(glyph) = glyph_signals.with_value(|signals| signals.get(&id).cloned()) else {
+                            return ().into_any();
+                        };
+                        let (show_knots, show_arrows, selected) =
+                            glyph.with_untracked(|g| (g.show_knots, g.show_arrows, g.selected));
+                        let g = glyph.clone();
+                        let arrows = show_arrows.then(move || {
+                            let (a, b, c, d, e, f, h) = (g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone());
+                            let (i, k, l) = (g.clone(), g.clone(), g.clone());
+                            view! {
+                                <line x1=move || a.with(|g| g.base[0]) y1=move || b.with(|g| g.base[1])
+                                    x2=move || c.with(|g| g.handle[0]) y2=move || d.with(|g| g.handle[1])
+                                    stroke=move || e.with(|g| g.colour.to_string()) stroke-width=move || h.with(|g| 1.5 * g.pixel)
+                                    stroke-opacity="0.95"/>
+                                <circle cx=move || f.with(|g| g.base[0]) cy=move || i.with(|g| g.base[1])
+                                    r=move || k.with(|g| 1.2 * g.pixel) fill=move || l.with(|g| g.colour.to_string()) fill-opacity="0.8"/>
+                            }
+                        });
+                        let g = glyph;
+                        let knot = show_knots.then(move || {
+                            let (a, b, c, d, e, f, h) = (g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone(), g.clone());
+                            view! {
+                                <circle class="deformation-knot" class:selected=selected
+                                    cx=move || a.with(|g| g.handle[0]) cy=move || b.with(|g| g.handle[1]) r=move || c.with(|g| g.radius)
+                                    fill=move || d.with(|g| g.fill) stroke=move || e.with(|g| g.stroke.to_string())
+                                    stroke-width=move || f.with(|g| 1.5 * g.pixel)>
+                                    <title>{move || h.with(|g| g.label.to_string())}</title>
                                 </circle>
-                            })}
-                        }
+                            }
+                        });
+                        view! { {arrows} {knot} }.into_any()
                     }/>
                 {move || extras()}
             </svg>
@@ -768,7 +793,7 @@ fn hit_knot(
     plane: Plane,
     viewport: crate::app::services::plane_viewport::PlaneViewport,
     at: [f64; 2],
-) -> Option<(u64, usize, usize)> {
+) -> Option<(u64, KnotIndex)> {
     let layers = session.resources.workspace().layers.get_untracked();
     let target = use_context::<DeformationEditor>().and_then(|editor| editor.target.get_untracked());
     let layer = editable_layer(&layers, target.as_deref())?;
@@ -783,10 +808,11 @@ fn hit_knot(
         })
         .filter(|(distance, _)| *distance <= radius)
         .min_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, glyph)| (layer.layer_id, glyph.i, glyph.j))
+        .map(|(_, glyph)| (layer.layer_id, [glyph.j, glyph.i, glyph.k]))
 }
 
-/// Start a knot drag if editing is on and the pointer is on a knot. Returns true if consumed.
+/// Start a knot gesture (select, move, rotate, rectangle) if editing is on. Returns true if
+/// consumed.
 pub(in crate::app) fn begin_drag(
     session: Session,
     plane: Plane,
@@ -798,59 +824,21 @@ pub(in crate::app) fn begin_drag(
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
     };
-    if !editor.edit.get_untracked() || !editor.show_knots.get_untracked() {
+    // Holding the temporary-pan key pans as usual over knots and empty space.
+    if !editor.edit.get_untracked()
+        || !editor.show_knots.get_untracked()
+        || session.resources.annotations().temporary_pan.get_untracked()
+    {
         return false;
     }
     let Some(viewport) = viewport else {
         return false;
     };
-    if let Some(consumed) =
-        selection::begin(session, editor, plane, viewport, at, pointer_id, modifiers)
-    {
-        return consumed;
-    }
-    if let Some(consumed) = volume_knots::begin(session, editor, plane, viewport, at, pointer_id) {
-        return consumed;
-    }
-    let Some((layer_id, i, j)) = hit_knot(session, plane, viewport, at) else {
-        return false;
-    };
-    let layers = session.resources.workspace().layers.get_untracked();
-    let Some(layer) = layers.iter().find(|layer| layer.layer_id == layer_id) else {
-        return false;
-    };
-    let Some(reference) = reference_layer(&layers) else {
-        return false;
-    };
-    let Some(deformation) = layer.deformation.as_ref() else {
-        return false;
-    };
-    let field = deformation.field.clone();
-    let frame = LayerFrame {
-        reference: reference.transform,
-        layer: layer.transform,
-        axes: plane.axes(),
-        cut: f64::from(viewport.cut) + 0.5,
-    };
-    let Ok([a, b]) = field.axis_indices() else {
-        return false;
-    };
-    let pointer = frame.physical(at);
-    let handle = displayed_position(&field, field.knot_position(i, j));
-    editor.drag.set_value(Some(KnotDrag {
-        layer_id,
-        pointer_id,
-        i,
-        j,
-        start: field,
-        offset: [handle[0] - pointer[a], handle[1] - pointer[b]],
-        moved: false,
-    }));
-    editor.hovered.set(Some((layer_id, i, j)));
-    true
+    selection::begin(session, editor, plane, viewport, at, pointer_id, modifiers).unwrap_or(false)
 }
 
-/// Continue a knot drag. Returns true if the event belonged to a drag.
+/// Continue a knot gesture, or update the hovered knot. Returns true if the event belonged to a
+/// gesture.
 pub(in crate::app) fn drag_to(
     session: Session,
     plane: Plane,
@@ -861,99 +849,32 @@ pub(in crate::app) fn drag_to(
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
     };
-    if volume_knots::drag(session, editor, plane, viewport, at, pointer_id) {
-        return true;
+    if !editor.edit.get_untracked() && !editor.dragging() {
+        return false;
     }
     if selection::drag(session, editor, plane, viewport, at, pointer_id) {
         return true;
     }
-    let Some(mut drag) = editor.drag.get_value() else {
-        if editor.edit.get_untracked() && editor.show_knots.get_untracked() {
-            let hovered = viewport.and_then(|viewport| hit_knot(session, plane, viewport, at));
-            if editor.hovered.get_untracked() != hovered {
-                editor.hovered.set(hovered);
-            }
+    if editor.show_knots.get_untracked() {
+        let hovered = viewport.and_then(|viewport| hit_knot(session, plane, viewport, at));
+        if editor.hovered.get_untracked() != hovered {
+            editor.hovered.set(hovered);
         }
-        return false;
-    };
-    if drag.pointer_id != pointer_id {
-        return true;
     }
-    let Some(viewport) = viewport else {
-        return true;
-    };
-    let layers = session.resources.workspace().layers.get_untracked();
-    let Some(reference) = reference_layer(&layers) else {
-        return true;
-    };
-    let Some(layer) = layers.iter().find(|layer| layer.layer_id == drag.layer_id) else {
-        return true;
-    };
-    let frame = LayerFrame {
-        reference: reference.transform,
-        layer: layer.transform,
-        axes: plane.axes(),
-        cut: f64::from(viewport.cut) + 0.5,
-    };
-    let Ok([a, b]) = drag.start.axis_indices() else {
-        return true;
-    };
-    let pointer = frame.physical(at);
-    let target = [pointer[a] + drag.offset[0], pointer[b] + drag.offset[1]];
-    let (field, clamped) = solve_knot_fold_safe(&drag.start, drag.i, drag.j, target);
-    let held = clamped.then(|| (layer.instance_id.clone(), drag.i, drag.j));
-    if editor.clamped.get_untracked() != held {
-        editor.clamped.set(held);
-    }
-    drag.moved = true;
-    editor.drag.set_value(Some(drag.clone()));
-    apply_local(session, editor, drag.layer_id, field);
-    true
+    false
 }
 
-/// Finish a knot drag: push the start grid to undo and commit to the server.
+/// Finish a knot gesture. Returns true if the event belonged to one.
 pub(in crate::app) fn end_drag(session: Session, pointer_id: i32) -> bool {
     let Some(editor) = use_context::<DeformationEditor>() else {
         return false;
     };
-    if volume_knots::end(session, editor, pointer_id) {
-        return true;
-    }
-    if selection::end(session, editor, pointer_id) {
-        return true;
-    }
-    let Some(drag) = editor.drag.get_value() else {
-        return false;
-    };
-    if drag.pointer_id != pointer_id {
-        return true;
-    }
-    editor.drag.set_value(None);
-    if !drag.moved {
-        return true;
-    }
-    push_undo(session, editor, drag.layer_id, drag.start);
-    let layers = session.resources.workspace().layers.get_untracked();
-    if let Some(field) = layers
-        .iter()
-        .find(|layer| layer.layer_id == drag.layer_id)
-        .and_then(|layer| layer.deformation.as_ref())
-        .map(|deformation| deformation.field.clone())
-    {
-        commit(session, editor, drag.layer_id, Some(field), "knot drag");
-    }
-    true
+    selection::end(session, editor, pointer_id)
 }
 
 pub(in crate::app) fn cancel_drag(session: Session) {
-    let Some(editor) = use_context::<DeformationEditor>() else {
-        return;
-    };
-    selection::cancel(session, editor);
-    volume_knots::cancel(session, editor);
-    if let Some(drag) = editor.drag.get_value() {
-        editor.drag.set_value(None);
-        apply_local(session, editor, drag.layer_id, drag.start);
+    if let Some(editor) = use_context::<DeformationEditor>() {
+        selection::cancel(session, editor);
     }
 }
 
@@ -1039,7 +960,6 @@ fn step_history(session: Session, layer_id: u64, redo: bool) {
         push_history(to, key, Snapshot { field, placement: placement_now });
     }
     editor.history.update(|value| *value += 1);
-    editor.clamped.set(None);
     apply_local(session, editor, layer_id, snapshot.field.clone());
     let reason = if redo { "redo" } else { "undo" };
     if snapshot.placement != placement_now {
@@ -1055,6 +975,14 @@ fn apply_local(session: Session, editor: DeformationEditor, layer_id: u64, field
     let Some(layer) = layers.iter_mut().find(|layer| layer.layer_id == layer_id) else {
         return;
     };
+    // Knot indices mean nothing on another grid: a geometry change clears the selection.
+    let regridded = layer.deformation.as_ref().is_none_or(|old| !same_geometry(&old.field, &field));
+    if regridded
+        && editor.selection.get_untracked().is_some_and(|(owner, _)| owner == layer.instance_id)
+    {
+        editor.selection.set(None);
+        editor.pivot.set(None);
+    }
     layer.deformation = Some(LayerDeformation {
         revision: editor.next_local_revision(),
         origin: "edited".into(),
@@ -1249,7 +1177,7 @@ pub(in crate::app) fn refit_rigid(session: Session, layer_id: u64) {
         return;
     };
     let field = &deformation.field;
-    let Ok([a, b]) = field.axis_indices() else {
+    let Ok(axes) = field.field_axes() else {
         return;
     };
     // The image's extent along the field axes, in the field's (NGFF physical) frame.
@@ -1259,22 +1187,25 @@ pub(in crate::app) fn refit_rigid(session: Session, layer_id: u64) {
         let low = transform.translation[d] - 0.5 * transform.scale[d];
         [low, low + count[d] as f64 * transform.scale[d]]
     };
-    let region = [extent(a), extent(b)];
-    let (residual, rotation, t, change) = field.refit_rigid(region);
-    // A acts on the field frame (phys); placements act on phys + scale / 2.
-    let Some(c) = (0..3).find(|axis| *axis != a && *axis != b) else {
-        return;
-    };
-    let half = transform.scale.map(|value| 0.5 * value);
-    let angle = rotation[1][0].atan2(rotation[0][0]);
-    let q = selection::plane_rotation((a, b, c), angle);
-    let rotated_half = {
-        let r = RigidPlacement::new(q, [0.0; 3]).map(|r| r.rotate(half)).unwrap_or(half);
-        r
-    };
+    let region: Vec<[f64; 2]> = axes.iter().map(|axis| extent(*axis)).collect();
+    let (residual, rotation, t, _, change) = field.refit_rigid3(&region);
+    // Field slot d is world axis axes[d]; a two-axis field's rotation is about its missing axis.
+    let mut slots: Vec<usize> = axes.clone();
+    if let Some(missing) = (0..3).find(|axis| !axes.contains(axis)) {
+        slots.push(missing);
+    }
+    let mut world = [[0.0; 3]; 3];
     let mut translation = [0.0; 3];
-    translation[a] = t[0];
-    translation[b] = t[1];
+    for (p, wp) in slots.iter().enumerate() {
+        translation[*wp] = t[p];
+        for (q, wq) in slots.iter().enumerate() {
+            world[*wp][*wq] = rotation[p][q];
+        }
+    }
+    let q = matrix_quaternion(world);
+    // A acts on the field frame (phys); placements act on phys + scale / 2.
+    let half = transform.scale.map(|value| 0.5 * value);
+    let rotated_half: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| world[r][c] * half[c]).sum::<f64>());
     let translation: [f64; 3] = std::array::from_fn(|d| translation[d] + half[d] - rotated_half[d]);
     let start = layer.canonical_placement();
     let placement = RigidPlacement::new(q, translation)
@@ -1291,6 +1222,26 @@ pub(in crate::app) fn refit_rigid(session: Session, layer_id: u64) {
     apply_local(session, editor, layer_id, residual.clone());
     commit_with_placement(session, editor, layer_id, residual, placement, "refit rigid");
     editor.refit_report.set(Some((layer.instance_id.clone(), change)));
+}
+
+/// Unit quaternion `[x, y, z, w]` of a rotation matrix (Shepperd's method).
+fn matrix_quaternion(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let q = if trace > 0.0 {
+        let s = 2.0 * (trace + 1.0).sqrt();
+        [(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25 * s]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = 2.0 * (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt();
+        [0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[2][1] - m[1][2]) / s]
+    } else if m[1][1] > m[2][2] {
+        let s = 2.0 * (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt();
+        [(m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[0][2] - m[2][0]) / s]
+    } else {
+        let s = 2.0 * (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt();
+        [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s]
+    };
+    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+    q.map(|v| v / norm)
 }
 
 /// A grid operation of the Deform tab.
@@ -1379,9 +1330,10 @@ pub(in crate::app) fn grid_operation(session: Session, layer_id: u64, op: GridOp
                 session.fail("Select the knots of the region to refine first");
                 return;
             }
-            let positions: Vec<[f64; 2]> = knots.iter().map(|&(i, j)| field.knot_position(i, j)).collect();
-            let low = [0, 1].map(|d| positions.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min));
-            let high = [0, 1].map(|d| positions.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max));
+            let dims = field.dims();
+            let positions: Vec<[f64; 3]> = knots.iter().map(|knot| field.knot_position3(*knot)).collect();
+            let low: Vec<f64> = (0..dims).map(|d| positions.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min)).collect();
+            let high: Vec<f64> = (0..dims).map(|d| positions.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max)).collect();
             match field.with_region_level(&low, &high) {
                 // Edit the new fine grid right away: it becomes the base (the sum is unchanged).
                 Ok(next) => match next.with_base_swapped(next.levels.len() - 1) {
@@ -1629,7 +1581,6 @@ pub(in crate::app) fn reset_to_file(session: Session, layer_id: u64) {
     if let Some(field) = current_field(session, layer_id) {
         push_undo(session, editor, layer_id, field);
     }
-    editor.clamped.set(None);
     commit(session, editor, layer_id, None, "reset to sidecar");
 }
 
@@ -1641,7 +1592,6 @@ pub(in crate::app) fn zero_field(session: Session, layer_id: u64) {
         return;
     };
     push_undo(session, editor, layer_id, field.clone());
-    editor.clamped.set(None);
     let mut zero = field;
     zero.ctrl_um.values_mut().fill(0.0);
     apply_local(session, editor, layer_id, zero.clone());
@@ -1719,7 +1669,8 @@ pub(in crate::app) struct FieldStatus {
     pub(in crate::app) grid: String,
     pub(in crate::app) fold_bound: f64,
     pub(in crate::app) exceeds: bool,
-    pub(in crate::app) clamped: Option<(usize, usize)>,
+    /// Fraction of the latest motion the fold limit allowed, when it was limited.
+    pub(in crate::app) clamped: Option<f64>,
     pub(in crate::app) unsaved: bool,
     pub(in crate::app) origin: String,
 }
@@ -1729,11 +1680,11 @@ pub(in crate::app) fn field_status(
     editor: DeformationEditor,
     instance_id: &str,
 ) -> Option<FieldStatus> {
+    // The latest motion's limit belongs to the layer whose knots are selected.
     let clamped = editor
-        .clamped
+        .limited
         .get()
-        .filter(|(instance, _, _)| instance == instance_id)
-        .map(|(_, i, j)| (i, j));
+        .filter(|_| editor.selection.with(|selection| selection.as_ref().is_some_and(|(owner, _)| owner == instance_id)));
     session.resources.workspace().layers.with(|layers| {
         let deformation = layers
             .iter()
@@ -1775,8 +1726,8 @@ impl FieldStatus {
                 {self.exceeds.then(|| view! {
                     <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
                 })}
-                {self.clamped.map(|(i, j)| view! {
-                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" knot ({i}, {j}) clamped at the limit")}</span>
+                {self.clamped.map(|fraction| view! {
+                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" motion clamped at {:.0}% (fold limit)", 100.0 * fraction)}</span>
                 })}
             </span>
         }
@@ -1787,14 +1738,14 @@ impl FieldStatus {
         view! {
             <span class="deformation-fold" title=format!(
                 "Largest neighbour coefficient difference over the knot spacing; it bounds every \
-                 Jacobian entry. Edits are clamped at {BSPLINE_MAX_JACOBIAN_ENTRY} so the field cannot fold.")>
+                 Jacobian entry. Edits stop at {BSPLINE_MAX_JACOBIAN_ENTRY} so the field cannot fold.")>
                 {format!("{} ({}{}); fold bound {:.3} (edit limit {BSPLINE_MAX_JACOBIAN_ENTRY})",
                     self.grid, self.origin, if self.unsaved { ", unsaved" } else { "" }, self.fold_bound)}
                 {self.exceeds.then(|| view! {
                     <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
                 })}
-                {self.clamped.map(|(i, j)| view! {
-                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" knot ({i}, {j}) clamped at the limit")}</span>
+                {self.clamped.map(|fraction| view! {
+                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" motion clamped at {:.0}% (fold limit)", 100.0 * fraction)}</span>
                 })}
             </span>
         }

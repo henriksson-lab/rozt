@@ -4,15 +4,56 @@
 
 use crate::app::application::session::Session;
 use crate::app::features::deformation::{
-    add_axis, add_field, apply_numeric_motion, edit_level, grid_levels, missing_axis, current_layer_id, download_field, editable_layer,
-    download_field_with_placement, field_status, grid_operation, pending_grid, redo,
-    refit_report, refit_rigid, reset_pivot, resolve_pending_grid, GridOp,
-    reset_to_file, routing,
-    selection_count, selection_limited, set_selection, undo, zero_field, DeformationEditor,
-    Routing, SelectionEdit,
+    add_axis, add_field, current_layer_id, download_field, download_field_with_placement,
+    edit_level, editable_layer, field_status, grid_levels, grid_operation, missing_axis,
+    pending_grid, pivot_is_custom, redo, refit_report, refit_rigid, reset_pivot, reset_to_file,
+    resolve_pending_grid, rotate_selection, routing, selection_count, set_selection, undo,
+    zero_field, DeformationEditor, GridOp, Routing, SelectionEdit,
 };
 use crate::app::view::ribbon::RibbonGroup;
 use leptos::prelude::*;
+
+/// A compact action menu: a `<select>` whose first option is the menu label; picking an entry
+/// runs `on_pick(value)` and shows the label again. Options are `(value, text, enabled)`.
+#[component]
+fn RibbonMenu<F, P>(
+    label: &'static str,
+    title: &'static str,
+    #[prop(into)] disabled: Signal<bool>,
+    options: F,
+    on_pick: P,
+) -> impl IntoView
+where
+    F: Fn() -> Vec<(String, String, bool)> + Send + Sync + 'static,
+    P: Fn(String) + 'static,
+{
+    view! {
+        <select class="ribbon-menu" aria-label=label title=title disabled=move || disabled.get()
+            on:change=move |ev| {
+                let value = event_target_value(&ev);
+                let select = event_target::<web_sys::HtmlSelectElement>(&ev);
+                select.set_value("");
+                // A focused menu would turn letter keys (A, G, R) into type-ahead picks.
+                let _ = select.blur();
+                if !value.is_empty() {
+                    on_pick(value);
+                }
+            }>
+            <option value="" selected>{format!("{label} ▾")}</option>
+            {move || options().into_iter().map(|(value, text, enabled)| view! {
+                <option value=value disabled=!enabled>{text}</option>
+            }).collect_view()}
+        </select>
+    }
+}
+
+fn entry(value: &str, text: impl Into<String>, enabled: bool) -> (String, String, bool) {
+    (value.to_owned(), text.into(), enabled)
+}
+
+fn check(on: bool, text: &str) -> String {
+    format!("{} {text}", if on { "✓" } else { "\u{2003}" })
+}
 
 /// Instance id of the layer the Deform tools act on: the explicit target if it still exists,
 /// otherwise the first visible displaced layer.
@@ -45,18 +86,20 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                 .any(|layer| layer.instance_id == instance && layer.deformation.is_some())
         })
     };
-    let (dx, dy, angle) = (RwSignal::new(0.0_f64), RwSignal::new(0.0_f64), RwSignal::new(0.0_f64));
+    let custom_angle = RwSignal::new(None::<f64>);
     let act = move |action: fn(Session, u64)| {
         if let Some(layer_id) = layer_id() {
             action(session, layer_id);
         }
     };
+    let no_field = Signal::derive(move || !has_field());
+    let count = move || selection_count(session, editor);
     view! {
         // `display: contents` keeps the ribbon groups laid out as direct children of the ribbon
         // body while giving tests and styles one container for the Deform controls.
         <div class="deformation-controls deform-ribbon" style="display: contents">
             <RibbonGroup label="Layer">
-                <select aria-label="Layer to deform" on:change=move |ev| {
+                <select aria-label="Layer to deform" style="max-width:15em" on:change=move |ev| {
                     let value = event_target_value(&ev);
                     editor.set_target((!value.is_empty()).then_some(value));
                 }>
@@ -73,133 +116,203 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                         }).collect_view()
                     }}
                 </select>
-                <button class="plain-button" title="Give this layer a zero displacement field over its extent"
-                    disabled=move || session.readonly() || layer_id().is_none() || has_field()
-                    on:click=move |_| act(add_field)>"Add field"</button>
+                {move || (!(has_field() || layer_id().is_none())).then(|| view! {
+                    <button class="plain-button" title="Give this layer a zero displacement field over its extent"
+                        disabled=move || session.readonly() on:click=move |_| act(add_field)>"Add field"</button>
+                })}
             </RibbonGroup>
             <RibbonGroup label="Edit">
-                <label title="Drag knots in a pane whose axes are the field's axes. 2D panes follow the pointer; the server 3D view updates on release."><input type="checkbox"
-                    prop:checked=move || editor.editing() disabled=move || !has_field()
-                    on:change=move |ev| editor.set_editing(event_target_checked(&ev))/>"Edit knots"</label>
-            </RibbonGroup>
-            <RibbonGroup label="Select">
-                <label title="Drag a rectangle to select knots (Shift adds, Ctrl toggles, Esc clears); click a knot to select it">
-                    <input type="checkbox" prop:checked=move || editor.select_mode() disabled=move || !has_field()
-                        on:change=move |ev| editor.set_select_mode(event_target_checked(&ev))/>"Select"</label>
-                {[("All", SelectionEdit::All), ("None", SelectionEdit::None), ("Invert", SelectionEdit::Invert),
-                  ("Grow", SelectionEdit::Grow), ("Shrink", SelectionEdit::Shrink)].into_iter().map(|(label, edit)| view! {
-                    <button class="plain-button" disabled=move || !has_field()
-                        on:click=move |_| set_selection(session, edit)>{label}</button>
-                }).collect_view()}
-                <span class="ribbon-note deformation-selection-count">{move || format!("{} selected", selection_count(session, editor))}</span>
+                <label class="ribbon-check" title="Show knot handles and edit them. Click selects (Shift adds, Ctrl toggles), drag a knot moves the selection, drag on empty space draws a selection rectangle, A = all, Alt+A or Esc = none, G / R = move / rotate, Ctrl+Z = undo">
+                    <input type="checkbox" aria-label="Edit knots"
+                        prop:checked=move || editor.editing() disabled=move || !has_field()
+                        on:change=move |ev| editor.set_editing(event_target_checked(&ev))/>"Edit knots"</label>
+                <RibbonMenu label="Select" title="Select knots (A = all, Alt+A or Esc = none)" disabled=no_field
+                    options=move || {
+                        let any = count() > 0;
+                        vec![
+                            entry("all", "All (A)", true),
+                            entry("none", "None (Alt+A, Esc)", any),
+                            entry("invert", "Invert", true),
+                            entry("grow", "Grow", any),
+                            entry("shrink", "Shrink", any),
+                            entry("z", "Extend through all z layers", any),
+                            entry("y", "Extend through all y layers", any),
+                            entry("x", "Extend through all x layers", any),
+                        ]
+                    }
+                    on_pick=move |value: String| {
+                        let edit = match value.as_str() {
+                            "all" => SelectionEdit::All,
+                            "none" => SelectionEdit::None,
+                            "invert" => SelectionEdit::Invert,
+                            "grow" => SelectionEdit::Grow,
+                            "shrink" => SelectionEdit::Shrink,
+                            "x" => SelectionEdit::AllLayers(0),
+                            "y" => SelectionEdit::AllLayers(1),
+                            _ => SelectionEdit::AllLayers(2),
+                        };
+                        set_selection(session, edit);
+                    }/>
+                <span class="ribbon-note deformation-selection-count"
+                    title="Selecting every knot moves the whole layer exactly (any angle); otherwise the selected knots move">
+                    {move || {
+                        let n = count();
+                        let whole = matches!(routing(session, editor), Some(Routing::Rigid));
+                        match n {
+                            0 => "no knots selected".to_owned(),
+                            1 => "1 knot selected".to_owned(),
+                            n if whole => format!("{n} knots (whole layer)"),
+                            n => format!("{n} knots selected"),
+                        }
+                    }}</span>
             </RibbonGroup>
             <RibbonGroup label="Transform">
-                <label class="ribbon-number" title="Translation along the field's first axis">"dx"
-                    <input type="number" step="10" style="width:5em" aria-label="Move knots dx" prop:value=move || dx.get().to_string()
-                        on:change=move |ev| dx.set(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
-                <label class="ribbon-number" title="Translation along the field's second axis">"dy"
-                    <input type="number" step="10" style="width:5em" aria-label="Move knots dy" prop:value=move || dy.get().to_string()
-                        on:change=move |ev| dy.set(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
-                <button class="plain-button" disabled=move || selection_count(session, editor) == 0
-                    on:click=move |_| apply_numeric_motion(session, [dx.get_untracked(), dy.get_untracked()], 0.0)>"Move"</button>
-                <label class="ribbon-number" title="Rotation about the pivot, degrees from the field's first axis towards its second">"angle°"
-                    <input type="number" step="1" style="width:4em" aria-label="Rotate knots angle" prop:value=move || angle.get().to_string()
-                        on:change=move |ev| angle.set(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
-                <button class="plain-button" disabled=move || selection_count(session, editor) == 0
-                    on:click=move |_| apply_numeric_motion(session, [0.0, 0.0], angle.get_untracked())>"Rotate"</button>
-                <button class="plain-button" title="Put the gizmo back at the selection's centroid (Alt-drag its centre to move it)"
-                    on:click=move |_| reset_pivot(editor)>"Reset pivot"</button>
-                <span class="ribbon-note deformation-routing" style="font-size:smaller"
-                    title="Moving every knot at once moves the whole layer exactly (any angle); otherwise the selected knots move">
-                    {move || match routing(session, editor) {
-                        Some(Routing::Rigid) => "whole layer",
-                        Some(Routing::Knots) => "selected knots",
-                        None => "",
-                    }}</span>
-                {move || selection_limited(editor).map(|fraction| view! {
-                    <span class="ribbon-note deformation-clamped" style="color:#e8a33d">
+                <RibbonMenu label="Rotate" title="Rotate the selection about the rotation centre, counter-clockwise in the last pane the pointer was over (XY by default)"
+                    disabled=Signal::derive(move || count() == 0)
+                    options=move || ["+90", "-90", "180", "+45", "-45", "+15", "-15", "+5", "-5"]
+                        .into_iter().map(|angle| entry(angle, format!("{angle}°"), true))
+                        .chain([entry("custom", "Custom…", true)]).collect()
+                    on_pick=move |value: String| {
+                        if value == "custom" {
+                            custom_angle.set(Some(custom_angle.get_untracked().unwrap_or(10.0)));
+                        } else if let Ok(angle) = value.parse::<f64>() {
+                            rotate_selection(session, angle);
+                        }
+                    }/>
+                {move || custom_angle.get().map(|angle| view! {
+                    <label class="ribbon-number">
+                        <input type="number" step="1" aria-label="Custom rotation degrees" style="width:4em"
+                            prop:value=angle.to_string()
+                            on:change=move |ev| custom_angle.set(Some(event_target_value(&ev).parse().unwrap_or(0.0)))/>"°"</label>
+                    <button class="plain-button" on:click=move |_| {
+                        if let Some(angle) = custom_angle.get_untracked() {
+                            rotate_selection(session, angle);
+                        }
+                        custom_angle.set(None);
+                    }>"Rotate"</button>
+                })}
+                <label class="ribbon-number" title="Proportional editing: unselected knots within this many knot spacings move along, with a smooth falloff (0 = off). Larger radii keep the field smooth, so moves go further before the fold limit.">
+                    "Falloff"
+                    <input type="number" min="0" max="8" step="0.5" style="width:3.5em" aria-label="Proportional editing radius"
+                        prop:value=move || editor.falloff().to_string()
+                        on:change=move |ev| editor.set_falloff(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
+                <button class="plain-button deformation-pivot"
+                    title="Rotation centre (the cross in the gizmo): the selection centre unless moved. Alt-drag the gizmo centre to move it; click here to put it back."
+                    disabled=move || !pivot_is_custom(editor)
+                    on:click=move |_| reset_pivot(editor)>
+                    {move || if pivot_is_custom(editor) { "Pivot: custom ⟲" } else { "Pivot: selection centre" }}</button>
+                {move || editor.limited().map(|fraction| view! {
+                    <span class="ribbon-note deformation-clamped" style="color:#e8a33d"
+                        title="The fold limit stopped the motion; a larger falloff radius or a finer grid allows larger local moves">
                         {format!("clamped at {:.0}% (fold limit)", 100.0 * fraction)}</span>
                 })}
             </RibbonGroup>
             <RibbonGroup label="Grid">
-                {[(GridOp::Refine, "Halve the knot spacing; the field is unchanged (exact)"),
-                  (GridOp::Coarsen, "Double the knot spacing (least-squares fit); shows the change before applying"),
-                  (GridOp::Extend, "Add a zero knot on every side (exact)"),
-                  (GridOp::Crop, "Remove the outer knots; shows the change before applying")]
-                    .into_iter().map(|(op, title)| view! {
-                        <button class="plain-button" title=title disabled=move || !has_field()
-                            on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, op) }>{op.label()}</button>
-                    }).collect_view()}
-                <button class="plain-button" title="Add a finer grid (half the spacing) over the selected knots and edit it (exact until its knots move)"
-                    disabled=move || !has_field() || selection_count(session, editor) == 0
-                    on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, GridOp::RefineRegion) }>"Refine region"</button>
+                <RibbonMenu label="Grid" title="Change the control grid" disabled=no_field
+                    options=move || {
+                        let selected = count() > 0;
+                        let mut items = vec![
+                            entry("refine", "Refine ×2 (exact)", true),
+                            entry("coarsen", "Coarsen ×2 (preview)", true),
+                            entry("region", "Refine region (selected knots)", selected),
+                            entry("extend", "Extend by one knot (exact)", true),
+                            entry("crop", "Crop outer knots (preview)", true),
+                        ];
+                        if let Some(axis) = instance().and_then(|instance| missing_axis(session, &instance)) {
+                            items.push(entry("axis", format!("Add {axis} knots (exact)"), true));
+                        }
+                        let grids = instance().map(|instance| grid_levels(session, &instance)).unwrap_or_default();
+                        for index in 1..grids.len() {
+                            items.push(entry(&format!("edit{index}"), format!("Edit level {index}: {}", grids[index]), true));
+                            items.push(entry(&format!("merge{index}"), format!("Merge level {index} (preview)"), true));
+                            items.push(entry(&format!("remove{index}"), format!("Remove level {index} (preview)"), true));
+                        }
+                        items
+                    }
+                    on_pick=move |value: String| {
+                        let Some(id) = layer_id() else { return };
+                        let level = |prefix: &str| value.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok()).map(|n| n - 1);
+                        match value.as_str() {
+                            "refine" => grid_operation(session, id, GridOp::Refine),
+                            "coarsen" => grid_operation(session, id, GridOp::Coarsen),
+                            "region" => grid_operation(session, id, GridOp::RefineRegion),
+                            "extend" => grid_operation(session, id, GridOp::Extend),
+                            "crop" => grid_operation(session, id, GridOp::Crop),
+                            "axis" => add_axis(session, id),
+                            _ => {
+                                if let Some(level) = level("edit") {
+                                    edit_level(session, id, level);
+                                } else if let Some(level) = level("merge") {
+                                    grid_operation(session, id, GridOp::MergeLevel(level));
+                                } else if let Some(level) = level("remove") {
+                                    grid_operation(session, id, GridOp::RemoveLevel(level));
+                                }
+                            }
+                        }
+                    }/>
                 {move || {
                     let grids = instance().map(|instance| grid_levels(session, &instance)).unwrap_or_default();
                     (grids.len() > 1).then(|| view! {
-                        <span class="deformation-levels ribbon-note">
-                            {grids.into_iter().enumerate().map(|(index, text)| if index == 0 {
-                                view! { <span class="deformation-level" data-level="0">{format!("editing: {text}")}</span> }.into_any()
-                            } else {
-                                let level = index - 1;
-                                view! {
-                                    <span class="deformation-level" data-level=index.to_string()>
-                                        {format!(" | level {index}: {text} ")}
-                                        <button class="plain-button" title="Edit this grid (the sum is unchanged)"
-                                            on:click=move |_| if let Some(id) = layer_id() { edit_level(session, id, level) }>"Edit"</button>
-                                        <button class="plain-button" title="Refit this grid into the edited grid (previewed)"
-                                            on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, GridOp::MergeLevel(level)) }>"Merge"</button>
-                                        <button class="plain-button" title="Remove this grid (previewed)"
-                                            on:click=move |_| if let Some(id) = layer_id() { grid_operation(session, id, GridOp::RemoveLevel(level)) }>"Remove"</button>
-                                    </span>
-                                }.into_any()
-                            }).collect_view()}
-                        </span>
+                        <span class="deformation-levels ribbon-note" title=grids.join("\n")>
+                            {format!("editing {}", grids[0])}</span>
                     })
                 }}
-                {move || instance().and_then(|instance| missing_axis(session, &instance)).map(|axis| view! {
-                    <button class="plain-button" title=format!("Give the field a {axis} axis: knots along {axis} with a {axis} displacement component (exact: the field is unchanged until a knot moves)")
-                        on:click=move |_| if let Some(id) = layer_id() { add_axis(session, id) }>{format!("Add {axis} knots")}</button>
-                })}
                 {move || instance().and_then(|instance| pending_grid(editor, &instance)).map(|pending| view! {
                     <span class="ribbon-note deformation-pending">{pending.summary()}</span>
                     <button class="plain-button" on:click=move |_| if let Some(id) = layer_id() { resolve_pending_grid(session, id, true) }>"Apply"</button>
                     <button class="plain-button" on:click=move |_| if let Some(id) = layer_id() { resolve_pending_grid(session, id, false) }>"Cancel"</button>
                 })}
             </RibbonGroup>
-            <RibbonGroup label="Display">
-                <label><input type="checkbox" prop:checked=move || editor.show_knots()
-                    on:change=move |ev| editor.set_show_knots(event_target_checked(&ev))/>"Knots"</label>
-                <label><input type="checkbox" prop:checked=move || editor.show_arrows()
-                    on:change=move |ev| editor.set_show_arrows(event_target_checked(&ev))/>"Arrows"</label>
-                <label class="ribbon-number" title="Tint warped pixels by |D| (0 = off)">"|D| tint µm"
-                    <input type="number" min="0" step="25" style="width:4.5em" aria-label="Displacement tint scale"
-                        prop:value=move || editor.tint_um().to_string()
-                        on:change=move |ev| {
-                            let value = event_target_value(&ev).parse::<f32>().unwrap_or(0.0).max(0.0);
-                            editor.set_tint_um(value);
-                        }/></label>
-                <label class="ribbon-number">"Knot size"
-                    <input type="number" min="0.25" max="4" step="0.25" style="width:4em" aria-label="Knot size"
-                        prop:value=move || editor.knot_size().to_string()
-                        on:change=move |ev| {
-                            let value = event_target_value(&ev).parse::<f64>().unwrap_or(1.0).clamp(0.25, 4.0);
-                            editor.set_knot_size(value);
-                        }/></label>
-            </RibbonGroup>
             <RibbonGroup label="History">
-                <button class="plain-button" disabled=move || layer_id().is_none_or(|id| !editor.can_undo(session, id))
+                <button class="plain-button" title="Undo (Ctrl+Z)" disabled=move || layer_id().is_none_or(|id| !editor.can_undo(session, id))
                     on:click=move |_| act(undo)>"Undo"</button>
-                <button class="plain-button" disabled=move || layer_id().is_none_or(|id| !editor.can_redo(session, id))
+                <button class="plain-button" title="Redo (Ctrl+Shift+Z)" disabled=move || layer_id().is_none_or(|id| !editor.can_redo(session, id))
                     on:click=move |_| act(redo)>"Redo"</button>
-                <button class="plain-button" title="Reload the dataset's bspline_displacement_v1 sidecar"
-                    disabled=move || !has_field() on:click=move |_| act(reset_to_file)>"Reset to file"</button>
-                <button class="plain-button" disabled=move || !has_field() on:click=move |_| act(zero_field)>"Zero"</button>
-                <button class="plain-button" title="Download the edited control grid (bspline_displacement_v1)"
-                    disabled=move || !has_field() on:click=move |_| act(download_field)>"Download JSON"</button>
-                <button class="plain-button" title="Move the rigid part of the displacement (least-squares fit at interior knots) into the layer's placement and keep the rest in the knots. Rarely needed; one undoable step."
-                    disabled=move || !has_field() on:click=move |_| act(refit_rigid)>"Refit rigid"</button>
-                <button class="plain-button" title="Download the control grid and the layer's rigid placement in one JSON"
-                    disabled=move || !has_field() on:click=move |_| act(download_field_with_placement)>"Download + placement"</button>
+                <RibbonMenu label="More" title="Reset, refit and download" disabled=no_field
+                    options=move || vec![
+                        entry("reset", "Reset to file", true),
+                        entry("zero", "Zero all knots", true),
+                        entry("refit", "Refit rigid (move the rigid part into the placement)", true),
+                        entry("download", "Download field JSON", true),
+                        entry("placement", "Download field + placement JSON", true),
+                    ]
+                    on_pick=move |value: String| match value.as_str() {
+                        "reset" => act(reset_to_file),
+                        "zero" => act(zero_field),
+                        "refit" => act(refit_rigid),
+                        "download" => act(download_field),
+                        _ => act(download_field_with_placement),
+                    }/>
+            </RibbonGroup>
+            <RibbonGroup label="Display">
+                <RibbonMenu label="Display" title="Knot handles, displacement arrows, |D| tint and handle size" disabled=Signal::derive(|| false)
+                    options=move || {
+                        let tint = editor.tint_um();
+                        let size = editor.knot_size();
+                        let mut items = vec![
+                            entry("knots", check(editor.show_knots(), "Knots"), true),
+                            entry("arrows", check(editor.show_arrows(), "Arrows"), true),
+                        ];
+                        for value in [0.0_f32, 100.0, 250.0, 500.0] {
+                            let text = if value == 0.0 { "|D| tint off".to_owned() } else { format!("|D| tint {value:.0} µm") };
+                            items.push(entry(&format!("tint{value}"), check(tint == value, &text), true));
+                        }
+                        for value in [0.5_f64, 1.0, 1.5, 2.0] {
+                            items.push(entry(&format!("size{value}"), check(size == value, &format!("Knot size {value}")), true));
+                        }
+                        items
+                    }
+                    on_pick=move |value: String| {
+                        if value == "knots" {
+                            editor.set_show_knots(!editor.show_knots_untracked());
+                        } else if value == "arrows" {
+                            editor.set_show_arrows(!editor.show_arrows_untracked());
+                        } else if let Some(tint) = value.strip_prefix("tint").and_then(|v| v.parse::<f32>().ok()) {
+                            editor.set_tint_um(tint);
+                        } else if let Some(size) = value.strip_prefix("size").and_then(|v| v.parse::<f64>().ok()) {
+                            editor.set_knot_size(size);
+                        }
+                    }/>
             </RibbonGroup>
             <RibbonGroup label="Field">
                 <span class="ribbon-note">{move || match instance() {

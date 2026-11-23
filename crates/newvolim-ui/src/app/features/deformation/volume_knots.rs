@@ -1,29 +1,11 @@
-//! Knots of three-axis displacement fields. Every orthogonal pane shows the knot layer nearest
-//! its cut along the pane's normal axis; a knot is dragged in the pane plane while its displayed
-//! position along the normal is kept. Two-axis fields use the in-plane tools of the parent module.
+//! Knot glyphs of three-axis displacement fields. Every orthogonal pane shows the knot layer
+//! nearest its cut along the pane's normal axis; editing goes through the selection module.
 
-use super::{apply_local, commit, editable_layer, push_undo, reference_layer, DeformationEditor, KnotGlyph, LayerFrame};
-use crate::app::application::session::Session;
-use crate::app::services::plane_viewport::PlaneViewport;
-use crate::plane_warp::{displayed_position3, solve_knot3_fold_safe};
-use leptos::prelude::*;
-use newvolim_protocol::{BSplineDisplacementV1, KnotIndex, LayerChannelSummary, OrthogonalPlane as Plane};
+use crate::app::features::deformation::{KnotGlyph, LayerFrame};
+use crate::plane_warp::displayed_position3;
+use newvolim_protocol::{KnotIndex, LayerChannelSummary, OrthogonalPlane as Plane};
 
 const MAX_DRAWN_KNOTS: usize = 4096;
-
-#[derive(Clone, Debug)]
-pub(super) struct VolumeKnotDrag {
-    layer_id: u64,
-    instance: String,
-    pointer_id: i32,
-    plane: Plane,
-    knot: KnotIndex,
-    start: BSplineDisplacementV1,
-    /// Displayed knot minus pointer at the start, along the field axes. For the axis the pane
-    /// cuts, the pointer coordinate is the cut, so the knot keeps its displayed depth.
-    offset: [f64; 3],
-    moved: bool,
-}
 
 /// Field-axis coordinates of a pane point (third 0 for two axes).
 fn field_point(frame: LayerFrame, axes: &[usize], pane: [f64; 2]) -> [f64; 3] {
@@ -93,130 +75,4 @@ pub(super) fn glyphs(
         }
     }
     Some(out)
-}
-
-/// Start dragging a knot of a three-axis field. `None` = not a three-axis field here.
-pub(super) fn begin(
-    session: Session,
-    editor: DeformationEditor,
-    plane: Plane,
-    viewport: PlaneViewport,
-    at: [f64; 2],
-    pointer_id: i32,
-) -> Option<bool> {
-    let layers = session.resources.workspace().layers.get_untracked();
-    let target = editor.target.get_untracked();
-    let layer = editable_layer(&layers, target.as_deref())?;
-    let reference = reference_layer(&layers)?;
-    let field = layer.deformation.as_ref()?.field.clone();
-    let axes = field.field_axes().ok()?;
-    if axes.len() != 3 {
-        return None;
-    }
-    let (glyphs, _) = super::glyphs(layer, reference, plane, viewport.cut, viewport.unclipped_bounds())?;
-    let radius = viewport.isotropic_pixel_radius(9.0);
-    let hit = glyphs
-        .into_iter()
-        .map(|glyph| ((glyph.handle[0] - at[0]).hypot(glyph.handle[1] - at[1]), glyph))
-        .filter(|(distance, _)| *distance <= radius)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, glyph)| [glyph.j, glyph.i, glyph.k]);
-    let Some(knot) = hit else {
-        return Some(false);
-    };
-    let frame = LayerFrame::new(layer, reference, plane, viewport.cut);
-    let pointer = field_point(frame, &axes, at);
-    let shown = displayed_position3(&field, field.knot_position3(knot));
-    editor.volume_drag.set_value(Some(VolumeKnotDrag {
-        layer_id: layer.layer_id,
-        instance: layer.instance_id.clone(),
-        pointer_id,
-        plane,
-        knot,
-        start: field,
-        offset: std::array::from_fn(|d| shown[d] - pointer[d]),
-        moved: false,
-    }));
-    editor.hovered.set(Some((layer.layer_id, knot[1], knot[0])));
-    Some(true)
-}
-
-/// Continue a three-axis knot drag. Returns true if the event belonged to one.
-pub(super) fn drag(
-    session: Session,
-    editor: DeformationEditor,
-    plane: Plane,
-    viewport: Option<PlaneViewport>,
-    at: [f64; 2],
-    pointer_id: i32,
-) -> bool {
-    let Some(mut drag) = editor.volume_drag.get_value() else {
-        return false;
-    };
-    if drag.pointer_id != pointer_id || drag.plane != plane {
-        return true;
-    }
-    let Some(viewport) = viewport else {
-        return true;
-    };
-    let layers = session.resources.workspace().layers.get_untracked();
-    let (Some(layer), Some(reference)) = (
-        layers.iter().find(|layer| layer.layer_id == drag.layer_id),
-        reference_layer(&layers),
-    ) else {
-        return true;
-    };
-    let Ok(axes) = drag.start.field_axes() else {
-        return true;
-    };
-    let frame = LayerFrame::new(layer, reference, plane, viewport.cut);
-    let pointer = field_point(frame, &axes, at);
-    let target: [f64; 3] = std::array::from_fn(|d| pointer[d] + drag.offset[d]);
-    let (field, clamped) = solve_knot3_fold_safe(&drag.start, drag.knot, target);
-    let held = clamped.then(|| (drag.instance.clone(), drag.knot[1], drag.knot[0]));
-    if editor.clamped.get_untracked() != held {
-        editor.clamped.set(held);
-    }
-    drag.moved = true;
-    editor.volume_drag.set_value(Some(drag.clone()));
-    apply_local(session, editor, drag.layer_id, field);
-    true
-}
-
-/// Finish a three-axis knot drag: record the start grid for Undo and commit.
-pub(super) fn end(session: Session, editor: DeformationEditor, pointer_id: i32) -> bool {
-    let Some(drag) = editor.volume_drag.get_value() else {
-        return false;
-    };
-    if drag.pointer_id != pointer_id {
-        return true;
-    }
-    editor.volume_drag.set_value(None);
-    if !drag.moved {
-        return true;
-    }
-    let current = session
-        .resources
-        .workspace()
-        .layers
-        .get_untracked()
-        .iter()
-        .find(|layer| layer.layer_id == drag.layer_id)
-        .and_then(|layer| layer.deformation.as_ref())
-        .map(|deformation| deformation.field.clone());
-    if let Some(field) = current {
-        push_undo(session, editor, drag.layer_id, drag.start);
-        commit(session, editor, drag.layer_id, Some(field), "knot drag");
-    }
-    true
-}
-
-/// Abandon a three-axis knot drag, restoring its start grid.
-pub(super) fn cancel(session: Session, editor: DeformationEditor) {
-    if let Some(drag) = editor.volume_drag.get_value() {
-        editor.volume_drag.set_value(None);
-        if drag.moved {
-            apply_local(session, editor, drag.layer_id, drag.start);
-        }
-    }
 }

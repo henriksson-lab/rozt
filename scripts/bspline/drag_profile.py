@@ -26,7 +26,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import browser_fetch_regression as browser  # noqa: E402
 import retained_2d_acceptance as acc  # noqa: E402
-from bspline_browser_acceptance import HARDWARE_ARGS, knot_handles, open_deform_tab  # noqa: E402
+from bspline_browser_acceptance import HARDWARE_ARGS, knot_handles, open_deform_tab, set_falloff  # noqa: E402
 
 COUNTERS = ("warpVolumeUploads", "warpFieldUploads", "warpDrawCalls", "textureUploads")
 
@@ -39,6 +39,8 @@ def main() -> int:
     parser.add_argument("--delta", type=float, nargs=2, default=[40.0, -25.0])
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--layer", help="instance id to edit (Deform tab layer picker)")
+    parser.add_argument("--falloff", type=float, default=2.0,
+                        help="proportional editing radius in knot spacings (the UI default is 2)")
     parser.add_argument("--width", type=int, default=1600)
     parser.add_argument("--height", type=int, default=985)
     parser.add_argument("--timeout", type=float, default=90.0)
@@ -64,6 +66,7 @@ def main() -> int:
         client.command("Page.navigate", {"url": f"{origin}/?sharedView={arguments.shared_view}"})
         report["ready"] = acc.wait_until_ready(client, arguments.timeout)
         report["deformTab"] = open_deform_tab(client)
+        set_falloff(client, arguments.falloff)
         if arguments.layer:
             acc.evaluate(client, f"""(() => {{ const s=document.querySelector('select[aria-label="Layer to deform"]');
               s.value={json.dumps(arguments.layer)}; s.dispatchEvent(new Event('change',{{bubbles:true}})); }})()""")

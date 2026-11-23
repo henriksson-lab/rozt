@@ -1199,6 +1199,137 @@ impl BSplineDisplacementV1 {
         (residual, rotation, t, change)
     }
 
+    /// Weighted least-squares rigid motion `A(x) = R x + t` of the displayed mapping
+    /// `x -> x + D(x)` at the knots, for two- or three-axis fields (Horn's quaternion method; the
+    /// rotation is about the third axis only for two-axis fields). Only interior knots count when
+    /// at least three remain (the outer layers are pulled towards zero by the implicit zero knots).
+    /// Returns `(R, t, q)` with R in field-axis order and `q` its unit quaternion `[x, y, z, w]`
+    /// in the same order.
+    pub fn rigid_fit3(&self) -> ([[f64; 3]; 3], [f64; 3], [f64; 4]) {
+        let dims = self.dims();
+        let counts = self.counts();
+        let interior_ok = (0..dims).all(|d| counts[d] > 2);
+        let interior: Vec<KnotIndex> = self
+            .knots()
+            .filter(|knot| (0..dims).all(|d| knot[d] > 0 && knot[d] + 1 < counts[d]))
+            .collect();
+        let knots: Vec<KnotIndex> = if interior_ok && interior.len() >= 3 { interior } else { self.knots().collect() };
+        let pairs: Vec<([f64; 3], [f64; 3])> = knots
+            .iter()
+            .map(|knot| {
+                let x = self.knot_position3(*knot);
+                let d = self.displacement3(x);
+                (x, std::array::from_fn(|c| x[c] + d[c]))
+            })
+            .collect();
+        let n = pairs.len().max(1) as f64;
+        let cx: [f64; 3] = std::array::from_fn(|c| pairs.iter().map(|p| p.0[c]).sum::<f64>() / n);
+        let cy: [f64; 3] = std::array::from_fn(|c| pairs.iter().map(|p| p.1[c]).sum::<f64>() / n);
+        let mut cov = [[0.0_f64; 3]; 3];
+        for (x, y) in &pairs {
+            for a in 0..3 {
+                for b in 0..3 {
+                    cov[a][b] += (x[a] - cx[a]) * (y[b] - cy[b]);
+                }
+            }
+        }
+        if dims == 2 {
+            // Rotation about the (absent) third axis only.
+            for a in 0..3 {
+                cov[2][a] = 0.0;
+                cov[a][2] = 0.0;
+            }
+        }
+        let [[sxx, sxy, sxz], [syx, syy, syz], [szx, szy, szz]] = cov;
+        let mut m = [
+            [sxx + syy + szz, syz - szy, szx - sxz, sxy - syx],
+            [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
+            [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
+            [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+        ];
+        // Jacobi eigen-decomposition of the symmetric 4x4 matrix.
+        let mut v = [[0.0_f64; 4]; 4];
+        for (i, row) in v.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        for _ in 0..64 {
+            let (mut p, mut q, mut largest) = (0, 1, 0.0_f64);
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    if m[i][j].abs() > largest {
+                        (p, q, largest) = (i, j, m[i][j].abs());
+                    }
+                }
+            }
+            if largest < 1e-18 * (1.0 + m.iter().map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).sum::<f64>()) {
+                break;
+            }
+            let theta = 0.5 * (2.0 * m[p][q]).atan2(m[q][q] - m[p][p]);
+            let (sin, cos) = theta.sin_cos();
+            for k in 0..4 {
+                let (mkp, mkq) = (m[k][p], m[k][q]);
+                m[k][p] = cos * mkp - sin * mkq;
+                m[k][q] = sin * mkp + cos * mkq;
+            }
+            for k in 0..4 {
+                let (mpk, mqk) = (m[p][k], m[q][k]);
+                m[p][k] = cos * mpk - sin * mqk;
+                m[q][k] = sin * mpk + cos * mqk;
+            }
+            for row in v.iter_mut() {
+                let (vp, vq) = (row[p], row[q]);
+                row[p] = cos * vp - sin * vq;
+                row[q] = sin * vp + cos * vq;
+            }
+        }
+        let best = (0..4).max_by(|a, b| m[*a][*a].total_cmp(&m[*b][*b])).unwrap_or(0);
+        let (w, x, y, z) = (v[0][best], v[1][best], v[2][best], v[3][best]);
+        let norm = (w * w + x * x + y * y + z * z).sqrt().max(1e-300);
+        let (w, x, y, z) = (w / norm, x / norm, y / norm, z / norm);
+        let rotation = [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ];
+        let t: [f64; 3] = std::array::from_fn(|a| cy[a] - (0..3).map(|b| rotation[a][b] * cx[b]).sum::<f64>());
+        (rotation, t, [x, y, z, w])
+    }
+
+    /// [`refit_rigid`](Self::refit_rigid) for two- or three-axis fields: `region` gives
+    /// `[low, high]` per field axis. Returns `(D', R, t, q, max change)`.
+    pub fn refit_rigid3(&self, region: &[[f64; 2]]) -> (Self, [[f64; 3]; 3], [f64; 3], [f64; 4], f64) {
+        let (rotation, t, q) = self.rigid_fit3();
+        let dims = self.dims();
+        let inverse = |p: [f64; 3]| -> [f64; 3] {
+            let d: [f64; 3] = std::array::from_fn(|a| p[a] - t[a]);
+            std::array::from_fn(|b| (0..3).map(|a| rotation[a][b] * d[a]).sum::<f64>())
+        };
+        let target = |p: [f64; 3]| -> [f64; 3] {
+            let x = inverse(p);
+            let d = self.displacement3(x);
+            std::array::from_fn(|c| if c < dims { x[c] + d[c] - p[c] } else { 0.0 })
+        };
+        let samples: Vec<Vec<f64>> = (0..dims)
+            .map(|d| {
+                let per = if dims == 3 { 2.0 } else { 4.0 };
+                let step = self.spacing_um[d] / per;
+                let count = ((region[d][1] - region[d][0]) / step).ceil().max(1.0) as usize + 1;
+                (0..count).map(|k| (region[d][0] + k as f64 * step).min(region[d][1])).collect()
+            })
+            .collect();
+        let mut residual = self.fit_onto(&samples, |p| {
+            let (wanted, levels) = (target(p), self.levels_displacement3(p));
+            std::array::from_fn(|c| wanted[c] - levels[c])
+        });
+        residual.clamp_to_fold_limit();
+        let mut change = 0.0_f64;
+        for p in Self::sample_points(&samples) {
+            let (fitted, wanted) = (residual.displacement3(p), target(p));
+            change = change.max((0..3).map(|c| (fitted[c] - wanted[c]).powi(2)).sum::<f64>().sqrt());
+        }
+        (residual, rotation, t, q, change)
+    }
+
     /// A three-axis field equal to this two-axis field over `[min, max]` along a new third axis
     /// `axis`: the grid is copied to every knot layer (exact where the third axis's four taps are
     /// inside the grid, which covers `[min, max]` by construction) and the new component is zero.
@@ -1808,6 +1939,47 @@ mod tests {
         let fine = edited.refined();
         assert_eq!(fine.levels, edited.levels);
         assert!(edited.max_difference(&fine) < 1e-9);
+    }
+
+    #[test]
+    fn three_axis_refit_rigid_recovers_a_rotation_about_a_tilted_axis() {
+        let flat = BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [16_000.0, 16_000.0], [2_000.0, 2_000.0]);
+        let mut field = flat.with_added_axis(2, 0.0, 8_000.0, 2_000.0).unwrap();
+        // x + D(x) = R x + t with R a small rotation about (1, 1, 2)/|.| at every knot.
+        let axis = [1.0_f64, 1.0, 2.0];
+        let length = (axis.iter().map(|v| v * v).sum::<f64>()).sqrt();
+        let half = 0.5 * 0.02_f64;
+        let q = [axis[0] / length * half.sin(), axis[1] / length * half.sin(), axis[2] / length * half.sin(), half.cos()];
+        let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+        let r = [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ];
+        let t = [80.0, -60.0, 40.0];
+        let centre = [8_000.0, 8_000.0, 4_000.0];
+        for knot in field.knots().collect::<Vec<_>>() {
+            let p = field.knot_position3(knot);
+            let c: [f64; 3] = std::array::from_fn(|a| p[a] - centre[a]);
+            let moved: [f64; 3] = std::array::from_fn(|a| centre[a] + (0..3).map(|b| r[a][b] * c[b]).sum::<f64>() + t[a]);
+            field.set_control3(knot, std::array::from_fn(|a| moved[a] - p[a]));
+        }
+        let (fitted, _, fitted_q, ) = field.rigid_fit3();
+        for a in 0..3 {
+            for b in 0..3 {
+                assert!((fitted[a][b] - r[a][b]).abs() < 2e-3, "{fitted:?} vs {r:?}");
+            }
+        }
+        let dot = (0..4).map(|k| fitted_q[k] * q[k]).sum::<f64>().abs();
+        assert!(dot > 0.999_99, "{fitted_q:?} vs {q:?}");
+        let lo = field.knot_position3([1, 1, 1]);
+        let hi = field.knot_position3([field.nx() - 2, field.ny() - 2, field.nz() - 2]);
+        let region: Vec<[f64; 2]> = (0..3).map(|d| [lo[d], hi[d]]).collect();
+        let (residual, _, _, _, change) = field.refit_rigid3(&region);
+        let [a, b, c] = residual.max_abs_control3();
+        let [oa, ob, oc] = field.max_abs_control3();
+        assert!(change < 0.05 * oa.max(ob).max(oc), "change {change}");
+        assert!(a.max(b).max(c) < oa.max(ob).max(oc), "residual {a} {b} {c}");
     }
 
     #[test]

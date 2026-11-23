@@ -534,16 +534,15 @@ or rotate about the pivot); one solve handles 1..N knots in two or three compone
 every knot routes to the rigid placement (exact, unlimited); otherwise the coefficients of the
 moved knots are solved and the motion is scaled back as a whole at the fold limit ("clamped at
 N%").
-- **Proportional editing (falloff).** A radius (in knot spacings, ribbon number, 0 = off; mouse
-  wheel during a drag changes it) moves unselected knots within that distance by a smooth weight
+- **Proportional editing (falloff).** A radius (in knot spacings, ribbon number, default 2,
+  0 = off) moves unselected knots within that distance by a smooth weight
   (cubic falloff `w = (1 - (d/r)^2)^2` of the selection's motion). Neighbour differences then stay
   small, so the fold limit is reached only for genuinely large local strains. The fold guarantee
   is unchanged: the combined motion is still scaled back by bisection at the limit.
 
 **Pivot.** Drawn in every pane as a small cross inside the gizmo ring, tooltip "rotation centre:
-the selection centre unless moved; Alt-drag to move; double-click to reset". The ribbon shows
-"Pivot: selection centre" or "Pivot: custom (reset)" as one indicator/button; no unexplained
-"Reset pivot".
+the selection centre unless moved; Alt-drag to move". The ribbon shows "Pivot: selection centre"
+or "Pivot: custom ⟲" (click to reset) as one indicator/button; no unexplained "Reset pivot".
 
 **Compact ribbon** (groups → controls):
 - Layer: picker, Add field.
@@ -568,3 +567,40 @@ drag).
 **Performance target.** A knot drag on a three-axis field must present the 2D panes within
 p95 ~20 ms of input, like two-axis fields: the edit uploads only the control grid; boxes are
 planned against the quantised bound and are not refetched while the bound holds.
+
+### Progress: interaction redesign (2026-11-23)
+
+- One "Edit knots" mode, no Select checkbox: click / Shift / Ctrl(Cmd) select, dragging a knot
+  moves the selection (an unselected knot is selected first), dragging on empty space draws a
+  rectangle, the gizmo centre/ring moves/rotates (Alt-drag moves the pivot), A / Alt+A / Esc,
+  G / R start a pointer-following move/rotation confirmed by a click. Holding the temporary-pan
+  key still pans. Keys are ignored only while a text field has focus; ribbon menus give up focus
+  after a pick (a focused `<select>` would turn A into a type-ahead pick).
+- Selection is a set of `[j, i, k]` for two- and three-axis fields; "All" now selects every knot
+  of a three-axis field (the old path went through the two-axis-only `axis_indices`). Select
+  menu: All, None, Invert, Grow, Shrink (26-neighbourhood in 3D), Extend through all x/y/z
+  layers. A grid change clears the selection (indices mean nothing on another grid).
+- Every motion (1..N knots, 2 or 3 components) uses one solve (`move_knots_fold_safe3`) with
+  proportional falloff (default radius 2 knot spacings, ribbon "Falloff", 0 = off), scaled back
+  as a whole at the fold limit; the single-knot clamp path and the two-axis-only solvers are
+  gone. On the user's 14a field (fold bound 0.245 as loaded) one knot dragged 60 px moved 164 µm
+  alone and 413 µm with falloff 2 (both stop at the limit, bound <= 0.25).
+- Refit rigid works for three-axis fields (Horn quaternion fit at interior knots,
+  `refit_rigid3`); on 14a it reports a max change of 7.1 µm.
+- Compact ribbon: Layer (picker, Add field only when the layer has none) | Edit (Edit knots,
+  Select ▾, "N knots selected" / "(whole layer)") | Transform (Rotate ▾ +90 -90 180 ±45 ±15 ±5
+  Custom…, Falloff, "Pivot: selection centre" / "Pivot: custom ⟲", clamped note) | Grid ▾
+  (Refine ×2, Coarsen ×2, Refine region, Extend, Crop, Add z knots, per level Edit/Merge/Remove;
+  previews inline) | History (Undo, Redo, More ▾: Reset to file, Zero, Refit rigid, downloads) |
+  Display ▾ (Knots, Arrows, |D| tint, knot size) | Field readout. No dx/dy fields. Arrows off by
+  default. The clamped note is shown only for the layer whose knots are selected.
+- Drag latency on the user's view (15b + 14a/14b, 23x31x4 knots, XY pane, 30x-20 px): input to
+  present p50/p95 20/25 ms without falloff, 23/28 ms with falloff 2 (before this work: 18/31 ms;
+  originally ~48 ms frame gap). The knot overlay keys DOM nodes by knot identity and updates
+  each node through its own signal, so a falloff drag no longer re-creates dozens of nodes.
+- Acceptance: `bspline_browser_acceptance.py` suite on the flatstack pair (select, rigid, clamp,
+  drag + edit actions, ribbon, fold, grid, levels, refit, volume) passes, except one borderline
+  pixel check: the YZ pane after the fold-limited "far" selection move mismatches 1.03% of
+  pixels (limit 1%; mean |delta| 0.36 grey levels; the same pane is 0.85-0.94% in every other
+  step and was 0.89% before). The selection test now covers the Rotate menu, A / Alt+A / Esc
+  and falloff.

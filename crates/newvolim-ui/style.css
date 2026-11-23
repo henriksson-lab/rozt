@@ -318,6 +318,7 @@ button { cursor: pointer; }
 .ribbon-group:last-child { border-right: 0; }
 .ribbon-group-body { flex: 1; display: flex; align-items: center; gap: 4px; }
 .ribbon-group-label { text-align: center; font-size: 10px; color: var(--muted); padding-top: 2px; white-space: nowrap; }
+.ribbon-group select.ribbon-menu { width: 6.6em; }
 .ribbon-group select { height: 28px; background: var(--bg-deep); color: var(--text); border: 1px solid var(--border); border-radius: 4px; }
 .sam-type-select { width: 112px; }
 .ribbon-hint { align-self: center; padding: 0 10px; font-size: 11px; color: var(--muted); }
