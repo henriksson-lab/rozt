@@ -42,17 +42,61 @@ Precompute multiplies memory by oversampling^2, which could matter for very fine
 large areas. Option 2 is memory-neutral at any scale and is the safer default for Palace; the 2D
 shader can use either.
 
-## The actual out-of-core issue (exists today, independent of the above)
+## Out-of-core and bounds in Palace: findings from the code (2026-11-23)
 
-Displacement changes which bricks a ray touches. The raycaster's entry/exit box is the
-undisplaced source box, so content displaced near the faces can be clipped. If Palace derives
-brick requests from what the shader actually samples (GPU feedback), sampling at displaced
-positions requests the right bricks automatically; any geometry-based request/bounding step must
-be dilated by max |D| (cheap: bounded by max |coefficient| since cubic B-spline weights are a
-partition of unity). Not yet checked which applies in the placed multi-source path.
+Read in `palace-core/src/operators/raycaster/{raycaster.glsl,mod.rs}` and
+`palace-frame/src/lib.rs` (placed-scene setup).
+
+**Brick paging is already correct.** Bricks are requested only by GPU feedback: every sample calls
+`try_sample` at the *displaced* source position and, if the brick is not resident, inserts it into
+the request table and stops the ray until the next round. Nothing in this path predicts bricks from
+geometry, so the right bricks (and only those) are paged in, out of core, at every LOD. Since D is
+smooth, displaced rays keep the same brick locality as undisplaced ones.
+
+**The real gap is the ray box (clipping).** The placed path builds one ray box as the union of the
+*undisplaced* placed source boxes (`palace-frame` lib.rs, the `scene_min`/`scene_max` loop) and
+marches only between its entry and exit points. With the pull-back, scene point x shows source
+content at P^-1 x + D. Content within |D| of a box face that is displaced outward is never marched,
+so it is cut off. Samples whose displaced position falls outside the source are already handled
+(`SAMPLE_RES_OUTSIDE` -> transparent), so only the box needs fixing.
+
+Fix (cheap, exact, conservative): before the corner loop, dilate each displaced source's box along
+the field's two axes by
+
+    B_axis = unit_scale * max_k |c_axis,k|
+
+The cubic B-spline weights are non-negative and sum to <= 1 (exactly 1 inside the grid; the shader
+treats coefficients outside the grid as zero), so |D_axis(p)| <= B_axis everywhere. Transform the
+dilated corners with the placement as now. This is the 3D counterpart of what the 2D browser path
+already does (conservative box planning with a quantised |D| bound in the content key).
+
+**Things that are fine today only because the placed path is restricted**, and that would need
+care if displacement were added to the fast single-volume path:
+
+* Empty-space skipping (const-brick table) computes the skip length from a straight path in source
+  space. With displacement the source-space path is bent by the Jacobian J of D, so a skip can
+  overshoot into the next brick. The placed path passes no const-brick table, so no skipping
+  happens. If it were enabled: shrink the skip by 1 / (1 + L), where L bounds |J|. The derivative of
+  a cubic B-spline is a quadratic B-spline of coefficient differences, so
+  L <= unit_scale * max |c_k+1 - c_k| / knot_spacing, computable on the CPU per field.
+* Phong shading would need the gradient mapped by (I + J)^T. The placed path requires
+  `Shading::None`. The error is negligible at small strain anyway.
+* Step size and LOD come from undisplaced geometry; the source-space step is scaled by at most
+  (1 + L). That is negligible for realistic fields (L of a few percent).
+
+**Folding (affects 2D and 3D).** x -> x + D(x) is injective if L < 1. Knot edits are not clamped,
+so a long drag can fold the field. The render is then duplicated or missing content that still looks
+plausible. Suggest computing L (bound above, or exact on a fine grid) when an edit is committed, and
+warning in the layer card when L >= ~0.5 (and refusing or flagging at >= 1). The same L also gives
+the skip bound above.
+
+**Field key and progressive state.** A changed field changes `ScalarDisplacementKey`, and with it
+the transfer equality, which restarts the progressive raycast. This is correct. Already-resident
+bricks are reused, and only bricks newly reached by the displaced samples are requested.
 
 ## Suggested order if revisited
 
-1. Dilate ray bounds / brick requests by max |D| (correctness).
+1. Dilate the placed ray box by B = unit_scale * max |c| per field axis (correctness; ~10 lines in
+   palace-frame). Add a fold/strain check (L) on edit commit, shared by 2D and 3D.
 2. Palace: 4-fetch exact cubic (option 2), coefficients as a sampled texture.
 3. 2D: option 1 or 2, only if profiling shows the field evaluation matters.
