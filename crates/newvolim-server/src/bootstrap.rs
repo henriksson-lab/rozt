@@ -359,6 +359,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         PalaceNativeConfig {
             cpu_cache_bytes: args.palace_cpu_cache_bytes,
             gpu_cache_bytes: args.palace_gpu_cache_bytes,
+            gpu_cache_max_bytes: args.palace_gpu_cache_max_bytes.max(args.palace_gpu_cache_bytes),
             cached_datasets: args.palace_cached_datasets,
             devices: args.palace_device,
         },

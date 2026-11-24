@@ -21,6 +21,11 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 512 * 1024 * 1024_u64)]
     pub(crate) palace_gpu_cache_bytes: u64,
 
+    /// Ceiling for the Palace GPU cache when a scene with many sources needs more than
+    /// `--palace-gpu-cache-bytes` (about 160 MiB per source). 0 = no growth.
+    #[arg(long, default_value_t = 0_u64)]
+    pub(crate) palace_gpu_cache_max_bytes: u64,
+
     /// Maximum number of Palace dataset operator graphs retained by the render worker.
     #[arg(long, default_value_t = 32)]
     pub(crate) palace_cached_datasets: usize,

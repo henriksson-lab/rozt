@@ -2,6 +2,10 @@
 pub(crate) struct PalaceNativeConfig {
     pub(crate) cpu_cache_bytes: usize,
     pub(crate) gpu_cache_bytes: u64,
+    /// Ceiling for the GPU cache when a scene with many sources needs more than
+    /// `gpu_cache_bytes` (the worker grows the cache with the scene's source count); equal to
+    /// `gpu_cache_bytes` disables growth.
+    pub(crate) gpu_cache_max_bytes: u64,
     pub(crate) cached_datasets: usize,
     pub(crate) devices: Vec<usize>,
 }
@@ -11,9 +15,31 @@ impl Default for PalaceNativeConfig {
         Self {
             cpu_cache_bytes: 512 * 1024 * 1024,
             gpu_cache_bytes: 512 * 1024 * 1024,
+            gpu_cache_max_bytes: 512 * 1024 * 1024,
             cached_datasets: 32,
             devices: vec![0],
         }
+    }
+}
+
+/// GPU cache for a scene with `sources` sources: ~160 MiB per source (measured: 1 GiB did not fit
+/// nine displaced pieces, 4 GiB fitted 32), never below the configured base, capped by the
+/// configured ceiling.
+pub(crate) fn gpu_cache_for_sources(sources: usize, base: u64, ceiling: u64) -> u64 {
+    const PER_SOURCE: u64 = 160 * 1024 * 1024;
+    (sources as u64).saturating_mul(PER_SOURCE).max(base).min(ceiling.max(base))
+}
+
+/// Drop a renderer that failed or panicked. Its runtime may still hold in-flight tasks with
+/// write handles that will never be completed; tolerate those, and contain any panic.
+#[cfg(feature = "renderer-native")]
+fn discard_renderer(renderer: &mut Result<PersistentFrameRenderer, String>) {
+    let old = std::mem::replace(renderer, Err("Palace renderer is being rebuilt".into()));
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        palace_core::storage::abandoning(move || drop(old));
+    }));
+    if dropped.is_err() {
+        eprintln!("Palace renderer teardown panicked; its resources were abandoned");
     }
 }
 
@@ -138,10 +164,11 @@ impl PalaceNativeService {
         let thread = std::thread::Builder::new()
             .name("rozt-palace-vulkan".into())
             .spawn(move || {
-                let make_renderer = || -> Result<PersistentFrameRenderer, String> {
+                let mut gpu_cache_bytes = config.gpu_cache_bytes;
+                let make_renderer = |gpu_cache_bytes: u64| -> Result<PersistentFrameRenderer, String> {
                     let mut renderer = PersistentFrameRenderer::with_runtime_config(
                         config.cpu_cache_bytes,
-                        config.gpu_cache_bytes,
+                        gpu_cache_bytes,
                         config.cached_datasets,
                         config.devices.clone(),
                     )
@@ -151,8 +178,31 @@ impl PalaceNativeService {
                         .map_err(|error| format!("Palace native pipeline prewarm failed: {error}"))?;
                     Ok(renderer)
                 };
-                let mut renderer = make_renderer();
+                let mut renderer = make_renderer(gpu_cache_bytes);
                 while let Ok(request) = receiver.recv() {
+                    // Grow the GPU cache with the scene's source count (a live set that does not
+                    // fit makes Palace give up on the frame), up to the configured ceiling.
+                    if let PalaceNativeRequest::Render { transfers, .. } = &request {
+                        let wanted = gpu_cache_for_sources(
+                            transfers.len(),
+                            config.gpu_cache_bytes,
+                            config.gpu_cache_max_bytes,
+                        );
+                        if wanted > gpu_cache_bytes {
+                            eprintln!(
+                                "Palace GPU cache grows from {} to {} MiB for a scene with {} sources",
+                                gpu_cache_bytes >> 20,
+                                wanted >> 20,
+                                transfers.len()
+                            );
+                            gpu_cache_bytes = wanted;
+                            discard_renderer(&mut renderer);
+                            renderer = make_renderer(gpu_cache_bytes);
+                        }
+                    }
+                    // A panic inside Palace must not end this worker: every later frame would
+                    // fail until the server restarts. Rebuild the renderer instead.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> bool {
                     match request {
                         PalaceNativeRequest::Render {
                             root,
@@ -235,7 +285,8 @@ impl PalaceNativeService {
                                 Err(error) => Err(error.clone()),
                             };
                             if result.is_err() {
-                                renderer = make_renderer();
+                                discard_renderer(&mut renderer);
+                                renderer = make_renderer(gpu_cache_bytes);
                             }
                             let _ = response.send((result, annotations));
                         }
@@ -267,11 +318,23 @@ impl PalaceNativeService {
                                 Err(error) => Err(error.clone()),
                             };
                             if result.is_err() {
-                                renderer = make_renderer();
+                                discard_renderer(&mut renderer);
+                                renderer = make_renderer(gpu_cache_bytes);
                             }
                             let _ = response.send(result);
                         }
-                        PalaceNativeRequest::Shutdown => break,
+                        PalaceNativeRequest::Shutdown => return true,
+                    }
+                    false
+                    }));
+                    match outcome {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(_) => {
+                            eprintln!("Palace native worker recovered from a panic; rebuilding the renderer");
+                            discard_renderer(&mut renderer);
+                            renderer = make_renderer(gpu_cache_bytes);
+                        }
                     }
                 }
             })
@@ -394,5 +457,22 @@ impl PalaceNativeService {
         receive
             .recv()
             .map_err(|_| "Palace Vulkan worker dropped a refinement".to_owned())?
+    }
+}
+
+#[cfg(test)]
+mod cache_sizing_tests {
+    use super::gpu_cache_for_sources;
+
+    #[test]
+    fn gpu_cache_grows_with_sources_between_base_and_ceiling() {
+        const MIB: u64 = 1024 * 1024;
+        // Few sources keep the configured base.
+        assert_eq!(gpu_cache_for_sources(1, 1024 * MIB, 6144 * MIB), 1024 * MIB);
+        // Nine sources need more than the 1 GiB that failed in practice.
+        assert_eq!(gpu_cache_for_sources(9, 1024 * MIB, 6144 * MIB), 1440 * MIB);
+        // The ceiling bounds growth; a ceiling below the base means no growth.
+        assert_eq!(gpu_cache_for_sources(64, 1024 * MIB, 6144 * MIB), 6144 * MIB);
+        assert_eq!(gpu_cache_for_sources(64, 4096 * MIB, 0), 4096 * MIB);
     }
 }

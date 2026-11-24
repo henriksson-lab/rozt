@@ -173,6 +173,7 @@ def main() -> int:
     parser.add_argument("--orbit-steps", type=int, default=6)
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--skip-2d", action="store_true")
+    parser.add_argument("--skip-3d", action="store_true")
     parser.add_argument("--out", required=True)
     arguments = parser.parse_args()
     out = pathlib.Path(arguments.out)
@@ -190,10 +191,12 @@ def main() -> int:
                             "--origin", arguments.origin, "--shared-view", token, "--report", str(report)],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1500)
             nav = json.loads(report.read_text()) if report.exists() else {}
-            orbit = orbit_study(arguments.origin, token, arguments.orbit_steps, arguments.timeout)
+            orbit = {"summary": None} if arguments.skip_3d else orbit_study(
+                arguments.origin, token, arguments.orbit_steps, arguments.timeout)
             results[name] = {"token": token, "nav": {k: nav.get(k) for k in ("zoom", "pan", "crosshair")},
                              "orbit": orbit["summary"]}
-            (out / f"orbit-{name}.json").write_text(json.dumps(orbit, indent=1))
+            if not arguments.skip_3d:
+                (out / f"orbit-{name}.json").write_text(json.dumps(orbit, indent=1))
             (out / "results.json").write_text(json.dumps(results, indent=1))
             print(name, json.dumps(results[name])[:900], flush=True)
     return 0
