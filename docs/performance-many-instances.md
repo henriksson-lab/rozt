@@ -116,3 +116,38 @@ Small fixes already made during this work (measured above): views up to 32 insta
 palace f254653); per-layer warped completeness, O(log n) cache LRU, warp plan cache, stall
 backoff, elastic visible-scene GPU admission and batched warp draws (3535c56); frames no longer
 fail on small GPU budgets (a6693a2).
+
+## Implemented after the study (measured gains)
+
+Measurements below were taken while a CNN training job shared the GPU (83-99 % utilisation,
+~5.4 GB), so absolute 3D times are higher than in the study tables above; each step compares
+before and after under the same load.
+
+### Step 1: Palace worker restart and cache sized by source count (palace 89dd325, 28accdf)
+
+- A failed Palace resolve (live set larger than the cache: "made no progress for five seconds")
+  is now an ordinary frame error. Its unfinished write handles are abandoned instead of
+  panicking, and the native worker catches any remaining panic, discards the renderer and
+  rebuilds it. `scripts/bspline/palace_recovery_check.py` orbits a large view, then a 1-instance
+  view, and fails if the worker stopped.
+- `--palace-gpu-cache-max-bytes` (0 = off): a scene with more sources than the base budget
+  fits rebuilds the renderer with about 160 MiB per source, up to that ceiling (logged as
+  "Palace GPU cache grows from X to Y MiB"). 9876 runs with a 4 GiB base and a 6 GiB ceiling.
+
+| 1 GiB base cache | 16-instance orbit (finals / steps) | 1-instance orbit afterwards | worker |
+|---|---|---|---|
+| before (study run) | worker panicked at 9+ instances | every later frame: "Palace Vulkan worker stopped" | dead until restart |
+| after, no growth | 0-1 / 4 (frame errors, 2 runs) | 4 / 4, 162 ms release -> final | alive, renderer rebuilt |
+| after, ceiling 6 GiB | 4 / 4 (cache grew to 2.5 GiB) | 4 / 4 | alive |
+
+3D orbit with a 1 GiB base and 6 GiB ceiling versus a fixed 4 GiB cache (same binary, same GPU
+load); server render of the final frame, median:
+
+| instances | 1 GiB base, growth | fixed 4 GiB | grown cache |
+|---|---|---|---|
+| 9 | 223 ms | 230 ms | 1.4 GiB |
+| 16 | 396 ms | 364 ms | 2.5 GiB |
+| 32 | 784 ms | 695 ms | 5 GiB |
+
+Before this step the 1 GiB configuration rendered no 3D frame at 9 or more instances.
+Growth costs one renderer rebuild (the first frame at the larger size re-uploads its bricks).
